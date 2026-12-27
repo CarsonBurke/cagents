@@ -1246,6 +1246,8 @@ impl Drop for Service {
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
+        #[cfg(target_os = "linux")]
+        self.handle.0.dead_locks.stop();
     }
 }
 

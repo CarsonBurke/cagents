@@ -144,116 +144,146 @@ fn locks_from_before_the_start_go_and_git_works_again() {
     assert_eq!(fixture.clear(), NOTHING);
 }
 
-#[test]
-fn empty_maintenance_lock_with_small_backlog_is_removed() {
-    let fixture = Fixture::new();
-    let maintenance = fixture.empty_lock(fixture.common.join(MAINTENANCE_LOCK));
-    assert_eq!(fixture.clear(), Outcome::Removed(vec![maintenance.clone()]));
-    assert!(!maintenance.exists());
+/// How a commit that nothing names any more is kept.
+#[derive(Clone, Copy, Debug)]
+enum Kept {
+    Loose,
+    /// In a pack, beside this many more.
+    Packed(usize),
+    Cruft,
 }
 
-#[test]
-fn empty_maintenance_lock_with_large_backlog_packs_without_pruning_first() {
+/// A commit of a deleted branch, forty days old, in a repository that has the
+/// lock of a maintenance that died.
+fn lost_commit(kept: Kept) -> (Fixture, String, PathBuf) {
     let fixture = Fixture::new();
-    // Create an unreachable commit from a deleted branch and drop reflogs so
-    // a pruning gc would delete it; age loose objects past the 2-week window.
-    git(&fixture.root, &["checkout", "-q", "-b", "lost"]);
-    fs::write(fixture.root.join("lost.txt"), "keep this commit").unwrap();
-    git(&fixture.root, &["add", "lost.txt"]);
-    git(&fixture.root, &["commit", "-q", "-m", "Lost work"]);
-    let lost_oid = git_output(&fixture.root, &["rev-parse", "HEAD"]);
-    git(&fixture.root, &["checkout", "-q", "main"]);
-    git(&fixture.root, &["branch", "-q", "-D", "lost"]);
-    let _ = fs::remove_dir_all(fixture.common.join("logs"));
-    let old = SystemTime::now() - Duration::from_secs(30 * 24 * 3_600);
-    for bucket in 0u8..=u8::MAX {
-        let dir = fixture.common.join("objects").join(format!("{bucket:02x}"));
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|kind| kind.is_file()) {
-                    fs::File::open(entry.path())
-                        .unwrap()
-                        .set_modified(old)
-                        .unwrap();
-                }
+    let root = &fixture.root;
+    // Only the maintenance that a test asks for runs, and it is over by then.
+    git(root, &["config", "maintenance.auto", "false"]);
+    git(root, &["config", "maintenance.autoDetach", "false"]);
+    git(root, &["checkout", "-q", "-b", "lost"]);
+    fs::write(root.join("lost.txt"), "keep this commit").unwrap();
+    git(root, &["add", "lost.txt"]);
+    git(root, &["commit", "-q", "-m", "Lost work"]);
+    let lost = git_output(root, &["rev-parse", "HEAD"]);
+    let old = SystemTime::now() - Duration::from_secs(40 * 24 * 3_600);
+    let age = || {
+        let objects = fixture.common.join("objects");
+        for directory in fs::read_dir(objects).unwrap().flatten() {
+            for file in fs::read_dir(directory.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let file = fs::File::open(file.path()).unwrap();
+                file.set_modified(old).unwrap();
             }
         }
+    };
+    if !matches!(kept, Kept::Loose) {
+        git(root, &["repack", "-q", "-a", "-d"]);
     }
-
-    let maintenance = fixture.empty_lock(fixture.common.join(MAINTENANCE_LOCK));
-    assert!(has_large_loose_object_backlog(&fixture.common, 3));
-
-    let mut computer = fixture.computer(SystemTime::now() + Duration::from_secs(3600));
-    computer.backlog_threshold = 3;
-    assert_eq!(
-        fixture.clear_with(&computer),
-        Outcome::Removed(vec![maintenance.clone()])
-    );
-    assert!(!maintenance.exists());
-    // Loose objects were packed and the 30-day-old unreachable commit survived.
-    assert!(!has_large_loose_object_backlog(&fixture.common, 1));
-    assert_eq!(
-        git_output(&fixture.root, &["cat-file", "-t", &lost_oid]),
-        "commit"
-    );
+    git(root, &["checkout", "-q", "main"]);
+    git(root, &["branch", "-q", "-D", "lost"]);
+    fs::remove_dir_all(fixture.common.join("logs")).unwrap();
+    age();
+    match kept {
+        Kept::Loose => {}
+        Kept::Packed(more) => {
+            for number in 0..more {
+                let message = format!("Go on {number}");
+                git(root, &["commit", "-q", "--allow-empty", "-m", &message]);
+                git(root, &["repack", "-q", "-d"]);
+            }
+        }
+        Kept::Cruft => git(root, &["repack", "-q", "-a", "-d", "--cruft"]),
+    }
+    age();
+    let lock = fixture.empty_lock(fixture.common.join(MAINTENANCE_LOCK));
+    (fixture, lost, lock)
 }
 
-/// Git prunes at once where there are many packs, though hardly any object is
-/// loose.
-#[test]
-fn a_dead_maintenance_lock_waits_for_a_pack_where_there_are_many_packs() {
-    let fixture = Fixture::new();
-    git(&fixture.root, &["repack", "-q", "-a", "-d"]);
-    let maintenance = fixture.empty_lock(fixture.common.join(MAINTENANCE_LOCK));
-    let mut computer = fixture.computer(SystemTime::now() + Duration::from_secs(3600));
-    computer.pack_threshold = 1;
-    let step = clear_step(&computer, &fixture.root);
-    assert_eq!(step.outcome, NOTHING);
-    assert!(step.maintenance.is_some());
-    assert!(maintenance.exists());
+fn has(fixture: &Fixture, commit: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(&fixture.root)
+        .args(["cat-file", "-e", commit])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
 
-    // Git counts no pack that is marked to be kept.
-    for entry in fs::read_dir(fixture.common.join("objects/pack")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension() == Some(OsStr::new("pack")) {
-            fs::write(path.with_extension("keep"), "").unwrap();
-        }
+/// What Git's maintenance does once it finds the packs worth merging, and with
+/// loose objects.
+fn prune(fixture: &Fixture) {
+    let expiry = "--cruft-expiration=2.weeks.ago";
+    git(
+        &fixture.root,
+        &["repack", "-q", "-a", "-d", "--cruft", expiry],
+    );
+    git(&fixture.root, &["prune", "--expire=2.weeks.ago"]);
+}
+
+/// The first maintenance after the lock is gone deletes no commit that only a
+/// lost branch held, however few packs or loose objects there are.
+#[test]
+fn a_lost_commit_outlives_the_maintenance_that_a_dead_lock_held_off() {
+    for kept in [
+        Kept::Loose,
+        Kept::Packed(0),
+        Kept::Packed(1),
+        Kept::Packed(3),
+        Kept::Packed(10),
+        Kept::Cruft,
+    ] {
+        let (fixture, lost, lock) = lost_commit(kept);
+        let outcome = fixture.clear();
+        assert_eq!(outcome, Outcome::Removed(vec![lock.clone()]), "{kept:?}");
+        assert!(!lock.exists());
+        git(&fixture.root, &["maintenance", "run", "--auto", "--quiet"]);
+        assert!(has(&fixture, &lost), "{kept:?}: first maintenance");
+        prune(&fixture);
+        assert!(has(&fixture, &lost), "{kept:?}: pruning");
+
+        // Without the repack it is gone, so the above says something.
+        let (fixture, lost, lock) = lost_commit(kept);
+        fs::remove_file(lock).unwrap();
+        prune(&fixture);
+        assert!(!has(&fixture, &lost), "{kept:?}: nothing was packed");
     }
-    let step = clear_step(&computer, &fixture.root);
-    assert_eq!(step.outcome, Outcome::Removed(vec![maintenance]));
-    assert!(step.maintenance.is_none());
+}
+
+fn pending(computer: &Computer<'_>, fixture: &Fixture) -> PendingMaintenance {
+    let step = clear_step(computer, &fixture.root);
+    assert_eq!(step.outcome, NOTHING);
+    step.maintenance.expect("a repack comes first")
 }
 
 #[test]
 fn maintenance_lock_stays_while_packing_and_if_pack_fails_or_lock_changes() {
     let fixture = Fixture::new();
     let maintenance = fixture.empty_lock(fixture.common.join(MAINTENANCE_LOCK));
-    let started = SystemTime::now() + Duration::from_secs(3600);
-    let mut computer = fixture.computer(started);
-    computer.backlog_threshold = 1;
+    let computer = fixture.computer(SystemTime::now() + Duration::from_secs(3600));
+    let packed = Packed::default();
 
-    // Step 1: clear_step leaves maintenance.lock on disk while scheduling pack.
-    let step = clear_step(&computer, &fixture.root);
-    assert_eq!(step.outcome, NOTHING);
-    let pending = step.maintenance.expect("large backlog schedules pack");
-    assert!(
-        maintenance.exists(),
-        "maintenance.lock must stay until packing finishes"
-    );
+    let first = pending(&computer, &fixture);
+    assert!(maintenance.exists(), "it stays until packing finishes");
 
     // Failed pack keeps maintenance.lock in place.
     let saw_lock = AtomicBool::new(false);
-    let failed = finish_maintenance(&computer, &pending, |_| {
+    let failed = finish_maintenance(&computer, &packed, &first, |_| {
         saw_lock.store(maintenance.exists(), Ordering::SeqCst);
         Err(io::Error::other("disk full"))
     });
     assert!(saw_lock.load(Ordering::SeqCst));
     assert_eq!(failed, MaintenanceOutcome::Kept);
     assert!(maintenance.exists());
+    assert!(!packed.covers(&first));
 
     // Replacing maintenance.lock while packing prevents removal of the new file.
     // Create the replacement before renaming so the kernel assigns a distinct inode.
-    let replaced = finish_maintenance(&computer, &pending, |_| {
+    let replaced = finish_maintenance(&computer, &packed, &first, |_| {
         let replacement = fixture.common.join("objects/maintenance.lock.replacement");
         fs::write(&replacement, "").unwrap();
         fs::rename(&replacement, &maintenance).unwrap();
@@ -263,13 +293,163 @@ fn maintenance_lock_stays_while_packing_and_if_pack_fails_or_lock_changes() {
     assert!(maintenance.exists());
 
     // Unchanged maintenance.lock is removed once packing succeeds.
-    let fresh_step = clear_step(&computer, &fixture.root);
-    let fresh_pending = fresh_step.maintenance.expect("pending maintenance");
+    let fresh = pending(&computer, &fixture);
     assert_eq!(
-        finish_maintenance(&computer, &fresh_pending, |_| Ok(())),
+        finish_maintenance(&computer, &packed, &fresh, |_| Ok(())),
         MaintenanceOutcome::Removed
     );
     assert!(!maintenance.exists());
+}
+
+/// A busy repository isn't packed again each time a process is in the way.
+#[test]
+fn a_repository_packed_for_its_lock_only_waits_for_the_process() {
+    let fixture = Fixture::new();
+    let lock = fixture.empty_lock(fixture.common.join(MAINTENANCE_LOCK));
+    let computer = fixture.computer(SystemTime::now() + Duration::from_secs(3600));
+    let packed = Packed::default();
+    let first = pending(&computer, &fixture);
+    let packs = std::cell::Cell::new(0);
+    let finish = |pending: &PendingMaintenance| {
+        finish_maintenance(&computer, &packed, pending, |_| {
+            packs.set(packs.get() + 1);
+            Ok(())
+        })
+    };
+    let process = fixture.process(7, "git", &fixture.root);
+    for _ in 0..2 {
+        assert_eq!(finish(&first), MaintenanceOutcome::Held(7));
+        assert_eq!(packs.get(), 1);
+    }
+
+    // What was packed days ago is old again before long, and another lock says
+    // nothing about when this repository was packed.
+    let long_ago = SystemTime::now() - PACKED_FOR;
+    packed.entries().get_mut(&first.common).unwrap().1 = long_ago;
+    assert_eq!(finish(&first), MaintenanceOutcome::Held(7));
+    assert_eq!(packs.get(), 2);
+    let other = fixture.common.join("objects/other");
+    fs::write(&other, "").unwrap();
+    fs::rename(&other, &lock).unwrap();
+    fs::remove_dir_all(&process).unwrap();
+    let second = pending(&computer, &fixture);
+    fixture.process(7, "git", &fixture.root);
+    assert_eq!(finish(&second), MaintenanceOutcome::Held(7));
+    assert_eq!(packs.get(), 3);
+
+    fs::remove_dir_all(&process).unwrap();
+    assert_eq!(finish(&second), MaintenanceOutcome::Removed);
+    assert_eq!(packs.get(), 3);
+    assert!(!lock.exists());
+    assert!(packed.entries().is_empty());
+}
+
+/// Packing writes everything a second time.
+#[test]
+fn a_repository_the_disk_has_no_room_to_pack_keeps_its_lock() {
+    let fixture = Fixture::new();
+    let lock = fixture.empty_lock(fixture.common.join(MAINTENANCE_LOCK));
+    let mut computer = fixture.computer(SystemTime::now() + Duration::from_secs(3600));
+    let pack = |computer: &Computer<'_>, repacks: &AtomicBool| {
+        pack_without_pruning(
+            computer,
+            &fixture.common,
+            &CancellationToken::new(),
+            |_, _| {
+                repacks.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+    };
+    let repacks = AtomicBool::new(false);
+    // The reserve alone doesn't hold the objects as well.
+    computer.free_space = |_| Ok(RESERVE);
+    let error = pack(&computer, &repacks).unwrap_err();
+    assert!(error.to_string().contains("too little room"), "{error}");
+    computer.free_space = |_| Err(io::Error::other("statvfs unavailable"));
+    pack(&computer, &repacks).unwrap_err();
+    assert!(!repacks.load(Ordering::SeqCst));
+    assert_eq!(fixture.clear_with(&computer), NOTHING);
+    assert!(lock.exists());
+
+    computer.free_space = |_| Ok(2 * RESERVE);
+    pack(&computer, &repacks).unwrap();
+    assert!(repacks.load(Ordering::SeqCst));
+
+    // What is behind a link can be on another disk.
+    symlink(&fixture.root, fixture.common.join("objects/elsewhere")).unwrap();
+    pack(&computer, &repacks).unwrap_err();
+}
+
+/// A full disk must not stay full of what the failed repack wrote, and nothing
+/// that something else is writing is touched.
+#[test]
+fn a_failed_repack_leaves_nothing_of_its_own() {
+    let fixture = Fixture::new();
+    let computer = fixture.computer(SystemTime::now() + Duration::from_secs(3600));
+    let packs = fixture.common.join("objects/pack");
+    let make = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| packs.join(name))
+            .collect::<Vec<_>>()
+    };
+    let earlier = make(&["tmp_pack_earlier", ".tmp-1-pack-earlier.idx"]);
+    let own = make(&["tmp_pack_own", "tmp_idx_own", ".tmp-2-pack-own.pack"]);
+    let whole = make(&["pack-new.pack", "pack-new.keep"]);
+    let write = |paths: &[PathBuf]| paths.iter().for_each(|path| fs::write(path, "x").unwrap());
+    write(&earlier);
+    let fail = || {
+        pack_without_pruning(
+            &computer,
+            &fixture.common,
+            &CancellationToken::new(),
+            |_, _| {
+                write(&own);
+                write(&whole);
+                Err(io::Error::other("disk full"))
+            },
+        )
+        .unwrap_err()
+    };
+    let all = |paths: &[PathBuf]| paths.iter().all(|path| path.exists());
+
+    // Another program has one of them open, or a fetch may be writing them.
+    let editor = fixture.process(8, "editor", Path::new("/"));
+    symlink(&own[0], editor.join("fd/3")).unwrap();
+    assert_eq!(fail().to_string(), "disk full");
+    assert!(all(&own));
+    fs::remove_dir_all(editor).unwrap();
+    own.iter().for_each(|path| fs::remove_file(path).unwrap());
+    let fetch = fixture.process(7, "git", &fixture.root);
+    fail();
+    assert!(all(&own));
+    fs::remove_dir_all(fetch).unwrap();
+    own.iter().for_each(|path| fs::remove_file(path).unwrap());
+
+    fail();
+    assert!(own.iter().all(|path| !path.exists()));
+    assert!(all(&earlier) && all(&whole));
+}
+
+/// The daemon stops while Git writes a pack.
+#[test]
+fn a_cancelled_repack_keeps_the_lock_and_leaves_nothing() {
+    let fixture = Fixture::new();
+    let lock = fixture.empty_lock(fixture.common.join(MAINTENANCE_LOCK));
+    let computer = fixture.computer(SystemTime::now() + Duration::from_secs(3600));
+    let pending = pending(&computer, &fixture);
+    let cancellation = CancellationToken::new();
+    let partial = fixture.common.join("objects/pack/tmp_pack_cut");
+    let outcome = finish_maintenance(&computer, &Packed::default(), &pending, |common| {
+        pack_without_pruning(&computer, common, &cancellation, |common, cancellation| {
+            fs::write(&partial, "x").unwrap();
+            cancellation.cancel();
+            repack(common, cancellation)
+        })
+    });
+    assert_eq!(outcome, MaintenanceOutcome::Kept);
+    assert!(lock.exists() && !partial.exists());
 }
 
 #[test]
@@ -358,7 +538,6 @@ fn non_local_filesystem_keeps_all_locks_and_skips_pack() {
     let started = SystemTime::now() + Duration::from_secs(3600);
     let mut computer = fixture.computer(started);
     computer.local_disk = |_| Ok(false);
-    computer.backlog_threshold = 1;
 
     let step = clear_step(&computer, &fixture.root);
     assert_eq!(step.outcome, NOTHING);

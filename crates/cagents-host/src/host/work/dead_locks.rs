@@ -22,13 +22,15 @@ use std::{
     fs, io,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
+    thread::JoinHandle,
     time::{Duration, Instant, SystemTime},
 };
 
 use crate::{
     fs_safety::{self, FileRevision, Root},
     git_lock,
+    host::try_out,
     process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
     project_location,
 };
@@ -43,21 +45,32 @@ const MARGIN: Duration = Duration::from_secs(2);
 /// every branch was looked through, the next scan looks again.
 const AGAIN: Duration = Duration::from_secs(60);
 
-/// Git's automatic maintenance lock. Removed only when empty and proven dead;
-/// when the loose-object backlog is large, loose objects are packed without
-/// pruning unreachable commits before the lock is removed.
+/// Git's automatic maintenance lock. Removed only when empty and proven dead,
+/// and only once everything in the repository was packed again without pruning.
+///
+/// Maintenance deletes what no branch holds and was last written over two weeks
+/// ago, and nothing tells what the first run after a long pause will do: Git's
+/// default strategy repacks as soon as a few packs are worth merging, whatever
+/// `gc.auto` says. Packing writes it all anew, which starts those weeks again.
 const MAINTENANCE_LOCK: &str = "objects/maintenance.lock";
 
-/// Loose objects at or above which dead `objects/maintenance.lock` recovery
-/// packs objects without pruning before removing the lock. Git's default
-/// `gc.auto` threshold is 6,700 loose objects; packing from 2,000 keeps
-/// automatic maintenance from triggering a pruning pass right after unlock.
-const LARGE_LOOSE_OBJECT_BACKLOG: usize = 2_000;
+/// How long a repository that was packed for its maintenance lock counts as
+/// packed while a process keeps the lock from being removed. Well under the two
+/// weeks after which Git prunes, and long enough not to repack a busy one often.
+const PACKED_FOR: Duration = Duration::from_secs(24 * 3_600);
 
-/// Packs at or above which the same is done. Every larger fetch adds one while
-/// maintenance is off, and Git prunes as soon as there are more than 50
-/// (`gc.autoPackLimit`), however few loose objects there are.
-const MANY_PACKS: usize = 40;
+/// What has to stay free on the disk beside the second copy of a repository's
+/// objects that packing them writes.
+const RESERVE: u64 = 1 << 30;
+
+/// What Git calls the packs it is still writing.
+const PARTIAL_PACKS: &[&str] = &["tmp_pack_", "tmp_idx_", ".tmp-"];
+
+/// How often, and how far apart, it is tried to delete what a failed repack
+/// left, as another Git command may be at work in the repository. Together it is
+/// short, as the daemon waits for it when it stops.
+const CLEANUPS: u32 = 10;
+const CLEANUP_PAUSE: Duration = Duration::from_millis(200);
 
 /// Locks on files that every worktree of a repository shares.
 const SHARED: &[&str] = &[
@@ -85,8 +98,7 @@ struct Computer<'a> {
     started: SystemTime,
     processes: &'a Path,
     local_disk: fn(&fs::File) -> io::Result<bool>,
-    backlog_threshold: usize,
-    pack_threshold: usize,
+    free_space: fn(&Path) -> io::Result<u64>,
     #[cfg(test)]
     before_verify: Option<&'a dyn Fn(&Path)>,
 }
@@ -97,8 +109,7 @@ impl<'a> Computer<'a> {
             started,
             processes,
             local_disk: on_local_disk,
-            backlog_threshold: LARGE_LOOSE_OBJECT_BACKLOG,
-            pack_threshold: MANY_PACKS,
+            free_space: try_out::free_space,
             #[cfg(test)]
             before_verify: None,
         }
@@ -114,7 +125,34 @@ pub(super) struct Held {
     /// Common directories currently running a background non-pruning repack
     /// before removing a dead `objects/maintenance.lock`.
     repacking: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Held while one of them packs, so that each finds the room on the disk
+    /// that the one before left.
+    packing: Arc<Mutex<()>>,
+    packed: Arc<Packed>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
     cancellation: CancellationToken,
+}
+
+/// The maintenance locks whose repository was packed for them, and when, by
+/// common directory. One that a process kept from being removed then only waits
+/// for that process.
+#[derive(Default)]
+struct Packed(Mutex<HashMap<PathBuf, (FileRevision, SystemTime)>>);
+
+impl Packed {
+    fn entries(&self) -> MutexGuard<'_, HashMap<PathBuf, (FileRevision, SystemTime)>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn covers(&self, pending: &PendingMaintenance) -> bool {
+        self.entries()
+            .get(&pending.common)
+            .is_some_and(|(lock, at)| {
+                *lock == pending.lock.revision
+                    // The clock went back where this fails.
+                    && at.elapsed().is_ok_and(|passed| passed < PACKED_FOR)
+            })
+    }
 }
 
 impl Held {
@@ -122,6 +160,15 @@ impl Held {
         Self {
             cancellation,
             ..Self::default()
+        }
+    }
+
+    /// Waits for the repacks to end and delete what they had written, once their
+    /// cancellation was asked for.
+    pub(super) fn stop(&self) {
+        let threads = std::mem::take(&mut *self.threads.lock().unwrap_or_else(|p| p.into_inner()));
+        for thread in threads {
+            let _ = thread.join();
         }
     }
 
@@ -178,6 +225,8 @@ impl Held {
         }
         let repacking = Arc::clone(&self.repacking);
         let kept = Arc::clone(&self.kept);
+        let packing = Arc::clone(&self.packing);
+        let packed = Arc::clone(&self.packed);
         let cancellation = self.cancellation.clone();
         let common_for_err = pending.common.clone();
         let spawn = std::thread::Builder::new()
@@ -188,8 +237,9 @@ impl Held {
                     common: pending.common.clone(),
                 };
                 let computer = Computer::real(started, Path::new("/proc"));
-                let outcome = finish_maintenance(&computer, &pending, |common| {
-                    pack_without_pruning(common, &cancellation)
+                let outcome = finish_maintenance(&computer, &packed, &pending, |common| {
+                    let _turn = packing.lock().unwrap_or_else(|p| p.into_inner());
+                    pack_without_pruning(&computer, common, &cancellation, repack)
                 });
                 if matches!(outcome, MaintenanceOutcome::Held(_)) {
                     kept.lock()
@@ -197,16 +247,23 @@ impl Held {
                         .insert(checkout, Instant::now());
                 }
             });
-        if let Err(error) = spawn {
-            self.repacking
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&common_for_err);
-            tracing::warn!(
-                repository = %common_for_err.display(),
-                %error,
-                "could not start background repack for a dead Git maintenance lock"
-            );
+        match spawn {
+            Ok(thread) => {
+                let mut threads = self.threads.lock().unwrap_or_else(|p| p.into_inner());
+                threads.retain(|thread| !thread.is_finished());
+                threads.push(thread);
+            }
+            Err(error) => {
+                self.repacking
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&common_for_err);
+                tracing::warn!(
+                    repository = %common_for_err.display(),
+                    %error,
+                    "could not start background repack for a dead Git maintenance lock"
+                );
+            }
         }
     }
 
@@ -287,8 +344,8 @@ fn clear_on(computer: &Computer<'_>, checkout: &Path) -> Outcome {
     let step = clear_step(computer, checkout);
     match (step.outcome, step.maintenance) {
         (Outcome::Removed(mut removed), Some(pending)) => {
-            if finish_maintenance(computer, &pending, |common| {
-                pack_without_pruning(common, &CancellationToken::new())
+            if finish_maintenance(computer, &Packed::default(), &pending, |common| {
+                pack_without_pruning(computer, common, &CancellationToken::new(), repack)
             }) == MaintenanceOutcome::Removed
             {
                 removed.push(pending.lock.path);
@@ -357,10 +414,7 @@ fn clear_step(computer: &Computer<'_>, checkout: &Path) -> ClearStep {
     let mut removed = Vec::new();
     let mut pending_maintenance = None;
     for candidate in dead {
-        if candidate.maintenance
-            && (has_large_loose_object_backlog(&common, computer.backlog_threshold)
-                || has_many_packs(&common, computer.pack_threshold))
-        {
+        if candidate.maintenance {
             match verify_candidate(computer, &candidate) {
                 Ok(_) => {
                     pending_maintenance = Some(PendingMaintenance {
@@ -401,23 +455,42 @@ fn clear_step(computer: &Computer<'_>, checkout: &Path) -> ClearStep {
     }
 }
 
-/// Packs loose objects without pruning unreachable commits while the dead
+/// Packs the repository without pruning unreachable commits while the dead
 /// `objects/maintenance.lock` still holds off Git's automatic maintenance, then
-/// re-verifies and removes the lock only once packing succeeds.
+/// re-verifies and removes the lock only once packing succeeds. A repository
+/// that was `packed` for this lock lately is not packed again.
 fn finish_maintenance(
     computer: &Computer<'_>,
+    packed: &Packed,
     pending: &PendingMaintenance,
     pack: impl FnOnce(&Path) -> io::Result<()>,
 ) -> MaintenanceOutcome {
-    if let Err(error) = pack(&pending.common) {
-        tracing::warn!(
-            repository = %pending.common.display(),
-            path = %pending.lock.path.display(),
-            %error,
-            "could not pack loose objects before removing a dead Git maintenance lock; lock was kept"
-        );
-        return MaintenanceOutcome::Kept;
+    if !packed.covers(pending) {
+        let at = SystemTime::now();
+        packed.entries().remove(&pending.common);
+        if let Err(error) = pack(&pending.common) {
+            tracing::warn!(
+                repository = %pending.common.display(),
+                path = %pending.lock.path.display(),
+                %error,
+                "could not pack a repository before removing its dead Git maintenance lock; the lock was kept"
+            );
+            return MaintenanceOutcome::Kept;
+        }
+        packed
+            .entries()
+            .insert(pending.common.clone(), (pending.lock.revision, at));
     }
+    let outcome = remove_packed(computer, pending);
+    if !matches!(outcome, MaintenanceOutcome::Held(_)) {
+        packed.entries().remove(&pending.common);
+    }
+    outcome
+}
+
+/// Removes the maintenance lock of a repository that was packed for it, unless a
+/// process may hold it by now.
+fn remove_packed(computer: &Computer<'_>, pending: &PendingMaintenance) -> MaintenanceOutcome {
     match holder(
         computer.processes,
         &pending.common,
@@ -445,7 +518,7 @@ fn finish_maintenance(
         Ok(()) => {
             tracing::info!(
                 path = %pending.lock.path.display(),
-                "packed loose objects without pruning and removed a dead Git maintenance lock"
+                "removed a dead Git maintenance lock after packing the repository without pruning"
             );
             MaintenanceOutcome::Removed
         }
@@ -460,10 +533,152 @@ fn finish_maintenance(
     }
 }
 
-/// Packs loose objects into a packfile while keeping unreachable objects so
-/// commits held only by a lost branch are not pruned when automatic maintenance
-/// resumes.
-fn pack_without_pruning(common: &Path, cancellation: &CancellationToken) -> io::Result<()> {
+/// Packs `common` with `repack`, which keeps the unreachable objects, if the disk
+/// has the room for the second copy that writes. One that fails or is cancelled
+/// leaves none of it behind.
+fn pack_without_pruning(
+    computer: &Computer<'_>,
+    common: &Path,
+    cancellation: &CancellationToken,
+    repack: impl FnOnce(&Path, &CancellationToken) -> io::Result<()>,
+) -> io::Result<()> {
+    let objects = common.join("objects");
+    let packs = objects.join("pack");
+    let needed = size_of(&objects, cancellation)?.saturating_add(RESERVE);
+    let free = (computer.free_space)(&packs)?;
+    if free < needed {
+        return Err(io::Error::other(format!(
+            "the disk has too little room: it takes {} MB and {} MB are free",
+            needed.div_ceil(1_000_000),
+            free / 1_000_000
+        )));
+    }
+    let before = partial_packs(&packs)?;
+    let result = repack(common, cancellation);
+    if result.is_err() {
+        for attempt in 1..=CLEANUPS {
+            match remove_partial_packs(computer, common, &packs, &before) {
+                Ok(()) => break,
+                Err(error) if attempt == CLEANUPS => {
+                    tracing::warn!(
+                        repository = %common.display(),
+                        %error,
+                        "what an unfinished Git repack wrote was kept"
+                    );
+                    break;
+                }
+                Err(_) => std::thread::sleep(CLEANUP_PAUSE),
+            }
+        }
+    }
+    result
+}
+
+/// The bytes of every file in `directory`, which may hold no link: what is
+/// behind one can be on another disk.
+fn size_of(directory: &Path, cancellation: &CancellationToken) -> io::Result<u64> {
+    let gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+    let mut size = 0u64;
+    let mut directories = vec![directory.to_owned()];
+    while let Some(directory) = directories.pop() {
+        if cancellation.is_cancelled() {
+            return Err(io::Error::other("it was cancelled"));
+        }
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if gone(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if gone(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            if metadata.is_symlink() {
+                return Err(io::Error::other(format!(
+                    "{} is a link",
+                    entry.path().display()
+                )));
+            }
+            if metadata.is_dir() {
+                directories.push(entry.path());
+            } else {
+                size = size.saturating_add(metadata.len());
+            }
+        }
+    }
+    Ok(size)
+}
+
+/// The names in `packs` of what Git has yet to finish writing.
+fn partial_packs(packs: &Path) -> io::Result<HashSet<OsString>> {
+    let mut found = HashSet::new();
+    for entry in fs::read_dir(packs)? {
+        let name = entry?.file_name();
+        if PARTIAL_PACKS
+            .iter()
+            .any(|prefix| name.as_encoded_bytes().starts_with(prefix.as_bytes()))
+        {
+            found.insert(name);
+        }
+    }
+    Ok(found)
+}
+
+/// Deletes the unfinished files in `packs` that weren't there `before`, all or
+/// none: a fetch writes its own under the same names, and closes them before it
+/// gives them their last ones. It either still runs in the repository, or left
+/// them too.
+fn remove_partial_packs(
+    computer: &Computer<'_>,
+    common: &Path,
+    packs: &Path,
+    before: &HashSet<OsString>,
+) -> io::Result<()> {
+    let parent = Root::open(packs)?;
+    let uid = crate::daemon::current_uid();
+    let partial = partial_packs(packs)?
+        .into_iter()
+        .filter(|name| !before.contains(name))
+        .filter_map(|name| {
+            let path = packs.join(name);
+            let metadata = fs::symlink_metadata(&path).ok()?;
+            (metadata.is_file() && metadata.nlink() == 1 && metadata.uid() == uid).then(|| {
+                Candidate {
+                    path,
+                    revision: FileRevision::from_metadata(&metadata),
+                    identity: (metadata.dev(), metadata.ino()),
+                    maintenance: false,
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    if partial.is_empty() {
+        return Ok(());
+    }
+    if let Some(pid) = holder(computer.processes, common, &partial)? {
+        return Err(io::Error::other(format!("process {pid} may be writing it")));
+    }
+    for file in partial {
+        let Some(name) = file.path.file_name() else {
+            continue;
+        };
+        let named =
+            fs_safety::metadata_beneath(&parent, Path::new(name)).map_err(io::Error::other)?;
+        if FileRevision::from_metadata(&named) != file.revision || !parent.is_current() {
+            return Err(io::Error::other("it changed while it was looked at"));
+        }
+        fs_safety::unlink_within(&parent, name).map_err(io::Error::other)?;
+        tracing::info!(path = %file.path.display(), "deleted what an unfinished Git repack wrote");
+    }
+    Ok(())
+}
+
+/// Writes every object of `common` into one new pack, unreachable ones included,
+/// so that Git takes them all for just written.
+fn repack(common: &Path, cancellation: &CancellationToken) -> io::Result<()> {
     let mut command = CommandSpec::new("git")
         .args([OsStr::new("-C"), common.as_os_str()])
         .args([
@@ -504,59 +719,6 @@ fn pack_without_pruning(common: &Path, cancellation: &CancellationToken) -> io::
             stderr.trim()
         )))
     }
-}
-
-/// Whether `common/objects` holds at least `threshold` loose objects.
-///
-/// Walks the two-hex-digit fanout directories (`00`..`ff`) and stops as soon
-/// as `threshold` is reached, so even a repository with hundreds of thousands
-/// of loose objects reads at most a few directories.
-fn has_large_loose_object_backlog(common: &Path, threshold: usize) -> bool {
-    if threshold == 0 {
-        return true;
-    }
-    let objects = common.join("objects");
-    if !fs::symlink_metadata(&objects).is_ok_and(|metadata| metadata.is_dir()) {
-        return false;
-    }
-    let mut count = 0usize;
-    for bucket in 0u8..=u8::MAX {
-        let dir = objects.join(format!("{bucket:02x}"));
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
-                continue;
-            }
-            let name = entry.file_name();
-            let bytes = name.as_encoded_bytes();
-            // SHA-1 loose objects have 38-char names; SHA-256 have 62-char names.
-            if matches!(bytes.len(), 38 | 62) && bytes.iter().all(u8::is_ascii_hexdigit) {
-                count += 1;
-                if count >= threshold {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Whether `common` holds at least `threshold` packs that Git counts, which
-/// leaves out those marked to be kept.
-fn has_many_packs(common: &Path, threshold: usize) -> bool {
-    let Ok(entries) = fs::read_dir(common.join("objects/pack")) else {
-        return false;
-    };
-    entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension() == Some(OsStr::new("pack")))
-        .filter(|path| !path.with_extension("keep").exists())
-        .take(threshold)
-        .count()
-        >= threshold
 }
 
 impl Computer<'_> {

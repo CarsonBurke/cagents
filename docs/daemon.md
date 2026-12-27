@@ -1183,12 +1183,15 @@ with "File exists", or skips automatic maintenance for good. On Linux, the
 daemon removes such a lock when it first reads a project, if the lock was made
 before the computer last started, is on a local disk, no running process may
 hold it, and it is still the same file right before removal; if a process may
-hold it, the daemon looks again later. The daemon's log names each one. When an
-empty `.git/objects/maintenance.lock` is dead and the repository has a large
-backlog of loose objects or many packs, the daemon first packs loose objects without pruning
-unreachable commits (`git repack -a -d -l -k`) in the background before removing
-the lock. Git's maintenance then keeps commits held only by a lost branch for at
-least two more weeks instead of deleting them at once. If other computers use
+hold it, the daemon looks again later. The daemon's log names each one. Before it
+removes an empty `.git/objects/maintenance.lock`, the daemon packs the whole
+repository in the background without pruning unreachable commits
+(`git repack -a -d -l -k`). Git's maintenance then keeps commits held only by a
+lost branch for at least two more weeks instead of deleting them at once. That
+writes a second copy of the repository's objects for a while: where the disk
+hasn't the room for it and 1 GiB more, the lock stays and the log says why. A
+repack that fails or is cut short leaves the lock too, and the daemon deletes
+what it had written unless another process may be using it. The daemon tries again when it next starts. If other computers use
 the repository over the network, one of them may still hold a lock that the
 daemon removes. The file that was being written keeps its last whole contents.
 cagents leaves any other lock alone; when Git fails on a lock that is hours old,
