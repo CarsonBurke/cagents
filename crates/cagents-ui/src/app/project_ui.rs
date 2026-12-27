@@ -3655,8 +3655,9 @@ impl Cagents {
     }
 
     /// [`Self::worktree_deletion_costs`], beneath a list that says of each
-    /// worktree what its review found. The totals add to that only once the
-    /// list, of `listed` rows, is too long to show whole.
+    /// worktree what its review found and whether its terminals close. The
+    /// totals add to that only once the list, of `listed` rows, is too long to
+    /// show whole.
     pub(super) fn listed_worktree_deletion_rows(
         &self,
         worktrees: &[(WorktreeId, &Path)],
@@ -3667,6 +3668,7 @@ impl Cagents {
             && listed <= LISTED_WHOLE
         {
             costs.reviewed = Default::default();
+            costs.closed = None;
         }
         Self::cost_rows(costs)
     }
@@ -3691,11 +3693,46 @@ impl Cagents {
     /// Delete: nothing would be lost that whoever asked may not know of. So it
     /// may until every review is in: Delete pressed before that goes ahead only
     /// if there is nothing to show.
-    pub(super) fn worktree_deletion_expected(&self, worktrees: &[(WorktreeId, &Path)]) -> bool {
+    fn worktree_deletion_expected(&self, worktrees: &[(WorktreeId, &Path)]) -> bool {
         !self.worktree_deletion_refused(worktrees.iter().map(|(id, _)| *id))
             && self
                 .worktree_deletion_costs(worktrees, worktree_deletion::Telling::Listed)
                 .is_none_or(|costs| costs.reviewed.lost.is_empty() && costs.lost.is_empty())
+    }
+
+    /// [`Self::worktree_deletion_expected`] of worktrees selected to go
+    /// together. The question about one names the terminals it closes right
+    /// above Delete. Those of a group can be on a row nobody has read, so
+    /// they take the keyboard to Cancel, also before the reviews are in.
+    pub(super) fn group_deletion_expected(&self, worktrees: &[(WorktreeId, &Path)]) -> bool {
+        self.worktree_deletion_expected(worktrees) && self.closing_terminals(worktrees).is_empty()
+    }
+
+    /// Those of `worktrees` whose deletion closes a terminal, as far as this
+    /// window and the reviews that are in know.
+    pub(super) fn closing_terminals(
+        &self,
+        worktrees: &[(WorktreeId, &Path)],
+    ) -> HashSet<WorktreeId> {
+        use crate::worktree_deletion::SessionKind;
+        let at: HashMap<&Path, WorktreeId> =
+            worktrees.iter().map(|(id, path)| (*path, *id)).collect();
+        let shown = self
+            .durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open() && matches!(card.kind, CardKind::Terminal(_)))
+            .filter_map(card_directory)
+            .flat_map(Path::ancestors)
+            .filter_map(|directory| at.get(directory).copied());
+        let reviewed = worktrees.iter().map(|(id, _)| *id).filter(|id| {
+            (self.project_ui.deletion_checks.answer(*id))
+                .and_then(Answer::review)
+                .is_some_and(|review| {
+                    (review.sessions.iter()).any(|session| session.kind == SessionKind::Terminal)
+                })
+        });
+        shown.chain(reviewed).collect()
     }
 
     /// Whether a review of `worktrees` is still on its way.
@@ -3792,6 +3829,17 @@ impl Cagents {
             })
     }
 
+    /// What closes with the worktree at `path`, as the question about it alone
+    /// says it: only where a terminal does. `None` until its review is in, or
+    /// while that keeps it.
+    fn group_member_closes(&self, worktree: WorktreeId, path: &Path) -> Option<String> {
+        let answer = self.project_ui.deletion_checks.answer(worktree)?;
+        answer.consent(false)?;
+        let review = answer.review();
+        let sessions = self.deletion_sessions(&[path], review.as_slice(), "this worktree");
+        sessions.closed.filter(|_| sessions.terminals)
+    }
+
     /// What deleting `worktree` saves and loses, for its place in a group's
     /// list. One that can't go with the group still says why it can't.
     fn group_member_consequences(&self, worktree: WorktreeId) -> worktree_deletion::Consequences {
@@ -3810,13 +3858,13 @@ impl Cagents {
     }
 
     /// A worktree in a group's list: `name`, then why it can't go with the
-    /// others, or `detail`, and what deleting it saves and loses.
+    /// others, or `detail`, and what deleting it saves, loses and closes.
     pub(super) fn group_member_view<'a>(
         &self,
         name: &'a str,
         detail: &'a str,
         blocker: Option<String>,
-        worktree: Option<WorktreeId>,
+        worktree: Option<(WorktreeId, &Path)>,
     ) -> Element<'a, Message> {
         let warning = |text: String| -> Element<'a, Message> {
             widget::text::caption(text)
@@ -3826,14 +3874,17 @@ impl Cagents {
                 .into()
         };
         let said = worktree
-            .map(|worktree| self.group_member_consequences(worktree))
+            .map(|(worktree, _)| self.group_member_consequences(worktree))
             .unwrap_or_default();
+        let closes = worktree
+            .filter(|_| blocker.is_none())
+            .and_then(|(worktree, path)| self.group_member_closes(worktree, path));
         let mut rows = vec![super::notice_body(name)];
         rows.push(match blocker {
             Some(blocker) => warning(blocker),
             None => super::notice_detail(detail),
         });
-        rows.extend(said.lost.into_iter().map(warning));
+        rows.extend(said.lost.into_iter().chain(closes).map(warning));
         rows.extend(said.kept.into_iter().map(super::notice_detail));
         widget::column::with_children(rows).into()
     }

@@ -161,7 +161,8 @@ impl Cagents {
     }
 
     /// Where the open dismissal question takes the keyboard: its action, or
-    /// Cancel while a worktree to delete can't go or would lose something.
+    /// Cancel while a worktree to delete can't go, or would lose something or
+    /// close a terminal.
     pub(super) fn candidates_dismissal_focus(&self) -> Option<widget::Id> {
         let dialog = match self.candidates_selection_ui.dialog.as_ref()? {
             Dialog::Dismissal(dialog) => dialog,
@@ -169,7 +170,7 @@ impl Cagents {
         };
         let ready = !dialog.delete_worktrees
             || self.dismissal_blockers(dialog).is_empty()
-                && self.worktree_deletion_expected(
+                && self.group_deletion_expected(
                     &self
                         .going(dialog)
                         .map(|(_, worktree, path)| (worktree, path))
@@ -409,8 +410,8 @@ impl Cagents {
                         .worktree
                         .as_ref()
                         .filter(|_| dialog.delete_worktrees)
-                        .map(|(_, worktree, _)| *worktree);
-                    let blocker = worktree.and_then(|worktree| {
+                        .map(|(_, worktree, path)| (*worktree, path.as_path()));
+                    let blocker = worktree.and_then(|(worktree, _)| {
                         blockers.get(&worktree).cloned().or_else(|| {
                             let reason = self.worktree_kept(worktree)?;
                             Some(format!("Its worktree stays. {reason}"))

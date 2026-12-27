@@ -183,12 +183,13 @@ impl Cagents {
     }
 
     /// Where the question takes the keyboard: Delete, or Cancel where that
-    /// would delete nothing, or lose something the person may not know of.
+    /// would delete nothing, or lose or close something the person may not
+    /// know of.
     pub(super) fn candidates_deletion_focus(&self, deletion: &Deletion) -> widget::Id {
         let fates = self.deletion_fates(deletion);
         let going = deletion.going(&fates);
         dialog_ui::Question::DeleteSelectedWorktrees.initial_focus_if(
-            !going.is_empty() && self.worktree_deletion_expected(&going),
+            !going.is_empty() && self.group_deletion_expected(&going),
             close_focus_id(),
             focus_id(),
         )
@@ -270,9 +271,11 @@ impl Cagents {
             count => format!("Delete {}?", worktrees(count)),
         };
         let mut rows: Vec<Element<'a, Message>> = vec![design::title(title).into()];
+        let closing = self.closing_terminals(&going);
         let lines = lines(fates, checking > 0, |member| {
-            (members[member].worktree.as_ref())
-                .is_some_and(|(_, worktree, _)| self.project_ui.deletion_loses(*worktree))
+            (members[member].worktree.as_ref()).is_some_and(|(_, worktree, _)| {
+                self.project_ui.deletion_loses(*worktree) || closing.contains(worktree)
+            })
         });
         // There can be hundreds, so only those in view are built.
         let keys = lines
@@ -291,7 +294,8 @@ impl Cagents {
             }
             Line::Goes(member) => {
                 let member = &members[*member];
-                let worktree = member.worktree.as_ref().map(|(_, worktree, _)| *worktree);
+                let worktree = (member.worktree.as_ref())
+                    .map(|(_, worktree, path)| (*worktree, path.as_path()));
                 self.group_member_view(&member.title, &member.detail, None, worktree)
             }
             Line::Stays(member, why) => {

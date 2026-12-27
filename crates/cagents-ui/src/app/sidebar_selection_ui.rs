@@ -617,7 +617,19 @@ pub(in crate::app) mod tests {
             );
             assert_eq!(app.sidebar_selection_focus(), blocked.then(close_focus_id));
         }
-        for lost in [false, true] {
+        use crate::worktree_deletion::SessionKind;
+        let clean = worktree_deletion::Answer::clean;
+        for (answer, focus) in [
+            (clean(), focus_id()),
+            (
+                project_ui::tests::losing_a_nested_repository(),
+                close_focus_id(),
+            ),
+            (
+                project_ui::tests::hosting(SessionKind::Terminal),
+                close_focus_id(),
+            ),
+        ] {
             let (mut app, _directory) = select_worktrees();
             app.settings.set_asks(skip, false);
             drop(app.begin_sidebar_group_delete());
@@ -632,20 +644,9 @@ pub(in crate::app) mod tests {
             let [.., first, second] = ids.as_slice() else {
                 panic!("two linked worktrees")
             };
-            let clean = worktree_deletion::Answer::clean;
             app.project_ui.answer_deletion_check(*first, clean());
-            app.project_ui.answer_deletion_check(
-                *second,
-                if lost {
-                    project_ui::tests::losing_a_nested_repository()
-                } else {
-                    clean()
-                },
-            );
-            assert_eq!(
-                app.sidebar_selection_focus(),
-                Some(if lost { close_focus_id() } else { focus_id() })
-            );
+            app.project_ui.answer_deletion_check(*second, answer);
+            assert_eq!(app.sidebar_selection_focus(), Some(focus));
         }
     }
 
@@ -1526,8 +1527,8 @@ impl Cagents {
 
     /// Where the open group question takes the keyboard: its deletion, or
     /// Cancel while something blocks that, changed under the last answer, or
-    /// would lose uncommitted work. Blockers clear in the background, so they
-    /// are read afresh, as the dialog reads them.
+    /// would lose uncommitted work or close a terminal. Blockers clear in the
+    /// background, so they are read afresh, as the dialog reads them.
     pub(super) fn sidebar_selection_focus(&self) -> Option<widget::Id> {
         let dialog = self.sidebar_selection_ui.dialog.as_ref()?;
         let ready = dialog.error.is_none()
@@ -1535,7 +1536,7 @@ impl Cagents {
                 self.selected_row_target(target.row)
                     .is_ok_and(|current| current.blocker.is_none())
             })
-            && self.worktree_deletion_expected(
+            && self.group_deletion_expected(
                 &dialog
                     .worktrees()
                     .map(|(_, worktree, path)| (worktree, path))
@@ -1889,7 +1890,9 @@ impl Cagents {
                 .zip(blockers.iter().cloned())
                 .map(|(target, blocker)| {
                     let worktree = match target.row {
-                        SelectionRow::Worktree(_, worktree) => Some(worktree),
+                        SelectionRow::Worktree(_, worktree) => {
+                            Some((worktree, target.directory.as_path()))
+                        }
                         _ => None,
                     };
                     self.group_member_view(&target.label, &target.detail, blocker, worktree)
