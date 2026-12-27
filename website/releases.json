@@ -2,11 +2,11 @@
   {
     "tag": "v0.2.22",
     "date": "2026-12-27",
-    "headline": "A calmer window: rows end in one mark that says how an agent stands, long names fade instead of being cut, and a diff's controls fit on one line.",
+    "headline": "A calmer window: closed tabs stay closed, rows end in one mark that says how an agent stands, long names fade instead of being cut, and a diff's controls fit on one line.",
     "new": [
-      "The inspector's button stays in sight and opens or closes it in every pane at once, or in one pane if you prefer that in Settings. The inspector now lists commands an agent left running, which you can stop one by one in Claude Code and Codex, and has the actions for the pane's folder.",
+      "The inspector's button stays in sight and works on every pane, or on one if you choose so in Settings. The inspector also lists commands left running, which Claude Code and Codex can stop singly.",
       "The account picker says how long until each account's weekly limit resets, and each agent in the status bar opens its own accounts.",
-      "Every automation run shows in its channel while it works, and reading it leaves it with the automation. Claude Code can now answer permission prompts for you too, and Run now has it answer those already waiting.",
+      "Every automation run shows in its channel, and reading it leaves it with the automation. Claude Code can now answer permission prompts for you too; Run now has it answer those already waiting.",
       "Choose in Settings to get nightly versions, before everyone is offered them.",
       "From your phone, put finished work in the queue for your steward automation."
     ],
