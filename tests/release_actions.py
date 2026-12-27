@@ -905,13 +905,20 @@ class ReleaseActions(unittest.TestCase):
         sha = self.release_commit("0.2.22", "security", "actions")
         self.git("push", "-q", "origin", "main")
         self.assertEqual(self.run_actions("require-desktop-source", sha, "0.2.22").returncode, 0)
-        for message, accepted in (("v0.2.22", False), ("Notes-since: main", False), ("Notes-since: v0.2.21", True),
-                                  ("Notes-since: none", True)):
+        for message, reason in (("v0.2.22", "the tag v0.2.22 doesn't say which release its notes start after"),
+                                ("Notes-since: main", "cannot start after 'main'"),
+                                ("Notes-since: v0.2.23", "cannot start after 'v0.2.23'"),
+                                ("Notes-since: v0.2.22", "cannot start after 'v0.2.22'"),
+                                ("Notes-since: v0.2.20", "v0.2.20, which is not among the tags here"),
+                                ("Notes-since: v0.2.21\nNotes-since: none", "names more than one release"),
+                                ("Notes-since: v0.2.21", None), ("Notes-since: none", None)):
             with self.subTest(message):
                 self.git("tag", "-f", "-a", "v0.2.22", "-m", message)
                 result = self.run_actions("admit", "v0.2.22")
-                self.assertEqual(result.returncode, 0 if accepted else 1, result.stderr)
-                self.assertEqual("v0.2.22 doesn't say which release its notes start after" in result.stderr, not accepted)
+                self.assertEqual(result.returncode, 1 if reason else 0, result.stderr)
+                self.assertIn(reason or "", result.stderr)
+                self.assertEqual("the notes of v0.2.22 could not be written" in result.stderr, bool(reason))
+                self.assertEqual(self.outputs().get("sign"), None if reason else "true")
 
     def test_every_published_release_of_the_generation_must_trust_the_actions_key(self):
         # 0.2.5 adds the Actions key partway through generation 2; builds of

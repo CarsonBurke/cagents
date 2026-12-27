@@ -587,7 +587,8 @@ vX.Y.Z` (or `none` for a first release). A pushed tag cannot change, so all that
 write the notes later agree, however many releases are offered or taken back in
 between. A nightly offered to everybody after the tag was made stays in the notes.
 A bundle qualified before its commit is tagged has notes since the tag before it;
-the release writes them again.
+the release writes them again. Tags before 0.2.22 name no release, and their
+notes start at the tag before too, as they did.
 
 The summaries of the releases they pass over follow the release's own, newest
 first, each under "From vX.Y.Z", from the same `website/releases.json`. They may

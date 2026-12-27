@@ -384,8 +384,8 @@ admit() {
     # What the notes start after is decided when the tag is made, so that every
     # attempt of every job writes the same. Without it, none could.
     if ! version_after 0.2.22 "$version"; then
-        repository_git cat-file tag "refs/tags/$tag" 2>/dev/null | grep -qE '^Notes-since: (none|v[0-9.]+)$' \
-            || fail "$tag doesn't say which release its notes start after; make it with scripts/release ship or cut"
+        "$ROOT_DIR/scripts/release-metadata" notes-since --repository "$ROOT_DIR" --version "$version" --to "$sha" >/dev/null \
+            || fail "the notes of $tag could not be written (above); make the tag with scripts/release ship or cut"
     fi
     notice "Admitted $tag ($sha) for signing in Actions."
     output sign=true

@@ -41,8 +41,9 @@ while (($#)); do
                 'Build and verify Linux releases locally in rootless Ubuntu 22.04.' \
                 'REF defaults to v<Cargo.toml version>; only committed source is exported.' \
                 'DIR defaults to CAGENTS_DIST_DIR or dist and must be empty.' \
-                'FILE holds the release notes in Markdown; by default they are the features,' \
-                'fixes and speedups committed since the previous release tag.' \
+                'FILE holds the release notes in Markdown; by default they are what changed since' \
+                'the release that the tag names, or since the previous tag for a source without one' \
+                'and for tags before 0.2.22. A later tag that names none needs FILE.' \
                 '--timings retains one Cargo unit report per product and variant in the private build cache;' \
                 '--timings-dir TIMINGS_DIR writes those reports outside --output and the cache.' \
                 'DIR also receives release-metadata.json, which must be signed before publishing.' \
@@ -147,6 +148,10 @@ if [[ -n $NOTES ]]; then
     NOTES=$(realpath -- "$NOTES")
 elif [[ -z $BUILD_SHARD && $(git -C "$ROOT_DIR" rev-parse --is-shallow-repository) != false ]]; then
     fail 'automatic release notes need full history; fetch it or pass --notes FILE'
+elif [[ -z $BUILD_SHARD ]]; then
+    # Written before the build, which would be in vain without them.
+    AUTOMATIC_NOTES=$("$ROOT_DIR/scripts/release-metadata" notes --repository "$ROOT_DIR" --version "$version" \
+        --to "$SOURCE_COMMIT") || fail "cannot write the release notes of $version (above); pass --notes FILE"
 fi
 for file in scripts/package-linux.sh scripts/package-ceditor-linux.sh install.sh; do
     git -C "$ROOT_DIR" cat-file -e "$SOURCE_COMMIT:$file" || fail "missing source file: $file"
@@ -478,8 +483,7 @@ printf '%s: artifact smoke completed in %ss\n' "$PROGRAM" "$((SECONDS - stage_st
 # installed cagents trusts the release through one signature.
 if [[ -z $NOTES ]]; then
     NOTES=$WORK/notes.md
-    "$ROOT_DIR/scripts/release-metadata" notes --repository "$ROOT_DIR" --version "$VERSION" \
-        --to "$SOURCE_COMMIT" > "$NOTES"
+    printf '%s' "${AUTOMATIC_NOTES:+$AUTOMATIC_NOTES$'\n'}" > "$NOTES"
 fi
 "$ROOT_DIR/scripts/release-metadata" write --dir "$WORK/dist" --version "$VERSION" \
     --source-commit "$SOURCE_COMMIT" --protocol "$PROTOCOL" --notes "$NOTES" >/dev/null \

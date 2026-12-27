@@ -31,10 +31,14 @@ the next generation (see docs/releasing.md#trust-generations).
         docs/releasing.md#release-notes), and lead with the curated summaries
         of vV and of the releases in between from REF's own
         website/releases.json. --since names that release, or "none", before
-        the tag is made. A REF without either is not released yet, and its
-        notes, which its release writes anew, start at the tag before.
+        the tag is made. They start at the tag before for a REF that is not
+        released yet, whose release writes them anew, and for a tag from
+        before 0.2.22; a later one that names no release is refused.
         --tags-from-stdin reads `git ls-remote --refs` output instead of
         local tags.
+  notes-since --repository PATH --version V --to REF
+        print the release that the notes of vV start after as `notes` chooses
+        it, or "none", and refuse what it refuses
   summary --releases FILE --version V [--repository PATH]
         print the curated summary of vV from FILE (website/releases.json), as
         the website's release notes show it, in Markdown, and after it those of
@@ -616,6 +620,11 @@ SUMMARIES_LIMIT = NOTES_LIMIT // 2
 # after, or "none". A release can be offered to everybody, or stop being, at any
 # time; a pushed tag never changes. So all that write or read the notes agree.
 NOTES_SINCE = re.compile(r"^Notes-since: (.*)$", re.MULTILINE)
+# The first version whose tag has that line. The notes of the ones before it
+# started at the tag before theirs.
+NOTES_SINCE_FROM = (0, 2, 22)
+# What the summaries in notes start with when the release has none of its own.
+SUMMARY_FROM_RELEASE = re.compile(rf"\n{SUMMARY_FROM}v\d+\.\d+\.\d+( and before)?\n")
 
 
 def abandon(repository: Path, version: str, following: str, reason: str) -> None:
@@ -692,8 +701,8 @@ def notes_start(repository: Path, version: str, end: str, since: str | None,
     refs = advertised_tags
     if refs is None:
         refs = git(repository, "for-each-ref", "--format=%(objectname)%09%(refname)", "refs/tags/v*")
-    if since is None and tags_commit(repository, version, end):
-        raise Refused(f"the tag v{version} doesn't say which release its notes start after; name it with --since")
+    if since is None and current >= NOTES_SINCE_FROM and tags_commit(repository, version, end):
+        raise Refused(f"the tag v{version} doesn't say which release its notes start after")
     prefix = "refs/tags/v"
     found = None
     for line in refs.splitlines():
@@ -829,13 +838,12 @@ def notes(repository: Path, start: str | None, end: str, version: str | None = N
 
 def commit_notes(text: str, version: str) -> str:
     """NOTES without the curated summaries they may lead with: the changes of
-    vVERSION alone, for a release body that leads with main's own summaries."""
+    vVERSION alone, for a release body that leads with main's own summaries.
+    Notes somebody wrote by hand are kept whole, whatever their headings."""
     # No summary or change can hold the heading: each is one line of its own.
-    lead, heading, rest = f"\n{text}".partition(f"\n{EVERY_CHANGE}\n\n")
-    if heading:
-        return rest
-    # Summaries without a change after them have no heading.
-    return "" if lead.startswith(f"\n{SUMMARY_FROM}") or website_link(version) in lead else text
+    # Summaries without a change after them have none.
+    lead, _, rest = f"\n{text}".partition(f"\n{EVERY_CHANGE}\n\n")
+    return rest if website_link(version) in lead or SUMMARY_FROM_RELEASE.match(lead) else text
 
 
 # The website's curated release summaries, as website/lib/releases.js
@@ -1087,6 +1095,10 @@ def main() -> int:
     notes_parser.add_argument("--since")
     notes_parser.add_argument("--tags-from-stdin", action="store_true")
     notes_parser.add_argument("--to", required=True)
+    since_parser = commands.add_parser("notes-since")
+    since_parser.add_argument("--repository", type=Path, required=True)
+    since_parser.add_argument("--version", required=True)
+    since_parser.add_argument("--to", required=True)
     summary_parser = commands.add_parser("summary")
     summary_parser.add_argument("--releases", type=Path, required=True)
     summary_parser.add_argument("--version", required=True)
@@ -1137,6 +1149,9 @@ def main() -> int:
                 since, start = notes_start(arguments.repository, arguments.version, arguments.to,
                                            arguments.since, advertised) or (None, None)
             sys.stdout.write(notes(arguments.repository, start, arguments.to, arguments.version, since))
+        elif arguments.command == "notes-since":
+            start = notes_start(arguments.repository, arguments.version, arguments.to, None, None)
+            print(start[0] if start else "none")
         elif arguments.command == "summary":
             sys.stdout.write(summary(arguments.releases, arguments.version, arguments.repository))
         elif arguments.command == "abandon":

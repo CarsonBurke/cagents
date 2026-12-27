@@ -656,6 +656,10 @@ class ReleaseMetadata(unittest.TestCase):
         # Without a summary of its own, or a change, they still come apart.
         self.assertEqual(metadata.commit_notes(preview[preview.index("## From v1.0.2"):], "1.0.3"), every)
         self.assertEqual(metadata.commit_notes(summaries[summaries.index("## From v1.0.2"):], "1.0.3"), "")
+        # What somebody wrote themselves is kept, though it has the same heading.
+        for opening in ("Read this first.\n", "## From us\n\nThanks.\n"):
+            self.assertEqual(metadata.commit_notes(f"{opening}\n## Every change\n\n{every}", "1.0.3"),
+                             f"{opening}\n## Every change\n\n{every}")
         # A nightly offered to everybody before the tag is made is the start.
         newer = self.notes_of(repository, "--since", "v1.0.2").stdout
         self.assertNotIn("Search chats", newer)
@@ -688,6 +692,19 @@ class ReleaseMetadata(unittest.TestCase):
         # What is told where they start doesn't need the tag.
         git("tag", "-f", "v1.0.3")
         self.assertIn("## From v1.0.2", self.notes_of(repository, "--since", "v1.0.0").stdout)
+
+    def test_a_tag_from_before_0_2_22_has_notes_since_the_tag_before_it(self):
+        repository, git = self.repository()
+        for version in ("0.2.2", "0.2.3", "0.2.21", "0.2.22"):
+            git("commit", "-q", "--allow-empty", "-m", f"feat: what {version} brings")
+            git("tag", "-a", f"v{version}", "-m", f"v{version}")
+        for version, before in (("0.2.3", "0.2.2"), ("0.2.21", "0.2.3")):
+            with self.subTest(version):
+                options = ("--repository", str(repository), "--to", f"v{version}", "--version", version)
+                self.assertEqual(run("notes", *options).stdout, f"### New\n- What {version} brings\n")
+                self.assertEqual(run("notes-since", *options).stdout, f"v{before}\n")
+        refused = self.notes_of(repository, version="0.2.22", check=False)
+        self.assertIn("the tag v0.2.22 doesn't say which release its notes start after", refused.stderr)
 
     def test_the_summaries_of_many_nightlies_leave_room_for_the_changes(self):
         entries = [{"tag": f"v1.0.{number}", "date": "2026-01-02", "headline": f"Headline {number}.",
