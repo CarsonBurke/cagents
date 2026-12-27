@@ -2540,7 +2540,10 @@ fn open_name(item: &Item, holds: Holds) -> String {
         Leading::Branch => "Branch".to_owned(),
     };
     let agents = agents_state(item)
-        .map(|state| format!(", an agent is {}", state.in_sentence()))
+        .map(|state| match state {
+            crate::sidebar::AttentionState::Failed => ", an agent failed".to_owned(),
+            state => format!(", an agent is {}", state.in_sentence()),
+        })
         .unwrap_or_default();
     format!(
         "Open {}, {glyph}{agents}, {}",

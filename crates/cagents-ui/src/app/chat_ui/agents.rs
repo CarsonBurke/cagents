@@ -5,13 +5,12 @@
 //!
 //! The section groups what asks something of the reader first, then what is
 //! still at work, then what finished, each newest first. Every row is one
-//! line on the inspector's list grid: the state's glyph, which alone says
-//! the state (#7624), the subagent's name, and its model in faint text where
-//! it is not the conversation's own. Beside agents started through cagents,
+//! line on the inspector's list grid: the subagent's name, its model in faint
+//! text where it is not the conversation's own, and at the end its state's
+//! glyph, unless it finished well. Beside agents started through cagents,
 //! which can be any provider's, each name follows its provider's mark. Its
-//! tooltip says the rest. Finished
-//! subagents fold behind one "N finished" row once there are more than a
-//! few, so live work stays on top.
+//! tooltip says the rest. Finished subagents fold behind one "N finished" row
+//! once there are more than a few, so live work stays on top.
 use super::*;
 use crate::agent_execution::children::Child;
 use view::CHILD_LABEL_CHARS;
@@ -134,6 +133,18 @@ fn state_mark<'a>(state: Icon) -> Option<Element<'a, Message>> {
             .center_x(Length::Fixed(design::list::ICON))
             .into()
     })
+}
+
+/// The chevron of a row that shows or hides others, under the states that
+/// end theirs.
+fn end_chevron<'a>(icon: Icon) -> Element<'a, Message> {
+    widget::container(crate::ui_controls::passive_icon(
+        icon,
+        design::COMPACT_ICON_SIZE,
+    ))
+    .center_x(Length::Fixed(design::list::ICON))
+    .center_y(Length::Fill)
+    .into()
 }
 
 /// An agent's `name` in its row, followed by the `model` to tell, if any.
@@ -1044,18 +1055,23 @@ impl Runtime {
     }
 
     /// An agent's row: `label` after its `provider`'s mark, where the rows
-    /// show them, ended by how it stands, as a sidebar row is.
+    /// show them, which `tip` explains as it does the name, ended by how it
+    /// stands, as a sidebar row is.
     fn list_row<'a>(
         &self,
         provider: Provider,
+        tip: String,
         label: Element<'a, Message>,
         state: Icon,
     ) -> crate::ui_controls::ListRow<'a, Message> {
         let mut row = crate::ui_controls::list_row(None, "").label(label).dense();
         if self.marks_providers() {
-            row = row.icon_element(crate::ui_controls::passive_icon(
-                crate::ui_controls::provider_icon(provider),
-                design::ROW_ICON_SIZE,
+            row = row.icon_element(crate::interaction::tooltip(
+                crate::ui_controls::passive_icon(
+                    crate::ui_controls::provider_icon(provider),
+                    design::LEADING_ICON_SIZE,
+                ),
+                tip,
             ));
         }
         match state_mark(state) {
@@ -1083,7 +1099,12 @@ impl Runtime {
         let label = with_model(name, model.as_deref());
         let provider = self.session.launch.provider;
         let mut row = self
-            .list_row(provider, label, child_icon(child, provider))
+            .list_row(
+                provider,
+                description.clone(),
+                label,
+                child_icon(child, provider),
+            )
             .name(description)
             .id(card_control_id(target.card, &row_control(&child.id)))
             .selected(selected == Some(child.id.as_str()))
@@ -1220,14 +1241,14 @@ impl Runtime {
             tip.push_str("\nOpens its ");
             tip.push_str(shown);
         }
-        let name = crate::ui_controls::fade_text(label)
-            .limit(CHILD_LABEL_CHARS)
-            .into();
-        let name = crate::interaction::tooltip(name, tip);
+        let name = crate::interaction::tooltip(
+            crate::ui_controls::fade_text(label).limit(CHILD_LABEL_CHARS),
+            tip.clone(),
+        );
         let label = with_model(name, model.as_deref());
         let region = crate::ui_controls::hover_reveal::Region::new();
-        let mut row = self
-            .list_row(child.provider, label, started_agent_icon(child))
+        let row = self
+            .list_row(child.provider, tip, label, started_agent_icon(child))
             .name(if opens {
                 format!("{description}, opens its {shown}")
             } else {
@@ -1239,7 +1260,7 @@ impl Runtime {
             return row.into();
         }
         // Where a press leads takes the place of how it stands.
-        row = row.hover_actions(
+        let row = row.hover_actions(
             widget::container(crate::ui_controls::passive_icon(
                 Icon::Open.handle(),
                 design::COMPACT_ICON_SIZE,
@@ -1278,10 +1299,7 @@ impl Runtime {
             (
                 key(b"more\0", if folded { "finished" } else { "" }),
                 crate::ui_controls::list_row(None, format!("Show {next} more"))
-                    .icon_element(crate::ui_controls::passive_icon(
-                        Icon::ChevronDown,
-                        design::COMPACT_ICON_SIZE,
-                    ))
+                    .trailing(end_chevron(Icon::ChevronDown))
                     .name(format!(
                         "Show {next} more {}, of {hidden} not listed",
                         self.agents_noun(next),
@@ -1308,18 +1326,11 @@ impl Runtime {
             children.push((
                 key(b"fold\0", ""),
                 crate::ui_controls::list_row(None, format!("{count} finished"))
-                    .trailing(
-                        widget::container(crate::ui_controls::passive_icon(
-                            if shown {
-                                Icon::ChevronDown
-                            } else {
-                                Icon::ChevronRight
-                            },
-                            design::COMPACT_ICON_SIZE,
-                        ))
-                        .center_x(Length::Fixed(design::list::ICON))
-                        .center_y(Length::Fill),
-                    )
+                    .trailing(end_chevron(if shown {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    }))
                     .name(format!(
                         "{count} finished {}, {}",
                         self.agents_noun(count),
