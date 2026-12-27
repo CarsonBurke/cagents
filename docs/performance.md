@@ -1337,6 +1337,39 @@ against `9b8523e9a` (after), when every worktree was still polled:
 | Git CPU, % of one core | 7.22 | 1.71 |
 | Daemon CPU, % of one core | 1.83 | 0.45 |
 
+### When the default branch moves
+
+Every branch and detached checkout is compared with the default branch, so all
+of them are compared again when it moves. One `git for-each-ref` counted the
+branches. Each detached checkout, which no ref names, took a `git rev-list`,
+and each merged pull request whose head was never fetched took a
+`git merge-base --is-ancestor`, to learn whether the default branch holds the
+local commit.
+
+The last question needs no command: a commit that adds nothing to the default
+branch is one it holds, and the counts already say so. The commits of branches
+and detached checkouts are now counted together in three commands: which of
+them are here, what they all share, and one listing of the commits beyond
+that. A read takes up to 2,048 commits. When one fails, such as for commits
+more than about 200,000 apart, Git answers for each of its commits alone.
+
+Git is given commits, never ref names. `git for-each-ref` looks a ref up again
+to compute `%(ahead-behind)`, so beside a branch that has just moved it can
+print the counts of one commit and the ID of another, and unlanded work could
+pass for landed.
+
+Processes and CPU per move of the default branch, replayed with read-only
+commands against two busy projects (Git 2.56.1):
+
+| | Before | After |
+| --- | --- | --- |
+| 445 worktrees, 38 detached, 162 missing merged heads | 201, about 15 s | 3, 0.4 s |
+| 1,032 worktrees, 302 detached, no missing merged heads | 303, 3.6 s | 3, 0.07 s |
+
+An installed 0.2.21 daemon started the same 162 `git merge-base`, for 9.3 s of
+CPU, and 39 `git rev-list`, for 1.7 s, within 12 s of one such move in the
+first project.
+
 ### Watch planning
 
 A watch plan needs each worktree's Git directories and the paths its index
