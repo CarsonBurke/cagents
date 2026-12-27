@@ -23,6 +23,21 @@ fn place_name(path: &Path) -> String {
     )
 }
 
+/// A conversation as a refusal names it, by where it runs and by its name if
+/// that can be read. What isn't known never keeps the refusal itself back.
+fn conversation_label(registry: Option<&Registry>, session: &crate::chat::Session) -> String {
+    let place = place_name(&session.launch.recipe.working_directory);
+    let name = registry
+        .and_then(|registry| registry.saved_names(session.id).ok())
+        .and_then(|saved| saved.name(None))
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty());
+    match name {
+        Some(name) => format!("“{name}” in {place}"),
+        None => format!("in {place}"),
+    }
+}
+
 fn format_list(items: &[String]) -> String {
     let mut shown: Vec<String> = items.iter().take(MAX_NAMED_BLOCKERS).cloned().collect();
     let remaining = items.len().saturating_sub(shown.len());
@@ -64,24 +79,15 @@ pub(super) fn ensure_unoccupied(
         }
     }
 
-    let registry = super::super::agent_execution::registry(host).map_err(refusal)?;
     if !starting_conflicts.is_empty() {
-        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let mut labels = Vec::with_capacity(starting_conflicts.len());
-        for session in &starting_conflicts {
-            let place = place_name(&session.launch.recipe.working_directory);
-            let label = match registry
-                .saved_names(session.id)
-                .map_err(refusal)?
-                .name(None)
-                .map(|name| name.trim().to_owned())
-                .filter(|name| !name.is_empty())
-            {
-                Some(name) => format!("“{name}” in {place}"),
-                None => format!("in {place}"),
-            };
-            labels.push(label);
-        }
+        let registry = super::super::agent_execution::registry(host).ok();
+        let registry = registry
+            .as_ref()
+            .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
+        let labels = starting_conflicts
+            .iter()
+            .map(|session| conversation_label(registry.as_deref(), session))
+            .collect::<Vec<_>>();
         return Err(pending_operation(match labels.as_slice() {
             [only] => format!(
                 "A conversation is still starting on this account ({only}). Close it before removing the account."
@@ -93,6 +99,7 @@ pub(super) fn ensure_unoccupied(
             ),
         }));
     }
+    let registry = super::super::agent_execution::registry(host).map_err(refusal)?;
     let (started, panes) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let (started, mut waiting): (Vec<_>, Vec<_>) = agents_at_work(&registry)
@@ -134,18 +141,7 @@ pub(super) fn ensure_unoccupied(
                         || home.canonical.starts_with(&scope.canonical_home)
                 });
                 if conflict {
-                    let place = place_name(&owner.source().launch.recipe.working_directory);
-                    let label = match registry
-                        .saved_names(owner.source().id)
-                        .map_err(refusal)?
-                        .name(None)
-                        .map(|name| name.trim().to_owned())
-                        .filter(|name| !name.is_empty())
-                    {
-                        Some(name) => format!("“{name}” in {place}"),
-                        None => format!("in {place}"),
-                    };
-                    retained.push(label);
+                    retained.push(conversation_label(Some(&registry), owner.source()));
                 }
             }
             after = owners.last().map(|owner| owner.actor());
@@ -426,19 +422,8 @@ fn ensure_no_detached_holders(
             }
         }
         if matched {
-            let place = place_name(&session.launch.recipe.working_directory);
-            let name = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .saved_names(record.terminal)
-                .ok()
-                .and_then(|saved| saved.name(None))
-                .map(|name| name.trim().to_owned())
-                .filter(|name| !name.is_empty());
-            detached_chats.push(match name {
-                Some(name) => format!("“{name}” in {place}"),
-                None => format!("in {place}"),
-            });
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            detached_chats.push(conversation_label(Some(&registry), &session));
         }
     }
     if !detached_chats.is_empty() {

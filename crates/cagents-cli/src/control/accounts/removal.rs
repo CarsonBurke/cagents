@@ -113,16 +113,7 @@ pub(super) fn archive(
                 "Unexpected account lifecycle response. Inspect account list before retrying.",
             ));
         }
-        Err(error @ ControlError::ReplyTimeout { .. }) => {
-            return Err(AppError::new(
-                "account_archive",
-                format!(
-                    "Timed out waiting for {} to finish archiving; the background service may still be running it. Check `cagents account list` before retrying. ({error})",
-                    account.shown
-                ),
-            ));
-        }
-        Err(error) => return Err(protocol_error(error)),
+        Err(error) => return Err(archive_error(error, &account.shown)),
     };
     let archived: Archived = serde_json::from_value(value).map_err(|error| {
         AppError::new(
@@ -164,6 +155,20 @@ pub(super) fn archive(
     })
 }
 
+/// Why no answer to an archive came back. One that is only slow, as while many
+/// chats are copied, goes on in the background and is a timeout like any other.
+fn archive_error(error: ControlError, account: &str) -> AppError {
+    if !matches!(error, ControlError::ReplyTimeout { .. }) {
+        return protocol_error(error);
+    }
+    AppError::new(
+        "timeout",
+        format!(
+            "Timed out waiting for {account} to finish archiving; the background service may still be running it. Check `cagents account list` before retrying. ({error})"
+        ),
+    )
+}
+
 fn request(
     client: &mut ControlClient,
     operation: Lifecycle,
@@ -188,6 +193,25 @@ fn request(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    /// Scripts tell a wait that ran out from a refusal by its kind and exit
+    /// code.
+    #[test]
+    fn an_archive_that_outlasts_the_wait_is_a_timeout() {
+        let error = archive_error(
+            ControlError::ReplyTimeout {
+                timeout: std::time::Duration::from_secs(30),
+                error: cagents::terminal_ipc::FrameError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out",
+                )),
+            },
+            "Work",
+        );
+        assert_eq!(error.kind, "timeout");
+        assert_eq!(error_exit_code(&error), std::process::ExitCode::from(3));
+        assert!(error.message.contains("may still be running it"));
+    }
 
     #[test]
     fn account_remove_requires_a_stable_id_and_explicit_confirmation() {
