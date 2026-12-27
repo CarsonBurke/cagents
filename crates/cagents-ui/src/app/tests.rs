@@ -22740,7 +22740,7 @@ fn a_pane_opened_without_an_opener_follows_the_chosen_pane_not_the_hovered_one()
 
 /// A shortcut is pressed at the pane that has the focus, so the pane it
 /// opens goes beside that one, whether a click or only the pointer resting
-/// there focused it. So does one opened from the palette a shortcut opened.
+/// there focused it. The palette opened by a shortcut is aimed there too.
 #[test]
 fn a_pane_opened_by_a_shortcut_goes_beside_the_hovered_pane() {
     let new_chat = |app: &mut Cagents| {
