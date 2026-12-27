@@ -603,12 +603,16 @@ impl Recorder {
             // it presents prepared ones again.
             ("cpu drawn", |timing| timing.gather.and(timing.cpu)),
             ("cpu again", |timing| {
-                timing.cpu.filter(|_| timing.layers.is_some() && timing.gather.is_none())
+                timing
+                    .cpu
+                    .filter(|_| timing.layers.is_some() && timing.gather.is_none())
             }),
             ("acquire", |timing| Some(timing.acquire)),
             ("gather", |timing| timing.gather),
             ("prepare", |timing| Some(timing.prepare)),
-            ("prepare drawn", |timing| timing.gather.map(|_| timing.prepare)),
+            ("prepare drawn", |timing| {
+                timing.gather.map(|_| timing.prepare)
+            }),
             ("render", |timing| Some(timing.render)),
             ("trim", |timing| Some(timing.trim)),
             ("finish", |timing| Some(timing.finish)),
