@@ -76,6 +76,9 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    nightlies, until the next one: they are offered what
                    everybody is. Computers that have VERSION keep it, and
                    ship doesn't offer it again. nightly VERSION does.
+                   Fails if they are offered a newer nightly that leads
+                   builds of an older trust generation to VERSION: withhold
+                   that one too.
   abandon VERSION --reason TEXT [--yes]
                    Give up VERSION, which main still declares, tagged but
                    never offered to everybody:
@@ -1909,15 +1912,25 @@ leads_to() {
     done
 }
 
+# Prints the first of those lines that names another of RELEASES than TAG which is
+# not offered to everybody now; nothing without one.
+leads_astray() {
+    local tag=$1 releases=$2 named leads file
+    named=$(leads_to "$tag") || return 1
+    while read -r leads file; do
+        [[ $leads == "$tag" ]] || jq -e --arg tag "$leads" 'any(.[]; .tag == $tag and (.nightly | not))' <<< "$releases" >/dev/null \
+            || { printf '%s %s\n' "$leads" "$file"; return 0; }
+    done <<< "$named"
+}
+
 # Refuse to offer TAG while it leads builds of an older trust generation to
 # another of RELEASES that is not offered to everybody now. OTHERWISE says what then.
 require_leads_to_offered() {
-    local tag=$1 releases=$2 otherwise=$3 named leads file
-    named=$(leads_to "$tag") || exit 1
-    while read -r leads file; do
-        [[ $leads == "$tag" ]] || jq -e --arg tag "$leads" 'any(.[]; .tag == $tag and (.nightly | not))' <<< "$releases" >/dev/null \
-            || fail "$tag would offer $leads, which is not offered to everybody now, to builds of an older trust generation ($file)$otherwise"
-    done <<< "$named"
+    local tag=$1 releases=$2 otherwise=$3 astray leads file
+    astray=$(leads_astray "$tag" "$releases") || exit 1
+    [[ -n $astray ]] || return 0
+    read -r leads file <<< "$astray"
+    fail "$tag would offer $leads, which is not offered to everybody now, to builds of an older trust generation ($file)$otherwise"
 }
 
 # Makes the newest release everybody was offered a nightly again. The one before
@@ -1925,7 +1938,7 @@ require_leads_to_offered() {
 # of the two it leads no trust generation to this one. Cut off, it goes on from
 # there when run again.
 make_nightly() {
-    local releases state previous='' latest id answer
+    local releases state previous='' latest id answer otherwise
     [[ $(printf '%s\n' 0.2.20 "$VERSION" | sort -V | head -n1) == 0.2.20 ]] \
         || fail "$TAG has no file lists, which offer requires, so it could never be offered again; the first release with them is v0.2.20"
     trap remove_scratch EXIT
@@ -1960,7 +1973,10 @@ make_nightly() {
             [[ $latest == "$TAG" || $latest == "$previous" ]] \
                 || fail "the latest release is $latest, not $TAG, so nobody is offered $TAG; see docs/releasing.md#taking-a-release-back"
             scratch_directory
-            require_leads_to_offered "$previous" "$releases" ", so $TAG stays as it is. To stop offering $TAG, take it back for good, but don't make $previous the latest instead: docs/releasing.md#taking-a-release-back says how to choose one"
+            otherwise=", so $TAG stays as it is. To stop offering $TAG, take it back for good, but don't make $previous the latest instead: docs/releasing.md#taking-a-release-back says how to choose one"
+            [[ $latest != "$previous" ]] \
+                || otherwise=", so $TAG stays as it is. $previous is the latest release already, so older installs are being offered that now. Make another the latest: docs/releasing.md#taking-a-release-back says how to choose one"
+            require_leads_to_offered "$previous" "$releases" "$otherwise"
             require_leads_to_offered "$TAG" "$releases" ", so it can't be a nightly, nor be offered again. Take it back for good: docs/releasing.md#taking-a-release-back"
             if [[ $YES == false ]]; then
                 if [[ $latest == "$previous" ]]; then
@@ -2125,6 +2141,7 @@ abandon() {
     AGAIN='the same command'
     [[ $state != prerelease ]] || withhold_nightly \
         || fail "cannot stop offering $TAG to those who get nightlies; run $AGAIN again"
+    [[ $state != prerelease ]] || print_withheld
     ABANDON_REASON=$REASON
     start_next_version
 }
