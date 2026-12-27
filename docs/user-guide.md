@@ -2694,9 +2694,9 @@ the other way. Claude Code reads messages midway from version 2.1.286; with an
 older one they wait and are sent together when the turn ends.
 
 Everything waiting is listed in the queue above the composer, one line per
-message: the start of its text, how many files it carries and when it goes
-(**Next step** or **Next turn**). Pointing at a line, or tabbing to it, shows
-what can be done with it: take it back, remove it or, with Codex, send it next,
+message: its pictures, the start of its text, how many other files it carries and
+when it goes (**Next step** or **Next turn**). Pointing at a line, or tabbing to it,
+shows what can be done with it: take it back, remove it or, with Codex, send it next,
 ahead of the rest. Its context menu copies it, and hovering its text shows
 more of it. Two or more messages sit under a heading that folds them, numbered
 in the order they go; where some go at the next step and others the next turn,

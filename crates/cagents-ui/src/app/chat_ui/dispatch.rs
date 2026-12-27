@@ -269,7 +269,7 @@ impl Cagents {
             }
             None => task,
         };
-        self.reconcile_chat_failure_presentations();
+        self.reconcile_shown_chats();
         // A refusal said in this update answers the draft as it left it.
         self.settle_composer_notes();
         if let Some(target) = closed_refresh {
@@ -325,7 +325,9 @@ impl Cagents {
         self.forget_answered_move_notes();
     }
 
-    pub(in crate::app) fn reconcile_chat_failure_presentations(&mut self) {
+    /// Has the chats in view show what no one of their updates is alone in
+    /// changing: their failures, and pictures of what waits to be sent.
+    pub(in crate::app) fn reconcile_shown_chats(&mut self) {
         for (card, visibility) in self.workspace.mounted_visibility() {
             if visibility != VisibilityClass::Visible {
                 continue;
@@ -334,6 +336,7 @@ impl Cagents {
                 && runtime.visible.load(Ordering::Relaxed)
             {
                 runtime.reconcile_failure_ui();
+                runtime.preview_queue();
             }
         }
     }

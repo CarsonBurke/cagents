@@ -4169,7 +4169,7 @@ impl Cagents {
             self.check_skipped_projection(oracle_message.as_deref()),
         ]);
         let _postlude_trace = crate::ui_trace::projection("Postlude");
-        projection_stage!("chat_failures", self.reconcile_chat_failure_presentations());
+        projection_stage!("shown_chats", self.reconcile_shown_chats());
         if std::mem::take(&mut self.attention_scope_changed) {
             self.notification_ui.scope_changed();
         }

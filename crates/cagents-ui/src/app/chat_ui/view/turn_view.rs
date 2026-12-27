@@ -1959,6 +1959,7 @@ impl Runtime {
                 (_, Some(status)) => queue_sentence(&status).into(),
             };
             let ends = QueueRowEnds {
+                thumbnails: &self.thumbnails,
                 place: None,
                 status: Some(status),
                 reason: self.send_now_waits(),
@@ -2101,6 +2102,7 @@ impl Runtime {
                     _ => waits && (mixed || (place == 1 && !heading_says)),
                 };
                 let ends = QueueRowEnds {
+                    thumbnails: &self.thumbnails,
                     place: (waits && !mixed && !theirs && own > 1).then_some(place),
                     status: says.then(|| row.timing.words().into()),
                     reason: None,

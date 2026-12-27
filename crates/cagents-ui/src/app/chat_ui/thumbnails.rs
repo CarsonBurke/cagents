@@ -2,7 +2,8 @@
 //! of the reader's messages it shows ahead of the conversation.
 use super::*;
 
-const RECENT: usize = 8;
+/// How many previews are kept: a draft's and those of a queue of messages.
+const RECENT: usize = 24;
 /// The most pixels a chip's preview has.
 const CHIP: (u32, u32) = (128, 128);
 /// How many pictures shown above their message are kept, and the most pixels
@@ -51,18 +52,7 @@ impl Cache {
         let paths: Vec<_> = attachments
             .into_iter()
             .rev()
-            .filter(|attachment| {
-                attachment.reference.is_some()
-                    || attachment
-                        .path
-                        .extension()
-                        .and_then(|extension| extension.to_str())
-                        .is_some_and(|extension| {
-                            chat::IMAGE_EXTENSIONS
-                                .iter()
-                                .any(|known| extension.eq_ignore_ascii_case(known))
-                        })
-            })
+            .filter(|attachment| view::is_image_attachment(attachment))
             .take(if self.pictures {
                 RECENT_PICTURES
             } else {
@@ -87,6 +77,12 @@ impl Cache {
                 failures: 0,
             });
         }
+    }
+    /// Whether it has a preview of `attachment`, or is reading one.
+    pub(super) fn keeps(&self, attachment: &Attachment) -> bool {
+        self.entries
+            .get(&attachment.path)
+            .is_some_and(|entry| entry.attachment == *attachment)
     }
     /// Reads previews large enough for pictures above the message, or for
     /// chips. Larger ones already read serve chips too.
