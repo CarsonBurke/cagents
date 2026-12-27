@@ -45,6 +45,8 @@ pub(super) struct State {
     unwritten: HashMap<ProjectId, HashMap<PathBuf, bool>>,
     /// The projects whose last read told of no checkout.
     silent: HashMap<ProjectId, Silent>,
+    /// The run of the device's daemon that the window last reached.
+    run: Option<crate::model::DaemonRun>,
     outdated: Option<Instant>,
     /// Set while someone types a search. What came into view isn't read until
     /// the typing pauses. A listing meanwhile can still start a read.
@@ -335,7 +337,14 @@ impl State {
             .filter(|checkout| left_out.contains(*checkout))
             .cloned()
             .collect();
-        checkouts.sort_by_key(|checkout| !left_out.contains(checkout));
+        // The device goes through them in order until its time is up. Behind
+        // some that hang, one that changed could be left out each time.
+        checkouts.sort_by_key(|checkout| {
+            (
+                before.get(checkout) != Some(&Due::AtOnce),
+                !left_out.contains(checkout),
+            )
+        });
         if rests.is_none() {
             let owed = self.owed.get(&project_id);
             left_out.retain(|checkout| owed.is_some_and(|owed| owed.contains_key(checkout)));
@@ -477,6 +486,20 @@ impl State {
             for due in owed.values_mut() {
                 *due = Due::AtOnce;
             }
+        }
+    }
+
+    /// Notes the `run` of the device's daemon that the window reached. After a
+    /// restart, what waited is read as if the device had been out of reach:
+    /// between two listings, neither of them finds it gone.
+    pub(super) fn reached(&mut self, run: &crate::model::DaemonRun) {
+        let before = self.run.replace(run.clone());
+        if before.is_none_or(|before| before == *run) {
+            return;
+        }
+        let waiting = self.owed.keys().chain(self.silent.keys()).copied();
+        for project_id in waiting.collect::<HashSet<_>>() {
+            self.reconnected(project_id);
         }
     }
 
@@ -1425,6 +1448,34 @@ mod tests {
     }
 
     #[test]
+    fn a_checkout_that_changed_is_read_before_those_that_hang() {
+        let mut state = State::default();
+        let project = ProjectId::new();
+        let mut now = Instant::now();
+        let shown = rows(PART * 2);
+        let (hung, others) = shown.split_at(PART);
+        assert_eq!(
+            state.starts(project, shown.clone(), Vec::new(), false, now),
+            hung
+        );
+        now += Duration::from_secs(60);
+        state.finished(project, false, now);
+        assert_eq!(
+            state.starts(project, shown.clone(), Vec::new(), false, now),
+            others
+        );
+        now += Duration::from_secs(2);
+        tell(&mut state, project, others);
+        state.finished(project, false, now);
+        // Those that hung are due again when one of the others changes.
+        now += Duration::from_secs(120);
+        state.owe(project, [others[3].clone()]);
+        let part = state.starts(project, shown.clone(), Vec::new(), false, now);
+        assert_eq!(part[0], others[3]);
+        assert_eq!(part[1..], hung[..PART - 1]);
+    }
+
+    #[test]
     fn first_rows_that_cannot_be_read_do_not_hold_up_the_others() {
         let shown = rows(300);
         let minute = Duration::from_secs(60);
@@ -2054,36 +2105,29 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_device_that_reconnects_is_asked_at_once_for_what_waited() {
+    /// A window whose device told of nothing, so that the checkouts it shows
+    /// wait, and what its next listing says.
+    fn waiting_app() -> (Cagents, ProjectId, crate::device_service::Navigation) {
         use crate::device_service::{Navigation, NavigationWorktree};
         let (mut app, project_id) = remote_project_app();
         let repository = PathBuf::from("/device/repo/.git");
         app.sidebar_model.projects[0].repository = repository.clone();
-        let mut generation = 0;
-        let mut list = |app: &mut Cagents| {
-            generation += 1;
-            app.repository_load
-                .generations
-                .insert(project_id, generation);
-            let worktrees = (0..PART * 4)
-                .map(|index| match index {
-                    0 => ("repo".into(), "main".into()),
-                    _ => (format!("b{index}"), format!("b{index}")),
-                })
-                .map(|(name, branch): (String, String)| NavigationWorktree {
-                    path: PathBuf::from("/device").join(name),
-                    branch: Some(format!("refs/heads/{branch}")),
-                    ..Default::default()
-                })
-                .collect();
-            let navigation = Navigation {
-                repository: repository.clone(),
-                worktrees,
-            };
-            drop(app.device_project_loaded(project_id, generation, Ok(navigation)));
+        let worktrees = (0..PART * 4)
+            .map(|index| match index {
+                0 => ("repo".into(), "main".into()),
+                _ => (format!("b{index}"), format!("b{index}")),
+            })
+            .map(|(name, branch): (String, String)| NavigationWorktree {
+                path: PathBuf::from("/device").join(name),
+                branch: Some(format!("refs/heads/{branch}")),
+                ..Default::default()
+            })
+            .collect();
+        let navigation = Navigation {
+            repository,
+            worktrees,
         };
-        list(&mut app);
+        list(&mut app, project_id, Ok(navigation.clone()));
         for _ in 0..SILENT_PARTS {
             assert_eq!(asked_for(&app, project_id) as usize, PART);
             // As one whose Git hangs.
@@ -2095,24 +2139,84 @@ mod tests {
             drop(app.device_statuses_read(project_id, Ok(Vec::new())));
             drop(app.read_device_statuses_shown());
         }
-        list(&mut app);
+        list(&mut app, project_id, Ok(navigation.clone()));
         assert_eq!(asked_for(&app, project_id), 0, "it waits");
-        app.device_ui.disconnected.insert(project_id);
-        list(&mut app);
-        assert_eq!(asked_for(&app, project_id) as usize, PART);
+        (app, project_id, navigation)
+    }
+
+    /// Takes in the device's answer to a listing of the project, as an update
+    /// does.
+    fn list(
+        app: &mut Cagents,
+        project_id: ProjectId,
+        result: Result<crate::device_service::Navigation, crate::device_service::ReadFailure>,
+    ) {
+        let generation = app
+            .repository_load
+            .generations
+            .get(&project_id)
+            .map_or(1, |generation| generation + 1);
+        app.repository_load
+            .generations
+            .insert(project_id, generation);
+        drop(app.device_project_loaded(project_id, generation, result));
+        drop(app.read_device_statuses_shown());
+    }
+
+    /// Answers until no more is asked for: once for each checkout.
+    fn answers_for_all(app: &mut Cagents, project_id: ProjectId) {
         let everything = app.sidebar_model.projects[0]
             .worktrees
             .iter()
             .map(|row| row.path.clone())
             .collect::<Vec<_>>();
-        let mut answers = 0;
-        while asked_for(&app, project_id) > 0 {
-            answers += 1;
-            assert!(answers <= 4, "each is asked for once");
-            answer(&mut app, project_id, &everything);
+        for _ in 0..4 {
+            assert_eq!(asked_for(app, project_id) as usize, PART);
+            answer(app, project_id, &everything);
             drop(app.read_device_statuses_shown());
         }
-        assert_eq!(answers, 4);
+        assert_eq!(asked_for(app, project_id), 0);
+    }
+
+    #[test]
+    fn a_device_that_reconnects_is_asked_at_once_for_what_waited() {
+        // It is back whether it lists the project or says that it can't.
+        for lists in [true, false] {
+            let (mut app, project_id, navigation) = waiting_app();
+            app.device_ui.disconnected.insert(project_id);
+            if !lists {
+                // Its rows aren't drawn until the next listing, which finds
+                // the device back already.
+                let failure = crate::device_service::ReadFailure::Failed("busy".into());
+                list(&mut app, project_id, Err(failure));
+            }
+            list(&mut app, project_id, Ok(navigation));
+            answers_for_all(&mut app, project_id);
+        }
+    }
+
+    /// No listing fails when the device restarts between two of them.
+    #[test]
+    fn a_device_that_restarted_is_asked_at_once_for_what_waited() {
+        let run = |id: &str| {
+            crate::model::DaemonRun::from(crate::model::HostSessionProof {
+                host_session_id: crate::model::HostSessionId::new("host"),
+                boot_id: crate::model::BootId::new("boot"),
+                host_incarnation: crate::model::HostIncarnation::new(id),
+            })
+        };
+        let (mut app, project_id, _) = waiting_app();
+        let bind = |app: &mut Cagents, id| {
+            drop(app.update_notifications(notification_ui::Action::HostDisconnected));
+            drop(app.update_notifications(notification_ui::Action::HostBound(run(id))));
+            drop(app.read_device_statuses_shown());
+        };
+        bind(&mut app, "first");
+        assert_eq!(asked_for(&app, project_id), 0, "no restart is known of");
+        bind(&mut app, "first");
+        assert_eq!(asked_for(&app, project_id), 0, "only the connection ended");
+        bind(&mut app, "second");
+        answers_for_all(&mut app, project_id);
     }
 
     #[test]
