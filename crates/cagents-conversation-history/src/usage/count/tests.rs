@@ -294,7 +294,8 @@ fn a_turn_that_moved_to_another_account_counts_for_both() {
 fn a_copy_written_at_the_same_time_counts_for_the_account_it_was_made_from() {
     let fixture = Fixture::new();
     let name = format!("{CHAT}/subagents/agent-a.jsonl");
-    for account in [0, 1] {
+    // The account with the copy is looked through first.
+    for account in [1, 0] {
         fixture.respond(account, &name, "one", 1);
         fixture.modified(account, &name, 1_000);
         // File systems tell apart when files were made by some milliseconds.
@@ -302,7 +303,51 @@ fn a_copy_written_at_the_same_time_counts_for_the_account_it_was_made_from() {
     }
     let mut counter = fixture.counter();
     fixture.sweep(&mut counter, &[], LATER);
-    assert_eq!(by_account(&mut counter), [("claude:a".to_owned(), 1)]);
+    assert_eq!(by_account(&mut counter), [("claude:b".to_owned(), 1)]);
+}
+
+#[test]
+fn copies_restored_in_another_order_count_for_the_account_that_was_first() {
+    let fixture = Fixture::new();
+    let name = format!("{CHAT}.jsonl");
+    fixture.respond(1, &name, "one", 1);
+    fixture.respond(1, &name, "two", 2);
+    fixture.modified(1, &name, 2_000);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    fixture.respond(0, &name, "one", 1);
+    fixture.modified(0, &name, 1_000);
+    let mut counter = fixture.counter();
+    fixture.sweep(&mut counter, &[], LATER);
+    let each = [("claude:a".to_owned(), 1), ("claude:b".to_owned(), 1)];
+    assert_eq!(by_account(&mut counter), each);
+}
+
+#[test]
+fn the_copy_that_was_there_first_is_read_first() {
+    // When the original and its copy were made and last written.
+    for (case, original, copy) in [
+        ("went on in the copy", (10, 20), (30, 40)),
+        ("went on in the original as well", (10, 50), (30, 40)),
+        ("a helper's", (10, 20), (30, 20)),
+        ("a helper's, written at once", (20, 20), (30, 20)),
+        ("a helper's, whose original went on", (10, 50), (30, 20)),
+        ("restored, the copy first", (70, 20), (60, 40)),
+        ("restored, then went on in the copy", (70, 20), (60, 80)),
+    ] {
+        let transcript = |account: &str, (created_ms, modified_ms)| Transcript {
+            provider: Provider::Claude,
+            account: account.into(),
+            path: Path::new(account).join("chat.jsonl"),
+            created_ms,
+            modified_ms,
+            len: 1,
+        };
+        let (original, copy) = (transcript("original", original), transcript("copy", copy));
+        for found in [[&original, &copy], [&copy, &original]] {
+            let ordered = find::order(found.map(Clone::clone).to_vec());
+            assert_eq!(ordered, [original.clone(), copy.clone()], "{case}");
+        }
+    }
 }
 
 #[test]

@@ -34,6 +34,14 @@ pub struct Transcript {
     pub len: u64,
 }
 
+impl Transcript {
+    /// Since when it is known to have been there. A file last written before
+    /// it was made is a copy or was restored, and what it holds is older.
+    fn there_ms(&self) -> i64 {
+        self.created_ms.min(self.modified_ms)
+    }
+}
+
 /// Every transcript under `roots`. It reads no transcript, only its size and
 /// when it was last written.
 pub fn transcripts(roots: &[Root], cancel: &AtomicBool) -> Vec<Transcript> {
@@ -152,7 +160,7 @@ fn transcript(root: &Root, path: PathBuf, metadata: &std::fs::Metadata) -> Trans
 
 /// Puts `transcripts` in the order to read them: the latest first, so that
 /// recent days are complete soonest, but the copies of one conversation in
-/// the order they were made.
+/// the order they are known to have been there.
 ///
 /// Continuing a conversation on another account copies its transcript there,
 /// and a response counts for the transcript that is read first, which has to
@@ -171,7 +179,7 @@ pub fn order(mut transcripts: Vec<Transcript>) -> VecDeque<Transcript> {
     for name in names {
         // The latest takes its earlier copies with it.
         if let Some(mut copies) = copies.remove(&name) {
-            copies.sort_by_key(|copy| (copy.created_ms, copy.modified_ms));
+            copies.sort_by_key(|copy| (copy.there_ms(), copy.created_ms, copy.modified_ms));
             ordered.extend(copies);
         }
     }
