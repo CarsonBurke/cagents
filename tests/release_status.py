@@ -557,7 +557,7 @@ class ReleaseStatus(unittest.TestCase):
         self.refuses("0.2.22 cannot be the candidate: it was offered to everybody before", "make", "--candidate", "0.2.22",
                      "--output", refused)
         self.assertEqual(status.spent([], "0.2.17"), "it was given up")
-        self.assertIn(f"OFFERED_MARKER='{status.OFFERED_MARKER}'\n", (ROOT / "scripts/publish-release").read_text())
+        self.assertIn(f"OFFERED_MARKER='{status.OFFERED_MARKER}'\n", (ROOT / "scripts/release-github-tags.sh").read_text())
 
     # Turns
 
