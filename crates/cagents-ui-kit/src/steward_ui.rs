@@ -8,17 +8,18 @@ use std::{borrow::Cow, collections::HashMap, path::Path, sync::Arc};
 use cosmic::{Element, Theme, iced, widget};
 use uuid::Uuid;
 
+pub use crate::candidates::steward::{Landing, landing, line, words};
 use crate::{
     candidates::{
         items::ItemRef,
-        steward::{Entry, Mode, Queue, Request, State},
+        steward::{Entry, Mode, Queue, Request, State, left_work, notes, was_to_merge},
     },
     design,
     github_identity::PullRequestKey,
     interaction::{RichTip, tooltip},
     model::AgentId,
     ui_controls::{Icon, owned, pointer_moves_focus, popover_item, popover_item_unavailable},
-    work::{Forge, Item, ItemKey, Project, PullRequestState},
+    work::ItemKey,
 };
 
 pub(crate) const MENU_WIDTH: f32 = 280.0;
@@ -245,151 +246,12 @@ pub fn toggle(queue: &Queue, items: &[ItemRef]) -> Option<Command> {
     }
 }
 
-/// What came of the pull request of an entry's work, as far as GitHub was read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Landing {
-    Merged,
-    NotMerged,
-    /// None was found from its branch.
-    NoneFound,
-}
-
-/// How long GitHub may take to list a pull request that was just opened.
-const LISTED_WITHIN_MS: u64 = 60 * 1000;
-
-/// What came of the pull request of `item`, which `entry` is about, where that
-/// is known. That none was found is said of a branch once GitHub was read after
-/// its run; without a branch, nothing says which would be its own.
-pub fn landing(entry: &Entry, item: &Item, projects: &[Project]) -> Option<Landing> {
-    if let Some(shown) = &item.pull_request {
-        // One that lacks some of the work doesn't speak for it.
-        ItemRef::of(item).pull_request?;
-        return Some(if shown.state == PullRequestState::Merged {
-            Landing::Merged
-        } else {
-            Landing::NotMerged
-        });
-    }
-    if matches!(item.key, ItemKey::Worktree(_)) {
-        return None;
-    }
-    let finished = entry.finished_at_unix_ms?;
-    let project = projects
-        .iter()
-        .find(|project| project.repository == item.project)?;
-    let Forge::Synced { at_unix_ms, .. } = &project.forge else {
-        return None;
-    };
-    (entry.item.pull_request.is_none() && *at_unix_ms >= finished.saturating_add(LISTED_WITHIN_MS))
-        .then_some(Landing::NoneFound)
-}
-
-/// Whether `entry`'s run ended and it was to be merged.
-fn was_to_merge(entry: &Entry) -> bool {
-    entry.state == State::Done && entry.mode == Mode::Merge
-}
-
-/// Whether `entry`'s run finished with work left in the background, which its
-/// agent may have been waiting for and which ended with its chat.
-fn left_work(entry: &Entry) -> bool {
-    entry.state == State::Done
-        && entry
-            .note
-            .as_deref()
-            .is_some_and(|note| note.starts_with(crate::automations::STOPPED_WITH_IT))
-}
-
-/// An entry's state in a few words, with its place while it waits and whether
-/// something besides its turn keeps it waiting. One that was to be merged says
-/// whether it is, as far as `landing` tells.
-pub fn words(queue: &Queue, entry: &Entry, landing: Option<Landing>) -> Cow<'static, str> {
-    let label = entry.state.label();
-    if let Some(landing) = landing.filter(|_| was_to_merge(entry)) {
-        return match landing {
-            Landing::Merged => "Merged".into(),
-            Landing::NotMerged => format!("{label} · not merged").into(),
-            Landing::NoneFound => format!("{label} · no pull request found").into(),
-        };
-    }
-    if entry.state != State::Queued {
-        return if entry.state == State::Running && entry.note.is_some() {
-            // Its run has something to say only while it can't go on.
-            format!("{label} · held up").into()
-        } else if left_work(entry) {
-            format!("{label} · background work stopped").into()
-        } else {
-            label.into()
-        };
-    }
-    let held_up = if entry.automation.is_none() {
-        " · no automation on"
-    } else if entry.note.is_some() {
-        " · held up"
-    } else {
-        ""
-    };
-    queue
-        .entries
-        .iter()
-        .filter(|other| other.state == State::Queued)
-        .position(|other| other.id == entry.id)
-        .map_or(label.into(), |ahead| {
-            format!("{label} {}{held_up}", ahead + 1).into()
-        })
-}
-
-/// The same with what it is about, for where nothing beside it says that.
-pub fn line(queue: &Queue, entry: &Entry, landing: Option<Landing>) -> String {
-    format!("{}: {}", entry.mode.label(), words(queue, entry, landing))
-}
-
 /// What the state doesn't say by itself: how far it is to be taken, by which
 /// automation, and why it is in that state.
 pub fn tip(entry: &Entry, landing: Option<Landing>) -> RichTip<'static> {
-    let automation = entry
-        .automation
-        .as_ref()
-        .map(|it| crate::hidden_text::shown_line(&it.name));
-    let taken = match (entry.state, automation) {
-        // The note says what else it waits for.
-        (State::Queued, Some(name)) if entry.note.is_some() => {
-            Some(format!("“{name}” takes it once it can"))
-        }
-        (State::Queued, Some(name)) => Some(format!("“{name}” takes it when its turn comes")),
-        (State::Queued, None) => Some("No automation that is on takes the queue".to_owned()),
-        (State::Running, Some(name)) if entry.agent.is_none() => Some(format!(
-            "“{name}” has taken it. Its agent hasn’t started yet"
-        )),
-        (State::Running, Some(name)) if entry.note.is_some() => {
-            Some(format!("“{name}” has taken it and can’t go on yet"))
-        }
-        (State::Running, Some(name)) => Some(format!("“{name}” is working on it")),
-        (State::NeedsMe, Some(name)) if entry.is_held() => {
-            Some(format!("“{name}” is working on it and waits for you"))
-        }
-        (State::Done, Some(name)) if was_to_merge(entry) && landing == Some(Landing::NotMerged) => {
-            Some(format!(
-                "“{name}” worked on it, and its pull request hasn’t merged. Its chat says how far it came"
-            ))
-        }
-        (State::Done, Some(name)) if was_to_merge(entry) && landing == Some(Landing::NoneFound) => {
-            Some(format!(
-                "“{name}” worked on it, and cagents found no pull request from its branch. One opened by another account can take half an hour to show. Its chat says how far it came"
-            ))
-        }
-        (State::NeedsMe | State::Done | State::Failed, Some(name)) => {
-            Some(format!("“{name}” worked on it"))
-        }
-        (_, None) => None,
-    };
-    let mut tip = RichTip::new(entry.mode.label());
-    let by_agent = entry
-        .queued_by
-        .map(|_| "An agent put it in the queue".to_owned());
-    for note in taken.into_iter().chain(entry.note.clone()).chain(by_agent) {
-        tip = tip.note(note);
-    }
-    tip
+    notes(entry, landing)
+        .into_iter()
+        .fold(RichTip::new(entry.mode.label()), RichTip::note)
 }
 
 /// How an entry's state is drawn as text.

@@ -124,6 +124,7 @@ import dev.cagents.mobile.protocol.WorkNext
 import dev.cagents.mobile.protocol.WorkPullRequest
 import dev.cagents.mobile.protocol.WorkSize
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -171,6 +172,9 @@ internal class WorkItemModel(private val vm: MainViewModel, id: String) : ViewMo
 
     /** Merging its pull request, which outlives this page. */
     val merge: PullRequestMerge = vm.merge(id)
+
+    /** How it stands in the computer's steward queue; a change to that outlives this page. */
+    val steward: WorkStewarding = vm.steward(id)
 
     /** Whether the person went elsewhere since the page last showed, which an ended app forgets. */
     var left = false
@@ -322,6 +326,16 @@ fun WorkItemScreen(
     // A pull request whose branch isn't on the computer has nothing to commit or push there.
     val publishes = link.publish && item?.branch != null
     LaunchedEffect(listed, link.live, publishes) { if (link.live && publishes) model.readNext(id) }
+    // The queue changes without the list saying so: what it said before the person looked away may be long past.
+    val awake = lifecycle.isAtLeast(Lifecycle.State.STARTED)
+    LaunchedEffect(listed, link.live, link.steward, awake) { if (link.live && link.steward && awake && listed != null) model.steward.read() }
+    val moves = shown && awake && link.live && link.steward && listed != null && model.steward.said?.moves == true
+    LaunchedEffect(moves) {
+        while (moves) {
+            delay(STEWARD_READ_EVERY)
+            model.steward.read()
+        }
+    }
     var refreshing by remember { mutableStateOf(false) }
     LaunchedEffect(reading.reading) { if (!reading.reading) refreshing = false }
 
@@ -375,10 +389,19 @@ fun WorkItemScreen(
                 // One with an agent still on it, though in a terminal, needs no other.
                 val about = (reading.pullRequest?.url ?: item?.pullRequest?.url)?.takeIf(::isWebAddress) ?: item?.branch
                 val start = if (onStart == null || item == null || about == null || !open || !link.canStartChat || sessions.any { !it.exited }) null else ({ onStart(item.project, about) })
-                if (agentsOn.isNotEmpty() || start != null || takesStep) {
+                val messages = agentsOn.isNotEmpty() || start != null
+                // Until it is read, too: the computer leaves one that is in the queue as it is.
+                val stewards = link.steward && listed != null && model.steward.said?.canMark != false
+                if (messages || stewards || takesStep) {
                     Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
                         Column(if (takesStep) Modifier else Modifier.windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)).padding(bottom = 8.dp)) {
-                            MessageBar(agentsOn, enabled = link.live, onAnswer = { onOpenSession(it.id) }, onStart = start) { writingTo = it.id }
+                            if (messages || stewards) {
+                                MessageAndSteward(
+                                    message = if (!messages) null else ({ MessageBar(agentsOn, enabled = link.live, onAnswer = { onOpenSession(it.id) }, onStart = start, it) { writingTo = it.id } }),
+                                    steward = if (!stewards) null else ({ StewardButton(model.steward, enabled = link.live, it) }),
+                                    Modifier.clearOfSides().padding(horizontal = 16.dp).padding(top = 8.dp),
+                                )
+                            }
                             if (takesStep) {
                                 StepBar(next, merges, mergeUnderWay = question?.doing == MergeQuestion.Doing.Merging, enabled = link.live && steps.taking == null, onMerge = model::openMerge) { model.open = it }
                             }
@@ -440,6 +463,7 @@ fun WorkItemScreen(
                         if (link.live) {
                             model.refresh()
                             if (publishes) model.readNext(id)
+                            if (link.steward) model.steward.read()
                         }
                     },
                     modifier = Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()),
@@ -456,6 +480,8 @@ fun WorkItemScreen(
                             link.mergeWithheld && mergeButton == MergeButton.Next -> allowToMerge(computer)
                             else -> null
                         },
+                        steward = model.steward.takeIf { link.steward && listed != null },
+                        live = link.live,
                         bottom = padding.calculateBottomPadding(),
                         onOpenSession = onOpenSession,
                         onRetry = model::refresh.takeIf { link.live },
@@ -500,6 +526,9 @@ private fun Page(
     news: Map<String, String?>,
     /** What stands in the way of committing, pushing or opening its pull request. */
     note: String?,
+    /** Null where the phone has nothing to do with the steward queue. */
+    steward: WorkStewarding?,
+    live: Boolean,
     bottom: Dp,
     onOpenSession: (String) -> Unit,
     onRetry: (() -> Unit)?,
@@ -543,6 +572,9 @@ private fun Page(
 
         problems(item, page, onOpen = { uris.open(it, vm) })
         note?.let { item(key = "note") { Quiet(it) } }
+        steward?.said?.takeIf { it.state != null }?.let { said ->
+            item(key = "steward", contentType = "steward") { StewardRow(said, enabled = live && !steward.changing, onRemove = steward::remove) }
+        }
         reading.pullRequestFailure?.let { failure -> item(key = "pull request failure") { Failure(failure, onRetry) } }
 
         fun agents(some: List<Session>) = items(some, key = { "session/${it.id}" }, contentType = { "session" }) { session ->
