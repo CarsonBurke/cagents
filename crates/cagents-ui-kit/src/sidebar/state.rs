@@ -132,13 +132,6 @@ impl SidebarState {
         }
     }
 
-    /// How many lines a channel's title may take in the list.
-    pub fn set_long_titles(&mut self, titles: crate::settings::SidebarTitles) {
-        if self.nav.long_titles != titles {
-            self.nav.long_titles = titles;
-        }
-    }
-
     pub fn select_rows(
         &mut self,
         row: SelectionRow,

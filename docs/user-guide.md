@@ -1354,8 +1354,8 @@ To have an automation look after work, press `S` on its row, or right-click it;
 `S` again takes it back while it still waits. The row then says where it is in
 the [steward queue](#automations-that-work-through-the-steward-queue).
 
-A **bold title** is work you haven't opened since it last changed. To make it
-regular without opening it, select it and press **Mark as read**.
+A **dot** beside a title marks work you haven't opened since it last changed.
+To clear it without opening the work, select it and press **Mark as read**.
 
 `↑` and `↓` move through the list, `Page Up` and `Page Down` by a screenful, and
 `Enter` opens a row: its pull request, or its worktree when it has none. A pull
@@ -3309,13 +3309,12 @@ dropped, a notice says how many. Closing the terminal deletes its output.
 - A row's mark says the most pressing thing about the
   agents in it, and tabs, the **Alt+Tab** list and the narrow sidebar use the
   same marks:
-  - A **filled yellow box**: an agent waits for you, with a question, an
-    approval or a plan.
+  - A **yellow mark**: an agent waits for you, with a question, an approval or
+    a plan.
   - A **red mark** with **failed**, **crashed** or **cut off**: a chat's last
     turn went wrong. A row with both shows both. A turn you stopped yourself is
     never marked.
-  - A **bold name** and a small dot: something finished, and you haven't looked
-    at it. The row's tooltip says how much is new. Unread work isn't listed
+  - A **small dot**: something finished, and you haven't looked at it. The row's tooltip says how much is new. Unread work isn't listed
     under **Show projects needing attention**, which is for the first two.
 - With panes side by side, a pane you aren't in has a yellow frame while its
   agent waits for you or its last turn went wrong.

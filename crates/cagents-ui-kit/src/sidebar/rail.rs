@@ -253,8 +253,6 @@ fn news_badge<'a>(news: News) -> Element<'a, SidebarAction> {
                 .into(),
             design::warning_color,
         ),
-        // Its own box sets it off from the glyph, so it takes the whole disc.
-        News::Agent(state) if state.waits_on_user() => super::attention_mark(state, DISC as u16),
         News::Agent(state) => status_disc(
             super::attention_mark(state, STATUS_GLYPH),
             state.look().tone.color(),

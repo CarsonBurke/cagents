@@ -644,15 +644,19 @@ impl<'a> View<'a> {
         let words = self.words(&entry, halt.map(|(_, halt)| halt), calendar);
 
         let mut title = vec![
-            // What the person hasn't opened as it is now stands out.
-            if state.unread.contains(&row.card) {
-                FadeText::heading(row.title.as_str()).font(cosmic::font::semibold())
-            } else {
-                ui_controls::fade_text(row.title.as_str())
-            }
-            .width(Length::Fill)
-            .into(),
+            ui_controls::fade_text(row.title.as_str())
+                .width(Length::Fill)
+                .into(),
         ];
+        // What the person hasn't opened as it is now is marked as a sidebar
+        // row marks its news, with a dot after its title rather than a
+        // heavier title.
+        if state.unread.contains(&row.card) {
+            title.push(ui_controls::decorative(crate::sidebar::attention_mark(
+                AttentionState::Unread,
+                design::ROW_ICON_SIZE,
+            )));
+        }
         let touched = entry.touched(calendar);
         let name = self.name(&entry, halt.is_some(), words.as_ref(), touched.as_ref());
         title.extend(touched.map(|touched| {

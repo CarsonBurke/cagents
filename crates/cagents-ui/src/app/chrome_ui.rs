@@ -3615,7 +3615,7 @@ impl Cagents {
             widget::container(mark)
                 .center_x(f32::from(design::ROW_ICON_SIZE))
                 .into(),
-            sidebar::news_title(visible_title, attention.unread != 0)
+            crate::ui_controls::fade_text(visible_title)
                 .width(Length::Fill)
                 .into(),
         ];

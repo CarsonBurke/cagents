@@ -3817,7 +3817,7 @@ fn a_reload_keeps_a_default_that_skips_approvals_with_this_computers_windows() {
     app.save_settings_now().unwrap();
     let mut other = settings::load(&path).unwrap();
     other.make_default_permission_mode(Provider::Claude, "bypassPermissions");
-    other.sidebar_titles = settings::SidebarTitles::OneLine;
+    other.show_mentioned_pull_requests = true;
     settings::save(&path, &other).unwrap();
 
     // Not saved yet when the file is read.
@@ -3825,10 +3825,7 @@ fn a_reload_keeps_a_default_that_skips_approvals_with_this_computers_windows() {
     app.settings
         .make_default_permission_mode(Provider::Codex, "readOnly");
     drop(read_settings_file(&mut app));
-    assert_eq!(
-        app.settings.sidebar_titles,
-        settings::SidebarTitles::OneLine
-    );
+    assert!(app.settings.show_mentioned_pull_requests);
     app.save_settings_now().unwrap();
     for settings in [&app.settings, &settings::load(&path).unwrap()] {
         assert_eq!(

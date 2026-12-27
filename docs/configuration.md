@@ -262,7 +262,6 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `sidebar_worktree_overrides.<project>` | string | absent | One project's own mode in place of `sidebar_worktrees`, by the project's ID. Set from the project's menu |
 | `worktree_branch_prefixes.<project>` | string | absent | What the names of a project's new branches start with, such as `"agent/"`, by the project's ID. Up to 128 bytes that Git accepts at the start of a branch name. Set it under **Prefix, base & destination** when you create a worktree |
 | `show_worktree_changes_icons` | boolean | `true` | Marks worktrees with uncommitted changes in the sidebar |
-| `sidebar_titles` | string | `"two_lines"` | How the sidebar shows a chat's title that is longer than its row: over a second line (`"two_lines"`), or on one line that fades at its end (`"one_line"`) |
 | `default_worktree_pane` | string | `"native_chat"` | What an empty worktree opens with: `"native_chat"` or `"terminal"` |
 | `default_channel_pane` | string | `"native_chat"` | What an empty channel opens with: `"native_chat"` or `"terminal"` |
 | `editor_auto_save` | boolean | `true` | Saves edited files after a pause. Auto-save stops when there is a conflict or a save error |

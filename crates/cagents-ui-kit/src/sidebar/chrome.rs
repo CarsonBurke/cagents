@@ -1442,28 +1442,8 @@ pub(super) fn search_label(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TitleWeight {
     Row,
-    /// A row with something in it nobody read yet: told by its title, so it
-    /// shows whatever mark the row's end has.
-    Unread,
     /// A project's name.
     Heading,
-}
-
-impl TitleWeight {
-    pub(super) fn news(unread: bool) -> Self {
-        if unread { Self::Unread } else { Self::Row }
-    }
-}
-
-/// A pane's title in a tab, told apart as a row's is while it has news
-/// nobody read.
-pub fn news_title(title: &str, unread: bool) -> crate::ui_controls::FadeText<'_> {
-    let title = crate::ui_controls::fade_text(title);
-    if unread {
-        title.font(search_label_font(TitleWeight::Unread))
-    } else {
-        title
-    }
 }
 
 /// A search label's font; its matches are set in its bold.
@@ -1472,7 +1452,6 @@ pub(super) fn search_label_font(weight: TitleWeight) -> cosmic::iced::Font {
     cosmic::font::Font {
         weight: match weight {
             TitleWeight::Row => Weight::Normal,
-            TitleWeight::Unread => Weight::Bold,
             TitleWeight::Heading => Weight::Medium,
         },
         ..cosmic::font::default()

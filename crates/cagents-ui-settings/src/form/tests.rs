@@ -418,7 +418,6 @@ fn invalid_inputs_for(field: SettingsField) -> Vec<String> {
         | SettingsField::DictationModel
         | SettingsField::AccountUsageDisplay
         | SettingsField::ContextUsageDisplay
-        | SettingsField::SidebarTitles
         | SettingsField::PullRequestCopyFormat
         | SettingsField::EditorSyntaxTheme
         | SettingsField::LinkOpenGesture
@@ -612,7 +611,6 @@ fn every_settings_field_refusal_is_plain_language_without_toml_keys() {
         SettingsField::AccountUsageDisplay,
         SettingsField::ContextUsageDisplay,
         SettingsField::ShowWorktreeChangesIcons,
-        SettingsField::SidebarTitles,
         SettingsField::ShowMentionedPullRequests,
         SettingsField::PullRequestCopyFormat,
         SettingsField::InspectorOpenByDefault,
@@ -1023,26 +1021,6 @@ fn only_a_lower_inspector_width_narrows_dragged_ones() {
         };
         assert_eq!(updated.inspector_fit.medium_width, Some(kept), "{chosen}");
     }
-}
-
-#[test]
-fn long_sidebar_titles_are_chosen_by_name() {
-    let settings = AppSettings::default();
-    let field = SettingsField::SidebarTitles;
-    assert_eq!(field.label(), "Long titles in the sidebar");
-    assert_eq!(field.category(), SettingsCategory::Appearance);
-    assert_eq!(
-        settings_update(&settings, field, "two_lines"),
-        SettingsDecision::Unchanged
-    );
-    let SettingsDecision::Persist(updated) = settings_update(&settings, field, "one_line") else {
-        panic!("one line is a choice");
-    };
-    assert_eq!(updated.sidebar_titles, settings::SidebarTitles::OneLine);
-    assert!(!matches!(
-        settings_update(&settings, field, "three_lines"),
-        SettingsDecision::Persist(_)
-    ));
 }
 
 #[test]
