@@ -473,11 +473,14 @@ impl Cagents {
                     source.branch_changes = BranchChanges::Ready(Arc::clone(&model));
                 }
                 let follow = self.follow_branch(&identity, &model);
+                let key = identity.key.clone();
                 self.branch_ui
                     .cached
                     .insert(identity.key.clone(), (identity, model));
                 self.leave_empty_branch();
-                follow
+                // Changes asked for while only the branch had any wait for it.
+                let reviewed = self.review_read_changes(&key);
+                Task::batch([follow, reviewed])
             }
             Ok(_) => {
                 // A ref moved between status and the independent Git request.
@@ -494,7 +497,7 @@ impl Cagents {
                         message,
                     };
                 }
-                Task::none()
+                self.review_read_changes(&identity.key)
             }
         }
     }
@@ -753,7 +756,7 @@ impl Cagents {
     /// The branch's changes, or those last read while they are read again
     /// after a commit or can't be. A worktree the panel isn't on is compared
     /// again only once it is, so its branch keeps those until then.
-    fn listed_branch<'a>(
+    pub(super) fn listed_branch<'a>(
         &'a self,
         source: &'a SourceControlModel,
     ) -> Option<&'a BranchChangesModel> {

@@ -1182,7 +1182,9 @@ mod tests {
         drop(task);
         place_card_on(&mut app, card, away());
         let entries = app.inspector_toolbar_entries(card, false);
-        assert_eq!(entries.len(), super::super::inspector_toolbar::ORDER.len());
+        // An editor's inspector lists its changes, so it has no View changes.
+        let kinds: Vec<_> = entries.iter().map(|entry| entry.kind).collect();
+        assert_eq!(kinds, super::super::inspector_toolbar::ORDER[..3]);
         for entry in &entries {
             assert_eq!(
                 entry.press.as_ref().err().map(|reason| reason.as_ref()),

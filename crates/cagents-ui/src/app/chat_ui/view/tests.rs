@@ -9873,8 +9873,15 @@ fn a_narrow_inspector_keeps_its_controls_apart_and_inside_it() {
     let (mut app, card) = busy_inspector();
     let renderer = crate::app::tests::headless_renderer();
     let size = iced::Size::new(1600.0, 1100.0);
+    // A chat's inspector shows its folder's files only to search them.
     for files in [false, true] {
-        app.context_sections.changes_shown = files;
+        if files {
+            app.pane_inspectors
+                .set_workspace_view(card, crate::app::context_sections::WorkspaceView::Search);
+            app.pane_inspectors.set_workspace_folded(card, false);
+        } else {
+            app.pane_inspectors.clear_workspace_view(card);
+        }
         for width in [200.0, 240.0, 300.0, 380.0] {
             app.settings.inspector_width = width;
             app.settings.inspector_fit = crate::settings::InspectorFit {

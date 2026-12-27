@@ -1354,10 +1354,13 @@ impl Cagents {
         );
         match pane {
             Some(card) if !was_docked && self.inspector_docked_open(card) => {
-                crate::interaction::lead_tab_to(context_sections::section_header_id(
-                    card,
-                    context_sections::Section::Workspace,
-                ));
+                // The card's first header: the workspace's where it heads it.
+                let first = if self.workspace_heads(card) {
+                    context_sections::Section::Workspace
+                } else {
+                    context_sections::Section::Environment
+                };
+                crate::interaction::lead_tab_to(context_sections::section_header_id(card, first));
                 toggled
             }
             Some(card)
@@ -1676,8 +1679,12 @@ impl Cagents {
         });
     }
 
-    /// The worktree whose changes and files `card`'s inspector shows.
+    /// The worktree whose changes and files `card`'s inspector shows, which
+    /// a chat's shows none of.
     fn inspector_worktree(&self, card: CardId) -> Option<ActiveWorktreeKey> {
+        if !self.inspects_checkout(card) {
+            return None;
+        }
         self.pane_worktree_key(card, &self.work_summary(card).scope)
     }
 

@@ -1,10 +1,16 @@
-//! The menu beside the toggle at the top of a pane's inspector: quick actions
-//! on the pane's checkout.
+//! The pane's checkout actions at the top of its inspector: a terminal in
+//! its folder, an editor on it, the file manager at it, and, for a chat,
+//! its changes in an editor beside it.
 //!
-//! Each action leaves the inspector for the pane's folder: a terminal in it,
-//! an editor on it, or the file manager at it; and its branch's name can be
-//! copied. Its changes and files are the inspector's own sections, whose
-//! switch is always in view, so the menu doesn't repeat it.
+//! Each is an icon in the inspector's bar while the bar has room for it, and
+//! an item of the menu beside the toggle once it hasn't. The menu also holds
+//! what is wanted now and then: the other editors found, copying the
+//! branch, and the folder's details where the bar names the branch.
+//!
+//! A chat's inspector holds what its agent is doing, not the checkout's
+//! lists, so View changes opens them in the editor, where they are reviewed
+//! and committed. Every other pane's inspector lists its checkout's changes
+//! and files itself, so it doesn't repeat them with an action.
 
 use std::borrow::Cow;
 
@@ -19,8 +25,13 @@ pub(super) fn menu_id(card: CardId) -> widget::Id {
     card_control_id(card, "inspector.menu")
 }
 
-/// What the menu does. Each item names its pane rather than a folder, so it
-/// acts on where the pane works when it is pressed.
+/// The ID of `kind`'s icon in `card`'s inspector's bar.
+pub(super) fn action_id(card: CardId, kind: Kind) -> widget::Id {
+    card_control_id(card, &format!("inspector.action.{kind:?}"))
+}
+
+/// What the bar and its menu do. Each names its pane rather than a folder,
+/// so it acts on where the pane works when it is pressed.
 #[derive(Debug, Clone)]
 pub enum Action {
     /// A new terminal in the pane's folder, as a checkout's New terminal
@@ -35,6 +46,10 @@ pub enum Action {
     /// The pane's folder in the file manager, or a device's own files in a
     /// device window.
     ShowFolder(CardId),
+    /// The changes in the pane's folder in the editor beside it, from the
+    /// first the pane's conversation made, else the first uncommitted, else
+    /// the first its branch made.
+    ViewChanges(CardId),
     /// Copies the branch checked out in the pane's folder.
     CopyBranch(CardId),
     /// Shows or hides the pane's project, folder and branch beneath the
@@ -53,14 +68,25 @@ pub(super) enum Kind {
     NewTerminal,
     OpenInEditor,
     ShowFolder,
+    ViewChanges,
 }
 
-pub(super) const ORDER: [Kind; 3] = [Kind::NewTerminal, Kind::OpenInEditor, Kind::ShowFolder];
+/// Every action, in order; a pane whose inspector lists its changes itself
+/// has all but View changes.
+pub(super) const ORDER: [Kind; 4] = [
+    Kind::NewTerminal,
+    Kind::OpenInEditor,
+    Kind::ShowFolder,
+    Kind::ViewChanges,
+];
 
 const NO_FOLDER: &str = "This pane has no folder.";
 const NO_EDITOR: &str = "No supported editor was found on this computer.";
 const NO_REMOTE_EDITOR: &str =
     "No editor on this computer that opens files over SSH: VS Code, VSCodium, Cursor or Zed.";
+const NOT_LISTED: &str = "This folder isn't in Projects.";
+const NOT_GIT: &str = "This folder isn't a Git repository.";
+pub(super) const NO_CHANGES: &str = "Nothing has changed here.";
 
 /// One action on the pane's folder.
 pub(super) struct Entry {
@@ -69,18 +95,60 @@ pub(super) struct Entry {
     pub(super) title: String,
     /// What it runs, or why it can't run now.
     pub(super) press: Result<Action, Cow<'static, str>>,
-    /// Every editor found, for the editor action, each an item of its own.
+    /// Every editor found, for the editor action, each an item of its own
+    /// in the menu.
     editors: Vec<(String, String, widget::icon::Handle)>,
 }
 
 impl Cagents {
-    /// The button at the top of `card`'s inspector that opens its menu, and
-    /// the menu. `details` is whether the pane's project, folder and branch
-    /// show beneath the header, where the header itself doesn't open them.
-    pub(super) fn inspector_menu(
+    /// The checkout's actions in `card`'s inspector's bar, as many as `room`
+    /// controls hold, then the menu while it holds anything: the actions the
+    /// bar has no room for, the other editors found, Copy branch, and,
+    /// while `details` is given, whether the pane's project, folder and
+    /// branch show beneath the header, where the header itself doesn't
+    /// open them.
+    pub(super) fn inspector_bar(
         &self,
         card: CardId,
         details: Option<bool>,
+        room: usize,
+    ) -> Vec<Element<'_, Message>> {
+        let modal = self.modal_is_open();
+        let entries = self.inspector_toolbar_entries(card, crate::device::is_remote());
+        let (shown, menu) = bar_layout(
+            &entries,
+            room,
+            self.pane_place(card).branch.is_some() || details.is_some(),
+        );
+        let mut bar: Vec<Element<'_, Message>> = Vec::with_capacity(shown + 1);
+        for entry in entries.into_iter().take(shown) {
+            let button = crate::ui_controls::icon_button(entry.icon, entry.title)
+                .id(action_id(card, entry.kind))
+                .focus_stop();
+            bar.push(
+                match entry.press {
+                    Ok(action) => {
+                        button.on_press_maybe((!modal).then_some(Message::InspectorToolbar(action)))
+                    }
+                    Err(reason) => button.disabled_reason(reason),
+                }
+                .into(),
+            );
+        }
+        if menu {
+            bar.push(self.inspector_menu(card, details, shown));
+        }
+        bar
+    }
+
+    /// The button beside the toggle that opens `card`'s inspector's menu,
+    /// and the menu, which lists what the bar doesn't show of the actions
+    /// past its first `shown`.
+    fn inspector_menu(
+        &self,
+        card: CardId,
+        details: Option<bool>,
+        shown: usize,
     ) -> Element<'_, Message> {
         let modal = self.modal_is_open();
         let open = !modal && self.pane_inspectors.menu() == Some(card);
@@ -91,7 +159,7 @@ impl Cagents {
             .on_press_maybe((!modal).then_some(Message::InspectorToolbar(Action::Menu(card))));
         crate::ui_controls::popover(
             button,
-            open.then(|| self.inspector_menu_items(card, details)),
+            open.then(|| self.inspector_menu_items(card, details, shown)),
             widget::popover::Position::Bottom,
             crate::ui_controls::Close::new(
                 Message::InspectorToolbar(Action::CloseMenu),
@@ -101,9 +169,16 @@ impl Cagents {
         )
     }
 
-    /// The menu's items. The same actions on the folder show in every state;
-    /// one that cannot run now is disabled and says why.
-    fn inspector_menu_items(&self, card: CardId, details: Option<bool>) -> Element<'_, Message> {
+    /// The menu's items: the actions the bar has no room for, each editor
+    /// found by name, then Copy branch and the folder's details. An action
+    /// that cannot run now is disabled and says why. The editor whose icon
+    /// the bar shows isn't listed again.
+    fn inspector_menu_items(
+        &self,
+        card: CardId,
+        details: Option<bool>,
+        shown: usize,
+    ) -> Element<'_, Message> {
         let item = |icon: widget::icon::Handle,
                     title: String,
                     press: Result<Action, Cow<'static, str>>|
@@ -119,16 +194,25 @@ impl Cagents {
             })
         };
         let mut items = Vec::new();
-        for entry in self.inspector_toolbar_entries(card, crate::device::is_remote()) {
+        let entries = self.inspector_toolbar_entries(card, crate::device::is_remote());
+        for (index, entry) in entries.into_iter().enumerate() {
+            let in_bar = index < shown;
             if entry.kind == Kind::OpenInEditor && entry.press.is_ok() {
-                items.extend(entry.editors.into_iter().map(|(editor, name, icon)| {
-                    item(
-                        icon,
-                        format!("Open in {name}"),
-                        Ok(Action::OpenInEditor { card, editor }),
-                    )
-                }));
-            } else {
+                let skip = usize::from(in_bar);
+                items.extend(
+                    entry
+                        .editors
+                        .into_iter()
+                        .skip(skip)
+                        .map(|(editor, name, icon)| {
+                            item(
+                                icon,
+                                format!("Open in {name}"),
+                                Ok(Action::OpenInEditor { card, editor }),
+                            )
+                        }),
+                );
+            } else if !in_bar {
                 items.push(item(entry.icon, entry.title, entry.press));
             }
         }
@@ -178,7 +262,7 @@ impl Cagents {
     }
 
     /// What each of `card`'s quick actions is and whether it can run, in
-    /// the menu's order. `remote` is whether this is a device window,
+    /// the bar's order. `remote` is whether this is a device window,
     /// whose folders are on the device.
     pub(super) fn inspector_toolbar_entries(&self, card: CardId, remote: bool) -> Vec<Entry> {
         // Each acts with this computer's shell, editor or file manager.
@@ -187,8 +271,10 @@ impl Cagents {
             .map(super::device_refusals::elsewhere_notice);
         let directory = self.quick_action_directory(card);
         let folder = |action: Action| directory.map(|_| action).ok_or(Cow::Borrowed(NO_FOLDER));
+        let views_changes = !self.inspects_checkout(card);
         ORDER
             .into_iter()
+            .filter(|kind| *kind != Kind::ViewChanges || views_changes)
             .map(|kind| match kind {
                 Kind::NewTerminal => Entry {
                     kind,
@@ -249,6 +335,26 @@ impl Cagents {
                     }
                     .to_owned(),
                     press: folder(Action::ShowFolder(card)),
+                    editors: Vec::new(),
+                },
+                Kind::ViewChanges => Entry {
+                    kind,
+                    icon: Icon::Diff.handle(),
+                    title: "View changes".to_owned(),
+                    press: folder(Action::ViewChanges(card)).and_then(|action| {
+                        let directory = directory.expect("a folder to read");
+                        let worktree = self
+                            .sidebar_model
+                            .worktree_at(directory)
+                            .ok_or(Cow::Borrowed(NOT_LISTED))?;
+                        if self.folder_scope(&worktree) {
+                            Err(Cow::Borrowed(NOT_GIT))
+                        } else if self.nothing_changed_in(card, &worktree) {
+                            Err(Cow::Borrowed(NO_CHANGES))
+                        } else {
+                            Ok(action)
+                        }
+                    }),
                     editors: Vec::new(),
                 },
             })
@@ -317,6 +423,14 @@ impl Cagents {
                     self.handle_pull_request_ui(pull_request_ui::Action::OpenFolder(directory)),
                 ])
             }
+            Action::ViewChanges(card) => match self.quick_action_target(card) {
+                // The editor that opens beside the pane takes the keyboard.
+                Some(directory) => {
+                    self.pane_inspectors.close_menu();
+                    self.open_worktree_changes(card, directory)
+                }
+                None => self.leave_inspector_menu(card),
+            },
             Action::CopyBranch(card) => {
                 let focus = self.leave_inspector_menu(card);
                 let Some(branch) = self.pane_place(card).branch else {
@@ -360,6 +474,26 @@ impl Cagents {
     }
 }
 
+/// Whether `entry` is the editor action with more editors than the one its
+/// icon opens, which the menu lists by name.
+fn holds_other_editors(entry: &Entry) -> bool {
+    entry.kind == Kind::OpenInEditor && entry.press.is_ok() && entry.editors.len() > 1
+}
+
+/// How many of `entries` the bar shows in `room` controls, and whether it
+/// shows the menu too: always while `extras` are for it, else while it holds
+/// an action or an editor the bar doesn't. The menu takes the last action's
+/// place where there is no room for both.
+fn bar_layout(entries: &[Entry], room: usize, extras: bool) -> (usize, bool) {
+    let total = entries.len();
+    let mut shown = total.min(room);
+    let menu = extras || shown < total || entries[..shown].iter().any(holds_other_editors);
+    if menu && shown == room {
+        shown = room.saturating_sub(1);
+    }
+    (shown, menu)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,14 +510,14 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_shows_the_same_actions_in_every_state_and_says_why_one_cant_run() {
+    fn the_bar_shows_the_same_actions_in_every_state_and_says_why_one_cant_run() {
         let mut app = super::super::tests::context_inspector_test_app(true);
         let card = app.workspace.focused().unwrap();
 
         // A terminal with a folder and no editor found: the editor alone
         // can't run, and says why.
         let entries = app.inspector_toolbar_entries(card, false);
-        assert_eq!(kinds(&entries), ORDER);
+        assert_eq!(kinds(&entries), ORDER[..3]);
         assert_eq!(reasons(&entries), [None, Some(NO_EDITOR.to_owned()), None]);
 
         // Once editors are found, the first one opens the folder.
@@ -401,7 +535,7 @@ mod tests {
         ]
         .into();
         let entries = app.inspector_toolbar_entries(card, false);
-        assert_eq!(kinds(&entries), ORDER);
+        assert_eq!(kinds(&entries), ORDER[..3]);
         assert_eq!(reasons(&entries), [None, None, None]);
         assert_eq!(entries[1].title, "Open in VS Code");
         assert!(matches!(
@@ -412,7 +546,7 @@ mod tests {
         // In a device window the folder opens in the device's files, and an
         // editor that reaches the device opens it there.
         let entries = app.inspector_toolbar_entries(card, true);
-        assert_eq!(kinds(&entries), ORDER);
+        assert_eq!(kinds(&entries), ORDER[..3]);
         assert_eq!(reasons(&entries), [None, None, None]);
         assert_eq!(entries[1].title, "Open in VS Code");
         assert_eq!(entries[2].title, "Show in device files");
@@ -426,12 +560,13 @@ mod tests {
         // A pane that is gone has no folder: every action stays, disabled.
         let gone = CardId::new();
         let entries = app.inspector_toolbar_entries(gone, false);
-        assert_eq!(kinds(&entries), ORDER);
+        assert_eq!(kinds(&entries), ORDER[..3]);
         assert_eq!(reasons(&entries), vec![Some(NO_FOLDER.to_owned()); 3]);
     }
 
-    /// The menu lists what the header's icons did, every editor by name, and
-    /// closes for whatever is pressed in it.
+    /// The menu lists the actions the bar has no room for, every editor the
+    /// bar's icon doesn't open by name, and closes for whatever is pressed
+    /// in it.
     #[test]
     fn the_menu_holds_the_folders_actions_and_closes_once_used() {
         let mut app = super::super::tests::context_inspector_test_app(true);
@@ -452,23 +587,47 @@ mod tests {
         session.launch.working_directory = "/repo/main".into();
         app.workspace.resize_viewport(1400.0);
         app.open_pane_inspector_now(card);
-        let names = context_sections::tests::names_in(app.inspector_menu_items(card, Some(false)));
-        let expected = [
-            "New terminal here",
-            "Open in VS Code",
-            "Open in Zed",
-            "Show in file manager",
-            "Copy branch",
-            "Show folder details",
-        ];
-        // Each item is a button, and its label a text inside it.
-        let mut listed: Vec<&str> = Vec::new();
-        for name in names.iter().map(String::as_str) {
-            if expected.contains(&name) && !listed.contains(&name) {
-                listed.push(name);
+        let listed = |app: &Cagents, shown: usize| {
+            let every = [
+                "New terminal here",
+                "Open in VS Code",
+                "Open in Zed",
+                "Show in file manager",
+                "Copy branch",
+                "Show folder details",
+            ];
+            let names = context_sections::tests::names_in(app.inspector_menu_items(
+                card,
+                Some(false),
+                shown,
+            ));
+            // Each item is a button, and its label a text inside it.
+            let mut listed: Vec<&'static str> = Vec::new();
+            for name in names.iter().map(String::as_str) {
+                if let Some(&known) = every.iter().find(|known| **known == name)
+                    && !listed.contains(&known)
+                {
+                    listed.push(known);
+                }
             }
-        }
-        assert_eq!(listed, expected);
+            listed
+        };
+        assert_eq!(
+            listed(&app, 0),
+            [
+                "New terminal here",
+                "Open in VS Code",
+                "Open in Zed",
+                "Show in file manager",
+                "Copy branch",
+                "Show folder details",
+            ]
+        );
+        assert_eq!(
+            listed(&app, 3),
+            ["Open in Zed", "Copy branch", "Show folder details"],
+            "what the bar shows isn't listed again"
+        );
 
         let press = |app: &mut Cagents, action| drop(app.update(Message::InspectorToolbar(action)));
         press(&mut app, Action::Menu(card));
@@ -518,7 +677,7 @@ mod tests {
         let card = app.workspace.focused().unwrap();
         // The first item can run, and the editor, of which none is found,
         // can't.
-        let mut menu = app.inspector_menu_items(card, Some(false));
+        let mut menu = app.inspector_menu_items(card, Some(false), 0);
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let mut tree = Tree::new(menu.as_widget());
         let bounds = Rectangle::with_size(Size::new(MENU_WIDTH, 600.0));
@@ -620,5 +779,45 @@ mod tests {
         let entries = app.inspector_toolbar_entries(card, true);
         assert!(matches!(entries[0].press, Ok(Action::NewTerminal(id)) if id == card));
         assert!(matches!(entries[2].press, Ok(Action::ShowFolder(id)) if id == card));
+    }
+
+    /// The bar shows the actions while it has room for them, and the menu
+    /// beside them only while the menu holds something; short of room, the
+    /// menu takes the last action's place.
+    #[test]
+    fn the_bar_shows_what_fits_and_the_menu_takes_the_rest() {
+        let entry = |kind, editors: usize| Entry {
+            kind,
+            icon: Icon::Terminal.handle(),
+            title: String::new(),
+            press: Ok(Action::CloseMenu),
+            editors: (0..editors)
+                .map(|index| (index.to_string(), index.to_string(), Icon::Edit.handle()))
+                .collect(),
+        };
+        let four = || {
+            ORDER
+                .map(|kind| entry(kind, 1))
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bar_layout(&four(), 5, false), (4, false), "room for all");
+        assert_eq!(
+            bar_layout(&four(), 5, true),
+            (4, true),
+            "the branch to copy"
+        );
+        assert_eq!(bar_layout(&four(), 4, false), (4, false));
+        assert_eq!(bar_layout(&four(), 4, true), (3, true));
+        assert_eq!(bar_layout(&four(), 2, false), (1, true));
+        assert_eq!(bar_layout(&four(), 1, false), (0, true), "the menu alone");
+        let mut editors = four();
+        editors[1] = entry(Kind::OpenInEditor, 2);
+        assert_eq!(
+            bar_layout(&editors, 5, false),
+            (4, true),
+            "the other editor"
+        );
+        assert_eq!(bar_layout(&editors, 1, false), (0, true));
     }
 }

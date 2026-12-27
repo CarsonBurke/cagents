@@ -2059,9 +2059,11 @@ fn the_open_inspectors_toggle_ends_its_toolbar() {
 }
 
 /// A narrow inspector's header takes a second line rather than losing any of
-/// its controls, or the branch's room to them.
+/// its section's controls, or the branch's room to them. The actions on the
+/// pane's folder it has no room for move into its menu.
 #[test]
 fn a_narrow_inspectors_header_keeps_every_control() {
+    use super::super::inspector_toolbar::{Kind, ORDER, action_id};
     let mut app = super::super::tests::context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
     let mut drawn = |width: f32| {
@@ -2075,11 +2077,16 @@ fn a_narrow_inspectors_header_keeps_every_control() {
             "{width}"
         );
         let (panel, controls) = panel_and_controls(&app, card, size);
-        let controls: Vec<iced::Rectangle> = controls
+        let controls: Vec<_> = controls
             .into_iter()
-            .map(|(_, bounds)| bounds)
-            .filter(|bounds| bounds.width > crate::splitter::WIDTH && bounds.x >= panel.x)
+            .filter(|(_, bounds)| bounds.width > crate::splitter::WIDTH && bounds.x >= panel.x)
             .collect();
+        let actions: Vec<widget::Id> = ORDER.map(|kind: Kind| action_id(card, kind)).into();
+        let (actions, controls): (Vec<_>, Vec<_>) = controls
+            .into_iter()
+            .partition(|(id, _)| id.as_ref().is_some_and(|id| actions.contains(id)));
+        let controls: Vec<iced::Rectangle> =
+            controls.into_iter().map(|(_, bounds)| bounds).collect();
         for bounds in &controls {
             assert!(
                 bounds.x + bounds.width <= panel.x + panel.width + 0.5,
@@ -2090,16 +2097,18 @@ fn a_narrow_inspectors_header_keeps_every_control() {
             .iter()
             .map(|bounds| bounds.center_y().round() as i32)
             .collect();
-        (controls.len(), lines.len(), panel.width)
+        (controls.len(), actions.len(), lines.len(), panel.width)
     };
-    let (wide, one, _) = drawn(1600.0);
-    let (narrow, two, room) = drawn(920.0);
+    let (wide, all, one, _) = drawn(1600.0);
+    let (narrow, fewer, two, room) = drawn(920.0);
     assert!(
         room < 320.0,
         "narrow enough to need the second line: {room}"
     );
     assert_eq!(narrow, wide);
     assert_eq!(two, one + 1);
+    assert_eq!(all, 3, "a terminal's bar has room for its folder's actions");
+    assert!(fewer < all, "the menu holds the rest");
 }
 
 #[test]
@@ -2575,76 +2584,6 @@ fn the_toggle_stays_put_as_the_inspector_opens() {
         })
         .count();
     assert!(switch >= 2, "the switch keeps its size: {controls:?}");
-}
-
-/// The section's own header is pinned above the list, so asking for the
-/// changes takes the list back to its start, where they are.
-#[test]
-fn showing_changes_scrolls_back_to_them_beneath_the_cards_header() {
-    use cosmic::iced::advanced::widget::{Operation, operation};
-    use std::sync::Mutex;
-
-    struct Offset {
-        list: widget::Id,
-        seen: Arc<Mutex<Option<f32>>>,
-    }
-    impl<T> Operation<T> for Offset {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
-            visit(self);
-        }
-        fn scrollable(
-            &mut self,
-            id: Option<&widget::Id>,
-            _: iced::Rectangle,
-            _: iced::Rectangle,
-            translation: iced::Vector,
-            _: &mut dyn operation::Scrollable,
-        ) {
-            if id == Some(&self.list) {
-                *self.seen.lock().unwrap() = Some(translation.y);
-            }
-        }
-    }
-
-    let (mut app, terminal) = worktree_app();
-    // The main worktree with its changes, which binding the fix worktree let
-    // go of, in a pane too short for them.
-    app.sidebar_model = sidebar::test_support::panel_model();
-    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
-    let CardKind::Terminal(session) = &mut app.card_state_mut(terminal).unwrap().kind else {
-        unreachable!("the test app's pane is a terminal")
-    };
-    session.launch.working_directory = MAIN.into();
-    let size = iced::Size::new(1400.0, 120.0);
-    app.workspace.resize_viewport(size.width);
-    app.open_pane_inspector_now(terminal);
-    assert!(app.workspace_heads(terminal));
-    let mut cache = cosmic::iced::runtime::user_interface::Cache::new();
-    let list = card_sections_id(terminal);
-    let mut offset_after = |app: &Cagents, task: Task<Message>| {
-        let seen = Arc::new(Mutex::new(None));
-        drop(pane_keyboard(app, terminal, size, &mut cache, task, &[]));
-        let read = iced::runtime::task::widget(Offset {
-            list: list.clone(),
-            seen: seen.clone(),
-        });
-        drop(pane_keyboard(app, terminal, size, &mut cache, read, &[]));
-        let offset = *seen.lock().unwrap();
-        offset.expect("the card's list is drawn")
-    };
-    let down = iced::widget::scrollable::scroll_to(
-        card_sections_id(terminal),
-        iced::widget::scrollable::AbsoluteOffset {
-            x: None,
-            y: Some(20.0),
-        },
-    );
-    assert!(offset_after(&app, down) > 0.0, "the list scrolls");
-    let show = app.handle_pull_request_ui(pull_request_ui::Action::ShowChanges {
-        card: terminal,
-        path: MAIN.into(),
-    });
-    assert_eq!(offset_after(&app, show), 0.0);
 }
 
 /// A menu left open in a pane that leaves the screen closes, rather than

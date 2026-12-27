@@ -2676,19 +2676,20 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.close_footer_menus();
                 }
+                // The editor beside the chat lists every change the turn
+                // card has no room for.
                 let scope = self.work_summary(target.card).scope;
-                let folder = self
+                let path = self
                     .pane_worktree_key(target.card, &scope)
-                    .map_or_else(|| self.active_folder_scope(), |key| self.folder_scope(&key));
-                if !folder {
-                    self.pane_inspectors.set_workspace_view(
-                        target.card,
-                        context_sections::WorkspaceView::SourceControl,
-                    );
-                }
-                self.context_sections.changes_shown = true;
-                return self
-                    .reveal_context_section(target.card, context_sections::Section::Workspace);
+                    .map(|key| key.canonical_path)
+                    .or_else(|| {
+                        self.quick_action_directory(target.card)
+                            .map(std::path::Path::to_path_buf)
+                    });
+                return match path {
+                    Some(path) => self.open_worktree_changes(target.card, path),
+                    None => Task::none(),
+                };
             }
             Action::ChangeSelect(target, key) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
