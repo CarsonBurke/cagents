@@ -1369,19 +1369,70 @@ impl Registry {
         &self,
         now: u64,
     ) -> Result<(Vec<Message>, Option<u64>), String> {
-        let (messages, released) = self.delivery_heads(now)?;
+        let everyone = self.pending_message_lineages_including_exact()?;
+        let (messages, released) = self.delivery_heads(now, &everyone)?;
         Ok((
             messages.into_iter().map(|head| head.message).collect(),
             released,
         ))
     }
 
-    /// What cagents itself sent is in a line of its own: it can have to wait
-    /// for a turn to end that another's message may join.
+    /// The recipients of pending messages that something here could take one
+    /// for: those with a conversation, as `hosted` names them, and those with an
+    /// open agent, whose conversation a message opens. Mail for any other waits
+    /// until it is back, which can take as long as mail is kept, and most of it
+    /// can be such.
+    pub(crate) fn reachable_recipients(
+        &self,
+        hosted: &std::collections::BTreeSet<Lineage>,
+    ) -> Result<std::collections::BTreeSet<Lineage>, String> {
+        let waiting = self.pending_message_lineages_including_exact()?;
+        let mut has_agent = self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM live_agents WHERE session_id = ?1)
+                     OR EXISTS(SELECT 1 FROM session_lineages l
+                               JOIN live_agents a ON a.session_id = l.session_id
+                               WHERE l.lineage = ?1)",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut reachable = std::collections::BTreeSet::new();
+        for lineage in waiting {
+            if hosted.contains(&lineage)
+                || has_agent
+                    .query_row([lineage.to_string()], |row| row.get::<_, bool>(0))
+                    .map_err(|error| error.to_string())?
+            {
+                reachable.insert(lineage);
+            }
+        }
+        Ok(reachable)
+    }
+
+    /// The oldest pending message each of `recipients` may now receive, and when
+    /// the next reply held for any waiting asker is released. What cagents
+    /// itself sent is in a line of its own: it can have to wait for a turn to
+    /// end that another's message may join.
     pub(crate) fn delivery_heads(
         &self,
         now: u64,
+        recipients: &std::collections::BTreeSet<Lineage>,
     ) -> Result<(Vec<DeliveryHead>, Option<u64>), String> {
+        let released: Option<i64> = self
+            .db
+            .prepare_cached(
+                "SELECT MIN(asked.wait_until_ms) FROM messages m
+                 JOIN messages asked ON asked.id = m.reply_to
+                 WHERE m.state = 'pending' AND asked.wait_until_ms > ?1",
+            )
+            .and_then(|mut released| released.query_row([now as i64], |row| row.get(0)))
+            .map_err(|error| error.to_string())?;
+        let released = released.map(|ms| ms as u64);
+        if recipients.is_empty() {
+            return Ok((Vec::new(), released));
+        }
+        let recipients: Vec<String> = recipients.iter().map(Lineage::to_string).collect();
+        let recipients = serde_json::to_string(&recipients).map_err(|error| error.to_string())?;
         let mut statement = self
             .db
             .prepare_cached(&format!(
@@ -1395,7 +1446,8 @@ impl Registry {
                          ) AS position
                          FROM messages m INDEXED BY messages_pending
                          LEFT JOIN messages asked ON asked.id = m.reply_to
-                         WHERE m.state = 'pending' AND m.recipient_lineage IS NOT NULL
+                         WHERE m.state = 'pending'
+                           AND m.recipient_lineage IN (SELECT value FROM json_each(?3))
                            AND (asked.wait_until_ms IS NULL OR asked.wait_until_ms <= ?1)
                      ) WHERE position = 1
                  )
@@ -1403,37 +1455,30 @@ impl Registry {
             ))
             .map_err(|error| error.to_string())?;
         let messages = statement
-            .query_map(params![now as i64, Party::cagents().title], |row| {
-                let exact = row
-                    .get::<_, Option<String>>(12)?
-                    .map(|id| {
-                        id.parse::<TerminalId>().map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                12,
-                                rusqlite::types::Type::Text,
-                                Box::new(error),
-                            )
+            .query_map(
+                params![now as i64, Party::cagents().title, recipients],
+                |row| {
+                    let exact = row
+                        .get::<_, Option<String>>(12)?
+                        .map(|id| {
+                            id.parse::<TerminalId>().map_err(|error| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    12,
+                                    rusqlite::types::Type::Text,
+                                    Box::new(error),
+                                )
+                            })
                         })
+                        .transpose()?;
+                    Ok(DeliveryHead {
+                        message: message(row)?,
+                        exact,
                     })
-                    .transpose()?;
-                Ok(DeliveryHead {
-                    message: message(row)?,
-                    exact,
-                })
-            })
+                },
+            )
             .and_then(Iterator::collect)
             .map_err(|error| error.to_string())?;
-        let released: Option<i64> = self
-            .db
-            .query_row(
-                "SELECT MIN(asked.wait_until_ms) FROM messages m
-                 JOIN messages asked ON asked.id = m.reply_to
-                 WHERE m.state = 'pending' AND asked.wait_until_ms > ?1",
-                [now as i64],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?;
-        Ok((messages, released.map(|ms| ms as u64)))
+        Ok((messages, released))
     }
 
     /// The oldest message to `agent`'s conversation that waits to become one
