@@ -4,6 +4,7 @@ use super::read::{self, Place};
 use super::store::{Progress, Store, Turn};
 use crate::agent::Provider;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -42,6 +43,9 @@ pub struct Counter {
     /// its last record may be cut off, or it can't be opened.
     done: HashMap<PathBuf, u64>,
     pending: VecDeque<Transcript>,
+    /// Those of `pending` that a turn which ended waits for. Its cost is saved
+    /// already, so what it used is saved as soon as they are read.
+    ended: HashSet<PathBuf>,
     progress: Progress,
     /// When the transcripts were looked over the time before.
     before_ms: Option<i64>,
@@ -61,6 +65,7 @@ impl Counter {
             running: HashMap::new(),
             done: HashMap::new(),
             pending: VecDeque::new(),
+            ended: HashSet::new(),
             before_ms: None,
             saved_ms: 0,
             unsaved: false,
@@ -112,6 +117,7 @@ impl Counter {
                 .filter(|transcript| self.wants(transcript))
                 .collect(),
         );
+        self.ended.clear();
         self.before_ms = self.progress.at_ms;
         self.progress.at_ms = Some(sweep.now_ms);
         self.unsaved = true;
@@ -131,11 +137,28 @@ impl Counter {
             self.settled.insert(turn.session.to_owned(), turn.now.at_ms);
         }
         if let Some((root, path)) = transcript {
-            for transcript in find::of_conversation(root, path, cancel) {
-                self.pending.retain(|other| other.path != transcript.path);
-                if self.wants(&transcript) {
-                    self.pending.push_front(transcript);
+            let mut found = find::of_conversation(root, path, cancel);
+            let paths: HashSet<PathBuf> = found.iter().map(|found| found.path.clone()).collect();
+            found.retain(|transcript| self.wants(transcript));
+            // The copies it was continued from still count first.
+            let names: HashSet<OsString> = found
+                .iter()
+                .filter_map(|transcript| transcript.path.file_name())
+                .map(OsStr::to_owned)
+                .collect();
+            for transcript in std::mem::take(&mut self.pending) {
+                let copied = transcript.path.file_name();
+                if paths.contains(&transcript.path) {
+                    self.ended.remove(&transcript.path);
+                } else if copied.is_some_and(|name| names.contains(name)) {
+                    found.push(transcript);
+                } else {
+                    self.pending.push_back(transcript);
                 }
+            }
+            for transcript in find::order(found).into_iter().rev() {
+                self.ended.insert(transcript.path.clone());
+                self.pending.push_front(transcript);
             }
         }
         Ok(())
@@ -170,7 +193,8 @@ impl Counter {
     /// Reads one step, and answers how many bytes it took: `None` once
     /// nothing waits.
     pub fn step(&mut self, now_ms: i64, cancel: &AtomicBool) -> Result<Option<u64>, String> {
-        // A save that failed is tried again before anything more is held.
+        // Where the last save failed and one is still due, it comes before
+        // more is read.
         self.save_if_due(now_ms)?;
         let Some(transcript) = self.pending.front().cloned() else {
             return Ok(None);
@@ -187,9 +211,7 @@ impl Counter {
             // It is gone, or can't be read as it is.
             if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 self.done.insert(transcript.path, transcript.len);
-                self.pending.pop_front();
-                self.unsaved = true;
-                self.save_if_due(now_ms)?;
+                self.passed(now_ms)?;
             }
             return Ok(Some(0));
         };
@@ -207,11 +229,25 @@ impl Counter {
             if !step.held {
                 self.done.insert(transcript.path, transcript.len);
             }
-            self.pending.pop_front();
+            self.passed(now_ms)?;
+        } else {
+            self.unsaved = true;
+            self.save_if_due(now_ms)?;
         }
-        self.unsaved = true;
-        self.save_if_due(now_ms)?;
         Ok(Some(step.bytes))
+    }
+
+    /// Goes on to the next transcript.
+    fn passed(&mut self, now_ms: i64) -> Result<(), String> {
+        self.unsaved = true;
+        let ended = self
+            .pending
+            .pop_front()
+            .is_some_and(|transcript| self.ended.remove(&transcript.path));
+        if ended && self.ended.is_empty() {
+            return self.save(now_ms);
+        }
+        self.save_if_due(now_ms)
     }
 
     /// Saves what was read, once nothing more waits or enough is held.
