@@ -190,6 +190,25 @@ impl ControlClient {
         .transpose()
     }
 
+    /// Reads the non-secret model catalog across configured providers and
+    /// accounts; see [`crate::terminal_ipc::named::ModelCatalog`]. `Ok(None)`
+    /// from a daemon that predates it.
+    pub fn model_catalog(
+        &mut self,
+        request: crate::terminal_ipc::named::ModelCatalog,
+        deadline: Option<Instant>,
+    ) -> Result<Option<crate::model_catalog::Report>, ControlError> {
+        let timeout = if request.refresh {
+            ACCOUNT_MODELS_TIMEOUT
+        } else {
+            super::IO_TIMEOUT
+        };
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + timeout);
+        Ok(self
+            .request_named_until(request, deadline)?
+            .map(|reply| reply.0))
+    }
+
     /// Offers a device's daemon this computer's desktop for its notices; see
     /// [`crate::terminal_ipc::named::PresentNotices`]. `Ok(None)` from a
     /// daemon that predates it, which shows them on its own desktop.

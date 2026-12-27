@@ -134,6 +134,7 @@ pub enum Capability {
     ChatRequestTimes,
     DaemonShutdownWaiting,
     WorktreeRemovalBlocker,
+    ModelCatalog,
 }
 
 impl Capability {
@@ -238,6 +239,7 @@ impl Capability {
         Self::ChatRequestTimes,
         Self::DaemonShutdownWaiting,
         Self::WorktreeRemovalBlocker,
+        Self::ModelCatalog,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -346,6 +348,7 @@ impl Capability {
             Self::ChatRequestTimes => "chat.request_times.v1",
             Self::DaemonShutdownWaiting => "daemon.shutdown_waiting.v1",
             Self::WorktreeRemovalBlocker => "worktree.removal_blocker.v1",
+            Self::ModelCatalog => "models.catalog.v1",
         }
     }
 

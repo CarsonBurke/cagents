@@ -19,16 +19,16 @@ use crate::terminal_ipc::named::{
     ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
     DaemonShutdownWaiting, DaemonShutdownWaitingReply, HostedChat, InterruptAgent, LimitWaitChange,
     LimitWaits, MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions,
-    MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
-    PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded,
-    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
-    ResolveExistingChat, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
-    ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
-    StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
-    TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
-    UsageReportReply, WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack,
-    WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
-    WorktreeCreation,
+    MobileSessionsV2, ModelCatalog, ModelCatalogReply, NamedEnvelope, Operation,
+    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
+    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
+    SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
+    ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
+    StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
+    UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport, UsageReportReply,
+    WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
+    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -267,6 +267,7 @@ fn dispatch(
         Some(AccountModels::CAPABILITY) => accounts::models(host, client_id, frame, proof),
         Some(AccountCheck::CAPABILITY) => accounts::check(host, client_id, frame, proof),
         Some(AccountReport::CAPABILITY) => accounts::report(host, client_id, frame, proof),
+        Some(ModelCatalog::CAPABILITY) => accounts::model_catalog(host, client_id, frame, proof),
         Some(RoutingUsage::CAPABILITY) => accounts::routing_usage(host, client_id, frame, proof),
         Some(crate::workspace_model::arrange::Arrangement::CAPABILITY) => {
             workspace::arrange(host, client_id, frame, proof)

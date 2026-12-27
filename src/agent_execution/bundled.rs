@@ -94,6 +94,8 @@ const BUNDLED: &[&str] = &[
     "d7f7e7cee2a23b06e082a0b18bf317bcce899bb033047d5ccb797654e227119f",
     // A task for a working agent and a message for its turn are told apart.
     "ff73cefa05d9dae53fac6e43b04a38977f70152f4b92e4d01e38fcda860ef848",
+    // #11534: model discovery, catalog-backed model resolution, and portable permissions.
+    "8d5358c03b297639f9b576e009b472d3a743b4ffb5c92907f95159f1351fc487",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its

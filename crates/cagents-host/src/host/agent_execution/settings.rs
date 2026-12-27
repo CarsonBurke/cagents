@@ -449,16 +449,50 @@ pub(super) fn commands(
                 .join(", ")
         };
         let model = match &settings.model {
-            Some(id) => snapshot
-                .models
-                .iter()
-                .find(|model| &model.id == id)
-                .ok_or_else(|| {
-                    format!(
-                        "{label} doesn't offer the model {id:?}. Choose one of: {}",
-                        choices()
-                    )
-                })?,
+            Some(id) => {
+                match crate::model_catalog::resolve_in_provider(provider, &snapshot.models, id) {
+                    crate::model_catalog::Resolution::Resolved {
+                        model: resolved, ..
+                    } => snapshot
+                        .models
+                        .iter()
+                        .find(|model| model.id == resolved)
+                        .ok_or_else(|| {
+                            format!(
+                                "{label} doesn't offer the model {id:?}. Choose one of: {}",
+                                choices()
+                            )
+                        })?,
+                    crate::model_catalog::Resolution::Ambiguous { matches, .. } => {
+                        let matching = matches
+                            .iter()
+                            .map(|m| {
+                                if m.label == m.id {
+                                    m.id.clone()
+                                } else {
+                                    format!("{} ({})", m.id, m.label)
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(format!(
+                            "Multiple {label} models match {id:?}. Choose one of: {matching}"
+                        ));
+                    }
+                    crate::model_catalog::Resolution::ProviderMismatch { named, .. } => {
+                        return Err(format!(
+                            "{id:?} names a {} model, but this agent uses {label}",
+                            named.label()
+                        ));
+                    }
+                    crate::model_catalog::Resolution::NotFound { .. } => {
+                        return Err(format!(
+                            "{label} doesn't offer the model {id:?}. Choose one of: {}",
+                            choices()
+                        ));
+                    }
+                }
+            }
             // The listed default where none has been chosen, as the picker
             // shows it.
             None => {
@@ -669,6 +703,50 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("has no reasoning effort to set"), "{error}");
+    }
+
+    #[test]
+    fn a_short_family_name_resolves_in_agent_set_and_ambiguity_is_refused() {
+        let model = |id: &str, label: &str, reasoning: &[&str]| chat::Model {
+            id: id.into(),
+            label: label.into(),
+            reasoning: reasoning.iter().map(|level| (*level).into()).collect(),
+        };
+        let mut agy = chat::Snapshot {
+            models: vec![
+                model("gemini-4-neon", "Gemini Neon", &["low", "high"]),
+                model("gemini-4-carbon", "Gemini Carbon", &["low", "high"]),
+                model("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", &[]),
+                model("gemini-pro-orchestrator", "Orchestrator (Carbon)", &[]),
+            ],
+            selected_model: Some("gemini-4-neon".into()),
+            reasoning: Some("high".into()),
+            ..chat::Snapshot::default()
+        };
+        agy.capabilities.model_selection = true;
+        assert_eq!(
+            commands(
+                Provider::Antigravity,
+                &agy,
+                &settings(Some("carbon"), None, None),
+            )
+            .unwrap(),
+            [set("gemini-4-carbon", Some("high"))]
+        );
+        let ambiguous = commands(
+            Provider::Antigravity,
+            &agy,
+            &settings(Some("orchestrator"), None, None),
+        )
+        .unwrap_err();
+        assert!(
+            ambiguous.contains("Multiple Antigravity models match"),
+            "{ambiguous}"
+        );
+        assert!(
+            ambiguous.contains("gemini-pro-orchestrator-neon"),
+            "{ambiguous}"
+        );
     }
 
     #[test]

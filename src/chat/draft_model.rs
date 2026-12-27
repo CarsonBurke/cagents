@@ -110,6 +110,17 @@ fn primary_checkout(directory: &Path) -> Option<PathBuf> {
         .flatten()
 }
 
+/// Names Claude Code always takes, for whichever model each means now. Its
+/// list can have one of them only as its default's label.
+const CLAUDE_ALIASES: [&str; 6] = ["opus", "sonnet", "haiku", "fable", "best", "opusplan"];
+
+/// Whether Claude Code takes `model` without listing it: an alias or a full
+/// ID, either with a context size.
+pub fn claude_takes_unlisted(model: &str) -> bool {
+    let bare = model.split_once('[').map_or(model, |(bare, _)| bare);
+    model.contains("claude") || CLAUDE_ALIASES.contains(&bare)
+}
+
 /// The one of `models` that `configured` means. Settings take a listed
 /// model's ID or alias, either with a context size such as `opus[1m]`, or the
 /// full name of one listed by its alias.

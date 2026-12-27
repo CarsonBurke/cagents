@@ -37,6 +37,90 @@ pub enum Tier {
     Full,
 }
 
+/// Provider-independent permission levels accepted by `--permission-mode` /
+/// `--permissions`. Each level translates to a provider's concrete launch mode
+/// (never escalating silently when a provider has no mode for that level) and
+/// then passes through [`Ceiling::child`] unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortablePermission {
+    /// Read/explore only, whatever the person's settings allow where the
+    /// provider can say so, and within any read-only agent's own mode.
+    ReadOnly,
+    /// Ask before edits and commands.
+    Ask,
+    /// Apply edits automatically; ask before or sandbox commands.
+    Edit,
+    /// Nothing asks (`bypassPermissions`, `never/danger-full-access`, `yolo`).
+    Full,
+}
+
+impl PortablePermission {
+    /// All portable level names, from strictest to loosest.
+    pub const NAMES: [&'static str; 4] = ["read-only", "ask", "edit", "full"];
+
+    /// Parses one of [`Self::NAMES`] (case-insensitive).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "read-only" => Some(Self::ReadOnly),
+            "ask" => Some(Self::Ask),
+            "edit" => Some(Self::Edit),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::Ask => "ask",
+            Self::Edit => "edit",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn tier(self) -> Tier {
+        match self {
+            Self::ReadOnly => Tier::ReadOnly,
+            Self::Ask => Tier::Ask,
+            Self::Edit => Tier::AutoEdit,
+            Self::Full => Tier::Full,
+        }
+    }
+
+    /// Resolves this portable level to `provider`'s concrete spec mode, or
+    /// refuses when `provider` has no matching mode rather than silently
+    /// escalating to a looser one.
+    pub fn resolve(self, provider: Provider) -> Result<&'static str, String> {
+        match (self, provider) {
+            (Self::ReadOnly, Provider::Claude) => Ok(READ_ONLY),
+            (Self::ReadOnly, Provider::Antigravity) => Ok("plan"),
+            (Self::ReadOnly, Provider::Codex) => Ok("untrusted/read-only"),
+            (Self::ReadOnly, Provider::Muse | Provider::Omp) => Err(format!(
+                "{} has no read-only permission mode; choose {}",
+                provider.label(),
+                provider.permission_mode_choices()
+            )),
+            (Self::Ask, Provider::Claude | Provider::Antigravity) => Ok("default"),
+            (Self::Ask, Provider::Codex) => Ok("untrusted/workspace-write"),
+            (Self::Ask, Provider::Muse) => Ok("manual"),
+            (Self::Ask, Provider::Omp) => Ok("always-ask"),
+            (Self::Edit, Provider::Claude | Provider::Antigravity) => Ok("acceptEdits"),
+            (Self::Edit, Provider::Codex) => Ok("on-request/workspace-write"),
+            (Self::Edit, Provider::Omp) => Ok("write"),
+            (Self::Edit, Provider::Muse) => Err(format!(
+                "{} has no edit-only permission mode; choose {}",
+                provider.label(),
+                provider.permission_mode_choices()
+            )),
+            (Self::Full, Provider::Claude | Provider::Antigravity | Provider::Muse) => {
+                Ok("bypassPermissions")
+            }
+            (Self::Full, Provider::Codex) => Ok("never/danger-full-access"),
+            (Self::Full, Provider::Omp) => Ok("yolo"),
+        }
+    }
+}
+
 /// Claude's modes, which an ACP agent also names its own by, from strictest.
 ///
 /// `dontAsk/read-only` is no mode of Claude Code's but the options cagents

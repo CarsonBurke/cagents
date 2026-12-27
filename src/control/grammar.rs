@@ -18,6 +18,7 @@ mod handle;
 pub mod linear;
 pub mod messages;
 pub mod mobile_notify;
+pub mod models;
 pub mod providers;
 pub mod resume;
 pub mod sessions;
@@ -37,6 +38,7 @@ pub use gh::GhCommand;
 pub use handle::{Handle, starts_an_id};
 pub use linear::LinearCommand;
 pub use messages::{AskArgs, InboxArgs, ReplyArgs, SendArgs};
+pub use models::ModelsArgs;
 pub use providers::ProviderCommand;
 pub use resume::ResumeArgs;
 pub use sessions::SessionsArgs;
@@ -216,6 +218,7 @@ impl TopCommand {
             Self::Agent {
                 command: AgentCommand::List { fields },
             } => !fields.is_empty(),
+            Self::Models(arguments) => arguments.selects_fields(),
             Self::Work { command, list } => match command {
                 Some(WorkCommand::List(list)) => list.selects_fields(),
                 Some(_) => false,
@@ -352,6 +355,12 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: AgentCommand,
     },
+    /// List available models across providers and accounts.
+    #[command(
+        alias = "model",
+        after_help = "Reads what the background service last observed from each provider without spending usage; pass --refresh to ask the installed CLIs. `cagents agent spawn --model` accepts any listed ID, <provider>/<id>, or short family name such as `neon` or `astra`."
+    )]
+    Models(ModelsArgs),
     /// Message another agent.
     #[command(
         aliases = ["message", "tell"],
