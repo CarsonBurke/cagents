@@ -1359,7 +1359,6 @@ the published status may be newer than the one you started from.
 | `--withdraw V --reason TEXT` | V is taken back, on every platform unless `--target PLATFORM` after it names some. Can be given several times |
 | `--go-back` | after `--withdraw`: computers that run V should leave it (0.2.20 doesn't act on this yet). Only a release key can say this |
 | `--restore V` | V is no longer taken back |
-| `--candidate V` | V, published but newer than the latest release, is offered to 0.2.20 and 0.2.21 with `early_updates = true`; `none` ends that. Later builds don't read it: they are offered [nightlies](#nightlies) |
 | `--latest V` | a note of the latest release, which no build acts on; `none` drops it |
 | `--new-turn` | begins a new turn, see below |
 
@@ -1367,12 +1366,7 @@ A status replaces the one before it as a whole, so `make` never drops anything
 unsaid. A `--withdraw` for a version that is taken back already must cover the
 same platforms and keep its `--go-back`, or come with `--restore`. A release that
 everybody was offered and that is a prerelease now was taken back, so every
-status has to name it, and it can't be a candidate again, unless
-`release nightly` made it a [nightly](#nightlies).
-
-Once everybody is offered a candidate, publish a status without it. Until then,
-those computers would keep to it even if it is taken off `latest`
-again. `make` without any option leaves it out by itself.
+status has to name it, unless `release nightly` made it a [nightly](#nightlies).
 
 #### Turns
 
