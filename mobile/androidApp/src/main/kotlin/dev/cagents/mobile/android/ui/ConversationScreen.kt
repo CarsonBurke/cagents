@@ -701,7 +701,7 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
             // The computer says when Send now can be asked for: into the turn, or a queue held after a stop.
             if (controls?.sendQueuedNow == true) {
                 TextButton(onClick = { vm.sendQueuedNow(session) }, enabled = connected) {
-                    Text(sendQueueNowLabel(waiting))
+                    Text(sendQueueNowLabel(waiting, withAgent))
                 }
             }
         }
@@ -712,7 +712,8 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
             val said = (listOf(queued.text) + queued.files).filter(String::isNotBlank).joinToString(" · ")
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 40.dp)) {
                 if (queued.withAgent) {
-                    Icon(Icons.AutoMirrored.Outlined.Send, "At the agent's next step", Modifier.size(14.dp), tint = muted)
+                    val taken = "With the agent, which reads it at its next step; it can't be taken back"
+                    Icon(Icons.AutoMirrored.Outlined.Send, taken, Modifier.size(14.dp), tint = muted)
                 } else {
                     Icon(Icons.Outlined.Schedule, null, Modifier.size(14.dp), tint = muted)
                 }

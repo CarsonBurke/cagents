@@ -105,8 +105,9 @@ class ComposingTest {
 
     @Test
     fun theQueueSaysWhatSendingItNowDoes() {
-        assertEquals("Send now", sendQueueNowLabel(1))
-        assertEquals("Send all 3 now", sendQueueNowLabel(3))
+        assertEquals("Send now", sendQueueNowLabel(waiting = 1, withAgent = 0))
+        assertEquals("Send all 3 now", sendQueueNowLabel(waiting = 3, withAgent = 0))
+        assertEquals("Send 2 now", sendQueueNowLabel(waiting = 2, withAgent = 1))
         assertNull(sendNowCaption(null))
         assertEquals("Stopped the turn to send the queue", sendNowCaption(SendNow.Stopped))
     }
@@ -117,7 +118,14 @@ class ComposingTest {
         assertEquals("2 queued for after this turn", queueTitle(waiting = 2, withAgent = 0, busy = true))
         assertEquals("Queued for the agent's next step", queueTitle(waiting = 0, withAgent = 1, busy = true))
         assertEquals("2 queued for the agent's next step", queueTitle(waiting = 0, withAgent = 2, busy = true))
-        assertEquals("3 queued, 1 for the agent's next step", queueTitle(waiting = 2, withAgent = 1, busy = true))
+        assertEquals(
+            "1 queued for the agent's next step, 2 for after this turn",
+            queueTitle(waiting = 2, withAgent = 1, busy = true),
+        )
         assertEquals("2 queued, waiting for you", queueTitle(waiting = 2, withAgent = 0, busy = false))
+        assertEquals(
+            "1 queued for the agent's next step, 1 waiting for you",
+            queueTitle(waiting = 1, withAgent = 1, busy = false),
+        )
     }
 }
