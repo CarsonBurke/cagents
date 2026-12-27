@@ -18055,17 +18055,21 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
     let note = "1 whitespace change hidden";
     let renderer = headless_renderer();
     let widths = |runtime: &RepositoryRuntime| {
-        let one_line = super::view::diff_header_one_line(runtime, Some("1024/2048"), true);
-        let wide = (one_line + 120.0).max(1400.0);
-        [320.0_f32, 400.0, one_line - 1.0, one_line, wide].map(|width| (width, width >= one_line))
+        ["1024/2048", "Not on this branch \u{b7} 3 left"]
+            .into_iter()
+            .flat_map(move |position| {
+                let one_line = super::view::diff_header_one_line(runtime, Some(position), true);
+                [320.0_f32, 400.0, 520.0, one_line - 1.0, one_line, 1400.0]
+                    .map(|width| (position, width, width >= one_line))
+            })
     };
-    let cases = [&plain, &noted]
-        .into_iter()
-        .flat_map(|runtime| widths(runtime).map(|(width, one_line)| (runtime, width, one_line)));
-    for (runtime, width, one_line) in cases {
+    let cases = [&plain, &noted].into_iter().flat_map(|runtime| {
+        widths(runtime).map(move |(position, width, one_line)| (runtime, position, width, one_line))
+    });
+    for (runtime, position, width, one_line) in cases {
         let review = DiffReview {
             stepper: Some(FileStepper {
-                position: "1024/2048".into(),
+                position: position.into(),
                 description: "File 2 of 5 unstaged".into(),
                 previous: Some(RepositoryAction::RetryDiff { card }),
                 next: Some(RepositoryAction::RetryDiff { card }),
@@ -18120,6 +18124,17 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
                     && bounds.y1 <= f64::from(node.bounds().height),
                 "{name} at {bounds:?} leaves a header {width} wide"
             );
+            if name == "Stage file" {
+                let shown = bounds.x1 - bounds.x0;
+                assert!(
+                    shown >= f64::from(crate::design::DENSE_ROW_HEIGHT),
+                    "{shown}"
+                );
+                // It says what it does as soon as its own line has the room.
+                if width >= 520.0 {
+                    assert!(shown > 80.0, "{position} at {width}: {shown}");
+                }
+            }
             names.push(name.to_owned());
         }
         for expected in [
@@ -18139,6 +18154,76 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
             std::ptr::eq(runtime, &noted),
             "{names:?}"
         );
+    }
+}
+
+/// What is said of a comparison comes and goes without moving the controls
+/// around it, on one line or two.
+#[test]
+fn the_diff_header_keeps_its_controls_in_place_as_its_notes_change() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    let card = CardId::new();
+    let renderer = headless_renderer();
+    let mut loading = RepositoryRuntime::shown_diff_fixture(card);
+    loading.source_surface = SourceSurface::Diff;
+    loading.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::Loading {
+            request: 1,
+            cancellation: CancellationToken::new(),
+        },
+    );
+    let mut noted = RepositoryRuntime::shown_diff_fixture(card);
+    noted.source_surface = SourceSurface::Diff;
+    noted.set_diff_ignore_whitespace(true);
+    noted.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(unspaced_diff("a\nb\n", "  a\nc\n"))),
+    );
+    for width in [440.0, 1400.0] {
+        let placed = [&loading, &noted].map(|runtime| {
+            let mut header = diff_header(
+                card,
+                runtime,
+                DiffReview {
+                    stepper: None,
+                    action: None,
+                    files: [false; 2],
+                },
+                &crate::shortcut_hints::EditorChords::default(),
+                std::convert::identity,
+            );
+            let mut tree = Tree::new(header.as_widget());
+            let node = header.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, 400.0)),
+            );
+            let nodes = header.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            [
+                "Compare",
+                "Previous change",
+                "Next change",
+                "Side by side",
+                "Ignore whitespace",
+            ]
+            .map(|name| {
+                let bounds = nodes
+                    .root()
+                    .iter()
+                    .chain(nodes.children())
+                    .find(|node| node.node().label() == Some(name))
+                    .and_then(|node| node.node().bounds())
+                    .unwrap_or_else(|| panic!("no {name}"));
+                (name, bounds.x0, bounds.x1)
+            })
+        });
+        assert_eq!(placed[0], placed[1], "{width}");
     }
 }
 

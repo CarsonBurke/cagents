@@ -1131,42 +1131,61 @@ fn header_has_standalone_staging(runtime: &RepositoryRuntime) -> bool {
         && !staging_choices(runtime).is_empty()
 }
 
-/// The width from which the diff header is one line, with its notes, while
-/// its action is an icon. With its label the action takes
-/// [`DIFF_HEADER_ACTION_WIDTH`] in the icon's place.
+/// The room a group of a diff header's controls takes, `width` wide itself,
+/// with the gap after it.
+fn diff_header_group(width: f32) -> f32 {
+    width + 2.0 * space::XXS + crate::design::TOOLBAR_GROUP_SPACING
+}
+
+/// What a diff header's first line takes in a narrow pane, but for the words
+/// beside the way through the files and what finishes with one: the scope,
+/// that way, and the spinner's slot between a gap at either side.
+fn diff_header_lead(runtime: &RepositoryRuntime, steps_files: bool) -> f32 {
+    use crate::design::{
+        DENSE_ROW_HEIGHT as BUTTON, ROW_ICON_SIZE, TOOLBAR_GROUP_SPACING, TOOLBAR_INSET,
+    };
+    let scoped = !runtime.directory_only && !runtime.reviews_pull_request();
+    let mut width = 2.0 * TOOLBAR_INSET + f32::from(ROW_ICON_SIZE) + 2.0 * TOOLBAR_GROUP_SPACING;
+    if scoped {
+        width += DIFF_HEADER_SCOPE_WIDTH + TOOLBAR_GROUP_SPACING;
+    }
+    if steps_files {
+        width += diff_header_group(2.0 * BUTTON);
+    }
+    width
+}
+
+/// The room for where the file is among those the header steps through. A
+/// short one keeps the counter's, so stepping seldom moves what follows.
+fn diff_header_position(position: &str) -> f32 {
+    crate::design::caption_width_bound(position).max(crate::design::STEPPER_LABEL_WIDTH)
+}
+
+/// The width from which the diff header is one line, with its notes and its
+/// action's label.
 pub(super) fn diff_header_one_line(
     runtime: &RepositoryRuntime,
     stepper: Option<&str>,
     has_action: bool,
 ) -> f32 {
     use crate::design::{
-        DENSE_ROW_HEIGHT as BUTTON, ROW_ICON_SIZE, STEPPER_LABEL_WIDTH, TOOLBAR_GROUP_SPACING,
-        TOOLBAR_INSET, caption_width_bound,
+        DENSE_ROW_HEIGHT as BUTTON, STEPPER_LABEL_WIDTH, TOOLBAR_GROUP_SPACING, caption_width_bound,
     };
-    let group = |width: f32| width + 2.0 * space::XXS + TOOLBAR_GROUP_SPACING;
-    let scoped = !runtime.directory_only && !runtime.reviews_pull_request();
-    2.0 * TOOLBAR_INSET
-        + if scoped {
-            DIFF_HEADER_SCOPE_WIDTH + TOOLBAR_GROUP_SPACING
-        } else {
-            0.0
-        }
-        + stepper.map_or(0.0, |label| group(2.0 * BUTTON + caption_width_bound(label)))
-        // The way through the changes, their counts, and the view's options.
-        + group(2.0 * BUTTON + STEPPER_LABEL_WIDTH)
+    diff_header_lead(runtime, stepper.is_some())
+        + stepper.map_or(0.0, diff_header_position)
+        // The way through the changes, what is said of them, and the view's
+        // options.
+        + diff_header_group(2.0 * BUTTON + STEPPER_LABEL_WIDTH)
         + DIFF_HEADER_COUNTS_WIDTH
         + TOOLBAR_GROUP_SPACING
-        + group(3.0 * BUTTON)
+        + diff_header_group(3.0 * BUTTON)
         + if runtime.can_retry_diff() {
-            group(BUTTON)
+            diff_header_group(BUTTON)
         } else {
             0.0
         }
-        // The spacer has a gap at either side, as the spinner's slot has.
-        + f32::from(ROW_ICON_SIZE)
-        + 2.0 * TOOLBAR_GROUP_SPACING
         + if has_action {
-            BUTTON + TOOLBAR_GROUP_SPACING
+            DIFF_HEADER_ACTION_WIDTH + TOOLBAR_GROUP_SPACING
         } else {
             0.0
         }
@@ -1213,14 +1232,27 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
     crate::ui_controls::responsive(move |size| {
         let has_action = review.action.is_some() || header_has_standalone_staging(runtime);
         let position = review.stepper.as_ref().map(|files| files.position.as_str());
-        let one_line = diff_header_one_line(runtime, position, has_action);
-        let one_row = size.width >= one_line;
-        let labelled =
-            size.width >= one_line - crate::design::DENSE_ROW_HEIGHT + DIFF_HEADER_ACTION_WIDTH;
+        let one_row = size.width >= diff_header_one_line(runtime, position, has_action);
+        // On a line of its own the action still says what it does wherever
+        // its label fits, and the words about the file give way to it.
+        let gap = crate::design::TOOLBAR_GROUP_SPACING;
+        let room = size.width - diff_header_lead(runtime, position.is_some());
+        let labelled = one_row
+            || room >= position.map_or(0.0, diff_header_position) + gap + DIFF_HEADER_ACTION_WIDTH;
+        let position_room = if labelled {
+            f32::INFINITY
+        } else if has_action {
+            (room - gap - crate::design::DENSE_ROW_HEIGHT).max(0.0)
+        } else {
+            room.max(0.0)
+        };
         let stepper = review.stepper.clone().map(|stepper| {
+            let width = diff_header_position(&stepper.position).min(position_room);
             let label = crate::interaction::tooltip(
-                crate::design::caption(stepper.position.clone())
-                    .wrapping(iced::widget::text::Wrapping::None),
+                widget::container(crate::ui_controls::FadeText::caption(
+                    stepper.position.clone(),
+                ))
+                .width(width),
                 stepper.description.clone(),
             );
             crate::ui_controls::toolbar_actions(vec![
@@ -1265,19 +1297,23 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
             lead.push(mapped(diff_scope(card, runtime)));
         }
         lead.extend(stepper);
-        let mut about = vec![mapped(changes)];
-        about.extend(counts.map(mapped));
-        about.extend(retry.map(mapped));
-        let notes = whitespace_note_label(runtime, true)
-            .map(|note| whitespace_note(card, runtime, note))
+        // What comes and goes as the comparison does. It follows the controls
+        // that stay, or shares one place among them, so that none of those
+        // moves or loses the keyboard.
+        let about = counts
             .into_iter()
+            .chain(retry)
+            .chain(
+                whitespace_note_label(runtime, true)
+                    .map(|note| whitespace_note(card, runtime, note)),
+            )
             .chain(mode_note(runtime).map(|note| crate::design::caption(note).into()))
             .map(mapped)
             .collect::<Vec<_>>();
         let line = |children: Vec<Element<'a, M>>| -> Element<'a, M> {
             widget::container(
                 widget::row::with_children(children)
-                    .spacing(crate::design::TOOLBAR_GROUP_SPACING)
+                    .spacing(gap)
                     .align_y(Alignment::Center)
                     .width(Length::Fill),
             )
@@ -1289,8 +1325,13 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
         };
         let spacer = iced::widget::Space::new().width(Length::Fill).into();
         if one_row {
-            lead.extend(about);
-            lead.extend(notes);
+            lead.push(mapped(changes));
+            lead.push(
+                widget::row::with_children(about)
+                    .spacing(gap)
+                    .align_y(Alignment::Center)
+                    .into(),
+            );
             lead.push(spacer);
             lead.push(mapped(spinner));
             lead.push(mapped(view));
@@ -1300,16 +1341,16 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
         lead.push(spacer);
         lead.push(mapped(spinner));
         lead.extend(action);
-        about.push(mapped(view));
-        about.extend(notes);
         // The narrowest pane has no room for a note beside these, so a group
         // that does not fit goes to the next line whole.
-        let about = widget::row::with_children(about)
-            .spacing(crate::design::TOOLBAR_GROUP_SPACING)
+        let mut second = vec![mapped(changes), mapped(view)];
+        second.extend(about);
+        let second = widget::row::with_children(second)
+            .spacing(gap)
             .align_y(Alignment::Center)
             .wrap()
             .vertical_spacing(space::S);
-        let about = widget::container(about)
+        let second = widget::container(second)
             .padding(iced::Padding {
                 top: 0.0,
                 right: crate::design::TOOLBAR_INSET,
@@ -1317,7 +1358,7 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
                 left: crate::design::TOOLBAR_INSET,
             })
             .width(Length::Fill);
-        widget::column::with_children([line(lead), about.into()])
+        widget::column::with_children([line(lead), second.into()])
             .width(Length::Fill)
             .into()
     })
@@ -1336,6 +1377,8 @@ fn diff_header_action<'a, M: Clone + 'a>(
         let button = icon_button(icon, action.label)
             .dense()
             .chord(action.chord)
+            // As the labelled one is.
+            .focus_stop()
             .on_press_maybe(action.message);
         return match action.disabled_reason {
             Some(reason) => button.disabled_reason(reason),
@@ -3668,6 +3711,8 @@ fn diff_scope(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, Reposito
         crate::ui_controls::select::select(names, selected, move |index| actions[index].clone())
             .name("Compare")
             .placeholder("Compare")
+            // One width for every choice, so choosing moves nothing.
+            .width(DIFF_HEADER_SCOPE_WIDTH)
             .text_size(crate::design::TEXT_CAPTION),
         "What the file is compared against",
     )
