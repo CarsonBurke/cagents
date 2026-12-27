@@ -2951,7 +2951,7 @@ impl Cagents {
                 if published {
                     dialog.found_branch();
                 }
-                let saved = self.pull_request_answered(&dialog, &result);
+                let saved = self.pull_request_answered(&mut dialog, &result);
                 let answered = match result {
                 Ok(PullRequestCreationOutcome::Created { url, pull_request, .. }) => {
                     self.status = Some(TransientNotice::success(
