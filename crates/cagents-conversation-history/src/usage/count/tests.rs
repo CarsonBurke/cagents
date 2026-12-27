@@ -460,6 +460,44 @@ fn a_turn_is_read_when_it_ends_also_through_a_link() {
 }
 
 #[test]
+fn helpers_behind_a_link_count_only_where_they_are_kept() {
+    let fixture = Fixture::new();
+    fixture.respond(0, &format!("{CHAT}.jsonl"), "one", 1);
+    fixture.respond(1, &format!("{CHAT}/subagents/agent-a.jsonl"), "two", 2);
+    let [linked, kept] = [0, 1].map(|account| fixture.transcript(account, CHAT));
+    std::os::unix::fs::symlink(kept, linked).unwrap();
+    let mut counter = fixture.counter();
+    fixture.look(&mut counter, &[(CHAT, START)], LATER);
+    fixture.settle(&mut counter, 0);
+    read(&mut counter, LATER);
+    let each = [("claude:a".to_owned(), 1), ("claude:b".to_owned(), 1)];
+    assert_eq!(by_account(&mut counter), each);
+}
+
+#[test]
+fn a_folder_that_accounts_share_counts_for_the_first() {
+    let fixture = Fixture::new();
+    let [linked, kept] = [0, 1].map(|account| fixture.roots[account].path.join("projects"));
+    std::fs::remove_dir_all(&linked).unwrap();
+    std::os::unix::fs::symlink(kept, linked).unwrap();
+    fixture.respond(1, &format!("{CHAT}.jsonl"), "one", 1);
+    for ended in [false, true] {
+        let path = fixture.folder.path().join(format!("{ended}.sqlite3"));
+        let mut counter = Counter::open(&path).unwrap();
+        if ended {
+            fixture.sweep(&mut counter, &[(CHAT, START)], LATER);
+            assert_eq!(responses(&mut counter), 0);
+            fixture.settle(&mut counter, 1);
+            read(&mut counter, LATER);
+        } else {
+            fixture.sweep(&mut counter, &[], LATER);
+        }
+        let first = [("claude:a".to_owned(), 1)];
+        assert_eq!(by_account(&mut counter), first, "{ended}");
+    }
+}
+
+#[test]
 fn a_response_made_just_now_is_counted_a_little_later() {
     let fixture = Fixture::new();
     fixture.respond(0, "chat.jsonl", "one", 1);
