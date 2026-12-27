@@ -11536,6 +11536,38 @@ fn a_prompt_left_unanswered_by_a_stop_does_not_hold_a_restart() {
     assert!(acp.take_restart().unwrap().is_ok());
 }
 
+/// What a conversation sets in its process counts, whether it or a subagent
+/// set it, and what a reopened one repeats of an earlier process doesn't.
+#[test]
+fn a_job_set_in_the_running_process_is_pending() {
+    let job = |id: &str| {
+        json!({"sessionUpdate": "tool_call", "toolCallId": id, "name": "schedule",
+            "status": "completed", "rawInput": {"CronExpression": "* * * * *", "Prompt": "Look"}})
+    };
+    for id in ["call_1", "9f2b1c1e-7a55-4c39-8d0c-2f6a3b1d5e77:call_1"] {
+        let (_directories, mut acp) = restartable();
+        let initialize = acp.initialize().unwrap();
+        let opened = acp
+            .receive(reply(only_write(&initialize), agy_initialize()))
+            .unwrap();
+        let new = agy_new();
+        let session = new["sessionId"].as_str().unwrap().to_owned();
+        acp.receive(update(&session, job(id))).unwrap();
+        assert!(!acp.timer_pending(0), "an earlier process set it");
+        let mut step = acp.receive(reply(only_write(&opened), new)).unwrap();
+        while let Some(setting) = step.writes.first().cloned() {
+            let options = agy_new()["configOptions"].clone();
+            step = acp
+                .receive(reply(&setting, json!({"configOptions": options})))
+                .unwrap();
+        }
+        prompt(&mut acp, "Look every minute");
+        assert!(!acp.timer_pending(0));
+        acp.receive(update(&session, job(id))).unwrap();
+        assert!(acp.timer_pending(u64::MAX));
+    }
+}
+
 /// A mode that needs a new process and doesn't get one is reported as one of
 /// permissions, whichever step failed.
 #[test]

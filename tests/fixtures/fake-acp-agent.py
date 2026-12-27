@@ -65,6 +65,8 @@ word:
   form        asks for a plain MCP form: one of fixed choices, and yes or
               no, neither of which takes typed text
   refuse      ends the turn with the `refusal` stop reason
+  cron        sets a repeating job with `schedule`, whose turns never come;
+              `end cron` ends it with `manage_task`
   auth        refuses the prompt until the user signs in
   allowance   refuses the prompt as a login with no usage allowance
   long        thinks and runs two commands, round after round, for a
@@ -1073,6 +1075,8 @@ class Agent:
             session.update({"sessionUpdate": "session_info_update", "title": session.title},
                            record=False)
             self.say(session, "Named the conversation.")
+        elif "cron" in words:
+            self.cron(session, end="end" in words)
         elif "refuse" in words:
             self.say(session, "I will not do that.")
             stop = "refusal"
@@ -1518,6 +1522,28 @@ class Agent:
                         "rawOutput": {"output": "built\n", "exit_code": 0}})
         self.say(session, "The build finished.")
         return "end_turn"
+
+    def cron(self, session, end):
+        """Antigravity's `schedule` and `manage_task`. Their inputs, and that
+        the output names the task in full, are as its 1.6.4 saves them; how
+        its ACP server reports the two calls is not recorded."""
+        task = f"{session.id}/task-7"
+        if end:
+            name, arguments = "manage_task", {"Action": "kill", "TaskId": task}
+            output = f"Ended {task}."
+        else:
+            name, arguments = "schedule", {"CronExpression": "*/20 * * * *",
+                                           "Prompt": "Look at the build again."}
+            output = f"Started {task}."
+        call = "call_" + str(uuid.uuid4().int)[:19]
+        session.update({"sessionUpdate": "tool_call", "toolCallId": call, "name": name,
+                        "title": name, "kind": "other", "status": "in_progress",
+                        "rawInput": arguments})
+        session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
+                        "status": "completed",
+                        "content": [{"type": "content",
+                                     "content": {"type": "text", "text": output}}]})
+        self.say(session, output)
 
     def foreground(self, session):
         """Antigravity's `run_command` within its `WaitMsBeforeAsync`: the

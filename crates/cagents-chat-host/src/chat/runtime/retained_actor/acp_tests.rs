@@ -364,6 +364,50 @@ fn a_parked_conversation_goes_on_under_the_settings_it_had() {
     );
 }
 
+/// A job Antigravity set itself is kept nowhere but in its process, which stays
+/// until the job is ended.
+#[test]
+fn a_process_that_keeps_a_job_is_not_parked() {
+    if isolated() {
+        return;
+    }
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let source = source(&root);
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, source.proof.as_ref().unwrap()).unwrap();
+    save_settings(&root, "always-proceed");
+    let owner = start(&source, || {}, |_| {});
+    owner.ask("Set a cron");
+    eventually(&owner.0, |state| {
+        match owner
+            .0
+            .try_stop_if_idle(state.generation, DetachedWork::Spare)
+        {
+            Ok(stopped) => {
+                assert!(!stopped, "the job was lost");
+                false
+            }
+            Err(why) => {
+                assert!(why.contains("scheduled work"), "{why}");
+                true
+            }
+        }
+    });
+    let retire = |state: &Resident| {
+        owner
+            .0
+            .try_retire_idle_provider(state.generation, DetachedWork::Spare)
+            .map_err(RetirementUnconfirmed::wait)
+            .unwrap()
+    };
+    owner.0.refresh_state().unwrap();
+    assert!(!retire(&owner.0.state()));
+    owner.ask("Now end the cron");
+    eventually(&owner.0, retire);
+    owner.finish();
+}
+
 /// One that bypasses permissions comes back in that mode under the sandbox and
 /// rules it had, whatever the account's settings lost since, and asks under
 /// those it last asked under.
