@@ -6,7 +6,10 @@ For how fixtures fit together and how to add a behaviour, see [Fixtures](fixture
 for native UI checks. It requires `jq` and bash 5 (on macOS, a newer bash than
 `/bin/bash` ahead of it on `PATH`), makes no network requests, and uses a
 synthetic account. Its model is named **Fixture Claude**, so a
-screenshot of it can't pass for a real provider. It advertises asynchronous
+screenshot of it can't pass for a real provider. Without further files its
+composer has everything a real one shows by default: the account with its
+usage, the model with its effort levels, the permission mode, and how much of
+the context is used. It advertises asynchronous
 message support, holds its first
 turn busy, acknowledges queued-message removal, and settles on interrupt.
 Later turns complete immediately. Busy messages stay queued while the first
@@ -472,9 +475,14 @@ resolved; without either, the conversation starts on the list's `default`
 entry, as Claude Code's does. With `fixture-unconfirmed-model` present, the
 initialize response and each turn's `init` omit the active model while keeping
 the catalog and normal turn activity. Remove it to report the resolved model
-on the next turn. To give the account check figures, write a
-`get_usage` control response's inner `response` to `fixture-usage.json`; the
-account check and each conversation read it whenever they ask. To see the
+on the next turn. The account has used 25% of its five hours and 40% of its
+week. To give the account check other figures, write a `get_usage` control
+response's inner `response` to `fixture-usage.json`; the account check and
+each conversation read it whenever they ask. The context holds 58,000 of the
+167,000 tokens it is compacted at. For another amount, write a
+`get_context_usage` response to `fixture-context-usage.json`, such as
+`{"totalTokens":150000,"maxTokens":200000,"isAutoCompactEnabled":true}`; `{}`
+reports none, as an older Claude Code does. To see the
 app while a check runs, write a number of seconds, such as `5`, to
 `fixture-usage-seconds` as well: the fixture answers that much later, reading
 nothing else meanwhile. For reset

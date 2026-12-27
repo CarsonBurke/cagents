@@ -4529,68 +4529,47 @@ impl Runtime {
         // Keep budget and cost together when the footer wraps.
         let mut spend: Vec<Element<'_, Message>> = Vec::new();
         let mut cost_shown = false;
-        if status_bar.context {
-            if let Some(meter) = ContextMeter::of(usage, context_display) {
-                // A context budget is a quantity a reader acts on - compact now,
-                // or lose the thread - so it is drawn as a ring with its figure
-                // beside it. The linear capsule this replaces spent the width of a
-                // whole caption saying what the percentage already said.
-                //
-                // The raw counts are checked once, if ever, so they are held
-                // here rather than spending a permanent run of status-line
-                // width: the ring and its percentage are what a reader acts on.
-                // The tightest pane says the cost here too, rather than drop it,
-                // when cost is enabled.
-                let mut detail = meter.detail;
-                if fit == FooterFit::Tight
-                    && let Some((label, _)) = &cost
-                {
-                    detail.push_str(" · ");
-                    detail.push_str(label);
-                    cost_shown = true;
-                }
-                // The ring is a glyph; a screen reader hears what its tooltip
-                // says, which in the tightest pane is also the only figure.
-                let ring = crate::ui_controls::labelled(
-                    crate::ui_controls::budget_radial(meter.fraction),
-                    detail.clone(),
-                );
-                spend.push(crate::interaction::tooltip_above(
-                    widget::row::with_children(std::iter::once(ring).chain(
-                        (fit != FooterFit::Tight).then(|| {
-                            design::caption(meter.figure)
-                                .wrapping(iced::widget::text::Wrapping::None)
-                                .into()
-                        }),
-                    ))
-                    .spacing(step::GAP_XS)
-                    .align_y(Alignment::Center),
-                    detail,
-                ));
-            } else if usage.input_tokens + usage.output_tokens > 0 {
-                // Without a context window there is no proportion to draw, so the
-                // figures the provider does report stay legible as text.
-                let counts = format!(
-                    "{} tokens in · {} out",
-                    token_count(usage.input_tokens),
-                    token_count(usage.output_tokens)
-                );
-                spend.push(if fit == FooterFit::Tight {
-                    // Their sum, which leaves the model's name its room.
-                    let sum = token_count(usage.input_tokens + usage.output_tokens);
-                    crate::interaction::tooltip_above(
-                        crate::ui_controls::labelled(
-                            crate::ui_controls::FadeText::caption(format!("{sum} tokens")),
-                            counts.clone(),
-                        ),
-                        counts,
-                    )
-                } else {
-                    design::caption(counts)
-                        .wrapping(iced::widget::text::Wrapping::None)
-                        .into()
-                });
+        // Until the provider reports a context window there is no proportion
+        // to draw, and the raw counts alone are nothing a reader acts on.
+        if status_bar.context
+            && let Some(meter) = ContextMeter::of(usage, context_display)
+        {
+            // A context budget is a quantity a reader acts on - compact now,
+            // or lose the thread - so it is drawn as a ring with its figure
+            // beside it. The linear capsule this replaces spent the width of a
+            // whole caption saying what the percentage already said.
+            //
+            // The raw counts are checked once, if ever, so they are held
+            // here rather than spending a permanent run of status-line
+            // width: the ring and its percentage are what a reader acts on.
+            // The tightest pane says the cost here too, rather than drop it,
+            // when cost is enabled.
+            let mut detail = meter.detail;
+            if fit == FooterFit::Tight
+                && let Some((label, _)) = &cost
+            {
+                detail.push_str(" · ");
+                detail.push_str(label);
+                cost_shown = true;
             }
+            // The ring is a glyph; a screen reader hears what its tooltip
+            // says, which in the tightest pane is also the only figure.
+            let ring = crate::ui_controls::labelled(
+                crate::ui_controls::budget_radial(meter.fraction),
+                detail.clone(),
+            );
+            spend.push(crate::interaction::tooltip_above(
+                widget::row::with_children(std::iter::once(ring).chain(
+                    (fit != FooterFit::Tight).then(|| {
+                        design::caption(meter.figure)
+                            .wrapping(iced::widget::text::Wrapping::None)
+                            .into()
+                    }),
+                ))
+                .spacing(step::GAP_XS)
+                .align_y(Alignment::Center),
+                detail,
+            ));
         }
         if !cost_shown && let Some((label, tooltip)) = cost {
             let caption =

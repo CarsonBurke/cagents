@@ -664,6 +664,33 @@ esac
         self.assertEqual([frame["uuid"] for frame in output if frame.get("isReplay")],
                          ["queued-a", "queued-b"])
 
+    def test_the_default_composer_has_its_model_effort_usage_and_context(self):
+        (self.config / "fixture-first-turn-seconds").write_text("0\n")
+        peer = self.start_peer()
+
+        def answer(subtype):
+            peer.send(control(subtype))
+            return peer.response(subtype)["response"]["response"]
+
+        [model] = answer("initialize")["models"]
+        self.assertIn("high", model["supportedEffortLevels"])
+        limits = answer("get_usage")["rate_limits"]
+        for window in ("five_hour", "seven_day"):
+            self.assertGreater(limits[window]["utilization"], 0)
+            self.assertGreater(limits[window]["resets_at"], time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        context = answer("get_context_usage")
+        self.assertTrue(0 < context["totalTokens"] < context["autoCompactThreshold"] < context["maxTokens"])
+        # The ring doesn't jump between what a reply reports and this.
+        peer.send(prompt(1))
+        usage = peer.until(lambda frame: frame.get("type") == "assistant")["message"]["usage"]
+        self.assertEqual(usage["input_tokens"] + usage["cache_read_input_tokens"], context["totalTokens"])
+        peer.result()
+        for name in ("usage", "context-usage"):
+            (self.config / f"fixture-{name}.json").write_text("{}")
+        self.assertEqual(answer("get_usage"), {})
+        self.assertEqual(answer("get_context_usage"), {})
+        peer.finish()
+
     def test_a_held_turn_ends_once_its_file_is_removed(self):
         (self.config / "fixture-first-turn-seconds").write_text("0\n")
         hold = self.config / "fixture-hold-turn"
