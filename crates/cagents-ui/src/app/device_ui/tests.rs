@@ -5107,7 +5107,9 @@ fn files_opens_the_saved_file_in_this_computers_app() {
     drop(app.update(Message::SystemFileOpened {
         name: "first".into(),
         in_dialog: true,
-        result: Err("no application handles it".into()),
+        result: Err(super::file_ui::NotOpened::Failed(
+            "no application handles it".into(),
+        )),
     }));
     assert_eq!(
         app.device_ui.notice.as_deref(),

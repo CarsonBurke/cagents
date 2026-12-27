@@ -2455,14 +2455,7 @@ impl Cagents {
                     Ok(file_manager::Opened::WithApplication | file_manager::Opened::Dismissed) => {}
                     Ok(file_manager::Opened::ShownInFolder(held)) => self
                         .report_file_open(in_dialog, TransientNotice::warning(Raised::Asked, held.notice(&name))),
-                    Err(error) => self.report_file_open(
-                        in_dialog,
-                        TransientNotice::failure(
-                            Raised::Asked,
-                            format!("Couldn't open {name} in its default app."),
-                            error,
-                        ),
-                    ),
+                    Err(why) => self.report_file_open(in_dialog, why.notice(&name)),
                 }
                 Task::none()
             }

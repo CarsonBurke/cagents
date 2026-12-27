@@ -75,6 +75,8 @@ impl Cagents {
         external: External,
         asker: Option<CardId>,
     ) -> Task<Message> {
+        use super::super::file_ui::{NotOpened, file_name};
+
         match external {
             External::Url(url) => {
                 let path = (url.scheme() == "file")
@@ -88,9 +90,12 @@ impl Cagents {
                 cosmic::task::future(async move {
                     match path {
                         Some(path) => Message::SystemFileOpened {
-                            name: super::super::file_ui::file_name(&path),
+                            name: file_name(&path),
                             in_dialog: false,
-                            result: open_external(url).await,
+                            result: match open_external(url).await {
+                                Ok(opened) => Ok(opened),
+                                Err(error) => Err(NotOpened::of(&path, error).await),
+                            },
                         },
                         None => Message::ExternalLinkOpened(open_external(url).await.map(drop)),
                     }
