@@ -737,6 +737,10 @@ impl Cagents {
             Message::DeviceStatusesRead { project_id, result } => {
                 self.device_statuses_read(project_id, result)
             }
+            Message::DeviceStatusesSearchSettled => {
+                self.device_statuses_search_settled();
+                Task::none()
+            }
             Message::RepositoryIdentified {
                 project_id,
                 repository,

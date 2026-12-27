@@ -125,6 +125,31 @@ impl SidebarState {
         self.nav.drawn_worktrees(project, compact)
     }
 
+    /// [`Self::drawn_worktrees`] in the order the list draws them, a search's
+    /// best matches first. In the `compact` rail, those it leaves out follow
+    /// the ones it draws.
+    pub fn drawn_worktrees_in_order<'a>(
+        &self,
+        project: &'a SidebarProject,
+        compact: bool,
+    ) -> Vec<&'a SidebarWorktree> {
+        let mut drawn = self.nav.drawn_worktrees(project, compact);
+        let row = |worktree: &&SidebarWorktree| SelectionRow::Worktree(project.id, worktree.id);
+        ordered_members(&mut drawn, project, &self.nav, row);
+        if compact {
+            drawn.sort_by_cached_key(|worktree| {
+                !compact_rail_shows_worktree(&self.nav, project.id, worktree)
+            });
+        }
+        drawn
+    }
+
+    /// Moves whenever which rows the list draws, or how, may have changed on
+    /// this side of the model.
+    pub fn list_revision(&self) -> u64 {
+        SharedRevisioned::revision(&self.nav)
+    }
+
     /// The checkout row marked as the one in use, if any.
     pub fn selected_checkout(&self) -> Option<(ProjectId, WorktreeId)> {
         self.nav.selected_checkout()

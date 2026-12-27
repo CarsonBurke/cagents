@@ -24798,11 +24798,20 @@ fn the_drawn_checkouts_are_those_the_list_shows() {
                                 SelectionRow::Worktree(_, worktree) => Some(worktree),
                                 _ => None,
                             })
-                            .collect::<HashSet<_>>();
+                            .collect::<Vec<_>>();
+                        let in_order = state
+                            .drawn_worktrees_in_order(entity, false)
+                            .into_iter()
+                            .map(|worktree| worktree.id)
+                            .collect::<Vec<_>>();
+                        let case =
+                            format!("{display:?} {filter:?} {query:?} {open} {group} {selected:?}");
                         assert_eq!(
-                            drawn, shown,
-                            "{display:?} {filter:?} {query:?} {open} {group} {selected:?}"
+                            drawn,
+                            shown.iter().copied().collect::<HashSet<_>>(),
+                            "{case}"
                         );
+                        assert_eq!(in_order, shown, "{case}");
                         counts.insert(drawn.len());
                     }
                 }
@@ -24810,4 +24819,44 @@ fn the_drawn_checkouts_are_those_the_list_shows() {
         }
     }
     assert_eq!(counts, HashSet::from([0, 1, 2, 3]), "each case arises");
+}
+
+/// The compact rail draws few of the checkouts it speaks for: those it draws
+/// come first, and a search counts only while its popover is open.
+#[test]
+fn the_compact_rail_puts_the_checkouts_it_draws_before_those_it_counts() {
+    let mut entity = project();
+    entity.primary = Some(entity.worktrees[0].path.clone());
+    entity.worktrees.push(worktree(4, "another", false));
+    let id = entity.id;
+    let ids = entity
+        .worktrees
+        .iter()
+        .map(|worktree| worktree.id)
+        .collect::<Vec<_>>();
+    let model = SidebarModel::ready(SidebarMode::Compact, vec![entity]);
+    let entity = &model.projects[0];
+    let mut state = SidebarState::default();
+    state.nav.sidebar_worktrees = crate::settings::SidebarWorktrees::Expanded;
+    state.nav.selection = Some(SidebarSelection::Worktree {
+        project_id: id,
+        worktree_id: ids[2],
+    });
+    let drawn = |state: &SidebarState| {
+        state
+            .drawn_worktrees_in_order(entity, true)
+            .into_iter()
+            .map(|worktree| worktree.id)
+            .collect::<Vec<_>>()
+    };
+    let rail = visible_selection_rows(&model, &state, true);
+    assert!(rail.contains(&SelectionRow::Worktree(id, ids[2])));
+    assert!(!rail.contains(&SelectionRow::Worktree(id, ids[0])));
+    assert_eq!(drawn(&state), [ids[2], ids[0], ids[1]]);
+
+    state.nav.selection = None;
+    state.nav.query = "fix".into();
+    assert_eq!(drawn(&state).len(), 3, "a query nobody can see");
+    state.nav.controls_expanded = true;
+    assert_eq!(drawn(&state), [ids[1]]);
 }
