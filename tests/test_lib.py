@@ -48,9 +48,10 @@ phase = ("metadata" if cargo and sys.argv[1:2] == ["metadata"] else
     "list-all" if "--list" in sys.argv else "test")
 
 def held():
+    # Shared, so that two processes looking at once don't each find the other's.
     with open(os.environ["CAGENTS_BUILD_LOCK"], "a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             return True
         return False
@@ -298,7 +299,7 @@ class TestLib(unittest.TestCase):
     def held(self):
         with self.lock.open("a") as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
                 return True
             return False
@@ -1189,6 +1190,8 @@ json.dump(dict(stopped=stopped, shell=os.getpgrp(), job=job.pid, resumed=resumed
                 self.configure(hold="test")
                 process = self.start("cli", "module::one")
                 self.wait_for(lambda: (self.root / "test.ready").exists(), "the harness")
+                # Cargo records itself once it has started the runner, which may be after the harness is ready.
+                self.wait_for(lambda: self.events("cargo-run"), "Cargo")
                 self.assertEqual(self.events("test")[0]["pid"], self.events("cargo-run")[0]["child"])
                 os.killpg(process.pid, number)
                 self.wait_for(lambda: (self.root / "test.signalled").exists(), "the signal")
@@ -1267,6 +1270,20 @@ class WithoutTests(unittest.TestCase):
         files = {"src/lib.rs": "mod r#type;\n", "src/type.rs": "#[test]\nfn r#move() {}\n"}
         self.assertEqual(self.empty(files, "r#type::", names=["r#type::r#move", "r#type::r#loop"]),
                          {"r#type::r#loop": "type has no function loop"})
+
+    def test_a_modules_own_source_leaves_out_the_modules_inside_it(self):
+        with tempfile.TemporaryDirectory(prefix="cagents-rust-modules-") as directory:
+            library = Path(directory, "lib.rs")
+            library.write_text('const A: &str = "a";\nmod one { const B: &str = "b"; mod two { /* c */ } }\n'
+                               'mod three;\ninclude!("more.rs");\nfn d() {}\n')
+            Path(directory, "three.rs").write_text("fn e() {}\n")
+            Path(directory, "more.rs").write_text("mod four { fn f() {} }\nfn g() {}\n")
+            own = {module.path: module.own_source() for module in rust_modules.Tree(library).modules()}
+        self.assertEqual(own, {
+            "crate": 'const A: &str = "a";\nmod one {}\nmod three;\ninclude!("more.rs");\nfn d() {}\n'
+                     "mod four {}\nfn g() {}\n",
+            "crate::one": ' const B: &str = "b"; mod two {} ', "crate::one::two": " /* c */ ",
+            "crate::three": "fn e() {}\n", "crate::four": " fn f() {} "})
 
     def test_either_of_two_modules_of_one_name_may_have_the_tests(self):
         source = "#[cfg(unix)]\nmod os { #[test] fn f() {} }\n#[cfg(windows)]\nmod os {}\n"
