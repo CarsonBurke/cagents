@@ -1539,7 +1539,7 @@ impl Cagents {
         self.window_exit.window_close_save = None;
         self.succession.closes();
         self.resolve_notice(NoticeKey::WindowCloseSave);
-        if let Err(error) = crate::performance::chat_stage::flush() {
+        if let Err(error) = cagents_ui_transcript::chat_stage::flush() {
             tracing::warn!(target: "cagents::chat_stage", error_code = ?error.raw_os_error(),
                 "Could not flush opt-in chat stage measurements");
         }

@@ -29,11 +29,6 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[cfg(feature = "ui")]
-mod window;
-#[cfg(feature = "ui")]
-pub use window::*;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     /// What the creation dialog shows about a repository before anything is

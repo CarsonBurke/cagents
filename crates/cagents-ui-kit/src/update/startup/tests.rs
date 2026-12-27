@@ -240,7 +240,7 @@ fn private_status_projection_never_exposes_capability_error_or_path_content() {
         UpdatePhase::Complete,
     ] {
         let mut job = job(phase);
-        job.confirmation = Some(super::super::confirmation::Confirmation {
+        job.confirmation = Some(super::super::UpdateConfirmation {
             stop: None,
             terminal_command: None,
             nonce: "CONFIRMATION_NONCE_SENTINEL".into(),

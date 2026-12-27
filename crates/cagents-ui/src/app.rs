@@ -1579,7 +1579,7 @@ impl Application for Cagents {
         cosmic::app::native_clipboard::set_widget_clipboard_write_observer(Some(
             chat_ui::invalidate_copy_intent,
         ));
-        if let Err(error) = crate::performance::chat_stage::initialize_from_environment() {
+        if let Err(error) = cagents_ui_transcript::chat_stage::initialize_from_environment() {
             tracing::warn!(target: "cagents::chat_stage", error_code = ?error.raw_os_error(),
                 "Could not enable opt-in chat stage measurements");
         }

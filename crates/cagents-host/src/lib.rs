@@ -13,6 +13,7 @@ use cagents::*;
 use cagents_fixture_workspace as fixture_workspace;
 use cagents_git_watch as git_watch;
 use cagents_window_store as persistence;
+use cagents_window_store::damaged_database;
 
 /// The shared library's terminal module with the terminal host's worker.
 pub use cagents_terminal_host::{session_environment, terminal};

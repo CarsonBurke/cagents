@@ -14,7 +14,7 @@ pub(super) fn recovery_window_fence_timeout() -> Duration {
     crate::install_guard::daemon_start_timeout().unwrap_or(Duration::from_secs(60))
 }
 
-pub(super) const PRIVATE_PATHS: &[(&str, &str)] = &[
+pub const PRIVATE_PATHS: &[(&str, &str)] = &[
     ("HOME", "home"),
     ("XDG_RUNTIME_DIR", "runtime"),
     ("XDG_CONFIG_HOME", "config"),
