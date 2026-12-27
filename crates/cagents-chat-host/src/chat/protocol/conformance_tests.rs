@@ -8,7 +8,7 @@
 //! 2. Plain turn lifecycle (`TurnStarted` / busy -> reply -> `TurnSettled`/`TurnFinished` -> idle)
 //! 3. Correlated run contract (`command_for_run`, `Started` first, concurrency/mode guards, settlement)
 //! 4. Stop attribution & close drain (normal stop, `interrupt_for_close`, late-stop non-leakage)
-//! 5. Buffered queue custody & hold (FIFO, unwritten `recovery_queue`, `QueueHold::{SignIn, Other}`, plus Claude held prompts)
+//! 5. Buffered queue custody & hold (FIFO, unwritten `recovery_queue`, holds after a sign-in failure and a reader's Stop, Claude's across correlated runs)
 //! 6. Courier steer contract (`takes_courier_steers`, single-flight `courier_steer_pending`, accept/refuse, `courier_steer_unrun_at_close`)
 //! 7. Permission / answer classification consistency (`answer_declines`, `answer_lasts`, `only_a_person_answers`, `plain_answer`)
 
@@ -76,14 +76,17 @@ trait ProviderDriver {
         false
     }
     /// Whether `prepare_queued_turn` sends every buffered prompt in one batch
-    /// (ACP) rather than popping a single FIFO prompt per turn (OMP).
+    /// (ACP) rather than popping a single FIFO prompt per turn (Claude, OMP).
     fn batches_queued_turn(&self) -> bool {
         false
     }
     fn releases_sign_in_hold_on_login(&self) -> bool {
         false
     }
-    fn supports_claude_held_queue(&self) -> bool {
+    /// Whether a correlated run may work while the reader's queue is held, and
+    /// the reader's next prompt goes first and lets the held ones follow
+    /// (Claude), rather than joining the end of the queue (OMP).
+    fn keeps_hold_across_runs(&self) -> bool {
         false
     }
     fn supports_courier_steer(&self) -> bool {
@@ -210,7 +213,17 @@ impl ProviderDriver for ClaudeDriver {
     fn adapter_mut(&mut self) -> &mut dyn Adapter {
         self.adapter.as_mut()
     }
-    fn supports_claude_held_queue(&self) -> bool {
+    /// Only a `PromptMode::Queue` prompt stays in the adapter. A steer is still
+    /// written to Claude Code at once, which may queue it itself.
+    fn supports_buffered_queue(&self) -> bool {
+        true
+    }
+    /// Claude Code reads its sign-in again for each turn, so what waited for it
+    /// can go without another process.
+    fn releases_sign_in_hold_on_login(&self) -> bool {
+        true
+    }
+    fn keeps_hold_across_runs(&self) -> bool {
         true
     }
     fn supports_courier_steer(&self) -> bool {
@@ -382,6 +395,40 @@ impl ProviderDriver for ClaudeDriver {
             }))
             .unwrap();
         events.extend(step.events);
+        events
+    }
+
+    fn fail_turn_for_sign_in(&mut self, _turn: &str) -> Vec<Event> {
+        const ERROR: &str = "Not logged in · Please run /login";
+        let uuid = self.next_id("claude-auth");
+        let msg_id = self.next_id("claude-msg");
+        let mut events = self
+            .adapter
+            .receive(json!({
+                "type": "assistant",
+                "uuid": uuid,
+                "error": "authentication_failed",
+                "message": {
+                    "id": msg_id,
+                    "role": "assistant",
+                    "model": "<synthetic>",
+                    "content": [{"type": "text", "text": ERROR}]
+                }
+            }))
+            .unwrap()
+            .events;
+        let result_uuid = self.next_id("claude-auth-result");
+        let ended = self
+            .adapter
+            .receive(json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": true,
+                "uuid": result_uuid,
+                "result": ERROR
+            }))
+            .unwrap();
+        events.extend(ended.events);
         events
     }
 
@@ -1862,7 +1909,7 @@ fn check_stop_attribution_and_close_drain(profile: Profile) {
 
 // ---------------------------------------------------------------------------
 // Matrix Scenario 5: Buffered Queue Custody & Hold
-//   (ACP Antigravity, ACP Muse, OMP + Claude held-prompt custody + Codex non-buffered contract)
+//   (Claude, ACP Antigravity, ACP Muse, OMP + Codex non-buffered contract)
 // ---------------------------------------------------------------------------
 
 fn check_buffered_queue_custody_and_hold(profile: Profile) {
@@ -1945,7 +1992,7 @@ fn check_buffered_queue_custody_and_hold(profile: Profile) {
             "{profile:?}: written prompt(s) must leave recovery_queue"
         );
 
-        // 2. QueueHold::Other: interrupting holds the queue and login_recovered does not release it.
+        // 2. Held for the reader: interrupting holds the queue and login_recovered does not release it.
         let (first_turn, _) = driver.confirm_turn_started(&prepared);
         let held_text = if driver.batches_queued_turn() {
             driver
@@ -1960,14 +2007,14 @@ fn check_buffered_queue_custody_and_hold(profile: Profile) {
         let _ = driver.finish_interrupted_turn(&first_turn, &stop_step);
         assert!(
             !driver.adapter().queued_turn_pending(),
-            "{profile:?}: reader stop must hold remaining queue (QueueHold::Other)"
+            "{profile:?}: reader stop must hold remaining queue"
         );
         assert_eq!(texts(driver.adapter()), vec![held_text]);
 
         driver.adapter_mut().login_recovered();
         assert!(
             !driver.adapter().queued_turn_pending(),
-            "{profile:?}: login_recovered must not release QueueHold::Other"
+            "{profile:?}: login_recovered must not release what a Stop holds"
         );
 
         // Reader explicitly releasing queue starts "second".
@@ -1982,8 +2029,8 @@ fn check_buffered_queue_custody_and_hold(profile: Profile) {
         let _ = driver.finish_turn(&second_turn);
         assert!(texts(driver.adapter()).is_empty());
 
-        // 3. QueueHold::SignIn: sign-in failure holds queue; login_recovered releases
-        //    only on providers that reread sign-in (`AcpAntigravity`).
+        // 3. Held for sign-in: a sign-in failure holds the queue; login_recovered
+        //    releases it only on providers that reread sign-in.
         let p3 = driver
             .adapter_mut()
             .command(prompt_command("before-auth", PromptMode::Send))
@@ -2006,83 +2053,108 @@ fn check_buffered_queue_custody_and_hold(profile: Profile) {
             driver.releases_sign_in_hold_on_login(),
             "{profile:?}: login_recovered SignIn hold release mismatch"
         );
-    } else if driver.supports_claude_held_queue() {
-        // Claude holds reader-queued prompts withdrawn on Stop across turns
-        // and leaves them untouched by correlated runs until the reader writes.
-        let p = driver
-            .adapter_mut()
-            .command(prompt_command("active", PromptMode::Send))
-            .unwrap();
-        let (turn, _) = driver.confirm_turn_started(&p);
-        let q1 = driver
-            .adapter_mut()
-            .command(prompt_command("held-1", PromptMode::Queue))
-            .unwrap();
-        let q1_id = q1.writes[0]["uuid"].as_str().unwrap().to_owned();
-        let q2 = driver
-            .adapter_mut()
-            .command(prompt_command("held-2", PromptMode::Queue))
-            .unwrap();
-        let q2_id = q2.writes[0]["uuid"].as_str().unwrap().to_owned();
-        for id in [&q1_id, &q2_id] {
-            driver
-                .adapter_mut()
-                .receive(json!({
-                    "type": "command_lifecycle",
-                    "command_uuid": id,
-                    "state": "queued"
-                }))
-                .unwrap();
+        if driver.releases_sign_in_hold_on_login() {
+            // It goes as any other queued turn does, and only once.
+            let resumed = driver.adapter_mut().prepare_queued_turn().unwrap();
+            let Some(HeldPrompt::Turn(id)) = resumed.held_prompt else {
+                panic!("{profile:?}: a released queue must hold its Turn prompt");
+            };
+            assert_eq!(texts(driver.adapter()), vec!["after-login"]);
+            driver.adapter_mut().queued_turn_written(id);
+            let (turn, _) = driver.confirm_turn_started(&resumed);
+            let _ = driver.finish_turn(&turn);
+            assert!(!driver.adapter().queued_turn_pending());
+            assert!(texts(driver.adapter()).is_empty());
         }
-        let stop = driver.adapter_mut().interrupt_by_reader().unwrap();
-        for id in [&q1_id, &q2_id] {
-            driver
-                .adapter_mut()
-                .receive(json!({
-                    "type": "command_lifecycle",
-                    "command_uuid": id,
-                    "state": "cancelled"
-                }))
-                .unwrap();
+
+        if driver.keeps_hold_across_runs() {
+            check_hold_across_runs(profile);
         }
-        let _ = driver.finish_interrupted_turn(&turn, &stop);
-
-        let recovered: Vec<String> = driver
-            .adapter()
-            .recovery_queue()
-            .expect("claude recovery_queue")
-            .into_iter()
-            .map(|m| m.text)
-            .collect();
-        assert_eq!(recovered, vec!["held-1", "held-2"]);
-
-        // Correlated run leaves reader's held queue intact.
-        let run_step = driver
-            .adapter_mut()
-            .command_for_run(RunId::new(), prompt_command("agent run", PromptMode::Send))
-            .unwrap();
-        let (run_turn, _) = driver.confirm_turn_started(&run_step);
-        let _ = driver.finish_turn(&run_turn);
-        let still_held: Vec<String> = driver
-            .adapter()
-            .recovery_queue()
-            .unwrap()
-            .into_iter()
-            .map(|m| m.text)
-            .collect();
-        assert_eq!(still_held, vec!["held-1", "held-2"]);
-
-        // Reader's next direct prompt releases the held prompts alongside it.
-        let next = driver
-            .adapter_mut()
-            .command(prompt_command("third", PromptMode::Send))
-            .unwrap();
-        assert_eq!(next.writes.len(), 3);
     } else {
         // Server-queued providers (Codex) do not claim adapter-buffered turn reservations.
         assert!(!driver.adapter().queued_turn_pending());
         assert!(driver.adapter_mut().prepare_queued_turn().is_err());
     }
+}
+
+/// What a reader's Stop left waiting stays theirs while an agent's run works,
+/// and follows what they send next, in order, a turn each.
+fn check_hold_across_runs(profile: Profile) {
+    let mut driver = ready_driver(profile);
+    let active = driver
+        .adapter_mut()
+        .command(prompt_command("active", PromptMode::Send))
+        .unwrap();
+    let (turn, _) = driver.confirm_turn_started(&active);
+    for text in ["held-1", "held-2"] {
+        let queued = driver
+            .adapter_mut()
+            .command(prompt_command(text, PromptMode::Queue))
+            .unwrap();
+        assert!(queued.writes.is_empty(), "{profile:?}: {text} was written");
+    }
+    let stop = driver.adapter_mut().interrupt_by_reader().unwrap();
+    let _ = driver.finish_interrupted_turn(&turn, &stop);
+
+    let waiting = |adapter: &dyn Adapter| -> Vec<String> {
+        adapter
+            .recovery_queue()
+            .expect("a held queue must be recoverable")
+            .into_iter()
+            .map(|message| message.text)
+            .collect()
+    };
+    assert_eq!(waiting(driver.adapter()), ["held-1", "held-2"]);
+
+    let run = driver
+        .adapter_mut()
+        .command_for_run(RunId::new(), prompt_command("agent run", PromptMode::Send))
+        .unwrap();
+    let (run_turn, _) = driver.confirm_turn_started(&run);
+    let _ = driver.finish_turn(&run_turn);
+    assert!(
+        !driver.adapter().queued_turn_pending(),
+        "{profile:?}: the end of a run must not send what waits for the reader"
+    );
+    assert_eq!(waiting(driver.adapter()), ["held-1", "held-2"]);
+
+    let written = |step: &Step| -> Vec<String> {
+        step.writes
+            .iter()
+            .filter(|write| write["type"] == "user")
+            .map(|write| {
+                let content = &write["message"]["content"];
+                content
+                    .as_str()
+                    .or_else(|| content[0]["text"].as_str())
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    };
+    let next = driver
+        .adapter_mut()
+        .command(prompt_command("third", PromptMode::Send))
+        .unwrap();
+    assert_eq!(written(&next), ["third"]);
+    let (turn, _) = driver.confirm_turn_started(&next);
+    let _ = driver.finish_turn(&turn);
+    for (text, left) in [("held-1", vec!["held-2"]), ("held-2", vec![])] {
+        assert!(
+            driver.adapter().queued_turn_pending(),
+            "{profile:?}: {text} must follow the reader's message"
+        );
+        let step = driver.adapter_mut().prepare_queued_turn().unwrap();
+        assert_eq!(written(&step), [text]);
+        let Some(HeldPrompt::Turn(id)) = step.held_prompt else {
+            panic!("{profile:?}: {text} must stay held until written");
+        };
+        driver.adapter_mut().queued_turn_written(id);
+        let (turn, _) = driver.confirm_turn_started(&step);
+        assert_eq!(waiting(driver.adapter()), left);
+        let _ = driver.finish_turn(&turn);
+    }
+    assert!(!driver.adapter().queued_turn_pending());
 }
 
 // ---------------------------------------------------------------------------
