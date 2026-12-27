@@ -1,0 +1,41 @@
+[package]
+name = "cagents-ui-automation"
+# Not a product: the release version lives on the packages that ship executables.
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+publish = false
+
+[lints]
+workspace = true
+
+# The Automations and Commands panes, and the launch form they share. They build
+# on the shared library and the UI kit without depending on the application, so
+# editing them does not recompile cagents-ui and ceditor never builds them.
+[features]
+default = []
+# Test helpers the application's tests also use.
+test-support = ["cagents/test-support", "cagents-ui-kit/test-support"]
+
+[lib]
+bench = false
+
+[dependencies]
+cagents = { path = "../..", default-features = false, features = ["ui"] }
+cagents-ui-kit = { path = "../cagents-ui-kit" }
+iced_accessibility.workspace = true
+jiff.workspace = true
+libcosmic = { workspace = true, features = ["a11y", "markdown", "multi-window", "surface-message", "tokio", "wgpu", "winit", "xdg-portal"] }
+serde = { workspace = true, features = ["derive", "rc"] }
+# Match the application's runtime features so focused checks reuse its
+# Tokio-dependent build artifacts.
+tokio = { workspace = true, features = ["signal"] }
+uuid = { workspace = true, features = ["serde", "v4"] }
+
+[dev-dependencies]
+cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
+cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
+directories.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

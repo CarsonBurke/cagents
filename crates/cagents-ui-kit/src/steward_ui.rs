@@ -22,7 +22,7 @@ use crate::{
     work::ItemKey,
 };
 
-pub(crate) const MENU_WIDTH: f32 = 280.0;
+pub const MENU_WIDTH: f32 = 280.0;
 
 /// What the person asked for, which the application carries out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -442,13 +442,14 @@ impl<'a> Lookup<'a> {
 pub type Shared = Option<Arc<Queue>>;
 
 /// Fixtures the views' tests share with this module's.
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support {
     use super::*;
     use crate::candidates::steward::Taker;
     use uuid::Uuid;
 
-    pub(crate) fn branch(name: &str) -> ItemRef {
+    pub fn branch(name: &str) -> ItemRef {
         ItemRef {
             project: "/atlas/.git".into(),
             key: ItemKey::Branch(name.into()),
@@ -457,7 +458,7 @@ pub(crate) mod test_support {
     }
 
     /// An entry of `item` in `state`, as an automation called Nightly has it.
-    pub(crate) fn entry(item: ItemRef, state: State) -> Entry {
+    pub fn entry(item: ItemRef, state: State) -> Entry {
         let runs = state != State::Queued;
         let ended = matches!(state, State::Done | State::Failed);
         Entry {

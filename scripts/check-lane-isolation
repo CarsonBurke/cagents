@@ -54,6 +54,9 @@ TERMINAL_CLIENT = {"cagents-terminal-client": "the terminal attachment client"}
 WORK_CLIENT = {"cagents-work-client": "the Work board client"}
 TERMINAL_UI = {"cagents-ui-terminal": "the desktop terminal renderer"}
 WINDOW_STORE = {"cagents-window-store": "the window database"}
+DICTATE = {"cagents-dictate": "dictation"}
+UI_AUTOMATION = {"cagents-ui-automation": "UI automations and commands"}
+UI_WORK = {"cagents-ui-work": "UI work, candidates and worktrees"}
 # Chromium's runtime links only into the CEF browser host; the application
 # talks to that host over a socket through the same crate without it.
 CEF = {"cef-dll-sys": "CEF"}
@@ -62,14 +65,17 @@ FORBIDDEN = {
     "host": {**ACCOUNTS, **WORK_CLIENT, **UI, **ACCESSIBILITY, **DIESEL, **TERMINAL_UI, **CEF, **CLI, **WAYLAND},
     "ui": {**GHOSTTY, **CEF, **DAEMON, **CLI, **DIESEL},
     # ceditor builds on the UI kit, never on the application above it.
-    "editor": {**GHOSTTY, **CEF, **APPLICATION, **DAEMON, **CLI, **DIESEL, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI},
+    "editor": {**GHOSTTY, **CEF, **APPLICATION, **DAEMON, **CLI, **DIESEL, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **DICTATE, **UI_AUTOMATION, **UI_WORK},
     "accounts": {**GHOSTTY, **CEF, **UI, **RENDERERS, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **APPLICATION, **TRANSCRIPT, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI,
                  **DAEMON, **CLI, **GIT_WATCH, "cagents-ui-kit": "the UI kit",
-                 "cagents-ui-composer": "the UI composer", "cagents-ui-settings": "UI settings"},
-    "composer": {**GHOSTTY, **CEF, **DIESEL, **APPLICATION, **TRANSCRIPT, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI},
-    "settings": {**GHOSTTY, **CEF, **DIESEL, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
+                 "cagents-ui-composer": "the UI composer", "cagents-ui-settings": "UI settings",
+                 **UI_AUTOMATION, **UI_WORK},
+    "automation": {**GHOSTTY, **CEF, **DIESEL, **APPLICATION, **TRANSCRIPT, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE, **DICTATE, **UI_WORK},
+    "composer": {**GHOSTTY, **CEF, **DIESEL, **APPLICATION, **TRANSCRIPT, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE, **DICTATE, **UI_AUTOMATION, **UI_WORK},
+    "settings": {**GHOSTTY, **CEF, **DIESEL, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE, **UI_AUTOMATION, **UI_WORK},
     # The transcript's leaves build and test beneath the application.
-    "transcript": {**GHOSTTY, **CEF, **DIESEL, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
+    "transcript": {**GHOSTTY, **CEF, **DIESEL, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE, **DICTATE, **UI_AUTOMATION, **UI_WORK},
+    "work": {**GHOSTTY, **CEF, **DIESEL, **APPLICATION, **TRANSCRIPT, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE, **DICTATE, **UI_AUTOMATION},
     # The browser's profile import is a leaf the integrated browser links.
     "browser_import": {**UI, **RENDERERS, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **GHOSTTY, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH,
                        **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
@@ -93,7 +99,7 @@ SHARED_LIBRARY = {
     "cli": (("cli",), ("cli", "terminal-client", "ui-accounts")),
     "host": (("host",), ("host", "chat-host", "terminal-host", "source-control",
                          "conversation-history", "storage-host")),
-    "ui": (("ui", "editor"), ("ui", "ui-composer", "ui-kit", "ui-settings", "ui-transcript")),
+    "ui": (("ui", "editor"), ("ui", "ui-automation", "ui-composer", "ui-kit", "ui-settings", "ui-transcript", "ui-work")),
 }
 # The libraries each group's commands share, by crate name.
 SHARED_CRATES = {"cli": ("cagents",), "host": ("cagents",), "ui": ("cagents", "cagents_ui_kit")}

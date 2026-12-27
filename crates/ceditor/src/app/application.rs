@@ -209,9 +209,7 @@ impl Application for Editor {
             settings_resets: 0,
             system_url_opener: cagents_ui_kit::file_manager::SystemUrlOpener::default(),
         };
-        match cagents_ui_kit::notifications_ui::Observer::bind_editor(
-            flags.notification_window.clone(),
-        ) {
+        match crate::notifications_ui::Observer::bind_editor(flags.notification_window.clone()) {
             Ok(mut observer) => {
                 if flags.notification_window.is_some()
                     && let Err(error) = observer.start()

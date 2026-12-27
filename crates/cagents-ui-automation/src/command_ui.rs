@@ -1431,7 +1431,7 @@ impl State {
                 row.description.clone()
             };
             if let Some(at) = row.last_run_at {
-                detail = format!("{detail} · ran {}", crate::work_ui::ago(now, at));
+                detail = format!("{detail} · ran {}", crate::live_read::ago(now, at));
             }
             column = column.push(row_button(
                 row.name.clone(),

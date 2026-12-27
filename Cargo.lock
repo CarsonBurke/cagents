@@ -1392,11 +1392,13 @@ dependencies = [
  "cagents-source-control",
  "cagents-terminal-client",
  "cagents-ui-accounts",
+ "cagents-ui-automation",
  "cagents-ui-composer",
  "cagents-ui-kit",
  "cagents-ui-settings",
  "cagents-ui-terminal",
  "cagents-ui-transcript",
+ "cagents-ui-work",
  "cagents-window-store",
  "cagents-work-client",
  "crossbeam-channel",
@@ -1449,6 +1451,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-ui-automation"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "cagents-ui-kit",
+ "directories",
+ "iced_accessibility",
+ "jiff",
+ "libcosmic",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "cagents-ui-composer"
 version = "0.0.0"
 dependencies = [
@@ -1467,9 +1485,7 @@ dependencies = [
  "async-lsp",
  "blake3",
  "cagents",
- "cagents-dictate",
  "cagents-source-control",
- "cagents-window-store",
  "crossbeam-channel",
  "directories",
  "foldhash 0.2.0",
@@ -1579,6 +1595,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-ui-work"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "cagents-ui-kit",
+ "iced_accessibility",
+ "jiff",
+ "libcosmic",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "cagents-window-keeper"
 version = "0.0.0"
 dependencies = [
@@ -1681,6 +1711,7 @@ dependencies = [
  "cagents-ui-kit",
  "cagents-window-store",
  "clap",
+ "crossbeam-channel",
  "directories",
  "image",
  "libc",
@@ -1691,6 +1722,7 @@ dependencies = [
  "tokio",
  "toml 1.1.4+spec-1.1.0",
  "tracing",
+ "uuid",
  "zbus",
 ]
 

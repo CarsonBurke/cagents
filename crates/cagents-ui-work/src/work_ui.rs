@@ -3132,15 +3132,7 @@ fn commits(count: u32) -> String {
     }
 }
 
-/// When `at_unix_ms` was, as it reads inside a sentence against a clock
-/// read at `now_unix_ms`: `just now`, `5 min ago`, `yesterday at 23:42`,
-/// `on Dec 2 at 14:05`; a dash for a time never recorded.
-pub fn ago(now_unix_ms: u64, at_unix_ms: u64) -> String {
-    match crate::ui_controls::recorded_ms(at_unix_ms) {
-        Some(at) => Calendar::at_unix_ms(now_unix_ms).recent(at).in_sentence(),
-        None => "—".to_owned(),
-    }
-}
+pub use crate::live_read::ago;
 
 fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()

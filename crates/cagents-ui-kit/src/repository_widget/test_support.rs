@@ -70,6 +70,19 @@ pub fn hold_diff_keyboard(runtime: &RepositoryRuntime) {
     crate::text_selection::document::Document::set_keyboard(runtime, true);
 }
 
+/// Positions the open editable document's caret and scroll offset.
+pub fn set_editor_cursor_and_scroll(
+    runtime: &mut RepositoryRuntime,
+    cursor: text_editor::Cursor,
+    scroll: text_editor::ScrollPosition,
+) {
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        panic!("editable file");
+    };
+    document.content.set_cursor(cursor);
+    document.content.restore_scroll_position(scroll);
+}
+
 /// Answers the comparison `runtime` is waiting on with one of two texts, as
 /// its worker would.
 pub fn finish_comparison(runtime: &mut RepositoryRuntime, before: &str, after: &str) {

@@ -130,7 +130,7 @@ pub fn enter_popover<T: Send + 'static>(scope: widget::Id) -> iced::Task<T> {
 }
 
 /// The container of the open popover that returns the keyboard to `opener`.
-pub(crate) fn popover_scope(opener: &widget::Id) -> widget::Id {
+pub fn popover_scope(opener: &widget::Id) -> widget::Id {
     widget::Id::new(format!("{opener}.popover"))
 }
 
@@ -226,7 +226,7 @@ pub fn escape_dismisses<'a, Message: Clone + 'a>(
     )
 }
 
-pub(crate) fn is_escape(event: &cosmic::iced::keyboard::Event) -> bool {
+pub fn is_escape(event: &cosmic::iced::keyboard::Event) -> bool {
     matches!(
         event,
         cosmic::iced::keyboard::Event::KeyPressed {

@@ -10,24 +10,18 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 // These modules name the shared library's modules from this crate's root, as
 // they did when they and the application were one crate.
 use cagents::*;
-#[cfg(test)]
-use cagents_window_store as persistence;
 
 #[cfg(all(test, target_os = "linux"))]
 mod accessibility_bus_tests;
-pub mod automation_ui;
-pub mod candidates_ui;
 pub mod capability;
 pub mod code_fence;
 pub mod command_text;
-pub mod command_ui;
 pub mod context_tree;
 pub mod design;
 #[doc(hidden)]
 pub mod desktop_cursor_blink;
 pub mod device_folders;
 pub mod dialog_ui;
-pub mod dictation;
 pub mod diff_view;
 pub mod document_render;
 pub mod editor;
@@ -52,13 +46,11 @@ pub mod inspector;
 pub mod interaction;
 #[cfg(feature = "latency-harness")]
 pub mod latency_fixture;
-pub mod launch_form;
 pub mod lifecycle;
 pub mod line_target;
 pub mod live_read;
 pub mod lsp;
 pub mod markdown_links;
-pub mod notifications_ui;
 pub mod operation_recovery;
 pub mod pdf_viewer;
 pub mod picture_grid;
@@ -95,9 +87,7 @@ pub mod ui_memory;
 pub mod ui_trace;
 pub mod usage_limit;
 pub mod window_system;
-pub mod work_ui;
 pub mod workspace;
 pub mod workspace_widget;
-pub mod worktrees_ui;
 
 cagents::test_binary_setup!();

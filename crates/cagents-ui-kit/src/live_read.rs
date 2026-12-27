@@ -361,6 +361,18 @@ impl<Message> Retry<Message> {
     }
 }
 
+/// When `at_unix_ms` was, as it reads inside a sentence against a clock
+/// read at `now_unix_ms`: `just now`, `5 min ago`, `yesterday at 23:42`,
+/// `on Dec 2 at 14:05`; a dash for a time never recorded.
+pub fn ago(now_unix_ms: u64, at_unix_ms: u64) -> String {
+    match crate::ui_controls::recorded_ms(at_unix_ms) {
+        Some(at) => crate::moment::Calendar::at_unix_ms(now_unix_ms)
+            .recent(at)
+            .in_sentence(),
+        None => "—".to_owned(),
+    }
+}
+
 /// The words of [`stale_notice`]: how old the data shown is, then why it
 /// could not be updated.
 pub fn stale_text(what: &str, read_ms: Option<u64>, now_ms: u64, error: &str) -> String {
@@ -372,7 +384,7 @@ pub fn stale_text(what: &str, read_ms: Option<u64>, now_ms: u64, error: &str) ->
         }
         Some(read) => format!(
             "Showing {what} last read {}. Couldn’t update",
-            crate::work_ui::ago(now_ms, read)
+            ago(now_ms, read)
         ),
         None => format!("Couldn’t update {what}"),
     };
@@ -404,7 +416,7 @@ fn stale_deferred_text(what: &str, read_ms: Option<u64>, now_ms: u64) -> String 
         }
         Some(read) => format!(
             "Showing {what} last read {}. Updates resume once cagents reconnects.",
-            crate::work_ui::ago(now_ms, read)
+            ago(now_ms, read)
         ),
         None => format!("Updates to {what} resume once cagents reconnects."),
     }
@@ -644,7 +656,7 @@ mod tests {
             ),
             format!(
                 "Showing the agents last read {}. Couldn’t update: The daemon isn't running.",
-                crate::work_ui::ago(now, now - 180_000)
+                ago(now, now - 180_000)
             )
         );
         // Raw single-line reports stay verbatim rather than being capitalized
@@ -722,7 +734,7 @@ mod tests {
             stale_deferred_text("the candidates", Some(now - 180_000), now),
             format!(
                 "Showing the candidates last read {}. Updates resume once cagents reconnects.",
-                crate::work_ui::ago(now, now - 180_000)
+                ago(now, now - 180_000)
             )
         );
         assert_eq!(

@@ -1,7 +1,7 @@
 //! A lightweight client of the daemon broker for standalone shell windows.
 //! Delivery and deduplication remain daemon-owned.
-use crate::notifications::{Application, Destination, Presence, Snapshot, Target, Update};
-use crate::{control::ControlClient, instance::UiActivationListener};
+use cagents::notifications::{Application, Destination, Presence, Snapshot, Target, Update};
+use cagents::{control::ControlClient, instance::UiActivationListener};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -153,7 +153,7 @@ impl Observer {
                         &presence,
                         |presence| {
                             let result: Result<(), String> = (|| {
-                                let socket = crate::terminal_ipc::daemon_socket_path()
+                                let socket = cagents::terminal_ipc::daemon_socket_path()
                                     .map_err(|e| e.to_string())?;
                                 let mut client =
                                     ControlClient::connect(&socket).map_err(|e| e.to_string())?;
@@ -193,7 +193,7 @@ impl Observer {
                 while !sender.is_closed() {
                     let result = (|| -> Result<(), String> {
                         let mut client =
-                            crate::terminal::connect_ready_daemon_for(Application::Ceditor)
+                            cagents::terminal::connect_ready_daemon_for(Application::Ceditor)
                                 .map_err(|error| error.to_string())?
                                 .client;
                         let snapshot = client

@@ -51,12 +51,14 @@ cagents-window-store = { path = "../cagents-window-store", features = ["ui"] }
 cagents-dictate = { path = "../cagents-dictate" }
 cagents-git-watch = { path = "../cagents-git-watch" }
 cagents-ui-accounts = { path = "../cagents-ui-accounts" }
+cagents-ui-automation = { path = "../cagents-ui-automation" }
 cagents-ui-composer = { path = "../cagents-ui-composer" }
 # The widgets and views the application composes; see crates/cagents-ui-kit.
 cagents-ui-kit = { path = "../cagents-ui-kit" }
 cagents-ui-settings = { path = "../cagents-ui-settings" }
 # The chat pane's rendering leaves; see crates/cagents-ui-transcript.
 cagents-ui-transcript = { path = "../cagents-ui-transcript" }
+cagents-ui-work = { path = "../cagents-ui-work" }
 # The CEF browser host's wire protocol, without the engine: the host is a
 # separate executable, so no UI lane links Chromium. Every lane speaks it to
 # draw page snapshots where the host is installed.
@@ -136,9 +138,11 @@ cagents-window-store = { path = "../cagents-window-store", features = ["ui", "te
 # The shared library's test fixtures, which the UI's tests also use.
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
 cagents-ui-accounts = { path = "../cagents-ui-accounts", features = ["test-support"] }
+cagents-ui-automation = { path = "../cagents-ui-automation", features = ["test-support"] }
 cagents-ui-composer = { path = "../cagents-ui-composer", features = ["test-support"] }
 cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
 cagents-ui-transcript = { path = "../cagents-ui-transcript", features = ["test-support"] }
+cagents-ui-work = { path = "../cagents-ui-work", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 # Builds imported cookies in the browser's tests.
 zeroize.workspace = true

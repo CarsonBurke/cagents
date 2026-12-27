@@ -28,7 +28,7 @@ LANES = {"cli": set(), "host": {"host"}, "ui": {"ui"}, "editor": set(),
          "dictate": {"engine"}}
 # The UI lane selects the application and its view packages. The CLI, host
 # and UI lanes also select their shared library tests.
-PACKAGES = {"cli": {"cagents", "cagents-os", "cagents-ids", "cagents-install", "cagents-repository", "cagents-cli", "cagents-terminal-client", "cagents-work-client", "cagents-mobile-api", "cagents-window-keeper"}, "host": {"cagents", "cagents-os", "cagents-ids", "cagents-install", "cagents-repository", "cagents-chat-host", "cagents-terminal-host", "cagents-stage", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-host", "ghostty-vt", "ghostty-vt-sys"}, "ui": {"cagents", "cagents-os", "cagents-ids", "cagents-install", "cagents-repository", "cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit", "cagents-terminal-client", "cagents-work-client", "cagents-ui-terminal", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-browser-import", "cagents-iced-contracts", "cagents-cosmic-text-contracts", "iced_wgpu"},
+PACKAGES = {"cli": {"cagents", "cagents-os", "cagents-ids", "cagents-install", "cagents-repository", "cagents-cli", "cagents-terminal-client", "cagents-work-client", "cagents-mobile-api", "cagents-window-keeper"}, "host": {"cagents", "cagents-os", "cagents-ids", "cagents-install", "cagents-repository", "cagents-chat-host", "cagents-terminal-host", "cagents-stage", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-host", "ghostty-vt", "ghostty-vt-sys"}, "ui": {"cagents", "cagents-os", "cagents-ids", "cagents-install", "cagents-repository", "cagents-ui", "cagents-ui-accounts", "cagents-ui-automation", "cagents-ui-composer", "cagents-ui-kit", "cagents-terminal-client", "cagents-work-client", "cagents-ui-terminal", "cagents-ui-settings", "cagents-ui-transcript", "cagents-ui-work", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-browser-import", "cagents-iced-contracts", "cagents-cosmic-text-contracts", "iced_wgpu"},
             "editor": {"ceditor"}, "dictate": {"cagents-dictate"}}
 
 
@@ -161,7 +161,7 @@ class Structure(unittest.TestCase):
                                  f"UNLANED names a package {where} selects")
 
     def test_lane_and_aggregate_tasks_repeat_one_usage_spec(self):
-        for name in ("check:cli", "check:host", "check:ui", "check:accounts", "check:composer", "check:settings", "test:cli", "test:host", "test:ui"):
+        for name in ("check:cli", "check:host", "check:ui", "check:accounts", "check:automation", "check:composer", "check:settings", "check:work", "test:cli", "test:host", "test:ui"):
             with self.subTest(task=name):
                 self.assertEqual(self.tasks[name].get("usage"), ALL_TARGETS)
         for name in ("check", "test", "ci"):
@@ -331,7 +331,7 @@ class Behavior(unittest.TestCase):
     def test_a_lane_that_builds_tests_also_checks_its_executables_as_they_ship(self):
         # Test targets and examples turn on dev-dependencies' features for the
         # whole build. The daemon once used a `test-support` module this way.
-        for lane in ("cli", "host", "ui", "settings", "accounts", "composer"):
+        for lane in ("cli", "host", "ui", "settings", "accounts", "automation", "composer", "work"):
             words = load()["vars"][lane].split()
             with self.subTest(check=lane):
                 self.log.unlink(missing_ok=True)
@@ -387,7 +387,7 @@ class Behavior(unittest.TestCase):
         result = self.mise_run("test:ui", "--", "--lib", "app::chat ui", "--", "--exact")
         self.assertEqual(result.returncode, 0, result.stderr)
         lane = ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository", "--package", "cagents-ui",
-                "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store",
+                "--package", "cagents-ui-accounts", "--package", "cagents-ui-automation", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-ui-work", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store",
                 "--package", "cagents-browser-import", "--package", "cagents-iced-contracts", "--package", "cagents-cosmic-text-contracts", "--package", "iced_wgpu", "--features", "cagents/ui"]
         self.assertEqual(self.calls(), [
             ["cargo-lane", "test", *lane, "--no-fail-fast", "--lib", "app::chat ui", "--", "--exact"],
