@@ -145,19 +145,7 @@ impl Version {
     }
 }
 
-/// Which part of a file's changes its diff shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShownPart {
-    /// An earlier version, until what is new in this one is known.
-    Comparing,
-    SinceViewed,
-    Whole,
-    /// All of a file that changed since, as what is new can't be shown by
-    /// itself, and why.
-    OnlyWhole(&'static str),
-    /// Changes of a version since replaced, as going back can show.
-    Earlier,
-}
+pub use crate::repository_widget::DiffShownPart as ShownPart;
 
 /// The version each file was at when one account marked it viewed.
 #[derive(Default)]

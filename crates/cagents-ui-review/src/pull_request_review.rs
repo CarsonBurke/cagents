@@ -53,7 +53,7 @@ use crate::{
 type ActionTask = iced::Task<Action>;
 
 /// The Git a review reads and fetches with: this computer's, or a device
-/// window's device's, as [`cagents_source_control::window_review`] picks.
+/// window's device's, as `cagents_source_control::window_review` picks.
 pub type ReviewGit = Arc<dyn crate::repository::PullRequestGit>;
 
 /// The dismissal and the committing action of a question a pane asks. One
@@ -611,130 +611,7 @@ pub enum ListState {
     Failed(String),
 }
 
-/// One browser result and the successful request that supplied it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ListedPullRequest {
-    pull_request: Arc<PullRequest>,
-    /// When the browser itself read this row (vouches for its checks).
-    read_at: u64,
-    /// Whose credentials read it, when known.
-    reader: Option<u64>,
-    /// Latest credential-scoped confirmation of its lifecycle state.
-    confirmed_at: u64,
-    updated_at: Option<jiff::Timestamp>,
-}
-
-impl ListedPullRequest {
-    fn from_arc(pull_request: Arc<PullRequest>, read_at: u64, reader: Option<u64>) -> Self {
-        Self {
-            updated_at: pull_request.updated_at.parse().ok(),
-            pull_request,
-            read_at,
-            reader,
-            confirmed_at: read_at,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new(pull_request: PullRequest, read_at: u64, reader: Option<u64>) -> Self {
-        Self::from_arc(Arc::new(pull_request), read_at, reader)
-    }
-
-    fn evidence_order(&self) -> (Option<jiff::Timestamp>, u64) {
-        (self.updated_at, self.read_at)
-    }
-
-    pub(crate) fn pull_request(&self) -> &PullRequest {
-        &self.pull_request
-    }
-
-    pub(crate) fn reader(&self) -> Option<u64> {
-        self.reader
-    }
-
-    pub(crate) fn confirmed_at(&self) -> u64 {
-        self.confirmed_at
-    }
-
-    pub(crate) fn updated_at(&self) -> Option<jiff::Timestamp> {
-        self.updated_at
-    }
-
-    pub(crate) fn read_at(&self) -> u64 {
-        self.read_at
-    }
-
-    /// When its checks were read, which can be before the listing was.
-    fn checks_read_at(&self) -> u64 {
-        self.pull_request
-            .checks_read_at
-            .map_or(self.read_at, |at| at.min(self.read_at))
-    }
-
-    pub(crate) fn extend_confirmed_at(&mut self, confirmed_at: u64) -> bool {
-        if confirmed_at <= self.confirmed_at {
-            return false;
-        }
-        self.confirmed_at = confirmed_at;
-        true
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn apply_observation(
-        &mut self,
-        title: &str,
-        state: crate::work::PullRequestState,
-        draft: bool,
-        head_oid: &str,
-        updated_at: &str,
-        parsed_updated: Option<jiff::Timestamp>,
-        keep_checks: bool,
-        confirmed_at: u64,
-    ) {
-        let pr = Arc::make_mut(&mut self.pull_request);
-        let same_phase =
-            (pr.state.0 == "OPEN") == matches!(state, crate::work::PullRequestState::Open);
-        pr.title = title.to_owned();
-        pr.state = crate::github::RemoteValue(match state {
-            crate::work::PullRequestState::Open => "OPEN".to_owned(),
-            crate::work::PullRequestState::Closed => "CLOSED".to_owned(),
-            crate::work::PullRequestState::Merged => "MERGED".to_owned(),
-        });
-        pr.is_draft = draft;
-        pr.head_ref_oid = head_oid.to_owned();
-        pr.updated_at = updated_at.to_owned();
-        if !keep_checks {
-            pr.status_check_rollup = None;
-            pr.mergeable = None;
-            pr.merge_state_status = None;
-        }
-        if !same_phase {
-            pr.review_decision = None;
-        }
-        self.updated_at = parsed_updated;
-        self.confirmed_at = confirmed_at;
-    }
-
-    fn lapses_at(&self, now: u64) -> Option<u64> {
-        let state = WorktreePullRequestState::from_github(&self.pull_request)?;
-        let state_until = state.holds_until(Some(self.confirmed_at));
-        let open = matches!(
-            state,
-            WorktreePullRequestState::Open | WorktreePullRequestState::Draft
-        );
-        let evidence_until = (open
-            && (self.pull_request.work_review().is_some()
-                || pull_request_has_conflicts(&self.pull_request)))
-        .then(|| state.holds_until(Some(self.read_at)));
-        let checks_until = (open && CheckStatus::of(&self.pull_request) != CheckStatus::Unknown)
-            .then(|| state.holds_until(Some(self.checks_read_at())));
-        [Some(state_until), evidence_until, checks_until]
-            .into_iter()
-            .flatten()
-            .filter(|&at| at > now && at != u64::MAX)
-            .min()
-    }
-}
+pub use crate::pull_request_observations::ListedPullRequest;
 
 /// Open pull requests GitHub matched for one browser query. Kept apart from
 /// the open list, so a search adds rows without discarding loaded depth.
@@ -1779,9 +1656,9 @@ impl State {
         searched
             .iter()
             .chain(open)
-            .filter(|row| row.pull_request.number == number)
+            .filter(|row| row.pull_request().number == number)
             .max_by_key(|row| row.evidence_order())
-            .map(|row| &row.pull_request)
+            .map(ListedPullRequest::pull_request_arc)
     }
 
     /// Search results for the query now in the browser, if they have loaded.
@@ -2898,7 +2775,7 @@ impl State {
         }
         self.browser_keys = rows
             .iter()
-            .map(|row| &row.pull_request)
+            .map(ListedPullRequest::pull_request)
             .map(|row| {
                 (
                     row.number,
@@ -2987,11 +2864,12 @@ impl State {
         if let ListState::Ready(rows) = &mut self.list {
             for row in rows.iter_mut() {
                 if seen.show_browser(row) {
+                    let pull_request = row.pull_request();
                     self.browser_keys.insert(
-                        row.pull_request.number,
+                        pull_request.number,
                         (
-                            row.pull_request.title.to_lowercase(),
-                            row.pull_request
+                            pull_request.title.to_lowercase(),
+                            pull_request
                                 .author
                                 .as_ref()
                                 .map_or_else(String::new, |author| author.login.to_lowercase()),
@@ -3070,7 +2948,7 @@ impl State {
         };
         let mut retain: Vec<u64> = pull_requests
             .iter()
-            .map(|row| row.pull_request.number)
+            .map(|row| row.pull_request().number)
             .collect();
         retain.extend(
             self.target
@@ -4821,8 +4699,8 @@ impl State {
         };
         let requests_confirmed = self.requests.is_confirmed(self.browser_held_at);
         let filtered = |row: &ListedPullRequest| {
-            let pr = &row.pull_request;
-            let state = Holds::at(self.browser_held_at, Some(row.confirmed_at))
+            let pr = row.pull_request();
+            let state = Holds::at(self.browser_held_at, Some(row.confirmed_at()))
                 .shown(WorktreePullRequestState::from_github(pr));
             let open = matches!(
                 state,
@@ -4840,12 +4718,12 @@ impl State {
         let searched_numbers: BTreeSet<_> = search
             .into_iter()
             .flat_map(|search| &search.rows)
-            .map(|row| row.pull_request.number)
+            .map(|row| row.pull_request().number)
             .collect();
         let mut matches: Vec<&ListedPullRequest> = open
             .iter()
             .filter(|row| {
-                let pr = &row.pull_request;
+                let pr = row.pull_request();
                 query.is_empty()
                     || searched_numbers.contains(&pr.number)
                     || pr.number.to_string() == number_query
@@ -4868,9 +4746,9 @@ impl State {
         if let Some(search) = search {
             matches.extend(&search.rows);
             matches.sort_by_key(|row| {
-                std::cmp::Reverse((row.pull_request.number, row.evidence_order()))
+                std::cmp::Reverse((row.pull_request().number, row.evidence_order()))
             });
-            matches.dedup_by_key(|row| row.pull_request.number);
+            matches.dedup_by_key(|row| row.pull_request().number);
         }
         matches.retain(|row| filtered(row));
         matches
@@ -4914,7 +4792,7 @@ impl State {
     /// The numbers of the list's rows, in the order it shows them.
     fn browser_numbers(&self) -> Vec<u64> {
         (self.browser_matches().iter())
-            .map(|row| row.pull_request.number)
+            .map(|row| row.pull_request().number)
             .chain(self.request_only_rows().iter().map(|row| row.entry.number))
             .collect()
     }
@@ -5106,12 +4984,12 @@ impl State {
                 ];
                 let request_holds = self.requests.holds(self.browser_held_at);
                 rows.extend(matches[window.clone()].iter().map(|row| {
-                    let pull_request = &row.pull_request;
+                    let pull_request = row.pull_request();
                     let row: Element<'a, Action> = widget::container(browser_row(
                         pull_request,
                         RowHolds {
-                            state: Holds::at(self.browser_held_at, Some(row.confirmed_at)),
-                            evidence: Holds::at(self.browser_held_at, Some(row.read_at)),
+                            state: Holds::at(self.browser_held_at, Some(row.confirmed_at())),
+                            evidence: Holds::at(self.browser_held_at, Some(row.read_at())),
                             checks: Holds::at(self.browser_held_at, Some(row.checks_read_at())),
                             request: request_holds,
                         },
@@ -5479,7 +5357,7 @@ fn merge_browser_rows(
     let mut positions: HashMap<_, _> = rows
         .iter()
         .enumerate()
-        .map(|(index, row)| (row.pull_request.number, index))
+        .map(|(index, row)| (row.pull_request().number, index))
         .collect();
     for pull_request in page {
         let number = pull_request.number;
@@ -6704,3 +6582,109 @@ impl State {
 
 #[cfg(test)]
 mod browser_window_tests;
+
+#[cfg(test)]
+mod repository_integration_tests;
+
+impl Action {
+    /// Constructs a fenced line-comment start action from the fence and anchor
+    /// accepted by `RepositoryRuntime`.
+    pub fn begin_line_comment(
+        fence: crate::repository_widget::ReviewLineFence,
+        anchor: discussion::Anchor,
+    ) -> Self {
+        Self::Discussion(discussion_ui::Action::Fenced {
+            generation: fence.generation,
+            authority_revision: fence.authority_revision,
+            action: Box::new(discussion_ui::Action::Begin(anchor)),
+        })
+    }
+}
+
+impl crate::repository_widget::DiffReviewHost for State {
+    type Action = Action;
+
+    fn waits_to_open(&self) -> bool {
+        State::waits_to_open(self)
+    }
+
+    fn shown_part(
+        &self,
+        path: &Path,
+        basis: &DiffBasis,
+    ) -> Option<crate::repository_widget::DiffShownPart> {
+        State::shown_part(self, path, basis)
+    }
+
+    fn show_whole_action(&self, path: RepoPath, whole: bool) -> Self::Action {
+        Action::ShowWhole { path, whole }
+    }
+
+    fn select_file_action(&self, path: RepoPath) -> Self::Action {
+        Action::SelectFile(path)
+    }
+
+    fn has_discussion_authority(&self) -> bool {
+        State::has_discussion_authority(self)
+    }
+
+    fn read_only_comment_refusal(&self) -> &'static str {
+        discussion_ui::READ_ONLY_UNTIL_ANSWERED
+    }
+
+    fn is_current(&self, basis: &DiffBasis) -> bool {
+        State::is_current(self, basis)
+    }
+
+    fn has_annotation(
+        &self,
+        path: &str,
+        old: Option<u32>,
+        new: Option<u32>,
+        leading: bool,
+    ) -> bool {
+        State::has_annotation(self, path, old, new, leading)
+    }
+
+    fn has_leading_annotation(&self, path: &str, line_counts: [usize; 2]) -> bool {
+        State::has_leading_annotation(self, path, line_counts)
+    }
+
+    fn leading_annotation<'a>(
+        &'a self,
+        path: &'a str,
+        line_counts: [usize; 2],
+    ) -> Element<'a, Self::Action> {
+        State::leading_annotation(self, path, line_counts)
+    }
+
+    fn annotation<'a>(
+        &'a self,
+        path: &'a str,
+        old: Option<u32>,
+        new: Option<u32>,
+        leading: bool,
+    ) -> Element<'a, Self::Action> {
+        State::annotation(self, path, old, new, leading)
+    }
+
+    fn line_comment_fence(&self) -> crate::repository_widget::ReviewLineFence {
+        crate::repository_widget::ReviewLineFence {
+            generation: self.generation,
+            authority_revision: self.authority_revision,
+        }
+    }
+
+    fn discussions_within(
+        &self,
+        path: &str,
+        old: std::ops::RangeInclusive<u32>,
+        new: std::ops::RangeInclusive<u32>,
+    ) -> usize {
+        State::discussions_within(self, path, old, new)
+    }
+
+    fn annotation_revision(&self) -> (u64, u64) {
+        State::annotation_revision(self)
+    }
+}

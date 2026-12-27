@@ -1426,6 +1426,7 @@ dependencies = [
  "cagents-ui-automation",
  "cagents-ui-composer",
  "cagents-ui-kit",
+ "cagents-ui-review",
  "cagents-ui-settings",
  "cagents-ui-terminal",
  "cagents-ui-transcript",
@@ -1562,6 +1563,31 @@ dependencies = [
  "uuid",
  "wayland-client",
  "yaml-rust",
+]
+
+[[package]]
+name = "cagents-ui-review"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "cagents-source-control",
+ "cagents-ui-kit",
+ "directories",
+ "iced_accessibility",
+ "image",
+ "jiff",
+ "libcosmic",
+ "png 0.18.1",
+ "pulldown-cmark",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "unicode-segmentation",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -1743,6 +1769,7 @@ dependencies = [
  "cagents-build-meta",
  "cagents-source-control",
  "cagents-ui-kit",
+ "cagents-ui-review",
  "cagents-window-store",
  "clap",
  "crossbeam-channel",

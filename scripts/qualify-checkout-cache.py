@@ -483,7 +483,7 @@ def main():
         "crates/cagents-ui/build.rs", "crates/cagents-ui/src/modules.rs",
         "crates/cagents-ui-automation/src/lib.rs",
         "crates/cagents-ui-composer/src/lib.rs",
-        "crates/cagents-ui-kit/src/lib.rs", "crates/cagents-ui-settings/src/lib.rs",
+        "crates/cagents-ui-kit/src/lib.rs", "crates/cagents-ui-review/src/lib.rs", "crates/cagents-ui-settings/src/lib.rs",
         "crates/cagents-ui-transcript/src/lib.rs",
         "crates/cagents-ui-work/src/lib.rs",
         "crates/browser-import/src/lib.rs", "crates/ceditor/src/main.rs",
