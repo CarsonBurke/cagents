@@ -584,8 +584,11 @@ offer_nightly() {
         return 0
     fi
     # One before it stays withheld, as computers can still have that ready.
-    [[ $WITHHELD != "$VERSION" ]] || WITHHELD=''
-    [[ $NAMED == "$VERSION" ]] || write_nightly "$VERSION" "$WITHHELD" || return 1
+    # A file that names VERSION can withhold it too, where it is what everybody is offered.
+    if [[ $NAMED != "$VERSION" || $WITHHELD == "$VERSION" ]]; then
+        [[ $WITHHELD != "$VERSION" ]] || WITHHELD=''
+        write_nightly "$VERSION" "$WITHHELD" || return 1
+    fi
     NAMED=$VERSION
     printf 'Those who get nightlies are offered %s.\n' "$TAG"
 }

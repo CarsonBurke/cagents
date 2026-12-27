@@ -1881,6 +1881,18 @@ exec /usr/bin/git "$@"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads((self.root / "nightly/cagents-nightly.json").read_text()), {"version": "0.2.30"})
 
+    def test_nightly_offers_a_withheld_nightly_the_file_names_already(self):
+        self.git("push", "-q", "origin", "main")
+        self.github_releases(("0.2.29", "offered"), ("0.2.30", "nightly"), latest="0.2.29")
+        self.leads("0.2.30", generation_1="0.2.29", generation_2="0.2.30")
+        (self.root / "nightly").mkdir()
+        named = self.root / "nightly/cagents-nightly.json"
+        named.write_text('{"version": "0.2.30", "withheld": "0.2.30"}')
+        result = self.release("nightly", "0.2.30")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Those who get nightlies are offered v0.2.30.\n", result.stdout)
+        self.assertEqual(json.loads(named.read_text()), {"version": "0.2.30"})
+
     def test_a_nightly_file_cut_off_while_it_is_replaced_forgets_nothing(self):
         self.git("push", "-q", "origin", "main")
         self.github_releases(("0.2.29", "offered"), ("0.2.30", "nightly"), ("0.2.31", "nightly"), latest="0.2.29")
