@@ -12,21 +12,37 @@ use cagents::{
         },
     },
     model::LaunchRecipe,
+    settings::AppSettings,
 };
 
-use super::{codex, codex_starts_in};
+use super::{Asked, Place, codex, codex_starts_in, off, off_around, own_settings};
 
 /// The mode the provider's own configuration starts `recipe` in, for a launch
 /// whose arguments leave it to that configuration
 /// ([`PermissionPreview::ReadConfig`]); `None` when it can't be told before the
 /// provider reports it. Claude's defaults to manual. Antigravity's is read
 /// from its accounts, and other providers name theirs on the command line.
+///
+/// Where the project is off in cagents, Codex's answer about it doesn't count.
+/// Only modes that a configuration chooses are said there, as far as what the
+/// project forbids leaves them.
 pub fn configured(recipe: &LaunchRecipe, provider: Provider) -> Option<String> {
+    let settings = (provider == Provider::Codex).then(own_settings).flatten();
+    configured_with(recipe, provider, settings.as_ref())
+}
+
+fn configured_with(
+    recipe: &LaunchRecipe,
+    provider: Provider,
+    settings: Option<&AppSettings>,
+) -> Option<String> {
     match provider {
         Provider::Claude => {
             claude_configured_default_mode(recipe).or_else(|| Some("manual".into()))
         }
-        Provider::Codex => codex_draft_permission_mode(recipe, Path::new(CODEX_REQUIREMENTS)),
+        Provider::Codex => {
+            codex_draft_permission_mode(recipe, Path::new(CODEX_REQUIREMENTS), settings)
+        }
         Provider::Antigravity | Provider::Muse | Provider::Omp => None,
     }
 }
@@ -40,9 +56,27 @@ pub fn draft(recipe: &LaunchRecipe, provider: Provider) -> Option<String> {
     }
 }
 
+/// [`draft`], by cagents' `settings` as they were already read.
+pub fn draft_with(
+    recipe: &LaunchRecipe,
+    provider: Provider,
+    settings: &AppSettings,
+) -> Option<String> {
+    match recipe_permission_mode(recipe, provider) {
+        PermissionPreview::Known(mode) => mode,
+        PermissionPreview::ReadConfig => configured_with(recipe, provider, Some(settings)),
+    }
+}
+
 /// Preview the launch policy without changing the CLI's configuration. Once
 /// connected, the thread's own reported policy replaces this preview.
-fn codex_draft_permission_mode(recipe: &LaunchRecipe, requirements_file: &Path) -> Option<String> {
+/// `settings` are cagents' own. Where they can't be read, any project may be
+/// off.
+fn codex_draft_permission_mode(
+    recipe: &LaunchRecipe,
+    requirements_file: &Path,
+    settings: Option<&AppSettings>,
+) -> Option<String> {
     let (explicit_approval, explicit_sandbox) = match codex_recipe_policy(recipe) {
         CodexRecipePolicy::Known(mode) => return mode,
         CodexRecipePolicy::Config { approval, sandbox } => (approval, sandbox),
@@ -150,13 +184,25 @@ fn codex_draft_permission_mode(recipe: &LaunchRecipe, requirements_file: &Path) 
         explicit_approval.or_else(|| configured("approval_policy").and_then(toml::Value::as_str));
     let sandbox =
         explicit_sandbox.or_else(|| configured("sandbox_mode").and_then(toml::Value::as_str));
-    // What the start itself sends, or Codex goes by, where nothing chooses.
-    let starts_in = if approval.is_none() || sandbox.is_none() {
+    let recipe = {
         let mut recipe = recipe.clone();
         recipe.unset_environment.remove("CODEX_HOME");
         recipe
             .environment
             .insert("CODEX_HOME".into(), root.to_str()?.to_owned());
+        recipe
+    };
+    let off = match settings {
+        Some(settings) => {
+            let home = recipe.environment.get("HOME").map(Path::new);
+            off_around(&recipe.working_directory, home, settings)
+        }
+        None => Some(Place::alone(&recipe.working_directory, None)?),
+    };
+    // What the start itself sends, or Codex goes by, where nothing chooses.
+    // The daemon settles that by itself for a project that is off, so nothing
+    // may be named for the chat there that nobody chose.
+    let starts_in = if off.is_none() && (approval.is_none() || sandbox.is_none()) {
         codex_starts_in(&recipe, system)
     } else {
         Default::default()
@@ -173,6 +219,24 @@ fn codex_draft_permission_mode(recipe: &LaunchRecipe, requirements_file: &Path) 
         sandbox_modes,
         |_| Some("read-only"),
     );
+    let Some(place) = off else {
+        return codex_mode(approval, sandbox);
+    };
+    // What the project forbids still holds, in place of a looser choice.
+    let (trust, _) = off::codex_off(
+        &recipe,
+        &place,
+        Asked::Both,
+        settings.is_none(),
+        None,
+        system,
+    );
+    let held = |choice: &codex::Choice, mode: &str| {
+        let limit = trust.limits.get(choice.setting).copied();
+        limit.filter(|limit| choice.rank(limit) < choice.rank(mode))
+    };
+    let approval = approval.map(|mode| held(&codex::APPROVAL, mode).unwrap_or(mode));
+    let sandbox = sandbox.map(|mode| held(&codex::SANDBOX, mode).unwrap_or(mode));
     codex_mode(approval, sandbox)
 }
 
@@ -205,7 +269,13 @@ fn allows(allowed: &[toml::Value], mode: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::Fixture;
     use std::fs;
+
+    /// The preview where the person answered cagents nothing.
+    fn codex_draft_permission_mode(recipe: &LaunchRecipe, requirements: &Path) -> Option<String> {
+        super::codex_draft_permission_mode(recipe, requirements, Some(&AppSettings::default()))
+    }
 
     #[test]
     fn codex_previews_the_default_pair_required_by_policy() {
@@ -420,5 +490,53 @@ mod tests {
         fs::remove_file(system.join("managed_config.toml")).unwrap();
         fs::write(&requirements, "allowed_sandbox_modes = ").unwrap();
         assert_eq!(shown(&recipe), None);
+    }
+
+    /// A project that is off in cagents starts in what the daemon settles for
+    /// it. Nothing Codex would go by elsewhere is said to be the draft's mode,
+    /// as a start that named it could allow more, or be refused as another.
+    #[test]
+    fn codex_previews_no_default_for_a_project_that_is_off() {
+        let fixture = Fixture::new();
+        fixture.write("project/src/main.rs", "");
+        fixture.write("project/.codex/rules/default.rules", "");
+        let mut recipe = fixture.recipe("project/src", &[]);
+        recipe.environment.insert(
+            "CODEX_HOME".into(),
+            fixture.path("home/.codex").display().to_string(),
+        );
+        let requirements = fixture.path("etc/requirements.toml");
+        let project = fixture.path("project");
+        let mut settings = AppSettings::default();
+        let shown = |settings: Option<&AppSettings>| {
+            super::codex_draft_permission_mode(&recipe, &requirements, settings)
+        };
+        let trusted = format!("[projects.{project:?}]\ntrust_level = 'trusted'\n");
+        for (config, on) in [("", "readOnly"), (trusted.as_str(), "workspaceWrite")] {
+            fixture.write("home/.codex/config.toml", config);
+            settings.project_trust.clear();
+            assert_eq!(shown(Some(&settings)).as_deref(), Some(on), "{config}");
+            let folder = project.join(".git").to_string_lossy().into_owned();
+            settings.project_trust.insert(folder, false);
+            assert_eq!(shown(Some(&settings)), None, "{config}");
+            // Settings that can't be read may have turned it off.
+            assert_eq!(shown(None), None, "{config}");
+        }
+
+        // What a configuration chooses is said as the project's rules, which
+        // don't apply while it is off, leave it.
+        for (config, held) in [
+            (
+                "approval_policy = 'on-request'\nsandbox_mode = 'read-only'",
+                "untrusted/read-only",
+            ),
+            (
+                "approval_policy = 'never'\nsandbox_mode = 'workspace-write'",
+                "untrusted/workspace-write",
+            ),
+        ] {
+            fixture.write("home/.codex/config.toml", config);
+            assert_eq!(shown(Some(&settings)).as_deref(), Some(held), "{config}");
+        }
     }
 }

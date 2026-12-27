@@ -88,14 +88,15 @@ impl Cagents {
             | Action::Model(target, _)
             | Action::Reasoning(target, _, _)
             | Action::PermissionMode(target, ..) => {
-                // The composer's own button is gone once it is pressed.
-                let button = matches!(&action, Action::PermissionMode(_, _, true));
+                // "Allow edits" is gone once it is pressed.
+                let button = matches!(&action,
+                    Action::PermissionMode(_, mode, false) if mode == EDITING_MODE);
                 self.cards.get(&target.card).and_then(|card| match card {
                     CardRuntime::Chat(runtime)
                         if runtime.target == *target
                             && (runtime.picker_keyboard
                                 || runtime.model_picker.is_some()
-                                || button && !runtime.permission_picker) =>
+                                || button && !runtime.composer_actions) =>
                     {
                         Some(*target)
                     }

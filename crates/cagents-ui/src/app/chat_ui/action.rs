@@ -795,7 +795,8 @@ pub enum Action {
     Reasoning(Target, String, Option<String>),
     /// Changes the permission mode. New chats of the agent start in it too,
     /// unless a default was made, where the last field is `true`: the person
-    /// chose it as a mode, not to enter or leave plan mode.
+    /// chose it in the mode menu, not for this chat only, as "Allow edits" and
+    /// plan mode are.
     PermissionMode(Target, String, bool),
     PermissionRetry(Target, String),
     PermissionDismiss(Target, String),

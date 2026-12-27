@@ -479,10 +479,15 @@ impl Place {
 /// Whether a chat in `directory` is off, for what only has the settings to
 /// tell. An answer counts there whether or not its folder is a project still.
 pub fn is_off_around(directory: &Path, home: Option<&Path>, settings: &AppSettings) -> bool {
+    off_around(directory, home, settings).is_some()
+}
+
+/// Where a chat in `directory` works if it is off, by [`is_off_around`].
+fn off_around(directory: &Path, home: Option<&Path>, settings: &AppSettings) -> Option<Place> {
     let answered: Vec<_> = answered(settings, true)
         .chain(answered(settings, false))
         .collect();
-    Place::off(directory, &answered, home, Some(settings)).is_some()
+    Place::off(directory, &answered, home, Some(settings))
 }
 
 /// Whether new chats trust `folder`, one the settings list, by the person's
@@ -646,13 +651,24 @@ pub fn draft_model_configured(recipe: &LaunchRecipe, provider: Provider) -> Opti
     cagents::chat::draft_model::configured(recipe, provider, || {
         // A chat starts without the files of a project that is off.
         // Settings that can't be read may say so of any.
-        cagents::instance::settings_path()
-            .and_then(|path| readable(cagents::settings::read_file(&path)))
-            .is_none_or(|settings| {
-                let home = recipe.environment.get("HOME").map(Path::new);
-                is_off_around(&recipe.working_directory, home, &settings)
-            })
+        own_settings().is_none_or(|settings| {
+            let home = recipe.environment.get("HOME").map(Path::new);
+            is_off_around(&recipe.working_directory, home, &settings)
+        })
     })
+}
+
+/// Whether cagents' settings on this machine say which projects are off. A
+/// value there that can't be used may be a no.
+pub fn answers_readable() -> bool {
+    own_settings().is_some()
+}
+
+/// cagents' own settings on this machine, `None` where what they say about
+/// trust can't be read.
+fn own_settings() -> Option<AppSettings> {
+    let path = cagents::instance::settings_path()?;
+    readable(cagents::settings::read_file(&path))
 }
 
 /// The folders the person turned off, whether or not they are projects still.
@@ -940,6 +956,7 @@ pub fn codex_unanswered(recipe: &LaunchRecipe, place: &Place) -> Option<CodexTru
 ///
 /// It is what [`codex_trust`] and [`codex_unanswered`] send. In a project the
 /// person answered Codex about they send nothing, and Codex goes by the answer.
+/// Neither holds in a project that is off in cagents.
 fn codex_starts_in(recipe: &LaunchRecipe, system: &Path) -> BTreeMap<&'static str, &'static str> {
     let Some(place) = Place::alone(&recipe.working_directory, None) else {
         return BTreeMap::new();

@@ -1302,9 +1302,9 @@ impl Runtime {
         controls
     }
 
-    /// Lets a read-only Codex chat edit files in one press, as choosing
-    /// "Workspace write" in the menu beside it does. It says why when the
-    /// chat can't change now.
+    /// Lets this read-only Codex chat edit files in one press. Unlike a choice
+    /// in the menu beside it, that says nothing of the next chats. It says why
+    /// when the chat can't change now.
     pub(super) fn allow_edits(&self) -> Element<'_, Message> {
         let refusal = if !self.composer_available(false) {
             Some(permissions::UNAVAILABLE.to_owned())
@@ -1314,7 +1314,7 @@ impl Runtime {
         let enabled = refusal.is_none();
         let tip = refusal.unwrap_or_else(|| {
             format!(
-                "Switch to {}: allow changes inside the chat's folder",
+                "Switch this chat to {}: allow changes inside its folder",
                 chat::permission_mode::label(Provider::Codex, EDITING_MODE)
             )
         });
@@ -1330,7 +1330,7 @@ impl Runtime {
             action(Action::PermissionMode(
                 self.target,
                 EDITING_MODE.to_owned(),
-                true,
+                false,
             ))
         }));
         crate::interaction::tooltip_above(button, tip)

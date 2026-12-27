@@ -1526,8 +1526,9 @@ stand in for it, and the agent then starts in the provider's own default.
 
 Codex's own default is named too where the computer knows it is read-only: with
 nothing set, `default_permission_mode` is `readOnly`. It is absent where Codex's
-own settings, or a project trusted in Codex itself, start it with more, or where
-that can't be told.
+own settings, or a project trusted in Codex itself, start it with more, where
+the project is turned off in cagents and nothing sets a mode or its rules hold
+the agent to more, and where that can't be told.
 
 With the `start_choices` feature, a provider also says what the person can
 choose for the agent, as the desktop's new conversation offers it:

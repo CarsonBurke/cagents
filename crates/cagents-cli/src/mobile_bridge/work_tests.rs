@@ -768,6 +768,26 @@ fn options_name_the_read_only_mode_codex_starts_in_when_nothing_sets_one() {
     }
     std::fs::remove_file(&config).unwrap();
 
+    // Nor is a mode named in a project that is off, whether or not Codex was
+    // told to trust it: sent back, it would count as one the person chose.
+    std::fs::create_dir_all(main.join(".codex/rules")).unwrap();
+    std::fs::write(main.join(".codex/rules/default.rules"), "").unwrap();
+    let folder = main.to_string_lossy().into_owned();
+    computer
+        .settings
+        .project_trust
+        .insert(folder.clone(), false);
+    for settings in [
+        String::new(),
+        "approval_policy = 'on-request'\nsandbox_mode = 'read-only'".to_owned(),
+        format!("[projects.{main:?}]\ntrust_level = 'trusted'\n"),
+    ] {
+        std::fs::write(&config, &settings).unwrap();
+        assert_eq!(codex(&computer).default_permission_mode, None, "{settings}");
+    }
+    std::fs::remove_file(&config).unwrap();
+    computer.settings.project_trust.remove(&folder);
+
     // A default the person made stands.
     computer
         .settings
@@ -795,7 +815,8 @@ fn an_account_that_cannot_be_read_names_no_read_only_mode() {
     };
     let read = account(homes.path().to_owned());
     let unreadable = account(homes.path().join(std::ffi::OsString::from_vec(vec![0xff])));
-    let starts = |runs_as: RunsAs| runs_as.starts_codex_read_only(project.path());
+    let starts =
+        |runs_as: RunsAs| runs_as.starts_codex_read_only(project.path(), &AppSettings::default());
     assert!(starts(RunsAs::Fixed(read.clone())));
     assert!(starts(RunsAs::Switched(vec![read.clone()])));
     assert!(!starts(RunsAs::Fixed(unreadable.clone())));

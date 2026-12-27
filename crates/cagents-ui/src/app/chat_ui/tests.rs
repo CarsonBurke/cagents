@@ -10789,13 +10789,14 @@ fn automatic_first_send_refuses_a_different_inherited_permission_mode_on_the_bac
     drop(app.update(Message::ChatUi(Action::DraftStartCheckpointed(
         target, attempt, result,
     ))));
-    // Codex on the backup is told the mode the draft showed.
-    assert_eq!(
-        recipe_permission_mode(
-            &chat_runtime(&app, card).session.launch.recipe,
-            Provider::Codex
-        ),
-        PermissionPreview::Known(Some("readOnly".into()))
+    // Codex on the backup is told the sandbox the draft showed.
+    assert!(
+        chat_runtime(&app, card)
+            .session
+            .launch
+            .recipe
+            .arguments
+            .ends_with(&["--sandbox".to_owned(), "read-only".to_owned()])
     );
     let start = chat_runtime_attempt(&app, card);
     let handle = fixture_handle(&app, card, None);
@@ -10826,6 +10827,43 @@ fn automatic_first_send_refuses_a_different_inherited_permission_mode_on_the_bac
         PermissionPreview::ReadConfig,
         "the draft comes back with no mode chosen"
     );
+    assert!(
+        !runtime
+            .session
+            .launch
+            .recipe
+            .arguments
+            .contains(&"--sandbox".to_owned())
+    );
+}
+
+/// A draft that shows no mode, as in a project that is off, starts on another
+/// account as it did before: nothing is named for it, and nothing it reports
+/// sends the message back.
+#[test]
+fn a_draft_that_shows_no_mode_goes_to_the_backup_unnamed_and_unchecked() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
+    write(&mut app, card, "Start as the project leaves it");
+    let runtime = chat_runtime_mut(&mut app, card);
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = None;
+    let arguments = runtime.session.launch.recipe.arguments.clone();
+    report_codex_quota(&mut app, &Account::system(Provider::Codex).id(), false);
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
+    drop(app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        route_draft_reply(&backup),
+    )));
+    let pending = &app.chat_ui.draft_checkpoints[&card];
+    assert_eq!(pending.candidate.launch.recipe.arguments, arguments);
+    assert_eq!(pending.unnamed_arguments, None);
+    assert_eq!(pending.expected_permission, None);
 }
 
 /// An account the window finds by itself may have a stricter configuration

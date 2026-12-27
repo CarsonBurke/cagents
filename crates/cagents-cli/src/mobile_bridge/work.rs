@@ -1014,15 +1014,22 @@ impl RunsAs {
     }
 
     /// Whether a Codex agent in `directory` that is given no permission mode
-    /// is known to start read-only, whichever of the accounts it runs as.
-    fn starts_codex_read_only(&self, directory: &std::path::Path) -> bool {
+    /// is known to start read-only, whichever of the accounts it runs as. The
+    /// phone sends the mode back as one chosen, so it isn't said of a project
+    /// `settings` turn off, which may hold the agent to more.
+    fn starts_codex_read_only(&self, directory: &std::path::Path, settings: &AppSettings) -> bool {
         let accounts = self.accounts();
         !accounts.is_empty()
+            && cagents_project_trust::answers_readable()
             && accounts.iter().all(|account| {
                 let mut recipe = new_agents::policy_recipe(Provider::Codex, directory);
                 account.bind_home(&mut recipe).is_ok()
-                    && cagents_project_trust::draft_permission::draft(&recipe, Provider::Codex)
-                        .as_deref()
+                    && cagents_project_trust::draft_permission::draft_with(
+                        &recipe,
+                        Provider::Codex,
+                        settings,
+                    )
+                    .as_deref()
                         == Some(CODEX_READ_ONLY)
             })
     }
@@ -1160,7 +1167,7 @@ fn offer(
         (provider == Provider::Codex
             && !permission.must_choose()
             && modes.iter().any(|mode| mode == CODEX_READ_ONLY)
-            && runs_as.starts_codex_read_only(directory))
+            && runs_as.starts_codex_read_only(directory, settings))
         .then_some(CODEX_READ_ONLY)
     });
     let permission_mode_replaced = permission.dropped.map(|chosen| {

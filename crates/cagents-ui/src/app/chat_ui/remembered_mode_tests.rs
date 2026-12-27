@@ -157,14 +157,14 @@ fn a_mode_a_running_conversation_takes_starts_new_drafts() {
 fn allow_edits(app: &mut Cagents, card: CardId) {
     let runtime = chat_runtime(app, card);
     assert!(runtime.offers_edits());
-    let action = Action::PermissionMode(runtime.target, EDITING_MODE.into(), true);
+    let action = Action::PermissionMode(runtime.target, EDITING_MODE.into(), false);
     drop(app.update(Message::ChatUi(action)));
 }
 
-/// "Allow edits" is a choice like the menu's: a draft takes it at once, and a
-/// running chat's counts once Codex takes it.
+/// "Allow edits" is for its own chat: the next ones start as they did before,
+/// whether a draft or a running chat takes it.
 #[test]
-fn allowing_edits_is_remembered_once_the_chat_takes_it() {
+fn allowing_edits_says_nothing_of_the_next_chats() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let live = live_codex(&mut app, "refused-edits", "readOnly");
     allow_edits(&mut app, live);
@@ -174,10 +174,7 @@ fn allowing_edits_is_remembered_once_the_chat_takes_it() {
     assert_eq!(app.settings.chat_permission_mode(Provider::Codex), None);
     allow_edits(&mut app, live);
     settle(&mut app, live, Ok(()));
-    assert_eq!(
-        app.settings.chat_permission_mode(Provider::Codex),
-        Some(EDITING_MODE)
-    );
+    assert_eq!(app.settings.chat_permission_mode(Provider::Codex), None);
 
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let draft = draft_chat_for_provider(&mut app, Provider::Codex);
@@ -187,7 +184,8 @@ fn allowing_edits_is_remembered_once_the_chat_takes_it() {
     assert!(!chat_runtime(&app, draft).offers_edits());
     assert_eq!(
         app.settings.chat_permission_mode(Provider::Codex),
-        Some(EDITING_MODE)
+        Some("readOnly"),
+        "the menu's choice stays"
     );
 }
 
@@ -1729,7 +1727,7 @@ fn a_codex_draft_stays_where_its_permissions_hold() {
         let runtime = app.chat_runtime_mut(target).unwrap();
         Arc::make_mut(&mut runtime.snapshot).permission_mode = Some(mode.into());
     };
-    // Naming read-only narrows what allows changes without weakening its
+    // Naming a read-only sandbox narrows what allows changes and leaves the
     // approval policy, and won't stand in for permissions nobody can tell.
     let untrusted = format!(
         "[projects.\"{}\"]\ntrust_level = \"untrusted\"\n",

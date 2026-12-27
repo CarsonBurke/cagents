@@ -513,15 +513,11 @@ fn a_codex_draft_shown_as_read_only_starts_so_after_its_project_is_trusted() {
         let pending = &app.chat_ui.draft_checkpoints[&card];
         assert_eq!(pending.source, source);
         let arguments = &pending.candidate.launch.recipe.arguments;
-        for named in [
-            ["--ask-for-approval", "on-request"],
-            ["--sandbox", "read-only"],
-        ] {
-            assert!(
-                arguments.windows(2).any(|pair| pair == named),
-                "{arguments:?}"
-            );
-        }
+        // Nobody chose an approval policy, and one named here would replace a
+        // stricter one.
+        let mut named = source.launch.recipe.arguments.clone();
+        named.extend(["--sandbox".into(), "read-only".into()]);
+        assert_eq!(*arguments, named);
         assert!(!runtime(&app, card).draft_mode_chosen);
         assert_eq!(app.settings.chat_permission_mode(provider), None);
 

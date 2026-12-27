@@ -259,21 +259,15 @@ pub(super) fn draft_permission_preserves_authority(
 }
 
 /// Whether an account whose own configuration starts a Codex draft in
-/// `configured` can start it in `shown`. A start names a read-only mode only
-/// where it allows no more than `configured`, narrowing one that allows
-/// changes without weakening its approval policy.
+/// `configured` can start it in `shown`. A start can name a read-only sandbox,
+/// and leaves the approval policy as it is.
 pub(super) fn codex_keeps_shown_mode(shown: &str, configured: Option<&str>) -> bool {
-    use chat::permission_mode::codex_reads_only;
+    use crate::agent_execution::permission::codex_launch;
+    use chat::permission_mode::{codex_reads_only, spec_mode};
+    let approval = |mode| codex_launch(spec_mode(Provider::Codex, mode)).0;
     draft_permission_preserves_authority(Provider::Codex, Some(shown), configured)
         || codex_reads_only(shown)
-            && configured.is_some_and(|mode| {
-                !codex_reads_only(mode)
-                    && crate::agent_execution::permission::allows_no_more(
-                        Provider::Codex,
-                        mode,
-                        shown,
-                    )
-            })
+            && configured.is_some_and(|mode| approval(mode) == approval(shown))
 }
 
 /// The mode a Claude or Codex draft launched as `launch` starts in, by the
@@ -425,27 +419,30 @@ fn set_codex_policy(recipe: &mut LaunchRecipe, approval: &str, sandbox: &str) {
     ]);
 }
 
-/// Names `shown`, the read-only mode a Codex draft shows, in a launch that
-/// leaves its mode to Codex's configuration, which may allow more by the time
-/// Codex reads it. Returns the arguments the launch had, or `None` where it
-/// stays as it was.
+/// Names the read-only sandbox of `shown`, the mode a Codex draft shows, in a
+/// launch that leaves it to Codex's configuration, which may allow more by the
+/// time Codex reads it. The approval policy stays unnamed, as nobody chose one
+/// and the configuration's or the project's may be stricter by then. Returns
+/// the arguments the launch had, or `None` where it stays as it was.
 pub(super) fn name_shown_read_only(
     recipe: &mut LaunchRecipe,
     provider: Provider,
     shown: Option<&str>,
 ) -> Option<Vec<String>> {
-    let shown = shown.filter(|mode| chat::permission_mode::codex_reads_only(mode))?;
+    use chat::draft_permission::{CodexRecipePolicy, codex_recipe_policy};
+    shown.filter(|mode| chat::permission_mode::codex_reads_only(mode))?;
     if provider != Provider::Codex
-        || recipe_permission_mode(recipe, provider) != PermissionPreview::ReadConfig
+        || !matches!(
+            codex_recipe_policy(recipe),
+            CodexRecipePolicy::Config { sandbox: None, .. }
+        )
     {
         return None;
     }
-    let approval = shown
-        .strip_suffix("/read-only")
-        .unwrap_or("on-request")
-        .to_owned();
     let unnamed = recipe.arguments.clone();
-    set_codex_policy(recipe, &approval, "read-only");
+    recipe
+        .arguments
+        .extend(["--sandbox".into(), "read-only".into()]);
     Some(unnamed)
 }
 

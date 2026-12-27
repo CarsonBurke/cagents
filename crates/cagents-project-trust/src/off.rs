@@ -1065,7 +1065,7 @@ pub(super) fn codex_modes(mode: &str) -> Option<BTreeMap<&'static str, &'static 
         .collect()
 }
 
-fn codex_off(
+pub(super) fn codex_off(
     recipe: &LaunchRecipe,
     place: &Place,
     asked: Asked,

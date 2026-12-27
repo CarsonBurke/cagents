@@ -986,9 +986,9 @@ impl Cagents {
         mut pending: DraftStartCheckpoint,
     ) -> Task<Message> {
         // The draft was read some time ago, and Codex may have been told to
-        // trust its project since. What reads "Read only" starts that way. An
-        // account whose configuration nobody read may be stricter, so there
-        // the mode is only checked once Codex reports it.
+        // trust its project since. What reads "Read only" starts that way. On
+        // an account whose configuration nobody read, the mode is only checked
+        // once Codex reports it.
         if !pending.unread_account {
             let shown = self
                 .chat_runtime(pending.target)
