@@ -3159,7 +3159,7 @@ mod tests {
         assert!(
             reason
                 .as_ref()
-                .is_some_and(|reason| reason.contains("repo isn't there. ")),
+                .is_some_and(|reason| reason.summary.contains("repo isn't there. ")),
             "{reason:?}"
         );
         // It goes on through a worktree added since, while that is there, or

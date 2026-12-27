@@ -6711,7 +6711,7 @@ fn failing_checks_outrank_what_may_not_be_finished() {
     };
     // Only a branch's marks have a tooltip of their own.
     let of_branch = |worktree: &SidebarWorktree, row_state: &WorktreeRowState| {
-        let status = worktree_status(worktree, row_state, true, true).expect("a mark");
+        let status = worktree_status(worktree, row_state, true, false, true).expect("a mark");
         crate::interaction::has_tooltip(&Tree::new(&status.element))
     };
     let failing = with_checks(CheckStatus::Failing, false);
