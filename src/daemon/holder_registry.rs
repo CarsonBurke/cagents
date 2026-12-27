@@ -173,7 +173,8 @@ impl Process {
 /// [`Process::read`] needs it everywhere, and [`super::codex_temp`] in
 /// every lane that builds it.
 #[cfg(any(target_os = "linux", feature = "host", feature = "ui"))]
-pub(crate) fn exited_as_absent(error: io::Error) -> io::Error {
+#[doc(hidden)]
+pub fn exited_as_absent(error: io::Error) -> io::Error {
     if error.raw_os_error() == Some(libc::ESRCH) {
         io::Error::new(io::ErrorKind::NotFound, error)
     } else {

@@ -152,8 +152,6 @@ pub mod revision;
 pub use cagents_os::secure_file;
 mod selected_file_path;
 pub mod serving_version;
-#[cfg(feature = "host")]
-pub mod session_environment;
 pub mod settings;
 pub mod terminal;
 #[cfg(any(test, feature = "test-support"))]
@@ -169,13 +167,12 @@ pub mod test_tracing;
 pub mod transcript_cache;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod transcript_location;
-#[cfg(feature = "host")]
-pub mod tray;
 pub mod unified_diff;
 pub mod update;
 pub mod upgrade;
 pub mod usage;
-use cagents_os::user_runtime;
+#[doc(hidden)]
+pub use cagents_os::user_runtime;
 pub mod git_lock;
 #[cfg(feature = "ui")]
 pub mod window_host;

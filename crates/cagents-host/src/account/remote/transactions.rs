@@ -66,7 +66,7 @@ pub fn forget_account(
 }
 
 // The host's tests run a hook just before the release saves the list.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 thread_local! {
     #[doc(hidden)]
     pub static BEFORE_RELEASE_UPDATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -82,7 +82,7 @@ pub fn release_pending(
     provider: Provider,
     key: Uuid,
 ) -> io::Result<(Registry, ())> {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     BEFORE_RELEASE_UPDATE.with(|hook| {
         let hook = hook.borrow_mut().take();
         if let Some(hook) = hook {

@@ -80,7 +80,7 @@ mod service {
 
     static ICON: LazyLock<ksni::Icon> = LazyLock::new(|| {
         let mut image = image::load_from_memory_with_format(
-            include_bytes!("../packaging/dev.cagents.Cagents.png"),
+            include_bytes!("../../../packaging/dev.cagents.Cagents.png"),
             image::ImageFormat::Png,
         )
         .expect("embedded tray icon must be a valid PNG")

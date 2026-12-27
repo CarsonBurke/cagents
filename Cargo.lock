@@ -961,7 +961,6 @@ dependencies = [
  "image",
  "imara-diff",
  "jiff",
- "ksni",
  "libc",
  "memchr",
  "notify",
@@ -993,6 +992,7 @@ dependencies = [
  "url",
  "uuid",
  "yaml-rust",
+ "zbus",
  "zeroize",
  "zstd 0.13.3",
 ]
@@ -1058,10 +1058,12 @@ dependencies = [
  "serde_path_to_error",
  "sha2",
  "tempfile",
+ "toml 1.1.4+spec-1.1.0",
  "tracing",
  "tungstenite",
  "url",
  "uuid",
+ "zstd 0.13.3",
 ]
 
 [[package]]
@@ -1187,7 +1189,9 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "hkdf",
+ "image",
  "jiff",
+ "ksni",
  "libc",
  "memchr",
  "notify",
@@ -1210,6 +1214,7 @@ dependencies = [
  "ureq 3.5.2",
  "url",
  "uuid",
+ "yaml-rust",
  "zstd 0.13.3",
 ]
 
