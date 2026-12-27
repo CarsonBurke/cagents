@@ -5367,7 +5367,7 @@ impl RepositoryRuntime {
     }
 
     /// Whether a comment that shows above every file shows above this one.
-    pub(crate) fn comment_room(&self) -> CommentRoom {
+    pub fn comment_room(&self) -> CommentRoom {
         if self.selected.is_none() {
             return CommentRoom::Elsewhere;
         }

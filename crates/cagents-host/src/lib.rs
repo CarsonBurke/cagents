@@ -12,6 +12,8 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 use cagents::*;
 use cagents_fixture_workspace as fixture_workspace;
 use cagents_git_watch as git_watch;
+pub use cagents_project_trust as project_trust;
+pub use cagents_pull_request_signals as pull_request_signals;
 use cagents_window_store as persistence;
 use cagents_window_store::damaged_database;
 

@@ -746,7 +746,7 @@ pub(super) fn publish_turn_outcome(
 ) {
     TurnBoundary::Finished { key, outcome }.publish(&mut step.events);
     if let Some(run) = execution {
-        RunActivity::Finished { outcome }.publish(run, &mut step.events);
+        run_execution::publish_finished(run, outcome, &mut step.events);
     }
 }
 

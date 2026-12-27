@@ -810,12 +810,14 @@ fn an_interrupted_run_and_an_update_pause_the_goal() {
         codex
             .receive(turn("turn/started", "one", "inProgress"))
             .unwrap();
-        codex.execution = Some(Execution {
+        codex.execution.start(
             run,
-            request: "cagents-0".into(),
-            turn: Some("one".into()),
-            early: BTreeMap::new(),
-        });
+            Execution {
+                request: "cagents-0".into(),
+                turn: Some("one".into()),
+                early: BTreeMap::new(),
+            },
+        );
         let step = interrupt(&mut codex, run).unwrap();
         assert_eq!(methods(&step), ["thread/goal/set", "turn/interrupt"]);
         assert_eq!(step.writes[0]["params"]["origin"], origin);

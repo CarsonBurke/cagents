@@ -3,6 +3,8 @@
 
 use std::sync::OnceLock;
 
+use cagents_build_meta::stated_version::resolve;
+
 /// The product version without build metadata, as a release reports it.
 pub const PRODUCT: &str = env!("CARGO_PKG_VERSION");
 const UNSTAMPED: &str = concat!(env!("CARGO_PKG_VERSION"), "+unstamped");
@@ -31,8 +33,6 @@ fn record(cell: &OnceLock<&'static str>, version: String) {
 pub(crate) fn current() -> &'static str {
     VERSION.get_or_init(|| UNSTAMPED)
 }
-
-include!("../build/stated_version.rs");
 
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {

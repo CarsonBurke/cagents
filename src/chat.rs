@@ -43,7 +43,8 @@ mod request_summary;
 pub mod running_commands;
 pub mod schedule;
 pub mod sent;
-pub(crate) mod shell;
+#[doc(hidden)]
+pub mod shell;
 pub mod step_title;
 pub mod subject;
 pub mod tool_title;
@@ -1746,9 +1747,11 @@ pub enum QueueDelivery {
     /// As a turn of its own, once the running one has ended.
     #[default]
     NextTurn,
-    /// Already sent into the running turn, for the agent to read at its next
-    /// step; it can no longer be taken back, moved or removed. Antigravity
-    /// lists a message it was sent mid-turn this way until it reads it.
+    /// Already handed to the running turn or provider process (for example an
+    /// ACP steered message or an OMP external follow-up), which the agent reads
+    /// at its next step. Presented under the unified `"Queued"` / `"Next step"`
+    /// UI while gating out local edit, remove, reorder, and Send now actions
+    /// that cannot act on an already-handed message.
     WithAgent,
 }
 

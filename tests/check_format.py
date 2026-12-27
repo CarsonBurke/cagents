@@ -109,6 +109,14 @@ WORKSPACE_PACKAGES = {
 }
 PACKAGE_FLAGS = [argument for name in WORKSPACE_PACKAGES.values() for argument in ("-p", name)]
 INCLUDED = tuple(sorted(source_includes(ROOT)))
+# Ratchet: no new Rust source `include!()` macros may be introduced.
+# The 4 target files below correspond to the 7 remaining call sites.
+ALLOWED_SOURCE_INCLUDES = frozenset({
+    "crates/cagents-ui/src/modules.rs",
+    "crates/cagents-window-store/src/persistence/core.rs",
+    "src/modules.rs",
+    "tests/support/iced_tree.rs",
+})
 
 
 class FormatCheck(unittest.TestCase):
@@ -156,7 +164,7 @@ sys.exit({status})
         return log, env
 
     def cache_fixture(self):
-        for name in ("src", "tests", "crates", "build"):
+        for name in ("src", "tests", "crates"):
             (self.root / name).mkdir()
         for relative in INCLUDED:
             self.write(relative, "fn clean() {}\n")
@@ -222,6 +230,14 @@ sys.exit({status})
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         subprocess.run(["git", "add", "."], cwd=self.root, check=True)
         self.assertEqual(source_includes(self.root), {"src/first.rs", "src/contract.rs"})
+
+    def test_source_includes_ratchet(self):
+        actual = source_includes(ROOT)
+        self.assertLessEqual(
+            actual,
+            ALLOWED_SOURCE_INCLUDES,
+            f"new include!() source targets are not allowed: {sorted(actual - ALLOWED_SOURCE_INCLUDES)}",
+        )
 
     def test_workspace_inventory(self):
         for arguments, mode in ((["--all"], ["--check"]), (["--all", "--write"], []), (["--write", "--all"], [])):
@@ -833,7 +849,6 @@ sys.exit({status})
         # Include fragments remain invisible even when encountered in a module
         # that rustfmt can traverse; direct checking must cover every one.
         self.write("src/gated.rs", """pub fn gated() {}
-include!("terminal/worker/bounded_input_tests.rs");
 include!("../tests/support/iced_tree.rs");
 """)
         clean = self.run_checker(env)

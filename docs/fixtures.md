@@ -573,6 +573,14 @@ that amount in each direction, in order. For example, `150` adds at least
 300 ms to a round trip. The relay bounds its queues, so a slow receiver still
 applies backpressure. The delay and bandwidth settings can be used together.
 
+To see what a window and the device say to each other, create the directory
+`devices/fixture-device/link-recordings`: each new connection writes what it
+carries there. `scripts/device-traffic DIRECTORY` names the messages and says
+how many there were, how many of them were distinct and how large they are;
+`--timeline` lists them with the time each answer took, and `--from` and
+`--for` pick out a step. A recording holds everything both sides sent, so
+make one only of a fixture.
+
 The status bar shows a fixed processor, memory and disk load, so a machine's
 own doesn't make the two sides' pictures differ: `cpu=18,memory=42,disk=57`,
 or what `$CAGENTS_EVIDENCE_FIXTURE/device-stats` holds in that form (each a
@@ -789,7 +797,11 @@ A cancelled check with a later run of the same `name`, `workflowName` and
 open query computes the aggregate check state from the seed's
 `statusCheckRollup`; history omits checks. As GitHub does, the board's open
 search lists a hundred checks per pull request with their total and a cursor,
-and its `CagentsPullRequestChecks` reads the next hundred from there. This exercises the native sidebar's
+and its `CagentsPullRequestChecks` reads the next hundred from there. Reading
+again soon after, the board's `CagentsAuthoredSummaries`, with
+`CagentsAuthoredSummariesPage` for further pages, only counts each pull
+request's checks by state, and `CagentsAuthoredChecks` lists those of the pull
+requests whose counts moved. This exercises the native sidebar's
 actual query and decoder without a GitHub account.
 
 To spend the account's GraphQL quota, write the Unix time it resets to
@@ -1358,10 +1370,11 @@ file to let it answer.
 one ordinary turn: `{"name", "items", "answer"}` name the thread, list completed
 app-server items such as `commandExecution` and `fileChange`, and give the
 reply. An optional `"threadId"` UUID keeps the conversation's ID across
-captures, `"running"` holds the turn working mid-task, and `"tokenUsage"`
-publishes its context counts. Without the file the thread is named `Offline
-tool rows`. A thread that `home/.codex/session_index.jsonl` names, as a seeded
-workspace's are, keeps that name either way. The sidebar's row is the `Open channel NAME` target that
+captures, `"running"` holds the turn working mid-task, with its `"thinking"`
+streamed word by word meanwhile, and `"tokenUsage"` publishes its context
+counts. Without the file the thread is named `Offline tool rows`. A thread that
+`home/.codex/session_index.jsonl` names, as a seeded workspace's are, keeps
+that name either way. The sidebar's row is the `Open channel NAME` target that
 `evidence drive click` takes, not screen text. For example, to capture a sent
 prompt with a file attached:
 

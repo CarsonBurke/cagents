@@ -4334,7 +4334,7 @@ fn codex_cost_estimate_keeps_active_turn_tariff_through_model_and_fast_changes()
 
 pub(super) fn adapter() -> Codex {
     Codex {
-        stop_causes: None,
+        stop_causes: Default::default(),
         idle_retirement: IdleRetirement::default(),
         goals: Default::default(),
         named_turn: None,
@@ -4416,8 +4416,7 @@ pub(super) fn adapter() -> Codex {
         turn_boundary: NamedTurnBoundary::default(),
         notification_revision: 0,
         activity: ParentActivity::default(),
-        compaction_starting: false,
-        compaction_item: None,
+        compaction: CompactionGate::default(),
         tracked_compaction: None,
         compaction_attribution_lost: false,
         lifecycle_revision: 0,
@@ -4435,8 +4434,7 @@ pub(super) fn adapter() -> Codex {
         ready: true,
         attached: true,
         direct_input: true,
-        courier_steer: None,
-        courier_refused_turn: None,
+        courier: Default::default(),
         interrupted_turn: None,
         closing: false,
         cursor: None,
@@ -4455,7 +4453,7 @@ pub(super) fn adapter() -> Codex {
         skills_stale: false,
         skill_paths: Vec::new(),
         materialized: true,
-        execution: None,
+        execution: RunSlot::default(),
         children: BTreeMap::new(),
         deleted_children: VecDeque::new(),
         unconfirmed_child_deletions: VecDeque::new(),
@@ -9563,7 +9561,7 @@ fn accepted_run_waits_for_its_exact_turn_even_when_completion_precedes_ack() {
         .collect::<Vec<_>>();
     assert_eq!(texts, ["Owned answer"]);
     assert!(!adapter.activity.is_busy());
-    assert!(adapter.execution.is_none());
+    assert!(adapter.execution.is_empty());
 }
 
 #[test]
@@ -9718,7 +9716,7 @@ fn managed_completion_publishes_final_content_once_per_step_in_either_ack_order(
         assert_eq!(final_step.events.iter().filter(|event| matches!(event,
             Event::Execution { run: actual, event: crate::agent_execution::ProviderEvent::Finished { outcome: crate::notifications::Kind::Failed } } if *actual == run
         )).count(), 1, "{:?}", final_step.events);
-        assert!(adapter.execution.is_none());
+        assert!(adapter.execution.is_empty());
         assert!(!adapter.activity.is_busy());
     }
 }
@@ -9752,7 +9750,7 @@ fn managed_late_ack_settles_its_run_without_claiming_new_unidentified_work() {
         event,
         Event::TurnFinished { .. } | Event::Status { busy: false, .. }
     )));
-    assert!(adapter.execution.is_none());
+    assert!(adapter.execution.is_empty());
     assert!(adapter.activity.is_busy() && adapter.subagent_waiting);
     assert_eq!(adapter.lifecycle_revision, revision);
     assert!(adapter.turn().is_none() && adapter.turn_boundary.current().is_none());
@@ -14340,6 +14338,64 @@ fn manual_compaction_is_active_only_while_the_provider_item_runs() {
         .receive(json!({"id":request.writes[0]["id"],"result":{}}))
         .unwrap();
     assert!(!adapter.compacting());
+}
+
+#[test]
+fn stale_context_compaction_item_before_turn_start_preserves_pending_request() {
+    let mut adapter = adapter();
+    let request = adapter.tracked_compaction().unwrap();
+    assert!(adapter.compaction_pending());
+    assert!(!adapter.compacting());
+
+    // Server ACKs thread/compact/start before turn/started arrives.
+    adapter
+        .receive(json!({"id": request.writes[0]["id"], "result": {}}))
+        .unwrap();
+    assert!(adapter.compaction_pending());
+    assert!(!adapter.compacting());
+
+    // A stale/replayed contextCompaction item for an inactive turn must not
+    // overwrite the pending request state before turn/started arrives.
+    adapter
+        .receive(json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "thread-exact",
+                "turnId": "stale-turn",
+                "item": {"type": "contextCompaction", "id": "stale-compact"}
+            }
+        }))
+        .unwrap();
+    assert!(
+        adapter.compaction_pending(),
+        "stale item/started must not clear pending compaction before turn/started"
+    );
+    assert!(!adapter.compacting());
+
+    // Once the live compaction turn and its item start, compaction transitions cleanly.
+    adapter
+        .receive(json!({
+            "method": "turn/started",
+            "params": {
+                "threadId": "thread-exact",
+                "turn": {"id": "live-manual", "status": "inProgress", "items": []}
+            }
+        }))
+        .unwrap();
+    assert!(!adapter.compaction_pending());
+    assert!(!adapter.compacting());
+
+    adapter
+        .receive(json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "thread-exact",
+                "turnId": "live-manual",
+                "item": {"type": "contextCompaction", "id": "live-compact"}
+            }
+        }))
+        .unwrap();
+    assert!(adapter.compacting());
 }
 
 #[test]

@@ -1377,6 +1377,9 @@ impl Cagents {
                     }
                     ReadFailure::Failed(_) => {
                         was_disconnected = self.device_ui.disconnected.remove(&project_id);
+                        if was_disconnected {
+                            self.device_ui.statuses.reconnected(project_id);
+                        }
                         self.device_ui.probe.forget(project_id);
                         Some(TransientNotice::warning(Raised::Background, reason.clone()))
                     }
@@ -1520,6 +1523,9 @@ impl Cagents {
             }
         }
         let was_disconnected = self.device_ui.disconnected.remove(&project_id);
+        if was_disconnected {
+            self.device_ui.statuses.reconnected(project_id);
+        }
         // The device answered: any project still lost is read now.
         self.device_ui.probe.recovered(project_id, Instant::now());
         self.refresh_ui.finished(project_id, true);

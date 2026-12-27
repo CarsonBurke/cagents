@@ -62,7 +62,7 @@ impl Runtime {
         let count = self.find_counted(roomy);
         let whole = &self.find_navigation.whole;
         let has_matches = self.find_error().is_none()
-            && (whole.len() > 0
+            && (!whole.is_empty()
                 || whole.count().is_some_and(|(_, len)| len > 0)
                 || whole.more().is_some());
         let mut bar_cells = vec![field];
@@ -233,7 +233,7 @@ impl Runtime {
             let at = Place {
                 item: whole.current().map(|hit| hit.item.clone()),
                 here: self.find_here().map(|(at, _)| at),
-                found: whole.len() > 0,
+                found: !whole.is_empty(),
                 note: self.find_note().map(|(says, _)| says),
             };
             if let Some(spoken) = spoken.as_mut().filter(|spoken| !spoken.at.left_for(&at)) {
