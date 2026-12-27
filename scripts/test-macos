@@ -166,13 +166,15 @@ window_of() {
 # Two versions side by side, as an update leaves them: once the service is the
 # second one's, so is the window, in the same place and as large.
 follow_service() {
-    local home=$1 versions version before after name=follows-service
+    local home=$1 versions version before after shown_after name=follows-service
     versions=$(cd "$(mktemp -d "$TMPDIR/versions.XXXXXX")" && pwd -P)
     for version in 1 2; do
         mkdir -p "$versions/$version/bin"
         cp -c target/debug/cagents target/debug/cagentsd target/debug/cagents-ui "$versions/$version/bin/"
     done
-    from_dock "$home" "$versions/1/bin/cagents-ui" --window primary >"$OUTPUT/$name.log" 2>&1 &
+    # A window that another one starts writes its log only where this names.
+    from_dock "$home" /usr/bin/env CAGENTS_DEVELOPMENT_UI_LOG="$OUTPUT/$name-next.log" \
+        "$versions/1/bin/cagents-ui" --window primary >"$OUTPUT/$name.log" 2>&1 &
     before=$(window_of "$versions/1/bin/cagents-ui" 60)
     # So that the window can't bring its own service back.
     mv "$versions/1/bin/cagentsd" "$versions/1/bin/cagentsd-gone"
@@ -199,10 +201,16 @@ follow_service() {
     [ -z "$after" ] || screencapture -x -l "${after%% *}" "$OUTPUT/$name.png" || echo 'No picture could be taken.'
     printf 'before: %s\nafter: %s\nold window left: %s\nleft of the first: %s\n' \
         "$before" "${after:-none}" "${old_window:-none}" "$(running "$versions/1/bin/cagents-ui")"
+    # The old window's own count, from letting go to the new one's first picture.
+    # The released app allows 5s, a debug build more (SHOW in window_host/swap.rs).
+    shown_after=$(sed -n 's/.*stood_still=Some(\([^)]*\)).*/\1/p' "$OUTPUT/$name.log")
+    printf 'first picture after: %s\n' "${shown_after:-unknown}"
     if [ -z "$before" ] || [ -z "$after" ] || [ -n "$old_window" ] || [ "${before#* }" != "${after#* }" ] ||
         [ -z "$(running "$versions/2/bin/cagents-ui")" ] || [ -n "$(running "$versions/1/bin/cagents-ui")" ]; then
         ps -axo pid,ppid,stat,command | grep '[c]agents' || :
         tail -50 "$OUTPUT/$name.log"
+        echo 'The new window:'
+        tail -50 "$OUTPUT/$name-next.log"
         FAILED="$FAILED $name"
     fi
     for version in $(running "$versions/1/bin/cagents-ui") $(running "$versions/2/bin/cagents-ui") \
