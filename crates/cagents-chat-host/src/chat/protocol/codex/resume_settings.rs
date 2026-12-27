@@ -521,7 +521,7 @@ impl ResumeSettings {
     /// mode they made with it.
     pub(super) fn leave_on_failure(&mut self) -> Option<String> {
         let mode = self.mode();
-        on_failure::leave(&mut self.approval)
+        on_failure::leave(&mut self.approval, &mut self.reviewer)
             .then_some(mode)
             .flatten()
     }
@@ -780,8 +780,9 @@ impl ResumeSettings {
             recorded.approval.as_str(),
             None | Some("untrusted" | "on-request" | "never")
         ) {
-            // One Codex no longer has.
+            // One Codex no longer has. Its own reviewer never answered under it.
             recorded.approval = "on-request".into();
+            recorded.reviewer = "user".into();
         }
         recorded.profile = own(&settings["active_permission_profile"]["id"]);
         // A sandbox reads everything, and has no other access than these two.
@@ -3737,17 +3738,23 @@ mod tests {
         }
     }
 
+    /// `record` with `by` as who answers approvals.
+    fn reviewed_by(record: &str, by: &str) -> String {
+        let field = format!(r#""approvals_reviewer":"{by}","permission_profile""#);
+        record.replace(r#""permission_profile""#, &field)
+    }
+
     #[test]
     fn who_answers_approvals_is_named_with_the_rest() {
         let recorded = changed(THREAD, "on-request", READ_ONLY, "null");
-        let reviewed = |by: &str| {
-            let field = format!(r#""approvals_reviewer":"{by}","permission_profile""#);
-            recorded.replace(r#""permission_profile""#, &field)
-        };
+        let reviewed = |by: &str| reviewed_by(&recorded, by);
+        // Under this one the person answered, whoever was named.
+        let on_failure = changed(THREAD, "on-failure", READ_ONLY, "null");
         for (record, asked) in [
             (reviewed("auto_review"), "auto_review"),
             (reviewed("user"), "user"),
             (recorded.clone(), "user"),
+            (reviewed_by(&on_failure, "auto_review"), "user"),
         ] {
             let params = Chat::of(&[record]).resumes(&no_profile());
             assert_eq!(params["approvalsReviewer"], asked);
@@ -4270,12 +4277,32 @@ mod tests {
         assert_eq!(chat.sent("thread/resume").len(), 2);
         let second = chat.last("thread/resume")["params"].clone();
         assert_eq!(named(&second), asked("on-request"));
+        assert_eq!(second["approvalsReviewer"], "user");
         let opened = chat.opened("idle", told("on-request", json!({"type":"workspaceWrite"})));
         assert!(says(&opened, "“Workspace write, ask on failure”"));
         assert!(says(&opened, "“Workspace write” instead"));
         assert!(!says(&opened, CHOOSE) && !says(&opened, DIFFERS));
         assert_eq!(chat.shown.as_deref(), Some("workspaceWrite"));
         chat.takes_input();
+    }
+
+    /// Codex's own reviewer answers under `on-request`, and never did under
+    /// `on-failure`.
+    #[test]
+    fn settings_that_leave_on_failure_have_the_person_answer() {
+        let of = |approval: &str| {
+            let policy = json!({"type":"workspace-write"});
+            ResumeSettings::of_policy(&json!(approval), &json!("auto_review"), &policy, &[])
+        };
+        let mut settings = of("on-failure");
+        assert!(settings.leave_on_failure().is_some());
+        assert_eq!(
+            (settings.approval, settings.reviewer),
+            (json!("on-request"), json!("user"))
+        );
+        let mut settings = of("on-request");
+        assert!(settings.leave_on_failure().is_none());
+        assert_eq!(settings.reviewer, "auto_review");
     }
 
     #[test]

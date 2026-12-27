@@ -1,8 +1,10 @@
 //! The approval policy `on-failure`, with which newer versions of Codex
 //! neither start nor resume a thread. A chat that was to have it asks again
 //! with `on-request`: both run a command in the sandbox without asking and ask
-//! before leaving it, so the chat gets no more than it was to have. A Codex
-//! that still takes `on-failure` is asked only once, and keeps it.
+//! before leaving it. With `on-request` alone Codex can have its own reviewer
+//! answer, so the person is named as who does: the chat gets no more than it was
+//! to have. A Codex that still takes `on-failure` is asked only once, and keeps
+//! it.
 use super::*;
 use crate::agent::Provider;
 
@@ -27,12 +29,14 @@ fn instead_of(mode: &str) -> Option<String> {
     permission_mode(&json!(ON_REQUEST), &json!({"type":sandbox}))
 }
 
-/// Puts `on-request` in the place of `on-failure` in `approval`. Gives whether
-/// it was there.
-pub(super) fn leave(approval: &mut Value) -> bool {
+/// Puts `on-request` in the place of `on-failure` in `approval`, with the person
+/// as the `reviewer`, as nobody else ever answers under `on-failure`. Gives
+/// whether it was there.
+pub(super) fn leave(approval: &mut Value, reviewer: &mut Value) -> bool {
     let left = *approval == ON_FAILURE;
     if left {
         *approval = json!(ON_REQUEST);
+        *reviewer = json!("user");
     }
     left
 }
@@ -43,9 +47,10 @@ impl Codex {
     /// was asked for with `on-failure`, so that this is done once at most.
     pub(super) fn leave_on_failure(&mut self) -> bool {
         let mut left = None;
-        if let Some(approval) = self.start.get_mut("approvalPolicy")
-            && leave(approval)
-        {
+        if self.start["approvalPolicy"] == ON_FAILURE {
+            let mut reviewer = Value::Null;
+            leave(&mut self.start["approvalPolicy"], &mut reviewer);
+            self.start["approvalsReviewer"] = reviewer;
             left = Some(match self.start["sandbox"].as_str() {
                 Some(sandbox) => format!("{ON_FAILURE}/{sandbox}"),
                 None => ON_FAILURE.to_owned(),
@@ -195,9 +200,12 @@ mod tests {
             assert!(notices(&step).is_empty(), "it hasn't started yet");
             let second = started(&step).unwrap();
             assert_eq!(second["params"]["approvalPolicy"], ON_REQUEST);
+            // The account's configuration can name Codex's own reviewer.
+            assert_eq!(second["params"]["approvalsReviewer"], "user");
             // Nothing else about the thread changes.
             let mut same = second["params"].clone();
             same["approvalPolicy"] = json!(ON_FAILURE);
+            same.as_object_mut().unwrap().remove("approvalsReviewer");
             assert_eq!(same, first["params"]);
 
             let step = take(codex.as_mut(), &second, kind);
