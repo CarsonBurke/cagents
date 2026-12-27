@@ -347,7 +347,9 @@ pub fn resolve(
         return found;
     }
     if let Some(caller) = caller_provider
-        && in_naming_of(needle, &of(&|provider| provider == caller))
+        && (in_naming_of(needle, &of(&|provider| provider == caller))
+            // Only Oh My Pi names a vendor before the model.
+            || caller == Provider::Omp && needle.contains('/'))
     {
         return Resolution::NotFound {
             query: trimmed.to_owned(),
@@ -355,7 +357,7 @@ pub fn resolve(
             suggestions: Vec::new(),
         };
     }
-    match resolve_items(
+    let resolution = match resolve_items(
         trimmed,
         needle,
         None,
@@ -363,6 +365,24 @@ pub fn resolve(
     ) {
         Resolution::NotFound { .. } => resolve_items(trimmed, needle, None, &items),
         found => found,
+    };
+    match resolution {
+        // An ID like nothing listed, such as `o3`, can still be the caller's
+        // own provider's. A bare word, or a near miss, is more likely a typo.
+        Resolution::NotFound {
+            query, suggestions, ..
+        } if suggestions.is_empty()
+            && !needle.contains(char::is_whitespace)
+            && needle.contains(|c: char| c.is_ascii_digit() || c == '-')
+            && !in_naming_of(needle, &items) =>
+        {
+            Resolution::NotFound {
+                query,
+                provider: caller_provider,
+                suggestions,
+            }
+        }
+        resolution => resolution,
     }
 }
 
@@ -1417,10 +1437,20 @@ mod tests {
         for (unlisted, caller) in [
             ("gpt-5.2-codex", Provider::Codex),
             ("gemini-4-neon-high", Provider::Antigravity),
+            ("o3", Provider::Codex),
+            ("codex-mini-latest", Provider::Codex),
+            ("openrouter/z-ai/glm-5", Provider::Omp),
         ] {
             assert!(matches!(
                 resolve(unlisted, None, Some(caller), &report),
                 Resolution::NotFound { provider: Some(own), .. } if own == caller
+            ));
+        }
+        // A typo, or another provider's naming, is not the caller's.
+        for query in ["noen", "gemini-9-neon"] {
+            assert!(matches!(
+                resolve(query, None, Some(Provider::Codex), &report),
+                Resolution::NotFound { provider: None, .. }
             ));
         }
         // Codex lists no 5.5 of its own; only its reseller does.

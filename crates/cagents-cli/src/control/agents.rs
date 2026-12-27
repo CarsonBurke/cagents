@@ -44,21 +44,13 @@ fn resolve_spawn_model(
         ));
     }
     let scoped_provider = explicit_provider.or(prefix_provider);
-    let authority = session.context.authority.clone();
     // What the named account itself lists comes first. A short name only
     // another account's list explains still becomes its full ID, which the
     // daemon then warns that this account doesn't list.
     if let Some(account) = account
-        && let Ok(client) = session.client()
         // The list only advises; whether the account can start is the
         // launch's to say.
-        && let Ok(Some(own)) = super::models::fetch_report(
-            client,
-            authority.clone(),
-            scoped_provider,
-            Some(account.clone()),
-            false,
-        )
+        && let Ok(Some(own)) = session.model_catalog(scoped_provider, Some(account.clone()))
         && !matches!(
             cagents::model_catalog::resolve(raw_model, scoped_provider, caller_provider, &own),
             cagents::model_catalog::Resolution::NotFound { .. }
@@ -66,15 +58,10 @@ fn resolve_spawn_model(
     {
         return resolve_spawn_model_in_report(raw_model, explicit_provider, caller_provider, &own);
     }
-    let report = match session.client() {
-        Ok(client) => {
-            match super::models::fetch_report(client, authority, scoped_provider, None, false) {
-                // With the provider known, the launch can judge the model.
-                Err(_) if scoped_provider.or(caller_provider).is_some() => None,
-                report => report?,
-            }
-        }
-        Err(_) => None,
+    let report = match session.model_catalog(scoped_provider, None) {
+        // With the provider named, the launch can judge the model.
+        Err(_) if scoped_provider.is_some() => None,
+        report => report?,
     };
     let Some(report) = report else {
         // Older daemon without `models.catalog.v1`: honor an explicit
@@ -117,13 +104,21 @@ fn resolve_spawn_model_in_report(
     let scoped_provider = explicit_provider.or(prefix_provider);
     // Claude Code takes its aliases and full IDs whether or not it lists them,
     // so a Claude agent naming one means its own provider, even where another
-    // provider is the only one to list it. `default` is the provider's choice.
+    // provider is the only one to list it. An ID a reseller lists with its
+    // vendor, such as `anthropic/claude-fable-5-1`, is the reseller's.
+    // `default` is the provider's choice.
     if let Some(provider) = scoped_provider.or(caller_provider)
         && (stripped == "default"
             || scoped_provider.is_none()
                 && provider == Provider::Claude
                 && !stripped.contains(char::is_whitespace)
-                && cagents::chat::draft_model::claude_takes_unlisted(stripped))
+                && cagents::chat::draft_model::claude_takes_unlisted(stripped)
+                && !(stripped.contains('/')
+                    && report
+                        .providers
+                        .iter()
+                        .flat_map(|listed| &listed.models)
+                        .any(|model| model.id.eq_ignore_ascii_case(stripped))))
     {
         return Ok((Some(provider), Some(stripped.to_owned())));
     }
@@ -133,7 +128,7 @@ fn resolve_spawn_model_in_report(
         } => Ok((Some(provider), Some(model))),
         // Oh My Pi picks the vendor itself for an ID several of them sell.
         Resolution::Ambiguous { ref matches, .. }
-            if scoped_provider == Some(Provider::Omp)
+            if scoped_provider.or(caller_provider) == Some(Provider::Omp)
                 && matches.iter().all(|found| {
                     found
                         .id
@@ -141,7 +136,7 @@ fn resolve_spawn_model_in_report(
                         .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case(stripped))
                 }) =>
         {
-            Ok((scoped_provider, Some(stripped.to_owned())))
+            Ok((Some(Provider::Omp), Some(stripped.to_owned())))
         }
         err @ (Resolution::Ambiguous { .. } | Resolution::ProviderMismatch { .. }) => {
             Err(super::models::resolution_error(err))
@@ -1675,6 +1670,23 @@ impl Session {
             messages,
             Duration::from_secs_f64(timeout),
         )
+    }
+
+    /// The models `provider` or `account` last offered, or `None` from a
+    /// daemon that predates the question.
+    fn model_catalog(
+        &mut self,
+        provider: Option<cagents::agent::Provider>,
+        account: Option<cagents::account::AccountId>,
+    ) -> Result<Option<cagents::model_catalog::Report>, AppError> {
+        let authority = self.context.authority.clone();
+        let report =
+            super::models::fetch_report(self.client()?, authority, provider, account, false);
+        if report.is_err() {
+            // A late reply must not answer this session's next request.
+            self.connection = None;
+        }
+        report
     }
 
     /// Why agents the caller may read stopped, where the daemon knows, or

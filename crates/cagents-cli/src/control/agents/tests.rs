@@ -3914,6 +3914,36 @@ fn spawn_model_resolution_infers_provider_refuses_ambiguity_and_preserves_unlist
             (Some(provider), Some(own.into()))
         );
     }
+    // Oh My Pi's agent leaves the vendor of a bare ID to it, and a listed ID
+    // with its vendor is Oh My Pi's even for a Claude agent.
+    let mut resold = report.clone();
+    let mut omp = resold.providers[1].clone();
+    omp.provider = Provider::Omp;
+    omp.default_model = None;
+    omp.models = [
+        "openai/gpt-5.5",
+        "openrouter/gpt-5.5",
+        "anthropic/claude-fable-5-1",
+    ]
+    .map(|id| ModelEntry {
+        id: id.into(),
+        label: id.into(),
+        reasoning: vec![],
+        default: false,
+        accounts: vec![],
+        available_accounts: 0,
+    })
+    .into();
+    resold.providers.push(omp);
+    for (model, caller) in [
+        ("gpt-5.5", Provider::Omp),
+        ("anthropic/claude-fable-5-1", Provider::Claude),
+    ] {
+        assert_eq!(
+            resolve_spawn_model_in_report(model, None, Some(caller), &resold).unwrap(),
+            (Some(Provider::Omp), Some(model.into()))
+        );
+    }
     // A Claude agent's own alias or full ID stays with Claude, listed or not.
     for own in ["claude-fable-5-9", "opus", "claude-opus-5-6[1m]"] {
         assert_eq!(
