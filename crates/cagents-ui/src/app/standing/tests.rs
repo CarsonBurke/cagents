@@ -43,12 +43,12 @@ fn a_stopped_agent_is_named_by_what_stopped_it() {
         shown(Standing::Failed(Failure::Crashed)),
         "the member says what the row's mark does"
     );
-    assert_eq!(palette_says(&app, card), "◌ Crashed");
+    assert_eq!(palette_says(&app, card), "Crashed");
     app.sidebar_state.set_failures(Default::default());
 
     app.sidebar_state.set_usage_waits([card].into());
     assert_eq!(member(&app), shown(Standing::Limited));
-    assert_eq!(palette_says(&app, card), "◌ Out of usage");
+    assert_eq!(palette_says(&app, card), "Out of usage");
 }
 
 /// Nothing reported is not idleness: a chat this window has no connection to
