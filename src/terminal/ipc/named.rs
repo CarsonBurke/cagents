@@ -743,6 +743,7 @@ mod automation_request_json {
             if let Some(external) = request.external_trigger_mut() {
                 *external = fields(&mut value)
                     .and_then(|fields| fields.get(EXTERNAL_TRIGGER))
+                    .filter(|value| !value.is_null())
                     .cloned()
                     .map(serde_json::from_value)
                     .transpose()

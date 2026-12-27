@@ -359,7 +359,18 @@ fn execute_trigger(
                 external: Some(external),
             },
         )
-        .map_err(protocol_error)?;
+        .map_err(|error| {
+            let error = protocol_error(error);
+            if request_id.is_none() {
+                super::commands::retry_error(
+                    error,
+                    &format!("Retry with --request-id {req_id}"),
+                    json!({"request_id": req_id}),
+                )
+            } else {
+                error
+            }
+        })?;
     Ok(response_output(
         "automation.trigger",
         reply,
@@ -393,6 +404,22 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
     ];
     for extra in &automation.definition.bot.extra_triggers {
         lines.push(format!("Trigger: {}", when_human(extra)));
+    }
+    for trigger in automation.definition.all_triggers() {
+        if let cagents::automations::When::ShellCommand {
+            command,
+            interval_seconds,
+            timeout_seconds,
+        } = trigger
+        {
+            let mut detail =
+                format!("Shell trigger (every {interval_seconds}s, timeout {timeout_seconds}s):");
+            for line in shown(command, hidden_text::reveal).lines() {
+                detail.push_str("\n    ");
+                detail.push_str(line);
+            }
+            lines.push(detail);
+        }
     }
     if automation.definition.bot.pinned || automation.definition.bot.project_agnostic {
         let mut flags = Vec::new();
@@ -783,7 +810,12 @@ fn trigger_human(firing: &cagents::automations::Firing, now_ms: u64) -> String {
             "Scheduled ({})",
             super::format::relative_time(occurrence.due_ms, now_ms)
         ),
-        Trigger::Manual { .. } => "Started by hand".into(),
+        Trigger::Manual { .. } => match firing.trigger_source.as_deref() {
+            Some(source) if !source.trim().is_empty() => {
+                format!("Triggered ({})", super::format::plain(source))
+            }
+            _ => "Started by hand".into(),
+        },
         Trigger::PermissionPrompts { prompts, .. } => format!(
             "{prompts} permission prompt{}",
             if *prompts == 1 { "" } else { "s" }
@@ -1368,6 +1400,19 @@ fn read_definition(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Def
         if let Some(command) = known.get_mut("command").and_then(Value::as_object_mut) {
             for field in ["revision", "input", "question"] {
                 command.entry(field).or_insert(Value::Null);
+            }
+        }
+        if let Some(external) = known.get_mut("external").and_then(Value::as_object_mut) {
+            external.entry("label").or_insert(Value::Null);
+        }
+        if let Some(extras) = known
+            .get_mut("extra_triggers")
+            .and_then(Value::as_array_mut)
+        {
+            for trigger in extras {
+                if let Some(external) = trigger.get_mut("external").and_then(Value::as_object_mut) {
+                    external.entry("label").or_insert(Value::Null);
+                }
             }
         }
         known["agent"]["target"]["channel"] = Value::Null;
@@ -3317,5 +3362,61 @@ mod tests {
             timeout_seconds: 15,
         };
         assert!(when_human(&cmd).contains("wacli-ai poll"));
+
+        // External trigger with explicit null label in primary and extra_triggers is accepted.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bot.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "name": "WhatsApp Bot",
+                "prompt": "Handle unread messages",
+                "agent": { "provider": "claude" },
+                "external": { "label": null },
+                "pinned": true,
+                "project_agnostic": true,
+                "extra_triggers": [
+                    { "external": { "label": null } },
+                    { "shell_command": { "command": "wacli-ai poll\necho ok", "interval_seconds": 60, "timeout_seconds": 15 } }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let def = read_new_definition(&path).unwrap();
+        assert!(def.bot.pinned);
+        assert!(def.bot.project_agnostic);
+        assert_eq!(def.bot.extra_triggers.len(), 2);
+
+        // trigger_human uses firing.trigger_source when present.
+        let mut manual_firing = cagents::automations::Firing {
+            id: Uuid::from_u128(10),
+            automation: Uuid::from_u128(11),
+            name: "WhatsApp Bot".into(),
+            revision: 1,
+            trigger: cagents::automations::Trigger::Manual {
+                request: Uuid::from_u128(12),
+            },
+            state: cagents::automations::FiringState::Succeeded,
+            release_pending: false,
+            cancel_requested: false,
+            created_ms: 1000,
+            started_ms: Some(1000),
+            finished_ms: Some(2000),
+            agent: None,
+            run: None,
+            skip: None,
+            diagnostic: None,
+            skipped_occurrences: None,
+            account: None,
+            said: None,
+            stopped_by: None,
+            agreed_command: None,
+            command: None,
+            trigger_source: Some("wacli-ai".into()),
+        };
+        assert_eq!(trigger_human(&manual_firing, 5000), "Triggered (wacli-ai)");
+        manual_firing.trigger_source = None;
+        assert_eq!(trigger_human(&manual_firing, 5000), "Started by hand");
     }
 }

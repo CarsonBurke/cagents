@@ -751,4 +751,71 @@ mod tests {
         );
         peer.join().unwrap();
     }
+
+    #[test]
+    fn bot_features_are_refused_against_older_daemons_without_bot_capability() {
+        use crate::automations::{
+            BotOptions, ExternalTrigger, Schedule, SchedulePattern, When, builtin,
+        };
+
+        let target = crate::agent_execution::Target {
+            repository: "/repo".into(),
+            directory: "/repo".into(),
+            placement: None,
+        };
+        let mut plain = builtin::default(builtin::PERMISSION_REVIEWER, target).unwrap();
+        plain.builtin = None;
+        plain.when = When::Schedule(Schedule {
+            pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
+            timezone: "UTC".into(),
+        });
+
+        let mut def = plain.clone();
+        def.bot = BotOptions {
+            pinned: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            bot_feature_lacks(&Request::Create {
+                id: Some(uuid::Uuid::from_u128(1)),
+                definition: def,
+            }),
+            Some("bot settings and extra triggers")
+        );
+
+        let mut ext_def = plain.clone();
+        ext_def.when = When::External {
+            label: Some("wacli".into()),
+        };
+        assert_eq!(
+            bot_feature_lacks(&Request::Create {
+                id: Some(uuid::Uuid::from_u128(2)),
+                definition: ext_def,
+            }),
+            Some("arbitrary bot triggers")
+        );
+
+        assert_eq!(
+            bot_feature_lacks(&Request::RunNow {
+                id: uuid::Uuid::from_u128(3),
+                execution_revision: 1,
+                request: uuid::Uuid::from_u128(4),
+                confirmed: true,
+                shown_command: None,
+                external: Some(ExternalTrigger {
+                    input: Some("hi".into()),
+                    source: Some("cli".into()),
+                }),
+            }),
+            Some("external bot triggers")
+        );
+
+        assert_eq!(
+            bot_feature_lacks(&Request::Create {
+                id: Some(uuid::Uuid::from_u128(5)),
+                definition: plain,
+            }),
+            None
+        );
+    }
 }

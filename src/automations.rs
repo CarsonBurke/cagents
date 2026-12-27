@@ -55,13 +55,12 @@ impl ExternalTrigger {
                 return Err("Trigger input cannot contain NUL bytes".into());
             }
         }
-        if let Some(source) = &self.source {
-            let trimmed = source.trim();
-            if trimmed.len() > MAX_TRIGGER_SOURCE_BYTES || trimmed.chars().any(char::is_control) {
-                return Err(format!(
-                    "Trigger source must be a single line up to {MAX_TRIGGER_SOURCE_BYTES} bytes without control characters"
-                ));
-            }
+        if let Some(source) = &self.source
+            && (source.len() > MAX_TRIGGER_SOURCE_BYTES || source.chars().any(char::is_control))
+        {
+            return Err(format!(
+                "Trigger source must be a single line up to {MAX_TRIGGER_SOURCE_BYTES} bytes without control characters"
+            ));
         }
         Ok(())
     }
@@ -1003,19 +1002,23 @@ impl When {
                 interval_seconds,
                 ..
             } => {
-                let every = if *interval_seconds % 3600 == 0 {
+                let every = if *interval_seconds > 0 && *interval_seconds % 3600 == 0 {
                     format!("{}h", interval_seconds / 3600)
-                } else if *interval_seconds % 60 == 0 {
+                } else if *interval_seconds > 0 && *interval_seconds % 60 == 0 {
                     format!("{}m", interval_seconds / 60)
                 } else {
                     format!("{interval_seconds}s")
                 };
-                let preview = command.trim().lines().next().unwrap_or("");
+                let mut lines = command.trim().lines();
+                let preview = lines.next().unwrap_or("");
+                let has_more_lines = lines.next().is_some();
                 if preview.is_empty() {
                     format!("Shell command · every {every}")
                 } else if preview.chars().count() > 36 {
                     let truncated: String = preview.chars().take(36).collect();
                     format!("Every {every} · {truncated}…")
+                } else if has_more_lines {
+                    format!("Every {every} · {preview}…")
                 } else {
                     format!("Every {every} · {preview}")
                 }
@@ -1349,10 +1352,20 @@ impl Definition {
     }
 
     /// Whether `saved` is what the daemon kept of this one: it fills in what
-    /// a saved command is called and says, and a visibility left out.
+    /// a saved command is called and says, a daemon-assigned project-agnostic
+    /// bot workspace, and a visibility left out.
     pub fn saved_as(&self, saved: &Self) -> bool {
         let mut kept = self.clone();
         kept.visibility = kept.visibility.or(saved.visibility);
+        if self.bot.project_agnostic
+            && saved.bot.project_agnostic
+            && self.agent.target.directory.as_os_str().is_empty()
+            && self.agent.target.repository.as_os_str().is_empty()
+            && self.agent.target.placement.is_none()
+            && saved.agent.target.placement.is_none()
+        {
+            kept.agent.target = saved.agent.target.clone();
+        }
         if let (Some(command), Some(other)) = (&self.command, &saved.command) {
             if !command.same_run_as(other) {
                 return false;
@@ -2764,6 +2777,42 @@ mod tests {
             timeout_seconds: 5,
         }];
         assert!(too_fast.validate().is_err());
+
+        // ExternalTrigger::validate checks raw source length and control chars without trimming.
+        let padded_source = ExternalTrigger {
+            input: Some("ok".into()),
+            source: Some(" ".repeat(MAX_TRIGGER_SOURCE_BYTES + 1)),
+        };
+        assert!(padded_source.validate().is_err());
+        let newline_source = ExternalTrigger {
+            input: None,
+            source: Some("\nwacli-ai\n".into()),
+        };
+        assert!(newline_source.validate().is_err());
+
+        // Multi-line shell command summary appends an ellipsis and 0s does not format as 0h.
+        let multiline = When::ShellCommand {
+            command: "# check unread\nrm -rf ~".into(),
+            interval_seconds: 60,
+            timeout_seconds: 10,
+        };
+        assert_eq!(multiline.trigger_summary(), "Every 1m · # check unread…");
+        let zero = When::ShellCommand {
+            command: "true".into(),
+            interval_seconds: 0,
+            timeout_seconds: 10,
+        };
+        assert_eq!(zero.trigger_summary(), "Every 0s · true");
+
+        // saved_as matches when daemon assigns a persistent workspace dir to a project-agnostic bot.
+        let mut unsent_empty = definition.clone();
+        unsent_empty.agent.target.directory = std::path::PathBuf::new();
+        unsent_empty.agent.target.repository = std::path::PathBuf::new();
+        let mut saved = definition.clone();
+        saved.agent.target.directory =
+            std::path::PathBuf::from("/data/bots/00000000-0000-0000-0000-000000000001");
+        saved.agent.target.repository = saved.agent.target.directory.clone();
+        assert!(unsent_empty.saved_as(&saved));
     }
 }
 

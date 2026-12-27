@@ -390,7 +390,7 @@ pub enum TopCommand {
         command: CandidateCommand,
     },
     /// Manage persistent bots and recurring automations, their triggers, and history.
-    #[command(alias = "automations", alias = "bot", alias = "bots")]
+    #[command(visible_alias = "bot", alias = "automations", alias = "bots")]
     Automation {
         #[command(subcommand)]
         command: AutomationCommand,

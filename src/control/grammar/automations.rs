@@ -22,7 +22,9 @@ macro_rules! definition_help {
 Its agent works in the current folder, in a new chat for each run, unless you say otherwise. Name a "target" with --device, or if this folder is a worktree that won't last.
 - "agent" also takes "account", "model", "permission_mode", "reasoning_effort", "surface" ("chat" or "terminal") and "target" ({"repository": ABSOLUTE_PATH, "directory": ABSOLUTE_PATH}).
 - "session_mode" is "fresh" or "reuse", which keeps to one chat.
-- "pattern" is also {"hourly": {"minute": 0}}, {"weekdays": {"hour": 9, "minute": 0}}, {"weekly": {"weekday": 1, "hour": 9, "minute": 0}} or {"cron": {"expression": "0 9 * * 1-5"}}."#
+- "pattern" is also {"hourly": {"minute": 0}}, {"weekdays": {"hour": 9, "minute": 0}}, {"weekly": {"weekday": 1, "hour": 9, "minute": 0}} or {"cron": {"expression": "0 9 * * 1-5"}}.
+- Replace "schedule" with "external": {"label": "source"} (for `cagents bot trigger`) or "shell_command": {"command": "...", "interval_seconds": 60, "timeout_seconds": 30}.
+- Bot options: "pinned": true, "project_agnostic": true (runs in its own workspace without a project), and "extra_triggers": [...] for additional triggers."#
     };
 }
 
