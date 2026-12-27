@@ -618,8 +618,12 @@ fn a_stop_pauses_an_active_goal_and_closing_the_chat_does_not() {
 fn a_stop_between_two_turns_pauses_the_goal() {
     let mut codex = adapter();
     codex.receive(updated("Fix the build", "active")).unwrap();
+    assert!(!codex.activity.is_busy() && !codex.stop_unconfirmed());
     let stop = codex.interrupt_by_reader().unwrap();
     assert_eq!(methods(&stop), ["thread/goal/set"]);
+    // Codex can have begun the next one before the pause reaches it, and that
+    // turn is then the stop's too.
+    assert!(codex.stop_unconfirmed());
 }
 
 #[test]

@@ -366,7 +366,7 @@ impl Actor {
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .clone()
-                                .map(super::PendingStop::new);
+                                .map(|by| super::PendingStop::new(by, false));
                             // A provider that names a turn only once it has
                             // started holds the stop until then, and sends it
                             // as it drains.
@@ -1873,7 +1873,14 @@ impl Actor {
                     // turn this starts isn't the turn an earlier stop was
                     // for, even one that ended without a marker.
                     if stops_turn {
-                        self.pending_stop = stop_by.map(super::PendingStop::new);
+                        // At rest there is no turn left to say it ended. A
+                        // turn on its way for a prompt keeps the conversation
+                        // busy, and of any other the adapter knows whether
+                        // the stop can still reach it.
+                        let turn_ended = !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy
+                            && !self.adapter.stop_unconfirmed();
+                        self.pending_stop =
+                            stop_by.map(|by| super::PendingStop::new(by, turn_ended));
                     } else if starts_turn {
                         self.pending_stop = None;
                     }

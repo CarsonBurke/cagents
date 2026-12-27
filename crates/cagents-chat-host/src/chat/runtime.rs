@@ -1340,18 +1340,16 @@ impl super::protocol::LaunchCleanup for LocalHandle {
 /// A stop asked for, whose marker the provider has yet to draw.
 struct PendingStop {
     by: crate::chat::StopCause,
-    /// Whether the turn under way when it was asked has since ended. A
-    /// provider can stop a turn before it says the turn started, so only a
-    /// turn that starts after this one ended isn't the stop's.
+    /// Whether the turn it was asked for has ended, which it can have done
+    /// before it was asked. A provider can stop a turn before it says the turn
+    /// started, so only a turn that starts after this one ended isn't the
+    /// stop's.
     turn_ended: bool,
 }
 
 impl PendingStop {
-    fn new(by: crate::chat::StopCause) -> Self {
-        Self {
-            by,
-            turn_ended: false,
-        }
+    fn new(by: crate::chat::StopCause, turn_ended: bool) -> Self {
+        Self { by, turn_ended }
     }
 }
 struct Actor {
