@@ -230,11 +230,12 @@ JOBS = (
         # Reads every script and Python test as text.
         Suite("script loader", "tests/script_loader.py", sources=LANDING, scans=("scripts/**", "tests/**")),
         Suite("HOST test helper", "tests/cargo_host_test_helper.py", sources=(*CARGO_GATE, "scripts/script_loader.py")),
-        # Reads the daemon's module tree; compiles nothing.
+        # Reads the daemon's module tree, with the shared fixtures it takes in
+        # by path; compiles nothing.
         Suite("host tests that start the daemon", "tests/host_helper_tests.py",
               sources=("scripts/test-lib", "scripts/rust_modules.py", "scripts/lane_manifest.py",
                        "scripts/script_loader.py"),
-              reads=("crates/cagents-host/**.rs",)),
+              reads=("crates/cagents-host/**.rs", "tests/support/*.rs")),
         Suite("main build sentinel", "tests/main_build_sentinel.py", sources=(*SENTINEL, "scripts/darwin-cc"),
               syntax=(("sh", "scripts/darwin-cc"),)),
         Suite("docs links", "tests/check_docs_links.py", sources=("scripts/check-docs-links", "scripts/script_loader.py"),
