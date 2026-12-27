@@ -1410,6 +1410,7 @@ impl Codex {
         {
             self.initializing = false;
             self.ready = true;
+            self.goals.forget_early_stop();
             if matches!(self.held_stop_target, Some(HeldStopTarget::Startup)) {
                 if let Some(turn) = self.turn().map(str::to_owned) {
                     if let Err(message) = self.send_held_stop(turn, step) {

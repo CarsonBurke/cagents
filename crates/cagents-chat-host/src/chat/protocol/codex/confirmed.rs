@@ -1424,6 +1424,13 @@ mod tests {
     /// A server for a thread whose goal is `left` so, with the notes in
     /// `directory`, once Codex told the goal.
     fn opening_with_notes(directory: &Path, left: Value) -> (Codex, Step) {
+        let (mut next, get) = opening_before_goal(directory);
+        let step = next.receive(json!({"id":get["id"],"result":left})).unwrap();
+        (next, step)
+    }
+
+    /// The same, with Codex still to answer what goal the thread has.
+    fn opening_before_goal(directory: &Path) -> (Codex, Value) {
         let mut next = adapter();
         next.goals.own_pauses = PausedGoals::new(directory.to_owned());
         next.await_permission_mode("yolo");
@@ -1433,9 +1440,7 @@ mod tests {
                 "userAgent":"codex","codexHome":next.expected_home.clone()
             }}))
             .unwrap();
-        let get = sent(&step, "thread/goal/get").remove(0);
-        let step = next.receive(json!({"id":get["id"],"result":left})).unwrap();
-        (next, step)
+        (next, sent(&step, "thread/goal/get").remove(0))
     }
 
     /// Opens the thread, and leaves it with its goal paused for that.
@@ -1502,6 +1507,48 @@ mod tests {
         let stopped = chat.interrupt_by_reader().unwrap();
         assert_eq!(said(&stopped), [RESTS]);
         assert!(!sets_going(&notes, 20));
+    }
+
+    /// Opens the thread with its goal `left` so, where `stop` comes before
+    /// Codex has told of that goal, and sees that nothing sets it going.
+    fn stopped_before_goal(
+        directory: &Path,
+        left: &str,
+        stop: impl FnOnce(&mut Codex) -> Result<Step, String>,
+    ) {
+        let (mut chat, get) = opening_before_goal(directory);
+        stop(&mut chat).unwrap();
+        let mut step = chat
+            .receive(json!({"id":get["id"],"result":goal_changed(left, 20)}))
+            .unwrap();
+        let pauses = sent(&step, "thread/goal/set");
+        assert_eq!(pauses.len(), usize::from(left == "active"));
+        if let Some(pause) = pauses.first() {
+            assert_eq!(pause["params"]["status"], "paused");
+            step = chat
+                .receive(json!({"id":pause["id"],"result":goal_changed("paused", 20)}))
+                .unwrap();
+        }
+        assert_eq!(said(&step), [RESTS]);
+        let (_, ready) = opened_in_full_access(&mut chat, step);
+        assert!(sent(&ready, "thread/goal/set").is_empty());
+    }
+
+    #[test]
+    fn a_stop_before_codex_told_of_the_goal_keeps_it_paused() {
+        let directory = tempfile::tempdir().unwrap();
+        let notes = directory.path().canonicalize().unwrap();
+        stopped_before_goal(&notes, "active", Codex::interrupt_by_reader);
+        assert!(!sets_going(&notes, 20));
+
+        // Also one that an earlier opening left paused.
+        left_resting(&notes);
+        stopped_before_goal(&notes, "paused", Codex::interrupt_by_reader);
+        assert!(!sets_going(&notes, 20));
+
+        // The daemon's own leaves it to the next opening.
+        stopped_before_goal(&notes, "active", Codex::interrupt_for_daemon);
+        assert!(sets_going(&notes, 20));
     }
 
     /// Codex opens the thread in whichever mode the account has it in.

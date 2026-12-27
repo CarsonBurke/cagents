@@ -129,6 +129,9 @@ pub(super) struct Goals {
     /// Which goals were paused so and have yet to go on, for the next opening
     /// should this chat close first.
     pub(super) own_pauses: PausedGoals,
+    /// Whose stop, as a pause's origin, came while the chat opened and no goal
+    /// was known to rest yet. It is applied once one does.
+    early_stop: Option<&'static str>,
     /// Codex didn't tell whether the last server left one.
     pub(super) unread: bool,
     /// The goal the last process paused while the permission mode changed, as
@@ -208,6 +211,12 @@ impl Goals {
 
     pub(super) fn forget_resting(&mut self) {
         self.resting = None;
+        self.early_stop = None;
+    }
+
+    /// A stop from before the chat was ready has nothing left to keep paused.
+    pub(super) fn forget_early_stop(&mut self) {
+        self.early_stop = None;
     }
 
     /// `message`, which ends the resume, with what became of a goal that rests.
@@ -1137,6 +1146,7 @@ impl Codex {
                 // One whose chat closed before it could go on again still rests.
                 self.goals.resting = Some(left.clone());
             }
+            self.apply_early_stop(step);
             return self.attach_thread(step);
         }
         self.call(
@@ -1174,7 +1184,29 @@ impl Codex {
         {
             self.goals.own_pauses.note(thread, &result["goal"]);
         }
+        self.apply_early_stop(step);
         self.attach_thread(step)
+    }
+
+    /// Keeps the goal that now rests paused, where a stop came before Codex
+    /// had told of it.
+    fn apply_early_stop(&mut self, step: &mut Step) {
+        if let Some(origin) = self.goals.early_stop.take() {
+            self.keep_resting(origin, step);
+        }
+    }
+
+    /// Leaves a goal that rests paused, for a stop. False where none does.
+    fn keep_resting(&mut self, origin: &str, step: &mut Step) -> bool {
+        let Some(goal) = self.goals.stay_paused() else {
+            return false;
+        };
+        // A stop of the daemon's own leaves it to go on at the next opening.
+        if origin == "user" {
+            self.forget_own_pause();
+        }
+        self.goal_reported(&goal, step);
+        true
     }
 
     /// Opens a chat whose goal Codex didn't pause, where the goal can go on at
@@ -1331,14 +1363,15 @@ impl Codex {
         stopped: Result<Step, String>,
         origin: &'static str,
     ) -> Result<Step, String> {
-        if let Some(goal) = self.goals.stay_paused() {
-            // A stop of the daemon's own leaves it to go on at the next opening.
-            if origin == "user" {
-                self.forget_own_pause();
-            }
+        let mut kept = Step::default();
+        if self.keep_resting(origin, &mut kept) {
             let mut step = stopped.unwrap_or_default();
-            self.goal_reported(&goal, &mut step);
+            step.events.append(&mut kept.events);
             return Ok(step);
+        }
+        // The person's stop outlasts one of the daemon's.
+        if !self.ready && stopped.is_ok() && self.goals.early_stop != Some("user") {
+            self.goals.early_stop = Some(origin);
         }
         let withheld = self.withhold_goal();
         if !self.ready || !(withheld || self.goals.goes_on()) {
