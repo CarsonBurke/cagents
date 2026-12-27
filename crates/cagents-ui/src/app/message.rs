@@ -862,9 +862,11 @@ pub enum Message {
     },
     /// Opens or closes the focused pane's inspector.
     ToggleContextInspector,
-    /// Closes the inspector of every pane in the strip if any is open, and
-    /// opens them all otherwise.
+    /// Closes every pane's inspector if any in the strip is open, and opens
+    /// them all otherwise.
     ToggleAllInspectors,
+    /// Opens or closes every pane's inspector, as a press leaves this one's.
+    ToggleInspectorsFrom(CardId),
     /// Opens or closes this pane's inspector.
     TogglePaneInspector(CardId),
     /// Collapses this pane's inspector from over its content.

@@ -1484,6 +1484,12 @@ vec![settings_group("", "", fields),            settings_group(
                         draft.inspector_open_by_default,
                     )
                     .keywords("open default closed panel new panes hide all inspectors show inspectors by default inspector_open_by_default"),
+                    toggle(
+                        SettingsField::InspectorToggleEveryPane,
+                        "The button at each pane’s top right. Off, it’s for that pane only.",
+                        draft.inspector_toggle_every_pane,
+                    )
+                    .keywords("inspector button toggle all panes global every pane one pane only per pane inspector_toggle_every_pane"),
                     setting_stepper(
                         "In a wide pane. A narrower one gives it less. You can also drag its edge.",
                         &draft.inspector_width,
@@ -2583,8 +2589,10 @@ fn inspector_default_detail(draft: &SettingsDraft) -> String {
                 .find(|chord| settings::parse_shortcut(chord).is_ok())
         });
     let all = match chord {
-        Some(chord) => format!("{chord} shows or hides it in all of them."),
-        None => "The button at the top right shows or hides it in all of them.".to_owned(),
+        Some(chord) => format!("{chord} shows or hides it in all of them, new ones too."),
+        None => {
+            "The button at the top right shows or hides it in all of them, new ones too.".to_owned()
+        }
     };
     format!("Panes where you showed or hid it yourself stay that way. {all}")
 }
@@ -4460,6 +4468,10 @@ mod keyboard_table_tests {
                 "Show inspectors by default",
                 SettingsField::InspectorOpenByDefault,
             ),
+            (
+                "Inspector button for every pane",
+                SettingsField::InspectorToggleEveryPane,
+            ),
             ("Inspector width", SettingsField::InspectorWidth),
             ("Work section", SettingsField::InspectorShowWork),
             (
@@ -4825,7 +4837,7 @@ mod keyboard_table_tests {
         let detail = inspector_default_detail(&draft);
         assert!(detail.starts_with("Panes where you showed or hid it yourself stay that way."));
         assert!(
-            detail.contains("Alt+Shift+I shows or hides it in all of them."),
+            detail.contains("Alt+Shift+I shows or hides it in all of them, new ones too."),
             "{detail}"
         );
 
@@ -4838,7 +4850,9 @@ mod keyboard_table_tests {
         draft.set(SettingsField::ShortcutToggleAllInspectors, String::new());
         let detail = inspector_default_detail(&draft);
         assert!(
-            detail.contains("The button at the top right shows or hides it in all of them."),
+            detail.contains(
+                "The button at the top right shows or hides it in all of them, new ones too."
+            ),
             "{detail}"
         );
     }

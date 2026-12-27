@@ -1195,6 +1195,7 @@ struct MainTranscriptKey {
     theme_hash: u64,
     has_header_above: bool,
     transcript_clearance_bits: u32,
+    under_toggle: bool,
     follow_end: bool,
     aliases: RcIdentity<scroll::Aliases>,
     restoration_pending: bool,
@@ -4104,16 +4105,17 @@ impl Cagents {
 
     pub(in crate::app) fn chat_view(&self, card: CardId) -> Element<'_, Message> {
         let in_box = self.quick_chat.card(card).is_some();
-        // The pane's own inspector toggle and split-view controls stay hidden
-        // at rest and fade in on top-band hover or keyboard focus, so resting
-        // transcripts and messages reserve no trailing gap. Only active
-        // transient top bars (Find bar, Image viewer toolbar) clear the corner
-        // pill so their right-edge buttons remain clickable.
-        let trailing_clearance = 0.0;
-        let transient_bar_clearance = if in_box {
-            0.0
+        // The conversation starts clear of the inspector toggle, and scrolls
+        // beneath it and the split-view controls, so its messages keep to the
+        // composer's edge. The bars over it (Find bar, Image viewer toolbar)
+        // end beside both, so their buttons remain clickable.
+        let (trailing_clearance, transient_bar_clearance) = if in_box {
+            (0.0, 0.0)
         } else {
-            self.pane_corner_clearance(card)
+            (
+                self.inspector_toggle_clearance(card, super::layout::READING_COLUMN),
+                self.pane_corner_clearance(card),
+            )
         };
         if let Some(done) = self.unnamed_agent_view(card) {
             return done;
@@ -4128,6 +4130,7 @@ impl Cagents {
                 } else {
                     0.0
                 };
+                runtime.under_toggle.set(trailing_clearance);
                 let place = self.chat_place(runtime);
                 let accounts = self.composer_accounts(runtime);
                 // A draft chooses among every provider it could start on,

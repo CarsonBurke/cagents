@@ -78,7 +78,7 @@ pub(super) struct GlobalPaneEnv {
     modal_open: bool,
     pub(super) slots_shown: bool,
     pub(super) has_multiple_panes: bool,
-    toggle_inspector_shortcut: Option<String>,
+    inspector_toggle: pane_inspector::ToggleReach,
     review_input: ReviewBarrierProp,
     any_terminal_in_review: bool,
     terminal_review_revision: u64,
@@ -113,7 +113,7 @@ pub(super) struct TerminalContentProps {
     pub(super) select_all_request: u64,
     pub(super) find: Option<terminal_ui::TerminalFindProps>,
     /// Trailing clearance for the active terminal Find bar so its right-edge
-    /// controls stay clear of the hover-revealed corner pill (`0.0` at rest).
+    /// controls stay clear of the pane's corner controls (`0.0` without one).
     pub(super) find_bar_clearance_bits: u32,
     pub(super) context_menu: Option<terminal_ui::TerminalContextMenuProps>,
     pub(super) save_notice: Option<terminal_save::TerminalSaveNoticeProps>,
@@ -466,7 +466,7 @@ fn build_terminal_pane(props: &TerminalPaneProps) -> Element<'static, Message> {
             surface,
             inspector,
             props.slot_corner.as_ref(),
-            env.toggle_inspector_shortcut.as_deref(),
+            &env.inspector_toggle,
             env.modal_open,
         ),
         None => match &props.slot_corner {
@@ -513,10 +513,7 @@ impl Cagents {
             modal_open: self.modal_is_open(),
             slots_shown: self.slots_shown(),
             has_multiple_panes,
-            toggle_inspector_shortcut: workspace_widget::primary_shortcut(
-                workspace_widget::GlobalShortcut::ToggleInspector,
-                &self.settings.keyboard_shortcuts,
-            ),
+            inspector_toggle: pane_inspector::ToggleReach::of(&self.settings),
             review_input: ReviewBarrierProp(self.terminal_ui.review_input.clone()),
             any_terminal_in_review: self.terminal_ui.review_card.is_some(),
             terminal_review_revision: self.terminal_ui.review_revision,

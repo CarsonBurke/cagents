@@ -2330,6 +2330,7 @@ impl Runtime {
             model_catalogs: Default::default(),
             continuing: Default::default(),
             has_keyboard: Default::default(),
+            under_toggle: Default::default(),
             cut_off: Default::default(),
             ending: Default::default(),
             unalerted: Default::default(),
