@@ -2202,6 +2202,7 @@ mod tests {
         Arc::make_mut(&mut app.durable)
             .cards
             .arrange_within(&[first, mirror, last, shown]);
+        app.refresh_sidebar_channels();
         show_chat(&mut app, mirror, false);
         show_chat(&mut app, shown, true);
         for card in [first, last, shown] {

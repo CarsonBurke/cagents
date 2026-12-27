@@ -233,9 +233,11 @@ pub(in crate::app) mod tests {
             app.sidebar_keyboard_neighbor(active, Named::ArrowDown),
             Some(SelectionRow::Project(next))
         );
+        let outside = app.sidebar_model.other_folders.last().unwrap().id;
         assert_eq!(
             app.sidebar_keyboard_neighbor(active, Named::End),
-            Some(SelectionRow::Project(next))
+            Some(SelectionRow::Card(outside)),
+            "the panes outside every project come last"
         );
         assert_eq!(
             app.sidebar_keyboard_neighbor(active, Named::Home),
