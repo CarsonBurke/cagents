@@ -17,6 +17,7 @@
 - [Work board polling](#work-board-polling)
 - [Git watcher during builds](#git-watcher-during-builds)
 - [Saved Codex transcript pages](#saved-codex-transcript-pages)
+- [Saved Claude transcript pages](#saved-claude-transcript-pages)
 - [Reference results](#reference-results)
 
 These workloads are opt-in, local, and non-gating. Never compare unoptimized
@@ -1457,6 +1458,37 @@ and `RUST_LOG=cagents_chat_host::chat::protocol::codex::rollout=trace`. Sum the 
 turn index scans the whole file and validates candidate turn markers. Its
 record count is the fixture's line count, including the appended turn when
 applicable.
+
+## Saved Claude transcript pages
+
+`cagents transcript` reads a long Claude chat from the last 8 MiB of its
+transcript, and more only when a page needs it. Its reader hands over pages and
+nothing else (`create_claude_history_pages`): the chat's saved title can be
+anywhere in the file, so looking for it reads all of it, and the command takes
+the title from the session list. A window shows the title and still looks for it.
+
+An opt-in host test writes a transcript of the given size and times its newest
+page read both ways, then from an index of the whole file, and checks that all
+three are the same. Build it optimized, then run the harness Cargo names:
+
+```sh
+CARGO_PROFILE_DEV_RUNTIME_OPT_LEVEL=2 scripts/cargo-gate test --locked \
+    --no-default-features -p cagents-host --profile dev-runtime --lib --no-run
+CAGENTS_TRANSCRIPT_MEGABYTES=200 target/dev-runtime/deps/cagents_host-HASH \
+    --ignored --exact --nocapture \
+    host::agent_execution::transcript::tests::measure_claude_page
+```
+
+Three runs each (#11571), on a shared workstation with the file in the page
+cache. The middle column is what the command waited for before:
+
+| Transcript | Page only | Page and title | Whole file indexed, and title |
+| --- | --- | --- | --- |
+| 64 MiB | 13-16 ms | 69-82 ms | 172-191 ms |
+| 200 MiB | 15-16 ms | 210-232 ms | 613-721 ms |
+
+The fixture's records are 4 KB of plain text each. With a real 199 MiB
+transcript, the whole command took 157 ms before.
 
 ## Reference results
 
