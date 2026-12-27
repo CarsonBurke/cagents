@@ -640,7 +640,9 @@ impl Calls {
                     diffs.iter().any(|change| change.path == place)
                 }),
             );
-            drop_restated_edit(&mut rest, &asked["content"]);
+            if draws_all(diffs) && !body.line_breaks_unseen {
+                drop_restated_edit(&mut rest, &asked["content"]);
+            }
             let (settings, too_long) = beside_patches(rest, diffs);
             subject.detail("Other settings", settings);
             if too_long {
@@ -1315,10 +1317,19 @@ fn repeats_patch(key: &str) -> bool {
     .contains(&key.as_str())
 }
 
+/// Whether whoever is asked sees all of `diffs`: each has lines to draw, and
+/// none is left out for the room it takes.
+fn draws_all(diffs: &[chat::FileChange]) -> bool {
+    diffs.iter().all(|change| change.undrawn().is_none())
+        && diffs.iter().map(|change| change.diff.len()).sum::<usize>()
+            <= chat::subject::MAX_CARRIED_PATCH
+}
+
 /// Takes from `input` the edit that Antigravity states as arguments beside
 /// the `content` that shows it, where the two are known to be one: made to the
 /// text a diff has as the file's old one, the edit gives the new one to the
-/// byte. Whatever says more than its diff, or less, stays to be read.
+/// byte. Whatever says more than its diff, or less, stays to be read. Only for
+/// diffs that are drawn whole.
 fn drop_restated_edit(input: &mut Value, content: &Value) {
     let Some(arguments) = input.as_object_mut() else {
         return;

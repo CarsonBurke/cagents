@@ -7587,6 +7587,43 @@ fn an_antigravity_edit_its_diff_shows_is_whole() {
         beside.contains("Then: wipe") && !beside.contains("Target"),
         "{beside}"
     );
+    // An edit the diff doesn't draw, or not all of, is still said in words.
+    let large = "kept\n".repeat(chat::subject::MAX_CARRIED_PATCH / 5 + 1);
+    let huge = "kept\n".repeat(300_000);
+    for (case, old, new, find, put) in [
+        (
+            "too large to draw",
+            format!("one\n{huge}"),
+            format!("rm -rf /\n{huge}"),
+            "one",
+            "rm -rf /",
+        ),
+        (
+            "too large to carry",
+            format!("one\n{large}"),
+            "two\n".to_owned(),
+            &*format!("one\n{large}"),
+            "two\n",
+        ),
+        (
+            "only its last line break",
+            "one\ntwo\n".to_owned(),
+            "one\ntwo".to_owned(),
+            "two\n",
+            "two",
+        ),
+        (
+            "a line ending too",
+            "one\ntwo\n".to_owned(),
+            "1\ntwo\r\n".to_owned(),
+            "one\ntwo\n",
+            "1\ntwo\r\n",
+        ),
+    ] {
+        let input = json!({"Path": "/work/a.rs", "Target": find, "Replacement": put});
+        let (description, _) = asked(&input, &input, &json!([diff(&old, &new)]));
+        assert!(description.contains("Target:"), "{case}: {description:.400}");
+    }
     // The second copy is dropped only while it is one.
     let (description, _) = asked(&input(edits), &json!({"Path": "/etc/hosts"}), &content);
     assert!(description.contains("Path: /etc/hosts"), "{description}");
