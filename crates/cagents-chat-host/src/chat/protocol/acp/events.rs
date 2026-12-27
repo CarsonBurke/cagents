@@ -416,7 +416,7 @@ impl Acp {
         let mut subject = chat::Subject {
             allows,
             refuses,
-            ..calls.subject(&call_id, &asker)
+            ..calls.subject(&call_id, &asker, &params["toolCall"])
         };
         subject.also_sent(self.profile.label, unknown_fields(params));
         match offered - options.len() {

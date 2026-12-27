@@ -555,8 +555,9 @@ impl Calls {
 
     /// What a request about call `id` asks, in the parts its card lays out.
     /// `agent` is who asks. An agent sends of a call what it chooses to, so
-    /// whatever it leaves unsaid is said to be.
-    pub fn subject(&self, id: &str, agent: &str) -> chat::Subject {
+    /// whatever it leaves unsaid is said to be. `asked` is the call as the
+    /// request has it, which this was told of already.
+    pub fn subject(&self, id: &str, agent: &str, asked: &Value) -> chat::Subject {
         let mut subject = chat::Subject {
             heading: format!("{agent} asks to continue"),
             ..chat::Subject::default()
@@ -639,6 +640,7 @@ impl Calls {
                     diffs.iter().any(|change| change.path == place)
                 }),
             );
+            drop_restated_edit(&mut rest, &asked["content"]);
             let (settings, too_long) = beside_patches(rest, diffs);
             subject.detail("Other settings", settings);
             if too_long {
@@ -1270,36 +1272,18 @@ fn other_places(locations: &[String], named: impl Fn(&str) -> bool) -> String {
     others.join("\n")
 }
 
-/// Past this much text, all of an edit is looked for in its patch rather
-/// than only what it changes.
-const MAX_COMPARED_EDIT: usize = 512 * 1024;
 /// The most text an argument beside a patch is repeated in.
 const MAX_BESIDE_PATCH: usize = 1024;
-
-/// An argument's name as agents variously spell it.
-fn argument(key: &str) -> String {
-    key.chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|character| character.to_ascii_lowercase())
-        .collect()
-}
-
-/// The arguments agents state an edit in: the text to find and the text to
-/// put in its place.
-const EDITS: [(&str, &str); 7] = [
-    ("target", "replacement"),
-    ("targetcontent", "replacementcontent"),
-    ("old", "new"),
-    ("oldtext", "newtext"),
-    ("oldstring", "newstring"),
-    ("oldstr", "newstr"),
-    ("oldcontent", "newcontent"),
-];
 
 /// The arguments agents repeat a patched file's path and text in. Any other
 /// that reads like the patch can still be something to act on, as a command
 /// to run after the edit is.
 fn repeats_patch(key: &str) -> bool {
+    let key: String = key
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
     [
         "path",
         "file",
@@ -1328,33 +1312,92 @@ fn repeats_patch(key: &str) -> bool {
         "diff",
         "patch",
     ]
-    .contains(&argument(key).as_str())
+    .contains(&key.as_str())
 }
 
-/// The names in `values` of an edit's two texts, where `patched` holds every
-/// line it changes. The text to find often goes on past the lines a patch
-/// keeps around a change, so only what differs between the two is looked for.
-fn repeated_edit<'a>(
-    values: &'a serde_json::Map<String, Value>,
-    patched: &HashSet<&str>,
-) -> Option<[&'a str; 2]> {
-    let named = |name: &str| {
-        let mut named = values.iter().filter(|(key, _)| argument(key) == name);
-        let (key, value) = named.next()?;
-        // Two spellings of one name leave open which is meant.
-        if named.next().is_some() {
-            return None;
-        }
-        Some((key.as_str(), value.as_str()?))
+/// Takes from `input` the edit that Antigravity states as arguments beside
+/// the `content` that shows it, where the two are known to be one: made to the
+/// text a diff has as the file's old one, the edit gives the new one to the
+/// byte. Whatever says more than its diff, or less, stays to be read.
+fn drop_restated_edit(input: &mut Value, content: &Value) {
+    let Some(arguments) = input.as_object_mut() else {
+        return;
     };
-    EDITS.iter().find_map(|(old, new)| {
-        let ((old, before), (new, after)) = (named(old)?, named(new)?);
-        crate::unified_diff::unified(before, after, "", MAX_COMPARED_EDIT)
-            .lines()
-            .filter_map(|line| line.strip_prefix(['+', '-']))
-            .all(|line| patched.contains(line))
-            .then_some([old, new])
-    })
+    let restated = restated_edit(arguments, content).unwrap_or(&[]);
+    arguments.retain(|key, _| !restated.contains(&key.as_str()));
+}
+
+/// The arguments that say what the diffs in `content` do and nothing else.
+fn restated_edit(
+    arguments: &serde_json::Map<String, Value>,
+    content: &Value,
+) -> Option<&'static [&'static str]> {
+    const ONE: &[&str] = &["Target", "Replacement"];
+    const SEVERAL: &[&str] = &["Edits"];
+    let path = arguments.get("Path")?.as_str()?;
+    let diffs = content
+        .as_array()?
+        .iter()
+        .filter(|block| block["type"] == "diff")
+        .map(|block| {
+            // All of the arguments are about the one file.
+            (block["path"].as_str()? == path)
+                .then_some((block["oldText"].as_str()?, block["newText"].as_str()?))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let pair = |edit: &'_ serde_json::Map<String, Value>| {
+        Some([
+            edit.get("Target")?.as_str()?.to_owned(),
+            edit.get("Replacement")?.as_str()?.to_owned(),
+        ])
+    };
+    let (edits, names) = match arguments.get("Edits") {
+        Some(edits) => {
+            // Which of two ways to state it counts is not known.
+            if ONE.iter().any(|name| arguments.contains_key(*name)) {
+                return None;
+            }
+            let edits = edits.as_array()?.iter().map(|edit| {
+                edit.as_object()
+                    .filter(|edit| edit.len() == ONE.len())
+                    .and_then(pair)
+            });
+            (edits.collect::<Option<Vec<_>>>()?, SEVERAL)
+        }
+        None => (vec![pair(arguments)?], ONE),
+    };
+    if edits.is_empty() || edits.len() > MAX_DIFFS {
+        return None;
+    }
+    let shown = match diffs.as_slice() {
+        [(before, after)] => gives(before, &edits, after),
+        // One diff for each edit.
+        diffs => {
+            diffs.len() == edits.len()
+                && diffs
+                    .iter()
+                    .zip(edits.chunks(1))
+                    .all(|((before, after), edit)| gives(before, edit, after))
+        }
+    };
+    shown.then_some(names)
+}
+
+/// Whether `edits`, one after another, turn `before` into `after`. Each has to
+/// find its text in one place alone: in which of two it would be put isn't
+/// said.
+fn gives(before: &str, edits: &[[String; 2]], after: &str) -> bool {
+    let mut text = before.to_owned();
+    for [target, replacement] in edits {
+        let place = (!target.is_empty())
+            .then(|| text.find(target.as_str()))
+            .flatten();
+        let Some(place) = place.filter(|place| text.rfind(target.as_str()) == Some(*place)) else {
+            return false;
+        };
+        text.replace_range(place..place + target.len(), replacement);
+    }
+    text == after
 }
 
 /// What a call that comes with patches is asked with beyond them, as lines
@@ -1376,41 +1419,22 @@ fn beside_patches(input: Value, changes: &[FileChange]) -> (String, bool) {
     let in_patch = |text: &str| {
         text.trim().contains(char::is_whitespace) && text.lines().all(|line| lines.contains(line))
     };
-    fn shown(
-        key: &str,
-        value: &Value,
-        patched: &HashSet<&str>,
-        text: &dyn Fn(&str) -> bool,
-    ) -> bool {
+    fn shown(key: &str, value: &Value, text: &dyn Fn(&str) -> bool) -> bool {
         match value {
             Value::Null => true,
             Value::String(value) => value.is_empty() || repeats_patch(key) && text(value),
-            Value::Array(values) => values.iter().all(|value| shown(key, value, patched, text)),
-            Value::Object(values) => {
-                let edit = repeated_edit(values, patched);
-                values.iter().all(|(key, value)| {
-                    edit.is_some_and(|edit| edit.contains(&key.as_str()))
-                        || shown(key, value, patched, text)
-                })
-            }
+            Value::Array(values) => values.iter().all(|value| shown(key, value, text)),
+            Value::Object(values) => values.iter().all(|(key, value)| shown(key, value, text)),
             Value::Bool(_) | Value::Number(_) => false,
         }
     }
-    let Value::Object(mut arguments) = input else {
+    let Value::Object(arguments) = input else {
         return (readable(&input), false);
     };
-    if let Some(edit) = repeated_edit(&arguments, &lines) {
-        let edit = edit.map(str::to_owned);
-        arguments.retain(|key, _| !edit.contains(key));
-    }
     let mut too_long = false;
     let others = arguments
         .into_iter()
-        .filter(|(key, value)| {
-            !shown(key, value, &lines, &|text: &str| {
-                is_path(text) || in_patch(text)
-            })
-        })
+        .filter(|(key, value)| !shown(key, value, &|text: &str| is_path(text) || in_patch(text)))
         .map(|(key, value)| {
             let text = readable(&value);
             let value = if text.len() > MAX_BESIDE_PATCH {

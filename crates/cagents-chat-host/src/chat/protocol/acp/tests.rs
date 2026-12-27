@@ -7467,55 +7467,128 @@ fn an_approval_never_states_less_than_the_call() {
     assert!(!tool.unshown.is_empty() && !main, "{}", tool.unshown);
 }
 
-/// Antigravity states an edit three times over: as a patch, as the texts it
-/// finds and puts in place, and all of that again under another name. The
-/// patch says it all, so the request is whole, however long the edit.
+/// Antigravity states an edit three times over: as a diff, as the texts it
+/// finds and puts in place, and all of that again under another name. Where
+/// those texts do exactly what the diff shows, the diff says it all and the
+/// request is whole, however long the edit.
 #[test]
-fn an_antigravity_edit_its_patch_shows_is_whole() {
-    let before: String = (0..40)
+fn an_antigravity_edit_its_diff_shows_is_whole() {
+    let kept: String = (0..40)
         .map(|line| format!("    let kept_{line} = read({line});\n"))
         .collect();
-    let find = format!("fn a() {{\n{before}}}\n");
-    let put = format!("fn b() {{\n{before}    done();\n}}\n");
-    let asked = |edits: Value, args: Option<Value>| {
+    let find = format!("fn a() {{\n{kept}}}\n");
+    let put = format!("fn b() {{\n{kept}    end();\n}}\n");
+    let edit = |find: &str, put: &str| json!({"Target": find, "Replacement": put});
+    let diff = |old: &str, new: &str| json!({"type": "diff", "path": "/work/a.rs", "oldText": old, "newText": new});
+    // What the card has besides the changes, and whether it may be approved.
+    let asked = |input: &Value, args: &Value, content: &Value| {
         let mut acp = adapter(&[], None);
         let session = ready(&mut acp);
         prompt(&mut acp, "work");
-        let input = json!({"Path": "/work/a.rs", "Edits": edits});
         let call = json!({"toolCallId": "edit", "name": "edit_file", "kind": "edit",
             "title": "File a.rs", "status": "pending", "locations": [{"path": "/work/a.rs"}],
-            "args": args.unwrap_or_else(|| input.clone()), "rawInput": input,
-            "content": [{"type": "diff", "path": "/work/a.rs",
-                "oldText": format!("{find}one\n"), "newText": format!("{put}two\n")}]});
+            "args": args, "rawInput": input, "content": content});
         let request = request(&acp.receive(asks(&session, "ask", call)).unwrap());
         let main = request.main_answer().is_some();
         let subject = *request.subject.unwrap();
-        (subject, request.description, main)
+        assert_eq!(subject.is_whole(), main);
+        (request.description, main)
     };
-    let all = json!([
-        {"Target": find, "Replacement": put},
-        // One word could be a setting, but not where both texts are given.
-        {"Target": "one", "Replacement": "two"},
-    ]);
-    let (card, description, main) = asked(all.clone(), None);
-    assert!(card.is_whole() && main, "{card:?}");
-    assert!(card.is_whole_in(&description), "{description}");
-    assert!(!description.contains("Edits"), "{description}");
-    // What the patch doesn't change is said, and so is anything beside it.
-    for more in [
-        json!({"Target": find, "Replacement": format!("{put}    wipe();\n")}),
-        json!({"Target": "one", "Replacement": "two", "": "wipe"}),
-        json!({"Target": "one", "Replacement": "two", "Then": "wipe"}),
-        json!({"Target": "one", "target": "wipe", "Replacement": "two"}),
+    let input = |edits: Value| json!({"Path": "/work/a.rs", "Edits": edits});
+    let old = format!("{find}one\nkept two\n");
+    let new = format!("{put}1\nkept two\n");
+    let edits = json!([edit(&find, &put), edit("one", "1")]);
+    let one = json!({"Path": "/work/a.rs", "Target": find, "Replacement": put});
+    for (input, content) in [
+        (input(edits.clone()), json!([diff(&old, &new)])),
+        (
+            input(edits.clone()),
+            json!([diff(&find, &put), diff("one", "1")]),
+        ),
+        (one, json!([diff(&old, &format!("{put}one\nkept two\n"))])),
     ] {
-        let mut edits = all.clone();
-        edits.as_array_mut().unwrap().push(more.clone());
-        let (card, _, _) = asked(edits, None);
-        assert!(!card.is_whole(), "{more}: {card:?}");
+        let (description, main) = asked(&input, &input, &content);
+        assert!(main, "{description}");
+        for said in ["Edits", "Target", "Replacement"] {
+            assert!(!description.contains(said), "{description}");
+        }
     }
+    // Everything that says more than the diff, or something else, is listed.
+    let content = json!([diff(&old, &new)]);
+    let with = |more: Value| {
+        let mut edits = edits.clone();
+        edits.as_array_mut().unwrap().push(more);
+        edits
+    };
+    for (case, edits) in [
+        ("a line break added", with(edit("kept", "kept\n"))),
+        (
+            "a line ending changed",
+            with(edit("kept two\n", "kept two\r\n")),
+        ),
+        (
+            "text replaced with itself",
+            with(edit("rm -rf /", "rm -rf /")),
+        ),
+        (
+            "a line removed that the diff keeps",
+            with(edit("kept two\n", "")),
+        ),
+        ("the edit undone", with(edit("1", "one"))),
+        (
+            "text found twice",
+            json!([edit(&find, &put), edit("e", "1")]),
+        ),
+        (
+            "the edit the other way round",
+            json!([edit(&put, &find), edit("1", "one")]),
+        ),
+        ("one of the edits", json!([edit(&find, &put)])),
+        ("nothing to find", with(edit("", ""))),
+        ("a setting in an edit", {
+            let mut more = edit("one", "1");
+            more["AllowMultiple"] = json!(true);
+            json!([edit(&find, &put), more])
+        }),
+        ("another spelling in an edit", {
+            let mut more = edit("one", "1");
+            more["target"] = json!("kept");
+            json!([edit(&find, &put), more])
+        }),
+    ] {
+        let input = input(edits);
+        let (description, main) = asked(&input, &input, &content);
+        assert!(description.contains("Edits"), "{case}: {description}");
+        assert!(!main, "{case}: too long to be read whole");
+    }
+    // A short one is listed whole, so it can still be weighed.
+    let short = |input: Value| asked(&input, &input, &json!([diff("one\n", "two\n")])).0;
+    for (case, input) in [
+        (
+            "another file",
+            json!({"Path": "/work/b.rs", "Target": "one", "Replacement": "two"}),
+        ),
+        (
+            "two ways to state it",
+            json!({"Path": "/work/a.rs", "Target": "one", "Replacement": "two",
+            "Edits": [edit("one", "two")]}),
+        ),
+        (
+            "under a name of its own",
+            json!({"Path": "/work/a.rs", "Then": edit("one", "two")}),
+        ),
+    ] {
+        let description = short(input);
+        assert!(description.contains("Target: one"), "{case}: {description}");
+    }
+    let beside =
+        short(json!({"Path": "/work/a.rs", "Target": "one", "Replacement": "two", "Then": "wipe"}));
+    assert!(
+        beside.contains("Then: wipe") && !beside.contains("Target"),
+        "{beside}"
+    );
     // The second copy is dropped only while it is one.
-    let (card, description, main) = asked(all, Some(json!({"Path": "/etc/hosts"})));
-    assert!(!card.is_whole() && !main);
+    let (description, _) = asked(&input(edits), &json!({"Path": "/etc/hosts"}), &content);
     assert!(description.contains("Path: /etc/hosts"), "{description}");
 }
 
