@@ -1246,10 +1246,12 @@ fn a_terminal_left_with_its_holder_comes_back_while_clients_are_served() {
         .iter()
         .map(|original| same_original(&host, original))
         .collect::<Vec<_>>();
-    assert!(matches!(
-        rpc.request(ClientRequest::Shutdown).unwrap(),
-        ServerResponse::ShutdownAccepted
-    ));
+    // The daemon may still be settling what came back, and asks to be asked again.
+    wait_for(|| match rpc.request(ClientRequest::Shutdown) {
+        Ok(ServerResponse::ShutdownAccepted) => true,
+        Err(error) if error.retryable => false,
+        other => panic!("{other:?}"),
+    });
     assert!(completed.recv_timeout(EVENTUALLY).unwrap().is_ok());
     running.join().unwrap();
     for (handle, pins) in handles.iter().zip(&mut pins) {
