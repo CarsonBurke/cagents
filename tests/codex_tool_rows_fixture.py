@@ -409,6 +409,30 @@ class CodexToolRowsFixture(unittest.TestCase):
                 scenario.request({"id": 2, "method": "turn/start", "params": {
                     "threadId": scenario.thread}}, home)
 
+    def test_a_running_script_streams_its_thinking_across_its_seconds(self):
+        import json
+
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            scenario = PEER["Scenario"]()
+            Path(home, "fixture-turn.json").write_text(json.dumps({
+                "name": "Retries", "answer": "Done.", "items": [],
+                "running": {"seconds": 6, "items": [], "thinking": "Compare the settings"},
+            }))
+            _, *events = scenario.request({"id": 1, "method": "turn/start", "params": {
+                "threadId": scenario.thread}}, home)
+            pauses = [event["_sleep"] for event in events if "_sleep" in event]
+            self.assertEqual(pauses, [2, 2, 2])
+            sent = [event for event in events if "_sleep" not in event]
+            self.assertEqual([event["method"] for event in sent], [
+                "turn/started", "item/started", *["item/reasoning/summaryTextDelta"] * 3,
+                "item/completed", "item/completed", "turn/completed"])
+            started, *deltas, whole = (event["params"] for event in sent[1:6])
+            self.assertEqual(started["item"]["summary"], [])
+            self.assertEqual("".join(delta["delta"] for delta in deltas), "Compare the settings")
+            self.assertEqual({delta["itemId"] for delta in deltas}, {whole["item"]["id"]})
+            self.assertEqual(whole["item"]["summary"], ["Compare the settings"])
+
     def test_each_account_home_has_its_own_login_and_takes_over_a_switched_thread(self):
         import json
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
