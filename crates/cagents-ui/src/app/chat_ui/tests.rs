@@ -46059,6 +46059,60 @@ fn early_completed_queues_recover_in_delivery_order() {
     }
 }
 
+/// Reopening gives a conversation a new ID, under which its start and every
+/// later attachment offer the receipt an earlier process left. The window can
+/// have read it under the earlier ID, into a draft or for a closed pane.
+#[test]
+fn a_reopened_chat_does_not_return_a_receipt_read_under_its_earlier_id() {
+    for kept in [false, true] {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let source = chat_runtime(&app, card).session.clone();
+        let message = provider_message("refused-1", "Refused by a move");
+        let key = completed_queue_key(source.id, std::slice::from_ref(&message)).unwrap();
+        let mut earlier = source.clone();
+        earlier.id = TerminalId::new();
+        let earlier_key = (earlier.id, key.1);
+        let closed = CardId::new();
+        if kept {
+            Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
+                closed,
+                crate::model::KeptChatDraft {
+                    waiting: vec![message.clone()],
+                    confirmed_waiting: Some(Box::new(crate::model::ConfirmedQueueSource {
+                        confirmed_session: earlier.launch.session_id.clone(),
+                        source: earlier,
+                        account_scope: None,
+                        fingerprint: Some(key.1),
+                        direct_queue_ids: Some(vec![message.id.clone()]),
+                    })),
+                    closed_at_unix_ms: unix_millis(),
+                    ..Default::default()
+                },
+            );
+        } else {
+            app.checkpoint_returned_chat_queue(card, earlier_key, card);
+        }
+
+        // Offered by the start, and again to an attachment.
+        for _ in 0..2 {
+            let receipt =
+                CompletedChatQueue::new(source.clone(), vec![message.clone()], false).unwrap();
+            drop(app.restore_completed_chat_queues(card, vec![receipt], true));
+        }
+        let expected = if kept { "Refused by a move" } else { "" };
+        assert_eq!(chat_runtime(&app, card).composer.text().trim(), expected);
+        assert!(app.returned_chat_queue(card, key));
+        let saved = app.persistent_workspace();
+        assert!(
+            saved
+                .kept_chat_drafts
+                .get(&closed)
+                .is_none_or(|draft| draft.waiting.is_empty()),
+            "the closed pane still keeps what the reopened chat has"
+        );
+    }
+}
+
 #[test]
 fn a_later_completion_stays_after_the_recovered_prefix_or_the_edited_draft() {
     for edited in [false, true] {

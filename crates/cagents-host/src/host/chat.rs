@@ -1556,6 +1556,25 @@ fn announce_exited_queues_after_attach(
     }
 }
 
+/// [`announce_exited_queues_after_attach`] for the client whose start of a chat
+/// was answered with `response`. Reopening a conversation starts it under a new
+/// ID and never attaches, and an earlier process of it can have left messages
+/// no window has taken.
+fn announce_exited_queues_after_start(
+    host: &SharedHost,
+    client: ClientId,
+    response: &ServerResponse,
+) {
+    let ServerResponse::ChatAttached { session, .. } = response else {
+        return;
+    };
+    let Some(stream) = host.chat_presentation().stream(session.id) else {
+        return;
+    };
+    let resident = stream.lock().execution_instance;
+    announce_exited_queues_after_attach(host, client, session, session, resident);
+}
+
 /// Announces an archived exited-queue remainder to every live subscriber
 /// attached to `session.id`, setting `current` according to whether the
 /// stream's execution instance is `execution`.
