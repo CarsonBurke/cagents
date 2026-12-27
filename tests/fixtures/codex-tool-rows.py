@@ -975,7 +975,7 @@ class Scenario:
                 *([planned([{**step, "status": "completed"} for step in plan])] if plan else []),
                 notify("item/completed", turnId=turn, item=answer),
                 notify("turn/completed", turn={"id": turn, "status": "completed",
-                                               "items": [*done, *thought, *settled, answer]})]
+                                               "items": [*done, *settled, *thought, answer]})]
 
     def v2_notifications(self, turn, *, pause=PAUSE, user=None):
         """A turn of the second multi-agent version, in the order Codex 0.172

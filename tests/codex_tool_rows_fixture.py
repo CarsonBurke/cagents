@@ -433,6 +433,26 @@ class CodexToolRowsFixture(unittest.TestCase):
             self.assertEqual({delta["itemId"] for delta in deltas}, {whole["item"]["id"]})
             self.assertEqual(whole["item"]["summary"], ["Compare the settings"])
 
+    def test_a_running_script_records_its_thinking_where_it_streamed(self):
+        import json
+
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            scenario = PEER["Scenario"]()
+            live = {"id": "c1", "type": "commandExecution", "command": "cargo test", "cwd": "/project",
+                    "commandActions": [], "aggregatedOutput": "", "exitCode": 0, "status": "completed"}
+            Path(home, "fixture-turn.json").write_text(json.dumps({
+                "name": "Retries", "answer": "Done.", "items": [],
+                "running": {"seconds": 6, "items": [live], "thinking": "Compare the settings"},
+            }))
+            _, *events = scenario.request({"id": 1, "method": "turn/start", "params": {
+                "threadId": scenario.thread}}, home)
+            started = [event["params"]["item"]["type"] for event in events
+                       if event.get("method") == "item/started"]
+            self.assertEqual(started, ["commandExecution", "reasoning"])
+            recorded = [item["type"] for item in events[-1]["params"]["turn"]["items"]]
+            self.assertEqual(recorded, [*started, "agentMessage"])
+
     def test_each_account_home_has_its_own_login_and_takes_over_a_switched_thread(self):
         import json
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:

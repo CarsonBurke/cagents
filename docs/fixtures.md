@@ -1362,9 +1362,10 @@ one ordinary turn: `{"name", "items", "answer"}` name the thread, list completed
 app-server items such as `commandExecution` and `fileChange`, and give the
 reply. An optional `"threadId"` UUID keeps the conversation's ID across
 captures, `"running"` holds the turn working mid-task, with its `"thinking"`
-streamed word by word meanwhile, and `"tokenUsage"` publishes its context counts. Without the file the thread is named `Offline
-tool rows`. A thread that `home/.codex/session_index.jsonl` names, as a seeded
-workspace's are, keeps that name either way. The sidebar's row is the `Open channel NAME` target that
+streamed word by word meanwhile, and `"tokenUsage"` publishes its context
+counts. Without the file the thread is named `Offline tool rows`. A thread that
+`home/.codex/session_index.jsonl` names, as a seeded workspace's are, keeps
+that name either way. The sidebar's row is the `Open channel NAME` target that
 `evidence drive click` takes, not screen text. For example, to capture a sent
 prompt with a file attached:
 
