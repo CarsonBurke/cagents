@@ -3,6 +3,7 @@ mod msaa;
 
 use crate::Buffer;
 use crate::core::{Point, Rectangle, Size, Transformation, Vector};
+use crate::gather::Pixels;
 use crate::graphics::Antialiasing;
 use crate::graphics::mesh::{self, Mesh};
 
@@ -25,6 +26,27 @@ pub enum Item {
         transformation: Transformation,
         cache: mesh::Cache,
     },
+}
+
+impl Item {
+    /// Passes the physical pixels each mesh may change, those of its clip.
+    pub fn pixels(&self, scale: f32, mut found: impl FnMut(Pixels)) {
+        let (transformation, meshes) = match self {
+            Self::Group {
+                transformation,
+                meshes,
+            } => (*transformation, meshes.as_slice()),
+            Self::Cached {
+                transformation,
+                cache,
+            } => (*transformation, cache.batch()),
+        };
+        let transformation = Transformation::scale(scale) * transformation;
+
+        for mesh in meshes {
+            found(Pixels::covered(mesh.clip_bounds() * transformation));
+        }
+    }
 }
 
 #[derive(Debug)]

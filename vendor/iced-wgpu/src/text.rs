@@ -5,6 +5,7 @@ use crate::graphics::cache;
 use crate::graphics::color;
 use crate::graphics::text::cache::{self as text_cache, Cache as BufferCache};
 use crate::graphics::text::{Editor, Paragraph, font_system, to_color};
+use crate::gather::Pixels;
 
 use rustc_hash::FxHashMap;
 use std::collections::hash_map;
@@ -26,11 +27,65 @@ pub enum Item {
     Group {
         transformation: Transformation,
         text: Vec<Text>,
+        /// The bounds of the layer it was drawn in, which clip it.
+        bounds: Rectangle,
     },
     Cached {
         transformation: Transformation,
         cache: Cache,
+        /// The bounds of the layer it was drawn in, which clip it.
+        bounds: Rectangle,
     },
+}
+
+impl Item {
+    /// Passes the physical pixels each text may change, those of its clip.
+    pub fn pixels(&self, scale: f32, mut found: impl FnMut(Pixels)) {
+        let (text, transformation, bounds): (&[Text], _, _) = match self {
+            Self::Group {
+                transformation,
+                text,
+                bounds,
+            } => (text, transformation, bounds),
+            Self::Cached {
+                transformation,
+                cache,
+                bounds,
+            } => (&cache.text, transformation, bounds),
+        };
+
+        let scale = Transformation::scale(scale);
+        let bounds = *bounds * scale;
+
+        for text in text {
+            if let Some(clip) =
+                bounds.intersection(&(clip_bounds(text) * (scale * *transformation)))
+            {
+                found(Pixels::rounded(clip));
+            }
+        }
+    }
+}
+
+/// The clip bounds a text was drawn with, within its group.
+fn clip_bounds(text: &Text) -> Rectangle {
+    match text {
+        Text::Paragraph {
+            clip_bounds,
+            transformation,
+            ..
+        }
+        | Text::Editor {
+            clip_bounds,
+            transformation,
+            ..
+        } => *clip_bounds * *transformation,
+        Text::Cached { clip_bounds, .. } => *clip_bounds,
+        Text::Raw {
+            raw,
+            transformation,
+        } => raw.clip_bounds * *transformation,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -443,7 +498,6 @@ impl State {
         viewport: &Viewport,
         encoder: &mut wgpu::CommandEncoder,
         batch: &Batch,
-        layer_bounds: Rectangle,
         layer_transformation: Transformation,
     ) {
         let mut atlas = pipeline.atlas.write().expect("Write to text atlas");
@@ -453,6 +507,7 @@ impl State {
                 Item::Group {
                     transformation,
                     text,
+                    bounds,
                 } => {
                     if self.renderers.len() <= self.prepare_layer {
                         self.renderers.push(cryoglyph::TextRenderer::new(
@@ -466,7 +521,7 @@ impl State {
 
                     let renderer = &mut self.renderers[self.prepare_layer];
                     let prepared = &mut self.prepared[self.prepare_layer];
-                    let bounds = layer_bounds * layer_transformation;
+                    let bounds = *bounds * layer_transformation;
                     let transformation = layer_transformation * *transformation;
                     let resolution = viewport.0.resolution();
 
@@ -524,6 +579,7 @@ impl State {
                 Item::Cached {
                     transformation,
                     cache,
+                    bounds,
                 } => {
                     self.storage.prepare(
                         device,
@@ -534,7 +590,7 @@ impl State {
                         &pipeline.cache,
                         cache,
                         layer_transformation * *transformation,
-                        layer_bounds * layer_transformation,
+                        *bounds * layer_transformation,
                     );
                 }
             }

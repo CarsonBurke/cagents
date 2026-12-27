@@ -7,6 +7,7 @@ use solid::Solid;
 use crate::core::{Background, Rectangle, Transformation};
 use crate::graphics;
 use crate::graphics::color;
+use crate::gather::Pixels;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -44,6 +45,38 @@ pub struct Quad {
 
     /// Whether the [`Quad`] should be snapped to the pixel grid.
     pub snap: u32,
+}
+
+impl Quad {
+    /// The physical pixels the shader may change for this quad.
+    pub fn pixels(&self, scale: f32) -> Pixels {
+        let bounds = Rectangle {
+            x: self.position[0],
+            y: self.position[1],
+            width: self.size[0],
+            height: self.size[1],
+        };
+
+        let [x, y] = self.shadow_offset;
+        let blur = self.shadow_blur_radius;
+
+        if x != 0.0 || y != 0.0 || blur != 0.0 {
+            // The shader draws the shadow's extent, snapped as a whole.
+            let bounds = Rectangle {
+                x: bounds.x + x.min(0.0) - blur,
+                y: bounds.y + y.min(0.0) - blur,
+                width: bounds.width + x.abs() + blur * 2.0,
+                height: bounds.height + y.abs() + blur * 2.0,
+            } * scale;
+
+            Pixels::touched(bounds.expand(1.0))
+        } else if self.snap != 0 {
+            Pixels::covered(bounds * scale)
+        } else {
+            // Antialiasing reaches the pixels an edge falls in.
+            Pixels::touched(bounds * scale)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -297,6 +330,25 @@ impl Batch {
         }
     }
 
+    /// Returns the physical pixels each quad may change.
+    pub fn pixels(&self, scale: f32) -> impl Iterator<Item = Pixels> {
+        let solids = self.solids.iter().map(|solid| solid.quad);
+        // The gradient pipeline reads `snap` from where the shadow's color
+        // is, so expect antialiased edges, which reach at least as far.
+        let gradients =
+            self.gradients.iter().map(|gradient| Quad { snap: 0, ..gradient.quad });
+
+        solids
+            .chain(gradients)
+            .map(move |quad| quad.pixels(scale))
+    }
+
+    /// How many draws it takes, which other kinds of quads split.
+    #[cfg(test)]
+    pub fn draws(&self) -> usize {
+        self.order.len()
+    }
+
     pub fn clear(&mut self) {
         self.solids.clear();
         self.gradients.clear();
@@ -306,7 +358,18 @@ impl Batch {
     pub fn append(&mut self, batch: &mut Batch) {
         self.solids.append(&mut batch.solids);
         self.gradients.append(&mut batch.gradients);
-        self.order.append(&mut batch.order);
+
+        // Quads of the kind this batch ends with join its last draw.
+        let mut order = batch.order.drain(..).peekable();
+
+        if let Some((last_kind, last_count)) = self.order.last_mut()
+            && let Some((_, count)) =
+                order.next_if(|(kind, _)| kind == last_kind)
+        {
+            *last_count += count;
+        }
+
+        self.order.extend(order);
     }
 }
 

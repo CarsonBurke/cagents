@@ -288,8 +288,8 @@ wgpu only queues), `trim` (releasing caches and atlas space the frame no
 longer uses, on a full draw), `finish` (wgpu validating and encoding the queued passes
 into a command buffer), `submit` (handing it to the GPU queue) and `swap`
 (handing the image back), and `Present layers` how many layers each frame
-drew. Where `cpu` falls short of `total`, the thread was blocked, as on the
-GPU or the compositor, or preempted on a loaded host; see
+drew something in. Where `cpu` falls short of `total`, the thread was
+blocked, as on the GPU or the compositor, or preempted on a loaded host; see
 `vendor/iced-graphics/README.cagents.md`.
 `ui-trace latency key press queued MS` measures from winit delivering a key
 press to the shell until the first frame presented after the shell dispatches

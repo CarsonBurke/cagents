@@ -1,0 +1,585 @@
+use super::gather;
+use crate::core::{
+    Background, Color, Point, Radians, Rectangle, Shadow, Size,
+    Transformation, Vector, border, gradient, image, renderer, svg,
+};
+use crate::graphics::Viewport;
+use crate::layer::{Layer, Stack};
+
+use std::cell::Cell;
+
+thread_local! {
+    /// Leaves every layer apart, to compare what gathering them draws.
+    pub static APART: Cell<bool> = const { Cell::new(false) };
+}
+
+const WINDOW: Size<u32> = Size::new(96, 96);
+
+fn rectangle(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
+    Rectangle::new(Point::new(x, y), Size::new(width, height))
+}
+
+fn stack() -> Stack {
+    let mut stack = Stack::new();
+    stack.reset(Rectangle::with_size(Size::new(96.0, 96.0)));
+    stack
+}
+
+fn quad(stack: &mut Stack, bounds: Rectangle) {
+    let (layer, transformation) = stack.current_mut();
+
+    layer.draw_quad(
+        renderer::Quad {
+            bounds,
+            snap: true,
+            ..renderer::Quad::default()
+        },
+        Background::Color(Color::WHITE),
+        transformation,
+    );
+}
+
+fn mesh(stack: &mut Stack, clip_bounds: Rectangle) {
+    use crate::graphics::mesh::{Indexed, Mesh};
+
+    stack.current_mut().0.draw_mesh(
+        Mesh::Solid {
+            buffers: Indexed {
+                vertices: Vec::new(),
+                indices: Vec::new(),
+            },
+            transformation: Transformation::IDENTITY,
+            clip_bounds,
+        },
+        Transformation::IDENTITY,
+    );
+}
+
+fn clipped(
+    stack: &mut Stack,
+    bounds: Rectangle,
+    draw: impl FnOnce(&mut Stack),
+) {
+    stack.push_clip(bounds);
+    draw(stack);
+    stack.pop_clip();
+}
+
+/// Gathers the layers and returns the bounds of those that still draw.
+fn gathered(stack: &mut Stack, scale: f32) -> Vec<Rectangle> {
+    stack.merge();
+    gather(stack.as_mut_slice(), WINDOW, scale);
+
+    stack
+        .iter()
+        .filter(|layer: &&Layer| !layer.is_empty())
+        .map(|layer| layer.bounds)
+        .collect()
+}
+
+#[test]
+fn rows_that_fit_their_clips_are_drawn_in_one_layer() {
+    let mut stack = stack();
+
+    for row in 0..4 {
+        let bounds = rectangle(8.0, 20.0 * row as f32, 80.0, 16.0);
+
+        clipped(&mut stack, bounds, |stack| {
+            quad(stack, bounds);
+            mesh(stack, rectangle(bounds.x, bounds.y, 16.0, 16.0));
+        });
+    }
+
+    assert_eq!(gathered(&mut stack, 1.0), [rectangle(8.0, 0.0, 80.0, 76.0)]);
+
+    let layer = stack.iter().find(|layer| !layer.is_empty()).unwrap();
+    assert_eq!(layer.quads.pixels(1.0).count(), 4);
+    assert_eq!(layer.quads.draws(), 1, "their quads are one draw");
+}
+
+#[test]
+fn a_layer_stays_above_what_it_covers() {
+    let row = rectangle(0.0, 0.0, 80.0, 16.0);
+    let beside = rectangle(40.0, 0.0, 16.0, 16.0);
+
+    for (cover, layers) in [(rectangle(8.0, 0.0, 16.0, 16.0), 2), (beside, 1)] {
+        let mut stack = stack();
+
+        clipped(&mut stack, row, |stack| {
+            mesh(stack, rectangle(0.0, 0.0, 16.0, 16.0));
+        });
+        // A quad would go beneath the mesh if both were in one layer.
+        clipped(&mut stack, cover, |stack| quad(stack, cover));
+
+        assert_eq!(gathered(&mut stack, 1.0).len(), layers, "{cover:?}");
+    }
+}
+
+#[test]
+fn a_layer_does_not_pass_beneath_one_it_covers() {
+    let mut stack = stack();
+    let left = rectangle(0.0, 0.0, 16.0, 16.0);
+    let right = rectangle(40.0, 0.0, 16.0, 16.0);
+
+    quad(&mut stack, left);
+    clipped(&mut stack, right, |stack| {
+        mesh(stack, right);
+    });
+    clipped(&mut stack, right, |stack| quad(stack, right));
+
+    // The last quad fits the first layer, but would then be drawn beneath the
+    // mesh it covers.
+    assert_eq!(gathered(&mut stack, 1.0).len(), 2);
+}
+
+#[test]
+fn what_a_clip_cuts_keeps_its_layer() {
+    let mut stack = stack();
+    let clip = rectangle(8.0, 8.0, 32.0, 32.0);
+
+    quad(&mut stack, rectangle(0.0, 0.0, 96.0, 96.0));
+    clipped(&mut stack, clip, |stack| {
+        quad(stack, rectangle(8.0, 0.0, 32.0, 24.0));
+    });
+    clipped(&mut stack, rectangle(8.0, 28.0, 8.0, 8.0), |stack| {
+        quad(stack, rectangle(8.0, 28.0, 8.0, 8.0));
+    });
+    clipped(&mut stack, rectangle(60.0, 60.0, 8.0, 8.0), |stack| {
+        quad(stack, rectangle(60.0, 60.0, 8.0, 8.0));
+    });
+
+    assert_eq!(
+        gathered(&mut stack, 1.0),
+        [rectangle(0.0, 0.0, 96.0, 96.0), clip]
+    );
+
+    let quads: Vec<_> =
+        stack.iter().map(|layer| layer.quads.pixels(1.0).count()).collect();
+    assert_eq!(quads, [3, 1, 0, 0]);
+}
+
+#[test]
+fn a_clip_that_rounds_through_its_contents_cuts_them() {
+    // At this scale the clip's left edge is at 10.5 pixels, where rounding it
+    // and covering pixel centers disagree.
+    let mut stack = stack();
+    let clip = rectangle(7.0, 0.0, 10.0, 8.0);
+
+    quad(&mut stack, rectangle(0.0, 0.0, 96.0, 96.0));
+    clipped(&mut stack, clip, |stack| quad(stack, clip));
+
+    assert_eq!(gathered(&mut stack, 1.5).len(), 2);
+}
+
+#[test]
+fn an_image_that_turns_needs_room_for_every_angle() {
+    use crate::core::svg::{Handle, Spin, Svg};
+    use std::time::{Duration, Instant};
+
+    let icon = rectangle(20.0, 20.0, 16.0, 16.0);
+    let beside = rectangle(37.0, 20.0, 8.0, 16.0);
+    let everywhere = rectangle(0.0, 0.0, 96.0, 96.0);
+
+    for (spin, layers) in [
+        (None, 1),
+        (
+            Some(Spin {
+                since: Instant::now(),
+                period: Duration::from_secs(1),
+            }),
+            2,
+        ),
+    ] {
+        let mut stack = stack();
+
+        stack.current_mut().0.draw_svg(
+            Svg::new(Handle::from_memory(&b""[..])).spin(spin),
+            icon,
+            everywhere,
+            Transformation::IDENTITY,
+        );
+        // A quad is drawn beneath an image of the same layer.
+        let cover = rectangle(
+            beside.x + 1.5,
+            beside.y,
+            beside.width,
+            beside.height,
+        );
+        clipped(&mut stack, cover, |stack| {
+            stack.current_mut().0.draw_quad(
+                renderer::Quad {
+                    bounds: rectangle(39.0, 20.0, 4.0, 16.0),
+                    snap: true,
+                    ..renderer::Quad::default()
+                },
+                Background::Color(Color::WHITE),
+                Transformation::IDENTITY,
+            );
+        });
+
+        assert_eq!(gathered(&mut stack, 1.0).len(), layers, "{spin:?}");
+    }
+}
+
+/// A pseudorandom number generator, so that a failing scene can be drawn
+/// again from its seed.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, limit: u64) -> u64 {
+        (self.next() >> 16) % limit
+    }
+
+    /// A coordinate on a whole, half or arbitrary logical pixel.
+    fn coordinate(&mut self, limit: f32) -> f32 {
+        let value = self.below(10_000) as f32 / 10_000.0 * limit;
+
+        match self.below(3) {
+            0 => value.round(),
+            1 => (value * 2.0).round() / 2.0,
+            _ => value,
+        }
+    }
+
+    fn color(&mut self) -> Color {
+        let mut channel = || self.below(256) as f32 / 255.0;
+
+        Color::from_rgba(channel(), channel(), channel(), 0.6)
+    }
+
+    /// Bounds that mostly lie within `outer`.
+    fn within(&mut self, outer: Rectangle) -> Rectangle {
+        let x = self.coordinate(outer.width);
+        let y = self.coordinate(outer.height);
+        let room = if self.below(4) == 0 { 20.0 } else { 0.0 };
+
+        rectangle(
+            outer.x + x,
+            outer.y + y,
+            self.coordinate(outer.width - x + room).max(1.0),
+            self.coordinate(outer.height - y + room).max(1.0),
+        )
+    }
+}
+
+/// What a scene draws, in order.
+#[derive(Debug, Clone)]
+enum Draw {
+    Quad(renderer::Quad, Background),
+    Mesh(Rectangle, Color),
+    Svg(Rectangle, Rectangle, Color, f32),
+    Image(Rectangle, image::FilterMethod, bool),
+    Text(Rectangle, Rectangle, Color, f32),
+    Layer(Rectangle, Vec<Draw>),
+}
+
+fn scene(random: &mut Random, bounds: Rectangle, depth: usize) -> Vec<Draw> {
+    (0..1 + random.below(5))
+        .map(|_| {
+            let at = random.within(bounds);
+            let color = random.color();
+
+            match random.below(if depth < 3 { 9 } else { 5 }) {
+                0 => Draw::Quad(
+                    renderer::Quad {
+                        bounds: at,
+                        border: border::rounded(random.below(6) as f32)
+                            .width(random.below(3) as f32)
+                            .color(random.color()),
+                        shadow: if random.below(4) == 0 {
+                            Shadow {
+                                color: random.color(),
+                                offset: Vector::new(1.0, -2.0),
+                                blur_radius: random.below(5) as f32,
+                            }
+                        } else {
+                            Shadow::default()
+                        },
+                        snap: random.below(3) > 0,
+                    },
+                    if random.below(4) == 0 {
+                        gradient::Linear::new(Radians(0.5))
+                            .add_stop(0.0, color)
+                            .add_stop(1.0, random.color())
+                            .into()
+                    } else {
+                        color.into()
+                    },
+                ),
+                1 => Draw::Mesh(at, color),
+                2 => {
+                    let side = at.width.min(at.height).min(16.0);
+                    let at = rectangle(at.x, at.y, side, side);
+                    let clip = if random.below(3) == 0 {
+                        random.within(at)
+                    } else {
+                        at
+                    };
+                    let rotation =
+                        if random.below(3) == 0 { 0.7 } else { 0.0 };
+
+                    Draw::Svg(at, clip, color, rotation)
+                }
+                3 => Draw::Image(
+                    at,
+                    if random.below(2) == 0 {
+                        image::FilterMethod::Nearest
+                    } else {
+                        image::FilterMethod::Linear
+                    },
+                    random.below(2) == 0,
+                ),
+                4 => {
+                    let clip = if random.below(3) == 0 { bounds } else { at };
+
+                    Draw::Text(at, clip, color, 8.0 + random.below(12) as f32)
+                }
+                _ => Draw::Layer(at, scene(random, at, depth + 1)),
+            }
+        })
+        .collect()
+}
+
+fn draw(renderer: &mut crate::Renderer, scene: &[Draw]) {
+    use crate::core::image::Renderer as _;
+    use crate::core::svg::Renderer as _;
+    use crate::core::text::{self, Renderer as _};
+    use crate::core::{Font, Pixels, Renderer as _, alignment};
+    use crate::graphics::mesh::{Indexed, Mesh, Renderer as _, SolidVertex2D};
+
+    for draw_ in scene {
+        match draw_ {
+            Draw::Quad(quad, background) => {
+                renderer.fill_quad(*quad, *background);
+            }
+            Draw::Mesh(at, color) => renderer.draw_mesh(Mesh::Solid {
+                buffers: Indexed {
+                    vertices: [(0.0, 0.0), (1.0, 0.2), (0.3, 1.0)]
+                        .map(|(x, y)| SolidVertex2D {
+                            position: [
+                                at.x + x * at.width,
+                                at.y + y * at.height,
+                            ],
+                            color: crate::graphics::color::pack(*color),
+                        })
+                        .to_vec(),
+                    indices: vec![0, 1, 2],
+                },
+                transformation: Transformation::IDENTITY,
+                clip_bounds: *at,
+            }),
+            Draw::Svg(at, clip, color, rotation) => renderer.draw_svg(
+                svg::Svg::new(svg::Handle::from_memory(ICON))
+                    .color(*color)
+                    .rotation(Radians(*rotation)),
+                *at,
+                *clip,
+            ),
+            Draw::Image(at, filter, snap) => renderer.draw_image(
+                image::Image::new(image::Handle::from_rgba(
+                    2,
+                    2,
+                    vec![
+                        200, 30, 30, 160, 30, 200, 30, 160, 30, 30, 200, 160,
+                        200, 200, 30, 160,
+                    ],
+                ))
+                .filter_method(*filter)
+                .snap(*snap),
+                *at,
+                *at,
+            ),
+            Draw::Text(at, clip, color, size) => renderer.fill_text(
+                text::Text {
+                    content: String::from("Wj\nfg"),
+                    bounds: at.size(),
+                    size: Pixels(*size),
+                    line_height: text::LineHeight::default(),
+                    font: Font::DEFAULT,
+                    align_x: text::Alignment::Left,
+                    align_y: alignment::Vertical::Top,
+                    shaping: text::Shaping::Basic,
+                    wrapping: text::Wrapping::None,
+                    ellipsize: text::Ellipsize::None,
+                },
+                at.position(),
+                *color,
+                *clip,
+            ),
+            Draw::Layer(at, inner) => {
+                renderer.with_layer(*at, |renderer| draw(renderer, inner));
+            }
+        }
+    }
+}
+
+const ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7"/><path d="M0 0h6v6H0z"/></svg>"#;
+
+/// Every scene that leaves out one draw of this one, or replaces a layer by
+/// what it draws.
+fn smaller(scene: &[Draw]) -> Vec<Vec<Draw>> {
+    let mut scenes = Vec::new();
+
+    for (index, draw) in scene.iter().enumerate() {
+        let with = |replacement: Vec<Draw>| {
+            let mut scene = scene.to_vec();
+            let _ = scene.splice(index..=index, replacement);
+            scene
+        };
+
+        scenes.push(with(Vec::new()));
+
+        if let Draw::Layer(bounds, inner) = draw {
+            scenes.push(with(inner.clone()));
+            scenes.extend(
+                smaller(inner)
+                    .into_iter()
+                    .map(|inner| with(vec![Draw::Layer(*bounds, inner)])),
+            );
+        }
+    }
+
+    scenes
+}
+
+/// Draws a scene with its layers apart and gathered. Returns how many layers
+/// each drew, and the first pixel that differs.
+fn compare(
+    renderer: &mut crate::Renderer,
+    scene: &[Draw],
+    scale: f64,
+) -> ([usize; 2], Option<String>) {
+    use crate::core::Renderer as _;
+
+    let viewport = Viewport::with_physical_size(WINDOW, scale);
+    let mut layers = [0; 2];
+    let mut frame = |apart: bool| {
+        APART.set(apart);
+        renderer.reset(Rectangle::with_size(viewport.logical_size()));
+        draw(renderer, scene);
+
+        let pixels = renderer.screenshot(&viewport, Color::BLACK);
+        layers[usize::from(!apart)] = renderer
+            .layers
+            .iter()
+            .filter(|layer| !layer.is_empty())
+            .count();
+
+        APART.set(false);
+        pixels
+    };
+
+    let (apart, together) = (frame(true), frame(false));
+    let difference = apart
+        .chunks(4)
+        .zip(together.chunks(4))
+        .enumerate()
+        .find(|(_, (apart, together))| apart != together)
+        .map(|(pixel, (apart, together))| {
+            let width = WINDOW.width as usize;
+
+            format!(
+                "({}, {}) is {apart:?} apart and {together:?} gathered",
+                pixel % width,
+                pixel / width
+            )
+        });
+
+    (layers, difference)
+}
+
+#[test]
+fn gathering_layers_changes_no_pixel() {
+    let _gpu = crate::gpu_test();
+    let Some(mut renderer) = renderer() else {
+        eprintln!("skipped: no wgpu adapter to render with");
+        return;
+    };
+
+    let (mut apart, mut together) = (0, 0);
+
+    for seed in 1..=400_u64 {
+        let scale = [1.0, 1.25, 1.5, 2.0][seed as usize % 4];
+        let window = Rectangle::with_size(Size::new(
+            WINDOW.width as f32 / scale as f32,
+            WINDOW.height as f32 / scale as f32,
+        ));
+        // Neighbouring seeds would otherwise start alike.
+        let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut drawn: Vec<_> =
+            (0..4).flat_map(|_| scene(&mut random, window, 0)).collect();
+
+        let (layers, difference) = compare(&mut renderer, &drawn, scale);
+        apart += layers[0];
+        together += layers[1];
+
+        let Some(mut difference) = difference else {
+            continue;
+        };
+
+        while let Some((scene, found)) =
+            smaller(&drawn).into_iter().find_map(|scene| {
+                let (_, difference) = compare(&mut renderer, &scene, scale);
+                difference.map(|difference| (scene, difference))
+            })
+        {
+            drawn = scene;
+            difference = found;
+        }
+
+        panic!("seed {seed} at {scale}: {difference} in {drawn:#?}");
+    }
+
+    eprintln!("{apart} layers drawn as {together}");
+    assert!(together < apart, "the scenes have layers to gather");
+}
+
+fn renderer() -> Option<crate::Renderer> {
+    use crate::core::{Font, Pixels};
+    use crate::graphics::{Antialiasing, Shell};
+
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    /// Native wgpu resolves these futures when they are first polled.
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        let mut future = pin!(future);
+        let mut context = Context::from_waker(Waker::noop());
+
+        loop {
+            if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
+                return value;
+            }
+        }
+    }
+
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::from_env()
+            .unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL),
+        ..Default::default()
+    });
+    let adapter =
+        ready(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .ok()?;
+    let (device, queue) =
+        ready(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            .ok()?;
+    let engine = crate::Engine::new(
+        &adapter,
+        device,
+        queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        Some(Antialiasing::MSAAx4),
+        Shell::headless(),
+    );
+
+    Some(crate::Renderer::new(engine, Font::DEFAULT, Pixels(16.0)))
+}

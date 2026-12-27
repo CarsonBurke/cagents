@@ -143,6 +143,13 @@ impl<T: Layer> Stack<T> {
         &self.layers[..self.active_count]
     }
 
+    /// Returns the mutable slice of layers in the [`Stack`], for a renderer to
+    /// rearrange before it prepares them. Like [`merge`](Self::merge), that
+    /// leaves the [`revision`](Self::revision) alone.
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.layers[..self.active_count]
+    }
+
     /// Flushes and settles any primitives in the [`Stack`].
     pub fn flush(&mut self) {
         self.layers[self.current].flush();

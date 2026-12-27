@@ -84,6 +84,50 @@ Native traces of a window with spinners over long transcripts cover the rest.
 iced_tiny_skia is not vendored, so the software fallback ignores `spin` and
 draws every frame in full.
 
+# Layers drawn together
+
+A widget that clips gets a layer of its own, and rendering sets up a pipeline
+again for each kind of primitive in every layer. `layer::Stack::merge` joins
+only neighbours with equal bounds, so a list drew each row's quads, icons and
+text on their own, though a row's clip rarely cuts anything off.
+
+After merging, `gather::gather` moves what a layer draws into the earliest
+layer that can draw it without changing a pixel. All of these must hold:
+
+- The layer's own clip cuts nothing off, so it can go. Text is the exception:
+  it is clipped as its glyphs are prepared, so each text item keeps the bounds
+  of the layer it was drawn in (`text::Item`) and moves whole.
+- The other layer's clip covers those pixels, or cuts nothing off either and
+  can grow to the bounds of both.
+- Nothing is drawn beneath something it was above: wherever the two share a
+  pixel, or the layer moves past another it shares one with, the order holds.
+  Within a layer that is quads, meshes, custom primitives, images, then text,
+  so order between two images or two meshes is never relied on.
+
+It works in physical pixels, from what the shaders can cover: antialiased
+edges, shadows, rounding and every angle of a spinning SVG. Text counts as
+covering its whole clip, since glyphs may reach past a paragraph's bounds.
+A layer with a custom primitive neither moves nor grows. Nothing is kept
+between frames: layers are gathered whenever they are prepared, and a frame
+that presents prepared layers again draws them as they were gathered.
+
+A gradient quad counts as antialiased whatever its `snap` says: its pipeline
+reads that attribute from the shadow's color, as upstream's does.
+
+`Batch::append` also counts quads of the same kind as one draw across the
+batches it joins.
+
+`gather::tests` covers the rules. `gathering_layers_changes_no_pixel` draws
+random scenes with their layers apart and gathered, and compares every pixel;
+it needs a wgpu adapter, and is skipped without one:
+
+```sh
+mise run test:contracts -- -- gather
+```
+
+`Present layers` in the UI trace counts the layers left to draw. Remove this
+when the pinned renderer batches layers with different clips.
+
 # Presentation timing
 
 `window::compositor::present` and `Renderer::present` mark the end of each
@@ -91,7 +135,7 @@ presentation stage with `iced_graphics::present::lap`: acquiring the surface
 texture, preparing and rendering the layers, trimming caches after a full
 draw, finishing the command encoder
 (where wgpu encodes the passes it queued), submitting, and presenting the
-texture, and `Renderer::render` reports how many layers it draws
+texture, and `Renderer::render` reports how many layers draw something
 (vendor/iced-graphics/README.cagents.md). Outside a timed
 presentation a lap touches one thread-local cell and nothing else. Remove it with
 the iced-graphics timing.

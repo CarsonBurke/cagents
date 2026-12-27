@@ -253,6 +253,7 @@ impl Layer {
         self.text.push(text::Item::Group {
             text,
             transformation,
+            bounds: self.bounds,
         });
     }
 
@@ -266,6 +267,7 @@ impl Layer {
         self.text.push(text::Item::Cached {
             cache,
             transformation,
+            bounds: self.bounds,
         });
     }
 
@@ -294,6 +296,7 @@ impl Layer {
         if !self.pending_text.is_empty() {
             self.text.push(text::Item::Group {
                 transformation: Transformation::IDENTITY,
+                bounds: self.bounds,
                 text: self.pending_text.drain(..).collect(),
             });
         }

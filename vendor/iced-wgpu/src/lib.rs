@@ -35,6 +35,7 @@ pub mod geometry;
 mod buffer;
 mod color;
 mod engine;
+mod gather;
 mod quad;
 mod text;
 mod triangle;
@@ -215,6 +216,11 @@ impl Renderer {
         }
 
         self.layers.merge();
+        gather::gather(
+            self.layers.as_mut_slice(),
+            viewport.physical_size(),
+            viewport.scale_factor() as f32,
+        );
         self.prepare(&mut encoder, viewport, now);
         graphics::present::lap(graphics::present::Stage::Prepare);
         self.render(&mut encoder, target, clear_color, viewport);
@@ -492,7 +498,6 @@ impl Renderer {
                     &self.text_viewport,
                     encoder,
                     &layer.text,
-                    layer.bounds,
                     Transformation::scale(scale_factor as f32),
                 );
 
@@ -589,7 +594,9 @@ impl Renderer {
     ) {
         use std::mem::ManuallyDrop;
 
-        graphics::present::layers(self.layers.iter().count());
+        graphics::present::layers(
+            self.layers.iter().filter(|layer| !layer.is_empty()).count(),
+        );
 
         let mut render_pass = ManuallyDrop::new(encoder.begin_render_pass(
             &wgpu::RenderPassDescriptor {

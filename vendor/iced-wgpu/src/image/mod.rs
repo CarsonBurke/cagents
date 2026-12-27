@@ -12,6 +12,7 @@ mod vector;
 use crate::Buffer;
 use crate::core::border;
 use crate::core::{Rectangle, Size, Transformation};
+use crate::gather::Pixels;
 use crate::graphics::Shell;
 
 use bytemuck::{Pod, Zeroable};
@@ -29,6 +30,40 @@ pub fn is_animated(image: &Image) -> bool {
     match image {
         Image::Raster { .. } => false,
         Image::Vector { svg, .. } => svg.spin.is_some(),
+    }
+}
+
+/// The physical pixels an [`Image`] may change, at any instant.
+pub fn pixels(image: &Image, scale: f32) -> Pixels {
+    let (bounds, clip_bounds) = match image {
+        Image::Raster { clip_bounds, .. } => (image.bounds(), clip_bounds),
+        Image::Vector {
+            svg,
+            bounds,
+            clip_bounds,
+        } => {
+            let bounds = if svg.spin.is_some() {
+                let diagonal = bounds.width.hypot(bounds.height);
+
+                Rectangle {
+                    x: bounds.center_x() - diagonal / 2.0,
+                    y: bounds.center_y() - diagonal / 2.0,
+                    width: diagonal,
+                    height: diagonal,
+                }
+            } else {
+                image.bounds()
+            };
+
+            (bounds, clip_bounds)
+        }
+    };
+
+    // An upright vector covers its raster, up to two pixels larger, but
+    // every image ends at its clip bounds.
+    match (bounds * scale).expand(2.0).intersection(&(*clip_bounds * scale)) {
+        Some(bounds) => Pixels::covered(bounds),
+        None => Pixels::covered(Rectangle::with_size(crate::core::Size::ZERO)),
     }
 }
 

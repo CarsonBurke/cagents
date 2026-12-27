@@ -44,6 +44,11 @@ unchanged layers again without preparing them while it holds
 (vendor/iced-wgpu/README.cagents.md). `layer_revision` in
 `crates/iced-contracts` covers it.
 
+`layer::Stack::as_mut_slice` lends the layers to a renderer that rearranges
+them after merging, and leaves the revision alone for the same reason. iced_wgpu
+gathers layers with it (vendor/iced-wgpu/README.cagents.md, "Layers drawn
+together").
+
 # Presentation timing
 
 `present` (`src/present.rs`) times one presentation by stage: acquiring the
