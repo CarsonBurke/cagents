@@ -18043,6 +18043,7 @@ pub(super) fn element_labels(mut element: Element<'_, RepositoryAction>) -> Vec<
 fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    use iced_accessibility::accesskit::Role;
     let card = CardId::new();
     let mut plain = RepositoryRuntime::shown_diff_fixture(card);
     plain.source_surface = SourceSurface::Diff;
@@ -18121,7 +18122,8 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
                     && bounds.y1 <= f64::from(node.bounds().height),
                 "{name} at {bounds:?} leaves a header {width} wide"
             );
-            if name == "Stage file" {
+            // Its label is a node of its own, of the same name.
+            if name == "Stage file" && control.node().role() == Role::Button {
                 let shown = bounds.x1 - bounds.x0;
                 assert!(
                     shown >= f64::from(crate::design::DENSE_ROW_HEIGHT),
