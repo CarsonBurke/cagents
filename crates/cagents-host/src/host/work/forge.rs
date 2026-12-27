@@ -431,7 +431,7 @@ impl Memory {
         }
         self.listings.put(
             &key,
-            CachedListing::Ready(Listing {
+            CachedListing::Ready(Box::new(Listing {
                 at,
                 read_at,
                 checks_listed_at: None,
@@ -443,7 +443,7 @@ impl Memory {
                 probe: Probe::from_etag(validator.etag.clone()),
                 probed_at: None,
                 failed: None,
-            }),
+            })),
         );
     }
 }
@@ -489,7 +489,7 @@ impl Drop for ListingLease {
 
 #[derive(Debug, Clone)]
 enum CachedListing {
-    Ready(Listing),
+    Ready(Box<Listing>),
     InitialFailure { at: Instant, error: Failure },
 }
 
@@ -1392,7 +1392,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
         memory.listing = Some(memory.listings.lease(key.clone()));
     }
     let mut previous = match memory.listings.get(&key) {
-        Some(CachedListing::Ready(listing)) => listing,
+        Some(CachedListing::Ready(listing)) => *listing,
         Some(CachedListing::InitialFailure { at, error })
             if freshness != Freshness::Fresh && at.elapsed() < PROBE_FOR && !error.retry_due() =>
         {
@@ -1404,7 +1404,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
                 && credential_fingerprint().is_ok_and(|current| current == key.credential)
             {
                 let cached = match &result {
-                    Ok(listing) => CachedListing::Ready(listing.clone()),
+                    Ok(listing) => CachedListing::Ready(Box::new(listing.clone())),
                     Err(error) => CachedListing::InitialFailure {
                         at: Instant::now(),
                         error: error.clone(),
@@ -1455,7 +1455,9 @@ fn listing<E: crate::repository::ProcessExecutor>(
         let pull_requests = previous.pull_requests.clone();
         let read = previous.read(&key);
         let validator = previous.validator();
-        memory.listings.put(&key, CachedListing::Ready(previous));
+        memory
+            .listings
+            .put(&key, CachedListing::Ready(Box::new(previous)));
         return Ok((pull_requests, Some(read), validator));
     }
     let (probe, recent) = match answer {
@@ -1488,7 +1490,9 @@ fn listing<E: crate::repository::ProcessExecutor>(
             let pull_requests = read.pull_requests.clone();
             let dated = read.read(&key);
             let validator = read.validator();
-            memory.listings.put(&key, CachedListing::Ready(read));
+            memory
+                .listings
+                .put(&key, CachedListing::Ready(Box::new(read)));
             Ok((pull_requests, Some(dated), validator))
         }
         Err(error) => {
@@ -1502,7 +1506,9 @@ fn listing<E: crate::repository::ProcessExecutor>(
                 if compared && error.retry_at.is_none() {
                     previous.compare_failed_at = Some(Instant::now());
                 }
-                memory.listings.put(&key, CachedListing::Ready(previous));
+                memory
+                    .listings
+                    .put(&key, CachedListing::Ready(Box::new(previous)));
             }
             Err(error)
         }
@@ -3366,10 +3372,7 @@ mod tests {
                 repository: repository.clone(),
                 credential: crate::github_status::credential_fingerprint().unwrap(),
             }),
-            Some(CachedListing::Ready(Listing {
-                probe: Probe::Validator(_),
-                ..
-            }))
+            Some(CachedListing::Ready(listing)) if matches!(listing.probe, Probe::Validator(_))
         ));
         *forge.probe_fails.lock().unwrap() = None;
         assert_eq!(poll(&mut memory, Freshness::Watched), (true, vec!["probe"]));
