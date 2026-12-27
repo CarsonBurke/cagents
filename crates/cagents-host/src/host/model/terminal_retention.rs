@@ -850,6 +850,7 @@ mod tests {
                 "automation_merge_starts",
                 "automation_steward_queue",
                 "holds",
+                "agent_widenings",
             ]
             .into_iter()
             .chain(super::super::command_schema::TABLE_NAMES)

@@ -27,8 +27,18 @@ pub(in crate::host) enum Reconciliation {
 
 /// Why an agent that another agent gave more than its owner could have takes
 /// nothing from that owner. The owner also reads it where its own approvals
-/// can't be told, so it doesn't say which of the two are wider.
-pub(super) const WIDENED: &str = "An agent with Full approvals gave this agent approvals that yours aren't known to cover, so it takes no more prompts or answers from you. Start another with `cagents agent spawn`, or ask the person to choose this one's permission mode in its pane, after which it takes your prompts again";
+/// can't be told, so it doesn't say which of the two are wider. An agent of a
+/// provider that keeps the mode it started in has none for the person to
+/// choose, so there the owner is only told to start another.
+pub(super) fn widened(provider: crate::agent::Provider) -> String {
+    let mut said = String::from(
+        "An agent with Full approvals gave this agent approvals that yours aren't known to cover, so it takes no more prompts or answers from you. Start another with `cagents agent spawn`",
+    );
+    if super::continuation::changes_modes(provider) {
+        said.push_str(", or ask the person to choose this one's permission mode in its pane, after which it takes your prompts again");
+    }
+    said
+}
 
 /// Whether another agent gave the agent `id` more than one under `ceiling`
 /// could have. The caller doesn't hold the registry's lock.
@@ -60,10 +70,11 @@ pub(in crate::host) fn refuse_widened(
     let Some(widening) = registry.agent_widening(id)? else {
         return Ok(());
     };
-    if widening.within(registry.agent(id)?.spec.provider, ceiling) {
+    let provider = registry.agent(id)?.spec.provider;
+    if widening.within(provider, ceiling) {
         return Ok(());
     }
-    Err(WIDENED.into())
+    Err(widened(provider))
 }
 
 /// What answering `request` with `choice` and `answers` lets an agent of

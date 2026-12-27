@@ -184,7 +184,7 @@ impl Answers {
             return Allowed::No(super::settings::TAKEN_OVER.into());
         }
         if self.widened {
-            return Allowed::No(ownership::WIDENED.into());
+            return Allowed::No(ownership::widened(self.provider));
         }
         let limited = self.is_limited();
         // The conversation checks most of this as well; here the agent is
@@ -400,6 +400,33 @@ mod tests {
         answers.offer(&mut request);
         let ids = request.actions.into_iter().map(|choice| choice.id);
         (ids.collect(), request.description)
+    }
+
+    /// An owner refused for what another agent gave is sent to the person only
+    /// where they have a mode to choose. Oh My Pi keeps the one it started in.
+    #[test]
+    fn a_widened_agents_owner_is_sent_to_its_modes_only_where_it_has_them() {
+        for provider in [
+            Provider::Claude,
+            Provider::Codex,
+            Provider::Antigravity,
+            Provider::Muse,
+            Provider::Omp,
+        ] {
+            let answers = Answers {
+                widened: true,
+                ..limited(provider, None)
+            };
+            let request = asks(RequestKind::Question, &[("cancel", "Cancel", "")]);
+            let (left, said) = offered(&answers, request);
+            assert!(left.is_empty(), "{provider:?}: {left:?}");
+            assert!(said.contains("`cagents agent spawn`"), "{said}");
+            assert_eq!(
+                said.contains("permission mode"),
+                provider != Provider::Omp,
+                "{said}"
+            );
+        }
     }
 
     /// Only what lets an agent do more past the request counts against its
