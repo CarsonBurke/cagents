@@ -1,13 +1,19 @@
 # `release ship`, sourced by scripts/release and made of the steps of its other
-# commands: from a commit main has built and tested to a nightly. Offering that to
-# everybody is left to a person who has used it. Where a release stands is read from GitHub each time, so a ship that
-# was interrupted goes on from there, on any computer.
+# commands: from a commit main has built and tested to a nightly, which those who
+# get nightlies are offered. Offering that to everybody is left to a person who has
+# used it. Where a release stands is read from GitHub each time, so a ship that was
+# interrupted goes on from there, on any computer.
 
 CANARY_WORKFLOW=release-canary.yml
 SHIP_POLL_SECONDS=${CAGENTS_RELEASE_POLL_SECONDS:-15}
 # How often in a row GitHub may show no run, or not answer, before ship gives up.
 SHIP_POLL_LIMIT=12
 STEP_STARTED=0
+# The release that never moves and holds no version of cagents, only this file:
+# it names the version offered to those who get nightlies. It is no more signed
+# than GitHub's own latest release is; the version it names is.
+NIGHTLY_RELEASE=nightly
+NIGHTLY_FILE=cagents-nightly.json
 
 duration() {
     if (($1 < 60)); then printf '%d s' "$1"; else printf '%d min %02d s' $(($1 / 60)) $(($1 % 60)); fi
@@ -168,7 +174,7 @@ cancel_tagged_qualifications() {
 start_shipped() {
     local answer sha=$1
     if [[ $YES == false ]]; then
-        printf 'Its tag cannot be moved. It becomes a nightly, which only those who name it get, and two fresh machines update to it.\n'
+        printf 'Its tag cannot be moved. It becomes a nightly, and once two fresh machines updated to it, those who get nightlies are offered it.\n'
         read -r -p "Type $VERSION to release it: " answer || :
         [[ $answer == "$VERSION" ]] || fail 'nothing released'
     fi
@@ -223,7 +229,7 @@ read_draft() {
 }
 
 # Waits for the workflow's signed draft, whose failed jobs it runs again once,
-# and publishes it as a nightly, which nobody is offered.
+# and publishes it as a nightly, which nobody is offered until its canaries passed.
 ship_draft() {
     local digest
     local -a run=(release.yml "$TAG" push '')
@@ -242,7 +248,7 @@ ship_draft() {
     summaries_arguments
     "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --promote "$digest" --summaries "$SUMMARIES_FILE" >/dev/null \
         || fail "$TAG is not published; once the cause is fixed, run ship again"
-    step "Published $TAG as a nightly, which nobody is offered"
+    step "Published $TAG as a nightly, which nobody is offered yet"
 }
 
 # What FILE says the canaries of the metadata DIGEST showed: passed, failed, or
@@ -456,7 +462,7 @@ ship_canaries() {
         print_canary_steps
         exit 1
     fi
-    SHIP_DIR=$(mktemp -d "${TMPDIR:-/var/tmp}/cagents-ship.XXXXXX")
+    scratch_directory
     row=$(newest_run "${run[@]}") || fail "cannot read the runs of $CANARY_WORKFLOW on GitHub; run $AGAIN again to go on"
     while :; do
         if [[ -z $row ]]; then
@@ -479,8 +485,103 @@ canaries_failed() {
     give_up_shipped "$1"
 }
 
+# Whether version $1 is given and not newer than $2.
+up_to() {
+    [[ -n $1 && $(printf '%s\n' "$1" "$2" | sort -V | tail -n1) == "$2" ]]
+}
+
+# Sets NAMED to the version offered to those who get nightlies, and WITHHELD to the
+# last one they are not to be offered, each empty without one, as when a replacement
+# of the file was cut off. NIGHTLY_EXISTS says whether the release is there at all.
+read_nightly() {
+    local uploaded error named
+    NAMED='' WITHHELD='' NIGHTLY_EXISTS=true
+    scratch_directory
+    error=$SHIP_DIR/nightly-error
+    # A file whose upload broke off is listed too, but can't be downloaded.
+    if ! uploaded=$(gh release view "$NIGHTLY_RELEASE" -R "$GITHUB_REPOSITORY" --json assets \
+            --jq ".assets[] | select(.name == \"$NIGHTLY_FILE\" and .state == \"uploaded\") | .name" 2>"$error"); then
+        if grep -qi 'not found' "$error"; then NIGHTLY_EXISTS=false; return 0; fi
+    elif [[ -z $uploaded ]]; then
+        return 0
+    elif named=$(gh release download "$NIGHTLY_RELEASE" -R "$GITHUB_REPOSITORY" -p "$NIGHTLY_FILE" -O - 2>"$error"); then
+        named=$(jq -r --arg pattern "$VERSION_PATTERN" '[.version, .withheld]
+            | map(if type == "string" and test($pattern) then . else "none" end) | join(" ")' <<< "$named" 2>/dev/null) || named='none none'
+        read -r NAMED WITHHELD <<< "$named"
+        NAMED=${NAMED#none} WITHHELD=${WITHHELD#none}
+        return 0
+    fi
+    printf '%s: cannot read which nightly is offered: %s\n' "$PROGRAM" "$(head -n1 "$error")" >&2
+    return 1
+}
+
+# Has those who get nightlies offered the version $1, and never one up to $2 again
+# unless somebody asks for it. Needs read_nightly first.
+write_nightly() {
+    jq -n --arg version "$1" --arg withheld "$2" \
+        '{version: $version} + if $withheld == "" then {} else {withheld: $withheld} end' > "$SHIP_DIR/$NIGHTLY_FILE" || return 1
+    # Made without the file, it is public at once: gh keeps one with files a
+    # draft until they are uploaded, and leaves it one if it is cut off.
+    if [[ $NIGHTLY_EXISTS == false ]]; then
+        gh release create "$NIGHTLY_RELEASE" -R "$GITHUB_REPOSITORY" --target main --prerelease --latest=false \
+            --title 'The newest nightly' \
+            --notes "Names the version of cagents offered to those who chose **Get nightly versions**. It holds no version itself, and is never deleted. See docs/releasing.md#nightlies." \
+            >/dev/null || return 1
+    fi
+    gh release upload "$NIGHTLY_RELEASE" "$SHIP_DIR/$NIGHTLY_FILE" -R "$GITHUB_REPOSITORY" --clobber >/dev/null
+}
+
+# Has those who get nightlies offered VERSION, unless they are offered a newer one
+# or it was withheld. With "again", also if it was withheld. NAMED is what they are
+# offered then.
+offer_nightly() {
+    read_nightly || return 1
+    if [[ -n $NAMED ]] && ! up_to "$NAMED" "$VERSION"; then
+        printf 'Those who get nightlies are offered v%s already, which is newer.\n' "$NAMED"
+        return 0
+    fi
+    if [[ ${1:-} != again ]] && up_to "$VERSION" "$WITHHELD"; then
+        printf 'Those who get nightlies are not offered %s, as it was withheld. To offer it to them again: scripts/release nightly %s\n' "$TAG" "$VERSION"
+        return 0
+    fi
+    if up_to "$WITHHELD" "$VERSION"; then WITHHELD=''; fi
+    [[ $NAMED == "$VERSION" ]] || write_nightly "$VERSION" "$WITHHELD" || return 1
+    NAMED=$VERSION
+    printf 'Those who get nightlies are offered %s.\n' "$TAG"
+}
+
+# Has those who get nightlies not offered VERSION, now or by a ship that goes on.
+# If it is what they are offered, they are offered what everybody is.
+withhold_nightly() {
+    local instead withheld
+    read_nightly || return 1
+    if [[ -z $NAMED ]] || up_to "$NAMED" "$VERSION"; then
+        instead=$NAMED
+        if [[ -z $NAMED || $NAMED == "$VERSION" ]]; then
+            instead=$(latest_release) || return 1
+            [[ $instead != "$TAG" ]] || fail "everybody is offered $TAG; see docs/releasing.md#taking-a-release-back"
+            instead=${instead#v}
+        fi
+        # A newer one that is withheld stays so.
+        withheld=$(printf '%s\n' "$VERSION" "$WITHHELD" | sort -V | tail -n1)
+        [[ $NAMED == "$instead" && $WITHHELD == "$withheld" ]] || write_nightly "$instead" "$withheld" || return 1
+    fi
+    printf 'Those who get nightlies are not offered %s. Computers that have it keep it.\n' "$TAG"
+}
+
+withhold() {
+    local state
+    trap remove_scratch EXIT
+    trap 'exit 1' HUP INT TERM
+    state=$(release_state) || exit 1
+    [[ $state != none && $state != draft ]] || fail "$TAG is not published"
+    withhold_nightly || fail "$TAG may still be offered to those who get nightlies; run the same command again"
+}
+
 # Gives up the shipped version for REASON: main starts the next one.
 give_up_shipped() {
+    # An earlier ship can have offered it, before canaries that ran anew failed.
+    withhold_nightly || fail "cannot stop offering $TAG to those who get nightlies; run $AGAIN again"
     ABANDON_REASON=$1
     start_next_version
     step "Gave up $TAG"
@@ -488,7 +589,7 @@ give_up_shipped() {
 }
 
 ship() {
-    local state sha chosen
+    local state sha chosen body
     trap remove_scratch EXIT
     trap 'exit 1' HUP INT TERM
     AGAIN='scripts/release ship'
@@ -526,10 +627,20 @@ ship() {
         ship_draft
         state=prerelease
     fi
-    [[ $state != prerelease ]] || ship_canaries
+    if [[ $state == prerelease ]]; then
+        ship_canaries
+        body=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq '.body // ""') || fail "cannot read $TAG on GitHub; run $AGAIN again"
+        if [[ $body == *"$OFFERED_MARKER"* ]]; then
+            printf '%s was taken back, so nobody is offered it.\n' "$TAG"
+            NAMED=
+        else
+            offer_nightly || fail "$TAG may not be offered to those who get nightlies yet; run $AGAIN again"
+        fi
+    fi
     start_next_version
     step 'Started the next version on main'
     [[ $state == prerelease ]] || return 0
     printf '%s is out as a nightly, %s after ship began.\n' "$TAG" "$(duration "$SECONDS")"
-    print_offer_steps
+    # Withheld or taken back, it is not one to use and offer.
+    [[ $NAMED != "$VERSION" ]] || print_offer_steps
 }

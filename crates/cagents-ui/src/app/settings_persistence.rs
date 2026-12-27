@@ -1043,7 +1043,13 @@ impl Cagents {
                 let previous = std::mem::replace(&mut self.settings, settings);
                 self.settings_ui.invalid.remove(&field);
                 self.settle_shortcut_drafts(&previous, field);
-                let save = self.save_settings_task(false);
+                let mut save = self.save_settings_task(false);
+                if field == SettingsField::EarlyUpdates {
+                    // The background service reads the choice from the file.
+                    save = save.chain(Task::done(cosmic::Action::App(Message::UpdateUi(
+                        update_ui::Action::NightliesChosen,
+                    ))));
+                }
                 self.refresh_settings_feedback();
                 let effect = self.synchronize_settings(&previous);
                 Task::batch([save, effect])

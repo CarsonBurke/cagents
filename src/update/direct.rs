@@ -28,8 +28,8 @@ impl Answer {
     }
 }
 
-/// Starts the update to `version`, or to the newest release, or joins the one
-/// that already runs. A version that is installed but doesn't run yet goes
+/// Starts the update to `version`, or to the newest release this computer takes,
+/// or joins the one that already runs. A version that is installed but doesn't run yet goes
 /// first, without asking the release server. `None` means that there is nothing
 /// newer. Nothing starts any more once `given_up`: finding a release can outlast
 /// whoever asked for it.
@@ -66,7 +66,7 @@ pub fn start(
             }
             selected_upgrade(&installation, version, None)?
         }
-        None => match check(&CancellationToken::for_terminal())? {
+        None => match check(nightlies(), &CancellationToken::for_terminal())? {
             UpdateState::Available { release } => *release,
             UpdateState::Current { .. } => return Ok(None),
             UpdateState::Unsupported { reason } => return Err(invalid(reason)),
@@ -86,6 +86,13 @@ pub fn start(
         &UpdateRequest::ReleaseFromTerminal(release),
     )
     .map(Some)
+}
+
+/// Whether this computer takes nightlies. Settings that cannot be read ask for none.
+fn nightlies() -> bool {
+    crate::instance::settings_path()
+        .and_then(|path| crate::settings::load(path).ok())
+        .is_some_and(|settings| settings.early_updates)
 }
 
 /// Starts the update as [`start`] does and runs it to its end. `silent` keeps

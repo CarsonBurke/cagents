@@ -798,8 +798,12 @@ fn installed_version(text: &str) -> Result<Version, UpdateError> {
 }
 
 /// Blocking, bounded network discovery. Run on an async runtime's blocking pool.
-/// No installation or updater files are created by this call.
-pub fn check(cancellation: &CancellationToken) -> Result<UpdateState, UpdateError> {
+/// No installation or updater files are created by this call. With `nightlies`
+/// it also finds a version that is not offered to everybody yet.
+pub fn check(
+    nightlies: bool,
+    cancellation: &CancellationToken,
+) -> Result<UpdateState, UpdateError> {
     #[cfg(all(feature = "ui", feature = "development"))]
     if let Some(root) = std::env::var_os("CAGENTS_EVIDENCE_FIXTURE") {
         let root = Path::new(&root);
@@ -825,10 +829,8 @@ pub fn check(cancellation: &CancellationToken) -> Result<UpdateState, UpdateErro
         Ok(feed) => feed,
         Err(reason) => return Ok(UpdateState::Unsupported { reason }),
     };
-    let release = match feed.latest(
-        |version| offers_release(&installation, version),
-        cancellation,
-    ) {
+    let newer = |version: &str| offers_release(&installation, version);
+    let release = match newest(&feed, nightlies, newer, cancellation) {
         Err(error @ UpdateError::NoPublishedRelease) => {
             return Ok(UpdateState::Unsupported {
                 reason: error.to_string(),
@@ -844,6 +846,47 @@ pub fn check(cancellation: &CancellationToken) -> Result<UpdateState, UpdateErro
             version: installation.version,
         },
     })
+}
+
+/// The newest release on `feed` that `newer` says is an update, verified: the
+/// one everybody is offered, or with `nightlies` a later nightly.
+fn newest(
+    feed: &feed::Feed,
+    nightlies: bool,
+    newer: impl Fn(&str) -> Result<bool, UpdateError>,
+    cancellation: &CancellationToken,
+) -> Result<Option<Release>, UpdateError> {
+    let latest = feed.latest(&newer, cancellation)?;
+    if !nightlies {
+        return Ok(latest);
+    }
+    let nightly = match (feed.nightly(cancellation), &latest) {
+        (Ok(nightly), _) => nightly,
+        // It must not keep anybody from the release that was found.
+        (Err(error), Some(_)) if !matches!(error, UpdateError::Cancelled) => {
+            tracing::warn!(%error, "could not read the name of the newest nightly");
+            None
+        }
+        (Err(error), _) => return Err(error),
+    };
+    let Some(nightly) = nightly else {
+        return Ok(latest);
+    };
+    let later = match &latest {
+        Some(latest) => stable_version(&nightly)? > stable_version(&latest.version)?,
+        None => true,
+    };
+    if !later || !newer(&nightly)? {
+        return Ok(latest);
+    }
+    match (feed.release(&nightly, cancellation), latest) {
+        (Ok(release), _) => Ok(Some(release)),
+        (Err(error), Some(latest)) if !matches!(error, UpdateError::Cancelled) => {
+            tracing::warn!(%error, nightly, "the newest nightly is unusable");
+            Ok(Some(latest))
+        }
+        (Err(error), _) => Err(error),
+    }
 }
 
 /// Whether the published `release` is an upgrade from the `installed`

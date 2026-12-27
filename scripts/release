@@ -39,11 +39,12 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    tests passed and whose files for Linux and Apple Silicon
                    are complete, or SHA, and shows how far it is behind main;
                    tags it, for GitHub Actions to sign those files; publishes
-                   them as a nightly, which only those who name its version
-                   get; has a fresh Linux and a fresh Mac machine update to
-                   it from GitHub; then starts the next version on main. If
-                   a machine cannot update, it gives the version up instead.
-                   Nobody is offered a nightly until you offer it.
+                   them as a nightly; has a fresh Linux and a fresh Mac
+                   machine update to it from GitHub; offers it to those who
+                   chose Get nightly versions in their settings; then starts
+                   the next version on main. If a machine cannot update, it
+                   gives the version up instead, and nobody is offered it.
+                   Everybody else gets a nightly only once you offer it.
                    Run again after an interruption, it goes on from there.
                    --dry-run only shows what it would release. --yes skips
                    typing the version. FILE holds what the canaries of the
@@ -64,9 +65,15 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
   nightly VERSION [--yes]
                    Make VERSION, the newest release everybody was offered, a
                    nightly again: they are offered the one before it instead,
-                   and computers that have VERSION keep it. You can offer it
+                   those who get nightlies are still offered it, and
+                   computers that have VERSION keep it. You can offer it
                    again later. For a release that must not come back, see
                    docs/releasing.md#taking-a-release-back.
+  withhold VERSION
+                   Stop offering the nightly VERSION to those who get
+                   nightlies, until the next one: they are offered what
+                   everybody is. Computers that have VERSION keep it, and
+                   ship doesn't offer it again. nightly VERSION does.
   abandon VERSION --reason TEXT [--yes]
                    Give up VERSION, which main still declares, tagged but
                    never offered to everybody:
@@ -146,8 +153,9 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    release workflow. It leaves
                    the signed release as a draft. Run again after rehearse
                    VERSION --from-draft passes on HOST to publish the draft
-                   as a nightly, which only those who name the version
-                   get. --yes skips typing the version
+                   as a nightly, which nobody is offered until ship has
+                   had the canaries update to it. --yes skips typing the
+                   version
                    (docs/releasing.md#signing-in-github-actions).
   publish VERSION  Verify the signed bundle, then push its tag and publish it
                    on GitHub as a nightly, after you confirm by typing the
@@ -1754,9 +1762,9 @@ print_canary_steps() {
     digest=$(published_metadata) || exit 1
     from=$(canary_source) || exit 1
     cat <<EOF
-$TAG is a nightly on GitHub. Only those who name its version get it.
+$TAG is a nightly on GitHub. Only those who name its version get it yet.
 If main still declares $VERSION, this has a fresh Linux and a fresh Mac machine
-update to it, and then starts the next version:
+update to it, offers it to those who get nightlies, and starts the next version:
   scripts/release ship
 
 Or update fw16 and a Mac from $from to it by naming it (docs/releasing.md#canaries), and on
@@ -1772,7 +1780,7 @@ happened, with "passed" or "failed" for each you did, in a file:
   ]
 }
 
-Then have main go on with the next version:
+Then have it offered to those who get nightlies, and main go on with the next version:
   scripts/release ship --canaries FILE
 
 EOF
@@ -1782,7 +1790,8 @@ EOF
 # How a nightly gets to everybody.
 print_offer_steps() {
     cat <<EOF
-Use it on a computer of your own:
+Use it on a computer of your own, which is offered it with Get nightly versions
+on in Settings, under About, or by name:
   cagents daemon upgrade --version $VERSION
 Once everybody should have it:
   scripts/release offer $VERSION
@@ -1872,7 +1881,16 @@ make_nightly() {
         none) fail "$TAG is not published" ;;
         'taken back') fail "$TAG was taken back, which is for good; release the next version" ;;
         older) fail "everybody was offered a newer release than $TAG, and only the newest can become a nightly again" ;;
-        nightly) printf '%s is a nightly already.\n' "$TAG" ;;
+        nightly)
+            printf '%s is a nightly already.\n' "$TAG"
+            read_nightly || fail "cannot tell whether $TAG was withheld; run the same command again"
+            # One that was never offered to them can have failed its canaries.
+            if [[ $WITHHELD == "$VERSION" ]]; then
+                offer_nightly again || fail "$TAG may not be offered to those who get nightlies yet; run the same command again"
+            elif [[ $NAMED != "$VERSION" ]]; then
+                printf 'Those who get nightlies are offered %s, not %s.\n' "${NAMED:-what everybody is}" "$VERSION"
+            fi
+            ;;
         newest)
             read -r previous id < <(jq -r 'map(select(.nightly | not))[-2] // empty | "\(.tag) \(.id)"' <<< "$releases") || :
             [[ -n $previous ]] || fail "there is no release before $TAG to offer instead"
@@ -1885,9 +1903,11 @@ make_nightly() {
                 read -r -p "Type $VERSION to make it a nightly: " answer || :
                 [[ $answer == "$VERSION" ]] || fail 'nothing changed'
             fi
+            # First, so that those who get nightlies are offered it throughout.
+            offer_nightly again || fail "cannot offer $TAG to those who get nightlies; run the same command again"
             gh api --hostname github.com --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -f make_latest=true >/dev/null \
                 || fail "cannot make $previous the latest release; run the same command again"
-            SHIP_DIR=$(mktemp -d "${TMPDIR:-/var/tmp}/cagents-nightly.XXXXXX")
+            scratch_directory
             jq -r --arg tag "$TAG" --arg marker "$OFFERED_MARKER" '.[] | select(.tag == $tag).body
                 | split("\n") | map(select(rtrimstr("\r") != $marker)) | join("\n")' <<< "$releases" > "$SHIP_DIR/body"
             id=$(jq -r --arg tag "$TAG" '.[] | select(.tag == $tag).id' <<< "$releases")
@@ -1987,7 +2007,11 @@ draft_not_ready() {
 # body takes its summary from the same place. Main without the file has no
 # summaries, whatever this checkout holds. The file goes when release exits.
 SUMMARIES_FILE=
+# Where a command keeps what it reads and writes on the way.
 SHIP_DIR=
+scratch_directory() {
+    [[ -n $SHIP_DIR ]] || SHIP_DIR=$(mktemp -d "${TMPDIR:-/var/tmp}/cagents-ship.XXXXXX") || fail 'cannot make a temporary directory'
+}
 remove_scratch() {
     [[ -z $SUMMARIES_FILE ]] || rm -f -- "$SUMMARIES_FILE"
     [[ -z $SHIP_DIR ]] || rm -rf -- "$SHIP_DIR"
@@ -2020,7 +2044,7 @@ abandon() {
     if [[ $state == prerelease ]]; then
         read_origin
         [[ $(version_at "$MAIN") == "$VERSION" || $(repository_git show "$MAIN:scripts/release-metadata") == *"\"$TAG\","* ]] \
-            || fail "main has gone on from $TAG, and nobody is offered it unless you do that, so there is nothing to give up"
+            || fail "main has gone on from $TAG, and so there is nothing to give up; to stop offering it to those who get nightlies: scripts/release withhold $VERSION"
     fi
     if [[ $YES == false ]]; then
         printf 'Giving %s up uses its number: nobody is ever offered it, and main takes the next version.
@@ -2028,8 +2052,12 @@ abandon() {
         read -r -p "Type $VERSION to give it up: " answer || :
         [[ $answer == "$VERSION" ]] || fail 'not given up'
     fi
-    ABANDON_REASON=$REASON
+    trap remove_scratch EXIT
+    trap 'exit 1' HUP INT TERM
     AGAIN='the same command'
+    [[ $state != prerelease ]] || withhold_nightly \
+        || fail "cannot stop offering $TAG to those who get nightlies; run $AGAIN again"
+    ABANDON_REASON=$REASON
     start_next_version
 }
 
@@ -2048,7 +2076,7 @@ source "$ROOT_DIR/scripts/release-github-tags.sh"
 # bump only edits this checkout's manifests and feed only reads a signed
 # bundle; every other command acts on the release with this checkout's tooling.
 case $COMMAND in
-    cut|build|prepare-macos|rehearse|publish|offer|nightly|abandon) require_current_tooling ;;
+    cut|build|prepare-macos|rehearse|publish|offer|nightly|withhold|abandon) require_current_tooling ;;
     ship) prepare_ship ;;
 esac
 
@@ -2094,5 +2122,6 @@ case $COMMAND in
         ;;
     offer) offer_release ;;
     nightly) make_nightly ;;
+    withhold) withhold ;;
     *) fail "unknown command: $COMMAND (see --help)" ;;
 esac

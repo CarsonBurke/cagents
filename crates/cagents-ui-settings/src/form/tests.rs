@@ -404,6 +404,7 @@ fn invalid_inputs_for(field: SettingsField) -> Vec<String> {
         | SettingsField::SendProblemsBack
         | SettingsField::TrustProjectsInChats
         | SettingsField::CheckForUpdates
+        | SettingsField::EarlyUpdates
         | SettingsField::Confirm(_)
         | SettingsField::UseProvider(_)
         | SettingsField::Experiment(_)
@@ -624,6 +625,7 @@ fn every_settings_field_refusal_is_plain_language_without_toml_keys() {
         SettingsField::SendProblemsBack,
         SettingsField::TrustProjectsInChats,
         SettingsField::CheckForUpdates,
+        SettingsField::EarlyUpdates,
         SettingsField::EditorSyntaxTheme,
         SettingsField::FocusFollowsMouse,
         SettingsField::LinkOpenGesture,

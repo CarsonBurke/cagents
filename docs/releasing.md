@@ -10,8 +10,8 @@
 - [Local package builds](#local-package-builds)
 
 GitHub Actions builds and signs eligible releases. Each one comes out as a
-[nightly](#nightlies), and everybody is offered it only when a person who has
-used it decides so. Releases that need the recovery key are built and signed on
+[nightly](#nightlies), which only those who chose to get nightlies are offered.
+Everybody else is offered it when a person who has used it decides so. Releases that need the recovery key are built and signed on
 the local release path.
 
 ## Building a release
@@ -496,11 +496,10 @@ Apple Silicon and updates GitHub Actions has built and checked. It says how many
 commits that is behind main and which it leaves out, shows what people will
 read, and asks for the version once. Then it tags the commit, waits while the
 [Release workflow](#signing-in-github-actions) signs those files and leaves a
-draft, and publishes the draft as a [nightly](#nightlies), which nobody is
-offered. The [canaries](#canaries), a fresh Linux and a fresh Mac machine, start
+draft, and publishes the draft as a [nightly](#nightlies). The [canaries](#canaries), a fresh Linux and a fresh Mac machine, start
 with the tag: they set the release before to work meanwhile, and update to this
-one from GitHub once it is published. When both did, it starts the next version
-on main. Each step says how long it took.
+one from GitHub once it is published. When both did, it offers the nightly to
+those who get nightlies and starts the next version on main. Each step says how long it took.
 
 - `--dry-run` shows what it would release and changes nothing. `--commit SHA`
   names the commit, and `--yes` asks nothing.
@@ -708,10 +707,10 @@ fetches main's by itself, and pushing a tag any other way skips these checks.
    offered to everybody; `cut --macos-host MAC` adds it.
 
    The release is a [nightly](#nightlies) then, and `latest` stays where it was:
-   only those who name its version get it. Its number is used up. If it fails, fix
+   only those who name its version get it yet. Its number is used up. If it fails, fix
    the cause and run it again: it skips a release already published. Then
-   `mise run release -- ship` has the [canaries](#canaries) update to it and
-   starts the next version on main. To run them by hand instead, follow what
+   `mise run release -- ship` has the [canaries](#canaries) update to it, offers
+   it to those who get nightlies and starts the next version on main. To run them by hand instead, follow what
    `publish` printed and give `ship` the file with `--canaries FILE`.
 4. `mise run release -- offer VERSION` offers it to everybody, whenever you
    decide that. It asks you to type the version (`--yes` skips that) and reads
@@ -762,15 +761,27 @@ installed on the host.
 
 ### Nightlies
 
-A nightly is a release that nobody is offered: a GitHub prerelease, titled
-"(nightly)". GitHub's `latest`, the installers, the website and every installed
-cagents stay with the last stable release. That the canaries updated to a nightly
-says that its update works, not that its changes are any good, so use it first on
-a computer of your own:
+A nightly is a release that only those who chose so are offered: a GitHub
+prerelease, titled "(nightly)". GitHub's `latest`, the installers, the website and
+every other installed cagents stay with the last stable release. That the canaries
+updated to a nightly says that its update works, not that its changes are any good,
+so use it first on a computer of your own. Turn on **Get nightly versions** there,
+under **Settings → About**, and it is offered each nightly as it would be a stable
+release. That setting is not in 0.2.21 and older. They, and any computer that should
+get just one nightly, take it by name:
 
 ```bash
 cagents daemon upgrade --version VERSION
 ```
+
+`ship` offers a nightly once its canaries passed. It names it in
+`cagents-nightly.json`, the one file of the release `nightly`, a prerelease that is
+never the latest and holds no version of cagents. `ship` makes that release the first
+time. Never delete it, and leave GitHub's immutable releases off, or the file could
+not be replaced. The file is not signed, as GitHub's `latest` isn't either: whoever
+can write to the repository's releases can choose which signed release is offered,
+but nobody can make a computer run one that no release key signed. While the file
+is missing or can't be read, computers are offered what everybody is.
 
 Each nightly has its own version number, and need not ever be offered to anybody.
 When one has proved itself, offer it to everybody:
@@ -785,7 +796,15 @@ stable release before it. If it is the first of a
 [trust generation](#trust-generations), the nightlies already out after it can't
 be offered any more, but later ones can.
 
-A nightly you don't want to offer needs nothing done about it.
+A nightly you don't want to offer to everybody needs nothing done about it. If it
+turns out to be bad, stop offering it to those who get nightlies too:
+
+```bash
+mise run release -- withhold VERSION
+```
+
+They are offered the stable release until the next nightly. Computers that have
+VERSION keep it. `ship` doesn't offer it to them again; `nightly VERSION` does.
 
 If a stable release turns out to need more time, make it a nightly again:
 
@@ -793,7 +812,8 @@ If a stable release turns out to need more time, make it a nightly again:
 mise run release -- nightly VERSION
 ```
 
-Everybody is offered the stable release before it instead. Computers that have
+Everybody is offered the stable release before it instead, except those who get
+nightlies, who are still offered this one. Computers that have
 VERSION keep it and are offered the next stable release that is newer. This works
 for the newest stable release only, from 0.2.20 on, so for two, do the newer one
 first. You can offer it again later. A release that does harm is [taken
@@ -809,8 +829,8 @@ with `canaries.json`. By hand, after `publish`, on each of the two:
 
 1. Update an installed copy of the release everybody is offered now to it by
    naming it:
-   `cagents daemon upgrade --version VERSION`. Nothing offers a nightly by
-   itself.
+   `cagents daemon upgrade --version VERSION`. Nobody is offered it before the
+   canaries passed.
 2. Update it from there to a made-up next release, which shows that a computer
    can leave the release again: one whose own updater is broken can't be repaired
    from afar. This way on can be shown for the same commit before it is released
@@ -863,21 +883,23 @@ This is for a release that does harm, and it is final. One that only needs more
 time becomes a [nightly](#nightlies) again instead.
 
 1. Make the last good release that leads nobody to the withdrawn one the latest
-   again, so that nobody is offered it any more:
+   again, so that only those who get nightlies can still be offered it:
    `gh release edit vPREVIOUS -R CarsonBurke/cagents --latest`
 
    Usually that is the one before it. But if builds of an older
    [trust generation](#trust-generations) are led to the withdrawn release, the
    good ones since then lead there too: then go back to the last good release of
    an older generation. Newer builds are then offered nothing.
-2. Then make the withdrawn one a prerelease, or later releases could still lead
+2. Those who get nightlies can still be offered it, so stop that too:
+   `mise run release -- withhold VERSION`
+3. Then make the withdrawn one a prerelease, or later releases could still lead
    builds of an older trust generation to it:
    `gh release edit vVERSION -R CarsonBurke/cagents --prerelease`
-3. Build the website again, which links to the latest release it finds and
-   notices neither step:
+4. Build the website again, which links to the latest release it finds and
+   notices none of these steps:
    `gh workflow run pages.yml -R CarsonBurke/cagents --ref main`
-4. From 0.2.20 on, publish an [update status](#the-update-status) that names it,
-   so that computers that try versions early let go of it too.
+5. From 0.2.20 on, publish an [update status](#the-update-status) that names it,
+   so that computers that have prepared it, or get nightlies, let go of it too.
 
 Change nothing else about it, and never delete it: the computers that took it
 update from it, as after failed canaries. Its description says that it was
@@ -1272,8 +1294,7 @@ Published builds ignore that variable.
 
 ### The update status
 
-From 0.2.20 on, installed builds also ask which versions were taken back, and
-which one is offered early to those who set `early_updates = true`. They read it
+From 0.2.20 on, installed builds also ask which versions were taken back. They read it
 from one address that never moves: the asset `cagents-update-status.json` of the
 release `update-status`, a prerelease that is never the latest and holds no
 version of cagents. It is signed for the namespace `cagents-status`, by a release
@@ -1283,8 +1304,8 @@ Only GitHub's latest release decides what everybody is offered, and installers
 and builds before 0.2.20 know nothing else. So a version is [taken
 back](#taking-a-release-back) there first, and only then does a status name it:
 `scripts/release-status` refuses to while GitHub's latest release still offers
-it on every platform. The status then takes it also from computers that try
-versions early, and says why. Taken back on one platform only, it stays GitHub's
+it on every platform. The status then takes it also from computers that get
+[nightlies](#nightlies), and says why. Taken back on one platform only, it stays GitHub's
 latest release, and the installer and builds before 0.2.20 still get it there;
 `make` says so.
 
@@ -1311,7 +1332,7 @@ the published status may be newer than the one you started from.
 | `--withdraw V --reason TEXT` | V is taken back, on every platform unless `--target PLATFORM` after it names some. Can be given several times |
 | `--go-back` | after `--withdraw`: computers that run V should leave it (0.2.20 doesn't act on this yet). Only a release key can say this |
 | `--restore V` | V is no longer taken back |
-| `--candidate V` | V, published but newer than the latest release, is offered early; `none` ends that |
+| `--candidate V` | V, published but newer than the latest release, is offered to 0.2.20 and 0.2.21 with `early_updates = true`; `none` ends that. Later builds don't read it: they are offered [nightlies](#nightlies) |
 | `--latest V` | a note of the latest release, which no build acts on; `none` drops it |
 | `--new-turn` | begins a new turn, see below |
 
@@ -1323,7 +1344,7 @@ status has to name it, and it can't be a candidate again, unless
 `release nightly` made it a [nightly](#nightlies).
 
 Once everybody is offered a candidate, publish a status without it. Until then,
-computers with `early_updates` would keep to it even if it is taken off `latest`
+those computers would keep to it even if it is taken off `latest`
 again. `make` without any option leaves it out by itself.
 
 #### Turns
@@ -1426,7 +1447,7 @@ use `--new-turn` for this: it would end the new key's turn before its first use.
 can also write to the repository's releases. They can take versions back,
 including ones that don't exist yet, with a reason that installed builds show.
 They can stop saying that a version was taken back, and offer any release that is
-signed and published to computers with `early_updates`. They can use up the
+signed and published to 0.2.20 and 0.2.21 with `early_updates`. They can use up the
 numbers of the turn. They can't make anybody run what no release key signed, ask
 computers to go back, or begin a turn. To end it:
 

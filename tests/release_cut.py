@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import select
 from pathlib import Path
 import shutil
@@ -95,6 +96,33 @@ if [[ -s $early && ( $2 != list || $* != *release-canary.yml* ) ]]; then
     sed -i 1d "$early"
     [[ $answer != HTTP* ]] || { echo "$answer" >&2; exit 1; }
     printf '%s\n' "$answer"
+    exit 0
+fi
+# The release that names the nightly on offer, whose file is nightly/ here.
+if [[ $1 == release && $3 == nightly && $2 != list ]]; then
+    named=$FIXTURE/nightly/cagents-nightly.json
+    # gh deletes the file it replaces before it uploads the new one.
+    [[ $2 != upload || ! -e $FIXTURE/nightly-fails-upload ]] || rm -f "$named"
+    [[ ! -e $FIXTURE/nightly-fails-$2 ]] || { echo "HTTP 502: Bad Gateway" >&2; exit 1; }
+    [[ $2 == create || -d $FIXTURE/nightly ]] || { echo "release not found" >&2; exit 1; }
+    case $2 in
+        view)
+            # A broken upload leaves a file that is listed, but is not there.
+            jq -n --arg state "$([[ -e $FIXTURE/nightly-broken ]] && echo starter || echo uploaded)" \
+                --argjson there "$([[ -e $named ]] && echo true || echo false)" \
+                '{assets: [if $there then {name: "cagents-nightly.json", state: $state} else empty end]}' | jq -r "${@: -1}" ;;
+        create)
+            [[ ! -d $FIXTURE/nightly && " $* " == *" --prerelease --latest=false "* ]] || exit 1
+            mkdir "$FIXTURE/nightly" ;;
+        upload)
+            [[ ${4##*/} == cagents-nightly.json && ( ! -e $named || " $* " == *" --clobber "* ) ]] || exit 1
+            cp "$4" "$named"; rm -f "$FIXTURE/nightly-broken" ;;
+        download)
+            [[ " $* " == *" -p cagents-nightly.json -O - "* ]] || exit 1
+            [[ -e $named && ! -e $FIXTURE/nightly-broken ]] || { echo "HTTP 404: Not Found" >&2; exit 1; }
+            cat "$named" ;;
+        *) exit 99 ;;
+    esac
     exit 0
 fi
 case "$1 $2" in
@@ -1550,7 +1578,7 @@ exec /usr/bin/git "$@"
         self.commit("chore(release): start 0.2.5 after v0.2.4")
         self.git("push", "-q", "origin", "main")
         refused = self.release("abandon", "0.2.4", "--reason", "It is no good.")
-        self.assertIn("there is nothing to give up", refused.stderr)
+        self.assertIn("there is nothing to give up; to stop offering it to those who get nightlies: scripts/release withhold 0.2.4", refused.stderr)
         self.assertNotIn("Type 0.2.4", refused.stdout)
 
     def test_canaries_update_from_the_newest_offered_release_even_if_an_older_one_is_the_latest(self):
@@ -1579,6 +1607,129 @@ exec /usr/bin/git "$@"
              "prerelease": kind != "offered", "latest": version == latest, "body": "Notes" + (marker if kind != "nightly" else "")}
             for number, (version, kind) in enumerate(releases, 1)]))
 
+    def named_nightly(self):
+        """The version those who get nightlies are offered."""
+        named = self.root / "nightly/cagents-nightly.json"
+        return json.loads(named.read_text())["version"] if named.exists() else None
+
+    def name_nightly(self, version):
+        (self.root / "nightly").mkdir(exist_ok=True)
+        (self.root / "nightly/cagents-nightly.json").write_text(json.dumps({"version": version}))
+
+    def test_ship_offers_a_nightly_to_those_who_get_them_once_its_canaries_passed(self):
+        _, digest = self.shippable()
+        self.canaries(digest, 501)
+        (self.root / "nightly-fails-upload").touch()
+        failed = self.release("ship", "--yes")
+        self.assertIn("v0.2.4 may not be offered to those who get nightlies yet; run scripts/release ship again", failed.stderr)
+        self.assertIsNone(self.named_nightly())
+        self.assertFalse(any(line.startswith("pr create") for line in self.log("gh.log")))
+        # It goes on from there, with the release that names it made already.
+        (self.root / "nightly-fails-upload").unlink()
+        result = self.release("ship", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Those who get nightlies are offered v0.2.4.\n", result.stdout)
+        self.assertEqual(self.named_nightly(), "0.2.4")
+        asked = self.log("gh.log")
+        self.assertEqual(sum(line.startswith("release create nightly") for line in asked), 1)
+        self.assertLess(max(idx for idx, line in enumerate(asked) if line.startswith("release upload nightly")),
+                        next(idx for idx, line in enumerate(asked) if line.startswith("pr create")))
+
+    def test_ship_names_the_nightly_where_the_app_looks_for_it(self):
+        ship = (ROOT / "scripts/release-ship.sh").read_text()
+        tag, name = (re.search(rf"^NIGHTLY_{part}=(.+)$", ship, re.MULTILINE)[1] for part in ("RELEASE", "FILE"))
+        for feed in ("crates/cagents-stage/src/feed.rs", "src/update/feed.rs"):
+            self.assertIn(f'"download/{tag}/{name}"', (ROOT / feed).read_text())
+
+    def test_ship_never_goes_back_to_an_older_nightly(self):
+        _, digest = self.shippable()
+        self.name_nightly("0.2.10")
+        self.canaries(digest, 501)
+        result = self.release("ship", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("are offered v0.2.10 already", result.stdout)
+        self.assertEqual(self.named_nightly(), "0.2.10")
+
+    def test_failed_canaries_leave_the_nightly_before_on_offer(self):
+        _, digest = self.shippable()
+        self.name_nightly("0.2.3")
+        self.canaries(digest, 501, linux="failed")
+        self.assertIn("a canary could not update to it", self.release("ship", "--yes").stderr)
+        self.assertEqual(self.named_nightly(), "0.2.3")
+
+    def test_a_withheld_nightly_gives_way_to_what_everybody_is_offered(self):
+        self.prereleased()
+        self.name_nightly("0.2.4")
+        (self.root / "nightly-fails-download").touch()
+        self.assertIn("v0.2.4 may still be offered", self.release("withhold", "0.2.4").stderr)
+        (self.root / "nightly-fails-download").unlink()
+        self.assertEqual(self.named_nightly(), "0.2.4")
+        result = self.release("withhold", "0.2.4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("are not offered v0.2.4", result.stdout)
+        self.assertEqual(self.named_nightly(), "0.2.3")
+        # Again it changes nothing, but it goes on where a replacement was cut off.
+        uploads = lambda: sum(line.startswith("release upload nightly") for line in self.log("gh.log"))
+        self.assertEqual((self.release("withhold", "0.2.4").returncode, uploads()), (0, 1))
+        (self.root / "nightly-broken").touch()
+        self.assertEqual((self.release("withhold", "0.2.4").returncode, uploads()), (0, 2))
+        self.assertEqual(json.loads((self.root / "nightly/cagents-nightly.json").read_text()),
+                         {"version": "0.2.3", "withheld": "0.2.4"})
+        # An older one that is withheld later leaves the newer one withheld.
+        self.assertEqual(self.release("withhold", "0.2.4").returncode, 0)
+        (self.root / "nightly/cagents-nightly.json").write_text('{"version": "0.2.3", "withheld": "0.2.6"}')
+        self.assertEqual(self.release("withhold", "0.2.4").returncode, 0)
+        self.assertEqual(json.loads((self.root / "nightly/cagents-nightly.json").read_text()),
+                         {"version": "0.2.3", "withheld": "0.2.6"})
+        # A newer one is none of its business.
+        self.name_nightly("0.2.5")
+        self.assertEqual(self.release("withhold", "0.2.4").returncode, 0)
+        self.assertEqual(self.named_nightly(), "0.2.5")
+
+    def test_ship_does_not_offer_a_withheld_nightly_again_but_nightly_does(self):
+        _, digest = self.shippable()
+        self.canaries(digest, 501)
+        # Withheld on another computer while this one waits for the canaries.
+        self.name_nightly("0.2.3")
+        (self.root / "nightly/cagents-nightly.json").write_text('{"version": "0.2.3", "withheld": "0.2.4"}')
+        result = self.release("ship", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("as it was withheld", result.stdout)
+        self.assertNotIn("scripts/release offer", result.stdout)
+        self.assertEqual(self.named_nightly(), "0.2.3")
+        self.github_releases(("0.2.30", "nightly"), ("0.2.29", "offered"), latest="0.2.29")
+        self.assertEqual(self.release("nightly", "0.2.30").returncode, 0)
+        self.assertEqual(self.named_nightly(), "0.2.3")
+        self.assertEqual(self.release("withhold", "0.2.30").returncode, 0)
+        result = self.release("nightly", "0.2.30")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads((self.root / "nightly/cagents-nightly.json").read_text()), {"version": "0.2.30"})
+
+    def test_ship_offers_nobody_a_release_that_was_taken_back(self):
+        _, digest = self.shippable()
+        self.canaries(digest, 501)
+        (self.root / "release-body").write_text("Notes\n<!-- offered to everybody -->\n")
+        result = self.release("ship", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("v0.2.4 was taken back, so nobody is offered it", result.stdout)
+        self.assertNotIn("scripts/release offer", result.stdout)
+        self.assertIsNone(self.named_nightly())
+
+    def test_a_version_given_up_is_not_offered_to_those_who_get_nightlies(self):
+        self.prereleased()
+        self.name_nightly("0.2.4")
+        result = self.release("abandon", "0.2.4", "--reason", "It hangs.", "--yes")
+        self.assertIn("are not offered v0.2.4", result.stdout)
+        self.assertEqual(self.named_nightly(), "0.2.3")
+
+    def test_what_everybody_is_offered_is_not_withheld(self):
+        self.prereleased()
+        self.state("published")
+        (self.root / "published").write_text("v0.2.4\n")
+        self.name_nightly("0.2.4")
+        self.assertIn("everybody is offered v0.2.4", self.release("withhold", "0.2.4").stderr)
+        self.assertEqual(self.named_nightly(), "0.2.4")
+
     def github_release(self, version):
         releases = json.loads((self.root / "releases.json").read_text())
         return next(release for release in releases if release["tag_name"] == f"v{version}")
@@ -1604,6 +1755,7 @@ exec /usr/bin/git "$@"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Everybody is offered v0.2.29 again instead of v0.2.30", result.stdout)
         self.assertTrue(self.github_release("0.2.29")["latest"])
+        self.assertEqual(self.named_nightly(), "0.2.30")
         nightly = self.github_release("0.2.30")
         self.assertEqual((nightly["prerelease"], nightly["latest"], nightly["name"], nightly["body"].strip()),
                          (True, False, "cagents and ceditor v0.2.30 (nightly)", "Notes"))
