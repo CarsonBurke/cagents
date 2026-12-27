@@ -188,6 +188,7 @@ case "$1 $2" in
         # releases themselves, which PATCH changes as GitHub does.
         case $4 in
             --paginate)
+                [[ ! -e $FIXTURE/releases-fail ]] || { echo 'gh: HTTP 502' >&2; exit 1; }
                 cat "$FIXTURE/releases.json" 2>/dev/null \
                     || jq -n --arg tag "$(cat "$FIXTURE/published" 2>/dev/null || echo v0.2.3)" \
                         '[{id: 1, tag_name: $tag, draft: false, prerelease: false}]'
@@ -674,6 +675,114 @@ class ReleaseCut(unittest.TestCase):
         printed = result.stdout.split(". Its notes:\n\n", 1)[1]
         self.assertTrue(printed.startswith("".join(f"  {line}\n" for line in notes.splitlines())),
                         printed)
+
+    def after_a_nightly(self):
+        """Main at 0.2.5 after the nightly v0.2.4, with a summary of each, and
+        a bundle of its tip. Everybody is offered v0.2.3."""
+        self.git("tag", "-a", "v0.2.4", "-m", "v0.2.4", self.feature)
+        self.set_version("0.2.5")
+        (self.repo / "website").mkdir()
+        (self.repo / "website/releases.json").write_text(json.dumps([
+            {"tag": "v0.2.5", "date": "2026-01-03", "headline": "Search chats.", "new": ["Search a chat."]},
+            {"tag": "v0.2.4", "date": "2026-01-02", "headline": "Share chats.", "new": ["Share a chat."]}]))
+        workflow = self.repo / ".github/workflows/release.yml"
+        workflow.parent.mkdir(parents=True)
+        shutil.copy2(ROOT / ".github/workflows/release.yml", workflow)
+        tip = self.commit("feat(chat): search")
+        self.git("push", "-q", "origin", "main", "v0.2.4")
+        self.bundle(tip, version="0.2.5")
+        self.github_releases(("0.2.4", "nightly"), ("0.2.3", "offered"), latest="0.2.3")
+        return tip
+
+    def tag_message(self, tag):
+        return self.git("for-each-ref", "--format=%(contents)", f"refs/tags/{tag}").strip()
+
+    def test_the_notes_start_at_the_newest_release_everybody_is_offered(self):
+        tip = self.after_a_nightly()
+        def cut(*args):
+            result = self.release("cut", *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads((self.root / "bundles/0.2.5/release-metadata.json").read_text())["notes"]
+
+        def written_again():
+            # As the release workflow writes them, from the tag alone.
+            return subprocess.run([str(ROOT / "scripts/release-metadata"), "notes", "--repository", str(self.repo),
+                                   "--version", "0.2.5", "--to", tip], check=True, capture_output=True, text=True).stdout
+
+        notes = cut()
+        for text in ("Search chats", "## From v0.2.4\n\nShare chats", "- Search\n", "- Something people asked for\n",
+                     "- Something that broke\n"):
+            self.assertIn(text, notes)
+        self.assertEqual(self.tag_message("v0.2.5"), "v0.2.5\n\nNotes-since: v0.2.3")
+        self.assertEqual(written_again(), notes)
+        # Offered to everybody before the version is cut again, v0.2.4 is the start.
+        self.github_releases(("0.2.4", "offered"), ("0.2.3", "offered"), latest="0.2.4")
+        self.assertEqual(written_again(), notes)
+        newer = cut()
+        self.assertEqual(self.tag_message("v0.2.5"), "v0.2.5\n\nNotes-since: v0.2.4")
+        self.assertNotIn("Share chats", newer)
+        self.assertNotIn("Something people asked for", newer)
+        self.assertEqual(written_again(), newer)
+        # On origin the tag says so for good, whatever becomes of v0.2.4.
+        self.git("push", "-q", "origin", "v0.2.5")
+        self.github_releases(("0.2.4", "taken back"), ("0.2.3", "offered"), latest="0.2.3")
+        self.assertEqual(cut("--commit", tip), newer)
+        self.assertEqual(self.tag_message("v0.2.5"), "v0.2.5\n\nNotes-since: v0.2.4")
+
+    def test_the_notes_pass_over_a_release_that_was_taken_back(self):
+        self.after_a_nightly()
+        self.github_releases(("0.2.4", "taken back"), ("0.2.3", "offered"), latest="0.2.3")
+        result = self.release("cut", "--actions")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.tag_message("v0.2.5"), "v0.2.5\n\nNotes-since: v0.2.3")
+        self.assertIn("  ## From v0.2.4\n", result.stdout)
+
+    def test_the_first_release_has_notes_from_the_beginning(self):
+        self.after_a_nightly()
+        self.github_releases(("0.2.4", "nightly"), latest=None)
+        self.assertEqual(self.release("cut", "--actions").returncode, 0)
+        self.assertEqual(self.tag_message("v0.2.5"), "v0.2.5\n\nNotes-since: none")
+
+    def test_nothing_is_tagged_while_github_cannot_say_what_everybody_is_offered(self):
+        self.after_a_nightly()
+        (self.root / "releases-fail").touch()
+        for options in ((), ("--actions",)):
+            with self.subTest(options=options):
+                result = self.release("cut", *options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("cannot read on GitHub which release everybody is offered, after which the notes of "
+                              "v0.2.5 start; run the same command again", result.stderr)
+                self.assertEqual(self.git("tag", "--list", "v0.2.5"), "")
+                self.assertFalse((self.root / "bundles/0.2.5").exists())
+
+    def test_a_tag_made_by_hand_says_where_its_notes_start_before_it_is_built(self):
+        tip = self.after_a_nightly()
+        self.git("tag", "-a", "v0.2.5", "-m", "v0.2.5", tip)
+        notes = self.root / "given.md"
+        notes.write_text("Given notes.\n")
+        # The stand-in host builds nothing; the tag is made before it is asked to.
+        self.release("build", "0.2.5", "--notes", str(notes))
+        self.assertEqual(self.tag_message("v0.2.5"), "v0.2.5\n\nNotes-since: v0.2.3")
+        self.assertEqual(self.git("rev-parse", "v0.2.5^{commit}"), tip)
+
+    def test_ship_shows_the_notes_since_the_newest_release_everybody_is_offered(self):
+        tip = self.after_a_nightly()
+        self.qualified({tip: True})
+        result = self.release("ship", "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Its notes start after v0.2.3, the newest release that everybody is offered.\n", result.stdout)
+        self.assertIn("Its notes, over the list of its 3 changes:\n\n  Search chats.\n", result.stdout)
+        self.assertIn("\n  ## From v0.2.4\n\n  Share chats.\n", result.stdout)
+        self.assertNotIn("has no summary of", result.stdout)
+        # What it lacks is its own summary, though a nightly's is there.
+        path = self.repo / "website/releases.json"
+        path.write_text(json.dumps(json.loads(path.read_text())[1:]))
+        tip = self.commit("Drop the summary")
+        self.git("push", "-q", "origin", "main")
+        self.qualified({tip: True})
+        result = self.release("ship", "--dry-run")
+        self.assertIn("\n  ## From v0.2.4\n\n  Share chats.\n", result.stdout)
+        self.assertIn("website/releases.json has no summary of v0.2.5 itself at that commit.", result.stdout)
 
     def test_a_bundle_changed_after_it_was_built_is_refused(self):
         dist = self.bundle(self.fix)

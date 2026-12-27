@@ -1261,6 +1261,27 @@ class PublisherSignatures(unittest.TestCase):
         self.assertEqual(published.count("[Release notes for v0.2.5 on the website]"), 1)
         self.assertIn("\n## Every change\n\n### Changed\n- Share chats (#1)\n\n\n## Install\n", published)
 
+    def test_the_body_leads_with_the_summaries_of_the_nightlies_its_notes_cover_too(self):
+        lead = ("Search chats\\.\n\n### New\n- Search a chat\\.\n\n"
+                "[Release notes for v0.2.5 on the website](https://cagents.carsonburke.com/releases/#v0.2.5)\n"
+                "\n## From v0.2.4\n\n{}\\.\n\n### New\n- Share a chat\\.\n")
+        changes = "\n## Every change\n\n### Changed\n- Search (#2)\n- Share chats (#1)\n"
+        self.notes = lead.format("Share chats") + changes
+        entries = [{"tag": f"v0.2.{patch}", "date": f"2026-11-2{patch}", "headline": headline, "new": [new]}
+                   for patch, headline, new in ((5, "Search chats.", "Search a chat."), (4, "Share chats.", "Share a chat."),
+                                                (3, "Older.", "Old."))]
+        self.publish_draft_predecessors()
+        release = self.desktop_bundle()
+        self.git("tag", "-f", "-a", "v0.2.5", "-m", "v0.2.5", "-m", "Notes-since: v0.2.3", "v0.2.5^{commit}")
+        self.summaries(*entries)
+        self.leave_draft("0.2.5", release)
+        self.assertIn("\n\n" + self.notes + "\n\n## Install\n", self.body("0.2.5"))
+        # Main's newer wording of a nightly's summary replaces the tagged one.
+        entries[1]["headline"] = "Share any chat."
+        result = self.promote_with(release, "--summaries", str(self.main_summaries(*entries)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("\n\n" + lead.format("Share any chat") + changes + "\n\n## Install\n", self.body("0.2.5"))
+
     def test_notes_with_a_summary_main_lacks_keep_it_in_the_body(self):
         self.notes = ("Share chats\\.\n\n"
                       "[Release notes for v0.2.5 on the website](https://cagents.carsonburke.com/releases/#v0.2.5)\n"

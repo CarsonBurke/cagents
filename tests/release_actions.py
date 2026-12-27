@@ -889,6 +889,30 @@ class ReleaseActions(unittest.TestCase):
                 self.assertEqual(result.returncode, 0 if accepted else 1, result.stderr)
                 self.assertEqual("predates the file lists" in result.stderr, not accepted)
 
+    def test_from_0_2_22_on_a_release_says_where_its_notes_start(self):
+        self.tag("0.2.21", "security", "actions")
+        self.published("v0.2.3", "v0.2.21")
+        (self.root / "leads").write_text("v0.2.21 release-metadata.json 0.2.21\n")
+        self.install_release_workflow()
+        older = self.tag("0.2.22", "security", "actions")
+        result = self.run_actions("require-desktop-source", older, "0.2.22")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{older} would start its notes at the tag before it", result.stderr)
+        self.assertEqual(self.run_actions("require-desktop-source", older, "0.2.21").returncode, 0)
+        script = self.repo / "scripts/release-metadata"
+        script.parent.mkdir(exist_ok=True)
+        shutil.copy2(ROOT / "scripts/release-metadata", script)
+        sha = self.release_commit("0.2.22", "security", "actions")
+        self.git("push", "-q", "origin", "main")
+        self.assertEqual(self.run_actions("require-desktop-source", sha, "0.2.22").returncode, 0)
+        for message, accepted in (("v0.2.22", False), ("Notes-since: main", False), ("Notes-since: v0.2.21", True),
+                                  ("Notes-since: none", True)):
+            with self.subTest(message):
+                self.git("tag", "-f", "-a", "v0.2.22", "-m", message)
+                result = self.run_actions("admit", "v0.2.22")
+                self.assertEqual(result.returncode, 0 if accepted else 1, result.stderr)
+                self.assertEqual("v0.2.22 doesn't say which release its notes start after" in result.stderr, not accepted)
+
     def test_every_published_release_of_the_generation_must_trust_the_actions_key(self):
         # 0.2.5 adds the Actions key partway through generation 2; builds of
         # 0.2.4 still cannot verify a release signed by it alone.
