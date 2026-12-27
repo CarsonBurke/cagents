@@ -618,19 +618,15 @@ fn attachment_source(attachment: &Attachment) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
-/// An image attachment as one chip: its thumbnail, or an image glyph until
-/// one is loaded, beside the reference it goes by and where it came from,
-/// each in its own place rather than written over the picture. `trailing`
-/// is the room kept at its end, as for the composer's ×.
-fn image_chip(
+/// An image's thumbnail as a square with sides of `size`, or an image glyph
+/// in its place until one is loaded.
+fn thumbnail_face(
     thumbnail: Option<&iced::widget::image::Handle>,
-    title: String,
-    source: Option<&str>,
-    trailing: f32,
+    size: f32,
 ) -> Element<'static, Message> {
-    let size = Length::Fixed(ATTACHMENT_THUMBNAIL);
+    let size = Length::Fixed(size);
     let radius = (design::RADIUS_S - ATTACHMENT_THUMBNAIL_INSET / 2.0).max(2.0);
-    let picture: Element<'static, Message> = match thumbnail {
+    match thumbnail {
         Some(handle) => iced::widget::image(handle.clone())
             .width(size)
             .height(size)
@@ -643,7 +639,20 @@ fn image_chip(
         ))
         .center(size)
         .into(),
-    };
+    }
+}
+
+/// An image attachment as one chip: its thumbnail, or an image glyph until
+/// one is loaded, beside the reference it goes by and where it came from,
+/// each in its own place rather than written over the picture. `trailing`
+/// is the room kept at its end, as for the composer's ×.
+fn image_chip(
+    thumbnail: Option<&iced::widget::image::Handle>,
+    title: String,
+    source: Option<&str>,
+    trailing: f32,
+) -> Element<'static, Message> {
+    let picture = thumbnail_face(thumbnail, ATTACHMENT_THUMBNAIL);
     let mut names: Vec<Element<'static, Message>> = vec![
         crate::ui_controls::FadeText::caption(title)
             .limit(ATTACHMENT_NAME_LIMIT)
@@ -2221,9 +2230,46 @@ fn queue_hover(text: &str) -> Cow<'_, str> {
     format!("{}…", start.trim_end()).into()
 }
 
+/// The size of a picture on a queue row, and how many one shows.
+const QUEUE_THUMBNAIL: f32 = 20.0;
+const QUEUE_ROW_PICTURES: usize = 3;
+
+/// The `attachments` a queue row shows as pictures ahead of its words.
+pub(super) fn queue_row_pictures(attachments: &[Attachment]) -> impl Iterator<Item = &Attachment> {
+    attachments
+        .iter()
+        .filter(|attachment| is_image_attachment(attachment))
+        .take(QUEUE_ROW_PICTURES)
+}
+
+/// What the other `attachments` are called, which a queue row counts at its
+/// end.
+fn queue_row_files(attachments: &[Attachment]) -> Vec<String> {
+    let pictures: Vec<&Attachment> = queue_row_pictures(attachments).collect();
+    attachments
+        .iter()
+        .filter(|attachment| !pictures.contains(attachment))
+        .map(attachment_title)
+        .collect()
+}
+
+/// `text` without the `[Image N]` references it opens with to `pictures`,
+/// which stand there themselves.
+fn after_pictures<'t>(text: &'t str, pictures: &[&Attachment]) -> &'t str {
+    let mut rest = text.trim_start();
+    while let Some(after) = pictures.iter().find_map(|picture| {
+        let token = picture.reference.as_ref()?.token();
+        rest.strip_prefix(token.as_str())
+    }) {
+        rest = after.trim_start();
+    }
+    rest
+}
+
 /// What a queue row shows beside its message, which depends on the rest of
 /// the queue.
 struct QueueRowEnds<'a> {
+    thumbnails: &'a thumbnails::Cache,
     /// Its place in the order the messages go, instead of its timing's glyph.
     place: Option<usize>,
     /// When it goes, where the row says so.
@@ -2277,7 +2323,14 @@ fn queue_sentence(status: &str) -> String {
 /// why it waits, and copying it is in the row's menu.
 fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Message> {
     let files = row.files();
-    let preview: Cow<'a, str> = row.title().into_owned().into();
+    let pictures: Vec<&Attachment> = queue_row_pictures(row.attachments).collect();
+    let title = row.title();
+    let preview: Cow<'a, str> = match after_pictures(&title, &pictures) {
+        // A message of images alone still names them.
+        "" => title.into_owned(),
+        words => words.to_owned(),
+    }
+    .into();
     let QueueRow {
         key: _,
         timing,
@@ -2361,8 +2414,9 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
     if !quotes.is_empty() {
         marks.push(counted(Icon::Diff, quotes.len(), quoted));
     }
-    if marks_files {
-        marks.push(counted(Icon::Attachment, attachments.len(), files));
+    let others = queue_row_files(attachments);
+    if marks_files && !others.is_empty() {
+        marks.push(counted(Icon::Attachment, others.len(), others.join(", ")));
     }
     let unconfirmed = matches!(
         timing,
@@ -2406,7 +2460,19 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
         selected: false,
     };
     let title = crate::interaction::tooltip(
-        crate::ui_controls::fade_text(preview).width(Length::Fill),
+        widget::row::with_children(
+            pictures
+                .iter()
+                .map(|picture| {
+                    thumbnail_face(ends.thumbnails.handle(&picture.path), QUEUE_THUMBNAIL)
+                })
+                .chain([crate::ui_controls::fade_text(preview)
+                    .width(Length::Fill)
+                    .into()])
+                .collect::<Vec<_>>(),
+        )
+        .spacing(step::GAP_XS)
+        .align_y(Alignment::Center),
         whole,
     );
     let mut end = crate::ui_controls::row_end(
