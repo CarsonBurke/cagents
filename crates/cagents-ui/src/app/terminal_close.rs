@@ -1146,7 +1146,10 @@ impl Cagents {
         let kept = self.keep_unsent_on_close(card);
         self.chat_discard(card);
         self.teardown_removed_card(card);
-        Arc::make_mut(&mut self.durable).card_scopes.remove(&card);
+        // A closed card is never reopened, so its filing and admission are spent.
+        let durable = Arc::make_mut(&mut self.durable);
+        durable.card_scopes.remove(&card);
+        durable.pending_chat_admissions.remove(&card);
         let operation_id = self.record_detached_close(card);
         if let Some(state) = self.card_state_mut(card) {
             state.existence = Existence::Closed {

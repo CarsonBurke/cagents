@@ -864,12 +864,6 @@ fn retired_cached_draft_stays_readable_and_cannot_start_provider() {
         settle(&mut app, task);
     }
     assert!(daemon.requests().is_empty());
-    let refused = app.begin_chat_close(pane.id);
-    settle(&mut app, refused);
-    assert!(
-        app.card_state(pane.id).unwrap().existence.is_open(),
-        "offstrip close must refuse without spending its restart fence"
-    );
     assert!(app.durable.pending_chat_admissions.contains_key(&pane.id));
     let saved = app.persistent_workspace();
     assert_eq!(
@@ -924,6 +918,27 @@ fn retired_cached_draft_stays_readable_and_cannot_start_provider() {
             .durable
             .pending_chat_admissions
             .contains_key(&pane.id)
+    );
+
+    // Closed from another channel, it goes the same way and keeps its text.
+    assert!(!app.workspace.order().any(|card| card == pane.id));
+    let close = app.begin_chat_close(pane.id);
+    settle(&mut app, close);
+    assert!(daemon.requests().is_empty());
+    assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+    assert!(!app.durable.pending_chat_admissions.contains_key(&pane.id));
+    assert_eq!(
+        app.durable
+            .kept_chat_drafts
+            .get(&pane.id)
+            .map(|kept| kept.text.as_str()),
+        Some(text)
+    );
+    assert!(
+        app.recently_closed
+            .iter()
+            .any(|(card, _)| card.id == pane.id),
+        "it can be reopened"
     );
 }
 
