@@ -440,6 +440,57 @@ impl RepositoryRequest {
         )
     }
 
+    /// Whether it changes nothing, on this computer or on GitHub, so that
+    /// asking it again does no more than asking it once. Each is named, so
+    /// that a new one has to be placed.
+    #[cfg(feature = "ui")]
+    pub fn only_reads(&self) -> bool {
+        match self {
+            Self::Review { operation, .. } => operation.only_reads(),
+            Self::Snapshot { .. }
+            | Self::History(_)
+            | Self::MentionFiles { .. }
+            | Self::CommitFiles { .. }
+            | Self::BranchComparison { .. }
+            | Self::Diff(_)
+            | Self::GitHub { .. }
+            | Self::FileInventory { .. }
+            | Self::ReadFile(_)
+            | Self::WorkRange { .. }
+            | Self::SavedDiscards { .. }
+            | Self::CommitMessage { .. }
+            | Self::PushRemote { .. }
+            | Self::PushPreview { .. }
+            | Self::Stashes { .. }
+            | Self::Statuses { .. }
+            | Self::InHistory { .. }
+            | Self::KeptDiscards { .. } => true,
+            Self::Stage(_)
+            | Self::StageWithConflictMarkers(_)
+            | Self::Unstage(_)
+            | Self::ApplyIndexPatch(_)
+            | Self::Discard(_)
+            | Self::Commit { .. }
+            | Self::Push(_)
+            | Self::PushCommit { .. }
+            | Self::Abort { .. }
+            | Self::Continue { .. }
+            | Self::Skip { .. }
+            | Self::CreatePullRequest { .. }
+            | Self::WriteFile(_)
+            | Self::DiscardUndoably(_)
+            | Self::RestoreDiscarded { .. }
+            | Self::Fetch { .. }
+            | Self::Pull { .. }
+            | Self::Stash { .. }
+            | Self::RestoreStash { .. }
+            | Self::DropStash { .. }
+            | Self::ResolveConflict(_)
+            | Self::AddToGitignore { .. }
+            | Self::DismissDiscard { .. } => false,
+        }
+    }
+
     /// Use the physical checkout selected before waiting for the device lock.
     #[cfg(feature = "host")]
     pub fn use_selected_worktree(&mut self, selected: &Path) {

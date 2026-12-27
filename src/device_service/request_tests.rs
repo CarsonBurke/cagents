@@ -1637,9 +1637,10 @@ fn request_for_reader_typed_preserves_transport_drops_and_remote_answers() {
 /// Reads on the connections that earlier reads left.
 #[cfg(feature = "ui")]
 mod kept_connections {
-    use super::super::reader::{Kept, Reader};
+    use super::super::reader::{Kept, Reader, repeats};
     use super::*;
     use crate::control::{ControlClient, ControlError};
+    use crate::repository::{RepositoryRequest, ReviewOperation};
     use std::sync::mpsc;
 
     /// What the device does with an authenticated connection's next request.
@@ -1667,6 +1668,12 @@ mod kept_connections {
     /// Serves one connection for each of `connections`, then no more. One
     /// that has done all it says stays open.
     fn device(connections: Vec<Vec<Then>>) -> Fixture {
+        device_left_for(Duration::from_secs(60), connections)
+    }
+
+    /// [`device`], whose connections are kept while they wait less than
+    /// `idle`.
+    fn device_left_for(idle: Duration, connections: Vec<Vec<Then>>) -> Fixture {
         let directory = tempfile::Builder::new().prefix("dv-").tempdir().unwrap();
         let socket = directory.path().join("daemon.sock");
         let listener = crate::descriptor::bind(&socket).unwrap();
@@ -1724,7 +1731,7 @@ mod kept_connections {
         Fixture {
             _directory: directory,
             socket,
-            kept: Box::leak(Box::new(Kept::new())),
+            kept: Box::leak(Box::new(Kept::new(idle))),
             read,
             closed,
         }
@@ -1741,8 +1748,9 @@ mod kept_connections {
         }
 
         fn ask(&self, operation: Operation) -> Result<Reply, ControlError> {
+            let repeats = repeats(&operation);
             self.reader()
-                .operation(operation, ControlClient::device_operation)
+                .operation(operation, repeats, ControlClient::device_operation)
         }
 
         /// The connections the operations so far came on.
@@ -1781,7 +1789,7 @@ mod kept_connections {
         let mut readers: Vec<_> = (0..6).map(|_| device.reader()).collect();
         for reader in &mut readers {
             reader
-                .operation(Operation::Home, ControlClient::device_operation)
+                .operation(Operation::Home, true, ControlClient::device_operation)
                 .unwrap();
         }
         let mut connections = device.connections();
@@ -1831,24 +1839,133 @@ mod kept_connections {
     }
 
     #[test]
-    fn only_what_reads_goes_on_a_kept_connection() {
-        use super::super::reader::repeats;
-        use crate::repository::RepositoryRequest;
-        let repository = |request: RepositoryRequest| {
-            Operation::Repository(serde_json::to_string(&request).unwrap())
+    fn a_connection_nobody_reads_on_closes_after_a_while() {
+        let idle = Duration::from_millis(50);
+        let device = device_left_for(idle, vec![ON.to_vec(); 2]);
+        for connection in 0..2 {
+            device.ask(Operation::Home).unwrap();
+            assert_eq!(device.connections(), [connection]);
+            // Nothing else is read meanwhile.
+            let until = Instant::now() + Duration::from_secs(3);
+            while device.kept.len() > 0 {
+                assert!(Instant::now() < until, "it is still kept");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    fn repository(request: &RepositoryRequest) -> Operation {
+        Operation::Repository(serde_json::to_string(request).unwrap())
+    }
+
+    fn review(operation: ReviewOperation) -> Operation {
+        repository(&RepositoryRequest::Review {
+            worktree: "/device".into(),
+            operation,
+        })
+    }
+
+    /// One of every operation of a review that changes GitHub.
+    fn github_changes() -> Vec<ReviewOperation> {
+        use crate::github::{
+            AddReviewThreadRequest, ReplyToThreadRequest, ReviewEvent, ReviewThreadSubject,
+            SubmitReviewRequest,
         };
+        use crate::github_identity::{GitHubRepoKey, PullRequestKey};
+        let repository = GitHubRepoKey::new("github.com", None, "octo-org", "demo").unwrap();
+        let thread = AddReviewThreadRequest {
+            review_id: "PRR_1".into(),
+            path: "src/lib.rs".into(),
+            subject: ReviewThreadSubject::File,
+            body: "Why?".into(),
+        };
+        vec![
+            ReviewOperation::StartReview {
+                repository: repository.clone(),
+                pull_request_id: "PR_1".into(),
+                commit_oid: "a".repeat(40),
+            },
+            ReviewOperation::AddThread {
+                repository: repository.clone(),
+                request: thread.clone(),
+            },
+            ReviewOperation::AddSingleThread {
+                key: PullRequestKey::new(repository.clone(), 7).unwrap(),
+                commit: "a".repeat(40),
+                request: thread,
+            },
+            ReviewOperation::Reply {
+                repository: repository.clone(),
+                request: ReplyToThreadRequest {
+                    thread_id: "PRRT_1".into(),
+                    review_id: None,
+                    body: "Done".into(),
+                },
+            },
+            ReviewOperation::UpdateComment {
+                repository: repository.clone(),
+                comment_id: "PRRC_1".into(),
+                body: "Edited".into(),
+            },
+            ReviewOperation::DeleteComment {
+                repository: repository.clone(),
+                comment_id: "PRRC_1".into(),
+            },
+            ReviewOperation::Submit {
+                repository: repository.clone(),
+                request: SubmitReviewRequest {
+                    pull_request_id: "PR_1".into(),
+                    commit_oid: "a".repeat(40),
+                    review_id: None,
+                    event: ReviewEvent::Comment,
+                    body: "Looks good".into(),
+                },
+            },
+            ReviewOperation::Discard {
+                repository: repository.clone(),
+                review_id: "PRR_1".into(),
+            },
+            ReviewOperation::ResolveThread {
+                repository: repository.clone(),
+                thread_id: "PRRT_1".into(),
+                resolved: true,
+            },
+            ReviewOperation::SetFileViewed {
+                repository: repository.clone(),
+                pull_request_id: "PR_1".into(),
+                path: "src/lib.rs".into(),
+                viewed: true,
+            },
+            ReviewOperation::SetFilesViewed {
+                repository: repository.clone(),
+                pull_request_id: "PR_1".into(),
+                paths: vec!["src/lib.rs".into()],
+                viewed: true,
+            },
+            ReviewOperation::AddComment {
+                repository,
+                pull_request_id: "PR_1".into(),
+                body: "A comment".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn only_what_reads_goes_on_a_kept_connection() {
+        use crate::terminal_ipc::named::{AccountModels, AccountsHistory, Asked, Operation as _};
         let worktree = PathBuf::from("/device");
         assert!(repeats(&Operation::AccountsRead));
-        assert!(repeats(&repository(RepositoryRequest::Stashes {
+        assert!(repeats(&repository(&RepositoryRequest::Stashes {
             worktree: worktree.clone()
         })));
+        assert!(repeats(&review(ReviewOperation::Remotes)));
         assert!(!repeats(&write()));
-        assert!(!repeats(&repository(RepositoryRequest::Fetch {
+        assert!(!repeats(&repository(&RepositoryRequest::Fetch {
             worktree: worktree.clone(),
             remote: "origin".into(),
         })));
         assert!(!repeats(&repository(
-            RepositoryRequest::CreatePullRequest {
+            &RepositoryRequest::CreatePullRequest {
                 worktree,
                 request: serde_json::from_value(serde_json::json!({
                     "repository": { "host": "github.com", "owner": "o", "name": "n" },
@@ -1863,6 +1980,29 @@ mod kept_connections {
                 .unwrap(),
             }
         )));
+        for change in github_changes() {
+            assert!(!repeats(&review(change.clone())), "{change:?}");
+        }
+        // Only who wrote these can say what they ask.
         assert!(!repeats(&Operation::Repository("a newer request".into())));
+        assert!(!repeats(&Operation::ConversationHistory("{}".into())));
+        // Read without an `Operation`.
+        assert_eq!(AccountsHistory.asked(), Asked::Again);
+        assert_eq!(AccountModels { accounts: vec![] }.asked(), Asked::Again);
+    }
+
+    /// A review reports a change whose answer was lost as one that may have
+    /// been made, which holds only while it is sent once and the loss is told.
+    #[test]
+    fn a_change_to_github_lost_with_its_connection_is_sent_once() {
+        for change in github_changes() {
+            // Each connection answers a read, and loses what comes next.
+            let device = device(vec![vec![Then::Answer, Then::Lose], vec![Then::Lose]]);
+            device.ask(Operation::Home).unwrap();
+            assert_eq!(device.kept.len(), 1);
+            let error = device.ask(review(change.clone())).unwrap_err();
+            assert!(error.is_connection_closed(), "{change:?}: {error}");
+            assert_eq!(device.connections(), [0, 1], "{change:?}");
+        }
     }
 }

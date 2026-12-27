@@ -461,6 +461,8 @@ fn agent_reads(operation: &Agent) -> bool {
     }
 }
 
+/// Whether `operation` changes nothing, so that asking it again does no more
+/// than asking it once. Each is named, so that a new one has to be placed.
 pub(crate) fn device_reads(operation: &Device) -> bool {
     use crate::device_service::GitOperation as Git;
     match operation {
@@ -476,11 +478,40 @@ pub(crate) fn device_reads(operation: &Device) -> bool {
         | Device::ReadImageAsset { .. }
         | Device::ImageAssetSizes(_)
         | Device::ImageStamps { .. } => true,
-        Device::Git { operation, .. } => matches!(
-            operation,
-            Git::Status | Git::Worktrees | Git::Diff { .. } | Git::CheckWorktreeRemoval { .. }
-        ),
-        _ => false,
+        Device::Git { operation, .. } => match operation {
+            Git::Status | Git::Worktrees | Git::Diff { .. } | Git::CheckWorktreeRemoval { .. } => {
+                true
+            }
+            Git::CreateWorktree { .. }
+            | Git::RemoveWorktree { .. }
+            | Git::Stage { .. }
+            | Git::Unstage { .. }
+            | Git::Commit { .. }
+            | Git::CreateWorktreeFromBranch { .. }
+            | Git::CloseAndRemoveWorktree { .. }
+            | Git::RecreateWorktree { .. } => false,
+        },
+        // What their text asks may be a change.
+        Device::Repository(_) | Device::ConversationHistory(_) => false,
+        Device::RemoveMergedWorktree { .. }
+        | Device::AccountLifecycle { .. }
+        | Device::AccountsCache { .. }
+        | Device::AccountsUpdate { .. }
+        | Device::AccountLogin { .. }
+        | Device::AccountProbe { .. }
+        | Device::Write { .. }
+        | Device::AccountDefault { .. }
+        | Device::AccountReset { .. }
+        | Device::AccountProbeAfterLogin { .. }
+        | Device::CloseSessions(_)
+        | Device::AccountsRefresh
+        | Device::StageImagePart(_)
+        | Device::CloseTerminalProof(_)
+        | Device::CloseTerminalRetained(_)
+        | Device::StageFilePart(_)
+        // The first part takes the snapshot the others are read from.
+        | Device::ReadFilePart(_)
+        | Device::RepositorySave(_) => false,
     }
 }
 

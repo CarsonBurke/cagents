@@ -3264,6 +3264,7 @@ impl Cagents {
                         return match cagents_conversation_history::remote::remembered_draft_permission(
                             launch,
                             inherited,
+                            refresh,
                         ) {
                             Ok(resolution) => DraftPermissionReading::Device(resolution),
                             Err(error) => {
@@ -3285,7 +3286,7 @@ impl Cagents {
                     // The provider's configuration is the device's, which its
                     // daemon reads. A device that can't say shows no mode
                     // rather than one it may not start in.
-                    return cagents_conversation_history::remote::draft_permission(launch)
+                    return cagents_conversation_history::remote::draft_permission(launch, refresh)
                         .unwrap_or_else(|error| {
                             tracing::warn!(%error, "the device's draft permissions could not be read");
                             None

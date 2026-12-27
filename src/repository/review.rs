@@ -388,9 +388,49 @@ impl ReviewOperation {
     }
 
     /// Whether it changes the checkout: a fetch into, or a deletion of, the
-    /// review's private refs. Its GitHub changes change only GitHub.
+    /// review's private refs. Its GitHub changes change only GitHub, so one
+    /// that doesn't change the checkout may still not be asked twice.
     pub fn mutates(&self) -> bool {
         matches!(self, Self::FetchRange(_) | Self::PruneRefs { .. })
+    }
+
+    /// Whether it changes nothing, on GitHub or in the checkout, so that
+    /// asking it again does no more than asking it once. Each is named, so
+    /// that a new one has to be placed.
+    #[cfg(feature = "ui")]
+    pub fn only_reads(&self) -> bool {
+        match self {
+            Self::Remotes
+            | Self::RangeEntries { .. }
+            | Self::Context(_)
+            | Self::Refresh(_)
+            | Self::MergeBase { .. }
+            | Self::FilePage { .. }
+            | Self::Files(_)
+            | Self::Conversation(_)
+            | Self::PullRequest(_)
+            | Self::ListPullRequests(_)
+            | Self::SearchPullRequests { .. }
+            | Self::PullRequestPage { .. }
+            | Self::ReviewRequestPage { .. }
+            | Self::ReviewRequestHistoryPage { .. }
+            | Self::MatchRemote(_)
+            | Self::Picture(_) => true,
+            Self::FetchRange(_)
+            | Self::PruneRefs { .. }
+            | Self::StartReview { .. }
+            | Self::AddThread { .. }
+            | Self::AddSingleThread { .. }
+            | Self::Reply { .. }
+            | Self::UpdateComment { .. }
+            | Self::DeleteComment { .. }
+            | Self::Submit { .. }
+            | Self::Discard { .. }
+            | Self::ResolveThread { .. }
+            | Self::SetFileViewed { .. }
+            | Self::SetFilesViewed { .. }
+            | Self::AddComment { .. } => false,
+        }
     }
 
     /// Whether every value it carries is one a review sends. The services

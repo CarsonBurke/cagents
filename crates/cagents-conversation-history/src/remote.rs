@@ -5,7 +5,7 @@ use crate::account::{
     probe::conversations::{Listed, Unlisted},
 };
 use crate::device_service::{
-    Operation, ReadConnection, ReadFailure, Reply as DeviceReply, shared_read::SharedReads,
+    ReadConnection, ReadFailure, Reply as DeviceReply, shared_read::SharedReads,
 };
 use crate::wire::{Reply, Request};
 use std::{
@@ -78,17 +78,31 @@ fn ask(connection: &mut ReadConnection, request: &Request) -> Result<Reply, Stri
 }
 
 /// The answer to a `request` made for each of the window's drafts at once,
-/// asked once for all those that ask the same.
-fn ask_for_draft(request: &Request) -> Result<Reply, String> {
+/// asked once for all those that ask the same. To `refresh` is to see what the
+/// device says from now on, which an answer already on its way may not.
+fn ask_for_draft(request: &Request, refresh: bool) -> Result<Reply, String> {
     static ASKED: SharedReads<String, Result<Reply, String>> = SharedReads::new();
-    let request = written(request).map_err(failure)?;
-    ASKED.ask(request.clone(), || {
-        ask_written(&mut connect()?, request).map_err(failure)
-    })
+    let question = written(request).map_err(failure)?;
+    let read = || ask(&mut connect()?, request);
+    if refresh {
+        ASKED.ask_afresh(question, read)
+    } else {
+        ASKED.ask(question, read)
+    }
 }
 
 fn ask_device(connection: &mut ReadConnection, request: &Request) -> Result<Reply, ReadFailure> {
-    ask_written(connection, written(request)?)
+    match connection.request_history(written(request)?, request.only_reads())? {
+        DeviceReply::ConversationHistory(reply) => serde_json::from_str(&reply).map_err(|error| {
+            tracing::warn!(%error, "the device's conversation reply could not be read");
+            ReadFailure::Failed(
+                "The device answered in a way this cagents doesn't understand. Update cagents on \
+             both computers, then open Resume again."
+                    .to_owned(),
+            )
+        }),
+        _ => Err(ReadFailure::Failed(unexpected())),
+    }
 }
 
 /// The window's own launch settings; only a setting that isn't UTF-8 fails,
@@ -102,20 +116,6 @@ fn written(request: &Request) -> Result<String, ReadFailure> {
                 .to_owned(),
         )
     })
-}
-
-fn ask_written(connection: &mut ReadConnection, request: String) -> Result<Reply, ReadFailure> {
-    match connection.request(Operation::ConversationHistory(request))? {
-        DeviceReply::ConversationHistory(reply) => serde_json::from_str(&reply).map_err(|error| {
-            tracing::warn!(%error, "the device's conversation reply could not be read");
-            ReadFailure::Failed(
-                "The device answered in a way this cagents doesn't understand. Update cagents on \
-             both computers, then open Resume again."
-                    .to_owned(),
-            )
-        }),
-        _ => Err(ReadFailure::Failed(unexpected())),
-    }
 }
 
 /// Only paths a request can spell: one that isn't UTF-8 can't be asked about.
@@ -287,12 +287,17 @@ fn read_advanced_batches(
 
 /// The permission mode a draft of the device's `launch` starts in, read from
 /// the device's provider configuration as
-/// [`crate::chat::draft_permission::draft`] reads this computer's.
-pub fn draft_permission(launch: crate::chat::Launch) -> Result<Option<String>, String> {
-    match ask_for_draft(&Request::DraftPermission {
+/// [`crate::chat::draft_permission::draft`] reads this computer's. To
+/// `refresh` is to ask even while the same is being asked.
+pub fn draft_permission(
+    launch: crate::chat::Launch,
+    refresh: bool,
+) -> Result<Option<String>, String> {
+    let request = Request::DraftPermission {
         launch,
         remembered: None,
-    })? {
+    };
+    match ask_for_draft(&request, refresh)? {
         Reply::DraftPermission(mode) => Ok(mode),
         _ => Err(unexpected()),
     }
@@ -303,7 +308,7 @@ pub fn draft_permission(launch: crate::chat::Launch) -> Result<Option<String>, S
 /// [`crate::chat::draft_model::configured`] reads this computer's. A device
 /// from before this request answers with an error.
 pub fn draft_model(launch: crate::chat::Launch) -> Result<Option<String>, String> {
-    match ask_for_draft(&Request::DraftModel { launch })? {
+    match ask_for_draft(&Request::DraftModel { launch }, false)? {
         Reply::DraftModel(model) => Ok(model),
         _ => Err(unexpected()),
     }
@@ -346,15 +351,18 @@ pub enum Unheard {
 
 /// Resolve an inherited permission against policy on the selected device.
 /// A daemon that supplies only the ordinary preview has approved no override.
+/// To `refresh` is to ask even while the same is being asked.
 pub fn remembered_draft_permission(
     launch: crate::chat::Launch,
     remembered: String,
+    refresh: bool,
 ) -> Result<crate::wire::DraftPermissionResolution, String> {
     let provider = launch.provider;
-    let reply = ask_for_draft(&Request::DraftPermission {
+    let request = Request::DraftPermission {
         launch,
         remembered: Some(remembered.clone()),
-    })?;
+    };
+    let reply = ask_for_draft(&request, refresh)?;
     checked_draft_permission(reply, provider, &remembered)
 }
 

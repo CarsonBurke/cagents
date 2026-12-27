@@ -3115,8 +3115,13 @@ fn request_for_reader_typed_with(
             .map_err(ReaderError::from_control)?;
         Ok::<_, ReaderError>(client)
     };
-    reader::Reader::for_operation(&operation, &authority, connect)?
-        .operation(operation, crate::control::ControlClient::device_operation)
+    let repeats = reader::repeats(&operation);
+    reader::Reader::for_operation(repeats, &authority, connect)?
+        .operation(
+            operation,
+            repeats,
+            crate::control::ControlClient::device_operation,
+        )
         .map_err(ReaderError::from_control)
 }
 
@@ -3417,9 +3422,25 @@ impl ReadConnection {
     }
 
     pub fn request(&mut self, operation: Operation) -> Result<Reply, ReadFailure> {
+        let repeats = reader::repeats(&operation);
+        self.ask(operation, repeats)
+    }
+
+    /// Asks the device's histories `request`, a
+    /// `cagents_conversation_history::wire::Request` as text. Only who wrote
+    /// it can say whether it `only_reads`.
+    pub fn request_history(
+        &mut self,
+        request: String,
+        only_reads: bool,
+    ) -> Result<Reply, ReadFailure> {
+        self.ask(Operation::ConversationHistory(request), only_reads)
+    }
+
+    fn ask(&mut self, operation: Operation, repeats: bool) -> Result<Reply, ReadFailure> {
         let deadline = self.deadline;
         self.reader
-            .operation(operation, |client, operation| match deadline {
+            .operation(operation, repeats, |client, operation| match deadline {
                 Some(deadline) => client.device_read_until(operation, deadline),
                 None => client.device_operation(operation),
             })
@@ -3519,7 +3540,8 @@ pub fn request_since(
     outdated: impl FnOnce(Option<&str>) -> String,
 ) -> Result<Reply, Unanswered> {
     let authority = crate::agent_execution::Authority::from_environment();
-    let mut reader = reader::Reader::for_operation(&operation, &authority, || {
+    let repeats = reader::repeats(&operation);
+    let mut reader = reader::Reader::for_operation(repeats, &authority, || {
         connect_described(
             authority.clone(),
             crate::control::daemon_autostart_disabled(),
@@ -3535,7 +3557,11 @@ pub fn request_since(
         )));
     }
     reader
-        .operation(operation, crate::control::ControlClient::device_operation)
+        .operation(
+            operation,
+            repeats,
+            crate::control::ControlClient::device_operation,
+        )
         .map_err(|error| match error {
             // What the operation itself returned: the daemon answers every
             // failure of a device operation it carried out so.
@@ -3661,8 +3687,14 @@ fn request_described<E: From<String>>(
         )
     };
     #[cfg(feature = "ui")]
-    let reply = reader::Reader::for_operation(&operation, &authority, connect)?
-        .operation(operation, crate::control::ControlClient::device_operation);
+    let reply = {
+        let repeats = reader::repeats(&operation);
+        reader::Reader::for_operation(repeats, &authority, connect)?.operation(
+            operation,
+            repeats,
+            crate::control::ControlClient::device_operation,
+        )
+    };
     #[cfg(not(feature = "ui"))]
     let reply = connect()?.device_operation(operation);
     reply.map_err(describe)

@@ -91,6 +91,30 @@ pub enum Request {
     Messages { query: String },
 }
 
+impl Request {
+    /// Whether asking it again does no more than asking it once. Each is
+    /// named, so that a new one has to be placed.
+    #[cfg(feature = "ui")]
+    pub(crate) fn only_reads(&self) -> bool {
+        match self {
+            Self::OpeningName { .. }
+            | Self::Delivered { .. }
+            | Self::Advanced { .. }
+            | Self::DraftPermission { .. }
+            | Self::DraftModel { .. }
+            | Self::TranscriptMissing { .. }
+            // What these have the device read is read once, however often
+            // they are asked.
+            | Self::Search(_)
+            | Self::Messages { .. } => true,
+            // A listing is one daemon's, for the connection that opened it.
+            Self::Open { .. } | Self::Read { .. } | Self::Close { .. } => false,
+            // Starts the provider's agent.
+            Self::Agent { .. } => false,
+        }
+    }
+}
+
 /// The conversations in which somebody said some of a query's words.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Messages {
