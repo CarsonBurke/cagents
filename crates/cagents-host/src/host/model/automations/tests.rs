@@ -2470,67 +2470,6 @@ fn a_waiting_run_the_person_ended_or_opened_stays_that_way() {
     }
 }
 
-/// A project keeps its panes as it closes. The chat of an automation that
-/// moves to another goes along, to be seen where it works.
-#[test]
-fn the_pane_of_a_chat_that_moves_to_another_project_goes_along() {
-    use crate::model::CardId;
-    let (mut registry, directory, definition) = fixture();
-    let repository = definition.agent.target.repository.clone();
-    let (automation, firing, agent) = completed_run(&mut registry, definition);
-    let card = CardId::from_uuid(agent.id.as_uuid());
-    assert!(
-        registry
-            .publish_automation_dispatch(agent.id, firing.run.unwrap())
-            .unwrap()
-            .is_some()
-    );
-    registry
-        .finish_automation_release(firing.id, &agent, 230)
-        .unwrap();
-    let before = registry.pane_view(card).unwrap().unwrap();
-    let other = directory.path().join("other");
-    std::fs::create_dir(&other).unwrap();
-    registry
-        .apply(&ModelEdit::OpenProject {
-            repository: other.clone(),
-            name: "Other".into(),
-            kind: ProjectKind::Folder,
-        })
-        .unwrap();
-    registry
-        .apply(&ModelEdit::CloseProject { repository })
-        .unwrap();
-    let mut spec = agent.spec.clone();
-    spec.target = crate::agent_execution::Target {
-        repository: other.clone(),
-        directory: other,
-        placement: None,
-    };
-    let tx = registry.db.transaction().unwrap();
-    assert!(
-        super::super::execution::rehome_automation_agent(&tx, agent.id, None, &spec, "Review")
-            .unwrap()
-    );
-    let moved = super::super::execution::read_agent(&tx, agent.id).unwrap();
-    assert_ne!(moved.placement, before.scope);
-    assert!(
-        super::super::views::publish_automation_pane(
-            &tx,
-            &moved,
-            &automation.definition.name,
-            None,
-            &[]
-        )
-        .unwrap()
-        .is_some()
-    );
-    tx.commit().unwrap();
-    let after = registry.pane_view(card).unwrap().unwrap();
-    assert_eq!(after.scope, moved.placement);
-    assert_eq!(after.panes.len(), 1);
-}
-
 #[test]
 fn explicitly_opening_a_reused_automation_chat_detaches_it() {
     use crate::{agent_execution::Origin, model::CardId};
@@ -3080,33 +3019,17 @@ fn explicit_automation_open_preserves_the_agents_newer_conversation_identity() {
     assert_eq!(opened.kind, CardKind::Chat(learned));
 }
 
+/// An agent whose earlier runs an older version kept hidden is shown with its
+/// next one, and stays away once the person removed it.
 #[test]
-fn reused_background_agent_opens_once_when_selected_and_respects_retirement() {
+fn a_reused_agent_never_shown_opens_once_and_respects_retirement() {
     use crate::{model::CardId, workspace_model::views::Change};
     let (mut registry, directory, definition) = fixture();
     let (automation, firing, agent) = completed_run(&mut registry, definition);
     let card = CardId::from_uuid(agent.id.as_uuid());
-    assert!(
-        registry
-            .publish_automation_dispatch(agent.id, firing.run.unwrap())
-            .unwrap()
-            .is_none()
-    );
     assert!(registry.pane_view(card).unwrap().is_none());
     registry
         .finish_automation_release(firing.id, &agent, 230)
-        .unwrap();
-
-    let mut visible = automation.definition.clone();
-    visible.visibility = Some(Visibility::Headfull);
-    let automation = registry
-        .edit_automation(
-            automation.id,
-            automation.revision,
-            visible,
-            240,
-            test_identity(),
-        )
         .unwrap();
     let claim = |registry: &mut Registry, now| {
         registry

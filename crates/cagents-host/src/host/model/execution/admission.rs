@@ -1358,9 +1358,6 @@ pub(in crate::host::model) fn rehome_automation_agent(
     if !placement_lost(tx, &agent)? {
         return Ok(false);
     }
-    // A closed project keeps its panes. This one goes along, to be shown where
-    // the run is.
-    views::hide_automation_pane(tx, &agent)?;
     let mut destination = spec.clone();
     if let Some(channel) = preferred {
         destination.target.placement = Some(Placement::Channel(channel));
