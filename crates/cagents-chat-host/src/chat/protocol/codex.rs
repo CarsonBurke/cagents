@@ -4,12 +4,13 @@
 //! Pending requests are replayed to joining connections with the original ID;
 //! the first answer wins (app-server/src/outgoing_message.rs). Never auto-answer.
 use super::change_description::{file_change_description, may_replace};
+use super::session_core::{CompactionGate, RunSlot, execution as run_execution};
 use super::{
     Adapter, EmbeddedFrame, HeldStop, ProcessSpec, PromptAcknowledgement, ServerIdentity, Step,
     TransportSpec,
 };
 use crate::account::{self, LiveReport};
-use crate::chat::activity::{NamedTurnBoundary, ParentActivity, RunActivity, TurnBoundary};
+use crate::chat::activity::{NamedTurnBoundary, ParentActivity, TurnBoundary};
 use crate::chat::draft_permission::{PermissionPreview, recipe_permission_mode};
 use crate::chat::json_size::encoded_len;
 use crate::chat::{
@@ -870,8 +871,7 @@ fn create_inner(
             turn_boundary: NamedTurnBoundary::default(),
             notification_revision: 0,
             activity: ParentActivity::default(),
-            compaction_starting: false,
-            compaction_item: None,
+            compaction: CompactionGate::default(),
             tracked_compaction: None,
             compaction_attribution_lost: false,
             lifecycle_revision: 0,
@@ -910,7 +910,7 @@ fn create_inner(
             skills_stale: false,
             skill_paths: Vec::new(),
             materialized: launch.session_id.is_some(),
-            execution: None,
+            execution: RunSlot::default(),
             children: BTreeMap::new(),
             deleted_children: VecDeque::new(),
             unconfirmed_child_deletions: VecDeque::new(),
@@ -1544,13 +1544,7 @@ struct PendingRequest {
     for_a_person: bool,
 }
 fn execution_end(run: crate::model::RunId, outcome: crate::notifications::Kind, step: &mut Step) {
-    for evidence in [
-        RunActivity::Scope,
-        RunActivity::Settled,
-        RunActivity::Finished { outcome },
-    ] {
-        evidence.publish(run, &mut step.events);
-    }
+    run_execution::publish_end(run, outcome, &mut step.events);
 }
 
 enum RequestKind {
@@ -1883,13 +1877,9 @@ struct Codex {
     turn_boundary: NamedTurnBoundary,
     notification_revision: u64,
     activity: ParentActivity,
-    /// The server acknowledges submission before its turn starts. Keep
-    /// admission closed until the turn is visible or the request is refused.
-    compaction_starting: bool,
-    /// The turn and item of the context compaction Codex last started in
-    /// this conversation, by itself or for a compact request, until it
-    /// completes the item. It counts only while that turn runs.
-    compaction_item: Option<(String, String)>,
+    /// Tracks manual compaction start admission (`Requested`) and the active
+    /// `contextCompaction` turn/item (`Running((turn, item))`).
+    compaction: CompactionGate<(), (String, String)>,
     tracked_compaction: Option<TrackedCompaction>,
     /// Separate starts with empty RPC replies cannot be re-associated after
     /// an ambiguous retry. The thread remains writable without attribution.
@@ -1953,7 +1943,7 @@ struct Codex {
     /// which is how a message's input names one exactly.
     skill_paths: Vec<(String, String)>,
     materialized: bool,
-    execution: Option<Execution>,
+    execution: RunSlot<Execution>,
     children: BTreeMap<String, Box<Codex>>,
     /// Recently deleted child IDs, oldest first. Their transcripts remain
     /// in the roster, while this connection refuses late requests by ID.
@@ -2121,7 +2111,6 @@ struct EarlyNotification {
 }
 
 struct Execution {
-    run: crate::model::RunId,
     request: String,
     turn: Option<String>,
     /// A shared server may deliver completion before its turn/start response.

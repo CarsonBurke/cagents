@@ -1947,6 +1947,9 @@ pub fn align_resume_identity(launch: &mut Launch) -> Result<(), String> {
 }
 
 #[cfg(test)]
+mod conformance_tests;
+
+#[cfg(test)]
 mod fixture_workspace_tests;
 
 #[cfg(test)]

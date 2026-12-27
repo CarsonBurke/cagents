@@ -55,18 +55,12 @@ impl Adapter for Claude {
         run: crate::model::RunId,
         command: Command,
     ) -> Result<Step, String> {
-        if self.execution.is_some()
-            || self.activity.is_busy()
-            || !matches!(
-                &command,
-                Command::Prompt {
-                    mode: PromptMode::Send,
-                    ..
-                }
-            )
-        {
-            return Err("A correlated Claude prompt requires an idle conversation".into());
-        }
+        run_execution::admit_run(
+            "Claude",
+            &command,
+            self.execution.is_active() || self.activity.is_busy(),
+            false,
+        )?;
         let Command::Prompt {
             text, attachments, ..
         } = command
@@ -88,14 +82,8 @@ impl Adapter for Claude {
             })
             .ok_or("Claude did not assign an identity to the prompt")?
             .to_owned();
-        self.execution = Some(run);
-        step.events.insert(
-            0,
-            RunActivity::Started {
-                key: format!("claude:{key}"),
-            }
-            .event(run),
-        );
+        self.execution.start(run, ());
+        run_execution::publish_started(run, format!("claude:{key}"), &mut step.events);
         Ok(step)
     }
     fn stop_task(&mut self, item: &str) -> Result<Step, String> {
@@ -958,7 +946,7 @@ impl Adapter for Claude {
             .find(|frame| frame["type"] == "user")
             .and_then(|frame| frame["uuid"].as_str())
             .ok_or("Claude did not prepare a compaction command")?;
-        self.tracked_compaction = Some(ManualCompaction {
+        self.compaction.request(ManualCompaction {
             prompt: prompt.into(),
             boundary: false,
         });
@@ -979,7 +967,7 @@ impl Adapter for Claude {
         offered.then_some(action == "allow_session")
     }
     fn compaction_pending(&self) -> bool {
-        self.tracked_compaction.is_some()
+        self.compaction.pending()
     }
 
     fn unread_prompts(&self) -> chat::UnreadPrompts {
@@ -1008,7 +996,7 @@ impl Adapter for Claude {
             && self.send_now.is_none()
             && self.send_now_request.is_none()
             && self.hand_over.is_none()
-            && self.tracked_compaction.is_none()
+            && !self.compaction.pending()
             && self.courier.can_steer(Some(&self.attention_generation))
     }
 

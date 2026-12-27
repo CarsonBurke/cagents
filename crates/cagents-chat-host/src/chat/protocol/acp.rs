@@ -32,7 +32,7 @@
 //! of theirs that reach its session; see [`subagents`].
 use super::{Adapter, HeldPrompt, MetadataWake, ProcessSpec, QueuedInput, Step};
 use crate::agent::background::Tasks;
-use crate::chat::activity::{ParentActivity, RunActivity, TurnBoundary};
+use crate::chat::activity::{ParentActivity, TurnBoundary};
 use crate::chat::failure::{permission, setting};
 use crate::chat::json_size::encoded_len;
 use crate::chat::{
@@ -81,7 +81,10 @@ const MAX_SEGMENT_IDS: usize = 4096;
 /// The approvals that may be open at once; an agent asking for more is
 /// refused rather than piling them up in front of the reader.
 const MAX_PERMISSIONS: usize = 64;
-use super::session_core::{BufferedQueue, CourierSteerSlot, QueueHold, QueuedPrompt};
+use super::session_core::{
+    BufferedQueue, CompactionGate, CourierSteerSlot, QueueHold, QueuedPrompt, RunSlot,
+    execution as run_execution,
+};
 #[cfg(test)]
 use super::session_core::{MAX_QUEUED, MAX_QUEUED_BYTES};
 /// Let the actor retire an unconfirmed start before its command wait expires.
@@ -537,7 +540,7 @@ struct Turn {
     /// The reader wrote another message since they stopped the turn, so the
     /// queue goes once it has stopped rather than wait for them.
     goes_after_stop: bool,
-    run: Option<crate::model::RunId>,
+    run: RunSlot<()>,
     /// The turn runs a slash command, such as `/compact`, rather than a
     /// conversation the agent can be told more in.
     command: bool,
@@ -826,7 +829,7 @@ struct Acp {
     next_item: u64,
     activity: ParentActivity,
     turn: Option<Turn>,
-    tracked_compaction: Option<u64>,
+    compaction: CompactionGate<u64>,
     permissions: BTreeMap<String, Permission>,
     next_permission: u64,
     usage: chat::Usage,
@@ -906,7 +909,7 @@ impl Acp {
             next_item: 0,
             activity: ParentActivity::default(),
             turn: None,
-            tracked_compaction: None,
+            compaction: CompactionGate::default(),
             permissions: BTreeMap::new(),
             next_permission: 0,
             usage: chat::Usage::default(),
@@ -1070,7 +1073,7 @@ impl Acp {
         // would change the reply the run's caller waits for: what is written
         // meanwhile is queued for the next turn.
         let steers =
-            self.profile.steers && !self.turn.as_ref().is_some_and(|turn| turn.run.is_some());
+            self.profile.steers && !self.turn.as_ref().is_some_and(|turn| turn.run.is_active());
         Event::Capabilities(Capabilities {
             steer: steers,
             // A message queued during a turn waits here for the next one.
@@ -1156,7 +1159,7 @@ impl Acp {
             || !self.settings.is_empty()
             || self.queue.is_reserved()
             || self.queue.has_staged()
-            || self.tracked_compaction.is_some()
+            || self.compaction.pending()
             || self.first_model_deadline.is_some()
             || self.reply_pending()
     }
@@ -1936,7 +1939,7 @@ impl Acp {
             key: format!("acp-prompt:{}:{}:{id}", self.session_id(), self.process_tag),
             phase: TurnPhase::Working,
             goes_after_stop: false,
-            run: None,
+            run: RunSlot::default(),
             command: false,
         });
         step.events.extend(items.into_iter().map(Event::Item));
@@ -2516,11 +2519,12 @@ impl Acp {
         // Ending a steered turn can settle it through a different
         // prompt's receipt. The provider may never reply to the original.
         if self
-            .tracked_compaction
-            .is_some_and(|id| turn.requests.contains(&id))
+            .compaction
+            .requested()
+            .is_some_and(|id| turn.requests.contains(id))
         {
             use crate::agent_execution::CompactionOutcome::{Failed, Unconfirmed};
-            self.tracked_compaction = None;
+            self.compaction.reset();
             step.compaction = Some(if kind == Kind::Cancelled {
                 Failed("The provider cancelled compaction".into())
             } else {
@@ -2605,13 +2609,13 @@ impl Acp {
                     "Ready"
                 }));
         }
-        if let Some(run) = turn.run {
-            RunActivity::Settled.publish(run, &mut step.events);
-            RunActivity::Finished { outcome: kind }.publish(run, &mut step.events);
+        if let Some(run) = turn.run.run_id() {
+            run_execution::publish_settled(run, &mut step.events);
+            run_execution::publish_finished(run, kind, &mut step.events);
         }
         // Once a run has answered, the conversation takes steering again; once
         // a stop is over, what waits does so for the reader.
-        if turn.run.is_some() || turn.goes_after_stop {
+        if turn.run.is_active() || turn.goes_after_stop {
             step.events.push(self.capabilities());
         }
         TurnBoundary::Finished {

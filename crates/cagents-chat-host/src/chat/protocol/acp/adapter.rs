@@ -54,7 +54,7 @@ impl Acp {
                     // Steered into a turn that answers a correlated run, it
                     // would change the reply the run's caller waits for; it
                     // waits for the next turn instead.
-                    (Some(turn), PromptMode::Steer) if turn.run.is_some() => PromptMode::Queue,
+                    (Some(turn), PromptMode::Steer) if turn.run.is_active() => PromptMode::Queue,
                     (Some(_), mode) => mode,
                 };
                 if mode == PromptMode::Send {
@@ -425,7 +425,7 @@ impl Acp {
                     Some(_) if !self.profile.steers => {
                         return Err(format!("{label} cannot take a message mid-turn."));
                     }
-                    Some(turn) if turn.run.is_some() => {
+                    Some(turn) if turn.run.is_active() => {
                         return Err(RUN_TURN_REFUSAL.into());
                     }
                     Some(_) => {
@@ -836,40 +836,20 @@ impl Adapter for Acp {
         run: crate::model::RunId,
         command: Command,
     ) -> Result<Step, String> {
-        if !matches!(
+        run_execution::admit_run(
+            self.profile.label,
             &command,
-            Command::Prompt {
-                mode: PromptMode::Send,
-                ..
-            }
-        ) {
-            return Err(format!(
-                "A correlated {} run requires one idle direct prompt",
-                self.profile.label
-            ));
-        }
-        // A prompt sent now takes what the reader's queue holds with it;
-        // the run must not answer for messages the reader never sent it.
-        if !self.queue.is_empty() {
-            return Err(format!(
-                "{} has the reader's queued messages to send first",
-                self.profile.label
-            ));
-        }
+            self.activity.is_busy() || self.turn.as_ref().is_some_and(|turn| turn.run.is_active()),
+            !self.queue.is_empty(),
+        )?;
         self.require_first_run_mode()?;
         let mut step = self.command(command)?;
         let turn = self
             .turn
             .as_mut()
             .ok_or("The prompt did not start a turn")?;
-        turn.run = Some(run);
-        step.events.insert(
-            0,
-            RunActivity::Started {
-                key: turn.key.clone(),
-            }
-            .event(run),
-        );
+        turn.run.start(run, ());
+        run_execution::publish_started(run, turn.key.clone(), &mut step.events);
         // While it answers the run, the turn takes nothing steered into it.
         step.events.push(self.capabilities());
         Ok(step)
@@ -883,15 +863,20 @@ impl Adapter for Acp {
 
     fn tracked_compaction(&mut self) -> Result<Step, String> {
         let step = self.command(Command::Compact)?;
-        self.tracked_compaction = self
+        if let Some(id) = self
             .turn
             .as_ref()
-            .and_then(|turn| turn.requests.first().copied());
+            .and_then(|turn| turn.requests.first().copied())
+        {
+            self.compaction.request(id);
+        } else {
+            self.compaction.reset();
+        }
         Ok(step)
     }
 
     fn compaction_pending(&self) -> bool {
-        self.tracked_compaction.is_some()
+        self.compaction.pending()
     }
 
     /// A steer starts a `session/prompt` the agent answers in the running
@@ -953,7 +938,7 @@ impl Adapter for Acp {
         let run = self
             .turn
             .as_ref()
-            .and_then(|turn| turn.run)
+            .and_then(|turn| turn.run.run_id())
             .filter(|_| self.replay.is_none());
         let mut scoped = false;
         match rpc::classify(&frame) {
@@ -1010,7 +995,7 @@ impl Adapter for Acp {
             }
         }
         if scoped && let Some(run) = run {
-            RunActivity::Scope.publish(run, &mut step.events);
+            run_execution::publish_scope(run, &mut step.events);
         }
         self.publish_background(&mut step.events);
         self.annotate_restart(&mut step);
