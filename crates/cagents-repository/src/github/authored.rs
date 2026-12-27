@@ -11,7 +11,7 @@ const IDENTITY: &str = "number title state isDraft headRefName headRefOid headRe
 /// A check run or status context, in the shape gh's rollup gives it.
 macro_rules! context {
     () => {
-        "__typename ...on CheckRun{name status conclusion detailsUrl startedAt completedAt checkSuite{workflowRun{event workflow{name}}}} ...on StatusContext{context state targetUrl createdAt}"
+        "__typename ...on CheckRun{name status conclusion detailsUrl startedAt completedAt checkSuite{workflowRun{event workflow{databaseId name}}}} ...on StatusContext{context state targetUrl createdAt}"
     };
 }
 pub(super) use context;
@@ -546,8 +546,8 @@ pub(super) fn list_checks(node: &mut serde_json::Value) {
     }
 }
 
-/// Names a check run's workflow beside it, as gh's shape does, and what
-/// started that.
+/// Names a check run's workflow beside it, as gh's shape does, with its number
+/// and what started it.
 pub(super) fn name_workflow(context: &mut serde_json::Value) {
     let Some(suite) = context
         .as_object_mut()
@@ -562,6 +562,12 @@ pub(super) fn name_workflow(context: &mut serde_json::Value) {
         if let Some(value) = suite.pointer(pointer).filter(|value| value.is_string()) {
             context[field] = value.clone();
         }
+    }
+    if let Some(id) = suite
+        .pointer("/workflowRun/workflow/databaseId")
+        .filter(|id| id.is_u64())
+    {
+        context["workflowId"] = id.clone();
     }
 }
 
@@ -668,7 +674,7 @@ mod tests {
         checked["body"] = "## Summary\n\nSays what broke. And why.\n\nMore.".into();
         checked["commits"] = serde_json::json!({"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [
             {"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "FAILURE",
-             "checkSuite": {"workflowRun": {"event": "push", "workflow": {"name": "Build"}}}},
+             "checkSuite": {"workflowRun": {"event": "push", "workflow": {"databaseId": 468557071, "name": "Build"}}}},
             {"__typename": "StatusContext", "context": "lint", "state": "PENDING"}
         ]}}}}]});
         let mut unchecked = node(3, "OPEN");
@@ -710,8 +716,8 @@ mod tests {
         assert_eq!(buckets, ["fail", "pending"]);
         assert!(matches!(
             &listing.open[0].status_check_rollup.as_deref().unwrap()[0],
-            PullRequestCheckRollup::CheckRun { workflow_name, event, .. }
-                if workflow_name == "Build" && event == "push"
+            PullRequestCheckRollup::CheckRun { workflow_name, workflow_id, event, .. }
+                if workflow_name == "Build" && *workflow_id == Some(468557071) && event == "push"
         ));
         assert_eq!(
             listing.open[0].review_decision,
