@@ -5,6 +5,7 @@ mod claude_bypass_restart;
 mod courier_receipts;
 mod login_recovery;
 mod native_exit;
+mod streamed_prose;
 
 #[test]
 fn transcript_collection_can_defer_on_a_busy_actor_snapshot() {

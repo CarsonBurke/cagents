@@ -1,0 +1,89 @@
+name: PR guardrails
+
+# Fast (<60s), zero-compile static checks on pull requests targeting main:
+# script-contract verification, provider credential guard, bundled asset hashes,
+# IPC protocol contract, changed-file formatting + include!() ratchet, and
+# Cargo lane isolation.
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-guardrails-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: 1.93.0
+  RUSTUP_AUTO_INSTALL: "0"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  guardrails:
+    name: PR guardrails
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out pull request head
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Ensure origin/main reference is present
+        run: |
+          set -euo pipefail
+          git show-ref --verify --quiet refs/remotes/origin/main || git fetch --no-tags origin main:refs/remotes/origin/main
+
+      - name: Restore the pinned Rust minimal + rustfmt toolchain
+        id: toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/1.93.0-x86_64-unknown-linux-gnu
+            ~/.rustup/update-hashes/1.93.0-x86_64-unknown-linux-gnu
+          key: rustup-1.93.0-x86_64-unknown-linux-gnu-minimal-rustfmt
+
+      - name: Install the pinned formatter
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.toolchain.outputs.cache-hit }}" != "true" ]; then
+            rustup toolchain install 1.93.0 --profile minimal --component rustfmt --no-self-update
+          fi
+          dirname "$(rustup which --toolchain 1.93.0 cargo)" >> "$GITHUB_PATH"
+
+      - name: Verify script-contract manifest and shell syntax
+        run: python3 -I -B scripts/script-contracts verify
+
+      - name: Check provider credential guard
+        run: python3 -I -B scripts/check-credential-guard
+
+      - name: Check bundled asset hashes
+        run: scripts/check-bundled-assets
+
+      - name: Check IPC protocol contract, older clients, and update sources
+        run: |
+          set -euo pipefail
+          base=$(git merge-base HEAD origin/main)
+          python3 -I -B scripts/check-protocol-contract --base-ref "$base"
+          scripts/check-older-clients
+          scripts/check-update-sources
+
+      - name: Check changed-file formatting and include!() ratchet
+        run: |
+          set -euo pipefail
+          scripts/check-format
+          python3 -I -B tests/check_format.py FormatCheck.test_workspace_inventory FormatCheck.test_source_includes_ratchet
+
+      - name: Fetch locked crate index for lane isolation
+        run: cargo fetch --locked --target host-tuple
+
+      - name: Check Cargo lane isolation
+        run: scripts/check-lane-isolation

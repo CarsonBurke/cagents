@@ -276,7 +276,8 @@ impl Handle {
     }
 
     /// Pull request `number` of a project as the project's listing has it,
-    /// or as GitHub says when the listing lacks it or may be behind.
+    /// or as GitHub says when the listing lacks it or may be behind. While
+    /// GitHub is failing, that is whichever of the two is newer.
     fn described<E: ProcessExecutor>(
         &self,
         known: &Known,
@@ -290,14 +291,16 @@ impl Handle {
             };
         };
         let listed = known.listed().find(|listed| listed.number == number);
+        let synced_at_unix_ms = match known.forge {
+            Forge::Synced { at_unix_ms, .. } => Some(at_unix_ms),
+            _ => None,
+        };
+        let read = listed.and_then(|listed| snapshot.read_of(listed));
         // One found by its branch is read on its own, less often than the
         // listing.
-        let read_at_unix_ms = match listed.filter(|listed| snapshot.is_other(listed)) {
-            Some(other) => snapshot.read_of(other).map(|read| read.at_unix_ms),
-            None => match known.forge {
-                Forge::Synced { at_unix_ms, .. } => Some(at_unix_ms),
-                _ => None,
-            },
+        let read_at_unix_ms = match listed {
+            Some(listed) if snapshot.is_other(listed) => read.map(|read| read.at_unix_ms),
+            _ => synced_at_unix_ms,
         };
         let current =
             read_at_unix_ms.is_some_and(|at| now_unix_ms().saturating_sub(at) < LISTED_FOR_MS);
@@ -307,8 +310,9 @@ impl Handle {
             return listed.into();
         }
         let asked = self.describe(gh, &key(&snapshot.repository, number));
+        let listed_at = read.map(|read| read.at_unix_ms).or(synced_at_unix_ms);
         match listed {
-            Some(listed) if asked.pull_request.is_none() => Described {
+            Some(listed) if !asked.is_newer_than(listed, read, listed_at) => Described {
                 error: asked.error,
                 ..listed.into()
             },

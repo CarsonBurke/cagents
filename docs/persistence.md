@@ -193,9 +193,9 @@ counted from them can't be read again.
   priority, first a minute after the daemon started, in steps of at most 4 MiB
   with a rest four times as long after each.
 - What it read is held in memory and saved once a minute while more waits, and
-  at once when nothing does. Each response is known by a hash and changes a
-  page of its own, unless many are saved together: saving after every step
-  wrote 24 GB for a file of 71 MB.
+  at once when nothing does or when a turn that ended has been read. Each
+  response is known by a hash and changes a page of its own, unless many are
+  saved together: saving after every step wrote 24 GB for a file of 71 MB.
 - The place reached in a record is saved in one transaction with what was
   counted up to it. A restart goes on from there, reading at most the last
   minute's again, and later reads take only what was added. A record that was

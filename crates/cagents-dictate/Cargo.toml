@@ -37,7 +37,11 @@ required-features = ["engine"]
 test = false
 bench = false
 
+[build-dependencies]
+cagents-build-meta = { path = "../cagents-build-meta" }
+
 [dependencies]
+cagents-build-meta = { path = "../cagents-build-meta" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 clap = { workspace = true, features = ["derive"], optional = true }
