@@ -126,6 +126,16 @@ fn started_agent_icon(child: &Child) -> Icon {
     }
 }
 
+/// How an agent stands, at the end of its row, as a sidebar row ends. One
+/// that finished well has no mark: it is listed with the finished ones.
+fn state_mark<'a>(state: Icon) -> Option<Element<'a, Message>> {
+    (state != Icon::Check).then(|| {
+        widget::container(crate::sidebar::status_glyph(state, design::ROW_ICON_SIZE))
+            .center_x(Length::Fixed(design::list::ICON))
+            .into()
+    })
+}
+
 /// An agent's `name` in its row, followed by the `model` to tell, if any.
 /// A long model ID gives way before the name does.
 fn with_model<'a>(name: Element<'a, Message>, model: Option<&str>) -> Element<'a, Message> {
@@ -156,8 +166,9 @@ pub(super) fn may_never_have_run(child: &Child) -> bool {
 /// marked so by an Open arrow at its trailing edge while the pointer is
 /// over it or keyboard focus is on it. The row stays the one control: a
 /// click on the arrow is a click on the row, and the keyboard and screen
-/// readers meet it once. Every row that leaves its pane, in the transcript
-/// and in the inspector, is drawn through this.
+/// readers meet it once. Rows that leave their pane, in the transcript and in
+/// the inspector, are drawn through this, but for those whose end already
+/// holds their state.
 pub(super) fn opens_elsewhere<'a>(row: Element<'a, Message>) -> Element<'a, Message> {
     let arrow = widget::container(crate::ui_controls::passive_icon(
         Icon::Open.handle(),
@@ -1032,33 +1043,29 @@ impl Runtime {
         !self.activity.children.is_empty()
     }
 
-    /// An agent's `name` in its row, after its `provider`'s mark where the
-    /// rows show them, explained by `tip`.
-    fn agent_name<'a>(
+    /// An agent's row: `label` after its `provider`'s mark, where the rows
+    /// show them, ended by how it stands, as a sidebar row is.
+    fn list_row<'a>(
         &self,
         provider: Provider,
-        name: Element<'a, Message>,
-        tip: String,
-    ) -> Element<'a, Message> {
-        let named: Element<'a, Message> = if self.marks_providers() {
-            widget::row::with_children(vec![
-                crate::ui_controls::passive_icon(
-                    crate::ui_controls::provider_icon(provider),
-                    design::LEADING_ICON_SIZE,
-                ),
-                name,
-            ])
-            .spacing(space::XS)
-            .align_y(Alignment::Center)
-            .into()
-        } else {
-            name
-        };
-        crate::interaction::tooltip(named, tip)
+        label: Element<'a, Message>,
+        state: Icon,
+    ) -> crate::ui_controls::ListRow<'a, Message> {
+        let mut row = crate::ui_controls::list_row(None, "").label(label).dense();
+        if self.marks_providers() {
+            row = row.icon_element(crate::ui_controls::passive_icon(
+                crate::ui_controls::provider_icon(provider),
+                design::ROW_ICON_SIZE,
+            ));
+        }
+        match state_mark(state) {
+            Some(mark) => row.marks(mark),
+            None => row,
+        }
     }
 
-    /// One subagent's row in the Agents section: its state's glyph, its
-    /// name and, where it differs, its model. Pressed, it opens the
+    /// One subagent's row in the Agents section: its name, where it differs
+    /// its model, and its state's glyph. Pressed, it opens the
     /// subagent's transcript; a live one offers Stop over its end, which
     /// `available` enables.
     fn agent_row<'a>(&'a self, child: &'a chat::Subagent, available: bool) -> Element<'a, Message> {
@@ -1071,19 +1078,15 @@ impl Runtime {
             self.child_name(child),
             self.child_ordinal(child),
         );
-        let name = self.agent_name(self.session.launch.provider, name, description.clone());
+        let name = crate::interaction::tooltip(name, description.clone());
         let model = self.other_model(child.model.as_deref());
         let label = with_model(name, model.as_deref());
-        let mut row = crate::ui_controls::list_row(None, "")
-            .label(label)
-            .icon_element(crate::sidebar::status_glyph(
-                child_icon(child, self.session.launch.provider),
-                design::ROW_ICON_SIZE,
-            ))
+        let provider = self.session.launch.provider;
+        let mut row = self
+            .list_row(provider, label, child_icon(child, provider))
             .name(description)
             .id(card_control_id(target.card, &row_control(&child.id)))
             .selected(selected == Some(child.id.as_str()))
-            .dense()
             .on_press(action(Action::SelectSubagent(
                 target,
                 Some(child.id.clone()),
@@ -1155,8 +1158,8 @@ impl Runtime {
     }
 
     /// The row of an agent the conversation started through cagents: its
-    /// state's glyph, its provider's mark, its name and, where it differs,
-    /// its model. Pressed, one that `opens` brings its own pane forward,
+    /// provider's mark, its name, where it differs its model, and its
+    /// state's glyph. Pressed, one that `opens` brings its own pane forward,
     /// reopening it if it was closed, or its prompt if it ended before that
     /// was sent; another is listed for what it did.
     fn started_agent_row<'a>(&'a self, child: &'a Child, opens: bool) -> Element<'a, Message> {
@@ -1220,24 +1223,33 @@ impl Runtime {
         let name = crate::ui_controls::fade_text(label)
             .limit(CHILD_LABEL_CHARS)
             .into();
-        let name = self.agent_name(child.provider, name, tip);
+        let name = crate::interaction::tooltip(name, tip);
         let label = with_model(name, model.as_deref());
-        let row = crate::ui_controls::list_row(None, "")
-            .label(label)
-            .icon_element(crate::sidebar::status_glyph(
-                started_agent_icon(child),
-                design::ROW_ICON_SIZE,
-            ))
+        let region = crate::ui_controls::hover_reveal::Region::new();
+        let mut row = self
+            .list_row(child.provider, label, started_agent_icon(child))
             .name(if opens {
                 format!("{description}, opens its {shown}")
             } else {
                 description
             })
             .id(card_control_id(target.card, &started_control(child)))
-            .dense()
-            .on_press_maybe(opens.then(|| action(Action::OpenStartedAgent(target, child.agent))))
-            .into();
-        if opens { opens_elsewhere(row) } else { row }
+            .on_press_maybe(opens.then(|| action(Action::OpenStartedAgent(target, child.agent))));
+        if !opens {
+            return row.into();
+        }
+        // Where a press leads takes the place of how it stands.
+        row = row.hover_actions(
+            widget::container(crate::ui_controls::passive_icon(
+                Icon::Open.handle(),
+                design::COMPACT_ICON_SIZE,
+            ))
+            .center_x(Length::Fixed(design::list::ICON + design::list::INSET))
+            .padding(iced::Padding::ZERO.right(design::list::INSET)),
+            &region,
+            crate::app::pane_inspector::inspector_ground,
+        );
+        crate::ui_controls::hover_reveal::region(row, &region)
     }
 
     /// The Agents section's rows, which hold still under the pointer. A

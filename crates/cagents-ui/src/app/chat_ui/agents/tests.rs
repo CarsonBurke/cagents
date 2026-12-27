@@ -1595,6 +1595,39 @@ fn subagent_bar_stop_button_describes_that_conversation_carries_on() {
     );
 }
 
+/// A row says who the agent is first and how it stands last, as a sidebar
+/// row does; one that finished well has nothing more to say.
+#[test]
+fn an_agents_state_ends_its_row() {
+    use cosmic::iced::advanced::{Layout, layout, widget::Tree};
+    fn icons(at: Layout<'_>, found: &mut Vec<iced::Rectangle>) {
+        let bounds = at.bounds();
+        let size = f32::from(design::ROW_ICON_SIZE);
+        if at.children().next().is_none() && bounds.size() == iced::Size::new(size, size) {
+            found.push(bounds);
+        }
+        at.children().for_each(|child| icons(child, found));
+    }
+    const WIDTH: f32 = 320.0;
+    for (status, marked) in [(Running, true), (Failed, true), (Succeeded, false)] {
+        let (runtime, _handle) = runtime_with(vec![named("scout", "Scout", status, false)]);
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = runtime.agent_row(&runtime.snapshot.subagents[0], true);
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(WIDTH, 40.0)),
+        );
+        let mut found = Vec::new();
+        icons(Layout::new(&node), &mut found);
+        assert_eq!(found.len(), usize::from(marked), "{status:?}: {found:?}");
+        for icon in found {
+            assert!(icon.x > WIDTH - 40.0, "{status:?}: {icon:?}");
+        }
+    }
+}
+
 /// #8247: a running subagent blocked by a usage limit is treated as waiting
 /// (warning colour, usage-limit icon instead of a spinner), and a running
 /// subagent's bar state matches the transcript's own activity words.
