@@ -32,8 +32,8 @@ struct Server {
     requests: Cell<u32>,
     /// Ends each of the next connections after this many bytes.
     cuts: RefCell<Vec<u64>>,
-    /// Happens while somebody reads the status.
-    meanwhile: RefCell<Option<Box<dyn FnOnce()>>>,
+    /// What happens while somebody reads a file for the next time.
+    meanwhile: RefCell<BTreeMap<&'static str, Box<dyn FnOnce()>>>,
 }
 
 struct Connection(Rc<Server>, io::Take<io::Cursor<Vec<u8>>>);
@@ -58,9 +58,8 @@ impl Fetch for Rc<Server> {
         if self.away.get() || (path == NIGHTLY && self.nightly_away.get()) {
             return Err(FetchError::Offline("nobody answers".into()));
         }
-        if path == STATUS
-            && let Some(meanwhile) = self.meanwhile.take()
-        {
+        let meanwhile = self.meanwhile.borrow_mut().remove(path);
+        if let Some(meanwhile) = meanwhile {
             meanwhile();
         }
         let files = self.files.borrow();
@@ -184,6 +183,16 @@ impl World {
             Some(bytes) => files.insert(NIGHTLY.into(), bytes.into()),
             None => files.remove(NIGHTLY),
         };
+    }
+
+    /// Lets nothing be written down once the next look reads the status, until
+    /// it reads the name of the nightly.
+    pub(crate) fn full_until_the_nightly(&self) {
+        let blocks = self.prefix.join(".state.json.new");
+        let gone = blocks.clone();
+        let mut meanwhile = self.server.meanwhile.borrow_mut();
+        meanwhile.insert(STATUS, Box::new(move || fs::create_dir(blocks).unwrap()));
+        meanwhile.insert(NIGHTLY, Box::new(move || fs::remove_dir(gone).unwrap()));
     }
 
     /// Makes a release that is published already the one for everybody.
@@ -712,7 +721,7 @@ fn a_slow_look_does_not_undo_what_another_one_read() {
             })
             .unwrap();
     });
-    *world.server.meanwhile.borrow_mut() = Some(newer);
+    world.server.meanwhile.borrow_mut().insert(STATUS, newer);
     assert!(world.prepare().unwrap().is_none());
     let state = world.install.state();
     assert_eq!((state.status_number, state.withdrawn.len()), (2, 1));
