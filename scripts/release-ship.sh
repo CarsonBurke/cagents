@@ -570,12 +570,18 @@ withhold_nightly() {
 }
 
 withhold() {
-    local state
+    local state named
     trap remove_scratch EXIT
     trap 'exit 1' HUP INT TERM
     state=$(release_state) || exit 1
     [[ $state != none && $state != draft ]] || fail "$TAG is not published"
     withhold_nightly || fail "$TAG may still be offered to those who get nightlies; run the same command again"
+    # A newer one they are offered can lead builds of an older trust generation here.
+    if [[ -n $NAMED ]] && ! up_to "$NAMED" "$VERSION"; then
+        named=$(leads_to "v$NAMED") || exit 1
+        ! grep -q "^$TAG " <<< "$named" \
+            || fail "v$NAMED, which those who get nightlies are offered, still leads builds of an older trust generation to $TAG. To stop that too: scripts/release withhold $NAMED"
+    fi
 }
 
 # Gives up the shipped version for REASON: main starts the next one.

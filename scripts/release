@@ -67,7 +67,9 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    nightly again: they are offered the one before it instead,
                    those who get nightlies are still offered it, and
                    computers that have VERSION keep it. You can offer it
-                   again later. For a release that must not come back, see
+                   again later. Refused if either leads builds of an older
+                   trust generation to a release that is not offered to
+                   everybody now. For a release that must not come back, see
                    docs/releasing.md#taking-a-release-back.
   withhold VERSION
                    Stop offering the nightly VERSION to those who get
@@ -1813,7 +1815,7 @@ published_metadata() {
 # Makes a nightly whose canaries passed the release every installed cagents
 # offers from then on. If main still declares its version, it takes the next.
 offer_release() {
-    local state digest answer latest body
+    local state digest answer latest newest body
     AGAIN="scripts/release offer $VERSION"
     trap remove_scratch EXIT
     trap 'exit 1' HUP INT TERM
@@ -1830,9 +1832,10 @@ offer_release() {
             [[ $(repository_git show "$MAIN:scripts/release-metadata") != *"\"$TAG\","* ]] \
                 || fail "main gave $TAG up, so nobody is offered it: see ABANDONED_TAGS in scripts/release-metadata"
             # publish-release refuses this too, but only after the canaries ran.
-            latest=$(latest_release) || exit 1
-            [[ $(printf '%s\n' "$latest" "$TAG" | sort -V | tail -n1) == "$TAG" ]] \
-                || fail "everybody is offered $latest already, which is newer than $TAG"
+            # The newest one still offered can be newer than GitHub's latest.
+            newest=$(published_releases | jq -r 'map(select(.nightly | not)) | last.tag // empty') || exit 1
+            [[ $(printf '%s\n' "$newest" "$TAG" | sort -V | tail -n1) == "$TAG" ]] \
+                || fail "everybody was offered $newest already, which is newer than $TAG"
             digest=$(published_metadata) || exit 1
             if [[ $YES == false ]]; then
                 printf 'Offering %s makes it the update every installed cagents offers.\n' "$TAG"
@@ -1857,6 +1860,40 @@ offer_release() {
     start_next_version
 }
 
+# The published releases, oldest first: each its GitHub ID, tag and description,
+# and whether it is a nightly or was taken back, so not offered to everybody.
+published_releases() {
+    gh api --hostname github.com --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -cse '
+        [.[][] | select(.draft == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
+            | {id, tag: .tag_name, nightly: (.prerelease == true), body: (.body // "")}]
+        | sort_by(.tag | ltrimstr("v") | split(".") | map(tonumber))' || fail 'cannot read the releases on GitHub'
+}
+
+# Prints which release the metadata of TAG offers to each trust generation, one
+# "vX.Y.Z FILE" a line. Needs scratch_directory first.
+leads_to() {
+    local tag=$1 directory=$SHIP_DIR/metadata-$1 file leads
+    mkdir -p "$directory"
+    gh release download "$tag" -R "$GITHUB_REPOSITORY" -D "$directory" --clobber -p 'release-metadata*.json' \
+        || fail "cannot download the metadata of $tag; run the same command again"
+    for file in "$directory"/release-metadata*.json; do
+        leads=$(metadata_version "$file")
+        [[ -n $leads ]] || fail "cannot read which release $tag offers in ${file##*/}"
+        printf 'v%s %s\n' "$leads" "${file##*/}"
+    done
+}
+
+# Refuse to offer TAG while it leads builds of an older trust generation to
+# another of RELEASES that is not offered to everybody now. OTHERWISE says what then.
+require_leads_to_offered() {
+    local tag=$1 releases=$2 otherwise=$3 named leads file
+    named=$(leads_to "$tag") || exit 1
+    while read -r leads file; do
+        [[ $leads == "$tag" ]] || jq -e --arg tag "$leads" 'any(.[]; .tag == $tag and (.nightly | not))' <<< "$releases" >/dev/null \
+            || fail "$tag would offer $leads, which is not offered to everybody now, to builds of an older trust generation ($file)$otherwise"
+    done <<< "$named"
+}
+
 # Makes the newest release everybody was offered a nightly again. The one before
 # it becomes the latest first, so GitHub never has to pick one, and as the older
 # of the two it leads no trust generation to this one. Cut off, it goes on from
@@ -1867,10 +1904,7 @@ make_nightly() {
         || fail "$TAG has no file lists, which offer requires, so it could never be offered again; the first release with them is v0.2.20"
     trap remove_scratch EXIT
     trap 'exit 1' HUP INT TERM
-    releases=$(gh api --hostname github.com --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -cse '
-        [.[][] | select(.draft == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
-            | {id, tag: .tag_name, nightly: (.prerelease == true), body: (.body // "")}]
-        | sort_by(.tag | ltrimstr("v") | split(".") | map(tonumber))') || fail 'cannot read the releases on GitHub'
+    releases=$(published_releases) || exit 1
     state=$(jq -r --arg tag "$TAG" --arg marker "$OFFERED_MARKER" '
         (map(select(.nightly | not)) | last.tag) as $newest
         | map(select(.tag == $tag))[0]
@@ -1886,6 +1920,7 @@ make_nightly() {
             read_nightly || fail "cannot tell whether $TAG was withheld; run the same command again"
             # One that was never offered to them can have failed its canaries.
             if [[ $WITHHELD == "$VERSION" ]]; then
+                require_leads_to_offered "$TAG" "$releases" ", so it stays withheld. Release the next version instead"
                 offer_nightly again || fail "$TAG may not be offered to those who get nightlies yet; run the same command again"
             elif [[ $NAMED != "$VERSION" ]]; then
                 printf 'Those who get nightlies are offered %s, not %s.\n' "${NAMED:-what everybody is}" "$VERSION"
@@ -1898,8 +1933,16 @@ make_nightly() {
             latest=$(latest_release) || exit 1
             [[ $latest == "$TAG" || $latest == "$previous" ]] \
                 || fail "the latest release is $latest, not $TAG, so nobody is offered $TAG; see docs/releasing.md#taking-a-release-back"
+            scratch_directory
+            require_leads_to_offered "$previous" "$releases" ", so $TAG stays as it is. To stop offering $TAG, take it back for good, but don't make $previous the latest instead: docs/releasing.md#taking-a-release-back says how to choose one"
+            require_leads_to_offered "$TAG" "$releases" ", so it can't be a nightly, nor be offered again. Take it back for good: docs/releasing.md#taking-a-release-back"
             if [[ $YES == false ]]; then
-                printf 'Everybody is offered %s again instead of %s. Computers that have %s keep it.\n' "$previous" "$TAG" "$TAG"
+                if [[ $latest == "$previous" ]]; then
+                    printf 'Everybody is offered %s already.' "$previous"
+                else
+                    printf 'Everybody is offered %s again instead of %s.' "$previous" "$TAG"
+                fi
+                printf ' Computers that have %s keep it.\n' "$TAG"
                 read -r -p "Type $VERSION to make it a nightly: " answer || :
                 [[ $answer == "$VERSION" ]] || fail 'nothing changed'
             fi
@@ -1907,7 +1950,6 @@ make_nightly() {
             offer_nightly again || fail "cannot offer $TAG to those who get nightlies; run the same command again"
             gh api --hostname github.com --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -f make_latest=true >/dev/null \
                 || fail "cannot make $previous the latest release; run the same command again"
-            scratch_directory
             jq -r --arg tag "$TAG" --arg marker "$OFFERED_MARKER" '.[] | select(.tag == $tag).body
                 | split("\n") | map(select(rtrimstr("\r") != $marker)) | join("\n")' <<< "$releases" > "$SHIP_DIR/body"
             id=$(jq -r --arg tag "$TAG" '.[] | select(.tag == $tag).id' <<< "$releases")
