@@ -5,6 +5,7 @@ pub(super) mod holds;
 pub(super) mod limits;
 pub(super) mod sandbox;
 pub(super) mod saved_conversation;
+pub(super) mod widening;
 
 pub(in crate::host) use admission::Selection;
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};

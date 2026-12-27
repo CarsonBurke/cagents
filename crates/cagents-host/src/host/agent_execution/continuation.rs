@@ -5184,7 +5184,7 @@ fn take_name(
 /// that can't has the mode its process started in, which its provider's own
 /// settings can decide, and there is no control to choose another. So nothing
 /// is kept of it for the next process, which would wait for that for good.
-fn changes_modes(provider: Provider) -> bool {
+pub(super) fn changes_modes(provider: Provider) -> bool {
     !permission_mode::draft_modes(provider).is_empty()
 }
 

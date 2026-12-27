@@ -175,6 +175,7 @@ const AGENT_SANDBOX_SCHEMA: u32 = 72;
 const ADDITIONS_SCHEMA: u32 = 73;
 pub(in crate::host) use execution::live_agent_source;
 pub(in crate::host) use execution::sandbox::{Led, Sandbox, started_by_person};
+pub(in crate::host) use execution::widening::Widening;
 
 /// Wait for another connection's writer rather than failing at admission.
 /// Read-then-write transactions must start immediate so SQLite can use this
