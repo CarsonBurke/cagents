@@ -840,6 +840,19 @@ pub enum ExecutionCapture {
     },
 }
 
+/// What a stop does to a turn the provider began by itself after the turn it was
+/// asked during, or between two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReach {
+    /// The turn is none of the stop's.
+    Missed,
+    /// The turn may be the stop's to end: whose it is, or whether the provider
+    /// took the stop, isn't known yet.
+    Open,
+    /// The stop was sent to the turn.
+    Reached,
+}
+
 #[derive(Debug)]
 pub struct HistoryAppend {
     pub after: Option<String>,
@@ -1410,6 +1423,11 @@ pub trait Adapter: Send {
     /// with it, so it waits.
     fn stop_unconfirmed(&self) -> bool {
         false
+    }
+    /// What the last stop does to the turn under way, when that turn began
+    /// after the one it was asked during had ended.
+    fn stop_reach(&self) -> StopReach {
+        StopReach::Missed
     }
     /// Whether the provider says it is compacting the conversation now, by
     /// itself or when asked to: the snapshot's `compacting`, which tells the
