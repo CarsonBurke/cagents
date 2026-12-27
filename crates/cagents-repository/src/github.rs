@@ -1822,6 +1822,41 @@ impl GitHubError {
         }
     }
 
+    /// Whether GitHub was reached but failed, or took too long, to answer, as
+    /// it does when a query asks too much of it. A failure to connect, a
+    /// refusal and a rate limit say nothing of the query.
+    pub fn is_unanswered(&self) -> bool {
+        // GitHub ends a GraphQL query that runs too long with an error like
+        // these, under a status of 200, 502 or 504.
+        let gave_up = |said: &str| {
+            [
+                "Something went wrong while executing your query",
+                "couldn't respond to your request in time",
+            ]
+            .iter()
+            .any(|message| said.contains(message))
+        };
+        let status = |stdout: &[u8]| {
+            let headers = &stdout[..stdout.len() - graphql_body(stdout).len()];
+            http_status(headers).is_some_and(|status| (500..600).contains(&status))
+        };
+        if self.rate_limit().is_some() {
+            return false;
+        }
+        match self {
+            Self::Process(failure) => {
+                failure.kind == ProcessFailureKind::TimedOut
+                    || status(&failure.stdout)
+                    || gave_up(&String::from_utf8_lossy(&failure.stderr))
+            }
+            Self::InvalidResponse { source, process } => {
+                status(&process.stdout) || source.is_unanswered()
+            }
+            Self::Inspection(message) => gave_up(message),
+            _ => false,
+        }
+    }
+
     pub fn rate_limit(&self) -> Option<polling::RateLimit> {
         match self {
             Self::RateLimited { limit } => Some(limit.clone()),
