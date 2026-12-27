@@ -3098,12 +3098,12 @@ fn a_reader_message_reaching_work_under_way_is_a_steer() {
     }
     impl Transcript {
         fn apply(&mut self, mut event: Event) {
-            let store = &self.store;
+            let store = std::cell::RefCell::new(&mut self.store);
             self.turn.place(
                 &mut event,
                 |_| false,
-                |id| store.holds(id),
-                || store.worked_since_reader(),
+                |id| store.borrow().holds(id),
+                || store.borrow_mut().worked_since_reader(),
             );
             self.store.apply(event).unwrap();
         }
@@ -3199,6 +3199,12 @@ fn a_reader_message_reaching_work_under_way_is_a_steer() {
     transcript.apply(Event::TurnSettled);
     transcript.apply(Event::TurnAdopted);
     transcript.apply(text("adopted steer", Role::User));
+    // So has one whose only work is prose the store hasn't written yet.
+    transcript.apply(Event::TurnSettled);
+    transcript.apply(text("began it", Role::User));
+    transcript.apply(streamed("adopted prose"));
+    transcript.apply(Event::TurnAdopted);
+    transcript.apply(text("adopted prose steer", Role::User));
     let expect = |placements: &[(&str, bool)]| -> Vec<(String, bool)> {
         placements
             .iter()
@@ -3217,6 +3223,8 @@ fn a_reader_message_reaching_work_under_way_is_a_steer() {
             ("after", false),
             ("adopted early", false),
             ("adopted steer", true),
+            ("began it", false),
+            ("adopted prose steer", true),
         ])
     );
     // A cleared conversation has no turn at work.

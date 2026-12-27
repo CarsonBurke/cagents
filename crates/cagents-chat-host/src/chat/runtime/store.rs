@@ -292,6 +292,8 @@ struct PendingAppend {
     id: String,
     kind: AppendKind,
     body: String,
+    /// When the daemon saw its first fragment, and its latest.
+    began: Option<u64>,
     at: Option<u64>,
 }
 
@@ -1491,7 +1493,10 @@ impl Store {
     /// does anything there reads as a steer.
     /// The transcript read newest first stops at the first row that settles
     /// it, so this costs the rows since the agent last spoke or acted.
-    pub(super) fn worked_since_reader(&self) -> bool {
+    pub(super) fn worked_since_reader(&mut self) -> bool {
+        // What is held is the agent's latest work. If it can't be written it
+        // stays held, and the next event's write reports the failure.
+        let _ = self.flush_pending();
         let read = || -> Result<bool, StoreError> {
             let mut statement = self
                 .db
@@ -2510,24 +2515,28 @@ impl Store {
                 thinking,
                 delta,
             } => {
+                let at = observed_at();
                 out.extend(
                     self.buffer_append(PendingAppend {
                         id,
                         kind: AppendKind::Text { role, thinking },
                         body: delta,
-                        at: observed_at(),
+                        began: at,
+                        at,
                     })?
                     .map(nonfatal),
                 );
                 return Ok(out);
             }
             Event::ToolInputDelta { id, offset, delta } => {
+                let at = observed_at();
                 out.extend(
                     self.buffer_append(PendingAppend {
                         id,
                         kind: AppendKind::ToolInput { offset },
                         body: delta,
-                        at: observed_at(),
+                        began: at,
+                        at,
                     })?
                     .map(nonfatal),
                 );
@@ -2726,11 +2735,9 @@ impl Store {
 
     fn write_append(&mut self, append: &PendingAppend) -> Result<Option<String>, StoreError> {
         match append.kind {
-            AppendKind::Text { role, thinking } => {
-                self.append_text(&append.id, role, thinking, &append.body, append.at)
-            }
+            AppendKind::Text { role, thinking } => self.append_text(append, role, thinking),
             AppendKind::ToolInput { offset } => {
-                self.append_tool_input(&append.id, offset, &append.body, append.at)?;
+                self.append_tool_input(append, offset)?;
                 Ok(None)
             }
         }
@@ -2738,11 +2745,10 @@ impl Store {
 
     fn append_tool_input(
         &mut self,
-        id: &str,
+        append: &PendingAppend,
         offset: usize,
-        delta: &str,
-        at: Option<u64>,
     ) -> Result<(), StoreError> {
+        let (id, delta) = (append.id.as_str(), append.body.as_str());
         let cached: Option<(Vec<u8>, usize)> = self
             .db
             .prepare_cached("SELECT metadata,len0 FROM items WHERE id=?1")?
@@ -2768,8 +2774,8 @@ impl Store {
             // continuation arrives. Leave that item intact.
             return Ok(());
         }
-        item.started_at = item.started_at.or(item.at).or(at);
-        item.at = at;
+        item.started_at = item.started_at.or(item.at).or(append.began);
+        item.at = append.at;
         let metadata = postcard::to_stdvec(&item)?;
         let transaction = self.db.transaction()?;
         if offset == 0 && length != 0 && !delta.is_empty() {
@@ -2795,12 +2801,11 @@ impl Store {
 
     fn append_text(
         &mut self,
-        id: &str,
+        append: &PendingAppend,
         role: Role,
         thinking: bool,
-        delta: &str,
-        at: Option<u64>,
     ) -> Result<Option<String>, StoreError> {
+        let (id, delta) = (append.id.as_str(), append.body.as_str());
         let mut warning = None;
         if !self.exists(id)? {
             if self.exists(&uncached_notice_id(id))? {
@@ -2825,7 +2830,7 @@ impl Store {
                     started_at: None,
                     at: None,
                 },
-                ItemOrigin::Live { at },
+                ItemOrigin::Live { at: append.began },
                 None,
             )?;
             warning = notice;
@@ -2849,8 +2854,8 @@ impl Store {
         if !delta.is_empty() {
             // A streaming item is restamped by every delta, so the stamp a
             // finished item carries is the moment its last delta arrived.
-            item.started_at = item.started_at.or(item.at).or(at);
-            item.at = at;
+            item.started_at = item.started_at.or(item.at).or(append.began);
+            item.at = append.at;
             let stamped = postcard::to_stdvec(&item)?;
             let transaction = self.db.transaction()?;
             insert_body(&transaction, id, 0, length, delta)?;
