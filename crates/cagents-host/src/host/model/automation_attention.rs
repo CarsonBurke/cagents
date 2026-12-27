@@ -121,6 +121,13 @@ pub(super) fn stage(tx: &Transaction<'_>, run: &Run) -> Result<(), ExecutionErro
         [run.id.to_string()],
     )?;
     let Some(kind) = kind else { return Ok(()) };
+    // What it decided is told in the chats it answered. It may finish many
+    // times an hour, with nothing to come and see.
+    if kind == Kind::Succeeded
+        && super::automation_prompts::answers_prompts(tx, *id).map_err(ExecutionError::Reject)?
+    {
+        return Ok(());
+    }
     if repeats_failure(tx, *id, run, firing.revision)? {
         return Ok(());
     }
@@ -912,7 +919,8 @@ mod tests {
         // One stopped, as for hanging, is no news and ends no streak.
         assert!(end(State::Cancelled).is_empty());
         assert!(end(State::Failed).is_empty());
-        assert_eq!(end(State::Succeeded), [Kind::Succeeded]);
+        // One that works ends it, with nothing to come and see.
+        assert!(end(State::Succeeded).is_empty());
         assert_eq!(end(State::Cancelled), [Kind::Cancelled]);
         assert!(end(State::Cancelled).is_empty());
         // Nor does one start a streak.

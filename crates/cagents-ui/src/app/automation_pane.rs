@@ -1,9 +1,8 @@
 //! Commit a user's claim to an automatic pane before applying its chat actions.
 //!
-//! A background run is shown only because it waits for the person, so reading
-//! and answering it leave the conversation with its automation. Its pane then
-//! stays for as long as it is in view, whatever the shared view says, and goes
-//! once the person has left it.
+//! Reading and answering a run under way leave the conversation with its
+//! automation, whose next run takes its place. Its pane stays for as long as
+//! it is in view, whatever the shared view says.
 
 use super::automation_ui::transport;
 use super::request_failure::Activity;
@@ -15,7 +14,7 @@ use crate::model::ChannelId;
 pub(super) struct State {
     pending: HashMap<CardId, Pending>,
     opened: HashSet<CardId>,
-    /// The background runs' panes in view, which their automations keep.
+    /// The runs' panes in view, which their automations keep.
     reading: HashSet<CardId>,
     pub(super) offscreen_keyboard: Option<CardId>,
 }
@@ -101,7 +100,7 @@ impl State {
 }
 
 impl Interaction {
-    /// Whether this makes a background run's conversation the person's, as a
+    /// Whether this makes a run's conversation the person's, as a
     /// message of their own does and reading or answering it doesn't.
     fn claims(&self) -> bool {
         match self {
@@ -260,7 +259,7 @@ impl Cagents {
                     return None;
                 }
                 let agent = crate::model::AgentId::from_uuid(card.as_uuid());
-                client.background_run_keeps(automation, agent).ok()
+                client.automation_keeps_run(automation, agent).ok()
             })
             .await
             .ok()
@@ -416,7 +415,7 @@ impl Cagents {
                     // person sees.
                     if let Some(automation) = read_of
                         && client
-                            .background_run_keeps(automation, agent)
+                            .automation_keeps_run(automation, agent)
                             .unwrap_or(false)
                     {
                         return Ok((true, None));

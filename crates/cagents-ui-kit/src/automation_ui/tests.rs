@@ -2303,7 +2303,7 @@ fn run_history_opens_a_live_fresh_terminal_until_it_finishes() {
 }
 
 #[test]
-fn run_history_opens_a_completed_hidden_chat_with_a_saved_conversation() {
+fn run_history_opens_a_completed_chat_with_a_saved_conversation() {
     use crate::agent_execution::{HostedSession, Placement, State as RunState};
     use crate::automations::FiringState;
     use crate::model::{
@@ -2313,7 +2313,6 @@ fn run_history_opens_a_completed_hidden_chat_with_a_saved_conversation() {
 
     let mut detail = diagnostic_run(None, None);
     detail.definition.session_mode = SessionMode::Fresh;
-    detail.definition.visibility = Some(Visibility::Headless);
     detail.firing.state = FiringState::Succeeded;
     detail.run.as_mut().unwrap().state = RunState::Succeeded;
     detail.agent = Some(Agent {
@@ -3705,7 +3704,7 @@ fn saved_effort(state: &State) -> Result<Option<String>, String> {
 }
 
 #[test]
-fn a_new_automation_saves_with_its_agent_visible_by_default() {
+fn a_new_automation_needs_only_its_instructions_and_name() {
     let (mut state, _) = editing(None, None);
     state.update(Action::CancelEdit);
     state.update(Action::New);
@@ -3723,7 +3722,8 @@ fn a_new_automation_saves_with_its_agent_visible_by_default() {
     else {
         panic!("a new automation should save: {:?}", state.error);
     };
-    assert_eq!(definition.visibility, Some(Visibility::Headfull));
+    assert_eq!(definition.name, "Daily review");
+    assert_eq!(definition.visibility, None);
 }
 
 /// One field takes a time the ways people type one, and refuses one that
@@ -3952,7 +3952,6 @@ fn more_settings_open_for_what_was_chosen_or_is_missing() {
     let opens = |saved: Option<&AccountChoice>, account_chosen| {
         let mut selected = automation();
         let definition = &mut selected.definition;
-        definition.visibility = None;
         definition.agent.account = saved.map(|account| account.id.clone());
         definition.account_chosen = account_chosen;
         let target = definition.agent.target.clone();
@@ -3994,42 +3993,6 @@ fn more_settings_open_for_what_was_chosen_or_is_missing() {
     state.update(Action::Field(Field::Name, "x".repeat(4096)));
     assert!(state.update(Action::Save).is_none());
     assert!(open(&state));
-}
-
-#[test]
-fn editing_visibility_tracks_unsaved_changes_and_saves_the_selected_mode() {
-    for (saved, show, expected) in [
-        (None, false, Visibility::Headless),
-        (Some(Visibility::Headless), true, Visibility::Headfull),
-        (Some(Visibility::Headfull), false, Visibility::Headless),
-    ] {
-        let (mut state, mut existing) = editing(None, None);
-        state.update(Action::CancelEdit);
-        existing.definition.visibility = saved;
-        state.selected = Some(existing.clone());
-        state.update(Action::Edit);
-        assert_eq!(
-            state.draft.as_ref().unwrap().visibility,
-            saved.unwrap_or_default()
-        );
-        assert!(!state.draft_dirty());
-
-        state.update(Action::ShowAgent(show));
-        assert!(state.draft_dirty());
-        state.update(Action::ShowAgent(!show));
-        assert!(!state.draft_dirty());
-        state.update(Action::ShowAgent(show));
-
-        let Some(Effect::Request {
-            request: Request::Edit { definition, .. },
-            ..
-        }) = state.update(Action::Save)
-        else {
-            panic!("visibility should save: {:?}", state.error);
-        };
-        assert_eq!(definition.visibility, Some(expected));
-        assert!(definition.same_execution_as(&existing.definition));
-    }
 }
 
 /// The default may name another provider than the one chosen since, whose

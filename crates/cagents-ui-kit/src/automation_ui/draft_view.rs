@@ -621,7 +621,7 @@ impl Draft {
         name.into()
     }
 
-    /// How its runs are started and shown, and a new automation's name.
+    /// How its runs are started, and a new automation's name.
     fn run_settings(&self) -> Element<'_, Action> {
         let mut runs = widget::column::with_children(Vec::new()).spacing(space::S);
         if self.base.is_none() {
@@ -659,15 +659,6 @@ impl Draft {
                 .name("Start over when idle for"),
             ));
         }
-        runs = runs
-            .push(
-                crate::ui_controls::field::checkbox(self.visibility == Visibility::Headfull)
-                    .label("Show each run in the window")
-                    .on_toggle(Action::ShowAgent),
-            )
-            .push(crate::design::caption(
-                "When off, a run appears only if it stops to ask you something. Find the others in Run history.",
-            ));
         if self.takes_precheck() {
             runs = runs
                 .push(

@@ -306,14 +306,6 @@ fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
                         observation.turn,
                     );
                 }
-                if *recorded
-                    && observation.update == Update::Waiting
-                    && let Some(store) = store.as_deref_mut()
-                    && let Err(error) = store.show_waiting_automation_run(observation.run)
-                {
-                    tracing::warn!(%error, run = %observation.run,
-                        "cannot show the automation run that waits for an answer");
-                }
             }
             let retry = {
                 if store.is_none() && host.services().execution_registry().is_some() {

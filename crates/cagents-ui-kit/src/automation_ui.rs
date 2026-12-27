@@ -211,7 +211,6 @@ pub enum Action {
     AtOnce(usize),
     Schedule(usize),
     Weekday(usize),
-    ShowAgent(bool),
     Reuse(bool),
     /// Chooses how long its agent stays for the next run, from
     /// [`Draft::reuse_times`].
@@ -652,7 +651,6 @@ struct DraftValues {
     at_once: u32,
     schedule: usize,
     weekday: usize,
-    visibility: Visibility,
     reuse: bool,
     reuse_minutes: Option<u32>,
     precheck: bool,
@@ -711,7 +709,6 @@ pub struct Draft {
     at_once: u32,
     schedule: usize,
     weekday: usize,
-    visibility: Visibility,
     reuse: bool,
     /// How long its agent stays for the next run, when it reuses one.
     reuse_minutes: Option<u32>,
@@ -777,7 +774,6 @@ impl Draft {
             builtin: None,
             schedule: 1,
             weekday: 0,
-            visibility: Visibility::Headfull,
             reuse: false,
             reuse_minutes: None,
             precheck: false,
@@ -889,7 +885,6 @@ impl Draft {
                 may_leave,
             });
         }
-        self.visibility = definition.visibility.unwrap_or_default();
         self.reuse = definition.session_mode == SessionMode::Reuse;
         self.reuse_minutes = definition.reuse_minutes;
         self.prompt = text_editor::Content::with_text(&definition.prompt);
@@ -1018,7 +1013,6 @@ impl Draft {
             at_once: self.at_once,
             schedule: self.schedule,
             weekday: self.weekday,
-            visibility: self.visibility,
             reuse: self.reuse,
             reuse_minutes: self.reuse_minutes,
             precheck: self.precheck,
@@ -1205,7 +1199,7 @@ impl Draft {
         let reuse_minutes =
             builtin::chose_reuse_time(&reference, target, self.reuse, self.reuse_minutes)
                 .then_some(self.reuse_minutes);
-        let (account, chosen, visibility) = (self.account, self.account_chosen, self.visibility);
+        let (account, chosen) = (self.account, self.account_chosen);
         let provider = self.provider;
         self.fill(&default);
         // An account belongs to one provider.
@@ -1213,7 +1207,6 @@ impl Draft {
             self.account = account;
             self.account_chosen = chosen;
         }
-        self.visibility = visibility;
         if let Some(minutes) = reuse_minutes
             && self.reuse
         {
@@ -1337,8 +1330,7 @@ impl Draft {
             || !self.launch.model.is_empty()
             || self.launch.effort.is_some()
             || self.precheck
-            || self.reuse
-            || self.visibility != Visibility::default();
+            || self.reuse;
     }
 
     /// Whether a refusal to save is about something under "Show more
@@ -1477,7 +1469,7 @@ impl Draft {
                 reasoning_effort: self.launch.effort.clone(),
             },
             when,
-            visibility: Some(self.visibility),
+            visibility: None,
             session_mode: if self.reuses() {
                 SessionMode::Reuse
             } else {
@@ -2264,7 +2256,6 @@ impl State {
             | Action::Account(..)
             | Action::Model(..)
             | Action::Effort(..)
-            | Action::ShowAgent(..)
             | Action::Reuse(..)
             | Action::Command(..)
             | Action::CommandInput(..)
@@ -2323,11 +2314,11 @@ impl State {
         let automation = self.selected.as_ref().filter(|open| open.id == id)?;
         if automation.blocked.is_some() {
             Some(
-                "It’s stopped at a run. Until that is settled, only its name, whether its runs show in the window and when its chat starts over can be changed.",
+                "It’s stopped at a run. Until that is settled, only its name and when its chat starts over can be changed.",
             )
         } else if automation.active_firing.is_some() {
             Some(
-                "It has a run under way. Until that ends or is cancelled, only its name, whether its runs show in the window and when its chat starts over can be changed.",
+                "It has a run under way. Until that ends or is cancelled, only its name and when its chat starts over can be changed.",
             )
         } else {
             None
@@ -4442,15 +4433,6 @@ impl State {
             Action::Weekday(index) if index < WEEKDAYS.len() => {
                 if let Some(draft) = &mut self.draft {
                     draft.weekday = index;
-                }
-            }
-            Action::ShowAgent(show) => {
-                if let Some(draft) = &mut self.draft {
-                    draft.visibility = if show {
-                        Visibility::Headfull
-                    } else {
-                        Visibility::Headless
-                    };
                 }
             }
             Action::Reuse(value) => {

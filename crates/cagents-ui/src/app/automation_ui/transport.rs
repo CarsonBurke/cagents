@@ -71,20 +71,22 @@ impl Connection {
             .map(|pane| pane.is_some())
     }
 
-    /// Whether `agent`'s chat is `automation`'s own background run, shown
-    /// because it waited for the person, which reading must leave with the
-    /// automation. A daemon that says nothing of a run's visibility has none.
-    pub(in crate::app) fn background_run_keeps(
+    /// Whether `agent`'s chat stays `automation`'s while it is read: that of a
+    /// run under way, or the one its next run goes on in. Anything else a
+    /// person opens is theirs from then on.
+    pub(in crate::app) fn automation_keeps_run(
         &mut self,
         automation: uuid::Uuid,
         agent: crate::model::AgentId,
     ) -> Result<bool, crate::control::ControlError> {
-        use crate::automations::Visibility;
         let Response::Automation(automation) =
             self.request_with_visibility(Request::Show { id: automation })?
         else {
             return Ok(false);
         };
+        if automation.reuse_agent == Some(agent) {
+            return Ok(true);
+        }
         for id in automation.held() {
             let Response::Detail(detail) =
                 self.request_with_visibility(Request::ShowFiring { id })?
@@ -92,8 +94,7 @@ impl Connection {
                 continue;
             };
             if detail.agent.as_ref().is_some_and(|run| run.id == agent) {
-                return Ok(detail.definition.visibility == Some(Visibility::Headless)
-                    && !detail.chat_detached
+                return Ok(!detail.chat_detached
                     && (detail.firing.state.is_active() || detail.firing.release_pending));
             }
         }

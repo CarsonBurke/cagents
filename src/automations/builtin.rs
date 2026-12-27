@@ -126,7 +126,7 @@ pub fn default_at(key: &str, version: u32, target: agent_execution::Target) -> O
             account_chosen: false,
             command: None,
             precheck: None,
-            visibility: Some(Visibility::Headless),
+            visibility: Some(Visibility::Headfull),
             builtin: Some(Reference {
                 key: PERMISSION_REVIEWER.into(),
                 version,
@@ -153,7 +153,7 @@ pub fn default_at(key: &str, version: u32, target: agent_execution::Target) -> O
             account_chosen: false,
             command: None,
             precheck: None,
-            visibility: Some(Visibility::Headless),
+            visibility: Some(Visibility::Headfull),
             builtin: Some(Reference {
                 key: MERGED_WORKTREES.into(),
                 version: 1,

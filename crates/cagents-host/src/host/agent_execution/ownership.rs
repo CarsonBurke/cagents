@@ -103,15 +103,16 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
             false,
         ));
     }
-    // A background run is shown because it asked something, so answering it is
-    // what the person was asked for. The conversation stays the automation's,
-    // whose next run goes on with it, until they send a message of their own.
+    // Answering what an automation's run asks is what the person was asked for.
+    // The conversation stays the automation's, whose next run may go on with
+    // it, until they send a message of their own.
     let claims = claims
         && !(answers_request(&request)
-            && registry
+            && matches!(agent.origin, Origin::Automation { .. })
+            && !registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .automation_shown_while_waiting(&agent)
+                .automation_chat_detached(agent.id)
                 .map_err(unavailable)?);
     // A conversation this daemon restarted may not have taken its agent over
     // when it started, as when the earlier process was not yet known to have

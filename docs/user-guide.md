@@ -1668,7 +1668,7 @@ answer it, and later scheduled runs are skipped until then. Changing the agent
 sets it back to that agent's default.
 
 **Show more settings** has the agent, its account, model and effort, the name,
-how runs are started and shown, and a command to run first. A saved automation's
+how runs are started, and a command to run first. A saved automation's
 name is at the top of its form instead. Left empty, the name is made from how
 the instructions begin. These settings open by themselves when one of them was
 chosen or still has to be.
@@ -1707,11 +1707,13 @@ Closing that channel doesn't stop the automation: the next run opens a new one.
 If the folder the automation works in is removed or replaced, it pauses until you
 have looked at it.
 
-A run kept in the background is shown in that channel once it waits for you, so
-**Next decision** reaches it. Answering what it asks leaves the chat with the
-automation. Writing a message of your own in it, or opening the run from **Run
-history**, makes the chat yours: it stays, and the next run starts a new one.
-Closing the tab while the run waits only puts the tab away; **End chat** ends it.
+Every run is shown in that channel as it starts, in place of the last one's, and
+**Next decision** reaches one that waits for you. Reading it as it
+runs and answering what it asks leave the chat with the automation, and with
+**Continue in the same chat** so does reading it afterwards. Writing a message of
+your own in it, or opening a finished run otherwise, makes the chat yours: it stays,
+and the next run starts a new one. Closing the tab while the run waits only puts the
+tab away; **End chat** ends it.
 
 ### When runs start, wait or are skipped
 

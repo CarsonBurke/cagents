@@ -946,6 +946,8 @@ pub struct UnsentAutomation {
     pub minute: String,
     pub cron: String,
     pub weekday: usize,
+    /// For versions up to 0.2.21, which read it; see [`Visibility`].
+    #[serde(default)]
     pub visibility: Visibility,
     pub reuse: bool,
     pub reuse_minutes: Option<u32>,
@@ -962,7 +964,8 @@ fn readable_definition<'de, D: serde::Deserializer<'de>>(
     Ok(serde_json::from_value(saved).unwrap_or_default())
 }
 
-/// Whether the automation's agent should appear automatically at its destination.
+/// Whether the automation's agent appears at its destination. Every run does:
+/// versions up to 0.2.21 could keep one out of the window, and read this.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Visibility {
@@ -1042,8 +1045,8 @@ pub struct Definition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<CommandChoice>,
     pub precheck: Option<Precheck>,
-    /// None on a write from a client that did not specify a mode.
-    /// Saved definitions without a mode appear in the workspace by default.
+    /// Kept as it was saved for versions that read it; see [`Visibility`].
+    /// `None` on a write from a client that says nothing of it.
     #[serde(
         default = "visibility_wire::saved_default",
         skip_serializing_if = "Option::is_none"
