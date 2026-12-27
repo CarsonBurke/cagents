@@ -219,6 +219,7 @@ struct Only {
 struct Patience {
     attempts: u32,
     failures: u32,
+    longest: Duration,
 }
 
 impl Default for Patience {
@@ -226,6 +227,7 @@ impl Default for Patience {
         Self {
             attempts: ATTEMPTS,
             failures: 0,
+            longest: LONGEST_PAUSE,
         }
     }
 }
@@ -235,7 +237,17 @@ impl Patience {
     fn none() -> Self {
         Self {
             attempts: 1,
-            failures: 0,
+            ..Self::default()
+        }
+    }
+
+    /// For what is good to know, but not worth a wait: once more, a moment
+    /// later.
+    fn little() -> Self {
+        Self {
+            attempts: 2,
+            longest: FIRST_PAUSE,
+            ..Self::default()
         }
     }
 
@@ -257,7 +269,7 @@ impl Patience {
         {
             // One that asks for more than this is asked again the next time
             // the service looks.
-            if *asked > LONGEST_PAUSE {
+            if *asked > self.longest {
                 return Err(error);
             }
             pause = pause.max(*asked);
@@ -318,7 +330,8 @@ impl Stager<'_> {
             return Ok(None);
         };
         let state = self.read_status(&mut patience)?;
-        let state = self.read_nightly(state, &mut patience);
+        // With a limit of its own, so that it takes nothing from what follows.
+        let state = self.read_nightly(state, &mut Patience::little());
         // Somebody pressed a button, here or on another computer, that named
         // the version offered then. Should it be taken back meanwhile, their
         // press does not bring it here all the same.

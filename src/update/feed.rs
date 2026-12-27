@@ -254,13 +254,9 @@ impl Feed {
         cancellation: &CancellationToken,
     ) -> Result<Release, UpdateError> {
         let directory = format!("download/v{version}");
-        let (metadata, signature) =
-            self.fetch_metadata(&directory, cancellation)?
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "cagents {version} is no longer published. Check for updates again."
-                    ))
-                })?;
+        let (metadata, signature) = self
+            .fetch_metadata(&directory, cancellation)?
+            .ok_or_else(|| UpdateError::Unpublished(version.to_owned()))?;
         let signature = match self.fetch(
             &format!("{directory}/{signature}"),
             "reading the release's signature",
@@ -283,9 +279,7 @@ impl Feed {
         signature::verify(Purpose::Release, &metadata, &signature, &self.keys)?;
         let release = self.parse_for(&metadata, platform, required_protocol)?;
         if release.version != version {
-            return Err(invalid(
-                "the release's signed metadata names a different version",
-            ));
+            return Err(UpdateError::OtherVersion);
         }
         Ok(release)
     }
@@ -1209,6 +1203,61 @@ mod tests {
             name(named);
             assert_eq!(found(true, "0.2.20").as_deref(), Some("0.2.21"), "{named}");
         }
+    }
+
+    /// Whoever has what everybody is offered is not told of an error because of
+    /// a nightly that nobody can go to from there.
+    #[test]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        ignore = "self-update runs only on Linux and macOS"
+    )]
+    fn a_nightly_out_of_reach_is_no_error_on_the_latest_release() {
+        if !curl_available() {
+            eprintln!("skipping: curl is not installed");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[24; 32]);
+        let own = [GENERATIONS[GENERATION - 1]];
+        for version in ["0.2.21", "0.2.22"] {
+            publish(root.path(), version, &own, &[&key]);
+        }
+        let folder = |path: &str| {
+            let folder = root.path().join(path);
+            fs::create_dir_all(&folder).unwrap();
+            folder
+        };
+        let copy = |from: &str, to: &str| {
+            for name in [METADATA, SIGNATURE] {
+                fs::copy(folder(from).join(name), folder(to).join(name)).unwrap();
+            }
+        };
+        copy("download/v0.2.21", "latest/download");
+        // The first release of a new trust generation, which has this one go to
+        // the last of its own.
+        copy("download/v0.2.21", "download/v0.2.23");
+        let feed = file_feed(root.path(), &key);
+        let newest = |named: &str, installed: &str| {
+            let named = format!(r#"{{"version":"{named}"}}"#);
+            fs::write(
+                folder("download/nightly").join("cagents-nightly.json"),
+                named,
+            )
+            .unwrap();
+            let newer = |version: &str| is_newer(version, installed);
+            super::super::newest(&feed, true, newer, &CancellationToken::new())
+                .map(|release| release.map(|release| release.version))
+        };
+        for unreachable in ["0.2.24", "0.2.23"] {
+            assert_eq!(newest(unreachable, "0.2.21").unwrap(), None);
+            let everybody = newest(unreachable, "0.2.20").unwrap();
+            assert_eq!(everybody.as_deref(), Some("0.2.21"));
+        }
+        assert_eq!(newest("0.2.22", "0.2.21").unwrap().unwrap(), "0.2.22");
+        // One that no release key signed is still an error, and not offered.
+        fs::write(folder("download/v0.2.22").join(SIGNATURE), "unsigned").unwrap();
+        newest("0.2.22", "0.2.21").unwrap_err();
     }
 
     /// A feed whose newest release predates `release-metadata-2.json` still
