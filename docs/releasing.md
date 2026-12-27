@@ -804,8 +804,7 @@ mise run release -- withhold VERSION
 ```
 
 They are offered the stable release until the next nightly. Computers that have
-VERSION keep it. If main still declares VERSION, give it up instead, as
-[below](#canaries), which does the same: `ship` would offer it again.
+VERSION keep it. `ship` doesn't offer it to them again; `nightly VERSION` does.
 
 If a stable release turns out to need more time, make it a nightly again:
 
@@ -884,21 +883,21 @@ This is for a release that does harm, and it is final. One that only needs more
 time becomes a [nightly](#nightlies) again instead.
 
 1. Make the last good release that leads nobody to the withdrawn one the latest
-   again, so that nobody is offered it any more:
+   again, so that only those who get nightlies can still be offered it:
    `gh release edit vPREVIOUS -R CarsonBurke/cagents --latest`
 
    Usually that is the one before it. But if builds of an older
    [trust generation](#trust-generations) are led to the withdrawn release, the
    good ones since then lead there too: then go back to the last good release of
    an older generation. Newer builds are then offered nothing.
-2. Then make the withdrawn one a prerelease, or later releases could still lead
+2. Those who get nightlies can still be offered it, so stop that too:
+   `mise run release -- withhold VERSION`
+3. Then make the withdrawn one a prerelease, or later releases could still lead
    builds of an older trust generation to it:
    `gh release edit vVERSION -R CarsonBurke/cagents --prerelease`
-3. Build the website again, which links to the latest release it finds and
-   notices neither step:
+4. Build the website again, which links to the latest release it finds and
+   notices none of these steps:
    `gh workflow run pages.yml -R CarsonBurke/cagents --ref main`
-4. Those who get nightlies can still be offered it, so stop that too:
-   `mise run release -- withhold VERSION`
 5. From 0.2.20 on, publish an [update status](#the-update-status) that names it,
    so that computers that have prepared it, or get nightlies, let go of it too.
 

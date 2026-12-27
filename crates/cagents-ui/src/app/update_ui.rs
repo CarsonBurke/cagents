@@ -26,6 +26,8 @@ pub(super) struct State {
     result: Option<UpdateState>,
     job: Option<UpdateJob>,
     checking: bool,
+    /// Whether the last check that started looked for nightlies too.
+    checked_nightlies: bool,
     applying: bool,
     polling: bool,
     poll_again: bool,
@@ -322,7 +324,7 @@ pub enum Action {
     },
     /// The background service answered a manual request to check again.
     ServiceCheckAsked(Result<(), String>),
-    /// The person turned nightlies on or off, and that is saved.
+    /// The person turned nightlies on or off, and the save of that has ended.
     NightliesChosen,
 }
 
@@ -1976,6 +1978,7 @@ impl Cagents {
         self.update_ui.last_attempt = Some(std::time::Instant::now());
         self.update_ui.last_attempt_boot = crate::process::clock::since_boot().ok();
         let nightlies = self.settings.early_updates;
+        self.update_ui.checked_nightlies = nightlies;
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 crate::update::check(nightlies, &crate::update::CancellationToken::default())
@@ -2272,9 +2275,18 @@ impl Cagents {
                 Task::none()
             }
             Action::NightliesChosen => {
+                // The save failed, which a notice says. Nothing reads the choice.
+                if self.settings_persistence.base.early_updates != self.settings.early_updates {
+                    return Task::none();
+                }
                 // What was found before may not be offered any more.
                 if !self.update_ui.updating() {
-                    self.update_ui.result = None;
+                    self.update_ui.result.take_if(|found| {
+                        matches!(
+                            found,
+                            UpdateState::Available { .. } | UpdateState::InstallerAvailable { .. }
+                        )
+                    });
                 }
                 if self.service_updates() {
                     self.ask_service_to_check()
@@ -2296,6 +2308,10 @@ impl Cagents {
             Action::Checked(result) => {
                 self.update_ui.checking = false;
                 let origin = std::mem::take(&mut self.update_ui.check_origin);
+                // Somebody chose otherwise since it started.
+                if self.update_ui.checked_nightlies != self.settings.early_updates {
+                    return self.start_update_check(origin);
+                }
                 match result {
                     Ok(result) => {
                         self.update_ui.last_checked = Some(std::time::SystemTime::now());

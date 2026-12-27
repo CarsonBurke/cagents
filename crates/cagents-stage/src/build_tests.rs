@@ -25,6 +25,8 @@ struct Server {
     latest: RefCell<Option<String>>,
     /// Whether nobody can reach it.
     away: Cell<bool>,
+    /// Whether it fails to say which nightly is the newest.
+    nightly_away: Cell<bool>,
     /// Bytes of pieces it sent.
     sent: Cell<u64>,
     requests: Cell<u32>,
@@ -53,7 +55,7 @@ impl Fetch for Rc<Server> {
     }
 
     fn small(&self, path: &str, _: u64) -> Result<Vec<u8>, FetchError> {
-        if self.away.get() {
+        if self.away.get() || (path == NIGHTLY && self.nightly_away.get()) {
             return Err(FetchError::Offline("nobody answers".into()));
         }
         if path == STATUS
@@ -238,6 +240,10 @@ impl World {
     pub(crate) fn pieces(&self, version: &str, change: impl FnOnce(&mut Vec<u8>)) {
         let path = format!("download/v{version}/cagents-{version}-{TARGET}.pieces");
         change(self.server.files.borrow_mut().get_mut(&path).unwrap());
+    }
+
+    pub(crate) fn nightly_offline(&self, away: bool) {
+        self.server.nightly_away.set(away);
     }
 
     pub(crate) fn offline(&self, away: bool) {

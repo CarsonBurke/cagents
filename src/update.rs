@@ -860,7 +860,16 @@ fn newest(
     if !nightlies {
         return Ok(latest);
     }
-    let Some(nightly) = feed.nightly(cancellation)? else {
+    let nightly = match (feed.nightly(cancellation), &latest) {
+        (Ok(nightly), _) => nightly,
+        // It must not keep anybody from the release that was found.
+        (Err(error), Some(_)) if !matches!(error, UpdateError::Cancelled) => {
+            tracing::warn!(%error, "could not read the name of the newest nightly");
+            None
+        }
+        (Err(error), _) => return Err(error),
+    };
+    let Some(nightly) = nightly else {
         return Ok(latest);
     };
     let later = match &latest {
@@ -872,7 +881,6 @@ fn newest(
     }
     match (feed.release(&nightly, cancellation), latest) {
         (Ok(release), _) => Ok(Some(release)),
-        // It must not keep anybody from the release after which it came.
         (Err(error), Some(latest)) if !matches!(error, UpdateError::Cancelled) => {
             tracing::warn!(%error, nightly, "the newest nightly is unusable");
             Ok(Some(latest))

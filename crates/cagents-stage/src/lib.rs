@@ -317,7 +317,8 @@ impl Stager<'_> {
         let Some(latest) = latest.clone() else {
             return Ok(None);
         };
-        let state = self.read_status(&mut patience)?;
+        self.read_status(&mut patience)?;
+        let state = self.read_nightly(&mut patience);
         // Somebody pressed a button, here or on another computer, that named
         // the version offered then. Should it be taken back meanwhile, their
         // press does not bring it here all the same.
@@ -452,7 +453,14 @@ impl Stager<'_> {
             && (!newer(version, latest).unwrap_or(false)
                 || self.first == Some(version)
                 || asked()
-                || (self.early && state.candidate.as_deref() == Some(version)))
+                || (self.early && self.nightly_up_to(state, version)))
+    }
+
+    /// Whether `version` is not newer than the nightly that is offered. As with
+    /// the releases for everybody, a newer one takes nothing back.
+    fn nightly_up_to(&self, state: &State, version: &str) -> bool {
+        let nightly = state.candidate.as_deref();
+        nightly.is_some_and(|nightly| newer(version, nightly).is_ok_and(|newer| !newer))
     }
 
     /// Why `tree` is not offered any more, as far as one look can tell; `None`
@@ -497,6 +505,13 @@ impl Stager<'_> {
             return Ok(Some(reason));
         }
         let latest = patience.persist(|| self.feed.latest())?;
+        let ahead = |latest: &String| newer(version, latest).unwrap_or(false);
+        // Whoever asks does not wait long, and only a nightly needs this.
+        let state = if latest.as_ref().is_some_and(ahead) {
+            self.read_nightly(&mut patience)
+        } else {
+            state
+        };
         Ok(latest
             .filter(|latest| !self.offered(&state, version, latest))
             .map(|_| {
@@ -508,40 +523,46 @@ impl Stager<'_> {
     /// Everything known about the versions, with what the publisher says about
     /// them now. Without a word from them, what they said before stands.
     fn read_status(&self, patience: &mut Patience) -> Result<State> {
-        let status = self.feed.status(patience)?;
-        let nightly = if self.early {
-            self.feed.nightly(patience)?
-        } else {
-            None
+        let Some(status) = self.feed.status(patience)? else {
+            return Ok(self.install.state());
         };
-        let note = |state: &mut State| {
+        Ok(self.note(|state| {
             // Somebody else may have read a newer one meanwhile.
-            if let Some(status) = &status
-                && status.age() > (state.status_turn, state.status_number)
-            {
+            if status.age() > (state.status_turn, state.status_number) {
                 (state.status_turn, state.status_number) = status.age();
                 state.withdrawn = status.withdrawn(self.feed.target);
             }
+        }))
+    }
+
+    /// The same with the nightly that is offered now, if this computer takes
+    /// them. Unless that can be read, the one from before stands.
+    fn read_nightly(&self, patience: &mut Patience) -> State {
+        let nightly = self.early.then(|| self.feed.nightly(patience)).flatten();
+        self.note(|state| {
             if nightly.is_some() {
                 state.candidate.clone_from(&nightly);
             }
-        };
-        // Not before the answers, which can take minutes.
+        })
+    }
+
+    /// Remembers what the publisher says, and returns everything known.
+    fn note(&self, note: impl Fn(&mut State)) -> State {
         let known = self.install.state();
         let mut state = known.clone();
         note(&mut state);
         if state == known {
-            return Ok(state);
+            return state;
         }
         let noted = self
             .install
             .lock()
             .and_then(|lock| self.install.update_state(&lock, note));
-        Ok(noted.unwrap_or_else(|error| {
+        noted.unwrap_or_else(|error| {
             // It counts now, also if the disk is full.
             tracing::warn!(%error, "could not remember what became of the releases");
             state
-        }))
+        })
     }
 }
 

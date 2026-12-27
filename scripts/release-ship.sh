@@ -485,30 +485,44 @@ canaries_failed() {
     give_up_shipped "$1"
 }
 
-# The version offered to those who get nightlies; nothing if none is named, as
-# when a replacement of the file was cut off. Needs scratch_directory first, which
-# a subshell can't make for the caller.
-named_nightly() {
-    local state named error=$SHIP_DIR/nightly-error
-    state=$(TAG=$NIGHTLY_RELEASE release_state) || return 1
-    [[ $state != none ]] || return 0
-    if ! named=$(gh release download "$NIGHTLY_RELEASE" -R "$GITHUB_REPOSITORY" -p "$NIGHTLY_FILE" -O - 2>"$error"); then
-        ! grep -qi 'no assets' "$error" || return 0
-        printf '%s: cannot read which nightly is offered: %s\n' "$PROGRAM" "$(head -n1 "$error")" >&2
-        return 1
-    fi
-    named=$(jq -r '.version? // empty | strings' <<< "$named" 2>/dev/null) || :
-    [[ ! $named =~ $VERSION_PATTERN ]] || printf '%s\n' "$named"
+# Whether version $1 is given and not newer than $2.
+up_to() {
+    [[ -n $1 && $(printf '%s\n' "$1" "$2" | sort -V | tail -n1) == "$2" ]]
 }
 
-# Has those who get nightlies offered the version NAMED.
-name_nightly() {
-    local named=$1 state
-    state=$(TAG=$NIGHTLY_RELEASE release_state) || return 1
-    jq -n --arg version "$named" '{version: $version}' > "$SHIP_DIR/$NIGHTLY_FILE"
+# Sets NAMED to the version offered to those who get nightlies, and WITHHELD to the
+# last one they are not to be offered, each empty without one, as when a replacement
+# of the file was cut off. NIGHTLY_EXISTS says whether the release is there at all.
+read_nightly() {
+    local uploaded error named
+    NAMED='' WITHHELD='' NIGHTLY_EXISTS=true
+    scratch_directory
+    error=$SHIP_DIR/nightly-error
+    # A file whose upload broke off is listed too, but can't be downloaded.
+    if ! uploaded=$(gh release view "$NIGHTLY_RELEASE" -R "$GITHUB_REPOSITORY" --json assets \
+            --jq ".assets[] | select(.name == \"$NIGHTLY_FILE\" and .state == \"uploaded\") | .name" 2>"$error"); then
+        if grep -qi 'not found' "$error"; then NIGHTLY_EXISTS=false; return 0; fi
+    elif [[ -z $uploaded ]]; then
+        return 0
+    elif named=$(gh release download "$NIGHTLY_RELEASE" -R "$GITHUB_REPOSITORY" -p "$NIGHTLY_FILE" -O - 2>"$error"); then
+        named=$(jq -r --arg pattern "$VERSION_PATTERN" '[.version, .withheld]
+            | map(if type == "string" and test($pattern) then . else "none" end) | join(" ")' <<< "$named" 2>/dev/null) || named='none none'
+        read -r NAMED WITHHELD <<< "$named"
+        NAMED=${NAMED#none} WITHHELD=${WITHHELD#none}
+        return 0
+    fi
+    printf '%s: cannot read which nightly is offered: %s\n' "$PROGRAM" "$(head -n1 "$error")" >&2
+    return 1
+}
+
+# Has those who get nightlies offered the version $1, and never one up to $2 again
+# unless somebody asks for it. Needs read_nightly first.
+write_nightly() {
+    jq -n --arg version "$1" --arg withheld "$2" \
+        '{version: $version} + if $withheld == "" then {} else {withheld: $withheld} end' > "$SHIP_DIR/$NIGHTLY_FILE" || return 1
     # Made without the file, it is public at once: gh keeps one with files a
     # draft until they are uploaded, and leaves it one if it is cut off.
-    if [[ $state == none ]]; then
+    if [[ $NIGHTLY_EXISTS == false ]]; then
         gh release create "$NIGHTLY_RELEASE" -R "$GITHUB_REPOSITORY" --target main --prerelease --latest=false \
             --title 'The newest nightly' \
             --notes "Names the version of cagents offered to those who chose **Get nightly versions**. It holds no version itself, and is never deleted. See docs/releasing.md#nightlies." \
@@ -517,32 +531,38 @@ name_nightly() {
     gh release upload "$NIGHTLY_RELEASE" "$SHIP_DIR/$NIGHTLY_FILE" -R "$GITHUB_REPOSITORY" --clobber >/dev/null
 }
 
-# Has those who get nightlies offered VERSION, unless they are offered a newer one.
+# Has those who get nightlies offered VERSION, unless they are offered a newer one
+# or it was withheld. With "again", also if it was withheld.
 offer_nightly() {
-    local named
-    scratch_directory
-    named=$(named_nightly) || return 1
-    [[ $(printf '%s\n' "$VERSION" "$named" | sort -V | tail -n1) == "$VERSION" ]] || {
-        printf 'Those who get nightlies are offered v%s already, which is newer.\n' "$named"
-        return 0
-    }
-    [[ $named == "$VERSION" ]] || name_nightly "$VERSION"
-}
-
-# Stops offering VERSION to those who get nightlies, if it is what they are
-# offered: they are offered what everybody is.
-withhold_nightly() {
-    local named latest
-    scratch_directory
-    named=$(named_nightly) || return 1
-    if [[ $named != "$VERSION" ]]; then
-        [[ $COMMAND != withhold ]] || printf 'Those who get nightlies are not offered %s.\n' "$TAG"
+    read_nightly || return 1
+    if [[ -n $NAMED ]] && ! up_to "$NAMED" "$VERSION"; then
+        printf 'Those who get nightlies are offered v%s already, which is newer.\n' "$NAMED"
         return 0
     fi
-    latest=$(latest_release) || return 1
-    [[ $latest != "$TAG" ]] || fail "everybody is offered $TAG; see docs/releasing.md#taking-a-release-back"
-    name_nightly "${latest#v}" || return 1
-    printf 'Those who get nightlies are not offered %s any more. Computers that have it keep it.\n' "$TAG"
+    if [[ ${1:-} != again ]] && up_to "$VERSION" "$WITHHELD"; then
+        printf 'Those who get nightlies are not offered %s, as it was withheld. To offer it to them again: scripts/release nightly %s\n' "$TAG" "$VERSION"
+        return 0
+    fi
+    if up_to "$WITHHELD" "$VERSION"; then WITHHELD=''; fi
+    [[ $NAMED == "$VERSION" ]] || write_nightly "$VERSION" "$WITHHELD" || return 1
+    printf 'Those who get nightlies are offered %s.\n' "$TAG"
+}
+
+# Has those who get nightlies not offered VERSION, now or by a ship that goes on.
+# If it is what they are offered, they are offered what everybody is.
+withhold_nightly() {
+    local instead
+    read_nightly || return 1
+    if [[ -z $NAMED ]] || up_to "$NAMED" "$VERSION"; then
+        instead=$NAMED
+        if [[ -z $NAMED || $NAMED == "$VERSION" ]]; then
+            instead=$(latest_release) || return 1
+            [[ $instead != "$TAG" ]] || fail "everybody is offered $TAG; see docs/releasing.md#taking-a-release-back"
+            instead=${instead#v}
+        fi
+        [[ $NAMED == "$instead" && $WITHHELD == "$VERSION" ]] || write_nightly "$instead" "$VERSION" || return 1
+    fi
+    printf 'Those who get nightlies are not offered %s. Computers that have it keep it.\n' "$TAG"
 }
 
 withhold() {
@@ -551,12 +571,12 @@ withhold() {
     trap 'exit 1' HUP INT TERM
     state=$(release_state) || exit 1
     [[ $state != none && $state != draft ]] || fail "$TAG is not published"
-    withhold_nightly || fail "cannot tell whether $TAG is still offered to those who get nightlies; run the same command again"
+    withhold_nightly || fail "$TAG may still be offered to those who get nightlies; run the same command again"
 }
 
 # Gives up the shipped version for REASON: main starts the next one.
 give_up_shipped() {
-    # An earlier ship can have offered it before canaries that ran anew failed.
+    # An earlier ship can have offered it, before canaries that ran anew failed.
     withhold_nightly || fail "cannot stop offering $TAG to those who get nightlies; run $AGAIN again"
     ABANDON_REASON=$1
     start_next_version
@@ -565,7 +585,7 @@ give_up_shipped() {
 }
 
 ship() {
-    local state sha chosen
+    local state sha chosen body
     trap remove_scratch EXIT
     trap 'exit 1' HUP INT TERM
     AGAIN='scripts/release ship'
@@ -605,8 +625,12 @@ ship() {
     fi
     if [[ $state == prerelease ]]; then
         ship_canaries
-        offer_nightly || fail "$TAG is not offered to those who get nightlies yet; run $AGAIN again"
-        step "Offered $TAG to those who get nightlies"
+        body=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq '.body // ""') || fail "cannot read $TAG on GitHub; run $AGAIN again"
+        if [[ $body == *"$OFFERED_MARKER"* ]]; then
+            printf '%s was taken back, so nobody is offered it.\n' "$TAG"
+        else
+            offer_nightly || fail "$TAG may not be offered to those who get nightlies yet; run $AGAIN again"
+        fi
     fi
     start_next_version
     step 'Started the next version on main'

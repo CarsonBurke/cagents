@@ -866,26 +866,46 @@ fn self_managed_release_checks_keep_wake_subscription_and_catch_up_after_sleep()
 }
 
 /// The service reads the choice from the settings file, so it is asked only
-/// once that is saved, and the window forgets what it found before.
+/// once that is saved, and the window forgets the release it found before.
 #[test]
 fn choosing_nightlies_looks_again_at_once() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.update_ui.service_gets_versions = true;
     stands(&mut app, serde_json::json!({"here": {"running": "0.2.20"}}));
-    app.update_ui.result = Some(UpdateState::Current {
-        version: "0.2.20".into(),
+    app.update_ui.result = Some(UpdateState::Available {
+        release: Box::new(fixture_release("0.2.21")),
     });
     drop(app.update(Message::SettingsChanged {
         field: SettingsField::EarlyUpdates,
         value: "true".into(),
     }));
     assert!(app.settings.early_updates);
-    assert!(!app.face_check_in_flight(), "not before it is saved");
+    // The save failed.
+    drop(app.update_update_ui(Action::NightliesChosen));
+    assert!(!app.face_check_in_flight());
+    assert!(app.update_ui.result.is_some());
+    app.settings_persistence.base = std::sync::Arc::new(app.settings.clone());
     drop(app.update_update_ui(Action::NightliesChosen));
     assert!(app.face_check_in_flight());
     assert!(app.update_ui.result.is_none());
     let about = app.summarize_updates(false).face.unwrap();
     assert_eq!(about.stands, "Checking for updates…");
+}
+
+/// What a check found that began before the choice is not what it asks for.
+#[test]
+fn a_check_from_before_nightlies_were_chosen_says_nothing() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.update_ui.checking = true;
+    app.settings.early_updates = true;
+    let found = UpdateState::Current {
+        version: "0.2.20".into(),
+    };
+    drop(app.update_update_ui(Action::Checked(Ok(found.clone()))));
+    assert!(app.update_ui.result.is_none());
+    app.update_ui.checked_nightlies = true;
+    drop(app.update_update_ui(Action::Checked(Ok(found))));
+    assert!(app.update_ui.result.is_some());
 }
 
 #[test]

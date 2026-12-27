@@ -151,27 +151,26 @@ impl Feed {
 
     /// The nightly that is offered to those who want them. As with the latest
     /// release, nobody signs which one it is, only the release itself. A name
-    /// that is not there, as while it is replaced, or that this version cannot
-    /// read is none, and changes nothing.
-    pub(crate) fn nightly(&self, patience: &mut Patience) -> Result<Option<String>> {
+    /// that is not there, as while it is replaced, or cannot be read now is none,
+    /// and keeps nobody from what everybody is offered.
+    pub(crate) fn nightly(&self, patience: &mut Patience) -> Option<String> {
         #[derive(Deserialize)]
         struct Named {
             version: String,
         }
         let bytes = match patience.persist(|| self.fetch.small(NIGHTLY, NIGHTLY_LIMIT)) {
             Ok(bytes) => bytes,
-            Err(Error::Fetch(FetchError::Missing(_))) => return Ok(None),
-            Err(error) if error.offline() => return Err(error),
+            Err(Error::Fetch(FetchError::Missing(_))) => return None,
             Err(error) => {
-                tracing::warn!(%error, "ignored the name of the newest nightly");
-                return Ok(None);
+                tracing::warn!(%error, "could not read the name of the newest nightly");
+                return None;
             }
         };
         match serde_json::from_slice(&bytes) {
-            Ok(Named { version }) if crate::is_version(&version) => Ok(Some(version)),
+            Ok(Named { version }) if crate::is_version(&version) => Some(version),
             _ => {
                 tracing::warn!("ignored a name of the newest nightly that is no version");
-                Ok(None)
+                None
             }
         }
     }

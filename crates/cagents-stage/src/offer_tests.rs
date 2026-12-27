@@ -535,6 +535,51 @@ fn a_nightly_is_offered_only_to_those_who_want_them() {
     assert!(next(&world).is_none());
 }
 
+/// Somebody can update to the one that is ready before the next look finds the
+/// newer one, and has it until that is ready too.
+#[test]
+fn a_newer_nightly_takes_back_none_before_it() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    let broken = r#"echo '{"ok":false,"reason":"it cannot read your chats"}'"#;
+    world.publish("0.2.22", &version("0.2.22", broken), &[]);
+    world.latest("0.2.20");
+    let early = Stager {
+        early: true,
+        ..world.stager(false)
+    };
+    world.name_nightly(Some(r#"{"version":"0.2.21"}"#));
+    let tree = early.offer(&mut |_| {}).unwrap().unwrap();
+    assert_eq!(tree.version(), "0.2.21");
+    world.name_nightly(Some(r#"{"version":"0.2.22"}"#));
+    assert_eq!(early.taken_back(&tree).unwrap(), None);
+}
+
+/// Which nightly is the newest matters less than what was taken back.
+#[test]
+fn a_nightly_taken_back_is_gone_also_while_the_newest_is_unknown() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    world.latest("0.2.20");
+    let early = Stager {
+        early: true,
+        ..world.stager(false)
+    };
+    world.name_nightly(Some(r#"{"version":"0.2.21"}"#));
+    let tree = early.offer(&mut |_| {}).unwrap().unwrap();
+    world.nightly_offline(true);
+    assert_eq!(early.taken_back(&tree).unwrap(), None);
+    let withdrawn = json!([{"version": "0.2.21", "reason": "it is slow"}]);
+    world.say(
+        Purpose::Status,
+        json!({"number": 1, "withdrawn": withdrawn}),
+    );
+    let reason = early.taken_back(&tree).unwrap().unwrap();
+    assert!(reason.contains("it is slow"), "{reason}");
+}
+
 #[test]
 fn a_nightly_gives_way_to_a_newer_release_for_everybody() {
     let _alone = alone();
