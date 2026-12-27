@@ -770,6 +770,24 @@ fn a_pin_moves_the_card_at_once_and_names_it_to_the_daemon() {
     assert_eq!((shown.column, shown.pinned), (shown.derived, false));
 }
 
+/// The column a card is pinned to stays an ordinary choice in its menu:
+/// choosing it closes the menu and asks the daemon for nothing.
+#[test]
+fn pinning_a_card_where_it_is_pinned_only_closes_its_menu() {
+    let mut pinned = item("feat/board", "cagents");
+    pinned.column = Column::Stale;
+    pinned.pinned = true;
+    let mut state = State::default();
+    watched(&mut state, 1, board(vec![pinned]));
+    let card = CardRef::of(&state.board.as_ref().unwrap().items[0]);
+    state.update(Action::Menu(card.clone(), true));
+    assert_eq!(state.menu.as_ref(), Some(&card));
+    let effect = state.update(Action::Pin(card.clone(), Some(Column::Stale)));
+    assert!(effect.is_none());
+    assert!(state.menu.is_none());
+    assert!(state.pins.is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn non_utf8_branch_copy_is_disabled_without_affecting_the_literal_label() {

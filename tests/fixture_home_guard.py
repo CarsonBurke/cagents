@@ -20,6 +20,7 @@ import re
 import select
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tarfile
@@ -621,6 +622,22 @@ class FixtureDevice(Home):
         self.assertEqual((result.returncode, result.stdout), (0, "echo after a round trip\n"),
                          result.stderr)
         self.assertGreaterEqual(time.monotonic() - started, 0.5)
+
+    def test_a_recorded_link_says_which_messages_it_carried(self):
+        recordings = self.device / "link-recordings"
+        recordings.mkdir()
+        # The connection's greeting, then one stream that asks the same twice.
+        frame = lambda kind, stream, body: bytes([kind]) + struct.pack(">II", stream, len(body)) + body
+        ask = lambda request: b"\0\1" + bytes([request]) + b"\0\0\0\5probe" + b"body"
+        message = lambda body: struct.pack(">I", len(body)) + body
+        sent = (frame(1, 0, b"cagents-multiplex\1") + frame(2, 1, b"")
+                + frame(5, 1, message(ask(1)) + message(ask(2))))
+        link = self.open_link("cat")
+        self.assertEqual(link.communicate(sent, timeout=5)[0], sent)
+        read = subprocess.run([sys.executable, "-I", "-B", ROOT / "scripts/device-traffic", recordings],
+                              capture_output=True, text=True, timeout=30, check=True).stdout
+        self.assertIn(f"to the device: {len(sent)} bytes", read)
+        self.assertRegex(read, r" 2 x probe \(largest 20, 1 distinct\)")
 
     def test_only_the_next_link_loses_replies_after_the_prefix(self):
         marker = self.device / "blackhole-next-after-bytes"

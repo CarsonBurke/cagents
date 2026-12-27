@@ -175,6 +175,8 @@ fn no_starter(app: &Cagents, card: CardId) {
 #[test]
 fn a_device_first_send_waits_for_the_current_permission_answer() {
     const DRAFT: &str = "First prompt remains local";
+    // Reads count up from zero, so none that the app starts has this number.
+    const FIRST_READ: u64 = u64::MAX;
     for (mode, apply_remembered) in [("acceptEdits", false), ("bypassPermissions", true)] {
         let (mut app, _directory, card, target) = fixture_for_provider(Provider::Claude);
         let mut source = runtime(&app, card).session.clone();
@@ -191,7 +193,7 @@ fn a_device_first_send_waits_for_the_current_permission_answer() {
         draft
             .draft_permission
             .select(provider, &source.launch.recipe, None);
-        draft.draft_permission.pending = Some(2);
+        draft.draft_permission.pending = Some(FIRST_READ);
         Arc::make_mut(&mut draft.snapshot).permission_mode = None;
         let attachments = draft.attachments.clone();
         app.replace_chat_conversation(card, source.clone());
@@ -228,9 +230,26 @@ fn a_device_first_send_waits_for_the_current_permission_answer() {
         assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
         no_starter(&app, card);
 
+        // The declined send asked the device again. What the read before it
+        // is told no longer counts.
+        let asked = draft.draft_permission.pending.unwrap();
+        assert_ne!(asked, FIRST_READ);
         drop(app.handle_chat_ui(Action::DraftPermissionResolved(
             target,
-            2,
+            FIRST_READ,
+            DraftPermissionReading::Device(DraftPermissionResolution {
+                mode: Some("bypassPermissions".into()),
+                apply_remembered: true,
+            }),
+        )));
+        let draft = runtime(&app, card);
+        assert_eq!(draft.draft_permission.pending, Some(asked));
+        assert_eq!(draft.chosen_permission_mode(), None);
+        assert_eq!(draft.session, source);
+
+        drop(app.handle_chat_ui(Action::DraftPermissionResolved(
+            target,
+            asked,
             DraftPermissionReading::Device(DraftPermissionResolution {
                 mode: None,
                 apply_remembered: false,

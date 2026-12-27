@@ -344,7 +344,7 @@ impl Fences {
 
     /// Releases a comment's parsed Markdown and pending work. A small cache
     /// of finished colours can be reused if the reader reopens the preview.
-    pub(crate) fn close_comment_preview(&mut self) {
+    pub fn close_comment_preview(&mut self) {
         self.pending = None;
         self.blocks = HashMap::new();
         self.documents = Vec::new();
@@ -355,9 +355,14 @@ impl Fences {
     }
 
     /// How many fences are indexed.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn len(&self) -> usize {
         self.blocks.len()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
     }
 
     /// How many indexed blocks can already draw their palettes.
@@ -386,7 +391,7 @@ impl Fences {
         self.theme
     }
 
-    pub(crate) fn was_evicted(&self) -> bool {
+    pub fn was_evicted(&self) -> bool {
         self.cache.as_ref().is_some_and(cache::Owner::was_evicted)
     }
 

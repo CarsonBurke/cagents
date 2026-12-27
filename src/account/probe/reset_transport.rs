@@ -8,7 +8,7 @@ use super::*;
 use std::os::unix::fs::MetadataExt;
 
 /// Where Claude's requests go unless told otherwise.
-pub(in crate::account) const BASE: &str = "https://api.anthropic.com";
+pub(in crate::account) use crate::account::claude_settings::CLAUDE_ADDRESS as BASE;
 /// Bounds a runaway file only. Both files hold state that Claude Code grows
 /// without limit, beside the one entry read here, and parsing keeps only that
 /// entry in memory.

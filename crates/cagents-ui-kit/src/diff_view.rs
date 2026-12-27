@@ -2747,7 +2747,7 @@ pub(crate) fn read_repository_diff(
 /// The request for one path's comparison. `RepoPath` *is* the path
 /// validation: it rejects an absolute path, `.`, `..`, an empty component
 /// and an interior NUL, which is what makes the pathspec safe to hand to Git.
-pub(crate) fn diff_request(
+pub fn diff_request(
     worktree: &Path,
     relative_path: &Path,
     basis: &DiffBasis,

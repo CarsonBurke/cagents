@@ -27,6 +27,7 @@ bench = false
 
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["ui"] }
+cagents-pull-request-signals = { path = "../cagents-pull-request-signals" }
 yaml-rust.workspace = true
 regex.workspace = true
 unicode-casefold.workspace = true

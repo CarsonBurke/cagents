@@ -1418,7 +1418,7 @@ fn shuffled_unknown_projects_use_a_stable_fallback_then_durable_order() {
 
 #[test]
 fn required_review_policy_does_not_claim_the_viewer_was_requested() {
-    let mut pull_request = crate::pull_request_review::test_support::pull_request(51);
+    let mut pull_request = crate::github::fixture_pull_request(51);
     for decision in ["REVIEW_REQUIRED", "CHANGES_REQUESTED"] {
         pull_request.review_decision = Some(crate::github::RemoteValue(decision.into()));
         let row =
@@ -17819,7 +17819,7 @@ fn the_controls_toggle_is_offered_only_where_it_opens_something() {
 #[test]
 fn check_status_follows_the_pull_requests_checks() {
     let status = |states: &[&str]| {
-        let mut pull_request = crate::pull_request_review::test_support::pull_request(51);
+        let mut pull_request = crate::github::fixture_pull_request(51);
         pull_request.status_check_rollup = Some(
             states
                 .iter()
