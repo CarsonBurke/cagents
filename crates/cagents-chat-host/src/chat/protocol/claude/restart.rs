@@ -746,6 +746,7 @@ impl Claude {
                 login,
             ],
             forget: [
+                stop_causes,
                 settings,
                 restore_settings,
                 reported_permission_mode,

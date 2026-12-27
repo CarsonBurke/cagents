@@ -1357,18 +1357,24 @@ impl RemoteActor {
         run: Option<crate::model::RunId>,
         including_subagents: bool,
         by_owner: bool,
+        by: Option<crate::chat::StopCause>,
     ) -> Result<(), Rejection> {
         self.request_stop(InputPayload::Interrupt {
             run,
             including_subagents,
             by_owner,
+            by,
         })
     }
 
     /// Stops the parent turn numbered `generation`, for a helper that
     /// [`stops_one_turn`](super::Resident::stops_one_turn).
-    pub fn interrupt_turn(&self, generation: u64) -> Result<(), Rejection> {
-        self.request_stop(InputPayload::InterruptTurn { generation })
+    pub fn interrupt_turn(
+        &self,
+        generation: u64,
+        by: Option<crate::chat::StopCause>,
+    ) -> Result<(), Rejection> {
+        self.request_stop(InputPayload::InterruptTurn { generation, by })
     }
 
     /// Stops one task left running, for a helper that
@@ -1873,10 +1879,30 @@ impl RemoteActor {
             .spare_detached
             .store(detached == DetachedWork::Spare, Ordering::Release);
     }
+    /// Who closes the conversation; see
+    /// [`crate::chat::runtime::Handle::decide_close_cause`].
+    pub(crate) fn decide_close_cause(&self, by: crate::chat::StopCause) {
+        *self.0.close_cause.lock().unwrap_or_else(|p| p.into_inner()) = Some(by);
+    }
     /// A helper from before sparing ignores the decision and stops it all.
+    /// The cause goes last, after the scope a macOS helper reads second, so
+    /// a helper from before close causes passes over it, and draws the marker
+    /// it always drew.
     pub fn close(&self) -> Result<(), String> {
         let spare = self.0.spare_detached.load(Ordering::Acquire);
-        self.close_method("close", json!([spare]), !spare, CLOSE_TIMEOUT)
+        let mut args = self.close_args(json!([spare]), !spare);
+        if let Some(by) = self
+            .0
+            .close_cause
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            && let Value::Array(args) = &mut args
+        {
+            args.push(json!({ CLOSE_CAUSE: by }));
+        }
+        let result = self.call_until("close", args, Instant::now() + CLOSE_TIMEOUT);
+        self.publish_close_result(result, !spare)
     }
 }
 impl RemoteActor {

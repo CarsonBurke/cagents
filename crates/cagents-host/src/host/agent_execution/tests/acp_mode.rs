@@ -573,7 +573,14 @@ fn a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running() {
         "the provider queue did not advance to turn B",
     );
     assert_eq!(
-        interrupt_ahead(&host, agent, next.run.id, None, target),
+        interrupt_ahead(
+            &host,
+            agent,
+            next.run.id,
+            None,
+            target,
+            Some(chat::StopCause::Person)
+        ),
         Err(Rejection::Refused(chat::runtime::ANOTHER_TURN.into())),
         "the turn that began meanwhile was not the one to stop"
     );

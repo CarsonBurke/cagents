@@ -37,6 +37,8 @@ pub(super) fn close_attached(
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         attached(&state, client, chat_id).and_then(|record| CloseTarget::capture(&state, record))
     }?;
+    // A window closes it at the person's word.
+    target.decide_close_cause(chat::StopCause::Person);
     if for_good {
         close_for_good(host, target)
     } else {

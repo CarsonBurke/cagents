@@ -1022,7 +1022,11 @@ pub(super) fn prompt(
     let (accepted, decision) = accept(host, authority, request, interrupt)?;
     let (start, target) = decision.map_err(|error| unstarted(host, &accepted, error))?;
     if let (Start::Queued { behind }, Some(target)) = (&start, target) {
-        interrupt_ahead(host, agent, accepted.run.id, *behind, target).map_err(|error| {
+        // A sender cagents can't place now stops the turn as no one.
+        let by = Answerer::of(host, authority)
+            .ok()
+            .map(|answerer| answerer.stop_cause(host));
+        interrupt_ahead(host, agent, accepted.run.id, *behind, target, by).map_err(|error| {
             let why = match error {
                 Rejection::Refused(error) => format!("Nothing was stopped: {error}"),
                 Rejection::Unacknowledged(error) => {
@@ -2066,13 +2070,15 @@ fn reopen_parked_pane(
 }
 
 /// Stops what the agent is doing so the prompt queued behind it goes next:
-/// the run ahead, or a turn no run started.
+/// the run ahead, or a turn no run started. `by` sent the prompt, where
+/// cagents knows who did.
 fn interrupt_ahead(
     host: &SharedHost,
     agent: AgentId,
     follow_up: RunId,
     behind: Option<RunId>,
     target: FollowUpInterrupt,
+    by: Option<chat::StopCause>,
 ) -> Result<(), Rejection> {
     let gate = agent_gate(host, agent);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
@@ -2130,8 +2136,9 @@ fn interrupt_ahead(
                 };
             };
             let chat = record.session.as_ref().map(HostedSession::id);
-            let interrupted =
-                super::unfinished::stopping(host, chat, &handle, || handle.interrupt_run(run));
+            let interrupted = super::unfinished::stopping(host, chat, &handle, || {
+                handle.interrupt_run(run, by.clone())
+            });
             match interrupted {
                 Err(Rejection::Refused(error) | Rejection::Unacknowledged(error))
                     if error == chat::runtime::RUN_NO_LONGER_ACTIVE && settled()? =>
@@ -2145,7 +2152,7 @@ fn interrupt_ahead(
             Some(handle) => {
                 let chat = record.session.as_ref().map(HostedSession::id);
                 super::unfinished::stopping(host, chat, &handle, || {
-                    handle.interrupt_interactive_turn(&turn)
+                    handle.interrupt_interactive_turn(&turn, by.clone())
                 })
             }
             None => Ok(()),
@@ -4162,6 +4169,8 @@ struct Answerer {
     full: bool,
     /// A linked computer's session, which reaches only its own agents.
     linked: bool,
+    /// The caller's session here, if it has one.
+    session: Option<TerminalId>,
 }
 
 impl Answerer {
@@ -4170,6 +4179,7 @@ impl Answerer {
         let person = origin == Origin::User
             || session.is_some_and(|session| presenter::person_in(authority, session));
         Ok(Self {
+            session,
             origin,
             person,
             // One whose approvals can't be read reaches its own agents.
@@ -4202,6 +4212,19 @@ impl Answerer {
         }
     }
 
+    /// Who the turn the caller stops says stopped it: the person, or the
+    /// session that asked, by the name its tab has.
+    fn stop_cause(&self, host: &SharedHost) -> chat::StopCause {
+        stop_cause(
+            &self.origin,
+            self.person,
+            self.linked,
+            self.session,
+            |session| mailbox::session_name(host, session),
+            |lineage| super::device_trust::computer_of(host, lineage),
+        )
+    }
+
     /// `said`, with what a session whose approvals are limited can do instead.
     fn refusal(&self, said: &str) -> String {
         if self.linked {
@@ -4211,6 +4234,34 @@ impl Answerer {
             "{said}. This session's approvals are limited, so it acts only on agents it started. Message the agent with `cagents send`, or ask the person or an agent with Full approvals to answer, stop or close it"
         )
     }
+}
+
+/// Who a stop that `origin` asks for is by. `person` is the person, from
+/// outside cagents or in a shell they opened; otherwise it is the agent in
+/// `session`, by the name `session_name` reads, or the `linked` computer's
+/// agent of the lineage `origin` names, on the computer `computer` names.
+fn stop_cause(
+    origin: &Origin,
+    person: bool,
+    linked: bool,
+    session: Option<TerminalId>,
+    session_name: impl FnOnce(TerminalId) -> Option<String>,
+    computer: impl FnOnce(Lineage) -> String,
+) -> chat::StopCause {
+    if person {
+        return chat::StopCause::Person;
+    }
+    let name = match (origin, session) {
+        (Origin::Child { parent }, None) if linked => {
+            Some(format!("An agent on {}", computer(*parent)))
+        }
+        (_, Some(session)) => session_name(session),
+        (Origin::Child { .. }, None) => None,
+        // A saved command the person ran in the browser.
+        (Origin::User | Origin::Browser, None) => return chat::StopCause::Person,
+        (Origin::Automation { .. }, None) => return chat::StopCause::Cagents,
+    };
+    chat::StopCause::agent(name.as_deref().unwrap_or_default())
 }
 
 /// [`status`], also for whoever may read an agent they didn't start.
@@ -5453,19 +5504,22 @@ fn close_with_condition(
             agent.session.as_ref().map(HostedSession::id),
         );
     }
-    close_as(host, &agent.origin, id, interrupted, stranger)
+    let by = answerer.stop_cause(host);
+    close_as(host, &agent.origin, id, interrupted, stranger, by)
 }
 
 /// Closes an agent `origin` owns, as its owner's own close would, whatever
 /// its run is doing. For whoever may act on any agent, and a daemon service
 /// that owns its agents directly; the caller holds the daemon control gate.
+/// A turn the close stops says `by` stopped it.
 pub(super) fn close_owned(
     host: &SharedHost,
     origin: &Origin,
     id: AgentId,
     interrupted: Option<RunId>,
+    by: chat::StopCause,
 ) -> Result<Agent, String> {
-    close_as(host, origin, id, interrupted, None)
+    close_as(host, origin, id, interrupted, None, by)
 }
 
 /// [`close_owned`], at the word of `stranger` where an agent that doesn't own
@@ -5477,6 +5531,7 @@ fn close_as(
     id: AgentId,
     interrupted: Option<RunId>,
     stranger: Option<Lineage>,
+    by: chat::StopCause,
 ) -> Result<Agent, String> {
     let origin = origin.clone();
     let gate = agent_gate(host, id);
@@ -5587,6 +5642,8 @@ fn close_as(
                                 )
                         })
                         .map(|record| {
+                            // The turn the close stops was the closer's.
+                            record.handle().decide_close_cause(by.clone());
                             super::chat::CloseTarget::for_execution(&state, record, session)
                         })
                         .transpose()
@@ -6489,10 +6546,14 @@ fn control(
                 _ if super::device_trust::is_peer_capability(authority) => Who::Owner,
                 _ => Who::Person,
             };
+            let by = match who {
+                Who::Person => chat::StopCause::Person,
+                _ => answerer.stop_cause(host),
+            };
             let (agent, run) = match (&target, &handle) {
                 (Target::Agent(agent, run), _) => (agent, run),
                 (Target::Chat(session), Some(handle)) => {
-                    interrupt_chat(host, session, handle, who, including_subagents)?;
+                    interrupt_chat(host, session, handle, who, &by, including_subagents)?;
                     let answers = Answers::of(host, authority, &target)
                         .unwrap_or_else(|_| Answers::least(target.provider()));
                     return Ok((offered_requests(handle, &answers), interrupted));
@@ -6633,7 +6694,11 @@ fn control(
                             stopped(unreachable.unwrap_or_else(|| NO_LIVE_PROVIDER.into()))
                         })?;
                         let stop = super::unfinished::stopping(host, chat, handle, || {
-                            handle.interrupt_owned(Some(active), including_subagents)
+                            handle.interrupt_owned(
+                                Some(active),
+                                including_subagents,
+                                Some(by.clone()),
+                            )
                         });
                         // Only a refused stop surely stopped nothing.
                         let refused = matches!(stop, Err(chat::runtime::Rejection::Refused(_)));
@@ -6680,7 +6745,7 @@ fn control(
                 // waited on.
                 (None, Some(handle)) if !handle.is_idle() => {
                     super::unfinished::stopping(host, chat, handle, || {
-                        handle.interrupt_owned(None, including_subagents)
+                        handle.interrupt_owned(None, including_subagents, Some(by.clone()))
                     })
                     .map_err(|error| stopped(error.into()))?;
                     if including_subagents {
@@ -6804,12 +6869,14 @@ impl Target {
     }
 }
 
-/// Stops what a conversation no agent record is of is doing, as `who`.
+/// Stops what a conversation no agent record is of is doing, as `who`, whom
+/// its marker names as `by`.
 fn interrupt_chat(
     host: &SharedHost,
     session: &chat::Session,
     handle: &chat::runtime::Handle,
     who: Who,
+    by: &chat::StopCause,
     including_subagents: bool,
 ) -> Result<(), String> {
     continuation::interrupted_by(host, session.id, who);
@@ -6827,7 +6894,7 @@ fn interrupt_chat(
         return Err("The chat isn't working on anything".into());
     }
     super::unfinished::stopping(host, Some(session.id), handle, || {
-        handle.interrupt_owned(None, including_subagents)
+        handle.interrupt_owned(None, including_subagents, Some(by.clone()))
     })
     .map_err(String::from)?;
     if including_subagents {
@@ -7361,8 +7428,10 @@ fn operate_console(
                 (forgone.any() && handle.is_idle()).then_some(WAITING_CANCELLED)
             };
             if without_turn.is_none() {
+                // An agent's own console stop is no one else's.
+                let by = matches!(operator, Operator::Person).then_some(chat::StopCause::Person);
                 super::unfinished::stopping(host, Some(terminal.id), &handle, || {
-                    handle.interrupt_owned(None, including_subagents)
+                    handle.interrupt_owned(None, including_subagents, by.clone())
                 })
                 .map_err(String::from)?;
             }

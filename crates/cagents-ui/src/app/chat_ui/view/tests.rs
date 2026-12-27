@@ -7868,9 +7868,9 @@ fn a_stop_marker_is_one_quiet_row_with_nothing_to_open() {
     };
     let idle_revision = revision(&runtime);
     for (compacting, detail, caption) in [
-        (false, "", "You stopped this turn"),
-        (true, "Claude is compacting", "You stopped an earlier turn"),
-        (true, chat::TURN_STOPPING, "You stopped an earlier turn"),
+        (false, "", "This turn was stopped"),
+        (true, "Claude is compacting", "An earlier turn was stopped"),
+        (true, chat::TURN_STOPPING, "An earlier turn was stopped"),
     ] {
         let snapshot = Arc::make_mut(&mut runtime.snapshot);
         snapshot.busy = compacting;
@@ -7904,6 +7904,48 @@ fn a_stop_marker_is_one_quiet_row_with_nothing_to_open() {
     }
 }
 
+/// A stop says who made it: the person only where they did, here, and
+/// otherwise the agent that asked or cagents. One no one is known to have
+/// made says only that the turn stopped.
+#[test]
+fn a_stop_marker_names_who_stopped_the_turn() {
+    let unattributed = chat::stopped_notice("turn:stopped".into());
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&unattributed));
+    for (cause, now, earlier) in [
+        (None, "This turn was stopped", "An earlier turn was stopped"),
+        (
+            Some(chat::StopCause::Person),
+            "You stopped this turn",
+            "You stopped an earlier turn",
+        ),
+        (
+            Some(chat::StopCause::agent("astra-coordinator")),
+            "astra-coordinator stopped this turn",
+            "astra-coordinator stopped an earlier turn",
+        ),
+        (
+            Some(chat::StopCause::Cagents),
+            "cagents stopped this turn",
+            "cagents stopped an earlier turn",
+        ),
+    ] {
+        let mut item = unattributed.clone();
+        if let Some(cause) = &cause {
+            assert!(chat::attribute_stop(&mut item, cause));
+        }
+        for (compacting, caption) in [(false, now), (true, earlier)] {
+            let snapshot = Arc::make_mut(&mut runtime.snapshot);
+            snapshot.busy = compacting;
+            snapshot.compacting = compacting;
+            assert_eq!(
+                runtime.stopped_turn_caption(&item).as_deref(),
+                Some(caption),
+                "{cause:?}"
+            );
+        }
+    }
+}
+
 /// A turn cagents ended, or that made way for a Send now, never reads as the
 /// person's own stop.
 #[test]
@@ -7924,7 +7966,10 @@ fn a_stop_marker_says_when_cagents_ended_the_turn() {
             let snapshot = Arc::make_mut(&mut runtime.snapshot);
             snapshot.busy = compacting;
             snapshot.compacting = compacting;
-            assert_eq!(runtime.stopped_turn_caption(&item), Some(caption));
+            assert_eq!(
+                runtime.stopped_turn_caption(&item).as_deref(),
+                Some(caption)
+            );
         }
     }
 }

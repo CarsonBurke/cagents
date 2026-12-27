@@ -179,6 +179,10 @@ impl Adapter for Codex {
         Ok(Some(step))
     }
 
+    fn remember_stop(&mut self, marker: &str, by: &crate::chat::StopCause) {
+        self.keep_stop_cause(marker, by);
+    }
+
     fn interrupt_by_reader(&mut self) -> Result<Step, String> {
         let stopped = self.command(Command::Interrupt);
         self.stop_with_goal(stopped, "user")

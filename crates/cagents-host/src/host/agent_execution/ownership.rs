@@ -1069,10 +1069,13 @@ fn stop_run(
         }
     }
     crate::host::unfinished::stopping(host, Some(source.id), &handle, || {
+        // An automation's run cancelled through its management could be
+        // anyone's stop.
         if !by_person {
-            return handle.interrupt_run(run);
+            return handle.interrupt_run(run, None);
         }
-        match handle.interrupt_owned(Some(run), true) {
+        let by = Some(chat::StopCause::Person);
+        match handle.interrupt_owned(Some(run), true, by.clone()) {
             Err(chat::runtime::Rejection::Refused(error))
                 if error == chat::runtime::RUN_NO_LONGER_ACTIVE =>
             {
@@ -1086,7 +1089,7 @@ fn stop_run(
                 {
                     Ok(())
                 } else {
-                    handle.interrupt_owned(None, true)
+                    handle.interrupt_owned(None, true, by)
                 }
             }
             result => result,

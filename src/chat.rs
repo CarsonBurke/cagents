@@ -3420,6 +3420,66 @@ impl DeliveryKind {
 /// "Stopped" just above it nor reads as the agent giving up.
 pub const STOPPED_NOTICE: &str = "You stopped this turn";
 
+/// The summary of that notice where nothing says who stopped the turn: a
+/// provider records any stop as the person's, whoever asked for it, so a stop
+/// cagents has no account of is told as no one's.
+pub const STOPPED_UNATTRIBUTED_NOTICE: &str = "This turn was stopped";
+
+/// The summary of that notice where cagents stopped the turn for its own
+/// ends, such as to close the conversation as it exits.
+pub const STOPPED_BY_CAGENTS_NOTICE: &str = "cagents stopped this turn";
+
+/// What an agent's stop of a turn says after the agent's name. The notice
+/// carries the name as its sender too, so that it reads whole on a client
+/// that doesn't know these words, and is recognized here without parsing it.
+const STOPPED_BY_AGENT: &str = "stopped this turn";
+
+/// Who stopped a turn, as cagents knew when it asked the provider to: a
+/// provider's record of an interruption says nothing of that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopCause {
+    /// The person, in this app or in a shell they opened.
+    Person,
+    /// An agent session, such as the one that started this conversation,
+    /// by the name the person knows it by.
+    Agent { name: String },
+    /// cagents itself, for its own ends.
+    Cagents,
+}
+
+impl StopCause {
+    /// The cause of a stop that `name`, an agent session, asked for. One
+    /// with no name yet is another agent.
+    pub fn agent(name: &str) -> Self {
+        Self::Agent {
+            name: agent_name(name).into(),
+        }
+    }
+
+    /// The marker [`stopped_notice`] makes as this cause tells it.
+    fn notice(&self) -> (String, String) {
+        match self {
+            Self::Person => (String::new(), STOPPED_NOTICE.into()),
+            // One that came without a name, as over the wire, is another
+            // agent's still.
+            Self::Agent { name } => {
+                let name = agent_name(name);
+                (name.into(), format!("{name} {STOPPED_BY_AGENT}"))
+            }
+            Self::Cagents => (String::new(), STOPPED_BY_CAGENTS_NOTICE.into()),
+        }
+    }
+}
+
+/// The name a stop gives the agent `name`.
+fn agent_name(name: &str) -> &str {
+    match name.trim() {
+        "" => "Another agent",
+        name => name,
+    }
+}
+
 /// The summary of that notice where a cagents update stopped the turn.
 pub const STOPPED_BY_UPDATE_NOTICE: &str = "cagents stopped this turn to update";
 
@@ -3522,9 +3582,10 @@ pub fn is_unfinished_compaction(item: &Item) -> bool {
     )
 }
 
-/// Where the person stopped a turn: a quiet marker in the timeline, in place
-/// of the provider's own record of the interruption, which reads as a
-/// message the person never typed or as a failure when nothing failed.
+/// Where a turn was stopped: a quiet marker in the timeline, in place of the
+/// provider's own record of the interruption, which reads as a message the
+/// person never typed or as a failure when nothing failed. It says no one
+/// stopped it until [`attribute_stop`] or [`explain_stop`] says who did.
 pub fn stopped_notice(id: String) -> Item {
     Item {
         id,
@@ -3533,11 +3594,53 @@ pub fn stopped_notice(id: String) -> Item {
             kind: DeliveryKind::Notice,
             from: String::new(),
             sender: String::new(),
-            summary: STOPPED_NOTICE.into(),
+            summary: STOPPED_UNATTRIBUTED_NOTICE.into(),
             body: String::new(),
         },
         started_at: None,
         at: None,
+    }
+}
+
+/// Whether `item` is the marker of a stopped turn that doesn't yet say who
+/// stopped it, which [`attribute_stop`] can tell.
+pub fn is_unattributed_stop(item: &Item) -> bool {
+    matches!(
+        &item.content,
+        ItemContent::Delivery { summary, .. } if summary == STOPPED_UNATTRIBUTED_NOTICE
+    ) && is_stopped_notice(&item.content)
+}
+
+/// Has the marker of a stopped turn that says no one stopped it say that
+/// `cause` did. A marker that already says why the turn stopped, such as
+/// for an update, keeps that. Whether that changed it.
+pub fn attribute_stop(item: &mut Item, cause: &StopCause) -> bool {
+    if !is_unattributed_stop(item) {
+        return false;
+    }
+    let ItemContent::Delivery { from, summary, .. } = &mut item.content else {
+        return false;
+    };
+    (*from, *summary) = cause.notice();
+    true
+}
+
+/// Who the marker of a stopped turn says stopped it, where it says one did.
+pub fn stop_cause(content: &ItemContent) -> Option<StopCause> {
+    let ItemContent::Delivery { from, summary, .. } = content else {
+        return None;
+    };
+    if !is_stopped_notice(content) {
+        return None;
+    }
+    // An agent's name first: one may be called anything, "You" too.
+    if !from.is_empty() {
+        return Some(StopCause::Agent { name: from.clone() });
+    }
+    match summary.as_str() {
+        STOPPED_NOTICE => Some(StopCause::Person),
+        STOPPED_BY_CAGENTS_NOTICE => Some(StopCause::Cagents),
+        _ => None,
     }
 }
 
@@ -3856,21 +3959,42 @@ pub fn recognize_internal_prompt(item: &mut Item) -> bool {
 /// Whether `content` is the marker [`stopped_notice`] makes, whoever it says
 /// stopped the turn.
 pub fn is_stopped_notice(content: &ItemContent) -> bool {
-    matches!(
-        content,
-        ItemContent::Delivery { kind: DeliveryKind::Notice, from, sender, summary, body }
-            if matches!(
-                summary.as_str(),
-                STOPPED_NOTICE | STOPPED_BY_UPDATE_NOTICE | CUT_OFF_NOTICE | CUT_SHORT_NOTICE
-            ) && body.is_empty() && from.is_empty() && sender.is_empty()
-    )
+    let ItemContent::Delivery {
+        kind: DeliveryKind::Notice,
+        from,
+        sender,
+        summary,
+        body,
+    } = content
+    else {
+        return false;
+    };
+    if !body.is_empty() || !sender.is_empty() {
+        return false;
+    }
+    if from.is_empty() {
+        return matches!(
+            summary.as_str(),
+            STOPPED_NOTICE
+                | STOPPED_UNATTRIBUTED_NOTICE
+                | STOPPED_BY_CAGENTS_NOTICE
+                | STOPPED_BY_UPDATE_NOTICE
+                | CUT_OFF_NOTICE
+                | CUT_SHORT_NOTICE
+        );
+    }
+    // An agent's stop: its name, then what it did.
+    summary
+        .strip_prefix(from.as_str())
+        .and_then(|rest| rest.strip_prefix(' '))
+        == Some(STOPPED_BY_AGENT)
 }
 
 /// What the marker of a stopped turn says when `next` is what the
 /// conversation was asked after it.
 ///
-/// A provider records only that a turn was interrupted, so its marker reads
-/// as the person's own stop. The prompt with which cagents carries on a turn
+/// A provider records only that a turn was interrupted, so its marker says
+/// no one stopped it. The prompt with which cagents carries on a turn
 /// that an update stopped, or that was cut off, stays in the conversation
 /// right after the marker and tells those stops from theirs.
 pub fn stop_explained_by(next: &Item) -> Option<&'static str> {
@@ -3901,7 +4025,8 @@ pub fn explain_stop(item: &mut Item, notice: &str) -> bool {
         return false;
     }
     match &mut item.content {
-        ItemContent::Delivery { summary, .. } if summary != notice => {
+        ItemContent::Delivery { from, summary, .. } if summary != notice => {
+            from.clear();
             *summary = notice.into();
             true
         }

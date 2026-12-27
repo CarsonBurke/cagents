@@ -24,6 +24,7 @@ mod recorded_mode;
 mod saved;
 mod saved_plan;
 mod spill;
+pub(crate) mod stop_causes;
 mod terminal_output;
 
 pub use acp::AntigravityTranscriptHome;
@@ -1331,6 +1332,11 @@ pub trait Adapter: Send {
     fn fill_earlier(&mut self) -> Result<Option<Step>, String> {
         self.command(Command::LoadEarlier).map(Some)
     }
+    /// Keeps that `by` stopped the turn whose marker is `marker`, so that the
+    /// marker says so wherever the conversation is read again. A provider
+    /// whose transcript leaves no such marker keeps nothing.
+    fn remember_stop(&mut self, _marker: &str, _by: &crate::chat::StopCause) {}
+
     /// A Stop requested through the chat surface. Adapters report reader
     /// attribution only for an exact Stop they can confirm.
     fn interrupt_by_reader(&mut self) -> Result<Step, String> {

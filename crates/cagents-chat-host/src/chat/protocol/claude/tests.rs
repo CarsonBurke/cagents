@@ -4515,7 +4515,7 @@ fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_shows_within_a_mo
     let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
     let notice = |item: &Item| {
         matches!(&item.content,
-            ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE)
+            ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_UNATTRIBUTED_NOTICE)
     };
     let message = |item: &Item| matches!(&item.content, ItemContent::Text { text, .. } if text.contains("Release notes"));
     let mut adapter = Claude {
@@ -4705,7 +4705,7 @@ fn a_held_stop_notice_is_never_drawn_once_the_conversation_or_its_record_is_gone
     let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
     let notice = |event: &Event| {
         matches!(event, Event::Item(item) if matches!(&item.content,
-            ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE))
+            ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_UNATTRIBUTED_NOTICE))
     };
     for gone in [
         json!({"type":"conversation_reset"}),
@@ -5097,7 +5097,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
             .iter()
             .filter(|item| {
                 matches!(&item.content,
-                ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE)
+                ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_UNATTRIBUTED_NOTICE)
             })
             .count();
         assert_eq!(notices, 1, "{case}: {events:?}");
@@ -5126,7 +5126,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
                 &|item| matches!(&item.content, ItemContent::Text { text, .. } if text.contains("Release notes")),
             );
             let notice = position(
-                &|item| matches!(&item.content, ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE),
+                &|item| matches!(&item.content, ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_UNATTRIBUTED_NOTICE),
             );
             assert!(
                 message
@@ -19659,9 +19659,9 @@ fn a_saved_stop_says_whether_an_update_or_the_person_made_it() {
     assert_eq!(
         stops(&frames, Vec::new()),
         [
-            shown("theirs:0", chat::STOPPED_NOTICE),
+            shown("theirs:0", chat::STOPPED_UNATTRIBUTED_NOTICE),
             shown("update:0", chat::STOPPED_BY_UPDATE_NOTICE),
-            shown("theirs-later:0", chat::STOPPED_NOTICE),
+            shown("theirs-later:0", chat::STOPPED_UNATTRIBUTED_NOTICE),
         ]
     );
 
@@ -19675,7 +19675,7 @@ fn a_saved_stop_says_whether_an_update_or_the_person_made_it() {
     assert_eq!(
         stops(&frames, vec![made_way]),
         [
-            shown("theirs:0", chat::STOPPED_NOTICE),
+            shown("theirs:0", chat::STOPPED_UNATTRIBUTED_NOTICE),
             shown("update:0", chat::STOPPED_BY_UPDATE_NOTICE),
             shown("theirs-later:0", chat::CUT_SHORT_NOTICE),
         ]
@@ -19689,7 +19689,7 @@ fn a_saved_stop_says_whether_an_update_or_the_person_made_it() {
     };
     assert_eq!(
         stops(&[prompt("updated"), answer], vec![receipt]),
-        [shown("saved:stopped", chat::STOPPED_NOTICE)]
+        [shown("saved:stopped", chat::STOPPED_UNATTRIBUTED_NOTICE)]
     );
 
     // So does their stop of work that ran later without a prompt, where the
@@ -19698,8 +19698,8 @@ fn a_saved_stop_says_whether_an_update_or_the_person_made_it() {
     assert_eq!(
         stops(&frames, Vec::new()),
         [
-            shown("theirs:0", chat::STOPPED_NOTICE),
-            shown("theirs-later:0", chat::STOPPED_NOTICE),
+            shown("theirs:0", chat::STOPPED_UNATTRIBUTED_NOTICE),
+            shown("theirs-later:0", chat::STOPPED_UNATTRIBUTED_NOTICE),
         ]
     );
 }

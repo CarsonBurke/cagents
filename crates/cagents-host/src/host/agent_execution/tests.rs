@@ -1734,7 +1734,9 @@ done
         .unwrap()
         .id();
     let handle = host.lock().unwrap().chats[&session_id].handle();
-    assert!(String::from(handle.interrupt_run(RunId::new()).unwrap_err()).contains("active turn"));
+    assert!(
+        String::from(handle.interrupt_run(RunId::new(), None).unwrap_err()).contains("active turn")
+    );
     assert!(!path.parent().unwrap().join("interrupts").exists());
     cancel_agent_run(&host, &active).unwrap();
     let finished = settled(&host, active.id);
@@ -13809,6 +13811,7 @@ fn a_late_follow_up_interrupt_leaves_the_already_dispatched_prompt_running() {
         next.run.id,
         Some(first.run.id),
         target.unwrap(),
+        Some(chat::StopCause::Person),
     )
     .unwrap();
 
@@ -17645,5 +17648,71 @@ fn a_claude_agent_that_only_reads_is_launched_confined() {
         !launch_options(&asks)
             .iter()
             .any(|argument| argument == "--tools")
+    );
+}
+
+/// A stop says who asked for it: the person, the agent by its tab's name,
+/// a linked computer's agent, or cagents for an automation's own ends.
+#[test]
+fn a_stop_names_who_asked_for_it() {
+    use chat::StopCause;
+    let session = TerminalId::new();
+    let lead = Origin::Child {
+        parent: Lineage(session),
+    };
+    let named = |id: TerminalId| (id == session).then(|| "lead".to_owned());
+    let unnamed = |_: TerminalId| None;
+    let computer = |_: Lineage| "laptop".to_owned();
+    let unreached = |_: Lineage| -> String { panic!("not a linked computer's") };
+
+    // The person, wherever they ask from, agents' shells included.
+    assert_eq!(
+        stop_cause(&lead, true, false, Some(session), named, unreached),
+        StopCause::Person
+    );
+    assert_eq!(
+        stop_cause(&Origin::User, false, false, None, unnamed, unreached),
+        StopCause::Person
+    );
+    assert_eq!(
+        stop_cause(&Origin::Browser, false, false, None, unnamed, unreached),
+        StopCause::Person
+    );
+    // An agent session by the name its tab has, and one with none yet.
+    assert_eq!(
+        stop_cause(&lead, false, false, Some(session), named, unreached),
+        StopCause::agent("lead")
+    );
+    assert_eq!(
+        stop_cause(
+            &lead,
+            false,
+            false,
+            Some(TerminalId::new()),
+            named,
+            unreached
+        ),
+        StopCause::agent("Another agent")
+    );
+    assert_eq!(
+        stop_cause(&lead, false, false, None, unnamed, unreached),
+        StopCause::agent("Another agent")
+    );
+    // A linked computer's agent, by the computer.
+    assert_eq!(
+        stop_cause(&lead, false, true, None, unnamed, computer),
+        StopCause::agent("An agent on laptop")
+    );
+    // An automation is cagents, unless it asks from an agent's session.
+    let automation = Origin::Automation {
+        id: uuid::Uuid::new_v4(),
+    };
+    assert_eq!(
+        stop_cause(&automation, false, false, None, unnamed, unreached),
+        StopCause::Cagents
+    );
+    assert_eq!(
+        stop_cause(&automation, false, false, Some(session), named, unreached),
+        StopCause::agent("lead")
     );
 }

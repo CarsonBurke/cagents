@@ -1194,17 +1194,19 @@ impl Server {
                         run,
                         including_subagents,
                         by_owner,
+                        by,
                     } => (
                         super::super::super::ActorCommand::Interrupt {
                             run,
                             including_subagents,
                             by_owner,
+                            by,
                         },
                         None,
                         None,
                     ),
-                    InputPayload::InterruptTurn { generation } => (
-                        super::super::super::ActorCommand::InterruptTurn { generation },
+                    InputPayload::InterruptTurn { generation, by } => (
+                        super::super::super::ActorCommand::InterruptTurn { generation, by },
                         None,
                         None,
                     ),
@@ -1519,6 +1521,11 @@ impl Server {
                 if self.closed_snapshot.is_none() {
                     // The provider's scope holds what it detached, too.
                     self.actor.decide_detached_work(detached);
+                    // A daemon from before close causes sends none, and the
+                    // turn the close stops reads as no one's stop.
+                    if let Some(by) = close_cause(&request.args) {
+                        self.actor.decide_close_cause(by);
+                    }
                     self.actor.close()?;
                     // A provider something else killed, such as the system
                     // for memory, leaves nothing running: what it left would
@@ -1988,4 +1995,13 @@ impl Server {
         }
         self.remove_discovery()
     }
+}
+
+/// Who closed the chat, from the object the daemon puts after the `close`
+/// arguments a helper reads by position. A cause this helper doesn't know is
+/// no cause.
+pub(super) fn close_cause(args: &Value) -> Option<chat::StopCause> {
+    args.as_array()?
+        .iter()
+        .find_map(|arg| serde_json::from_value(arg.get(CLOSE_CAUSE)?.clone()).ok())
 }

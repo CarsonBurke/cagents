@@ -2138,6 +2138,8 @@ impl Codex {
                 let mut marker = stopped_marker(turn_id);
                 if self.stopped_by_updates.contains(turn_id) {
                     chat::explain_stop(&mut marker, chat::STOPPED_BY_UPDATE_NOTICE);
+                } else if let Some(cause) = self.stop_causes().get(&marker.id) {
+                    chat::attribute_stop(&mut marker, cause);
                 }
                 items.push(marker);
             }

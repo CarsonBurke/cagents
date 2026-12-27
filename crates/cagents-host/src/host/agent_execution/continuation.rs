@@ -4883,6 +4883,8 @@ fn close_there(host: &SharedHost, session: &chat::Session) -> Result<(), Protoco
         };
         super::super::chat::CloseTarget::for_execution(&state, record, session)
     }?;
+    // It closes where it went, on cagents' word.
+    target.decide_close_cause(chat::StopCause::Cagents);
     super::super::chat::close_for_good(host, target)?;
     closed_for_good(host, session.id);
     Ok(())

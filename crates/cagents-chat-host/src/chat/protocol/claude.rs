@@ -1750,6 +1750,9 @@ struct Claude {
     deferred_attention: HashMap<u64, DeferredAttention>,
     saved_root: Option<PathBuf>,
     saved_source: Option<saved::Source>,
+    /// Who stopped the conversation's turns, as cagents kept it, with the
+    /// conversation they were read for; see [`Claude::stop_causes`].
+    stop_causes: Option<(String, super::stop_causes::Causes)>,
     /// The configuration and working directories the conversation's
     /// transcript is found by.
     transcripts: Option<(PathBuf, PathBuf)>,

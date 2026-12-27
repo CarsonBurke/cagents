@@ -943,7 +943,7 @@ impl Claude {
     }
 
     /// Has the marker of the turn that just ended say what stopped it. A Stop
-    /// pressed after the record was drawn makes it the person's, and one
+    /// pressed after the record was drawn makes it a stop, and one
     /// Claude Code refused does not. Without one, a reply cut short for a
     /// Send now stays that, though its messages started or were taken back
     /// first, or the turn failed. The transcript keeps only the record, so
@@ -957,10 +957,11 @@ impl Claude {
             ItemContent::Delivery { summary, .. } if summary == chat::CUT_SHORT_NOTICE
         );
         let cut_short = made_way || (drawn_cut_short && self.interruption.is_none());
+        // Who pressed the Stop is the runtime's to say, which saw it asked.
         let notice = if cut_short {
             chat::CUT_SHORT_NOTICE
         } else {
-            chat::STOPPED_NOTICE
+            chat::STOPPED_UNATTRIBUTED_NOTICE
         };
         if chat::explain_stop(&mut marker, notice) {
             step.events.push(Event::Item(marker));
