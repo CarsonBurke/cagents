@@ -5299,7 +5299,9 @@ impl OpeningTitle {
         match self {
             Self::Conversation => crate::workspace_model::UNNAMED_CONVERSATION,
             Self::Image => "Image conversation",
-            Self::Prompt(title) => title,
+            // A short form saved by an earlier version ends in an ellipsis
+            // where it was cut; where it shows, a title fades instead.
+            Self::Prompt(title) => title.strip_suffix('…').map_or(title, str::trim_end),
         }
     }
 

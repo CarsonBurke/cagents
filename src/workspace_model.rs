@@ -2222,7 +2222,7 @@ mod tests {
         );
         let title = channel_title_from_prompt(&"navigation ".repeat(20)).unwrap();
         assert!(title.chars().count() <= 80);
-        assert!(title.ends_with("navigation…"));
+        assert!(title.ends_with("navigation"));
         assert!(channel_title(&"界".repeat(100)).unwrap().chars().count() <= 80);
     }
 }

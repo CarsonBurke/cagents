@@ -46,6 +46,17 @@ fn fast_mode_explains_only_what_keeps_it_off() {
     }
 }
 
+/// A short form saved by a version that ended a cut one in an ellipsis is
+/// shown without it, as one cut now is: where a title shows, it fades.
+#[test]
+fn a_saved_short_form_reads_without_the_ellipsis_it_was_cut_with() {
+    let saved: super::OpeningTitle =
+        serde_json::from_str(r#"{"Prompt":"Work out why the first paint…"}"#).unwrap();
+    assert_eq!(saved.text(), "Work out why the first paint");
+    let whole = super::OpeningTitle::Prompt("Tidy the settings loader".into());
+    assert_eq!(whole.text(), "Tidy the settings loader");
+}
+
 /// A conversation is never named by the prompt cagents sent to carry
 /// on after an update, even while only a provisional name stands.
 #[cfg(feature = "host")]
