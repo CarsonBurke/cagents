@@ -24,7 +24,7 @@ use iced_accessibility::{
 ///
 /// It draws nothing either. The viewer shows that the image has the keyboard,
 /// around the image rather than around all of itself.
-pub(super) fn image_holder<'a, Message: 'a>(
+pub fn image_holder<'a, Message: 'a>(
     id: Id,
     name: String,
     viewer: impl Into<Element<'a, Message>>,

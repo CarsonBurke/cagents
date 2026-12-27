@@ -11,16 +11,13 @@ struct Row {
 /// Rows that may define Markdown links for this loaded portion of one reply.
 /// Keep the row identities cheap to compare on the event loop and extract
 /// definitions on the same worker that parses the requesting row.
-pub(in crate::app::chat_ui) struct ReferenceRows {
+pub struct ReferenceRows {
     rows: Vec<Row>,
     definitions: OnceLock<Arc<markdown::ReferenceDefinitions>>,
 }
 
 impl ReferenceRows {
-    pub(in crate::app::chat_ui) fn reuse(
-        candidates: Vec<Candidate>,
-        previous: Option<&Arc<Self>>,
-    ) -> Option<Arc<Self>> {
+    pub fn reuse(candidates: Vec<Candidate>, previous: Option<&Arc<Self>>) -> Option<Arc<Self>> {
         if candidates.is_empty() {
             return None;
         }
@@ -52,10 +49,7 @@ impl ReferenceRows {
         }))
     }
 
-    pub(in crate::app::chat_ui) fn matches(
-        cached: Option<&Weak<Self>>,
-        current: Option<&Arc<Self>>,
-    ) -> bool {
+    pub fn matches(cached: Option<&Weak<Self>>, current: Option<&Arc<Self>>) -> bool {
         match (cached, current) {
             (None, None) => true,
             (Some(cached), Some(current)) => std::ptr::eq(cached.as_ptr(), Arc::as_ptr(current)),
@@ -63,7 +57,7 @@ impl ReferenceRows {
         }
     }
 
-    pub(in crate::app::chat_ui) fn definitions(&self) -> Arc<markdown::ReferenceDefinitions> {
+    pub fn definitions(&self) -> Arc<markdown::ReferenceDefinitions> {
         self.definitions
             .get_or_init(|| {
                 let mut definitions = markdown::ReferenceDefinitions::default();

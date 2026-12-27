@@ -139,7 +139,7 @@ impl Runtime {
 
     /// Offers the matches that are not in what was written.
     fn find_last_line(&self, more: usize) -> Element<'_, Message> {
-        let label = if self.find_navigation.whole.len() == 0 {
+        let label = if self.find_navigation.whole.is_empty() {
             format!("{more} in commands and their output")
         } else {
             format!("{more} more in commands and their output")

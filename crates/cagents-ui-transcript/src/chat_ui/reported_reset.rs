@@ -9,10 +9,10 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
 /// The moment a provider named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Reported {
-    pub(super) at: Timestamp,
+pub struct Reported {
+    pub at: Timestamp,
     /// Whether it named only the day.
-    pub(super) day: bool,
+    pub day: bool,
 }
 
 /// The moment `words` name, such as "Nov 8, 8am (America/Vancouver)", "3pm",
@@ -23,7 +23,7 @@ pub(super) struct Reported {
 /// words name nothing. `now` picks the year of a date that has none where
 /// `said` is unknown. `zone` is read where the words name no zone. Words this
 /// can't read for certain name nothing.
-pub(super) fn read(
+pub fn read(
     words: &str,
     said: Option<Timestamp>,
     now: Timestamp,

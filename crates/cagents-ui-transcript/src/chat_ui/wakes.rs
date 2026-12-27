@@ -14,33 +14,32 @@ use std::time::Duration;
 use cosmic::iced::futures::{Stream, stream};
 use tokio::time::{Instant, timeout_at};
 
-use super::Target;
 use crate::chat::client::Wake;
 
 /// The time between two deliveries while conversations keep publishing. The
 /// daemon announces the output of one no more often than this either.
 const INTERVAL: Duration = Duration::from_millis(50);
 
-type Tagged = (Target, Wake);
+type Tagged<T> = (T, Wake);
 
-pub(super) struct Source(pub(super) async_channel::Receiver<Tagged>);
+pub struct Source<T>(pub async_channel::Receiver<Tagged<T>>);
 
-impl PartialEq for Source {
+impl<T> PartialEq for Source<T> {
     fn eq(&self, other: &Self) -> bool {
         self.0.same_channel(&other.0)
     }
 }
-impl Eq for Source {}
-impl std::hash::Hash for Source {
+impl<T> Eq for Source<T> {}
+impl<T: 'static> std::hash::Hash for Source<T> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::any::TypeId::of::<Self>().hash(state);
     }
 }
 
-struct Pace {
-    receiver: async_channel::Receiver<Tagged>,
+struct Pace<T> {
+    receiver: async_channel::Receiver<Tagged<T>>,
     /// Wakes being handed over, in the order they arrived.
-    ready: VecDeque<Tagged>,
+    ready: VecDeque<Tagged<T>>,
     /// When the next ones may be. However long the window was quiet, no more
     /// than two deliveries then go at once: the second is there because what
     /// opens or changes a conversation is often followed by its content a
@@ -48,7 +47,9 @@ struct Pace {
     due: Instant,
 }
 
-pub(super) fn stream(source: &Source) -> Pin<Box<dyn Stream<Item = Tagged> + Send>> {
+pub fn stream<T: PartialEq + Send + 'static>(
+    source: &Source<T>,
+) -> Pin<Box<dyn Stream<Item = Tagged<T>> + Send>> {
     let pace = Pace {
         receiver: source.0.clone(),
         ready: VecDeque::new(),
@@ -63,7 +64,7 @@ pub(super) fn stream(source: &Source) -> Pin<Box<dyn Stream<Item = Tagged> + Sen
     }))
 }
 
-impl Pace {
+impl<T: PartialEq> Pace<T> {
     /// Waits for a wake, then for the others until the next delivery is due or
     /// a connection is lost: a chat that was starting reads the reason from
     /// that wake, and forgets the connection when its start ends without it.
@@ -92,7 +93,7 @@ impl Pace {
 
     /// `Changed` says only that there is a newer snapshot to read, so one that
     /// follows another from the same conversation adds nothing.
-    fn keep(&mut self, (target, wake): Tagged) {
+    fn keep(&mut self, (target, wake): Tagged<T>) {
         let repeats = matches!(wake, Wake::Changed)
             && self
                 .ready
@@ -113,6 +114,12 @@ mod tests {
     use super::*;
     use crate::model::CardId;
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Target {
+        card: CardId,
+        generation: u64,
+    }
+
     fn target(card: CardId) -> Target {
         Target {
             card,
@@ -121,8 +128,8 @@ mod tests {
     }
 
     fn channel() -> (
-        async_channel::Sender<Tagged>,
-        Pin<Box<dyn Stream<Item = Tagged> + Send>>,
+        async_channel::Sender<Tagged<Target>>,
+        Pin<Box<dyn Stream<Item = Tagged<Target>> + Send>>,
     ) {
         let (sender, receiver) = async_channel::unbounded();
         let stream = stream(&Source(receiver));
@@ -130,7 +137,7 @@ mod tests {
     }
 
     /// The conversations whose wakes the stream hands over without waiting.
-    fn ready(stream: &mut Pin<Box<dyn Stream<Item = Tagged> + Send>>) -> Vec<Target> {
+    fn ready(stream: &mut Pin<Box<dyn Stream<Item = Tagged<Target>> + Send>>) -> Vec<Target> {
         std::iter::from_fn(|| stream.next().now_or_never().flatten())
             .map(|(target, _)| target)
             .collect()

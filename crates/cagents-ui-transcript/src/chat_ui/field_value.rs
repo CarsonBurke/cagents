@@ -2,30 +2,30 @@
 //! they chose, apart from their own words. Words can read just like an
 //! option, whole or on the way to something longer, and are still words.
 
-use super::*;
+use crate::chat;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct FieldValue {
+pub struct FieldValue {
     /// The IDs of the options chosen, in the order they were.
-    pub(super) chosen: Vec<String>,
+    pub chosen: Vec<String>,
     /// What the box beside the options holds.
-    pub(super) typed: String,
+    pub typed: String,
 }
 
 /// Whether `field` has a box to type an answer in. One that takes one of its
 /// options and nothing else has none: it would only collect an answer the
 /// agent refuses.
-pub(super) fn takes_typed(field: &chat::Field) -> bool {
+pub fn takes_typed(field: &chat::Field) -> bool {
     !field.choices_only || field.choices.is_empty()
 }
 
-pub(super) fn offers(field: &chat::Field, choice: &str) -> bool {
+pub fn offers(field: &chat::Field, choice: &str) -> bool {
     field.choices.iter().any(|offered| offered.id == choice)
 }
 
 impl FieldValue {
     /// The answer a field starts with.
-    pub(super) fn initial(field: &chat::Field) -> Self {
+    pub fn initial(field: &chat::Field) -> Self {
         let preset = field.initial.clone();
         if offers(field, &preset) && !preset.is_empty() {
             Self {
@@ -46,7 +46,7 @@ impl FieldValue {
 
     /// Chooses `choice`: one of many is taken back by choosing it again, and
     /// one of a single answer's replaces whatever was there.
-    pub(super) fn choose(&mut self, field: &chat::Field, choice: String) {
+    pub fn choose(&mut self, field: &chat::Field, choice: String) {
         if field.multiple {
             if let Some(index) = self.chosen.iter().position(|chosen| *chosen == choice) {
                 self.chosen.remove(index);
@@ -65,20 +65,20 @@ impl FieldValue {
 
     /// The box now holds `text`, which a single answer has in place of an
     /// option and several have beside them.
-    pub(super) fn write(&mut self, field: &chat::Field, text: String) {
+    pub fn write(&mut self, field: &chat::Field, text: String) {
         if !field.multiple {
             self.chosen.clear();
         }
         self.typed = text;
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.chosen.is_empty() && self.typed.is_empty()
     }
 
     /// The values sent. An option `field` no longer offers isn't on the card,
     /// so it isn't sent either, and one also typed out is one answer.
-    pub(super) fn sent(&self, field: &chat::Field) -> Vec<String> {
+    pub fn sent(&self, field: &chat::Field) -> Vec<String> {
         let mut values: Vec<String> = self
             .chosen
             .iter()
@@ -92,7 +92,7 @@ impl FieldValue {
     }
 
     /// The values as they are saved, and which of them was typed.
-    pub(super) fn saved(&self) -> (Vec<String>, Option<usize>) {
+    pub fn saved(&self) -> (Vec<String>, Option<usize>) {
         let mut values = self.chosen.clone();
         let typed = (!self.typed.is_empty()).then_some(values.len());
         if typed.is_some() {
@@ -104,11 +104,7 @@ impl FieldValue {
     /// What was [saved](Self::saved) for `field`. Older versions didn't
     /// always save which value was typed, and the options may have changed
     /// since: words that are no option were typed.
-    pub(super) fn restored(
-        field: &chat::Field,
-        mut values: Vec<String>,
-        typed: Option<usize>,
-    ) -> Self {
+    pub fn restored(field: &chat::Field, mut values: Vec<String>, typed: Option<usize>) -> Self {
         let typed = typed
             .filter(|at| *at < values.len() && takes_typed(field))
             .or_else(|| values.iter().position(|value| !offers(field, value)))

@@ -1,18 +1,19 @@
 //! Whether another copy of a conversation still has a message.
-use super::*;
+
+use crate::chat::{self, ItemContent};
 
 /// A message as it can be recognized in another copy of its conversation,
 /// however the agent repeats it: it can run several parts together, and keeps
 /// a picture without its file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Said {
+pub struct Said {
     words: String,
     files: usize,
 }
 
 impl Said {
     /// The message that `items` are the parts of.
-    pub(super) fn of<'a>(items: impl IntoIterator<Item = &'a chat::Item>) -> Self {
+    pub fn of<'a>(items: impl IntoIterator<Item = &'a chat::Item>) -> Self {
         let mut said = Self {
             words: String::new(),
             files: 0,
@@ -33,7 +34,7 @@ impl Said {
 /// earlier are another message, so it is there only where they come as often
 /// as before: since the last other message both have, and in all where
 /// `complete` says that nothing of `after` is missing.
-pub(super) fn still_there<T: PartialEq>(
+pub fn still_there<T: PartialEq>(
     before: &[T],
     message: usize,
     after: &[T],

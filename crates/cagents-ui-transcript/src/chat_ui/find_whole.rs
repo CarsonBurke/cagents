@@ -2,7 +2,7 @@
 //! window, which the window finds itself, and those beyond it, which the
 //! daemon finds a part at a time. It says how many there are once that is
 //! known, and where the next one is as soon as nothing nearer can turn up.
-use super::super::scroll::ticks;
+use super::scroll_ticks as ticks;
 use crate::chat::find::{Author, Earlier, Found, Passage, Place, Start};
 use std::{
     cell::Cell,
@@ -22,7 +22,7 @@ const EARLIER_SAID: Duration = Duration::from_secs(1);
 
 /// A message or step that holds the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::app::chat_ui) struct Hit {
+pub struct Hit {
     pub item: String,
     /// The words around the text where a long output leaves it out.
     pub hidden: Option<String>,
@@ -36,7 +36,7 @@ pub(in crate::app::chat_ui) struct Hit {
 impl Hit {
     /// Whether the person or the agent wrote it. What an older daemon says
     /// nothing of is taken for theirs, so that it is not passed over.
-    pub(in crate::app::chat_ui) fn said(&self) -> bool {
+    pub fn said(&self) -> bool {
         self.row.author.is_none_or(Author::said)
     }
 }
@@ -44,7 +44,7 @@ impl Hit {
 /// Who wrote what a match holds, when, and the words around the text. A daemon
 /// that predates the list says none of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(in crate::app::chat_ui) struct Row {
+pub struct Row {
     pub author: Option<Author>,
     /// In Unix milliseconds.
     pub at: Option<u64>,
@@ -54,7 +54,7 @@ pub(in crate::app::chat_ui) struct Row {
 /// The loaded part of the conversation, as counts of the items before it and
 /// before its end.
 #[derive(Debug, Clone, Default)]
-pub(in crate::app::chat_ui) struct Window {
+pub struct Window {
     pub items: Range<u64>,
     /// Whether nothing comes after it.
     pub newest: bool,
@@ -89,7 +89,7 @@ enum Progress {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::app::chat_ui) enum Loaded {
+pub enum Loaded {
     /// A subagent's conversation is all loaded.
     Whole,
     /// The daemon or the chat's own process predates the search.
@@ -101,7 +101,7 @@ pub(in crate::app::chat_ui) enum Loaded {
 
 /// A step that waits for the provider's earlier messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::app::chat_ui) enum Held {
+pub enum Held {
     /// From the newest match around to the oldest.
     Next,
     /// From the oldest match known to an older one.
@@ -110,7 +110,7 @@ pub(in crate::app::chat_ui) enum Held {
 
 /// Why a search does not cover the whole conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::app::chat_ui) enum Missing {
+pub enum Missing {
     Reading,
     /// Since when, in Unix milliseconds, messages are searched.
     Unread(Option<u64>),
@@ -139,12 +139,12 @@ enum Adrift {
 }
 
 /// How many rows the list of matches shows where there is room.
-pub(in crate::app::chat_ui) const ROWS: usize = 8;
+pub const ROWS: usize = 8;
 
 /// How many rows of the list there is room for, and whether its last line
 /// fits under them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::app::chat_ui) struct Fits {
+pub struct Fits {
     pub rows: usize,
     pub last_line: bool,
 }
@@ -158,7 +158,7 @@ impl Default for Fits {
 }
 
 /// Which match the reader is at, from one at the newest, and of how many.
-pub(in crate::app::chat_ui) type Count = (Option<usize>, usize);
+pub type Count = (Option<usize>, usize);
 
 /// What to ask the daemon next, and how long to wait before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,7 +170,7 @@ pub struct Ask {
 
 /// Which kinds of authors appear among the listed matches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(in crate::app::chat_ui) struct Authors(u8);
+pub struct Authors(u8);
 
 impl Authors {
     const ALL: [Author; 4] = [Author::Person, Author::Agent, Author::Step, Author::Output];
@@ -192,7 +192,7 @@ impl Authors {
         self.0 & Self::bit(author) != 0
     }
 
-    pub(in crate::app::chat_ui) fn iter(self) -> impl Iterator<Item = Author> {
+    pub fn iter(self) -> impl Iterator<Item = Author> {
         Self::ALL
             .into_iter()
             .filter(move |author| self.contains(*author))
@@ -200,7 +200,7 @@ impl Authors {
 }
 
 #[derive(Debug, Default)]
-pub(in crate::app::chat_ui) struct Whole {
+pub struct Whole {
     hits: BTreeMap<u64, Hit>,
     /// The places of the matches that are counted and stepped through, from
     /// the newest.
@@ -275,7 +275,7 @@ pub(in crate::app::chat_ui) struct Whole {
 
 impl Whole {
     /// Starts over for a new query, from where the reader is.
-    pub(super) fn begin(&mut self) {
+    pub fn begin(&mut self) {
         *self = Self {
             want: Some(Want::First),
             origin: self.origin,
@@ -291,20 +291,20 @@ impl Whole {
     }
     /// Lists what the person and the agent wrote, or commands and their
     /// output as well.
-    pub(super) fn list_steps(&mut self, steps: bool) {
+    pub fn list_steps(&mut self, steps: bool) {
         self.said_only = !steps;
         self.list();
         let start = self.shown().start;
         self.show_from(start);
     }
     /// How many matches in commands and their output are left out.
-    pub(in crate::app::chat_ui) fn more(&self) -> Option<usize> {
+    pub fn more(&self) -> Option<usize> {
         let (_, steps) = self.apart();
         (self.said_only && steps > 0).then_some(steps)
     }
 
     /// Which of the listed matches the list shows, from the newest.
-    pub(in crate::app::chat_ui) fn shown(&self) -> Range<usize> {
+    pub fn shown(&self) -> Range<usize> {
         let (fits, len) = (self.fits(), self.listed.len());
         let start = match (self.top, self.current) {
             (Some(top), _) => self.newer_than(top),
@@ -320,7 +320,7 @@ impl Whole {
     }
     /// How many rows the list takes, some of them empty while a new search
     /// has no answer yet.
-    pub(in crate::app::chat_ui) fn rows(&self) -> usize {
+    pub fn rows(&self) -> usize {
         let held = if self.progress == Progress::Unasked {
             self.held.min(self.fits())
         } else {
@@ -329,11 +329,11 @@ impl Whole {
         self.shown().len().max(held)
     }
     /// The listed match `index` from the newest.
-    pub(in crate::app::chat_ui) fn listed(&self, index: usize) -> Option<&Hit> {
+    pub fn listed(&self, index: usize) -> Option<&Hit> {
         self.hits.get(self.listed.get(index)?)
     }
     /// Where the current match is in the list, from the newest.
-    pub(in crate::app::chat_ui) fn index(&self) -> Option<usize> {
+    pub fn index(&self) -> Option<usize> {
         let current = self.current?;
         let index = self.newer_than(current);
         (self.listed.get(index) == Some(&current)).then_some(index)
@@ -345,17 +345,17 @@ impl Whole {
         self.fits.get().rows
     }
     /// Takes what there is room for.
-    pub(in crate::app::chat_ui) fn fit(&self, fits: Fits) {
+    pub fn fit(&self, fits: Fits) {
         self.fits.set(fits);
     }
     /// The matches the list's last line offers, where that is shown: under
     /// the rows if it fits, and alone if there are none.
-    pub(in crate::app::chat_ui) fn last_line(&self) -> Option<usize> {
+    pub fn last_line(&self) -> Option<usize> {
         self.more()
             .filter(|_| self.fits.get().last_line || self.rows() == 0)
     }
     /// Whether the pane has room for a list at all.
-    pub(in crate::app::chat_ui) fn has_room(&self) -> bool {
+    pub fn has_room(&self) -> bool {
         self.fits() > 0
     }
     /// Has the list show the rows from `start` on, or as many before it as
@@ -379,13 +379,13 @@ impl Whole {
     }
     /// Scrolls the list by so many rows, down where `by` is positive. The
     /// reader stays at their match.
-    pub(super) fn scroll(&mut self, by: isize) {
+    pub fn scroll(&mut self, by: isize) {
         let last = self.listed.len().saturating_sub(self.fits());
         let start = self.shown().start.saturating_add_signed(by).min(last);
         self.top = self.listed.get(start).copied();
     }
     /// Goes to the listed match in `item`.
-    pub(super) fn choose(&mut self, item: &str) {
+    pub fn choose(&mut self, item: &str) {
         let at = self.listed.iter().copied().find(|at| {
             let hit = self.hits.get(at);
             hit.is_some_and(|hit| hit.item == item)
@@ -404,7 +404,7 @@ impl Whole {
         self.return_to_match();
     }
     /// Whether the reader is at a row, though it may have to be found again.
-    pub(super) fn at_row(&self) -> bool {
+    pub fn at_row(&self) -> bool {
         self.current().is_some() || self.found_before().is_some()
     }
     /// The search that started over, where it goes back to a match.
@@ -415,11 +415,11 @@ impl Whole {
         self.found_before().map_or(self.want, |again| again.want)
     }
     /// Whether the match the reader goes to is still to be found.
-    pub(super) fn awaits(&self) -> bool {
+    pub fn awaits(&self) -> bool {
         self.awaited().is_some()
     }
     /// Whether that is a newer one than theirs, where they stepped to it.
-    pub(super) fn awaited_step(&self) -> Option<bool> {
+    pub fn awaited_step(&self) -> Option<bool> {
         match self.awaited()? {
             Want::Next => Some(true),
             Want::Previous => Some(false),
@@ -427,7 +427,7 @@ impl Whole {
         }
     }
     /// Has the reader stay at their row, to go to a match in it.
-    pub(super) fn stay_at_row(&mut self) {
+    pub fn stay_at_row(&mut self) {
         let start = self.shown().start;
         self.into_steps = false;
         self.unreached = false;
@@ -444,7 +444,7 @@ impl Whole {
     }
     /// Takes the match the reader is at, which they may have scrolled away
     /// from, or the first one where they are at none, once it is known.
-    pub(super) fn take(&mut self) {
+    pub fn take(&mut self) {
         let again = self.again.as_ref();
         if self.want.is_some() || again.is_some_and(|again| again.current.is_some()) {
             return;
@@ -457,12 +457,12 @@ impl Whole {
         }
     }
     /// Whether the reader is at no match yet, and may still come to one.
-    pub(in crate::app::chat_ui) fn awaits_first(&self) -> bool {
+    pub fn awaits_first(&self) -> bool {
         self.current.is_none() && (self.want.is_some() || !self.settled())
     }
     /// Has the current match brought in view where the list or a smaller pane
     /// has come to hide it, unless the reader left it themselves.
-    pub(super) fn uncover(&mut self) {
+    pub fn uncover(&mut self) {
         if self.current.is_some()
             && self.want.is_none()
             && self.arriving.is_none()
@@ -523,7 +523,7 @@ impl Whole {
     }
     /// Searches for the same query again, keeping the reader's match and the
     /// way to it.
-    pub(super) fn restart(&mut self) {
+    pub fn restart(&mut self) {
         let current = self
             .current
             .and_then(|at| Some((at, self.hits.remove(&at)?)));
@@ -605,7 +605,7 @@ impl Whole {
     /// Forgets the matches. Where a reader it moved was is still kept up to
     /// date, until [`Self::leave`] forgets that as well, and what is listed is
     /// chosen for as long as Find is open.
-    pub(in crate::app::chat_ui) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         *self = Self {
             left: self.left,
             known: self.known.take().filter(|_| self.left.is_some()),
@@ -616,16 +616,16 @@ impl Whole {
         };
     }
     /// Forgets an in-flight daemon search addressed to an earlier target.
-    pub(super) fn retarget(&mut self) {
+    pub fn retarget(&mut self) {
         self.asked = None;
     }
-    #[cfg(test)]
-    pub(super) fn has_asked(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_asked(&self) -> bool {
         self.asked.is_some()
     }
     /// The reader moved on by themselves. A match that is gone still gives way
     /// to its neighbour.
-    pub(super) fn stay(&mut self) {
+    pub fn stay(&mut self) {
         self.want = self.want.filter(|want| *want == Want::Nearest);
         self.arriving = None;
         self.unreached = false;
@@ -637,7 +637,7 @@ impl Whole {
     /// Keeps the count and the current match up to date for a reader who moved
     /// on by themselves, and takes them nowhere. Returns whether the current
     /// match changed.
-    pub(super) fn stay_put(&mut self) -> bool {
+    pub fn stay_put(&mut self) -> bool {
         self.stay();
         if self.go().is_some() {
             self.origin = None;
@@ -648,20 +648,20 @@ impl Whole {
     }
     /// Takes the place of the item the reader was at before the search first
     /// moved them.
-    pub(super) fn leave(&mut self, at: Option<u64>) {
+    pub fn leave(&mut self, at: Option<u64>) {
         self.left = at;
     }
-    pub(super) fn left(&self) -> Option<u64> {
+    pub fn left(&self) -> Option<u64> {
         self.left
     }
-    pub(super) fn needs_origin(&self) -> bool {
+    pub fn needs_origin(&self) -> bool {
         self.origin.is_none()
     }
-    pub(super) fn set_origin(&mut self, seen: Option<(u64, u64)>) {
+    pub fn set_origin(&mut self, seen: Option<(u64, u64)>) {
         self.origin = Some(seen);
     }
     /// Goes to the next newer match, or the next older one.
-    pub(super) fn step(&mut self, forward: bool) {
+    pub fn step(&mut self, forward: bool) {
         self.into_steps = false;
         self.arriving = None;
         self.unreached = false;
@@ -677,7 +677,7 @@ impl Whole {
     }
     /// Goes to the next newer or older row of the list, whose last line is
     /// after the oldest match, and either way where there is no other.
-    pub(super) fn step_in_list(&mut self, forward: bool) {
+    pub fn step_in_list(&mut self, forward: bool) {
         self.step(forward);
         self.into_steps = !forward || self.listed.is_empty();
     }
@@ -704,7 +704,7 @@ impl Whole {
     /// Brings what is known up to `places`, the window's, where earlier
     /// messages have arrived since. How far the window's are behind instead,
     /// where the daemon told of those messages first.
-    pub(super) fn align(&mut self, places: &HashMap<String, u64>) -> u64 {
+    pub fn align(&mut self, places: &HashMap<String, u64>) -> u64 {
         let Some((known, now)) = self.shared(places) else {
             return 0;
         };
@@ -720,7 +720,7 @@ impl Whole {
 
     /// Takes the window's own matches, each with its item's place in the
     /// conversation, and the place of every item it draws.
-    pub(super) fn window(
+    pub fn window(
         &mut self,
         mut window: Window,
         mut places: HashMap<String, u64>,
@@ -779,25 +779,25 @@ impl Whole {
         self.keep_reading(reading);
     }
     /// Whether the window that holds the item at `at` has been searched.
-    pub(super) fn searched_window_holds(&self, at: u64) -> bool {
+    pub fn searched_window_holds(&self, at: u64) -> bool {
         self.window_searched && self.window.items.contains(&at)
     }
-    pub(super) fn window_unsearched(&mut self) {
+    pub fn window_unsearched(&mut self) {
         self.window_searched = false;
     }
 
     /// The item whose place the daemon is asked for.
-    pub(super) fn known(&self) -> Option<&str> {
+    pub fn known(&self) -> Option<&str> {
         self.known.as_ref().map(|(item, _)| item.as_str())
     }
     /// That item and its place, by which other places can be told once more
     /// messages arrive before them.
-    pub(super) fn known_place(&self) -> Option<&(String, u64)> {
+    pub fn known_place(&self) -> Option<&(String, u64)> {
         self.known.as_ref()
     }
     /// Takes the first item that has one of `places`, the window's, as known,
     /// and says how far those are behind.
-    pub(super) fn know(&mut self, places: &HashMap<String, u64>) -> u64 {
+    pub fn know(&mut self, places: &HashMap<String, u64>) -> u64 {
         let behind = self.align(places);
         self.known = places
             .iter()
@@ -805,7 +805,7 @@ impl Whole {
             .map(|(item, at)| (item.clone(), *at + behind));
         behind
     }
-    pub(super) fn window_searched(&self) -> bool {
+    pub fn window_searched(&self) -> bool {
         self.window_searched
     }
 
@@ -861,11 +861,11 @@ impl Whole {
             .is_some_and(|(asked, waits)| asked == epoch || !waits)
     }
     /// Whether the search for `epoch` is about to begin.
-    pub(super) fn begins(&self, epoch: u64) -> bool {
+    pub fn begins(&self, epoch: u64) -> bool {
         self.progress == Progress::Unasked && !self.busy(epoch)
     }
     /// What to ask the daemon for next. `loaded` says why it isn't asked.
-    pub(super) fn ask(
+    pub fn ask(
         &mut self,
         epoch: u64,
         generation: u64,
@@ -914,7 +914,7 @@ impl Whole {
 
     /// Takes an answer to what was asked for `epoch`, the current query's
     /// being `current`.
-    pub(super) fn answer(
+    pub fn answer(
         &mut self,
         epoch: u64,
         current: u64,
@@ -1037,7 +1037,7 @@ impl Whole {
 
     /// Goes again to a match that was not reached, or asks again for what
     /// could not be read or searched.
-    pub(super) fn try_again(&mut self) {
+    pub fn try_again(&mut self) {
         if std::mem::take(&mut self.unreached) {
             self.return_to_match();
             return;
@@ -1049,7 +1049,7 @@ impl Whole {
     }
 
     /// Whether every match that can be found is known.
-    pub(in crate::app::chat_ui) fn settled(&self) -> bool {
+    pub fn settled(&self) -> bool {
         self.window_searched
             && !self.retry
             && matches!(self.progress, Progress::Done(..) | Progress::Loaded(_))
@@ -1076,7 +1076,7 @@ impl Whole {
     }
 
     /// The match the reader goes to now, once no nearer one can turn up.
-    pub(super) fn go(&mut self) -> Option<u64> {
+    pub fn go(&mut self) -> Option<u64> {
         self.found_again();
         let want = self.want?;
         let settled = self.settled();
@@ -1142,7 +1142,7 @@ impl Whole {
 
     /// Waits for the window to be brought to the match at `at`. Whether it
     /// is worth asking for once more.
-    pub(super) fn arrive(&mut self, at: u64) -> bool {
+    pub fn arrive(&mut self, at: u64) -> bool {
         let tries = self
             .arriving
             .filter(|(known, _)| *known == at)
@@ -1154,7 +1154,7 @@ impl Whole {
     /// Which way the reader stepped past the end of the matches known, while
     /// the provider's earlier messages, which can hold the next one, are read.
     /// The step is taken once they are.
-    pub(in crate::app::chat_ui) fn held(&self) -> Option<Held> {
+    pub fn held(&self) -> Option<Held> {
         if !self.window_searched || !matches!(self.progress, Progress::Waiting(..)) {
             return None;
         }
@@ -1170,75 +1170,79 @@ impl Whole {
         }
     }
     /// Has the reader brought to the current match once more.
-    pub(super) fn return_to_match(&mut self) {
+    pub fn return_to_match(&mut self) {
         self.arriving = self.current.map(|at| (at, 0));
     }
     /// The way to the current match ended short of it.
-    pub(super) fn fell_short(&mut self) {
+    pub fn fell_short(&mut self) {
         self.unreached = true;
     }
     /// Whether the reader is told of a match they were not brought to.
-    pub(in crate::app::chat_ui) fn unreached(&self) -> bool {
+    pub fn unreached(&self) -> bool {
         self.unreached && self.current().is_some()
     }
     /// Waits without the window having been asked for.
-    pub(super) fn await_window(&mut self, at: u64) {
+    pub fn await_window(&mut self, at: u64) {
         if self.arriving.is_none_or(|(known, _)| known != at) {
             self.arriving = Some((at, 0));
         }
     }
-    pub(super) fn arriving(&self) -> Option<u64> {
+    pub fn arriving(&self) -> Option<u64> {
         self.arriving.map(|(at, _)| at)
     }
-    pub(super) fn arrived(&mut self) {
+    pub fn arrived(&mut self) {
         self.arriving = None;
     }
 
     /// The match the reader is at or on the way to.
-    pub(super) fn place(&self) -> Option<u64> {
+    pub fn place(&self) -> Option<u64> {
         self.arriving().or(self.current)
     }
     /// What the search came to, once it is known. While a conversation that
     /// lost items is searched again, what it came to before.
-    pub(in crate::app::chat_ui) fn count(&self) -> Option<Count> {
+    pub fn count(&self) -> Option<Count> {
         if self.settled() {
             Some((self.rank(), self.len()))
         } else {
             self.last
         }
     }
-    pub(in crate::app::chat_ui) fn hit(&self, at: u64) -> Option<&Hit> {
+    pub fn hit(&self, at: u64) -> Option<&Hit> {
         self.hits.get(&at)
     }
-    pub(in crate::app::chat_ui) fn current(&self) -> Option<&Hit> {
+    pub fn current(&self) -> Option<&Hit> {
         self.hits.get(&self.current?)
     }
     /// How many matches are listed.
-    pub(in crate::app::chat_ui) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.listed.len()
     }
+    /// Whether no matches are listed.
+    pub fn is_empty(&self) -> bool {
+        self.listed.is_empty()
+    }
     /// Which kinds of authors appear among the listed matches.
-    pub(in crate::app::chat_ui) fn listed_authors(&self) -> Authors {
+    pub fn listed_authors(&self) -> Authors {
         self.listed_authors
     }
     /// Whether any listed match carries a recorded time.
-    pub(in crate::app::chat_ui) fn listed_timed(&self) -> bool {
+    pub fn listed_timed(&self) -> bool {
         self.listed_timed
     }
     /// How many matches the person or the agent wrote, and how many are in
     /// commands and their output.
-    pub(in crate::app::chat_ui) fn apart(&self) -> (usize, usize) {
+    pub fn apart(&self) -> (usize, usize) {
         (self.said, self.hits.len() - self.said)
     }
     /// Which of the listed matches the current one is, from one at the
     /// newest: its row in the list.
-    pub(in crate::app::chat_ui) fn rank(&self) -> Option<usize> {
+    pub fn rank(&self) -> Option<usize> {
         self.index().map(|index| index + 1)
     }
 
     /// What the ticks beside the scrollbar are made from, with so many items
     /// before the window and after it.
-    pub(super) fn tick_source(&self, around: (u64, u64)) -> ticks::Source {
+    pub fn tick_source(&self, around: (u64, u64)) -> ticks::Source {
         ticks::Source {
             listing: self.listing,
             current: self.index(),
@@ -1247,12 +1251,12 @@ impl Whole {
         }
     }
     /// Where the current match is in the conversation, if it is listed.
-    pub(super) fn tick(&self, around: (u64, u64)) -> Option<ticks::Place> {
+    pub fn tick(&self, around: (u64, u64)) -> Option<ticks::Place> {
         self.index()?;
         self.current.map(|at| self.tick_at(at, around))
     }
     /// Where each listed match is in the conversation, from the newest.
-    pub(super) fn ticks(&self, around: (u64, u64)) -> Vec<ticks::Place> {
+    pub fn ticks(&self, around: (u64, u64)) -> Vec<ticks::Place> {
         (self.listed.iter())
             .map(|at| self.tick_at(*at, around))
             .collect()
@@ -1273,7 +1277,7 @@ impl Whole {
     }
 
     /// What this search leaves out, if anything.
-    pub(in crate::app::chat_ui) fn missing(&self, now: Instant) -> Option<Missing> {
+    pub fn missing(&self, now: Instant) -> Option<Missing> {
         let partial = !(self.window.oldest && self.window.newest);
         match self.progress {
             Progress::Waiting(_, since) => {

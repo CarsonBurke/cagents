@@ -1,11 +1,11 @@
 //! The model a draft's provider settings start it on while nobody has chosen
 //! one, as the machine that will run it reads them.
 
-use super::*;
+use crate::{agent::Provider, chat};
 
 /// What was last asked, and the model it was answered with.
 #[derive(Default)]
-pub(super) struct ConfiguredModel {
+pub struct ConfiguredModel {
     asked: Option<chat::Launch>,
     answered: bool,
     /// As the settings spell it. It stands while the same provider is asked
@@ -21,7 +21,7 @@ fn same_settings(left: &chat::Launch, right: &chat::Launch) -> bool {
 
 impl ConfiguredModel {
     /// Notes that `launch` is asked about, or says it already was.
-    pub(super) fn ask(&mut self, launch: &chat::Launch) -> bool {
+    pub fn ask(&mut self, launch: &chat::Launch) -> bool {
         if self
             .asked
             .as_ref()
@@ -37,7 +37,7 @@ impl ConfiguredModel {
     /// Takes the answer for `launch`, unless another was asked about since. A
     /// failed read leaves the model unknown, whatever the settings before
     /// these named.
-    pub(super) fn answer(&mut self, launch: &chat::Launch, model: Result<Option<String>, String>) {
+    pub fn answer(&mut self, launch: &chat::Launch, model: Result<Option<String>, String>) {
         if !self
             .asked
             .as_ref()
@@ -55,14 +55,14 @@ impl ConfiguredModel {
     }
 
     /// Forgets a question whose answer goes to a target that is gone.
-    pub(super) fn retarget(&mut self) {
+    pub fn retarget(&mut self) {
         if !self.answered {
             self.asked = None;
         }
     }
 
     /// Whether what `provider`'s settings name was asked and isn't known yet.
-    pub(super) fn awaited(&self, provider: Provider) -> bool {
+    pub fn awaited(&self, provider: Provider) -> bool {
         !self.answered
             && self
                 .asked
@@ -70,7 +70,7 @@ impl ConfiguredModel {
                 .is_some_and(|asked| asked.provider == provider)
     }
 
-    pub(super) fn of(&self, provider: Provider) -> Option<&str> {
+    pub fn of(&self, provider: Provider) -> Option<&str> {
         self.model
             .as_ref()
             .filter(|(named_by, _)| *named_by == provider)
