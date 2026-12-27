@@ -232,7 +232,7 @@ pub fn summary(request: &chat::Request) -> String {
 
 /// Refuses to run a prompt-answering automation by hand while no prompt it
 /// may answer waits.
-pub const NOTHING_WAITS: &str = "No prompts are waiting";
+pub const NOTHING_WAITS: &str = "No prompt is waiting that it can answer";
 
 /// The title kept alongside a decision's headline.
 pub fn title(request: &chat::Request) -> String {

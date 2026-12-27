@@ -816,11 +816,12 @@ impl Runtime {
                     .map(|outgoing| &outgoing.prompt),
             )
             .flat_map(|prompt| &prompt.attachments);
-        let attachments: Vec<&Attachment> =
-            queue_pictures(&self.snapshot, &self.commands, &self.followups)
-                .chain(shown)
-                .chain(&self.attachments)
-                .collect();
+        // The last of these are kept where there are too many, so the queue
+        // is listed with the message that goes next at its end.
+        let mut attachments: Vec<&Attachment> =
+            queue_pictures(&self.snapshot, &self.commands, &self.followups).collect();
+        attachments.reverse();
+        attachments.extend(shown.chain(&self.attachments));
         self.thumbnails.sync(attachments);
     }
 

@@ -9591,7 +9591,10 @@ fn an_automation_that_answers_prompts_runs_now_without_a_question() {
             crate::automations::prompts::NOTHING_WAITS
         )),
     );
-    assert_eq!(state.notice.as_deref(), Some("No prompts are waiting."));
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("No prompt is waiting that it can answer.")
+    );
     assert!(state.error.is_none());
 
     state.pending = None;

@@ -1351,6 +1351,27 @@ fn a_panes_toggle_answers_for_every_pane_unless_the_setting_makes_it_its_own() {
     assert!(app.pane_inspectors.is_open(split) && !app.pane_inspectors.is_open(terminal));
 }
 
+/// A pane beside another on its worktree starts closed, but not once every
+/// inspector was opened at once.
+#[test]
+fn a_pane_opened_since_every_inspector_was_shown_has_its_own() {
+    let (mut app, terminal) = split_app();
+    app.settle_pane_inspectors();
+    assert!(app.pane_inspectors.is_open(terminal));
+    let later = CardId::new();
+    assert!(app.pane_inspectors.starts_open_by_default(later));
+    for open in [false, true] {
+        drop(app.update(Message::ToggleInspectorsFrom(terminal)));
+        app.settle_pane_inspectors();
+        assert_eq!(app.pane_inspectors.is_open(terminal), open);
+    }
+    assert!(!app.pane_inspectors.starts_open_by_default(later));
+    drop(app.clone_focused_pane());
+    let split = app.workspace.focused().unwrap();
+    app.settle_pane_inspectors();
+    assert!(split != terminal && app.pane_inspectors.is_open(split));
+}
+
 /// Pressed in a pane too narrow to dock its inspector, the toggle shows it
 /// there over the content, and leaves the others beside theirs.
 #[test]
