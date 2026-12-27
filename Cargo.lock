@@ -941,6 +941,7 @@ dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.1",
  "blake3",
+ "cagents-build-meta",
  "cagents-ids",
  "cagents-install",
  "cagents-mobile-api",
@@ -1003,6 +1004,7 @@ version = "0.2.23"
 dependencies = [
  "ash",
  "base64 0.22.1",
+ "cagents-build-meta",
  "cef",
  "cef-dll-sys",
  "directories",
@@ -1037,6 +1039,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-build-meta"
+version = "0.0.0"
+
+[[package]]
 name = "cagents-chat-host"
 version = "0.0.0"
 dependencies = [
@@ -1044,6 +1050,7 @@ dependencies = [
  "cagents",
  "cagents-daemon-process",
  "cagents-fixture-workspace",
+ "cagents-project-trust",
  "croner",
  "crossbeam-channel",
  "image",
@@ -1073,7 +1080,9 @@ version = "0.2.23"
 dependencies = [
  "base64 0.22.1",
  "cagents",
+ "cagents-build-meta",
  "cagents-mobile-api",
+ "cagents-project-trust",
  "cagents-terminal-client",
  "cagents-window-keeper",
  "cagents-work-client",
@@ -1102,6 +1111,7 @@ name = "cagents-conversation-history"
 version = "0.0.0"
 dependencies = [
  "cagents",
+ "cagents-project-trust",
  "jiff",
  "libc",
  "memchr",
@@ -1143,6 +1153,7 @@ name = "cagents-dictate"
 version = "0.2.23"
 dependencies = [
  "base16ct",
+ "cagents-build-meta",
  "clap",
  "cpal",
  "hound",
@@ -1188,11 +1199,14 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "cagents",
+ "cagents-build-meta",
  "cagents-chat-host",
  "cagents-conversation-history",
  "cagents-daemon-process",
  "cagents-fixture-workspace",
  "cagents-git-watch",
+ "cagents-project-trust",
+ "cagents-pull-request-signals",
  "cagents-source-control",
  "cagents-stage",
  "cagents-terminal-client",
@@ -1301,6 +1315,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-project-trust"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "cagents-os",
+ "cagents-repository",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 1.1.4+spec-1.1.0",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "cagents-pull-request-signals"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "cagents-repository",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cagents-repository"
 version = "0.0.0"
 dependencies = [
@@ -1406,16 +1447,19 @@ dependencies = [
  "cagents",
  "cagents-browser",
  "cagents-browser-import",
+ "cagents-build-meta",
  "cagents-conversation-history",
  "cagents-dictate",
  "cagents-fixture-workspace",
  "cagents-git-watch",
+ "cagents-project-trust",
  "cagents-source-control",
  "cagents-terminal-client",
  "cagents-ui-accounts",
  "cagents-ui-automation",
  "cagents-ui-composer",
  "cagents-ui-kit",
+ "cagents-ui-review",
  "cagents-ui-settings",
  "cagents-ui-terminal",
  "cagents-ui-transcript",
@@ -1492,8 +1536,12 @@ name = "cagents-ui-composer"
 version = "0.0.0"
 dependencies = [
  "cagents",
+ "cagents-source-control",
  "cagents-ui-kit",
  "libcosmic",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1506,6 +1554,7 @@ dependencies = [
  "async-lsp",
  "blake3",
  "cagents",
+ "cagents-pull-request-signals",
  "cagents-source-control",
  "crossbeam-channel",
  "directories",
@@ -1555,6 +1604,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-ui-review"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "cagents-source-control",
+ "cagents-ui-kit",
+ "directories",
+ "iced_accessibility",
+ "image",
+ "jiff",
+ "libcosmic",
+ "png 0.18.1",
+ "pulldown-cmark",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "unicode-segmentation",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "cagents-ui-settings"
 version = "0.0.0"
 dependencies = [
@@ -1590,8 +1664,10 @@ name = "cagents-ui-transcript"
 version = "0.0.0"
 dependencies = [
  "ab_glyph",
+ "async-channel",
  "blake3",
  "cagents",
+ "cagents-pull-request-signals",
  "cagents-ui-kit",
  "iced_accessibility",
  "image",
@@ -1599,6 +1675,7 @@ dependencies = [
  "jiff",
  "libc",
  "libcosmic",
+ "memchr",
  "pulldown-cmark",
  "ratex-font",
  "ratex-katex-fonts",
@@ -1610,6 +1687,7 @@ dependencies = [
  "tempfile",
  "tiny-skia 0.11.4",
  "tokio",
+ "tracing",
  "unicase",
  "unicode-linebreak",
  "unicode-segmentation",
@@ -1730,8 +1808,10 @@ version = "0.2.23"
 dependencies = [
  "async-channel",
  "cagents",
+ "cagents-build-meta",
  "cagents-source-control",
  "cagents-ui-kit",
+ "cagents-ui-review",
  "cagents-window-store",
  "clap",
  "crossbeam-channel",

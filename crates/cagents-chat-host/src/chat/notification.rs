@@ -34,6 +34,14 @@ fn failure(state: &Snapshot) -> Option<&str> {
         .filter(|message| !says_mode_set(message))
 }
 
+/// Notification preview for one settled turn, together with whether the
+/// raw provider error (before stripping adapter codes or truncating to a
+/// preview) was a usage limit.
+pub(crate) struct FrameOutcome {
+    pub content: Content,
+    pub out_of_usage: bool,
+}
+
 /// Bounded source metadata captured under the model lock; projection and
 /// formatting run after releasing it, independently of transcript storage.
 pub(crate) struct FrameContext {
@@ -58,27 +66,52 @@ impl FrameContext {
             request: None,
         }
     }
-    /// Keep the authoritative event order; enrich only the first 64 outcomes of
-    /// a pathological frame, with remaining evidence still metadata-only.
+    fn outcome(&self, provider: Option<crate::agent::Provider>, kind: Kind) -> FrameOutcome {
+        let out_of_usage = kind == Kind::Failed
+            && provider.is_some_and(|provider| {
+                crate::chat::failure::Failure::parse(provider, &self.error).is_some_and(|failure| {
+                    failure.kind == crate::chat::failure::FailureKind::AccountLimit
+                })
+            });
+        FrameOutcome {
+            content: self.content(kind),
+            out_of_usage,
+        }
+    }
+    #[cfg(test)]
     pub fn project(
-        mut self,
+        self,
         events: &[Event],
         pending_receipts: &HashSet<String>,
     ) -> std::collections::VecDeque<Content> {
+        self.project_outcomes(None, events, pending_receipts)
+            .into_iter()
+            .map(|outcome| outcome.content)
+            .collect()
+    }
+    /// Keep the authoritative event order; enrich only the first 64 outcomes of
+    /// a pathological frame, with remaining evidence still metadata-only.
+    pub fn project_outcomes(
+        mut self,
+        provider: Option<crate::agent::Provider>,
+        events: &[Event],
+        pending_receipts: &HashSet<String>,
+    ) -> std::collections::VecDeque<FrameOutcome> {
         const CONTEXTS: usize = 64;
         fn flush(
             basis: &FrameContext,
+            provider: Option<crate::agent::Provider>,
             pending: &mut Vec<Kind>,
-            out: &mut std::collections::VecDeque<Content>,
+            out: &mut std::collections::VecDeque<FrameOutcome>,
         ) {
-            out.extend(pending.drain(..).map(|kind| basis.content(kind)));
+            out.extend(pending.drain(..).map(|kind| basis.outcome(provider, kind)));
         }
         let mut pending = Vec::new();
         let mut out = std::collections::VecDeque::new();
         let mut contexts = 0;
         for event in events {
             if matches!(event, Event::TurnStarted | Event::Reset { .. }) {
-                flush(&self, &mut pending, &mut out);
+                flush(&self, provider, &mut pending, &mut out);
                 self.preview.observe(event);
                 self.error.clear();
                 if matches!(event, Event::Reset { .. }) {
@@ -117,7 +150,7 @@ impl FrameContext {
             // this decoded frame. The Actor publishes the same immutable
             // context before returning the original error.
         }
-        flush(&self, &mut pending, &mut out);
+        flush(&self, provider, &mut pending, &mut out);
         out
     }
 }
@@ -325,7 +358,8 @@ mod tests {
         let words = "Your workspace is out of credits.";
         let report = codex_error_report(CodexErrorCode::UsageLimit, words.into());
         assert_ne!(report, words);
-        let contexts = FrameContext::capture(&Snapshot::default()).project(
+        let contexts = FrameContext::capture(&Snapshot::default()).project_outcomes(
+            Some(crate::agent::Provider::Codex),
             &[
                 Event::Error {
                     message: report,
@@ -338,7 +372,28 @@ mod tests {
             ],
             &HashSet::new(),
         );
-        assert_eq!(contexts[0].preview, words);
+        assert_eq!(contexts[0].content.preview, words);
+        assert!(contexts[0].out_of_usage);
+
+        // Claude's adapter-coded rate limit is kept out of the preview too,
+        // yet still marks the outcome as out of usage before truncation.
+        let claude = crate::chat::failure::claude_error_report("rate_limit", "Slow down");
+        let contexts = FrameContext::capture(&Snapshot::default()).project_outcomes(
+            Some(crate::agent::Provider::Claude),
+            &[
+                Event::Error {
+                    message: claude,
+                    fatal: false,
+                },
+                Event::TurnFinished {
+                    key: Some("turn".into()),
+                    outcome: Kind::Failed,
+                },
+            ],
+            &HashSet::new(),
+        );
+        assert_eq!(contexts[0].content.preview, "Slow down");
+        assert!(contexts[0].out_of_usage);
     }
 
     #[test]

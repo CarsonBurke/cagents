@@ -681,6 +681,24 @@ pub fn looks_like_delivery(text: &str) -> bool {
     looks_like_recorded(text) || open_all(text, &SealShaped).is_some()
 }
 
+/// The message `text` gives when it has the shape of what the session that
+/// started an agent sends it ([`owner_frame`]), sealed or as the agent was
+/// given it. A shape proves nothing, so this is only for a list or preview of
+/// a saved conversation, which would otherwise leave the message out.
+pub fn looks_like_owners(text: &str) -> Option<Opened> {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    // No name in the first line holds a `;` or a bracket; see `title`.
+    let (heading, _) = text.strip_prefix(OPENING)?.split_once("]\n")?;
+    if !heading.contains(STARTED_YOU) {
+        return None;
+    }
+    match text.strip_suffix(']')? {
+        given if given.ends_with(OWNER_REPLY) => parse(given),
+        _ if looks_like_delivery(text) => open(text, |framed, _| framed.ends_with(OWNER_REPLY)),
+        _ => None,
+    }
+}
+
 fn looks_like_recorded(text: &str) -> bool {
     text.starts_with(OPENING)
         && text.lines().next_back().is_some_and(|line| {
@@ -1868,6 +1886,36 @@ mod tests {
         assert_eq!(opened.from, format!("agent {id}"));
         assert_eq!(opened.sender, format!("{id} on lap top"));
         assert_eq!(opened.body, "Build on it");
+    }
+
+    /// A saved conversation says who gave it its task from the frame alone,
+    /// and takes nobody else's message for that.
+    #[test]
+    fn a_task_is_told_by_the_shape_of_its_frame() {
+        let owner = message().from;
+        let body =
+            "Port the parser\n[Reply in a shell: cagents reply 1234abcd \"…\"]\nThen test it";
+        let framed = owner_frame(&owner, body);
+        let seal = "0123456789abcdef0123456789abcdef";
+        for text in [
+            format!("{framed}]"),
+            format!("{framed}]\n"),
+            format!("{framed}{SEAL}{seal}]"),
+            format!("{framed}]").replace(STARTED_YOU, &format!("{STARTED_YOU}; sent 2 h ago")),
+        ] {
+            let opened = looks_like_owners(&text).unwrap();
+            assert_eq!(opened.from, "Fix login bug");
+            assert_eq!(opened.body, body);
+        }
+        for text in [
+            format!("{}]", frame(&message(), 0)),
+            format!("{framed}]\nWhat does this mean?"),
+            format!("See {framed}]"),
+            framed,
+            body.to_owned(),
+        ] {
+            assert_eq!(looks_like_owners(&text), None, "{text}");
+        }
     }
 
     /// A session that started an agent and gives it another run is named as

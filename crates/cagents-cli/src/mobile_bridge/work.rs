@@ -1007,7 +1007,7 @@ impl RunsAs {
     fn configured_model(&self, provider: Provider, directory: &std::path::Path) -> Option<String> {
         let mut recipe = new_agents::policy_recipe(provider, directory);
         self.first()?.bind_home(&mut recipe).ok()?;
-        draft_model::configured(&recipe, provider)
+        cagents_project_trust::draft_model_configured(&recipe, provider)
     }
 
     /// The launches of `provider` in `directory` whose policy applies: one

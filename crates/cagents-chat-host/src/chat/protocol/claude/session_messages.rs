@@ -278,7 +278,8 @@ impl Claude {
                 marked = Some(step.events.len());
             }
             if let Some(gap) = record.gap {
-                step.events.push(Event::Item(gap_item(gap)));
+                step.events
+                    .push(Event::Item(gap_item(gap, !self.history_only)));
                 continue;
             }
             if let Some(message) = message {
@@ -322,40 +323,29 @@ impl Claude {
 
     /// Who stopped the conversation's turns, as cagents kept it.
     pub(super) fn stop_causes(&mut self) -> &super::super::stop_causes::Causes {
-        let session = self.session_id.as_deref().unwrap_or_default();
-        if self
-            .stop_causes
-            .as_ref()
-            .is_none_or(|(read, _)| read != session)
-        {
-            let causes =
-                super::super::stop_causes::load_claude(self.saved_root.as_deref(), Some(session));
-            self.stop_causes = Some((session.to_owned(), causes));
-        }
-        &self.stop_causes.get_or_insert_default().1
+        let root = self.saved_root.as_deref();
+        self.stop_causes
+            .get_or_load(self.session_id.as_deref(), |session| {
+                super::super::stop_causes::load_claude(root, Some(session))
+            })
     }
 
     /// See [`crate::chat::protocol::Adapter::remember_stop`].
     pub(super) fn keep_stop_cause(&mut self, marker: &str, by: &chat::StopCause) {
-        let Some(session) = self.session_id.clone() else {
-            return;
-        };
-        if let Some(root) = self.saved_root.as_deref()
-            && let Err(error) = super::super::stop_causes::save_claude(
-                root,
-                &session,
-                marker,
-                by,
-                self.saved_source.as_ref(),
-            )
-        {
-            tracing::warn!(%error, "Cannot keep who stopped a Claude turn");
-        }
-        if let Some((read, causes)) = &mut self.stop_causes
-            && *read == session
-        {
-            causes.insert(marker.to_owned(), by.clone());
-        }
+        let root = self.saved_root.as_deref();
+        let source = self.saved_source.as_ref();
+        self.stop_causes.remember(
+            self.session_id.as_deref(),
+            marker,
+            by,
+            "Claude",
+            |session| {
+                if let Some(root) = root {
+                    super::super::stop_causes::save_claude(root, session, marker, by, source)?;
+                }
+                Ok(())
+            },
+        );
     }
     pub(super) fn message_with_tools(
         &mut self,

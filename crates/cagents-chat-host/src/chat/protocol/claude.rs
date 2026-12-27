@@ -4,6 +4,7 @@
 //! https://unpkg.com/@anthropic-ai/claude-agent-sdk@0.3.236/sdk.d.ts
 use super::change_description;
 use super::saved_plan::SavedPlan;
+use super::session_core::{CompactionGate, RunSlot, execution as run_execution};
 use super::{Adapter, EmbeddedFrame, ProcessSpec, PromptAcknowledgement, QueuedInput, Step};
 use crate::account::{self, LiveReport};
 use crate::agent::Provider;
@@ -13,7 +14,7 @@ use crate::agent::claude::attribution::{
 };
 use crate::agent::claude::{element, model_only_note, stop_record, without_preface};
 use crate::chat;
-use crate::chat::activity::{ParentActivity, RunActivity, TurnBoundary, TurnStart};
+use crate::chat::activity::{ParentActivity, TurnBoundary, TurnStart};
 use crate::chat::{
     AgentAddress, Answer, Attachment, Capabilities, Choice, Command, CommandAction, DeliveryKind,
     Event, Field, Item, ItemContent, Launch, Model, Phase, PromptMode, Request, Role, Skill,
@@ -1696,15 +1697,12 @@ struct Claude {
     bypass_refused_as_root: bool,
     /// The mode the launch recipe names.
     launch_mode: Option<String>,
-    /// What became of the courier's last steer, once Claude Code said:
-    /// taken as it starts the message, refused as it drops it.
-    courier_steer: Option<Result<(), crate::chat::runtime::Rejection>>,
+    /// Single-flight courier steer tracking: in-flight state, outcome waiting
+    /// for the actor, refused turn generation, and unrun-at-close behavior.
+    courier: super::session_core::CourierSteerSlot<u64, true>,
     /// The turn ended before taking a message the courier steered in, which
     /// starts the next; the conversation stays busy until it does.
     awaiting_courier: bool,
-    /// The turn in which Claude Code refused a courier steer. That turn takes
-    /// no further one, which the courier delivers after it instead.
-    courier_refused_turn: Option<u64>,
     interruption: Option<StopProgress>,
     /// Unanswered Stops, including recent controls already retired by a
     /// result or the other attempt's answer.
@@ -1757,14 +1755,14 @@ struct Claude {
     deferred_attention: HashMap<u64, DeferredAttention>,
     saved_root: Option<PathBuf>,
     saved_source: Option<saved::Source>,
-    /// Who stopped the conversation's turns, as cagents kept it, with the
-    /// conversation they were read for; see [`Claude::stop_causes`].
-    stop_causes: Option<(String, super::stop_causes::Causes)>,
+    /// Who stopped the conversation's turns, as cagents kept it, cached per
+    /// conversation ID; see [`Claude::stop_causes`].
+    stop_causes: super::session_core::StopCauseCache,
     /// The configuration and working directories the conversation's
     /// transcript is found by.
     transcripts: Option<(PathBuf, PathBuf)>,
     turn_carriers: stop_markers::Carriers,
-    execution: Option<crate::model::RunId>,
+    execution: RunSlot<()>,
     pending: HashMap<String, Value>,
     retired: VecDeque<String>,
     controls: HashMap<String, Value>,
@@ -2051,7 +2049,7 @@ struct Claude {
     /// A compaction boundary arrived, so the provider context that follows
     /// is the summary standing in for the turns before it.
     compaction_summary_due: bool,
-    tracked_compaction: Option<ManualCompaction>,
+    compaction: CompactionGate<ManualCompaction>,
     /// The compaction Claude Code last reported failed, which the status
     /// says until the turn reports something else.
     compaction_failed: bool,
@@ -3431,36 +3429,23 @@ fn skipped_reasons(damaged: usize, oversized: usize) -> Vec<String> {
     reasons
 }
 
-/// What a transcript's skipped messages were, or `None` when none were
-/// skipped. `marked` says each is marked where it was in the conversation, and
-/// `whole` that the conversation is shown from its start.
-fn skipped_records(
-    damaged: usize,
-    oversized: usize,
-    marked: bool,
-    whole: bool,
-    resumes: bool,
-) -> Option<String> {
-    let mut lines = skipped_reasons(damaged, oversized);
+/// Says of a loss in a chat that Claude Code resumes that it can go on.
+const RESUMES: &str = "Claude Code continues the conversation as usual.";
+
+/// What a transcript's skipped messages with no marker of their own were, or
+/// `None` when each has one, which explains it. `whole` says that everything
+/// else in the conversation is shown.
+fn unplaced_records(unplaced: Gap, whole: bool, resumes: bool) -> Option<String> {
+    let mut lines = skipped_reasons(unplaced.damaged, unplaced.oversized);
     if lines.is_empty() {
         return None;
-    }
-    if marked {
-        lines.push(
-            if damaged + oversized == 1 {
-                "It is marked where it was."
-            } else {
-                "Each is marked where it was."
-            }
-            .into(),
-        );
     }
     let rest = match (whole, resumes) {
         (true, true) => {
             "Everything else in the conversation is shown, and Claude Code continues it as usual."
         }
         (true, false) => "Everything else in the conversation is shown.",
-        (false, true) => "Claude Code continues the conversation as usual.",
+        (false, true) => RESUMES,
         (false, false) => "",
     };
     if !rest.is_empty() {
@@ -3469,8 +3454,9 @@ fn skipped_records(
     Some(lines.join(" "))
 }
 
-/// Marks where messages that could not be shown were in a conversation.
-fn gap_item(gap: Gap) -> Item {
+/// Marks where messages that could not be shown were in a conversation, and
+/// says why. `resumes` says that Claude Code goes on with the conversation.
+fn gap_item(gap: Gap, resumes: bool) -> Item {
     let Gap {
         at,
         damaged,
@@ -3491,11 +3477,11 @@ fn gap_item(gap: Gap) -> Item {
         (0, _) => format!("{oversized} messages here are too large to show"),
         _ => format!("{total} messages here are not shown"),
     };
-    notice_item(
-        format!("history-gap:{at}"),
-        &summary,
-        skipped_reasons(damaged, oversized).join(" "),
-    )
+    let mut lines = skipped_reasons(damaged, oversized);
+    if resumes {
+        lines.push(RESUMES.into());
+    }
+    notice_item(format!("history-gap:{at}"), &summary, lines.join(" "))
 }
 
 /// A disclosure about the saved history itself, ahead of what it shows.
@@ -3732,7 +3718,7 @@ impl Claude {
                 if state == "idle"
                     && (self.turn_start.needs_result()
                         || self.turn_prompt.is_some()
-                        || self.execution.is_some()
+                        || self.execution.is_active()
                         || self.awaiting_courier
                         || self.hand_over.is_some()
                         || !self.pending.is_empty())
@@ -4235,7 +4221,7 @@ impl Claude {
                     // Only the active, root manual command owns this
                     // ordered boundary, never an automatic compaction.
                     if frame["compact_metadata"]["trigger"] == "manual"
-                        && let Some(compaction) = &mut self.tracked_compaction
+                        && let Some(compaction) = self.compaction.requested_mut()
                         && frame["command_uuid"]
                             .as_str()
                             .is_none_or(|id| id == compaction.prompt)

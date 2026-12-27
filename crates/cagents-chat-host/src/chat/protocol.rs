@@ -23,6 +23,7 @@ mod protobuf;
 mod recorded_mode;
 mod saved;
 mod saved_plan;
+pub(crate) mod session_core;
 mod spill;
 pub(crate) mod stop_causes;
 mod terminal_output;
@@ -839,6 +840,19 @@ pub enum ExecutionCapture {
     },
 }
 
+/// What a stop does to a turn the provider began by itself after the turn it was
+/// asked during, or between two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReach {
+    /// The turn is none of the stop's.
+    Missed,
+    /// The turn may be the stop's to end: whose it is, or whether the provider
+    /// took the stop, isn't known yet.
+    Open,
+    /// The stop was sent to the turn.
+    Reached,
+}
+
 #[derive(Debug)]
 pub struct HistoryAppend {
     pub after: Option<String>,
@@ -855,6 +869,24 @@ pub struct ServerIdentity {
     pub user_agent: String,
     pub canonical_home: PathBuf,
     pub reported_home: String,
+}
+impl ServerIdentity {
+    /// Whether both are what one server said of itself, to whichever clients.
+    ///
+    /// Codex ends its user agent with the name and version of the client that
+    /// asks, as in "cagents/0.179.0 (Linux; x86_64) unknown (cagents; 0.2.21)",
+    /// so the next version of cagents hears another one from the same server.
+    /// Its system can also be updated beneath it. The program and its version,
+    /// which come first, stay the server's own for as long as it runs.
+    pub fn is_same_server(&self, other: &Self) -> bool {
+        fn program(identity: &ServerIdentity) -> Option<&str> {
+            identity.user_agent.split_whitespace().next()
+        }
+        self.canonical_home == other.canonical_home
+            && self.reported_home == other.reported_home
+            && program(self).is_some()
+            && program(self) == program(other)
+    }
 }
 /// What became of a stop an adapter held, unsent, until the provider named
 /// the turn it was for.
@@ -1135,6 +1167,11 @@ pub trait Adapter: Send {
         Ok(())
     }
 
+    /// Which provider this adapter speaks for, when it represents one.
+    fn provider(&self) -> Option<crate::agent::Provider> {
+        None
+    }
+
     /// Provider-specific launch and live-session metadata needed by the runtime
     /// or daemon (for example bootstrap identity, idle-resume policy, or pinned
     /// account metadata).
@@ -1410,6 +1447,11 @@ pub trait Adapter: Send {
     fn stop_unconfirmed(&self) -> bool {
         false
     }
+    /// What the last stop does to the turn under way, when that turn began
+    /// after the one it was asked during had ended.
+    fn stop_reach(&self) -> StopReach {
+        StopReach::Missed
+    }
     /// Whether the provider says it is compacting the conversation now, by
     /// itself or when asked to: the snapshot's `compacting`, which tells the
     /// reader why what the turn is to take in waits. Read after each step,
@@ -1610,7 +1652,7 @@ pub trait Adapter: Send {
 
 /// Keeps the submitted input alongside the projection shown while it waits.
 /// Most messages fit in the projection, so they need no separate text.
-struct QueuedInput {
+pub(crate) struct QueuedInput {
     preview: super::QueuedMessage,
     full_text: Option<String>,
 }
@@ -1944,6 +1986,9 @@ pub fn align_resume_identity(launch: &mut Launch) -> Result<(), String> {
         }
     }
 }
+
+#[cfg(test)]
+mod conformance_tests;
 
 #[cfg(test)]
 mod fixture_workspace_tests;

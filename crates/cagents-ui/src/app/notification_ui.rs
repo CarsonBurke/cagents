@@ -1357,6 +1357,7 @@ impl Cagents {
         }
         match action {
             Action::HostBound(run) => {
+                self.device_ui.statuses.reached(&run);
                 self.notification_ui.snapshot_host = None;
                 self.notification_ui.host = Some(run);
                 // The daemon is there, so what it didn't take while it was
@@ -2104,6 +2105,7 @@ impl Cagents {
             }
             updates.unread.insert(card);
             let concern = match notice.event.evidence.kind {
+                Kind::Failed if notice.event.evidence.out_of_usage() => continue,
                 Kind::Failed => UpdateConcern::Failed,
                 Kind::Interrupted => UpdateConcern::Unconfirmed,
                 _ => continue,

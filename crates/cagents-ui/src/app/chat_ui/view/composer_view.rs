@@ -1522,11 +1522,13 @@ impl Runtime {
                         );
                     }
                     if let Some(resets_in) = choice.resets_in {
-                        captions.push(
-                            design::caption(resets_in)
-                                .class(cosmic::theme::Text::Custom(design::muted_text))
-                                .into(),
-                        );
+                        // Whichever limit leads, the week or not, the tip
+                        // names it.
+                        captions.push(crate::interaction::tooltip_above(
+                            design::caption(resets_in.text.as_str())
+                                .class(cosmic::theme::Text::Custom(design::muted_text)),
+                            resets_in.tip.as_str(),
+                        ));
                     }
                     if let Some(shorter) = choice.shorter {
                         captions.push(

@@ -198,8 +198,8 @@ impl Feed {
     }
 
     /// The version of the nightly offered to those who want them, if there is
-    /// one. As with the latest release, nobody signs which one it is, only the
-    /// release itself.
+    /// one and it was not withheld. As with the latest release, nobody signs
+    /// which one it is, only the release itself.
     pub(super) fn nightly(
         &self,
         cancellation: &CancellationToken,
@@ -207,6 +207,8 @@ impl Feed {
         #[derive(Deserialize)]
         struct Named {
             version: String,
+            #[serde(default)]
+            withheld: Option<String>,
         }
         let named = match self.fetch(
             NIGHTLY,
@@ -220,7 +222,14 @@ impl Feed {
             Err(error) => return Err(error),
         };
         match serde_json::from_slice(&named) {
-            Ok(Named { version }) if stable_version(&version).is_ok() => Ok(Some(version)),
+            Ok(Named { version, withheld })
+                if stable_version(&version).is_ok()
+                    && withheld
+                        .as_deref()
+                        .is_none_or(|it| stable_version(it).is_ok()) =>
+            {
+                Ok(Some(version).filter(|version| withheld.as_ref() != Some(version)))
+            }
             _ => {
                 tracing::warn!("ignored a name of the newest nightly that is no version");
                 Ok(None)
@@ -254,13 +263,9 @@ impl Feed {
         cancellation: &CancellationToken,
     ) -> Result<Release, UpdateError> {
         let directory = format!("download/v{version}");
-        let (metadata, signature) =
-            self.fetch_metadata(&directory, cancellation)?
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "cagents {version} is no longer published. Check for updates again."
-                    ))
-                })?;
+        let (metadata, signature) = self
+            .fetch_metadata(&directory, cancellation)?
+            .ok_or_else(|| UpdateError::Unpublished(version.to_owned()))?;
         let signature = match self.fetch(
             &format!("{directory}/{signature}"),
             "reading the release's signature",
@@ -283,9 +288,7 @@ impl Feed {
         signature::verify(Purpose::Release, &metadata, &signature, &self.keys)?;
         let release = self.parse_for(&metadata, platform, required_protocol)?;
         if release.version != version {
-            return Err(invalid(
-                "the release's signed metadata names a different version",
-            ));
+            return Err(UpdateError::OtherVersion);
         }
         Ok(release)
     }
@@ -1204,11 +1207,77 @@ mod tests {
         // Also for somebody who has what everybody is offered already.
         assert_eq!(found(true, "0.2.21").as_deref(), Some("0.2.22"));
         assert_eq!(found(true, "0.2.22"), None);
-        // An older, unpublished or unreadable one leaves what everybody gets.
-        for named in [r#"{"version":"0.2.19"}"#, r#"{"version":"0.2.23"}"#, "{"] {
+        // One before it that was withheld makes no difference to it.
+        name(r#"{"version":"0.2.22","withheld":"0.2.21"}"#);
+        assert_eq!(found(true, "0.2.20").as_deref(), Some("0.2.22"));
+        // An older, withheld, unpublished or unreadable one leaves what everybody
+        // gets.
+        for named in [
+            r#"{"version":"0.2.19"}"#,
+            r#"{"version":"0.2.22","withheld":"0.2.22"}"#,
+            r#"{"version":"0.2.22","withheld":22}"#,
+            r#"{"version":"0.2.22","withheld":"all"}"#,
+            r#"{"version":"0.2.23"}"#,
+            "{",
+        ] {
             name(named);
             assert_eq!(found(true, "0.2.20").as_deref(), Some("0.2.21"), "{named}");
         }
+    }
+
+    /// Whoever has what everybody is offered is not told of an error because of
+    /// a nightly that nobody can go to from there.
+    #[test]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        ignore = "self-update runs only on Linux and macOS"
+    )]
+    fn a_nightly_out_of_reach_is_no_error_on_the_latest_release() {
+        if !curl_available() {
+            eprintln!("skipping: curl is not installed");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[24; 32]);
+        let own = [GENERATIONS[GENERATION - 1]];
+        for version in ["0.2.21", "0.2.22"] {
+            publish(root.path(), version, &own, &[&key]);
+        }
+        let folder = |path: &str| {
+            let folder = root.path().join(path);
+            fs::create_dir_all(&folder).unwrap();
+            folder
+        };
+        let copy = |from: &str, to: &str| {
+            for name in [METADATA, SIGNATURE] {
+                fs::copy(folder(from).join(name), folder(to).join(name)).unwrap();
+            }
+        };
+        copy("download/v0.2.21", "latest/download");
+        // The first release of a new trust generation, which has this one go to
+        // the last of its own.
+        copy("download/v0.2.21", "download/v0.2.23");
+        let feed = file_feed(root.path(), &key);
+        let newest = |named: &str, installed: &str| {
+            let named = format!(r#"{{"version":"{named}"}}"#);
+            fs::write(
+                folder("download/nightly").join("cagents-nightly.json"),
+                named,
+            )
+            .unwrap();
+            let newer = |version: &str| is_newer(version, installed);
+            super::super::newest(&feed, true, newer, &CancellationToken::new())
+                .map(|release| release.map(|release| release.version))
+        };
+        for unreachable in ["0.2.24", "0.2.23"] {
+            assert_eq!(newest(unreachable, "0.2.21").unwrap(), None);
+            let everybody = newest(unreachable, "0.2.20").unwrap();
+            assert_eq!(everybody.as_deref(), Some("0.2.21"));
+        }
+        assert_eq!(newest("0.2.22", "0.2.21").unwrap().unwrap(), "0.2.22");
+        // One that no release key signed is still an error, and not offered.
+        fs::write(folder("download/v0.2.22").join(SIGNATURE), "unsigned").unwrap();
+        newest("0.2.22", "0.2.21").unwrap_err();
     }
 
     /// A feed whose newest release predates `release-metadata-2.json` still

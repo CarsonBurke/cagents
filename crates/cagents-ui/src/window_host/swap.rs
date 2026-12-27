@@ -15,8 +15,9 @@ pub(super) const PREPARE: Duration = Duration::from_secs(15);
 pub(super) const HOLD: Duration = Duration::from_secs(1);
 /// For the old program to let go.
 pub(super) const LET_GO: Duration = Duration::from_secs(2);
-/// From then to the new program's first picture.
-pub(super) const SHOW: Duration = Duration::from_secs(5);
+/// From then to the new program's first picture. An unoptimized build takes
+/// most of the released app's limit to start, and sometimes more.
+pub(super) const SHOW: Duration = Duration::from_secs(if cfg!(debug_assertions) { 15 } else { 5 });
 
 /// What the host sees.
 #[derive(Clone, Debug, PartialEq)]

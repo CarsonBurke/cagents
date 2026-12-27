@@ -87,6 +87,11 @@ pub(in crate::host) mod pane_start;
 pub(in crate::host) mod presentation;
 pub(in crate::host) use presentation::StartMode;
 pub(super) mod queue_transfer;
+mod resumed_panes;
+pub(in crate::host) use resumed_panes::adopt_resumed_panes;
+use resumed_panes::adopt_resumed_plain_chat_pane;
+#[cfg(test)]
+mod resumed_pane_recovery_tests;
 pub(super) mod retained_actor;
 #[cfg(test)]
 pub(super) mod retained_actor_tests;
@@ -1043,16 +1048,19 @@ fn changed_for_instance(
                 super::unfinished::failed(&host, &stream.current_session());
             }
             if let Some(notifications) = host.services().notifications() {
-                let mut event = crate::notifications::Event::session(
-                    id,
-                    stream.session.launch.provider,
-                    stream.session.launch.recipe.working_directory.clone(),
-                    evidence.clone(),
+                let content = match &update {
+                    Update::AttentionContext { content, .. } => content.clone(),
+                    _ => None,
+                };
+                notifications.record(
+                    crate::notifications::Event::session(
+                        id,
+                        stream.session.launch.provider,
+                        stream.session.launch.recipe.working_directory.clone(),
+                        evidence.clone(),
+                    )
+                    .with_content(content),
                 );
-                if let Update::AttentionContext { content, .. } = &update {
-                    event.content = content.clone();
-                }
-                notifications.record(event);
             }
             if evidence.kind == crate::notifications::Kind::Waiting {
                 host.services().sandbox_approvals().provider_waiting(id);
@@ -3310,7 +3318,9 @@ impl RetainedStart {
         let session = self.finish_cleanup(host, session)?;
         drop(self.admission.take());
         super::state::retire_stopped_upgrade_chat(host, session.id);
-        super::agent_execution::follow_restart(host, &session);
+        if !super::agent_execution::follow_restart(host, &session) {
+            adopt_resumed_plain_chat_pane(host, &session);
+        }
         Ok(session)
     }
 

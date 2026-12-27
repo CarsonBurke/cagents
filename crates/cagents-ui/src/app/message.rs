@@ -235,6 +235,9 @@ pub enum Message {
         project_id: ProjectId,
         result: Result<Vec<(PathBuf, StatusSnapshot)>, String>,
     },
+    /// Typing in the sidebar's search paused, so the device's checkouts it
+    /// found can be read.
+    DeviceStatusesSearchSettled,
     /// The GitHub repository an opening project's remotes name, ahead of
     /// what gh says of it.
     RepositoryIdentified {
@@ -596,11 +599,11 @@ pub enum Message {
     OpenTerminalOutput(Box<terminal_end_ui::OutputIntent>),
     ExternalLinkOpened(Result<(), String>),
     /// A file link opened in its system application: the file's name,
-    /// whether the device dialog asked for it, and what the opener reported.
+    /// whether the device dialog asked for it, and what became of it.
     SystemFileOpened {
         name: String,
         in_dialog: bool,
-        result: Result<file_manager::Opened, String>,
+        result: Result<file_manager::Opened, file_ui::NotOpened>,
     },
     /// Bytes of a device file being opened here that have arrived, of how
     /// many.

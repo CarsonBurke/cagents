@@ -11,7 +11,9 @@ use crate::hidden_text::reveal_line;
 use std::{borrow::Cow, ops::Range};
 
 /// The comparison lines an agent reported changing come from. It may not have
-/// said which lines they are, and then a quote names the file alone.
+/// said which lines they are, and then a quote names the file alone. A service
+/// of another version tells such a quote from the person's own words by these
+/// words, so what is shown differs instead: see `Quote` in the chat's `quotes`.
 pub const REPORTED: &str = "a reported edit";
 
 const ABOUT: &str = "About ";

@@ -314,6 +314,127 @@ mod tests {
         );
     }
 
+    /// #7088: a drag held past the preview's edge scrolled nothing, and one
+    /// held still while the wheel turned selected nothing.
+    #[test]
+    fn a_drag_goes_on_past_the_edge_and_with_the_wheel() {
+        use super::super::{
+            DocumentState, RepositoryAction, RepositoryRuntime, TabFocus, view::editor_surface,
+        };
+        use cosmic::iced::advanced::clipboard::{Clipboard, Kind};
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Event, Point, Size, keyboard, mouse, window};
+        use std::time::{Duration, Instant};
+
+        #[derive(Default)]
+        struct Copied(Option<String>);
+        impl Clipboard for Copied {
+            fn read_text(&self, _kind: Kind, reply: Box<dyn FnOnce(Option<String>) + Send>) {
+                reply(None);
+            }
+            fn write(&mut self, _kind: Kind, contents: String) {
+                self.0 = Some(contents);
+            }
+        }
+
+        let card = crate::model::CardId::new();
+        let text: String = (0..80)
+            .map(|line| format!("Paragraph {line}.\n\n"))
+            .collect();
+        let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "guide.md", &text);
+        if let DocumentState::Editable(document) = &mut runtime.document {
+            document.markdown = true;
+        }
+        drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+            card,
+            preview: true,
+        }));
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut ui: UserInterface<'_, _, cosmic::Theme, _> = UserInterface::build(
+            editor_surface(card, &runtime, TabFocus::default()),
+            Size::new(600.0, 260.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut copied = Copied::default();
+        let mut send = |copied: &mut Copied, event: Event, at: Point| {
+            let _ = ui.update(
+                &[event],
+                mouse::Cursor::Available(at),
+                &mut renderer,
+                copied,
+                &mut Vec::new(),
+            );
+        };
+        let button = mouse::Button::Left;
+        let press = Event::Mouse(mouse::Event::ButtonPressed(button));
+        let release = Event::Mouse(mouse::Event::ButtonReleased(button));
+        let motion = |position| Event::Mouse(mouse::Event::CursorMoved { position });
+        let start = Instant::now();
+        let frame = |index: u64| {
+            let now = start + Duration::from_millis(16 * index);
+            Event::Window(window::Event::RedrawRequested(now))
+        };
+        let scrolled = || runtime.preview_scroll_seen.get().unwrap_or_default();
+
+        let (inside, below) = (Point::new(60.0, 100.0), Point::new(60.0, 300.0));
+        send(&mut copied, frame(0), inside);
+        send(&mut copied, press.clone(), inside);
+        for index in 1..10 {
+            send(&mut copied, frame(index), inside);
+        }
+        assert_eq!(scrolled(), 0.0, "a press alone scrolls nothing");
+        send(&mut copied, motion(below), below);
+        for index in 10..20 {
+            send(&mut copied, frame(index), below);
+        }
+        let on_the_way = scrolled();
+        assert!(on_the_way > 50.0, "{on_the_way}");
+        assert!(
+            runtime.preview_user_scrolled.get(),
+            "the person scrolled it"
+        );
+        for index in 20..1000 {
+            send(&mut copied, frame(index), below);
+        }
+        let end = scrolled();
+        assert!(end > on_the_way);
+        send(&mut copied, release.clone(), below);
+        let text = copied.0.take().expect("the drag selected text");
+        assert!(text.ends_with("Paragraph 79."), "{text}");
+        assert!(text.contains("\n\nParagraph 40.\n\n"), "{text}");
+        for index in 1000..1010 {
+            send(&mut copied, frame(index), below);
+        }
+        assert_eq!(scrolled(), end, "a finished drag scrolls nothing");
+
+        // The text comes to a pointer that is held still.
+        let still = Point::new(60.0, 160.0);
+        send(&mut copied, motion(still), still);
+        send(&mut copied, press, still);
+        let delta = mouse::ScrollDelta::Pixels { x: 0.0, y: 120.0 };
+        let wheel = Event::Mouse(mouse::Event::WheelScrolled { delta });
+        send(&mut copied, wheel, still);
+        assert_eq!(scrolled(), end - 120.0);
+        send(&mut copied, frame(1010), still);
+        let key = keyboard::Key::Character("c".into());
+        let copy = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::COMMAND,
+            text: None,
+            repeat: false,
+        });
+        send(&mut copied, copy, still);
+        let text = copied.0.take().expect("the wheel selected text");
+        assert!(text.contains("Paragraph 7"), "{text}");
+        send(&mut copied, release, still);
+    }
+
     #[tokio::test]
     async fn cancelled_diagram_job_never_parses_or_renders() {
         let cancel = tokio_util::sync::CancellationToken::new();

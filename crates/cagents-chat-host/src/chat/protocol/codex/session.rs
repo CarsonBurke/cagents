@@ -16,6 +16,24 @@ impl Codex {
         }
     }
 
+    /// Notes from the answer that opened this subagent's thread whether a turn
+    /// was under way there that this connection wasn't told the start of: the
+    /// warnings Codex opens a thread with came before it. The start of any
+    /// other is still to be read, after those warnings.
+    pub(super) fn joined_turn_under_way(&mut self, result: &Value) {
+        let turns = result["initialTurnsPage"]["data"]
+            .as_array()
+            .or_else(|| result["thread"]["turns"].as_array());
+        if turns.into_iter().flatten().any(|turn| {
+            turn["status"] == "inProgress"
+                && turn["id"]
+                    .as_str()
+                    .is_some_and(|id| !self.live_turns.contains(id))
+        }) {
+            self.opening_warnings = false;
+        }
+    }
+
     pub(super) fn adopted_parent_turn(&self) -> bool {
         !self.is_child && matches!(self.turn_boundary, NamedTurnBoundary::Adopted { .. })
     }
@@ -75,7 +93,7 @@ impl Codex {
     }
 
     pub(super) fn stop_active_items(&mut self, step: &mut Step) {
-        self.compaction_item = None;
+        self.compaction.clear_running();
         for mut item in std::mem::take(&mut self.active_items).into_values() {
             if let Some(status @ ToolStatus::Running) = item.content.status_mut() {
                 *status = ToolStatus::Stopped;
@@ -386,6 +404,7 @@ impl Codex {
             child.cwd = self.cwd.clone();
             child.expected_home = self.expected_home.clone();
             child.is_child = true;
+            child.opening_warnings = true;
             child.parent_child = parent;
             // One the server has loaded isn't compared to what it is given.
             let not_loaded = match origin {
@@ -1131,7 +1150,7 @@ impl Codex {
         step: &mut Step,
         publish_content: bool,
     ) -> Result<(), String> {
-        let Some(execution) = self.execution.as_mut() else {
+        let Some(execution) = self.execution.meta_mut() else {
             return Ok(());
         };
         let id = string(turn, "id")?;
@@ -2344,7 +2363,7 @@ impl Codex {
         }
         self.stop_active_items(step);
         self.outage_unanswered(None, step);
-        self.compaction_starting = false;
+        self.compaction.reset();
         if scoped
             && self
                 .tracked_compaction

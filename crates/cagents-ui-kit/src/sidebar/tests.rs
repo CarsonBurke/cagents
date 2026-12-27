@@ -393,6 +393,90 @@ fn compact_attention_terminal(id: CardId) -> crate::model::CardState {
     }
 }
 
+/// A chat is told of on its channel's project, through any open pane of its
+/// conversation; on no row when channels of two projects hold it or two rows
+/// share its checkout; and not at all once its own pane closes.
+#[test]
+fn a_chat_is_placed_by_its_whole_conversation() {
+    use crate::model::{CardKind, Existence, ProjectChannel, Tombstone, WorkspaceState};
+
+    let closed = || Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 0,
+            reason: None,
+        },
+    };
+    let first = project();
+    let mut second = project();
+    second.id = project_id(99);
+    let terminal = compact_attention_terminal(CardId::new());
+    let CardKind::Terminal(session) = &terminal.kind else {
+        unreachable!("the card holds a terminal");
+    };
+    let mut chat = terminal.clone();
+    chat.id = CardId::new();
+    chat.kind = CardKind::Chat(crate::chat::Session {
+        id: session.id,
+        launch: crate::chat::Launch {
+            provider: crate::agent::Provider::Claude,
+            recipe: session.launch.clone(),
+            session_id: None,
+            draft_model: None,
+        },
+        proof: None,
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: Default::default(),
+    });
+    // Each holds the conversation's terminal rather than its chat.
+    let channel = |project: ProjectId| ProjectChannel {
+        id: ChannelId::new(),
+        project_id: project,
+        title: "Tokens".into(),
+        title_source: Default::default(),
+        ordinal: 0,
+        shared: false,
+        cards: vec![terminal.id],
+        focused: None,
+        checkout: None,
+    };
+    let state = SidebarState::default();
+    let told = |durable: &WorkspaceState, projects: &[SidebarProject]| {
+        state
+            .chat_rows(&ChatPlaces::new(durable, projects), [(chat.id, ())])
+            .into_keys()
+            .collect::<Vec<_>>()
+    };
+    let mut durable = WorkspaceState {
+        cards: vec![terminal.clone(), chat.clone()].into(),
+        channels: vec![channel(first.id)],
+        ..Default::default()
+    };
+    let linked = &first.worktrees[1];
+    durable.card_scopes.insert(chat.id, linked.path.clone());
+    let alone = [first.clone()];
+    let both = [first.clone(), second.clone()];
+    assert_eq!(told(&durable, &alone), vec![ChatRow::Project(first.id)]);
+    durable.channels.push(channel(second.id));
+    assert!(told(&durable, &alone).is_empty(), "two projects hold it");
+
+    // A closed pane keeps its conversation in no channel.
+    durable.cards[0].existence = closed();
+    assert_eq!(
+        told(&durable, &alone),
+        vec![
+            ChatRow::Worktree(first.id, linked.id),
+            ChatRow::Worktrees(first.id),
+            ChatRow::Project(first.id),
+        ]
+    );
+    assert!(told(&durable, &both).is_empty(), "two rows share the path");
+
+    durable.cards[1].existence = closed();
+    assert!(told(&durable, &alone).is_empty(), "its pane closed");
+}
+
 #[test]
 fn compact_attention_projection_counts_open_logical_conversations_once_and_reuses_unchanged_metadata()
  {
@@ -1418,7 +1502,7 @@ fn shuffled_unknown_projects_use_a_stable_fallback_then_durable_order() {
 
 #[test]
 fn required_review_policy_does_not_claim_the_viewer_was_requested() {
-    let mut pull_request = crate::pull_request_review::test_support::pull_request(51);
+    let mut pull_request = crate::github::fixture_pull_request(51);
     for decision in ["REVIEW_REQUIRED", "CHANGES_REQUESTED"] {
         pull_request.review_decision = Some(crate::github::RemoteValue(decision.into()));
         let row =
@@ -6366,6 +6450,80 @@ fn a_held_up_branch_outranks_what_an_agent_left_running() {
     assert!(!of_branch(&worktree, unread));
     let plain = self::worktree(3, "feature", false);
     assert!(!of_branch(&plain, background));
+}
+
+/// Failing checks are for the person to act on, so they take the place of the
+/// mark that says only that something may not be finished, whether a stopped
+/// chat left it or a run ended without saying how. A requested review does
+/// not, nor do failing checks take the place of any other news.
+#[test]
+fn failing_checks_outrank_what_may_not_be_finished() {
+    let with_checks = |checks, needs_review| {
+        let mut worktree = worktree(3, "feature", false);
+        let mut pr = project().pull_requests.remove(0);
+        pr.state = Some(WorktreePullRequestState::Open);
+        pr.checks = checks;
+        pr.needs_review = needs_review;
+        worktree.set_pull_request(pr);
+        worktree
+    };
+    // Only a branch's marks have a tooltip of their own.
+    let of_branch = |worktree: &SidebarWorktree, row_state: &WorktreeRowState| {
+        let status = worktree_status(worktree, row_state, true, true).expect("a mark");
+        crate::interaction::has_tooltip(&Tree::new(&status.element))
+    };
+    let failing = with_checks(CheckStatus::Failing, false);
+    let review = with_checks(CheckStatus::Passing, true);
+    let unknown = AttentionSummary::card(None, true, Some(UpdateConcern::Unconfirmed));
+    let quiet = AttentionSummary::default();
+    let unread = AttentionSummary { unread: 1, ..quiet };
+    let left = || left_words("console disconnected", None);
+    for (attention, unfinished) in [(unknown, None), (quiet, left()), (unread, left())] {
+        let state = WorktreeRowState {
+            attention,
+            unfinished,
+            ..WorktreeRowState::default()
+        };
+        assert!(of_branch(&failing, &state), "{state:?}");
+        assert!(!of_branch(&review, &state), "{state:?}");
+    }
+    let working = AttentionSummary {
+        working: 1,
+        ..quiet
+    };
+    let failed = quiet.failing(Some(crate::agent::standing::Failure::Failed));
+    for attention in [unread, working, failed] {
+        let state = WorktreeRowState {
+            attention,
+            ..WorktreeRowState::default()
+        };
+        assert!(!of_branch(&failing, &state), "{attention:?}");
+    }
+}
+
+/// A row being deleted ends in the deletion's mark, so only its tooltip can
+/// say what goes on in the sessions that end with it.
+#[test]
+fn a_worktree_being_deleted_still_tells_its_sessions_news() {
+    let mut row = worktree(1, "feature", false);
+    let state = WorktreeRowState {
+        attention: AttentionSummary {
+            working: 2,
+            ..AttentionSummary::default()
+        },
+        unfinished: left_words("console disconnected", None),
+        background: Some("Waiting for a background command: cargo build".into()),
+        ..WorktreeRowState::default()
+    };
+    let news = "2 agents working\nConsole disconnected\n\
+                Waiting for a background command: cargo build";
+    let kept = worktree_tooltip(&row, false, &state).plain();
+    assert!(kept.ends_with(news), "{kept}");
+    row.deletion = Some(RowDeletion::Deleting);
+    assert_eq!(
+        worktree_tooltip(&row, false, &state).plain(),
+        format!("{kept}\nDeleting…")
+    );
 }
 
 #[test]
@@ -17819,7 +17977,7 @@ fn the_controls_toggle_is_offered_only_where_it_opens_something() {
 #[test]
 fn check_status_follows_the_pull_requests_checks() {
     let status = |states: &[&str]| {
-        let mut pull_request = crate::pull_request_review::test_support::pull_request(51);
+        let mut pull_request = crate::github::fixture_pull_request(51);
         pull_request.status_check_rollup = Some(
             states
                 .iter()
@@ -22818,7 +22976,7 @@ fn inspector_panels_split_out_their_title_and_controls() {
         Some("main")
     );
     assert_eq!(git.busy, None);
-    // Push stands apart, for a summary that offers it in words to replace.
+    // Push stands apart from the controls that arrange the rows.
     let upload = git
         .upload
         .expect("a branch ahead of its upstream is pushed");
@@ -22927,44 +23085,23 @@ fn files_filter_toggle_uses_filter_icon_and_keeps_labels() {
     );
 }
 
-/// While a summary folds the changes away, the Git panel builds none of its
-/// rows, yet keeps every header control and a notice such as a failed push.
+/// A failed push is a notice of its own for the app to draw above the rows,
+/// which stay listed.
 #[test]
-fn a_folded_inspector_panel_builds_no_rows_but_keeps_its_header_and_notices() {
+fn an_inspector_panel_keeps_a_failed_push_apart_from_its_rows() {
     let renderer = headless_renderer();
     let mut model = panel_model();
+    let state = panel_state(&model);
+    assert!(git_inspector_panel(&model, &state, false).notices.is_none());
     model.source_control.as_mut().unwrap().error = Some(MutationProblem {
         headline: "Push was rejected".into(),
         cause: String::new(),
         output: None,
         behind: false,
     });
-    let state = panel_state(&model);
-    let names = |panel: InspectorPanel<'_>| {
-        let header = panel
-            .upload
-            .into_iter()
-            .chain(panel.copy_branch.map(PanelCommand::into_button))
-            .chain(panel.controls)
-            .chain(panel.commands.into_iter().map(PanelCommand::into_button))
-            .collect::<Vec<_>>();
-        (
-            accessible_names(&renderer, widget::row::with_children(header).into()),
-            panel
-                .notices
-                .map(|notices| accessible_names(&renderer, notices)),
-            accessible_names(&renderer, panel.body),
-        )
-    };
-    let (shown_header, shown_notices, shown_body) =
-        names(git_inspector_panel(&model, &state, false));
-    let (folded_header, folded_notices, folded_body) =
-        names(folded_git_inspector_panel(&model, &state, false));
-    assert!(!shown_body.is_empty(), "the shown panel lists its changes");
-    assert!(folded_body.is_empty(), "{folded_body:?}");
-    assert_eq!(folded_header, shown_header);
-    assert!(folded_notices.is_some());
-    assert_eq!(folded_notices, shown_notices);
+    let failed = git_inspector_panel(&model, &state, false);
+    assert!(failed.notices.is_some());
+    assert!(!accessible_names(&renderer, failed.body).is_empty());
 }
 
 /// More files than a page puts the page controls after the rows they turn,
@@ -23140,24 +23277,6 @@ fn the_inspector_git_views_are_named_tabs() {
     assert_eq!(
         switches(inspector_git_tabs(source, PanelScope::Standalone, false)),
         beside_files
-    );
-}
-
-/// Under a summary that counts them, the uncommitted files aren't counted
-/// again on their tab, whose name still says how many there are.
-#[test]
-fn a_summary_and_the_tab_beneath_it_count_the_changes_once() {
-    let model = panel_model();
-    let mut state = panel_state(&model);
-    state.worktree_view.changes_tab = ChangesTab::Changes;
-    let source = model.source_control.as_ref();
-    let panel =
-        summarized_git_inspector_panel_for(&model, &state, source, PanelScope::Standalone, false);
-    let changes = &panel.tabs[0];
-    assert!(changes.count.is_none());
-    assert_eq!(
-        changes.description,
-        "Uncommitted changes in this worktree: 4"
     );
 }
 
@@ -24819,11 +24938,20 @@ fn the_drawn_checkouts_are_those_the_list_shows() {
                                 SelectionRow::Worktree(_, worktree) => Some(worktree),
                                 _ => None,
                             })
-                            .collect::<HashSet<_>>();
+                            .collect::<Vec<_>>();
+                        let in_order = state
+                            .drawn_worktrees_in_order(entity, false)
+                            .into_iter()
+                            .map(|worktree| worktree.id)
+                            .collect::<Vec<_>>();
+                        let case =
+                            format!("{display:?} {filter:?} {query:?} {open} {group} {selected:?}");
                         assert_eq!(
-                            drawn, shown,
-                            "{display:?} {filter:?} {query:?} {open} {group} {selected:?}"
+                            drawn,
+                            shown.iter().copied().collect::<HashSet<_>>(),
+                            "{case}"
                         );
+                        assert_eq!(in_order, shown, "{case}");
                         counts.insert(drawn.len());
                     }
                 }
@@ -24831,4 +24959,116 @@ fn the_drawn_checkouts_are_those_the_list_shows() {
         }
     }
     assert_eq!(counts, HashSet::from([0, 1, 2, 3]), "each case arises");
+}
+
+/// What is read first follows the rows from the top, however they are sorted,
+/// placed or searched, in the list and in the compact rail.
+#[test]
+fn the_drawn_checkouts_come_in_the_order_of_their_rows() {
+    use crate::settings::{SidebarWorktrees, WorktreeSort};
+    use crate::workspace_model::NavigationItem;
+    let mut entity = project();
+    entity.primary = Some(entity.worktrees[0].path.clone());
+    for (id, branch) in [(4, "another"), (5, "suffix"), (6, "fix"), (7, "zebra")] {
+        entity.worktrees.push(worktree(id, branch, false));
+    }
+    for (row, created) in entity.worktrees.iter_mut().zip([9, 3, 5, 1, 7]) {
+        row.created_at_unix_ms = Some(created);
+    }
+    let id = entity.id;
+    let mut placed = entity.clone();
+    placed.navigation_order = [5, 0, 3]
+        .iter()
+        .filter_map(|row| entity.worktrees.get(*row))
+        .map(|row| NavigationItem::Worktree(row.path.clone()))
+        .collect();
+    let mut orders = HashSet::new();
+    for entity in [entity, placed] {
+        let with_panes = entity
+            .worktrees
+            .iter()
+            .map(|row| (id, row.id))
+            .step_by(2)
+            .collect::<Vec<_>>();
+        let model = SidebarModel::ready(SidebarMode::Expanded, vec![entity]);
+        let entity = &model.projects[0];
+        for display in [SidebarWorktrees::Expanded, SidebarWorktrees::Grouped] {
+            for sort in [
+                WorktreeSort::Newest,
+                WorktreeSort::Oldest,
+                WorktreeSort::Alphabetical,
+            ] {
+                for query in ["", "fix"] {
+                    for (compact, controls) in [(false, false), (true, false), (true, true)] {
+                        let mut state = SidebarState::default();
+                        state.nav.sidebar_worktrees = display;
+                        state.nav.worktree_sort = sort;
+                        state.nav.query = query.into();
+                        state.nav.controls_expanded = controls;
+                        state.nav.expanded_worktree_groups.insert(id);
+                        state.nav.worktrees_with_panes.extend(with_panes.clone());
+                        let rows = visible_selection_rows(&model, &state, compact)
+                            .into_iter()
+                            .filter_map(|row| match row {
+                                SelectionRow::Worktree(_, worktree) => Some(worktree),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        let in_order = state
+                            .drawn_worktrees_in_order(entity, compact)
+                            .into_iter()
+                            .map(|worktree| worktree.id)
+                            .collect::<Vec<_>>();
+                        let case = format!("{display:?} {sort:?} {query:?} {compact} {controls}");
+                        assert!(rows.len() > 1, "{case}");
+                        // The rail's others follow the ones it draws.
+                        assert_eq!(in_order[..rows.len()], rows, "{case}");
+                        assert!(compact || in_order.len() == rows.len(), "{case}");
+                        orders.insert(rows);
+                    }
+                }
+            }
+        }
+    }
+    assert!(orders.len() > 6, "the cases differ: {orders:?}");
+}
+
+/// The compact rail draws few of the checkouts it speaks for: those it draws
+/// come first, and a search counts only while its popover is open.
+#[test]
+fn the_compact_rail_puts_the_checkouts_it_draws_before_those_it_counts() {
+    let mut entity = project();
+    entity.primary = Some(entity.worktrees[0].path.clone());
+    entity.worktrees.push(worktree(4, "another", false));
+    let id = entity.id;
+    let ids = entity
+        .worktrees
+        .iter()
+        .map(|worktree| worktree.id)
+        .collect::<Vec<_>>();
+    let model = SidebarModel::ready(SidebarMode::Compact, vec![entity]);
+    let entity = &model.projects[0];
+    let mut state = SidebarState::default();
+    state.nav.sidebar_worktrees = crate::settings::SidebarWorktrees::Expanded;
+    state.nav.selection = Some(SidebarSelection::Worktree {
+        project_id: id,
+        worktree_id: ids[2],
+    });
+    let drawn = |state: &SidebarState| {
+        state
+            .drawn_worktrees_in_order(entity, true)
+            .into_iter()
+            .map(|worktree| worktree.id)
+            .collect::<Vec<_>>()
+    };
+    let rail = visible_selection_rows(&model, &state, true);
+    assert!(rail.contains(&SelectionRow::Worktree(id, ids[2])));
+    assert!(!rail.contains(&SelectionRow::Worktree(id, ids[0])));
+    assert_eq!(drawn(&state), [ids[2], ids[0], ids[1]]);
+
+    state.nav.selection = None;
+    state.nav.query = "fix".into();
+    assert_eq!(drawn(&state).len(), 3, "a query nobody can see");
+    state.nav.controls_expanded = true;
+    assert_eq!(drawn(&state), [ids[1]]);
 }

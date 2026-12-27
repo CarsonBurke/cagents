@@ -7118,12 +7118,31 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
         || resumed.attachment_snapshot().ready,
         "the successor never initialized",
     );
+    assert_eq!(
+        registry
+            .lock()
+            .unwrap()
+            .chat_pane_descriptor(started.id)
+            .unwrap(),
+        Some(started.clone()),
+        "plain chat start adopts its predecessor pane immediately"
+    );
+    let current_revision = registry.lock().unwrap().view_revision(&scope).unwrap();
+    assert!(current_revision > revision);
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .model()
+            .unwrap()
+            .chat_pane_keeps_draft(pane.id, &card, &started)
+    );
     let published = super::super::workspace::edit_delta(
         &host,
         2,
         ModelEdit::ChangeView {
             scope: scope.clone(),
-            expected_revision: revision,
+            expected_revision: current_revision,
             operation: uuid::Uuid::new_v4(),
             change: Change::Update {
                 before: pane.clone(),
@@ -7135,11 +7154,7 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
         },
     )
     .unwrap();
-    let proof = published
-        .effects
-        .chat_transfer_source
-        .expect("the saved resume has a successor proof");
-    assert_eq!((proof.previous, &proof.current), (card.id, &started));
+    assert!(published.effects.views.is_empty());
     assert!(
         registry
             .lock()

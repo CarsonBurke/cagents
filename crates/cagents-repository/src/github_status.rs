@@ -30,7 +30,7 @@ pub const MAX_AGE: u64 = 120;
 const MAX_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 /// GitHub's largest page; a longer list is reported incomplete, never passing.
 const REST_PAGE: usize = 100;
-const QUERY: &str = "query CagentsPrStatus($owner:String!,$name:String!,$number:Int!){rateLimit{cost} repository(owner:$owner,name:$name){pullRequest(number:$number){number title url state isDraft headRefName headRefOid baseRefName mergeable mergeStateStatus reviewDecision updatedAt commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion detailsUrl startedAt completedAt checkSuite{workflowRun{event workflow{name}}}} ... on StatusContext{context state targetUrl description}} pageInfo{hasNextPage endCursor}}}}}}}}}";
+const QUERY: &str = "query CagentsPrStatus($owner:String!,$name:String!,$number:Int!){rateLimit{cost} repository(owner:$owner,name:$name){pullRequest(number:$number){number title url state isDraft headRefName headRefOid baseRefName mergeable mergeStateStatus reviewDecision updatedAt commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion detailsUrl startedAt completedAt checkSuite{workflowRun{event workflow{databaseId name}}}} ... on StatusContext{context state targetUrl description}} pageInfo{hasNextPage endCursor}}}}}}}}}";
 
 struct StatusService<E = SystemProcessExecutor> {
     gh: PathBuf,
@@ -2476,6 +2476,34 @@ mod tests {
                 vec!["test CANCELLED".into(), "test SUCCESS".into()]
             )
         );
+    }
+
+    #[test]
+    fn a_check_of_another_workflow_with_the_same_name_replaces_nothing() {
+        let of = |workflow: serde_json::Value, conclusion, minute| {
+            let mut run = ci_run("test", Some(conclusion), "push", minute);
+            run["checkSuite"]["workflowRun"]["workflow"]["databaseId"] = workflow;
+            run
+        };
+        let cancelled = of(7.into(), "CANCELLED", 1);
+        assert_eq!(
+            failing_rollup(&[cancelled.clone(), of(8.into(), "SUCCESS", 5)], false),
+            (
+                Some("FAILURE".into()),
+                vec!["test CANCELLED".into(), "test SUCCESS".into()]
+            )
+        );
+        let passed = (Some("SUCCESS".into()), vec!["test SUCCESS".into()]);
+        assert_eq!(
+            failing_rollup(&[cancelled, of(7.into(), "SUCCESS", 5)], false),
+            passed
+        );
+        // Without the numbers, their names say which workflow they are of.
+        let unnumbered = [
+            of(serde_json::Value::Null, "CANCELLED", 1),
+            of(serde_json::Value::Null, "SUCCESS", 5),
+        ];
+        assert_eq!(failing_rollup(&unnumbered, false), passed);
     }
 
     #[test]

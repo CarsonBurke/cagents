@@ -1088,7 +1088,7 @@ fn supervisor(directory: &Path, request: &Request, _lease: File) -> io::Result<(
 fn test_helper_executable() -> io::Result<PathBuf> {
     let path = PathBuf::from(
         std::env::var_os("CAGENTS_TEST_RETAINED_ACTOR_HELPER").ok_or_else(|| {
-            io::Error::other("Precheck Worker tests require the same-head cagentsd helper")
+            io::Error::other("Precheck Worker tests require the same-head cagentsd helper; `test-lib host` has it built for the tests that STARTS_DAEMON in scripts/test-lib lists")
         })?,
     );
     let metadata = path.metadata()?;

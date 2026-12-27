@@ -263,6 +263,12 @@ pub enum UpdateError {
     Invalid(String),
     #[error("No published release of cagents offers in-app updates yet.")]
     NoPublishedRelease,
+    #[error("cagents {0} is no longer published. Check for updates again.")]
+    Unpublished(String),
+    /// What is published as one version is another one, as where a build has to
+    /// go to an earlier one first.
+    #[error("the release's signed metadata names a different version")]
+    OtherVersion,
     #[error("The release server has no asset at {0}.")]
     ReleaseAssetMissing(String),
     #[error("another update is already running")]
@@ -902,6 +908,11 @@ fn newest(
         (Err(error), Some(latest)) if !matches!(error, UpdateError::Cancelled) => {
             tracing::warn!(%error, nightly, "the newest nightly is unusable");
             Ok(Some(latest))
+        }
+        // Nobody can go to it from here, so there is nothing newer.
+        (Err(error @ (UpdateError::Unpublished(_) | UpdateError::OtherVersion)), None) => {
+            tracing::warn!(%error, nightly, "the newest nightly is none to go to from here");
+            Ok(None)
         }
         (Err(error), _) => Err(error),
     }

@@ -219,6 +219,7 @@ struct Only {
 struct Patience {
     attempts: u32,
     failures: u32,
+    longest: Duration,
 }
 
 impl Default for Patience {
@@ -226,6 +227,7 @@ impl Default for Patience {
         Self {
             attempts: ATTEMPTS,
             failures: 0,
+            longest: LONGEST_PAUSE,
         }
     }
 }
@@ -235,7 +237,17 @@ impl Patience {
     fn none() -> Self {
         Self {
             attempts: 1,
-            failures: 0,
+            ..Self::default()
+        }
+    }
+
+    /// For what is good to know, but not worth a wait: once more, a moment
+    /// later.
+    fn little() -> Self {
+        Self {
+            attempts: 2,
+            longest: FIRST_PAUSE,
+            ..Self::default()
         }
     }
 
@@ -257,7 +269,7 @@ impl Patience {
         {
             // One that asks for more than this is asked again the next time
             // the service looks.
-            if *asked > LONGEST_PAUSE {
+            if *asked > self.longest {
                 return Err(error);
             }
             pause = pause.max(*asked);
@@ -318,7 +330,8 @@ impl Stager<'_> {
             return Ok(None);
         };
         let state = self.read_status(&mut patience)?;
-        let state = self.read_nightly(state, &mut patience);
+        // With a limit of its own, so that it takes nothing from what follows.
+        let state = self.read_nightly(state, &mut Patience::little());
         // Somebody pressed a button, here or on another computer, that named
         // the version offered then. Should it be taken back meanwhile, their
         // press does not bring it here all the same.
@@ -339,12 +352,14 @@ impl Stager<'_> {
             version: gone.version.clone(),
         });
         let ahead = |version: &String| newer(version, &latest).unwrap_or(false);
+        let candidate = state
+            .candidate
+            .clone()
+            .filter(|version| self.early && ahead(version) && self.nightly_up_to(&state, version));
         // What is ready because somebody asked for that very version stays,
         // until everybody is offered something newer.
         let ready = state.staged.filter(|staged| staged.asked);
         let ready = ready.map(|staged| staged.version).filter(ahead);
-        let candidate = state.candidate.filter(|_| self.early);
-        let candidate = candidate.filter(ahead);
         let first = wanted
             .map(|(version, named)| {
                 let asked = named || self.first == Some(version.as_str());
@@ -456,11 +471,17 @@ impl Stager<'_> {
                 || (self.early && self.nightly_up_to(state, version)))
     }
 
-    /// Whether `version` is not newer than the nightly that is offered. As with
-    /// the releases for everybody, a newer one takes nothing back.
+    /// Whether `version` is not newer than the nightly that is offered, nor
+    /// withheld. As with the releases for everybody, a newer one takes nothing
+    /// back by itself.
     fn nightly_up_to(&self, state: &State, version: &str) -> bool {
-        let nightly = state.candidate.as_deref();
-        nightly.is_some_and(|nightly| newer(version, nightly).is_ok_and(|newer| !newer))
+        let named = state.candidate.as_deref();
+        // One from before the last that was withheld can be offered again.
+        let withheld = state.withheld.as_deref().is_some_and(|withheld| {
+            version == withheld
+                || (named != Some(version) && !newer(version, withheld).unwrap_or(false))
+        });
+        !withheld && named.is_some_and(|named| newer(version, named).is_ok_and(|newer| !newer))
     }
 
     /// Why `tree` is not offered any more, as far as one look can tell; `None`
@@ -536,12 +557,13 @@ impl Stager<'_> {
     }
 
     /// What is `known`, with the nightly that is offered now, if this computer
-    /// takes them. Unless that can be read, the one from before stands.
+    /// takes them. Unless that can be read, what was said before stands.
     fn read_nightly(&self, known: State, patience: &mut Patience) -> State {
         let nightly = self.early.then(|| self.feed.nightly(patience)).flatten();
         self.note(known, |state| {
-            if nightly.is_some() {
-                state.candidate.clone_from(&nightly);
+            if let Some(nightly) = &nightly {
+                state.candidate = Some(nightly.version.clone());
+                state.withheld.clone_from(&nightly.withheld);
             }
         })
     }
@@ -553,10 +575,17 @@ impl Stager<'_> {
         if state == known {
             return state;
         }
-        let noted = self
-            .install
-            .lock()
-            .and_then(|lock| self.install.update_state(&lock, note));
+        let noted = self.install.lock().and_then(|lock| {
+            self.install.update_state(&lock, |state| {
+                // What was taken back may not have been written down before.
+                let age = (known.status_turn, known.status_number);
+                if age > (state.status_turn, state.status_number) {
+                    (state.status_turn, state.status_number) = age;
+                    state.withdrawn.clone_from(&known.withdrawn);
+                }
+                note(state);
+            })
+        });
         noted.unwrap_or_else(|error| {
             // It counts now, also if the disk is full.
             tracing::warn!(%error, "could not remember what became of the releases");

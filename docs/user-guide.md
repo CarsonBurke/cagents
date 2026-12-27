@@ -2180,8 +2180,13 @@ helpers, whether it ran in a chat, in a terminal or outside cagents.
 
 **Share** adds up different agents and models by weighing each response's
 tokens by their API prices. **Reported cost** is what an agent said its work
-cost. **At API prices** is an estimate for the rest; a subscription isn't
-charged it. See [Cost estimates](codex-cost-estimates.md).
+cost, which it may say on a subscription too. **At API prices** is an estimate,
+which a subscription isn't charged. Beside a reported cost it covers only the
+other turns, and is headed **Rest at API prices**. See
+[Cost estimates](codex-cost-estimates.md).
+
+A turn of an open Claude chat is counted once it ends, so the report leaves out
+what one still at work, or waiting for your answer, has used so far.
 
 An account's weekly limit is put down to projects or models only when the work
 on this computer explains how it filled up. Otherwise the report says it can't

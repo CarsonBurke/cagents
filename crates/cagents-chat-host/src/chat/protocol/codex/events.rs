@@ -217,19 +217,21 @@ impl Codex {
                     // be steered in (a review, a compaction, another output
                     // schema), so that turn is not asked again. An app-server
                     // overloaded for the moment asks to be retried.
-                    if error["code"].as_i64() != Some(SERVER_OVERLOADED) {
-                        self.courier_refused_turn = Some(turn);
-                    }
-                    self.courier_steer = Some(Err(crate::chat::runtime::Rejection::Refused(
-                        error["message"]
-                            .as_str()
-                            .unwrap_or("Codex refused the steer")
-                            .to_owned(),
-                    )));
+                    let refused_turn =
+                        (error["code"].as_i64() != Some(SERVER_OVERLOADED)).then_some(turn);
+                    self.courier.reject(
+                        crate::chat::runtime::Rejection::Refused(
+                            error["message"]
+                                .as_str()
+                                .unwrap_or("Codex refused the steer")
+                                .to_owned(),
+                        ),
+                        refused_turn,
+                    );
                     return Ok(step);
                 }
                 if matches!(pending, Pending::Compact) {
-                    self.compaction_starting = false;
+                    self.compaction.clear_requested();
                     if self
                         .tracked_compaction
                         .take()
@@ -597,7 +599,7 @@ impl Codex {
                     } else {
                         Event::Error { message, fatal }
                     });
-                if self.execution.as_ref().is_some_and(|execution| {
+                if self.execution.meta().is_some_and(|execution| {
                     frame["id"].as_str() == Some(execution.request.as_str())
                 }) {
                     let execution = self.execution.take().unwrap();
@@ -672,14 +674,17 @@ impl Codex {
                             .expect("account identity was verified above")
                             .to_owned(),
                     });
-                    if self
-                        .retained_identity
-                        .as_ref()
-                        .is_some_and(|retained| Some(retained) != identity.as_ref())
-                    {
-                        return Err("Retained Codex server identity changed".into());
-                    }
-                    self.server_identity = identity;
+                    self.server_identity = match &self.retained_identity {
+                        // The holder goes on by the identity it confirmed, and
+                        // refuses any other. It can be of an earlier version.
+                        Some(retained) => {
+                            if !identity.is_some_and(|identity| identity.is_same_server(retained)) {
+                                return Err("Retained Codex server identity changed".into());
+                            }
+                            Some(retained.clone())
+                        }
+                        None => identity,
+                    };
                     step.writes
                         .push(json!({"method":"initialized","params":{}}));
                     if self.restore.is_some() {
@@ -752,6 +757,10 @@ impl Codex {
                     self.running_model = self.effective_model.clone();
                     self.running_reasoning = self.effective_reasoning.clone();
                     self.observe_scalar_busy(thread["status"]["type"] == "active");
+                    // Its turn began before this connection joined it.
+                    if thread["status"]["type"] == "active" {
+                        self.opening_warnings = false;
+                    }
                     let mode = asked
                         .as_ref()
                         .and_then(|asked| self.check_settings(asked, result, &mut step));
@@ -1243,7 +1252,7 @@ impl Codex {
                             detail: String::new(),
                         });
                     }
-                    let execution_completion = if let Some(execution) = self.execution.as_mut()
+                    let execution_completion = if let Some(execution) = self.execution.meta_mut()
                         && frame["id"].as_str() == Some(execution.request.as_str())
                     {
                         let turn = string(&result["turn"], "id")?.to_owned();
@@ -1283,7 +1292,7 @@ impl Codex {
                         step.suppress_current_notification = true;
                     }
                     if let Some(completed) = execution_completion
-                        && self.execution.is_some()
+                        && self.execution.is_active()
                     {
                         // The replay above normally settles the exact managed
                         // execution too. Otherwise retain its outcome without
@@ -1453,6 +1462,9 @@ impl Codex {
                         }
                         self.read_child_name(&id, &result["thread"], &mut step);
                         self.check_child(&id, result, &mut step);
+                        if let Some(child) = self.children.get_mut(&id) {
+                            child.joined_turn_under_way(result);
+                        }
                         let looser = self.looser_than_limits(result, true);
                         if !self.chose_permissions && !looser.is_empty() {
                             self.hold_to_limits(&id, looser, &mut step)?;
@@ -1910,6 +1922,7 @@ impl Codex {
                 // While another turn is current it can't take over.
                 let no_current = self.turn_boundary.current().is_none();
                 if method == "turn/started" {
+                    self.opening_warnings = false;
                     self.live_turns.insert(turn_id.to_owned());
                     self.idle_retirement.refresh_goal();
                     let same_model_turn = self.model_turn.as_deref() == Some(turn_id);
@@ -1929,7 +1942,7 @@ impl Codex {
                         step.suppress_current_notification = true;
                         return Ok(step);
                     }
-                    self.compaction_starting = false;
+                    self.compaction.clear_requested();
                     if thread.is_some()
                         && !self.compaction_attribution_lost
                         && let Some(compaction) = &mut self.tracked_compaction
@@ -2259,13 +2272,12 @@ impl Codex {
                         (params["turnId"].as_str(), params["item"]["id"].as_str())
                 {
                     if !done {
-                        self.compaction_item = Some((turn.into(), item.into()));
-                    } else if self
-                        .compaction_item
-                        .as_ref()
-                        .is_some_and(|(owner, started)| owner == turn && started == item)
-                    {
-                        self.compaction_item = None;
+                        if self.activity.is_busy() && self.turn_boundary.current() == Some(turn) {
+                            self.compaction.start_running((turn.into(), item.into()));
+                        }
+                    } else {
+                        self.compaction
+                            .finish_running_if(|(owner, started)| owner == turn && started == item);
                     }
                 }
                 if thread.is_some()
@@ -2567,6 +2579,9 @@ impl Codex {
                     // every thread start and resume; the conversation shows
                     // it once.
                     "configWarning" => step.events.push(settings_notice(message)),
+                    "warning" if self.opening_warnings => {
+                        step.events.push(settings_notice(message));
+                    }
                     _ => step.events.push(
                         self.explain_reroute(&message)
                             .unwrap_or_else(|| session_notice(message)),
@@ -2753,6 +2768,7 @@ impl Codex {
         if only_reads {
             params["sandbox"] = SANDBOXES[0].0.into();
         }
+        self.opening_warnings = true;
         let pending = Pending::Attach {
             renamed,
             source_order: self.next_id.saturating_add(1),

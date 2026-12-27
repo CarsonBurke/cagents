@@ -3,6 +3,10 @@ use super::*;
 const READ_ONLY: &str = "This saved conversation is read-only; no provider was started";
 
 impl Adapter for Claude {
+    fn provider(&self) -> Option<crate::agent::Provider> {
+        Some(crate::agent::Provider::Claude)
+    }
+
     fn provider_metadata(&self) -> super::super::ProviderMetadata {
         super::super::ProviderMetadata::Claude {
             prepared_identity: self
@@ -55,18 +59,12 @@ impl Adapter for Claude {
         run: crate::model::RunId,
         command: Command,
     ) -> Result<Step, String> {
-        if self.execution.is_some()
-            || self.activity.is_busy()
-            || !matches!(
-                &command,
-                Command::Prompt {
-                    mode: PromptMode::Send,
-                    ..
-                }
-            )
-        {
-            return Err("A correlated Claude prompt requires an idle conversation".into());
-        }
+        run_execution::admit_run(
+            "Claude",
+            &command,
+            self.execution.is_active() || self.activity.is_busy(),
+            false,
+        )?;
         let Command::Prompt {
             text, attachments, ..
         } = command
@@ -88,14 +86,8 @@ impl Adapter for Claude {
             })
             .ok_or("Claude did not assign an identity to the prompt")?
             .to_owned();
-        self.execution = Some(run);
-        step.events.insert(
-            0,
-            RunActivity::Started {
-                key: format!("claude:{key}"),
-            }
-            .event(run),
-        );
+        self.execution.start(run, ());
+        run_execution::publish_started(run, format!("claude:{key}"), &mut step.events);
         Ok(step)
     }
     fn stop_task(&mut self, item: &str) -> Result<Step, String> {
@@ -377,11 +369,10 @@ impl Adapter for Claude {
         if let Some(mut history) = self.history.take() {
             history.settle_stopped();
             self.refused_agents = history.refused_launches();
-            if let Some(body) = skipped_records(
-                history.damaged,
-                history.oversized,
-                history.marked,
-                !matches!(history.chain.first(), Some(Link::Gap(gap)) if gap.earlier),
+            // A message marked where it was is explained there.
+            if let Some(body) = unplaced_records(
+                history.unplaced,
+                history.chain.iter().all(|link| link.offset().is_some()),
                 !self.history_only,
             ) {
                 step.events.push(Event::Item(history_notice(
@@ -958,7 +949,7 @@ impl Adapter for Claude {
             .find(|frame| frame["type"] == "user")
             .and_then(|frame| frame["uuid"].as_str())
             .ok_or("Claude did not prepare a compaction command")?;
-        self.tracked_compaction = Some(ManualCompaction {
+        self.compaction.request(ManualCompaction {
             prompt: prompt.into(),
             boundary: false,
         });
@@ -979,7 +970,7 @@ impl Adapter for Claude {
         offered.then_some(action == "allow_session")
     }
     fn compaction_pending(&self) -> bool {
-        self.tracked_compaction.is_some()
+        self.compaction.pending()
     }
 
     fn unread_prompts(&self) -> chat::UnreadPrompts {
@@ -1008,10 +999,8 @@ impl Adapter for Claude {
             && self.send_now.is_none()
             && self.send_now_request.is_none()
             && self.hand_over.is_none()
-            && self.tracked_compaction.is_none()
-            && self.courier_steer.is_none()
-            && !self.courier_steer_pending()
-            && self.courier_refused_turn != Some(self.attention_generation)
+            && !self.compaction.pending()
+            && self.courier.can_steer(Some(&self.attention_generation))
     }
 
     fn takes_courier_steers(&self) -> bool {
@@ -1037,17 +1026,15 @@ impl Adapter for Claude {
     /// run or not. Claude Code holds what it took for the turn's next step,
     /// or the next turn, which can be minutes away.
     fn courier_steer_pending(&self) -> bool {
-        self.submissions
-            .values()
-            .any(|submission| submission.courier && !submission.released)
+        self.courier.is_in_flight()
     }
 
     fn take_courier_steer(&mut self) -> Option<Result<(), crate::chat::runtime::Rejection>> {
-        self.courier_steer.take()
+        self.courier.take_outcome()
     }
 
     fn courier_steer_unrun_at_close(&self) -> bool {
-        self.courier_steer_pending()
+        self.courier.unrun_at_close()
     }
 
     fn unkept_change_at_exit(&self) -> Option<Item> {

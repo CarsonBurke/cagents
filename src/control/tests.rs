@@ -95,16 +95,38 @@ fn a_reply_timeout_reads_as_the_budget_it_was_given() {
     // What remained of a five second deadline.
     assert_eq!(
         timeout(Duration::from_nanos(4_999_918_217)).to_string(),
-        "the daemon did not answer within 5 s"
+        "the background service did not answer within 5 s"
     );
     assert_eq!(
         timeout(Duration::from_secs(30)).to_string(),
-        "the daemon did not answer within 30 s"
+        "the background service did not answer within 30 s"
     );
     assert_eq!(
         timeout(Duration::from_millis(250)).to_string(),
-        "the daemon did not answer within 0.2 s"
+        "the background service did not answer within 0.2 s"
     );
+}
+
+/// An older daemon, device or update says it of the daemon, and a notice may
+/// begin with it. A device that was reached gets an explanation of its own.
+#[test]
+fn an_unanswered_request_is_known_by_its_words_whichever_version_said_it() {
+    let now = super::unanswered(std::time::Duration::from_secs(5));
+    for message in [
+        now.as_str(),
+        "The background service did not answer within 5 s.",
+        "the daemon did not answer within 5 s",
+        "Couldn't view agents.\nThe daemon did not answer within 30 s",
+    ] {
+        assert!(super::says_unanswered(message), "{message}");
+    }
+    for message in [
+        "Claude Code did not answer within 30 seconds",
+        "build-host was reached over SSH, but its cagents daemon did not answer within 30 seconds.",
+        "the daemon closed the connection before responding",
+    ] {
+        assert!(!super::says_unanswered(message), "{message}");
+    }
 }
 
 /// Only a request the daemon may have read can have been carried out.
@@ -407,9 +429,8 @@ fn update_source_confirm_preserves_every_shutdown_outcome() {
     }
 }
 
-mod handshake_deadline_tests {
-    include!("handshake_deadline_tests.rs");
-}
+#[path = "handshake_deadline_tests.rs"]
+mod handshake_deadline_tests;
 
 fn saturated_control_listener(path: &Path) -> (std::os::unix::net::UnixListener, Vec<UnixStream>) {
     let listener = crate::descriptor::bind(path).unwrap();
@@ -4092,7 +4113,7 @@ fn a_long_reply_deadline_reports_the_actual_budget() {
     assert!(
         error
             .to_string()
-            .contains("the daemon did not answer within 2 s"),
+            .contains("the background service did not answer within 2 s"),
         "{error}"
     );
     server.join().unwrap();

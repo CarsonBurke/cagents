@@ -13,9 +13,6 @@ impl Application for Editor {
 
     fn init(mut core: Core, flags: Flags) -> (Self, Task<Message>) {
         core.window.border_padding = Some(0);
-        // Before any system theme is applied, so the desktop's theme takes the
-        // same attention tone and component states as the stock ones.
-        cosmic::theme::adjust_system_themes(cagents_ui_kit::theme::shell_palette);
         // This load creates and validates the private configuration directory
         // that every later preference write assumes exists. It is the only
         // place that happens: doing it again from a navigation-state save went
@@ -43,6 +40,11 @@ impl Application for Editor {
                 (AppSettings::default(), false)
             }
         };
+        // Nothing is drawn yet, so not even the first frame shows another.
+        cosmic::theme::start_from(cagents_ui_kit::theme::resolve_theme(
+            settings.app_theme,
+            core.system_theme(),
+        ));
         let mut saved_session = crate::preferences::load_session(&flags.settings_path)
             .unwrap_or_else(|error| {
                 add_notice(&mut notice, error.to_string());
@@ -896,9 +898,14 @@ impl Application for Editor {
                     });
                     Task::batch([task, self.drain(card)])
                 }
-                Message::Repository(RepositoryAction::Review { card, action }) => {
-                    self.handle_review(card, action)
-                }
+                Message::Repository(RepositoryAction::BeginReviewLine {
+                    card,
+                    fence,
+                    anchor,
+                }) => self.handle_review(
+                    card,
+                    pull_request_review::Action::begin_line_comment(fence, anchor),
+                ),
                 Message::Repository(RepositoryAction::ToggleTabFocus { .. })
                 | Message::ToggleTabFocus => {
                     self.tab_moves_focus = !self.tab_moves_focus;
@@ -2830,14 +2837,22 @@ impl Application for Editor {
                 editor.push(toolbar);
                 editor.push(design::horizontal_rule());
             }
+            let tab_id = tab.id;
             editor.push(
                 repository_widget::view_with_review(
-                    tab.id,
+                    tab_id,
                     &tab.runtime,
                     tab.review.is_open().then_some(&tab.review),
                     self.shortcuts.tab_focus(self.tab_moves_focus),
                 )
-                .map(Message::Repository),
+                .map(move |action| match action {
+                    repository_widget::DiffViewAction::Repository(action) => {
+                        Message::Repository(*action)
+                    }
+                    repository_widget::DiffViewAction::Review(action) => {
+                        Message::PullRequestReview(tab_id, action)
+                    }
+                }),
             );
             // The review's own list says so while it is on screen.
             let listed = self.sidebar_mounted()

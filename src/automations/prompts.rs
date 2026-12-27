@@ -1135,8 +1135,9 @@ pub fn check_answerer(agent: &agent_execution::Spec) -> Result<(), String> {
     };
     if agent.permission_mode.as_deref() != Some(mode) {
         return Err(format!(
-            "An agent that answers permission prompts runs in {}'s {mode} mode, so it can't write or stop to ask",
-            agent.provider.label()
+            "An agent that answers permission prompts runs in {}'s \u{201c}{}\u{201d} mode, so it can't write or stop to ask",
+            agent.provider.label(),
+            crate::chat::permission_mode::label(agent.provider, mode)
         ));
     }
     Ok(())

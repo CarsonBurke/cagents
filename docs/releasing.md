@@ -801,7 +801,13 @@ time. Never delete it, and leave GitHub's immutable releases off, or the file co
 not be replaced. The file is not signed, as GitHub's `latest` isn't either: whoever
 can write to the repository's releases can choose which signed release is offered,
 but nobody can make a computer run one that no release key signed. While the file
-is missing or can't be read, computers are offered what everybody is.
+is missing or can't be read, computers are offered what everybody is. A new file is
+uploaded as `cagents-nightly.uploading.json` and then takes the place of the old one.
+If that is cut off, run the same command again.
+
+If the nightly leads builds of an older [trust generation](#trust-generations) to a
+release that everybody isn't offered any more, `ship` says so, withholds the nightly
+and still starts the next version.
 
 Each nightly has its own version number, and need not ever be offered to anybody.
 When one has proved itself, offer it to everybody:
@@ -824,7 +830,14 @@ mise run release -- withhold VERSION
 ```
 
 They are offered the stable release until the next nightly. Computers that have
-VERSION keep it. `ship` doesn't offer it to them again; `nightly VERSION` does.
+VERSION keep it, but one that only has it ready lets go of it, also if a newer
+nightly is out and not ready there yet. The same goes for every nightly before
+VERSION, unless it is the one named. `ship` doesn't offer VERSION to them again;
+`nightly VERSION` does.
+
+`withhold` fails if they are offered a newer nightly that leads builds of an older
+[trust generation](#trust-generations) to VERSION, and names that one: withhold it
+too.
 
 If a stable release turns out to need more time, make it a nightly again:
 
@@ -1359,7 +1372,6 @@ the published status may be newer than the one you started from.
 | `--withdraw V --reason TEXT` | V is taken back, on every platform unless `--target PLATFORM` after it names some. Can be given several times |
 | `--go-back` | after `--withdraw`: computers that run V should leave it (0.2.20 doesn't act on this yet). Only a release key can say this |
 | `--restore V` | V is no longer taken back |
-| `--candidate V` | V, published but newer than the latest release, is offered to 0.2.20 and 0.2.21 with `early_updates = true`; `none` ends that. Later builds don't read it: they are offered [nightlies](#nightlies) |
 | `--latest V` | a note of the latest release, which no build acts on; `none` drops it |
 | `--new-turn` | begins a new turn, see below |
 
@@ -1367,12 +1379,7 @@ A status replaces the one before it as a whole, so `make` never drops anything
 unsaid. A `--withdraw` for a version that is taken back already must cover the
 same platforms and keep its `--go-back`, or come with `--restore`. A release that
 everybody was offered and that is a prerelease now was taken back, so every
-status has to name it, and it can't be a candidate again, unless
-`release nightly` made it a [nightly](#nightlies).
-
-Once everybody is offered a candidate, publish a status without it. Until then,
-those computers would keep to it even if it is taken off `latest`
-again. `make` without any option leaves it out by itself.
+status has to name it, unless `release nightly` made it a [nightly](#nightlies).
 
 #### Turns
 

@@ -1,13 +1,17 @@
 //! Image handles are shared with the transcript's cache. Opening the gallery
 //! does not decode base64, read a file, or copy a pixel buffer.
 use super::*;
-mod canvas;
+use cagents_ui_transcript::chat_ui::image_canvas as canvas;
 pub(super) mod clipboard;
 pub(super) mod figure;
-mod holder;
+use cagents_ui_transcript::chat_ui::image_holder as holder;
 pub(super) use cagents_ui_transcript::chat_ui::image_preview as preview;
-mod stored_copy;
+use cagents_ui_transcript::chat_ui::stored_copy;
+#[cfg(test)]
+use stored_copy::Cause;
 pub(in crate::app) use stored_copy::Failure as StoredCopyFailure;
+pub use stored_copy::Unreadable;
+use stored_copy::managed_bytes;
 pub(super) mod tiles;
 #[cfg(test)]
 pub(in crate::app) use cagents_ui_transcript::chat_ui::image_decode::bytes_handle;
@@ -75,6 +79,8 @@ impl Cagents {
         external: External,
         asker: Option<CardId>,
     ) -> Task<Message> {
+        use super::super::file_ui::{NotOpened, file_name};
+
         match external {
             External::Url(url) => {
                 let path = (url.scheme() == "file")
@@ -88,9 +94,12 @@ impl Cagents {
                 cosmic::task::future(async move {
                     match path {
                         Some(path) => Message::SystemFileOpened {
-                            name: super::super::file_ui::file_name(&path),
+                            name: file_name(&path),
                             in_dialog: false,
-                            result: open_external(url).await,
+                            result: match open_external(url).await {
+                                Ok(opened) => Ok(opened),
+                                Err(error) => Err(NotOpened::of(&path, error).await),
+                            },
                         },
                         None => Message::ExternalLinkOpened(open_external(url).await.map(drop)),
                     }
@@ -518,216 +527,9 @@ fn managed_read(
         },
     )
 }
-/// The encoded bytes of the managed image `reference` names, from its
-/// receipt in this computer's store or, when `remote`, through `read_device`
-/// from the device's. A UI path hint never takes part.
-fn managed_bytes(
-    reference: &chat::ImageReference,
-    remote: bool,
-    read_device: impl FnOnce(&chat::ImageReference) -> Result<Vec<u8>, DeviceFailure>,
-) -> Result<Vec<u8>, Unreadable> {
-    let unreadable = |cause, detail| Unreadable {
-        label: reference.label(),
-        cause,
-        detail,
-    };
-    if let Err(error) = reference.validate() {
-        return Err(unreadable(
-            Cause::Store(ReadErrorKind::Invalid, None),
-            error,
-        ));
-    }
-    if remote {
-        let device = || crate::device::selected().map(|device| device.name.clone());
-        match read_device(reference) {
-            Ok(bytes) if bytes.len() <= MAX_STORED_IMAGE_BYTES => Ok(bytes),
-            Ok(_) | Err(DeviceFailure::Unexpected) => Err(unreadable(
-                Cause::Unexpected(device()),
-                "The selected device did not return this image in a form this version reads."
-                    .into(),
-            )),
-            Err(DeviceFailure::Store(error)) => Err(unreadable(
-                Cause::Store(error.kind, Some(device())),
-                error.to_string(),
-            )),
-            Err(DeviceFailure::Failed(error)) => Err(unreadable(Cause::Device(device()), error)),
-        }
-    } else {
-        // This computer's store is read as large as it keeps them, so one
-        // too large to preview can still open in another app.
-        chat::attachment_assets::read(reference, MAX_STORED_IMAGE_BYTES)
-            .map_err(|error| unreadable(Cause::Store(error.kind, None), error.to_string()))
-    }
-}
-
 use crate::device_service::stored_image::Failure as DeviceFailure;
+#[cfg(test)]
 use chat::attachment_assets::ReadErrorKind;
-
-/// The most a stored image may be: as large as the store keeps.
-const MAX_STORED_IMAGE_BYTES: usize = chat::attachment_assets::MAX_IMAGE_BYTES as usize;
-
-/// Why the app's stored copy of an image couldn't be read, from this
-/// computer's store or the device a window works on, so another app
-/// couldn't be given it either.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Unreadable {
-    /// The image's name, as its caption gives it.
-    label: String,
-    cause: Cause,
-    /// The store's or the device's own words, which name the image.
-    detail: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Cause {
-    /// A store, for the reason it gave: this computer's, or a device's.
-    Store(ReadErrorKind, Option<Device>),
-    /// The device didn't send it, and said why only in words, if at all.
-    Device(Device),
-    /// The device sent something other than an image this version can take.
-    Unexpected(Device),
-    /// The conversation is on another computer than the window's primary,
-    /// named as the window calls it, whose images this window doesn't read
-    /// yet.
-    Elsewhere(String),
-}
-
-/// The device a window works on, by its name when it has one.
-type Device = Option<String>;
-
-/// `device` as a sentence's subject.
-fn subject(device: &Device) -> &str {
-    device.as_deref().unwrap_or("The device")
-}
-
-/// `device` within a sentence.
-fn object(device: &Device) -> &str {
-    device.as_deref().unwrap_or("the device")
-}
-
-impl Unreadable {
-    /// Why, in a sentence that doesn't name the image and has no full stop,
-    /// for a disabled control's tooltip or to follow a notice that names it.
-    pub(in crate::app) fn reason(&self) -> String {
-        match &self.cause {
-            Cause::Store(ReadErrorKind::Invalid, _) => "The chat's record of it is damaged".into(),
-            Cause::Store(ReadErrorKind::Foreign, None) => "It's stored on another computer".into(),
-            Cause::Store(ReadErrorKind::Foreign, Some(device)) => {
-                format!("It's stored on another computer, not {}", object(device))
-            }
-            Cause::Store(ReadErrorKind::Missing, _) => {
-                "Its stored copy is missing or has changed".into()
-            }
-            Cause::Store(ReadErrorKind::TooLarge { limit }, _) => format!(
-                "It's larger than the {} MiB an image may be",
-                limit.div_ceil(1024 * 1024)
-            ),
-            Cause::Store(ReadErrorKind::Storage, None) => {
-                "This computer's image storage couldn't be read".into()
-            }
-            Cause::Store(ReadErrorKind::Storage, Some(device)) => {
-                format!("{}'s image storage couldn't be read", subject(device))
-            }
-            Cause::Device(device) => format!("{} didn't send it", subject(device)),
-            Cause::Unexpected(device) => {
-                format!("{} sent a reply this version can't use", subject(device))
-            }
-            Cause::Elsewhere(on) => format!("It's on {on}, so this window can't show it yet"),
-        }
-    }
-    /// What the person can do about it, as a sentence with no full stop.
-    pub(in crate::app) fn recovery(&self) -> Option<&'static str> {
-        match self.cause {
-            Cause::Store(ReadErrorKind::Invalid | ReadErrorKind::Missing, _) => {
-                Some("Attach the image again")
-            }
-            Cause::Store(ReadErrorKind::Foreign, None) => {
-                Some("Attach the image again on this computer")
-            }
-            // A device window attaches it on the device.
-            Cause::Store(ReadErrorKind::Foreign, Some(_)) => Some("Attach the image again"),
-            Cause::Unexpected(_) => {
-                Some("Update cagents on the device from its banner or with `cagents device update`")
-            }
-            _ => None,
-        }
-    }
-    /// Whether reading it again may find it: its store or the device failed
-    /// to answer, rather than refusing the image.
-    pub(super) fn passing(&self) -> bool {
-        matches!(
-            self.cause,
-            Cause::Store(ReadErrorKind::Storage, _) | Cause::Device(_)
-        )
-    }
-    /// What the store or device said, for a notice's details, when it says
-    /// more than [`Self::reason`] and [`Self::recovery`]: the store's own
-    /// words for its other refusals only restate them.
-    pub(in crate::app) fn detail(&self) -> Option<&str> {
-        match self.cause {
-            Cause::Store(ReadErrorKind::Storage, _) | Cause::Device(_) => Some(&self.detail),
-            Cause::Store(..) | Cause::Unexpected(_) | Cause::Elsewhere(_) => None,
-        }
-    }
-    /// Why `item`, in a conversation on another computer than the window's
-    /// primary, isn't shown: nothing of it is read here.
-    fn elsewhere(item: &chat::Item, on: &str) -> Self {
-        let label = match &item.content {
-            ItemContent::Image {
-                reference: Some(reference),
-                ..
-            } => reference.label(),
-            _ => "this image".into(),
-        };
-        Self {
-            label,
-            cause: Cause::Elsewhere(on.to_owned()),
-            detail: String::new(),
-        }
-    }
-    /// The store's answer for a stored copy that is gone or changed.
-    #[cfg(test)]
-    pub(in crate::app) fn missing(label: &str) -> Self {
-        Self {
-            label: label.into(),
-            cause: Cause::Store(ReadErrorKind::Missing, None),
-            detail: format!("{label} has changed or is missing. Attach the image again."),
-        }
-    }
-    /// The answer of a device that couldn't be reached.
-    #[cfg(test)]
-    pub(super) fn unsent(label: &str) -> Self {
-        Self {
-            label: label.into(),
-            cause: Cause::Device(Some("studio".into())),
-            detail: "The connection was lost.".into(),
-        }
-    }
-    /// Why, and what to do about it, as sentences that don't name the image.
-    fn explanation(&self) -> String {
-        let mut explanation = self.reason();
-        if let Some(detail) = self.detail() {
-            explanation.push_str(": ");
-            explanation.push_str(detail.trim_end_matches('.'));
-        }
-        explanation.push('.');
-        if let Some(recovery) = self.recovery() {
-            explanation.push(' ');
-            explanation.push_str(recovery);
-            explanation.push('.');
-        }
-        explanation
-    }
-    /// The caption in place of a picture that couldn't be shown at all.
-    pub(super) fn preview(&self) -> String {
-        format!("Can't show {}. {}", self.label, self.explanation())
-    }
-    /// The caption beside a smaller preview drawn in place of the picture,
-    /// whose full-size copy couldn't be read.
-    fn full_size(&self) -> String {
-        format!("Full-size copy unavailable. {}", self.explanation())
-    }
-}
 /// A draft attachment's full-size pixels, for the viewer the composer's
 /// tray opens: a managed image from its receipt, wherever it was staged; any
 /// other image only from this device's own file. Decoding shares the
@@ -2522,7 +2324,7 @@ impl Gallery {
                     canvas::resettable_tiled(
                         self.reset,
                         self.geometry.clone(),
-                        host,
+                        move |percent| action(Action::ImageZoomed(host, percent)),
                         tiled.clone(),
                         MIN_ZOOM,
                         MAX_ZOOM,
@@ -2539,7 +2341,7 @@ impl Gallery {
                     canvas::resettable(
                         self.reset,
                         self.geometry.clone(),
-                        host,
+                        move |percent| action(Action::ImageZoomed(host, percent)),
                         handle.clone(),
                         viewer,
                     )

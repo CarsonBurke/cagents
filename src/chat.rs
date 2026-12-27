@@ -43,7 +43,8 @@ mod request_summary;
 pub mod running_commands;
 pub mod schedule;
 pub mod sent;
-pub(crate) mod shell;
+#[doc(hidden)]
+pub mod shell;
 pub mod step_title;
 pub mod subject;
 pub mod tool_title;
@@ -167,14 +168,10 @@ pub fn declines(action: &str) -> bool {
 /// Whether `text` is Codex's `/goal` command and leaves no goal to work on:
 /// one that pauses, clears or only shows it.
 pub fn rests_codex_goal(text: &str) -> bool {
-    text.trim().strip_prefix('/').is_some_and(|command| {
-        let (name, rest) = command
-            .split_once(char::is_whitespace)
-            .unwrap_or((command, ""));
-        name.eq_ignore_ascii_case("goal")
-            && ["", "pause", "clear"]
-                .iter()
-                .any(|rests| rest.trim().eq_ignore_ascii_case(rests))
+    goal_arguments(text).is_some_and(|arguments| {
+        ["", "pause", "clear"]
+            .iter()
+            .any(|rests| arguments.eq_ignore_ascii_case(rests))
     })
 }
 
@@ -1746,9 +1743,11 @@ pub enum QueueDelivery {
     /// As a turn of its own, once the running one has ended.
     #[default]
     NextTurn,
-    /// Already sent into the running turn, for the agent to read at its next
-    /// step; it can no longer be taken back, moved or removed. Antigravity
-    /// lists a message it was sent mid-turn this way until it reads it.
+    /// Already handed to the running turn or provider process (for example an
+    /// ACP steered message or an OMP external follow-up), which the agent reads
+    /// at its next step. Presented under the unified `"Queued"` / `"Next step"`
+    /// UI while gating out local edit, remove, reorder, and Send now actions
+    /// that cannot act on an already-handed message.
     WithAgent,
 }
 
@@ -2479,6 +2478,18 @@ pub struct TextCopySources {
     pub children: std::collections::BTreeMap<String, Vec<Option<TextCopySource>>>,
 }
 
+/// Codex's command for the goal it keeps working on.
+pub const GOAL_COMMAND: &str = "goal";
+
+/// What follows `/goal`, when `text` is that command.
+pub fn goal_arguments(text: &str) -> Option<&str> {
+    let rest = text.trim().strip_prefix('/')?;
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let (name, arguments) = rest.split_at(end);
+    name.eq_ignore_ascii_case(GOAL_COMMAND)
+        .then(|| arguments.trim_start())
+}
+
 impl Command {
     /// The pending request this answers, whichever way it does.
     pub fn answered_request(&self) -> Option<&str> {
@@ -2593,6 +2604,20 @@ impl Command {
                 } | Self::Slash { .. }
             )
         )
+    }
+
+    /// Whether `provider` only answers the command: no turn starts, and what
+    /// the conversation does next stays as it was. Codex tells its goal for a
+    /// bare `/goal`, and refuses `/goal edit`. Every other slash command that
+    /// reaches a provider starts a turn there or changes something.
+    pub fn only_asks(&self, provider: Provider) -> bool {
+        let (Self::Slash { command: text } | Self::Prompt { text, .. }) = self else {
+            return false;
+        };
+        provider == Provider::Codex
+            && goal_arguments(text).is_some_and(|arguments| {
+                arguments.is_empty() || arguments.eq_ignore_ascii_case("edit")
+            })
     }
 
     /// Whether the command gives the provider work: a turn, a reply to its
@@ -4922,8 +4947,7 @@ pub enum FastModeState {
 ///
 /// Every provider reads a skill named in a message, but not every one reads
 /// all of them: a skill it does not load reaches the agent as plain words,
-/// which the agent may or may not act on. The composer says so rather than
-/// dressing such a name up as a skill that will run.
+/// which the agent may or may not act on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SkillReach {
     /// Every skill named anywhere in the message, as Codex reads `$name`.

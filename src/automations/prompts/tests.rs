@@ -835,13 +835,20 @@ fn only_an_agent_that_can_only_read_may_answer_prompts() {
     };
     check_answerer(&agent).unwrap();
     agent.permission_mode = Some("on-request/workspace-write".into());
-    assert!(check_answerer(&agent).is_err());
+    assert_eq!(
+        check_answerer(&agent).unwrap_err(),
+        "An agent that answers permission prompts runs in Codex's \u{201c}Read only, never ask\u{201d} mode, so it can't write or stop to ask"
+    );
     agent.permission_mode = None;
     assert!(check_answerer(&agent).is_err());
     agent.provider = Provider::Claude;
     for mode in ["plan", "dontAsk", "never/read-only"] {
         agent.permission_mode = Some(mode.into());
-        assert!(check_answerer(&agent).is_err(), "{mode}");
+        assert_eq!(
+            check_answerer(&agent).unwrap_err(),
+            "An agent that answers permission prompts runs in Claude Code's \u{201c}Read only, never ask\u{201d} mode, so it can't write or stop to ask",
+            "{mode}"
+        );
     }
     agent.permission_mode = Some(claude.into());
     check_answerer(&agent).unwrap();

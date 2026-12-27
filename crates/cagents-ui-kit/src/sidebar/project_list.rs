@@ -2661,19 +2661,23 @@ pub(super) fn member_is_grouped(primary: Option<WorktreeId>, row: SelectionRow) 
     matches!(row, SelectionRow::Worktree(_, id) if Some(id) != primary)
 }
 
+/// Puts the rows drawn under a project's heading in order. The compact rail
+/// has no order of the user's own.
 pub(super) fn ordered_members<T>(
     members: &mut [T],
     project: &SidebarProject,
     nav: &NavigationListState,
+    compact: bool,
     row: impl Fn(&T) -> SelectionRow,
 ) {
-    if nav.query.trim().is_empty() {
+    let query = project_filter_query(nav, compact);
+    if !query.is_empty() {
+        let ranks = navigation_search_ranks(project, &query);
+        members.sort_by_cached_key(|entry| ranks.get(&row(entry)).copied().unwrap_or(usize::MAX));
+    } else if !compact {
         apply_partial_navigation_order(members, &project.navigation_order, |entry| {
             navigation_item(project, row(entry))
         });
-    } else {
-        let ranks = navigation_search_ranks(project, &fold(nav.query.trim()));
-        members.sort_by_cached_key(|entry| ranks.get(&row(entry)).copied().unwrap_or(usize::MAX));
     }
     if nav.worktree_display(project.id) != crate::settings::SidebarWorktrees::Expanded {
         // Stable partition preserves the relative channel and worktree orders.
@@ -3033,7 +3037,7 @@ pub(super) fn project_view<'a>(
                 ),
             ));
         }
-        ordered_members(&mut members, entity, nav, |(row, _)| *row);
+        ordered_members(&mut members, entity, nav, false, |(row, _)| *row);
         if has_worktree_group(entity, nav) {
             let primary = primary_worktree_id(entity);
             let (grouped, top): (Vec<_>, Vec<_>) = members
@@ -3337,10 +3341,7 @@ fn compact_project<'a>(
             ),
         ));
     }
-    if !nav.query.trim().is_empty() {
-        let ranks = navigation_search_ranks(entity, &fold(nav.query.trim()));
-        members.sort_by_cached_key(|(row, _)| ranks.get(row).copied().unwrap_or(usize::MAX));
-    }
+    ordered_members(&mut members, entity, nav, true, |(row, _)| *row);
     let has_children = !members.is_empty() || !entity.operations.is_empty() || !requests.is_empty();
     // Drawn children carry their own badges, so only an empty group needs
     // the full project aggregate. In All, a Folder root has no row of its
@@ -3383,9 +3384,6 @@ fn compact_project<'a>(
     let header =
         RowInteraction::selectable(header, SelectionRow::Project(entity.id), nav, !modal_open);
     let primary = primary_worktree_id(entity);
-    if nav.worktree_display(entity.id) != crate::settings::SidebarWorktrees::Expanded {
-        members.sort_by_key(|(row, _)| member_is_grouped(primary, *row));
-    }
     let mut group_pending = expanded && has_worktree_group(entity, nav);
     for (row, member) in members {
         if group_pending && member_is_grouped(primary, row) {
@@ -3709,8 +3707,9 @@ pub(super) fn channel_status(
 /// The one mark at the end of a worktree or checkout row: the most pressing
 /// thing about it. What needs the user comes first, then what its agents do,
 /// then its branch's review and checks, then the rest. Only what an agent
-/// left running gives way to a review or a failed check. The row's tooltip and
-/// accessible name say all of it.
+/// left running gives way to a review or a failed check, and what may not be
+/// finished to a failed check alone. The row's tooltip and accessible name say
+/// all of it.
 pub(super) fn worktree_status(
     worktree: &SidebarWorktree,
     row_state: &WorktreeRowState,
@@ -3722,17 +3721,31 @@ pub(super) fn worktree_status(
     let indicators = worktree_indicators(worktree);
     let pull_request = indicators.pull_request;
     let checks = pull_request.and_then(SidebarPullRequest::active_checks);
-    // Something left running asks nothing of anyone and can go on for days,
-    // so it gives way to what the branch is held up by.
-    let held_up = checks == Some(CheckStatus::Failing)
-        || pull_request.is_some_and(SidebarPullRequest::review_requested);
-    if let Some(status) = deletion_status(worktree.deletion.as_ref(), attention)
-        .or_else(|| unfinished_status(row_state.unfinished.as_ref(), attention))
-        .or_else(|| {
-            attention_status(attention, StatusTooltip::Row)
-                .filter(|_| !(held_up && attention.state() == Some(AttentionState::Background)))
-        })
-    {
+    let failing = checks == Some(CheckStatus::Failing);
+    let unfinished = row_state.unfinished.as_ref();
+    let shown = if Unfinished::shows(unfinished, attention) {
+        Some(AttentionState::Unconfirmed)
+    } else {
+        attention.state()
+    };
+    let gives_way = match shown {
+        // Something left running asks nothing of anyone and can go on for
+        // days, so it gives way to what the branch is held up by.
+        Some(AttentionState::Background) => {
+            failing || pull_request.is_some_and(SidebarPullRequest::review_requested)
+        }
+        // A failed check is something to act on; that work may not be
+        // finished is only something to look into.
+        Some(AttentionState::Unconfirmed) => failing,
+        _ => false,
+    };
+    if let Some(status) = deletion_status(worktree.deletion.as_ref(), attention).or_else(|| {
+        if gives_way {
+            return None;
+        }
+        unfinished_status(unfinished, attention)
+            .or_else(|| attention_status(attention, StatusTooltip::Row))
+    }) {
         return Some(status);
     }
     let mark = |icon, label: &str, tone| status_icon(icon, label.to_owned(), tone);
@@ -5156,6 +5169,34 @@ pub(super) fn worktree_accessible_name(
     Cow::Owned(name)
 }
 
+/// What a worktree's row says on hover. One being deleted still tells the news
+/// of its sessions, which the deletion's mark takes the place of.
+pub(super) fn worktree_tooltip(
+    worktree: &SidebarWorktree,
+    primary: bool,
+    row_state: &WorktreeRowState,
+) -> crate::interaction::TipBody<'static> {
+    let news = worktree_news(row_state);
+    let mut tooltip = worktree.chrome.tooltip.to_string();
+    for line in primary
+        .then(|| MAIN_CHECKOUT.to_owned())
+        .into_iter()
+        .chain((!news.is_empty()).then_some(news))
+        .chain(
+            row_state
+                .unfinished
+                .as_ref()
+                .map(|left| left.described.to_string()),
+        )
+        .chain(row_state.background.as_deref().map(str::to_owned))
+        .chain(row_state.scheduled.as_deref().map(scheduled_line))
+    {
+        tooltip.push('\n');
+        tooltip.push_str(&line);
+    }
+    deletion_tooltip(&tooltip, worktree.deletion.as_ref())
+}
+
 /// What a worktree's own state contributes to an indicator, as inputs rather
 /// than widgets.
 ///
@@ -5286,30 +5327,9 @@ pub(super) fn worktree_view(
             inert,
         ));
     let action: Element<'static, SidebarAction> = action.into();
-    let mut tooltip = Cow::Borrowed(chrome.tooltip.as_ref());
-    if !deleting {
-        let news = worktree_news(&row_state);
-        for line in primary
-            .then(|| MAIN_CHECKOUT.to_owned())
-            .into_iter()
-            .chain((!news.is_empty()).then_some(news))
-            .chain(
-                row_state
-                    .unfinished
-                    .as_ref()
-                    .map(|left| left.described.to_string()),
-            )
-            .chain(row_state.background.as_deref().map(str::to_owned))
-            .chain(scheduled.map(scheduled_line))
-        {
-            let tooltip = tooltip.to_mut();
-            tooltip.push('\n');
-            tooltip.push_str(&line);
-        }
-    }
     let action = crate::interaction::tooltip_described(
         action,
-        deletion_tooltip(&tooltip, deletion),
+        worktree_tooltip(worktree, primary, &row_state),
         chrome.description.to_string(),
     );
     let controls = failed_deletion_controls(

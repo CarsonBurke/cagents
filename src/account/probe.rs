@@ -54,7 +54,6 @@ mod reset_contract_tests;
 mod reset_transport;
 pub mod shell_key;
 pub use reset_consume::consume;
-pub(super) use reset_transport::BASE as CLAUDE_ADDRESS;
 
 /// The standard deadline for one provider read or a bounded account operation.
 pub const TIMEOUT: Duration = Duration::from_secs(30);

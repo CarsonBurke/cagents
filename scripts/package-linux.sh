@@ -137,7 +137,7 @@ done
 if [ "$ARCHIVE_ONLY" = 1 ]; then
     GZIP_LEVEL=-1
 else
-    GZIP_LEVEL=-8
+    GZIP_LEVEL=-6
 fi
 
 BUILD_SECONDS=skipped
@@ -383,7 +383,12 @@ esac
 
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/cagents-package.XXXXXX")
 OUTPUT_STAGE=
+ARCHIVE_PID=
 cleanup() {
+    if [ -n "$ARCHIVE_PID" ]; then
+        kill "$ARCHIVE_PID" 2>/dev/null || :
+        wait "$ARCHIVE_PID" 2>/dev/null || :
+    fi
     rm -rf -- "$WORK_DIR"
     if [ -n "$OUTPUT_STAGE" ]; then rm -rf -- "$OUTPUT_STAGE"; fi
 }
@@ -682,10 +687,9 @@ publish_outputs() {
     done
 }
 PACKAGE_STARTED=$(date +%s)
-"$SCRIPT_DIR/package-portable-linux" "$WORK_DIR" "$TOP_LEVEL" "$OUTPUT_STAGE/$ARCHIVE_NAME" \
-    "$SOURCE_DATE_EPOCH" "$GZIP_LEVEL"
-
 if [ "$ARCHIVE_ONLY" = 1 ]; then
+    "$SCRIPT_DIR/package-portable-linux" "$WORK_DIR" "$TOP_LEVEL" "$OUTPUT_STAGE/$ARCHIVE_NAME" \
+        "$SOURCE_DATE_EPOCH" "$GZIP_LEVEL"
     (
         cd "$OUTPUT_STAGE"
         sha256sum "$ARCHIVE_NAME" > "$CHECKSUM_NAME"
@@ -695,6 +699,12 @@ if [ "$ARCHIVE_ONLY" = 1 ]; then
         "$VARIANT" "$DIST_DIR/$ARCHIVE_NAME" "$DIST_DIR/$CHECKSUM_NAME"
     exit 0
 fi
+
+# Compress the portable archive in parallel with staging and building the .deb
+# (disjoint inputs under WORK_DIR and disjoint outputs under OUTPUT_STAGE).
+"$SCRIPT_DIR/package-portable-linux" "$WORK_DIR" "$TOP_LEVEL" "$OUTPUT_STAGE/$ARCHIVE_NAME" \
+    "$SOURCE_DATE_EPOCH" "$GZIP_LEVEL" &
+ARCHIVE_PID=$!
 
 DEB_ROOT=$WORK_DIR/deb
 install -d -m 0755 \
@@ -800,7 +810,21 @@ if [ -n "$BROWSER_ELFS" ]; then
 fi
 find "$DEB_ROOT" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 
-SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH dpkg-deb --root-owner-group --build "$DEB_ROOT" "$OUTPUT_STAGE/$DEB_NAME"
+# Ubuntu 22.04's dpkg-deb defaults to single-threaded zstd -19 (~5.5m on the
+# browser-bundled tree) and accepts -z0..9. Level 9 keeps zstd compression while
+# cutting build time by ~15x so it finishes alongside the portable gzip archive.
+DEB_STATUS=0
+SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH dpkg-deb --root-owner-group -Zzstd -z9 --build "$DEB_ROOT" "$OUTPUT_STAGE/$DEB_NAME" \
+    || DEB_STATUS=$?
+ARCHIVE_STATUS=0
+wait "$ARCHIVE_PID" || ARCHIVE_STATUS=$?
+ARCHIVE_PID=
+if [ "$DEB_STATUS" -ne 0 ]; then
+    exit "$DEB_STATUS"
+fi
+if [ "$ARCHIVE_STATUS" -ne 0 ]; then
+    exit "$ARCHIVE_STATUS"
+fi
 printf '%s archive and Debian package took %ss\n' "$VARIANT" "$(($(date +%s) - PACKAGE_STARTED))"
 
 INSTALLED_BYTES=0

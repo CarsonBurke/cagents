@@ -47,7 +47,7 @@ mod list_navigation;
 pub use list_navigation::{
     ListScroll, ScrollYCell, UniformRows, report_scroll_when, reveal_list_selection,
     selection_offset, track_child_y_bounds, track_scroll_y, track_scroll_y_changes,
-    track_scroll_y_changes_with_user_scroll,
+    track_scroll_y_changes_with_drag_scroll, track_scroll_y_changes_with_user_scroll,
 };
 mod window_places;
 pub use window_places::{OwedPlaces, Places, Scrolled, watch_places_input, window_places};
@@ -60,9 +60,9 @@ pub use reveal_focus::{
     reveal_group, reveal_group_in_view,
 };
 mod row_focus;
-pub use row_focus::retain_row_focus;
-pub(crate) use row_focus::{
-    Passing, RowKind, RowMark, focus_row, mark_hash, marked_control, passing_control, row_content,
+pub(crate) use row_focus::{Passing, passing_control};
+pub use row_focus::{
+    RowKind, RowMark, focus_row, mark_hash, marked_control, retain_row_focus, row_content,
 };
 mod focus_fallback;
 pub use focus_fallback::{

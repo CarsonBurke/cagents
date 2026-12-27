@@ -180,6 +180,7 @@ fn seed_commit(registry: &mut Registry, edit: &ModelEdit) -> Result<(), String> 
             None,
             None,
             None,
+            None,
             |_, _| Ok(((), false, None)),
             false,
             false,

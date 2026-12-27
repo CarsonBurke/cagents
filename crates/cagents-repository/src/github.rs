@@ -435,6 +435,10 @@ pub enum PullRequestCheckRollup {
         /// The workflow the run belongs to, when Actions ran it.
         #[serde(default)]
         workflow_name: String,
+        /// GitHub's number for that workflow, where a listing asked. Two
+        /// workflows can share a name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow_id: Option<u64>,
         /// What started that workflow, where a listing asked.
         #[serde(default)]
         event: String,
@@ -468,13 +472,14 @@ impl PullRequestCheckRollup {
     /// gave no link of its own.
     fn summary(&self, otherwise: &Url) -> PullRequestCheck {
         let state = self.state();
-        let (name, link, started_at, completed_at, workflow, event) = match self {
+        let (name, link, started_at, completed_at, workflow, workflow_id, event) = match self {
             PullRequestCheckRollup::CheckRun {
                 name,
                 details_url,
                 started_at,
                 completed_at,
                 workflow_name,
+                workflow_id,
                 event,
                 ..
             } => (
@@ -483,6 +488,7 @@ impl PullRequestCheckRollup {
                 started_at.clone(),
                 completed_at.clone(),
                 workflow_name.clone(),
+                *workflow_id,
                 event.clone(),
             ),
             PullRequestCheckRollup::StatusContext {
@@ -496,6 +502,7 @@ impl PullRequestCheckRollup {
                 created_at.clone(),
                 None,
                 String::new(),
+                None,
                 String::new(),
             ),
         };
@@ -512,6 +519,7 @@ impl PullRequestCheckRollup {
             started_at,
             state: state.clone(),
             workflow,
+            workflow_id,
         }
     }
 }
@@ -641,14 +649,18 @@ pub struct PullRequestCheck {
     pub state: RemoteValue,
     #[serde(default)]
     pub workflow: String,
+    /// GitHub's number for the workflow, where it was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<u64>,
 }
 
 impl PullRequestCheck {
     /// What this is a run of: the workflow, the check's name and the event. A
     /// run for a push doesn't stand for a pull request's, as each can check
-    /// different things.
-    fn run_of(&self) -> (&str, &str, &str) {
-        (&self.workflow, &self.name, &self.event)
+    /// different things. Nor does one workflow's for that of another with the
+    /// same name, where their numbers tell them apart.
+    fn run_of(&self) -> (&str, &str, &str, Option<u64>) {
+        (&self.workflow, &self.name, &self.event, self.workflow_id)
     }
 
     /// The last by `order` of the runs of each check of one commit for each
@@ -656,8 +668,13 @@ impl PullRequestCheck {
     pub fn newest_runs<O: Ord>(checks: Vec<Self>, order: impl Fn(&Self) -> O) -> Vec<Self> {
         let mut newest = BTreeMap::<_, Self>::new();
         for check in checks {
-            let (workflow, name, event) = check.run_of();
-            let run_of = (workflow.to_owned(), name.to_owned(), event.to_owned());
+            let (workflow, name, event, workflow_id) = check.run_of();
+            let run_of = (
+                workflow.to_owned(),
+                name.to_owned(),
+                event.to_owned(),
+                workflow_id,
+            );
             if newest
                 .get(&run_of)
                 .is_none_or(|known| order(known) <= order(&check))
@@ -1818,6 +1835,48 @@ impl GitHubError {
             Self::Renamed(_)
             | Self::Validation(GitHubValidationError::InvalidPullRequestUrl(_)) => true,
             Self::InvalidResponse { source, .. } => source.answers_another_repository(),
+            _ => false,
+        }
+    }
+
+    /// Whether GitHub failed, or took too long, to answer, as it does when a
+    /// query asks too much of it. A failure to connect, a refusal and a rate
+    /// limit say nothing of the query.
+    ///
+    /// Our own time limit on `gh` counts too, though nothing then tells a slow
+    /// answer from a network that hangs. A caller that asks for less at once
+    /// waits that limit out twice on such a network, and goes on asking for
+    /// less once it is back.
+    pub fn is_unanswered(&self) -> bool {
+        // What GitHub says of a GraphQL query that runs too long or takes too
+        // many resources, under a status of 200, 502 or 504. It may come with
+        // part of the answer.
+        let gave_up = |said: &str| {
+            [
+                "Something went wrong while executing your query",
+                "couldn't respond to your request in time",
+                "Resource limits for this query exceeded",
+            ]
+            .iter()
+            .any(|message| said.contains(message))
+        };
+        let status = |stdout: &[u8]| {
+            let headers = &stdout[..stdout.len() - graphql_body(stdout).len()];
+            http_status(headers).is_some_and(|status| (500..600).contains(&status))
+        };
+        if self.rate_limit().is_some() {
+            return false;
+        }
+        match self {
+            Self::Process(failure) => {
+                failure.kind == ProcessFailureKind::TimedOut
+                    || status(&failure.stdout)
+                    || gave_up(&String::from_utf8_lossy(&failure.stderr))
+            }
+            Self::InvalidResponse { source, process } => {
+                status(&process.stdout) || source.is_unanswered()
+            }
+            Self::Inspection(message) => gave_up(message),
             _ => false,
         }
     }

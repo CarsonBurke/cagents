@@ -90,6 +90,17 @@ impl Fixture {
         session.id = TerminalId::new();
         session
     }
+    fn reboot(&self) -> SharedHost {
+        let mut state = HostState::new(HostSessionProof {
+            host_session_id: HostSessionId::new("pane-start-reboot"),
+            boot_id: BootId::new("next-boot"),
+            host_incarnation: HostIncarnation::new("host-reboot"),
+        });
+        state.install_model(Registry::at(&self._directory.path().join("model.sqlite3")).unwrap());
+        state.register_client(1);
+        state.register_client(2);
+        Arc::new(HostLock::new(state))
+    }
     fn model(&self) -> crate::workspace_model::WorkspaceModel {
         crate::host::workspace::snapshot(&self.host, None).unwrap()
     }
@@ -1983,6 +1994,12 @@ fn a_legacy_pane_accepts_a_fresh_first_send_after_its_resumed_chat_stops() {
     assert!(resume_binding.candidate.is_none());
     let resumed = start_omp_fixture(&fixture.host, prepared).unwrap();
     let launched = omp_fixture_launched(&fixture, &resumed);
+    // Plain chat start adopts its predecessor pane immediately without
+    // waiting for the window's follow-up ChangeView; a later update converges.
+    assert_eq!(
+        fixture.model().views[0].panes[0].kind,
+        CardKind::Chat(resumed.clone())
+    );
     let published =
         crate::host::workspace::edit(&fixture.host, 2, update(&fixture, &stopped, &resumed));
     close_omp_fixture(&fixture.host, &resumed);
@@ -2083,14 +2100,20 @@ fn a_close_of_the_stopped_source_keeps_its_starting_successor_in_the_pane() {
     drop(admission);
     let resumed = start_omp_fixture(&fixture.host, session.clone()).unwrap();
     let launched = omp_fixture_launched(&fixture, &resumed);
-    let close_while_resident = crate::host::workspace::edit(&fixture.host, 1, close.clone());
+    let after_start = fixture.model();
+    assert_eq!(
+        after_start.views[0].panes[0].kind,
+        CardKind::Chat(resumed.clone())
+    );
+    let stale_close = crate::host::workspace::edit(&fixture.host, 1, close);
+    let close_resumed = remove_saved_pane(&fixture, &after_start);
     close_omp_fixture(&fixture.host, &resumed);
     assert!(launched);
     assert_eq!(
-        close_while_resident.unwrap_err().message,
-        Registry::VIEW_REMOVAL_CONFLICT
+        stale_close.unwrap_err().code,
+        ProtocolErrorCode::ViewConflict
     );
-    assert_eq!(fixture.model(), model);
+    assert_eq!(fixture.model(), after_start);
 
     // A matching launch without a proved link to this pane cannot hold it.
     let unrelated = Session {
@@ -2100,8 +2123,216 @@ fn a_close_of_the_stopped_source_keeps_its_starting_successor_in_the_pane() {
     let _unrelated_admission = capacity::Reservation::new(&fixture.host, &unrelated)
         .unwrap()
         .unwrap();
-    crate::host::workspace::edit(&fixture.host, 1, close).unwrap();
+    crate::host::workspace::edit(&fixture.host, 1, close_resumed).unwrap();
     assert!(fixture.model().views[0].panes.is_empty());
+}
+
+#[test]
+fn gui_crash_after_chat_start_without_change_view_still_unblocks_pane() {
+    let fixture = Fixture::new();
+    let stopped = stopped_omp_pane(&fixture);
+
+    // Prepare S1 -> S2 and start S2, simulating a window that crashes before
+    // ever sending ChangeView to publish S2 onto the pane.
+    let prepared = prepare_omp_resume(&fixture.host, &stopped).unwrap();
+    let resumed = start_omp_fixture(&fixture.host, prepared).unwrap();
+    assert!(omp_fixture_launched(&fixture, &resumed));
+
+    // The daemon already adopted S2 onto the pane, so provider retirement and
+    // peer draft preservation see S2 directly.
+    let writer = crate::host::workspace::writer(&fixture.host).unwrap();
+    assert_eq!(
+        writer
+            .lock()
+            .unwrap()
+            .chat_pane_descriptor(resumed.id)
+            .unwrap(),
+        Some(resumed.clone())
+    );
+    assert_eq!(
+        writer
+            .lock()
+            .unwrap()
+            .chat_pane_descriptor(stopped.id)
+            .unwrap(),
+        None
+    );
+    assert!(
+        fixture
+            .model()
+            .chat_pane_keeps_draft(fixture.request.card, &stopped, &resumed)
+    );
+
+    // Close S2 and confirm New Chat, Resume (S2 -> S3), and Close all work.
+    close_omp_fixture(&fixture.host, &resumed);
+    let rebooted_host = fixture.reboot();
+    let prepared_next = prepare_omp_resume(&rebooted_host, &resumed).unwrap();
+    let resumed_next = start_omp_fixture(&rebooted_host, prepared_next).unwrap();
+    assert!(omp_fixture_launched(&fixture, &resumed_next));
+    assert_eq!(
+        crate::host::workspace::snapshot(&rebooted_host, None)
+            .unwrap()
+            .views[0]
+            .panes[0]
+            .kind,
+        CardKind::Chat(resumed_next.clone())
+    );
+    assert!(
+        crate::host::workspace::snapshot(&rebooted_host, None)
+            .unwrap()
+            .chat_pane_keeps_draft(fixture.request.card, &stopped, &resumed_next)
+    );
+    close_omp_fixture(&rebooted_host, &resumed_next);
+
+    let fresh = resumed_next.fresh_start().unwrap();
+    let before_fresh = crate::host::workspace::snapshot(&rebooted_host, None).unwrap();
+    let pane = before_fresh.views[0].panes[0].clone();
+    crate::host::workspace::edit(
+        &rebooted_host,
+        1,
+        ModelEdit::ChangeView {
+            scope: fixture.scope.clone(),
+            expected_revision: before_fresh.views[0].revision,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update {
+                before: Pane {
+                    kind: CardKind::Chat(resumed_next.clone()),
+                    ..pane.clone()
+                },
+                pane: Pane {
+                    kind: CardKind::Chat(fresh.clone()),
+                    ..pane
+                },
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        crate::host::workspace::snapshot(&rebooted_host, None)
+            .unwrap()
+            .views[0]
+            .panes[0]
+            .kind,
+        CardKind::Chat(fresh)
+    );
+
+    let model = crate::host::workspace::snapshot(&rebooted_host, None).unwrap();
+    crate::host::workspace::edit(&rebooted_host, 1, remove_saved_pane(&fixture, &model)).unwrap();
+    assert!(
+        crate::host::workspace::snapshot(&rebooted_host, None)
+            .unwrap()
+            .views[0]
+            .panes
+            .is_empty()
+    );
+}
+
+#[test]
+fn abandoned_dead_same_boot_holder_record_unblocks_resume_and_fresh_on_linux() {
+    use crate::daemon::holder_registry::{self as holders, Kind};
+
+    struct RemoveHolderRecord(std::path::PathBuf, holders::Record);
+    impl Drop for RemoveHolderRecord {
+        fn drop(&mut self) {
+            let _ = self.1.remove_record(&self.0);
+        }
+    }
+
+    let native = holders::directory(Kind::Native).unwrap();
+    crate::secure_file::prepare_private_directory(&native).unwrap();
+    let dead_holder = holders::Process {
+        pid: i32::MAX - 1,
+        start: 1,
+    };
+    let dead_root = holders::Process {
+        pid: i32::MAX - 2,
+        start: 1,
+    };
+
+    // Case 1: Resume(S1) -> S3 after S2 leaves a dead same-boot holder record.
+    {
+        let fixture = Fixture::new();
+        let stopped = stopped_omp_pane(&fixture);
+        let prepared = prepare_omp_resume(&fixture.host, &stopped).unwrap();
+        let mut build = holders::BuildIdentity::current(Kind::Native);
+        build
+            .capabilities
+            .push(holders::RETAINED_CLAUDE_CAPABILITY.into());
+        let record = holders::Record {
+            version: 4,
+            build: Some(build),
+            kind: Kind::Native,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: crate::daemon::read_boot_id().unwrap(),
+            terminal: prepared.id,
+            holder: dead_holder.clone(),
+            root: dead_root.clone(),
+        };
+        record.create(&native).unwrap();
+        let _cleanup = RemoveHolderRecord(native.clone(), record);
+
+        let retry = prepare_omp_resume(&fixture.host, &stopped);
+        #[cfg(target_os = "linux")]
+        {
+            let next = retry.expect("dead same-boot holder must not block resume on Linux");
+            assert_ne!(next.id, prepared.id);
+            let resumed = start_omp_fixture(&fixture.host, next).unwrap();
+            let launched = omp_fixture_launched(&fixture, &resumed);
+            close_omp_fixture(&fixture.host, &resumed);
+            assert!(launched);
+            assert_eq!(
+                fixture.model().views[0].panes[0].kind,
+                CardKind::Chat(resumed)
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                retry.is_err(),
+                "dead same-boot holder must remain fail-closed on macOS"
+            );
+        }
+    }
+
+    // Case 2: New Chat (Fresh) after S2 leaves a dead same-boot holder record.
+    {
+        let fixture = Fixture::new();
+        let stopped = stopped_omp_pane(&fixture);
+        let prepared = prepare_omp_resume(&fixture.host, &stopped).unwrap();
+        let record = holders::Record {
+            version: 4,
+            build: None,
+            kind: Kind::Native,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: crate::daemon::read_boot_id().unwrap(),
+            terminal: prepared.id,
+            holder: dead_holder,
+            root: dead_root,
+        };
+        record.create(&native).unwrap();
+        let _cleanup = RemoveHolderRecord(native, record);
+
+        let fresh = stopped.fresh_start().unwrap();
+        let edit =
+            crate::host::workspace::edit(&fixture.host, 1, update(&fixture, &stopped, &fresh));
+        #[cfg(target_os = "linux")]
+        {
+            edit.expect("dead same-boot holder must not block New Chat on Linux");
+            let started = start_omp_fixture(&fixture.host, fresh).unwrap();
+            close_omp_fixture(&fixture.host, &started);
+            assert_eq!(
+                binding(&fixture.host, fixture.request.card).current,
+                started.id
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                edit.is_err(),
+                "dead same-boot holder must remain fail-closed for New Chat on macOS"
+            );
+        }
+    }
 }
 
 #[test]

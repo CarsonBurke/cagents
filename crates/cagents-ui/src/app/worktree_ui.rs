@@ -3168,9 +3168,11 @@ impl Cagents {
     ///
     /// A pane opened from another pane (a Source control row, a link, a
     /// pull request) opens beside it, since a press anywhere in a pane
-    /// chooses it before its controls act. One opened from the sidebar or a
-    /// menu opens beside the pane the person was working in, not one the
-    /// pointer crossed on its way there; see [`Self::placement_anchor`].
+    /// chooses it before its controls act, and so does one opened with a
+    /// shortcut, even where only the pointer had focused the pane. One opened
+    /// from the sidebar or a menu opens beside the pane the person was
+    /// working in, not one the pointer crossed on its way there; see
+    /// [`Self::placement_anchor`].
     pub(super) fn pane_insertion_indices(&self) -> (usize, usize) {
         insertion_indices(
             self.workspace.cards(),

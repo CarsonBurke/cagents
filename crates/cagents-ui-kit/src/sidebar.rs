@@ -52,10 +52,7 @@ pub use crate::agent::standing::{Evidence, Failure, Standing};
 pub use attention::{
     Concern as UpdateConcern, State as AttentionState, Summary as AttentionSummary,
 };
-pub use digest::{
-    ChangesDigest, ChatShare, NextStep, SummaryActions, changes_digest, changes_digest_for,
-    changes_summary, conflicts_label,
-};
+pub use digest::{ChangesDigest, NextStep, changes_digest, changes_digest_for, conflicts_label};
 
 mod attention_inputs;
 
@@ -76,6 +73,7 @@ pub use source_control::{
     failure_text, join_mutation_failures, mutation_report, push_report,
 };
 mod state;
+pub use state::ChatPlaces;
 mod worktree_panel;
 #[cfg(test)]
 use context_menus::{file_row_key, new_entry_commands};
@@ -93,13 +91,13 @@ use project_list::{
     project_menu_commands, project_scroll, project_view, rail_deletion_badges, row_open, search,
     search_toggle_lit, titled_label, undrawn_attention, utilities, view_inner, with_new_slot_hint,
     worktree_accessible_name, worktree_glyph_tone, worktree_group_row, worktree_indicator,
-    worktree_status, worktree_view,
+    worktree_status, worktree_tooltip, worktree_view,
 };
 use project_list::{
     ChannelOffers, FileMenus, Listing, ProjectMenus, WorktreeRowState, file_context_controls,
-    folder_root, footer, lists_kept_attention_rows, member_is_grouped, ordered_members,
-    pinned_header_fill, primary_worktree_id, pull_how_focus_id, scheduled_line,
-    sidebar_scroll_direction, worktree_group_focus_id,
+    folder_root, footer, lists_kept_attention_rows, ordered_members, pinned_header_fill,
+    primary_worktree_id, pull_how_focus_id, scheduled_line, sidebar_scroll_direction,
+    worktree_group_focus_id,
 };
 pub use project_list::{
     ChatRow, PanelScope, ProjectCommand, RowInk, WindowControls, WindowControlsEdge, WindowCorner,
@@ -116,10 +114,9 @@ pub use worktree_panel::{
     InspectorPanel, PanelCommand, WorktreePanel, bound_source_control, delete_focus_candidates,
     discard_cancel_id, discard_confirm_id, discard_confirmation_dialog, file_panel,
     file_row_page_for, files_inspector_panel, files_inspector_panel_for, focus_and_reveal_file_row,
-    focus_review_row, folded_git_inspector_panel, folded_git_inspector_panel_for,
-    git_confirmation_cancel_id, git_confirmation_confirm_id, git_confirmation_dialog,
-    git_inspector_panel, git_inspector_panel_for, git_panel, inspector_git_tabs,
-    new_entry_control_id, offers_commit, resolve_group_command, summarized_git_inspector_panel_for,
+    focus_review_row, git_confirmation_cancel_id, git_confirmation_confirm_id,
+    git_confirmation_dialog, git_inspector_panel, git_inspector_panel_for, git_panel,
+    inspector_git_tabs, new_entry_control_id, offers_commit, resolve_group_command,
     worktree_sidebar, worktree_sidebar_with_body, worktree_sidebar_with_footer,
 };
 use worktree_panel::{
@@ -131,7 +128,7 @@ use worktree_panel::{
     history_section, push_label, row_commands, source_control_header, source_control_header_parts,
     tree_git_mark, upload_control, visible_change_rows, visible_file_rows,
 };
-pub(crate) use worktree_panel::{is_folded, toggle_folded};
+pub use worktree_panel::{is_folded, toggle_folded};
 
 pub use crate::revision::{Revisioned, SharedRevisioned};
 
@@ -5283,7 +5280,7 @@ fn reveal_scroll(
 /// them.
 pub type ReviewRequests<'a> = Option<(
     &'a crate::github::GitHubRepoKey,
-    &'a crate::pull_request_review::request_ui::Snapshot,
+    &'a crate::pull_request_observations::ReviewRequestsSnapshot,
 )>;
 
 /// Whether `row` awaits the viewer's review, and whether that was asked

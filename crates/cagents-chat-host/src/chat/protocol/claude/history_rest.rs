@@ -281,9 +281,13 @@ impl Claude {
                 event => unsaid.events.push(event),
             }
         }
-        if ending.damaged + ending.oversized > 0 {
-            // It said so when it opened.
+        if history.unplaced == ending.unplaced {
+            // It said so when it opened, or there is nothing to say.
             unsaid.notices.clear();
+        } else if !ending.unplaced.is_empty() {
+            // What it said then is on screen, where the new count replaces it.
+            let notices = std::mem::take(&mut unsaid.notices);
+            unsaid.events.extend(notices.into_iter().map(Event::Item));
         }
         history
     }

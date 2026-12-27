@@ -516,14 +516,22 @@ pub(super) fn card_view(app: &Cagents, target: Target, width: f32) -> Element<'_
 fn composer_text_reach_stops_inside_its_border() {
     let padding = composer_editor_padding();
     let reach = (COMPOSER_TEXT_REACH, COMPOSER_TEXT_REACH);
-    // The editor itself is borderless: the border is the composer's.
-    let own_border = composer_editor_style(
-        &cosmic::Theme::dark(),
-        iced::widget::text_editor::Status::Active,
-    )
-    .border
-    .width;
-    for scale in [0.8, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
+    // The editor itself is borderless, as the border is the composer's, but
+    // for its focus ring in a high-contrast theme.
+    let own_borders = [cosmic::Theme::dark(), cosmic::Theme::dark_hc()].map(|theme| {
+        composer_editor_style(
+            &theme,
+            iced::widget::text_editor::Status::Focused { is_hovered: false },
+        )
+        .border
+        .width
+    });
+    assert_eq!(own_borders, [0.0, design::BORDER_WIDTH]);
+    let scales = [0.8, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
+    for (scale, own_border) in scales
+        .into_iter()
+        .flat_map(|scale| own_borders.map(|border| (scale, border)))
+    {
         for top in [0.0, 573.73, 580.4, 580.5, 611.15, 777.95] {
             let bounds = iced::Rectangle {
                 x: 326.3,
@@ -534,7 +542,7 @@ fn composer_text_reach_stops_inside_its_border() {
             let (drawn, depth) = crate::ui_controls::field::padding_fade_geometry(
                 bounds, padding, reach, own_border, reach, None, scale,
             );
-            let context = format!("scale {scale}, top {top}: {drawn:?}");
+            let context = format!("border {own_border}, scale {scale}, top {top}: {drawn:?}");
             let border_top = ((bounds.y + design::BORDER_WIDTH) * scale).ceil();
             let border_bottom = ((bounds.y + bounds.height - design::BORDER_WIDTH) * scale).floor();
             let drawn_top = (drawn.y * scale).round();
@@ -545,6 +553,37 @@ fn composer_text_reach_stops_inside_its_border() {
             assert!(drawn_top - border_top <= 1.0, "{context}");
             assert!(border_bottom - drawn_bottom <= 1.0, "{context}");
             assert!(depth.0 > 0.0 && depth.1 > 0.0, "{context}");
+        }
+    }
+}
+
+/// The caret alone marks the composer's focus, except in a high-contrast
+/// theme, which rings the draft in full ink while it has the keyboard and
+/// only then (#11494).
+#[test]
+fn only_high_contrast_rings_the_focused_composer() {
+    use iced::widget::text_editor::Status;
+    let focused = [
+        Status::Focused { is_hovered: false },
+        Status::Focused { is_hovered: true },
+    ];
+    let resting = [Status::Active, Status::Hovered];
+    for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
+        for status in focused.into_iter().chain(resting) {
+            let border = composer_editor_style(&theme, status).border;
+            assert_eq!(border, iced::Border::default(), "{status:?}");
+        }
+    }
+    for theme in [cosmic::Theme::dark_hc(), cosmic::Theme::light_hc()] {
+        for status in focused {
+            let border = composer_editor_style(&theme, status).border;
+            assert_eq!(border.width, design::BORDER_WIDTH, "{status:?}");
+            assert_eq!(border.color, design::field_edge_focused(&theme));
+            assert_ne!(border.color, design::hairline(&theme));
+        }
+        for status in resting {
+            let border = composer_editor_style(&theme, status).border;
+            assert_eq!(border, iced::Border::default(), "{status:?}");
         }
     }
 }
@@ -14451,22 +14490,6 @@ fn an_open_list_takes_only_the_keys_it_answers_to() {
     assert!(route(Named::ArrowLeft, none, &list(true)).is_none());
 }
 
-/// The hint says which named skills reach the agent as words, and why.
-#[test]
-fn the_unloaded_hint_names_the_skills_and_the_rule() {
-    assert_eq!(
-        unloaded_hint(&["/beta"], chat::SkillReach::Leading).as_deref(),
-        Some("/beta goes as plain text: only a skill that starts the message is loaded with it")
-    );
-    assert_eq!(
-        unloaded_hint(&["/skill:b", "/skill:c"], chat::SkillReach::First).as_deref(),
-        Some(
-            "/skill:b, /skill:c go as plain text: only the first skill a message names is loaded with it"
-        )
-    );
-    assert_eq!(unloaded_hint(&[], chat::SkillReach::Leading), None);
-}
-
 /// The composer is the product's primary input: the chords must reach the
 /// send controls, and nothing else may submit a half-written message.
 #[test]
@@ -18403,11 +18426,13 @@ fn queued_rows_follow_a_send_now_under_way() {
             QueueTiming::Held
         );
     }
-    // What the agent already has stays with it.
+    // What the agent already has stays immutable even during Send now or a stop,
+    // while rendering under the unified "Next step" timing label.
     assert_eq!(
         timing(WithAgent, false, false, Some(Delivering), true),
         QueueTiming::WithAgent
     );
+    assert_eq!(QueueTiming::WithAgent.words(), "Next step");
     // A stop decides what happens to the rest, whatever else is under way.
     for after_stop in [QueueTiming::AfterStop, QueueTiming::HeldByStop] {
         let stopping = |delivery, recalling| {
@@ -18582,8 +18607,18 @@ fn a_single_queued_message_is_one_line() {
     let (_, names) = queue_shown(&runtime, 900.0);
     assert!(
         names.iter().any(|name| name == "Copy queued message"),
-        "the keyboard still reaches a sent message's copy: {names:?}"
+        "the keyboard still reaches a non-removable message's copy: {names:?}"
     );
+    for absent in [
+        "Take back to edit",
+        "Remove from the queue",
+        "Send next, ahead of the rest",
+    ] {
+        assert!(
+            !names.iter().any(|name| name == absent),
+            "non-removable WithAgent message must hide {absent}: {names:?}"
+        );
+    }
 }
 
 /// While a turn is being stopped, a queued message says what follows the
@@ -19073,10 +19108,11 @@ fn a_queued_messages_menu_closes_when_the_message_goes() {
     assert_eq!(pressed(&mut runtime, true), Vec::<String>::new());
 }
 
-/// A message already with the agent is ahead of the ones that wait, which
-/// still say when the first of them goes and count from it.
+/// A message already with the agent renders under the unified `"Next step"`
+/// timing label (no `"Sent"` split) while keeping its non-removable tooltip
+/// alongside `NextTurn` rows.
 #[test]
-fn a_sent_message_leaves_the_waiting_ones_their_order_and_timing() {
+fn with_agent_message_renders_under_next_step_without_sent_split() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.busy = true;
@@ -19094,17 +19130,21 @@ fn a_sent_message_leaves_the_waiting_ones_their_order_and_timing() {
     })
     .collect();
     let (_, names) = queue_shown(&runtime, 900.0);
-    for expected in ["Sent. With the agent", "1. Next turn. ", "2. Sent when"] {
+    for expected in ["Next step. With the agent", "Next turn. "] {
         assert!(
             names.iter().any(|name| name.starts_with(expected)),
             "{expected} in {names:?}"
         );
     }
-    // Folded, it shows the first that waits, not the one already gone.
+    assert!(
+        !names.iter().any(|name| name.starts_with("Sent.")),
+        "no Sent split: {names:?}"
+    );
+    // Folded, it shows the first message in order.
     runtime.queue_collapsed = true;
     let size = iced::Size::new(900.0, 400.0);
     let shown = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
-    assert!(shown.iter().any(|text| text == "Message 1"), "{shown:?}");
+    assert!(shown.iter().any(|text| text == "Message 0"), "{shown:?}");
 }
 
 /// Follow-ups held for an update say so on their rows too, never that they

@@ -82,7 +82,9 @@ An optional "running" object keeps the turn working instead: its items are
 reported completed at once, then its "plan" steps ({"step", "status"}), if
 any, and its own "items" as started, and the turn holds for its "seconds"
 (at most 3600) before they complete and it answers, so a capture shows an
-agent mid-task, such as a test run still going.
+agent mid-task, such as a test run still going. Its optional "thinking" text
+streams word by word across those seconds, as a reasoning summary does: an item
+started empty, a delta for each word, then the whole item.
 CODEX_HOME/fixture-permissions.json may hold the "approvalPolicy" and
 "sandbox" a started or resumed thread reports, such as on-request with
 {"type": "dangerFullAccess"}, instead of on-request in a read-only sandbox.
@@ -150,8 +152,9 @@ A thread/settings/update of the model and effort alone is taken for the turns
 after the running one, and reported when it changes them; null keeps what is set.
 With CODEX_HOME/fixture-deprecated-settings present, each thread/start and
 thread/resume is followed by the deprecation notice Codex 0.177 gives where
-config.toml still sets `[features].multi_agent`, and by a configWarning, as
-Codex repeats both at every thread it starts or resumes.
+config.toml still sets `[features].multi_agent`, by a configWarning, and by a
+plain warning of a setting it ignores, as Codex repeats all three at every
+thread it starts or resumes.
 """
 
 import sys
@@ -323,9 +326,10 @@ def scripted_turn(codex_home):
             and isinstance(running.get("seconds"), (int, float)) and 0 <= running["seconds"] <= 3600
             and all(isinstance(step, dict) and isinstance(step.get("step"), str)
                     and step.get("status") in ("pending", "in_progress", "completed")
-                    for step in running.get("plan", []))):
+                    for step in running.get("plan", []))
+            and isinstance(running.get("thinking", ""), str)):
         raise ValueError('fixture-turn.json\'s "running" needs "items" with ids and types, "seconds" '
-                         'from 0 to 3600, and "plan" steps with a "step" and a status')
+                         'from 0 to 3600, "plan" steps with a "step" and a status, and "thinking" as text')
     return turn
 
 
@@ -495,9 +499,9 @@ def workspace_sandbox(allowed):
             "excludeSlashTmp": allowed.get("exclude_slash_tmp", False)}
 
 
-def deprecated_settings_notices(codex_home):
+def deprecated_settings_notices(codex_home, thread):
     """What Codex says of settings in config.toml at each thread it starts or
-    resumes: a deprecated feature it still honours, and one it ignored."""
+    resumes: a deprecated feature it still honours, and two it ignored."""
     return [
         {"method": "deprecationNotice", "params": {
             "summary": "`[features].multi_agent` is deprecated. It still controls the V1 fallback. "
@@ -508,6 +512,9 @@ def deprecated_settings_notices(codex_home):
             "summary": "Ignored unknown value for model_reasoning_effort",
             "details": "Expected one of: minimal, low, medium, high",
             "path": str(Path(codex_home) / "config.toml"), "range": None}},
+        {"method": "warning", "params": {
+            "threadId": thread,
+            "message": "`[features.guardianv2].async_classifier_mode` is deprecated and ignored"}},
     ]
 
 
@@ -949,18 +956,30 @@ class Scenario:
         settled = [{**item, "status": "completed"} for item in running["items"]]
         answer = {"id": "answer", "type": "agentMessage", "text": script["answer"], "phase": None}
         plan = running.get("plan", [])
+        words = running.get("thinking", "").split()
+        held = [{"_sleep": running["seconds"]}]
+        thought = []
+        if words:
+            thinking = {"id": f"{turn}-thought", "type": "reasoning", "summary": [], "content": []}
+            thought = [{**thinking, "summary": [" ".join(words)]}]
+            held = [notify("item/started", turnId=turn, item=thinking)]
+            for index, word in enumerate(words):
+                held += [notify("item/reasoning/summaryTextDelta", turnId=turn, itemId=thinking["id"],
+                                summaryIndex=0, delta=f" {word}" if index else word),
+                         {"_sleep": running["seconds"] / len(words)}]
+            held.append(notify("item/completed", turnId=turn, item=thought[0]))
         def planned(steps):
             return notify("turn/plan/updated", turnId=turn, plan={"explanation": None, "plan": steps})
         return [notify("turn/started", turn={"id": turn, "status": "inProgress", "items": []}),
                 *(notify("item/completed", turnId=turn, item=item) for item in done),
                 *([planned(plan)] if plan else []),
                 *(notify("item/started", turnId=turn, item=item) for item in live),
-                {"_sleep": running["seconds"]},
+                *held,
                 *(notify("item/completed", turnId=turn, item=item) for item in settled),
                 *([planned([{**step, "status": "completed"} for step in plan])] if plan else []),
                 notify("item/completed", turnId=turn, item=answer),
                 notify("turn/completed", turn={"id": turn, "status": "completed",
-                                               "items": [*done, *settled, answer]})]
+                                               "items": [*done, *settled, *thought, answer]})]
 
     def v2_notifications(self, turn, *, pause=PAUSE, user=None):
         """A turn of the second multi-agent version, in the order Codex 0.172
@@ -1244,7 +1263,7 @@ class Scenario:
             if method == "thread/start" and (Path(codex_home) / "fixture-rollouts").is_file():
                 write_rollout(codex_home, self.thread, params.get("cwd"))
             if (Path(codex_home) / "fixture-deprecated-settings").is_file():
-                after.extend(deprecated_settings_notices(codex_home))
+                after.extend(deprecated_settings_notices(codex_home, thread))
             if method == "thread/resume" and thread == self.thread \
                     and (Path(codex_home) / "fixture-goals").is_file():
                 self.unresumed = False
