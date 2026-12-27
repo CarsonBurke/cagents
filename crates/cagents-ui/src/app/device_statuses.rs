@@ -725,7 +725,7 @@ mod tests {
         ] {
             let (mut app, project_id) = remote_project_app();
             let mut other = app.sidebar_model.projects[0].worktrees[0].clone();
-            other.id = WorktreeId::new();
+            other.id = crate::model::WorktreeId::new();
             other.path = "/device/other".into();
             app.sidebar_model.projects[0].worktrees.push(other.clone());
             let all = next_read(&mut app, project_id);
