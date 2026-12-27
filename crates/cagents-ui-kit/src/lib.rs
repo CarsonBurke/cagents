@@ -10,6 +10,7 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 // These modules name the shared library's modules from this crate's root, as
 // they did when they and the application were one crate.
 use cagents::*;
+pub use cagents_pull_request_signals as pull_request_signals;
 
 #[cfg(all(test, target_os = "linux"))]
 mod accessibility_bus_tests;

@@ -3198,7 +3198,7 @@ impl Runtime {
         };
         // The answer is kept on the computer the chat runs on.
         let offered =
-            cagents::project_trust::payer::offered(item).filter(|_| !crate::device::is_remote());
+            cagents_project_trust::payer::offered(item).filter(|_| !crate::device::is_remote());
         let body = match offered {
             Some((project, entry)) => {
                 let answer = Action::UseProjectPayer(project.to_owned(), entry.to_owned());

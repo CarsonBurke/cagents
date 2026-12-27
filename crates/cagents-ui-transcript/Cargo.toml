@@ -30,6 +30,7 @@ bench = false
 
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["ui"] }
+cagents-pull-request-signals = { path = "../cagents-pull-request-signals" }
 cagents-ui-kit = { path = "../cagents-ui-kit" }
 # Glyph outlines for math, from the KaTeX fonts; the UI graph already has it.
 ab_glyph = "0.2.32"

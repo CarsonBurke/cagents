@@ -1,5 +1,5 @@
 use super::*;
-use crate::project_trust::tests::Fixture;
+use crate::tests::Fixture;
 
 /// What a Claude Code chat starts with in a project that is off.
 #[derive(Debug)]
@@ -710,7 +710,7 @@ fn a_nested_folder_starts_without_what_a_folder_that_is_off_brings() {
         r#"{"permissions": {"deny": ["Bash(curl:*)"]}}"#,
     );
     fixture.write("project/.codex/rules/default.rules", "");
-    crate::project_trust::tests::repository(&fixture.path("project/nested"));
+    crate::tests::repository(&fixture.path("project/nested"));
     fixture.write(
         "project/nested/.claude/settings.json",
         r#"{"hooks": {"SessionStart": []}}"#,
@@ -759,7 +759,7 @@ fn a_chat_names_the_folder_in_its_checkout_that_is_off() {
 #[test]
 fn a_home_that_is_off_limits_a_chat_in_it_to_nothing() {
     let fixture = Fixture::new();
-    crate::project_trust::tests::repository(&fixture.path("home/nested"));
+    crate::tests::repository(&fixture.path("home/nested"));
     fixture.write(
         "home/.claude/settings.json",
         r#"{"permissions": {"deny": ["Bash(curl:*)"]}}"#,
@@ -793,7 +793,7 @@ fn a_home_that_is_off_limits_a_chat_in_it_to_nothing() {
 #[test]
 fn a_project_turned_on_leaves_out_the_servers_of_the_folder_around_it() {
     let fixture = Fixture::new();
-    crate::project_trust::tests::repository(&fixture.path("project/nested"));
+    crate::tests::repository(&fixture.path("project/nested"));
     let name = |folder: &str| fixture.path(folder).to_string_lossy().into_owned();
     let mut settings = AppSettings::default();
     settings.project_trust.insert(name("project/.git"), false);
@@ -861,7 +861,7 @@ fn a_project_turned_on_leaves_out_the_servers_of_the_folder_around_it() {
     // own answer is.
     let recipe = fixture.recipe("project/nested", &[]);
     for (trusted, level) in [(true, "trusted"), (false, "untrusted")] {
-        let told = crate::project_trust::codex_trust(&recipe, &place, trusted).projects;
+        let told = crate::codex_trust(&recipe, &place, trusted).projects;
         let [around, own] = ["project", "project/nested"].map(name);
         assert_eq!(
             told,
@@ -890,7 +890,7 @@ fn an_unread_choice_is_said_to_be_why_the_project_is_off() {
     let refused = start_claude_off(&mut Vec::new(), &recipe, &place, None, None, true).unwrap_err();
     assert!(refused.contains("couldn’t read your settings"), "{refused}");
     assert!(!refused.contains("The project is off"), "{refused}");
-    let settings = crate::instance::settings_path().unwrap();
+    let settings = cagents::instance::settings_path().unwrap();
     assert!(refused.contains(&shown(&settings)), "{refused}");
     let (_, notice) = start_codex_off(&recipe, &place, Asked::Both, true, None);
     assert!(says(notice).starts_with(why));

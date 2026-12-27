@@ -1,5 +1,5 @@
 use super::*;
-use crate::workspace_model::{ApartFixture, LockedDirectory};
+use cagents::workspace_model::{ApartFixture, LockedDirectory};
 use std::collections::BTreeMap;
 
 pub(super) struct Fixture {
@@ -127,7 +127,7 @@ pub(super) fn repository(path: &Path) {
 
 fn git(directory: &Path, arguments: &[&str]) {
     fs::create_dir_all(directory).unwrap();
-    crate::workspace_model::fixture_git(directory, arguments);
+    cagents::workspace_model::fixture_git(directory, arguments);
 }
 
 const ASKED: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Muse];

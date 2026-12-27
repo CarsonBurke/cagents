@@ -3339,7 +3339,7 @@ impl Cagents {
             let source = launch.clone();
             let model = tokio::task::spawn_blocking(move || {
                 if !device {
-                    return Ok(chat::draft_model::configured(
+                    return Ok(crate::project_trust::draft_model_configured(
                         &source.recipe,
                         source.provider,
                     ));

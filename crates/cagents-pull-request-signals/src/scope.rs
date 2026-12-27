@@ -2,7 +2,7 @@
 //! the same way wherever a message is read: by the chat, to label a
 //! reference, and by the daemon, to list the pull request it names.
 
-use crate::markdown_syntax::TRANSCRIPT_OPTIONS;
+use cagents::markdown_syntax::TRANSCRIPT_OPTIONS;
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use std::ops::Range;
 

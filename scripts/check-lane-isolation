@@ -99,7 +99,7 @@ ROOT_UI_FORBIDDEN = {
 # smaller packages stay out: they lack features that Iced and libcosmic bring,
 # which the library has no reason to name.
 SHARED_LIBRARY = {
-    "cli": (("cli",), ("cli", "terminal-client", "ui-accounts")),
+    "cli": (("cli",), ("cli", "project-trust", "pull-request-signals", "terminal-client", "ui-accounts")),
     "host": (("host",), ("host", "daemon-process", "chat-host", "terminal-host", "source-control",
                          "conversation-history", "storage-host")),
     "ui": (("ui", "editor"), ("ui", "ui-automation", "ui-composer", "ui-kit", "ui-review", "ui-settings", "ui-transcript", "ui-work")),

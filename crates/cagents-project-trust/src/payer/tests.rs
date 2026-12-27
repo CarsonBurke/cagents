@@ -1,5 +1,6 @@
 use super::*;
-use crate::{project_trust::tests::Fixture, workspace_model::fixture_git};
+use crate::tests::Fixture;
+use cagents::workspace_model::fixture_git;
 use serde_json::json;
 
 const KEY: &str = "ANTHROPIC_API_KEY";
@@ -510,5 +511,29 @@ fn an_answer_counts_after_damaged_ones() {
         assert_eq!(start(&recipe, &store.load(), &[]).told(KEY), None);
         let aside = fixture.path("config/project-payers.damaged.json");
         assert_eq!(fs::read_to_string(aside).unwrap(), damaged);
+    }
+}
+
+/// Claude's own API address in `ANTHROPIC_BASE_URL` (with or without a
+/// trailing slash) is never a third-party gateway, regardless of Cargo
+/// features.
+#[test]
+fn claudes_own_address_is_not_a_third_party_gateway() {
+    use cagents::account::claude_settings::CLAUDE_ADDRESS;
+
+    let fixture = Fixture::new();
+    let recipe = fixture.recipe("project", &[]);
+    let store = settled(&fixture);
+    for address in [
+        CLAUDE_ADDRESS.to_owned(),
+        format!("{CLAUDE_ADDRESS}/"),
+        CLAUDE_ADDRESS.to_ascii_uppercase(),
+    ] {
+        fixture.write(PROJECT, &env(&[(ADDRESS, &address)]));
+        let found = Found::in_use(&recipe).unwrap();
+        assert!(found.iter().all(Found::is_nothing), "{address}");
+        let started = start(&recipe, &store.load(), &[]);
+        assert!(started.row.is_none(), "{address}");
+        assert!(started.offers().is_none(), "{address}");
     }
 }

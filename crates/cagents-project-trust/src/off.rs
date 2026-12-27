@@ -8,7 +8,7 @@
 //! because of what can't be told.
 
 use super::*;
-use crate::{
+use cagents::{
     agent_execution::permission::codex_launch,
     chat::{clear_claude_mode_options, permission_mode::spec_mode},
 };
@@ -34,7 +34,7 @@ fn refusal(settings_unread: bool, what: &str, remedy: &str) -> String {
             "This chat didn’t start. The project is off, and {what}. {remedy}, then start the chat again."
         );
     }
-    let settings = crate::instance::settings_path()
+    let settings = cagents::instance::settings_path()
         .map_or_else(|| "its settings file".into(), |path| shown(&path));
     format!(
         "This chat didn’t start. cagents couldn’t read your settings, so it treats the project as off, and {what}. Correct {settings}, then start the chat again."

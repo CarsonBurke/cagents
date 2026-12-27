@@ -1284,7 +1284,7 @@ pub struct AppSettings {
     pub send_problems_back: bool,
     /// Whether a native chat trusts the project it starts in, so its provider
     /// loads what the project brings. On by default. The daemon reads it from
-    /// this file at each start; see [`crate::project_trust`].
+    /// this file at each start; see `cagents_project_trust`.
     #[serde(default = "default_trust_projects_in_chats")]
     pub trust_projects_in_chats: bool,
     /// Whether to trust a project, by the path cagents records it under,

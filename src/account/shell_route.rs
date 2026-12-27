@@ -19,9 +19,7 @@ use super::{
 use crate::{agent::Provider, model::LaunchRecipe};
 
 /// Whether the variable `name` says where requests go.
-pub(crate) fn is_route(name: &str) -> bool {
-    name == ADDRESS || name.starts_with("CLAUDE_CODE_USE_")
-}
+pub(crate) use super::claude_settings::is_route;
 
 /// The variable of an environment that says where Claude's requests go. Claude
 /// prefers a cloud provider to an address.
@@ -215,7 +213,10 @@ mod tests {
         const KEY: &str = r#""ANTHROPIC_AUTH_TOKEN":"fake-token""#;
         const PLAN: &str = r#""CLAUDE_CODE_OAUTH_TOKEN":"fake-token""#;
         const ELSEWHERE: &str = r#""ANTHROPIC_BASE_URL":"https://other.invalid""#;
-        let claude = format!(r#""{ADDRESS}":"{}/""#, super::super::probe::CLAUDE_ADDRESS);
+        let claude = format!(
+            r#""{ADDRESS}":"{}/""#,
+            super::super::claude_settings::CLAUDE_ADDRESS
+        );
         let home = tempfile::tempdir().unwrap();
         let mut recipe = recipe();
         recipe.environment.extend(environment(&[
