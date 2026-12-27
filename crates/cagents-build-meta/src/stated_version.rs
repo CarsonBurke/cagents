@@ -1,12 +1,11 @@
-// The version an executable states, shared by the root package's
-// `build_version` module and `cagents-dictate`, which does not depend on the
-// root package but must state the same version as the rest of the matched set.
-// Each includes this file.
+//! The version an executable states, shared by the root package's
+//! `build_version` module and standalone companion binaries (`cagents-dictate`,
+//! `cagents-browser`) that do not depend on the root package.
 
 /// The metadata the packaging script or build gate supplied, or else the
 /// checkout's. A supplied value that is not valid build metadata gives the
 /// bare product version rather than the checkout's.
-fn resolve(product: &str, supplied: Option<&str>, checkout: Option<&str>) -> String {
+pub fn resolve(product: &str, supplied: Option<&str>, checkout: Option<&str>) -> String {
     let metadata = match supplied.map(str::trim) {
         Some(supplied) if !supplied.is_empty() => Some(supplied),
         _ => checkout.map(str::trim),

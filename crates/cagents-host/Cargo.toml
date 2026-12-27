@@ -37,6 +37,9 @@ bench = false
 name = "codex_continuity_qualification"
 required-features = ["qualification"]
 
+[build-dependencies]
+cagents-build-meta = { path = "../cagents-build-meta" }
+
 [dependencies]
 cagents-conversation-history = { path = "../cagents-conversation-history", features = ["host"] }
 cagents-source-control = { path = "../cagents-source-control", features = ["host"] }

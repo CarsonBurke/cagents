@@ -1,5 +1,7 @@
 // Input-only regressions ported from abd93. The process cases self-exec
 // in private state. Their original-child/whole-family guardian stays external.
+use super::*;
+
 const INPUT_FIXTURE_ROOT: &str = "CAGENTS_BOUNDED_INPUT_FIXTURE_ROOT";
 const INPUT_FIXTURE_TEST: &str = "CAGENTS_BOUNDED_INPUT_FIXTURE_TEST";
 const INPUT_FIXTURE_SCOPE: &str = "CAGENTS_BOUNDED_INPUT_AUTHORITY_PRESENCE";
@@ -17,6 +19,10 @@ impl Drop for InputFixtureChild {
 }
 
 fn isolated_input_case(name: &str) -> bool {
+    isolated_input_case_in("terminal::worker::tests::bounded_input_tests", name)
+}
+
+pub(super) fn isolated_input_case_in(module: &str, name: &str) -> bool {
     if let Some(root) = std::env::var_os(INPUT_FIXTURE_ROOT) {
         assert_eq!(std::env::var(INPUT_FIXTURE_TEST).as_deref(), Ok(name));
         let expected = match std::env::var(INPUT_FIXTURE_SCOPE).as_deref() {
@@ -48,7 +54,7 @@ fn isolated_input_case(name: &str) -> bool {
     }
     let stdout = root.join("test.stdout");
     let stderr = root.join("test.stderr");
-    let selector = format!("terminal::worker::tests::{name}");
+    let selector = format!("{module}::{name}");
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     // Leave delegation inherited and opaque; all other inputs are private.
     for (name, _) in std::env::vars_os() {
@@ -117,7 +123,7 @@ fn input_root_exited(pin: &PinnedProcess) -> std::io::Result<bool> {
         }
     }
 }
-struct InputRootGuard {
+pub(super) struct InputRootGuard {
     pidfd: PinnedProcess,
     armed: bool,
 }
@@ -156,7 +162,7 @@ impl Drop for InputRootGuard {
 }
 // Captured Workers run on the Ghostty-creating test thread. There is no OS
 // Worker JoinHandle. Empty owner admits commands only; native cleanup is explicit.
-fn finish_captured_input_worker(
+pub(super) fn finish_captured_input_worker(
     worker: Worker,
     handle: &TerminalHandle,
     root: &mut InputRootGuard,
@@ -174,7 +180,7 @@ fn finish_captured_input_worker(
     root.settled();
 }
 
-fn observe_worker_marker(worker: &mut Worker, marker: &[u8]) {
+pub(super) fn observe_worker_marker(worker: &mut Worker, marker: &[u8]) {
     let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
     let mut observed = Vec::new();
     loop {
@@ -707,7 +713,7 @@ os.write(1, b'PAIR_DONE')
         );
         let pid = worker.child_identity.as_ref().unwrap().process.pid;
         let stopped = Instant::now() + Duration::from_secs(3);
-        while !super::close_tests::job_is_stopped(pid) {
+        while !super::super::close_tests::job_is_stopped(pid) {
             assert!(Instant::now() < stopped);
             thread::sleep(Duration::from_millis(1));
         }
@@ -1427,7 +1433,7 @@ fn preservation_releases_a_hold_after_all_else_and_a_refusal_keeps_that_release(
     finish_captured_input_worker(worker, &handle, &mut root);
 }
 
-fn input_handoff_worker(script: &str) -> (Worker, TerminalHandle, InputRootGuard) {
+pub(super) fn input_handoff_worker(script: &str) -> (Worker, TerminalHandle, InputRootGuard) {
     let mut recipe = LaunchRecipe {
         program: "/usr/bin/python3".into(),
         arguments: vec!["-u".into(), "-c".into(), script.into()],
@@ -1885,7 +1891,7 @@ while True: time.sleep(1)
     assert_eq!(fs::read(root.join("launches")).unwrap(), b"one");
     assert_eq!(
         retained.close_checked(false),
-        super::super::ipc::TerminalCloseResult::Active
+        super::super::super::ipc::TerminalCloseResult::Active
     );
     let (_, pending, cleanup) = retained.retained_startup_state_for_test();
     assert!(
@@ -1898,7 +1904,7 @@ while True: time.sleep(1)
     );
     assert_eq!(
         retained.close_checked(true),
-        super::super::ipc::TerminalCloseResult::Closed
+        super::super::super::ipc::TerminalCloseResult::Closed
     );
     assert!(retained.is_completed());
     assert!(retained.worker_joined_for_test());
