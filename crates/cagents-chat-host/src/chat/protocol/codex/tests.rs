@@ -4334,6 +4334,7 @@ fn codex_cost_estimate_keeps_active_turn_tariff_through_model_and_fast_changes()
 
 pub(super) fn adapter() -> Codex {
     Codex {
+        stop_causes: Default::default(),
         idle_retirement: IdleRetirement::default(),
         goals: Default::default(),
         named_turn: None,
@@ -4373,6 +4374,7 @@ pub(super) fn adapter() -> Codex {
         cwd: PathBuf::from("/tmp"),
         expected_home: std::fs::canonicalize("/tmp").unwrap(),
         stopped_by_updates: Default::default(),
+        noted_deprecations: Default::default(),
         next_id: 0,
         pending: BTreeMap::new(),
         unknown_kinds: BTreeMap::new(),
@@ -4414,8 +4416,7 @@ pub(super) fn adapter() -> Codex {
         turn_boundary: NamedTurnBoundary::default(),
         notification_revision: 0,
         activity: ParentActivity::default(),
-        compaction_starting: false,
-        compaction_item: None,
+        compaction: CompactionGate::default(),
         tracked_compaction: None,
         compaction_attribution_lost: false,
         lifecycle_revision: 0,
@@ -4433,8 +4434,7 @@ pub(super) fn adapter() -> Codex {
         ready: true,
         attached: true,
         direct_input: true,
-        courier_steer: None,
-        courier_refused_turn: None,
+        courier: Default::default(),
         interrupted_turn: None,
         closing: false,
         cursor: None,
@@ -4453,7 +4453,7 @@ pub(super) fn adapter() -> Codex {
         skills_stale: false,
         skill_paths: Vec::new(),
         materialized: true,
-        execution: None,
+        execution: RunSlot::default(),
         children: BTreeMap::new(),
         deleted_children: VecDeque::new(),
         unconfirmed_child_deletions: VecDeque::new(),
@@ -5279,11 +5279,6 @@ fn provider_warnings_are_readable_advisory_timeline_items() {
             json!({"summary":"Config warning", "details":"Fix this setting", "path":"/config.toml"}),
             "Config warning\n\nFix this setting\n\n/config.toml",
         ),
-        (
-            "deprecationNotice",
-            json!({"summary":"Deprecated", "details":"Use the new option"}),
-            "Deprecated\n\nUse the new option",
-        ),
     ] {
         let step = adapter()
             .receive(json!({"method":method,"params":params}))
@@ -5294,6 +5289,84 @@ fn provider_warnings_are_readable_advisory_timeline_items() {
             step.events
         );
     }
+}
+
+/// What Codex 0.177 says at every thread it starts or resumes where the
+/// person's `config.toml` still sets `[features].multi_agent`, and again for
+/// each subagent thread it starts in the same server.
+const MULTI_AGENT_DEPRECATION: &[u8] = br#"{"jsonrpc":"2.0","method":"deprecationNotice","params":{"summary":"`[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` is enabled.","details":null}}"#;
+
+#[test]
+fn a_deprecated_setting_is_not_said_in_the_conversation() {
+    let mut codex = adapter();
+    for _ in 0..2 {
+        let step = codex
+            .receive(serde_json::from_slice(MULTI_AGENT_DEPRECATION).unwrap())
+            .unwrap();
+        assert!(step.events.is_empty(), "{:?}", step.events);
+        assert!(step.writes.is_empty());
+    }
+    assert_eq!(codex.noted_deprecations.len(), 1);
+}
+
+/// What Codex 0.177 says where the person's `config.toml` still sets a
+/// feature it has removed.
+const IGNORED_SETTING_DEPRECATION: &[u8] = br#"{"jsonrpc":"2.0","method":"deprecationNotice","params":{"summary":"`[features].shell_zsh_fork` is deprecated and ignored.","details":"The patched zsh backend has been removed. Shell commands now use the standard shell executor. Remove `shell_zsh_fork` from [features] in config.toml or profile configuration files."}}"#;
+
+#[test]
+fn a_setting_codex_now_ignores_is_said_once() {
+    let mut codex = adapter();
+    let ids: Vec<_> = (0..2)
+        .map(|_| {
+            let step = codex
+                .receive(serde_json::from_slice(IGNORED_SETTING_DEPRECATION).unwrap())
+                .unwrap();
+            let [Event::Item(Item { id, role: Role::System, content: ItemContent::Text { text, .. }, .. })] =
+                step.events.as_slice()
+            else {
+                panic!("{:?}", step.events)
+            };
+            assert!(
+                text.starts_with("`[features].shell_zsh_fork` is deprecated and ignored.\n\nThe patched zsh backend"),
+                "{text}"
+            );
+            id.clone()
+        })
+        .collect();
+    // Codex says it again at the next thread, which takes the first's place.
+    assert_eq!(ids[0], ids[1]);
+    assert!(codex.noted_deprecations.is_empty());
+}
+
+#[test]
+fn a_settings_warning_codex_repeats_is_shown_once() {
+    let frame: &[u8] = br#"{"jsonrpc":"2.0","method":"configWarning","params":{"summary":"Ignored unknown value for model_reasoning_effort","details":"Expected one of: low, medium, high","path":"/home/person/.codex/config.toml","range":null}}"#;
+    let mut codex = adapter();
+    let ids: Vec<_> = (0..2)
+        .map(|_| {
+            let step = codex.receive(serde_json::from_slice(frame).unwrap()).unwrap();
+            let [Event::Item(Item { id, role: Role::System, content: ItemContent::Text { text, .. }, .. })] =
+                step.events.as_slice()
+            else {
+                panic!("{:?}", step.events)
+            };
+            assert_eq!(
+                text,
+                "Ignored unknown value for model_reasoning_effort\n\nExpected one of: low, medium, high\n\n/home/person/.codex/config.toml"
+            );
+            id.clone()
+        })
+        .collect();
+    // The same item again, which the conversation keeps where it first was.
+    assert_eq!(ids[0], ids[1]);
+    let other = codex
+        .receive(json!({"method":"configWarning","params":{"summary":"Another setting"}}))
+        .unwrap();
+    assert!(
+        matches!(other.events.as_slice(), [Event::Item(Item { id, .. })] if *id != ids[0]),
+        "{:?}",
+        other.events
+    );
 }
 
 #[test]
@@ -9488,7 +9561,7 @@ fn accepted_run_waits_for_its_exact_turn_even_when_completion_precedes_ack() {
         .collect::<Vec<_>>();
     assert_eq!(texts, ["Owned answer"]);
     assert!(!adapter.activity.is_busy());
-    assert!(adapter.execution.is_none());
+    assert!(adapter.execution.is_empty());
 }
 
 #[test]
@@ -9643,7 +9716,7 @@ fn managed_completion_publishes_final_content_once_per_step_in_either_ack_order(
         assert_eq!(final_step.events.iter().filter(|event| matches!(event,
             Event::Execution { run: actual, event: crate::agent_execution::ProviderEvent::Finished { outcome: crate::notifications::Kind::Failed } } if *actual == run
         )).count(), 1, "{:?}", final_step.events);
-        assert!(adapter.execution.is_none());
+        assert!(adapter.execution.is_empty());
         assert!(!adapter.activity.is_busy());
     }
 }
@@ -9677,7 +9750,7 @@ fn managed_late_ack_settles_its_run_without_claiming_new_unidentified_work() {
         event,
         Event::TurnFinished { .. } | Event::Status { busy: false, .. }
     )));
-    assert!(adapter.execution.is_none());
+    assert!(adapter.execution.is_empty());
     assert!(adapter.activity.is_busy() && adapter.subagent_waiting);
     assert_eq!(adapter.lifecycle_revision, revision);
     assert!(adapter.turn().is_none() && adapter.turn_boundary.current().is_none());
@@ -14265,6 +14338,64 @@ fn manual_compaction_is_active_only_while_the_provider_item_runs() {
         .receive(json!({"id":request.writes[0]["id"],"result":{}}))
         .unwrap();
     assert!(!adapter.compacting());
+}
+
+#[test]
+fn stale_context_compaction_item_before_turn_start_preserves_pending_request() {
+    let mut adapter = adapter();
+    let request = adapter.tracked_compaction().unwrap();
+    assert!(adapter.compaction_pending());
+    assert!(!adapter.compacting());
+
+    // Server ACKs thread/compact/start before turn/started arrives.
+    adapter
+        .receive(json!({"id": request.writes[0]["id"], "result": {}}))
+        .unwrap();
+    assert!(adapter.compaction_pending());
+    assert!(!adapter.compacting());
+
+    // A stale/replayed contextCompaction item for an inactive turn must not
+    // overwrite the pending request state before turn/started arrives.
+    adapter
+        .receive(json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "thread-exact",
+                "turnId": "stale-turn",
+                "item": {"type": "contextCompaction", "id": "stale-compact"}
+            }
+        }))
+        .unwrap();
+    assert!(
+        adapter.compaction_pending(),
+        "stale item/started must not clear pending compaction before turn/started"
+    );
+    assert!(!adapter.compacting());
+
+    // Once the live compaction turn and its item start, compaction transitions cleanly.
+    adapter
+        .receive(json!({
+            "method": "turn/started",
+            "params": {
+                "threadId": "thread-exact",
+                "turn": {"id": "live-manual", "status": "inProgress", "items": []}
+            }
+        }))
+        .unwrap();
+    assert!(!adapter.compaction_pending());
+    assert!(!adapter.compacting());
+
+    adapter
+        .receive(json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "thread-exact",
+                "turnId": "live-manual",
+                "item": {"type": "contextCompaction", "id": "live-compact"}
+            }
+        }))
+        .unwrap();
+    assert!(adapter.compacting());
 }
 
 #[test]

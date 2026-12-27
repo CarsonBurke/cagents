@@ -43,7 +43,8 @@ mod request_summary;
 pub mod running_commands;
 pub mod schedule;
 pub mod sent;
-pub(crate) mod shell;
+#[doc(hidden)]
+pub mod shell;
 pub mod step_title;
 pub mod subject;
 pub mod tool_title;
@@ -100,8 +101,7 @@ mod session_launch;
 use session_launch::*;
 #[cfg(feature = "host")]
 pub(crate) use session_launch::{
-    ClaudeSandbox, claude_launch_homes, claude_permission_settings_files,
-    claude_settings_default_mode, claude_settings_sandbox,
+    ClaudeSandbox, claude_settings_default_mode, claude_settings_sandbox,
 };
 #[cfg(feature = "host")]
 pub use session_launch::{
@@ -114,6 +114,9 @@ pub use session_launch::{
     antigravity_configured_bypass, claude_configured_default_mode, fresh_draft_session,
     fresh_session,
 };
+#[cfg(feature = "host")]
+#[doc(hidden)]
+pub use session_launch::{claude_launch_homes, claude_permission_settings_files};
 mod work_hold;
 pub use work_hold::{BackgroundStops, Held, HeldSubagent, WorkHold};
 
@@ -165,14 +168,10 @@ pub fn declines(action: &str) -> bool {
 /// Whether `text` is Codex's `/goal` command and leaves no goal to work on:
 /// one that pauses, clears or only shows it.
 pub fn rests_codex_goal(text: &str) -> bool {
-    text.trim().strip_prefix('/').is_some_and(|command| {
-        let (name, rest) = command
-            .split_once(char::is_whitespace)
-            .unwrap_or((command, ""));
-        name.eq_ignore_ascii_case("goal")
-            && ["", "pause", "clear"]
-                .iter()
-                .any(|rests| rest.trim().eq_ignore_ascii_case(rests))
+    goal_arguments(text).is_some_and(|arguments| {
+        ["", "pause", "clear"]
+            .iter()
+            .any(|rests| arguments.eq_ignore_ascii_case(rests))
     })
 }
 
@@ -1744,9 +1743,11 @@ pub enum QueueDelivery {
     /// As a turn of its own, once the running one has ended.
     #[default]
     NextTurn,
-    /// Already sent into the running turn, for the agent to read at its next
-    /// step; it can no longer be taken back, moved or removed. Antigravity
-    /// lists a message it was sent mid-turn this way until it reads it.
+    /// Already handed to the running turn or provider process (for example an
+    /// ACP steered message or an OMP external follow-up), which the agent reads
+    /// at its next step. Presented under the unified `"Queued"` / `"Next step"`
+    /// UI while gating out local edit, remove, reorder, and Send now actions
+    /// that cannot act on an already-handed message.
     WithAgent,
 }
 
@@ -2477,6 +2478,18 @@ pub struct TextCopySources {
     pub children: std::collections::BTreeMap<String, Vec<Option<TextCopySource>>>,
 }
 
+/// Codex's command for the goal it keeps working on.
+pub const GOAL_COMMAND: &str = "goal";
+
+/// What follows `/goal`, when `text` is that command.
+pub fn goal_arguments(text: &str) -> Option<&str> {
+    let rest = text.trim().strip_prefix('/')?;
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let (name, arguments) = rest.split_at(end);
+    name.eq_ignore_ascii_case(GOAL_COMMAND)
+        .then(|| arguments.trim_start())
+}
+
 impl Command {
     /// The pending request this answers, whichever way it does.
     pub fn answered_request(&self) -> Option<&str> {
@@ -2492,8 +2505,7 @@ impl Command {
     /// than only reading its conversation.
     pub fn directs_agent(&self) -> bool {
         match self {
-            Self::ResumeAfterLogin { .. }
-            | Self::Prompt { .. }
+            Self::Prompt { .. }
             | Self::Interrupt
             | Self::StopSubagent { .. }
             | Self::Answer { .. }
@@ -2521,6 +2533,10 @@ impl Command {
             | Self::ReadTextCopy { .. }
             | Self::ListBranches
             | Self::RefreshPermissions => false,
+            // Verifying sign-in recovery repairs the conversation's account
+            // state without sending work or speaking for the person, so held
+            // agent and automation runs keep their owner and can go on.
+            Self::ResumeAfterLogin { .. } => false,
             // A side question reads the conversation without joining it, so
             // asking one takes no agent over from its owner.
             Self::SideQuestion(_) => false,
@@ -2588,6 +2604,20 @@ impl Command {
                 } | Self::Slash { .. }
             )
         )
+    }
+
+    /// Whether `provider` only answers the command: no turn starts, and what
+    /// the conversation does next stays as it was. Codex tells its goal for a
+    /// bare `/goal`, and refuses `/goal edit`. Every other slash command that
+    /// reaches a provider starts a turn there or changes something.
+    pub fn only_asks(&self, provider: Provider) -> bool {
+        let (Self::Slash { command: text } | Self::Prompt { text, .. }) = self else {
+            return false;
+        };
+        provider == Provider::Codex
+            && goal_arguments(text).is_some_and(|arguments| {
+                arguments.is_empty() || arguments.eq_ignore_ascii_case("edit")
+            })
     }
 
     /// Whether the command gives the provider work: a turn, a reply to its
@@ -3417,6 +3447,66 @@ impl DeliveryKind {
 /// "Stopped" just above it nor reads as the agent giving up.
 pub const STOPPED_NOTICE: &str = "You stopped this turn";
 
+/// The summary of that notice where nothing says who stopped the turn: a
+/// provider records any stop as the person's, whoever asked for it, so a stop
+/// cagents has no account of is told as no one's.
+pub const STOPPED_UNATTRIBUTED_NOTICE: &str = "This turn was stopped";
+
+/// The summary of that notice where cagents stopped the turn for its own
+/// ends, such as to close the conversation as it exits.
+pub const STOPPED_BY_CAGENTS_NOTICE: &str = "cagents stopped this turn";
+
+/// What an agent's stop of a turn says after the agent's name. The notice
+/// carries the name as its sender too, so that it reads whole on a client
+/// that doesn't know these words, and is recognized here without parsing it.
+const STOPPED_BY_AGENT: &str = "stopped this turn";
+
+/// Who stopped a turn, as cagents knew when it asked the provider to: a
+/// provider's record of an interruption says nothing of that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopCause {
+    /// The person, in this app or in a shell they opened.
+    Person,
+    /// An agent session, such as the one that started this conversation,
+    /// by the name the person knows it by.
+    Agent { name: String },
+    /// cagents itself, for its own ends.
+    Cagents,
+}
+
+impl StopCause {
+    /// The cause of a stop that `name`, an agent session, asked for. One
+    /// with no name yet is another agent.
+    pub fn agent(name: &str) -> Self {
+        Self::Agent {
+            name: agent_name(name).into(),
+        }
+    }
+
+    /// The marker [`stopped_notice`] makes as this cause tells it.
+    fn notice(&self) -> (String, String) {
+        match self {
+            Self::Person => (String::new(), STOPPED_NOTICE.into()),
+            // One that came without a name, as over the wire, is another
+            // agent's still.
+            Self::Agent { name } => {
+                let name = agent_name(name);
+                (name.into(), format!("{name} {STOPPED_BY_AGENT}"))
+            }
+            Self::Cagents => (String::new(), STOPPED_BY_CAGENTS_NOTICE.into()),
+        }
+    }
+}
+
+/// The name a stop gives the agent `name`.
+fn agent_name(name: &str) -> &str {
+    match name.trim() {
+        "" => "Another agent",
+        name => name,
+    }
+}
+
 /// The summary of that notice where a cagents update stopped the turn.
 pub const STOPPED_BY_UPDATE_NOTICE: &str = "cagents stopped this turn to update";
 
@@ -3519,9 +3609,10 @@ pub fn is_unfinished_compaction(item: &Item) -> bool {
     )
 }
 
-/// Where the person stopped a turn: a quiet marker in the timeline, in place
-/// of the provider's own record of the interruption, which reads as a
-/// message the person never typed or as a failure when nothing failed.
+/// Where a turn was stopped: a quiet marker in the timeline, in place of the
+/// provider's own record of the interruption, which reads as a message the
+/// person never typed or as a failure when nothing failed. It says no one
+/// stopped it until [`attribute_stop`] or [`explain_stop`] says who did.
 pub fn stopped_notice(id: String) -> Item {
     Item {
         id,
@@ -3530,11 +3621,53 @@ pub fn stopped_notice(id: String) -> Item {
             kind: DeliveryKind::Notice,
             from: String::new(),
             sender: String::new(),
-            summary: STOPPED_NOTICE.into(),
+            summary: STOPPED_UNATTRIBUTED_NOTICE.into(),
             body: String::new(),
         },
         started_at: None,
         at: None,
+    }
+}
+
+/// Whether `item` is the marker of a stopped turn that doesn't yet say who
+/// stopped it, which [`attribute_stop`] can tell.
+pub fn is_unattributed_stop(item: &Item) -> bool {
+    matches!(
+        &item.content,
+        ItemContent::Delivery { summary, .. } if summary == STOPPED_UNATTRIBUTED_NOTICE
+    ) && is_stopped_notice(&item.content)
+}
+
+/// Has the marker of a stopped turn that says no one stopped it say that
+/// `cause` did. A marker that already says why the turn stopped, such as
+/// for an update, keeps that. Whether that changed it.
+pub fn attribute_stop(item: &mut Item, cause: &StopCause) -> bool {
+    if !is_unattributed_stop(item) {
+        return false;
+    }
+    let ItemContent::Delivery { from, summary, .. } = &mut item.content else {
+        return false;
+    };
+    (*from, *summary) = cause.notice();
+    true
+}
+
+/// Who the marker of a stopped turn says stopped it, where it says one did.
+pub fn stop_cause(content: &ItemContent) -> Option<StopCause> {
+    let ItemContent::Delivery { from, summary, .. } = content else {
+        return None;
+    };
+    if !is_stopped_notice(content) {
+        return None;
+    }
+    // An agent's name first: one may be called anything, "You" too.
+    if !from.is_empty() {
+        return Some(StopCause::Agent { name: from.clone() });
+    }
+    match summary.as_str() {
+        STOPPED_NOTICE => Some(StopCause::Person),
+        STOPPED_BY_CAGENTS_NOTICE => Some(StopCause::Cagents),
+        _ => None,
     }
 }
 
@@ -3853,21 +3986,42 @@ pub fn recognize_internal_prompt(item: &mut Item) -> bool {
 /// Whether `content` is the marker [`stopped_notice`] makes, whoever it says
 /// stopped the turn.
 pub fn is_stopped_notice(content: &ItemContent) -> bool {
-    matches!(
-        content,
-        ItemContent::Delivery { kind: DeliveryKind::Notice, from, sender, summary, body }
-            if matches!(
-                summary.as_str(),
-                STOPPED_NOTICE | STOPPED_BY_UPDATE_NOTICE | CUT_OFF_NOTICE | CUT_SHORT_NOTICE
-            ) && body.is_empty() && from.is_empty() && sender.is_empty()
-    )
+    let ItemContent::Delivery {
+        kind: DeliveryKind::Notice,
+        from,
+        sender,
+        summary,
+        body,
+    } = content
+    else {
+        return false;
+    };
+    if !body.is_empty() || !sender.is_empty() {
+        return false;
+    }
+    if from.is_empty() {
+        return matches!(
+            summary.as_str(),
+            STOPPED_NOTICE
+                | STOPPED_UNATTRIBUTED_NOTICE
+                | STOPPED_BY_CAGENTS_NOTICE
+                | STOPPED_BY_UPDATE_NOTICE
+                | CUT_OFF_NOTICE
+                | CUT_SHORT_NOTICE
+        );
+    }
+    // An agent's stop: its name, then what it did.
+    summary
+        .strip_prefix(from.as_str())
+        .and_then(|rest| rest.strip_prefix(' '))
+        == Some(STOPPED_BY_AGENT)
 }
 
 /// What the marker of a stopped turn says when `next` is what the
 /// conversation was asked after it.
 ///
-/// A provider records only that a turn was interrupted, so its marker reads
-/// as the person's own stop. The prompt with which cagents carries on a turn
+/// A provider records only that a turn was interrupted, so its marker says
+/// no one stopped it. The prompt with which cagents carries on a turn
 /// that an update stopped, or that was cut off, stays in the conversation
 /// right after the marker and tells those stops from theirs.
 pub fn stop_explained_by(next: &Item) -> Option<&'static str> {
@@ -3898,7 +4052,8 @@ pub fn explain_stop(item: &mut Item, notice: &str) -> bool {
         return false;
     }
     match &mut item.content {
-        ItemContent::Delivery { summary, .. } if summary != notice => {
+        ItemContent::Delivery { from, summary, .. } if summary != notice => {
+            from.clear();
             *summary = notice.into();
             true
         }
@@ -4792,8 +4947,7 @@ pub enum FastModeState {
 ///
 /// Every provider reads a skill named in a message, but not every one reads
 /// all of them: a skill it does not load reaches the agent as plain words,
-/// which the agent may or may not act on. The composer says so rather than
-/// dressing such a name up as a skill that will run.
+/// which the agent may or may not act on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SkillReach {
     /// Every skill named anywhere in the message, as Codex reads `$name`.
@@ -5288,7 +5442,13 @@ pub enum OpeningTitle {
     Conversation,
     Image,
     /// The short form of a request; see `workspace_model::request_title`.
-    Prompt(String),
+    Prompt(#[serde(deserialize_with = "short_form")] String),
+}
+
+fn short_form<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let mut title = String::deserialize(deserializer)?;
+    crate::workspace_model::tidy_short_form(&mut title);
+    Ok(title)
 }
 
 impl OpeningTitle {

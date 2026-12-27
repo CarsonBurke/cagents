@@ -154,6 +154,22 @@ impl Starting {
     }
 }
 
+/// Whether a person's new agent asked for now with `spec`'s settings would
+/// start with just those on `account`. One that names no mode takes the
+/// account's own, unless the person set a default since.
+pub(super) fn keeps_mode(spec: &Spec, account: &Account) -> Result<bool, String> {
+    let provider = spec.provider;
+    let Some(mode) = spec.permission_mode.as_deref() else {
+        return Ok(Starting::of(spec, Unnamed::Provider)?.is_none());
+    };
+    let mut recipe = new_agents::policy_recipe(provider, &spec.target.directory);
+    account.bind_home(&mut recipe)?;
+    let offered = new_agents::startable_modes(provider, &[recipe]);
+    Ok(!permission_mode::draft_modes(provider).iter().any(|draft| {
+        permission_mode::spec_mode(provider, draft) == mode && !offered.contains(draft)
+    }))
+}
+
 /// Names Claude Code always takes, for whichever model each means now. Its
 /// list can have one of them only as its default's label.
 const CLAUDE_ALIASES: [&str; 6] = ["opus", "sonnet", "haiku", "fable", "best", "opusplan"];

@@ -345,6 +345,7 @@ impl Cagents {
                 | Message::PaneWidgetFocused(_)
                 | Message::TerminalReviewMode { .. }
                 | Message::FocusAdjacent(_)
+                | Message::WindowOpened { .. }
                 | Message::WindowResized { .. }
         );
         let model_update = observes_workspace_model(&message);
@@ -736,6 +737,10 @@ impl Cagents {
             Message::DeviceStatusesRead { project_id, result } => {
                 self.device_statuses_read(project_id, result)
             }
+            Message::DeviceStatusesSearchSettled => {
+                self.device_statuses_search_settled();
+                Task::none()
+            }
             Message::RepositoryIdentified {
                 project_id,
                 repository,
@@ -1047,9 +1052,14 @@ impl Cagents {
                 };
                 Task::batch([task, self.drain_lsp_intents(card)])
             }
-            Message::Repository(RepositoryAction::Review { card, action }) => {
-                self.handle_pull_request_review(card, action)
-            }
+            Message::Repository(RepositoryAction::BeginReviewLine {
+                card,
+                fence,
+                anchor,
+            }) => self.handle_pull_request_review(
+                card,
+                crate::pull_request_review::Action::begin_line_comment(fence, anchor),
+            ),
             Message::Repository(RepositoryAction::ToggleTabFocus { .. }) => self.toggle_tab_focus(),
             Message::Travel(travel) => self.travel(travel),
             Message::Repository(RepositoryAction::ZoomFont { card, delta }) => {
@@ -2096,9 +2106,10 @@ impl Cagents {
                 let task = Task::batch([claim, task, read, keyboard]);
                 // Both native Scrolled feedback and Resized can measure the
                 // narrower strip first. Reveal its active tab independently
-                // of focus activation and attention acknowledgement.
+                // of focus activation and attention acknowledgement, and close
+                // the narrow overflow popover if the workspace has widened.
                 let tabs = if previous_width != self.workspace.viewport_width() {
-                    self.reveal_active_tab()
+                    Task::batch([self.reveal_active_tab(), self.reconcile_overflow_popup()])
                 } else {
                     Task::none()
                 };
@@ -2317,7 +2328,16 @@ impl Cagents {
                     geometry.observe_queried_fill(fill, asked_at, generation);
                 })
             }
-            Message::WindowResized { window, size } => {
+            msg @ (Message::WindowOpened { .. } | Message::WindowResized { .. }) => {
+                let (window, opened_position, size) = match msg {
+                    Message::WindowOpened {
+                        window,
+                        position,
+                        size,
+                    } => (window, position, size),
+                    Message::WindowResized { window, size } => (window, None, size),
+                    _ => unreachable!(),
+                };
                 // A popup is sized to its menu: taken for the window, it
                 // would lay out everything sized from the window, such as
                 // the workspace switcher, in the popup's few hundred pixels.
@@ -2331,6 +2351,11 @@ impl Cagents {
                 }
                 let kept = self.window_observed(|geometry, ui_scale| {
                     geometry.observe_resize(size, ui_scale);
+                    if let Some(position) = opened_position {
+                        // `window::Event::Opened` reports `outer_position`
+                        // scaled only by the display scale factor, not `ui_scale`.
+                        geometry.observe_position(position, 1.0);
+                    }
                 });
                 let filled = self.query_window_filled();
                 // Full screen hides the traffic lights, and AppKit may move
@@ -2439,14 +2464,7 @@ impl Cagents {
                     Ok(file_manager::Opened::WithApplication | file_manager::Opened::Dismissed) => {}
                     Ok(file_manager::Opened::ShownInFolder(held)) => self
                         .report_file_open(in_dialog, TransientNotice::warning(Raised::Asked, held.notice(&name))),
-                    Err(error) => self.report_file_open(
-                        in_dialog,
-                        TransientNotice::failure(
-                            Raised::Asked,
-                            format!("Couldn't open {name} in its default app."),
-                            error,
-                        ),
-                    ),
+                    Err(why) => self.report_file_open(in_dialog, why.notice(&name)),
                 }
                 Task::none()
             }
@@ -3124,13 +3142,15 @@ impl Cagents {
                 Some(card) => self.toggle_pane_inspector(card),
                 None => Task::none(),
             },
-            Message::TogglePaneInspector(_)
+            Message::ToggleInspectorsFrom(_)
+                | Message::TogglePaneInspector(_)
                 | Message::ClosePaneInspector(_)
                 | Message::LeavePaneInspector(_)
                 if self.modal_is_open() =>
             {
                 Task::none()
             }
+            Message::ToggleInspectorsFrom(card) => self.toggle_inspectors_from(card),
             Message::TogglePaneInspector(card) => self.toggle_pane_inspector(card),
             Message::ClosePaneInspector(card) => self.close_pane_inspector_overlay(card),
             Message::LeavePaneInspector(card) => self.leave_pane_inspector(card),
@@ -3751,12 +3771,13 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                let stashes = if changed {
-                    self.load_stashes(&read)
+                let (stashes, kept) = if changed {
+                    (self.load_stashes(&read), self.find_kept_discards(&read))
                 } else {
-                    Task::none()
+                    (Task::none(), Task::none())
                 };
-                Task::batch([loaded, found, stashes, self.review_read_changes(&read)])
+                let reviewed = self.review_read_changes(&read);
+                Task::batch([loaded, found, stashes, kept, reviewed])
             }
             Message::SecondarySourceControlLoaded {
                 key,
@@ -3776,12 +3797,13 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                let stashes = if changed {
-                    self.load_stashes(&read)
+                let (stashes, kept) = if changed {
+                    (self.load_stashes(&read), self.find_kept_discards(&read))
                 } else {
-                    Task::none()
+                    (Task::none(), Task::none())
                 };
-                Task::batch([loaded, found, stashes, self.review_read_changes(&read)])
+                let reviewed = self.review_read_changes(&read);
+                Task::batch([loaded, found, stashes, kept, reviewed])
             }
             Message::SecondaryDirectoryFilesLoaded {
                 key,
@@ -3857,6 +3879,19 @@ impl Cagents {
                     }
                     // The next read of the worktree asks again.
                     Err(_) => self.lost_discards.entry(key).or_default().extend(lost),
+                }
+                Task::none()
+            }
+            Message::KeptDiscardsRead { key, result } => {
+                match result {
+                    Ok(kept) => self.sidebar_state.offer_kept_discards(&key, kept),
+                    // Asking a device that can't tell again won't help.
+                    Err(error) if crate::repository::predates_request(&error) => {}
+                    // The next change of the worktree asks again.
+                    Err(error) => {
+                        tracing::debug!(%error, "could not list the kept discards");
+                        self.kept_discards_asked.remove(&key);
+                    }
                 }
                 Task::none()
             }
@@ -4138,7 +4173,7 @@ impl Cagents {
             self.check_skipped_projection(oracle_message.as_deref()),
         ]);
         let _postlude_trace = crate::ui_trace::projection("Postlude");
-        projection_stage!("chat_failures", self.reconcile_chat_failure_presentations());
+        projection_stage!("shown_chats", self.reconcile_shown_chats());
         if std::mem::take(&mut self.attention_scope_changed) {
             self.notification_ui.scope_changed();
         }

@@ -34,6 +34,11 @@ pub(super) struct PrivateHostFixture {
 
 impl PrivateHostFixture {
     pub fn new_unstarted(options: Options) -> Self {
+        // On macOS, `$TMPDIR` (`/var/folders/.../T/`) plus the fixture socket
+        // name can exceed Darwin's 104-byte `SUN_LEN`.
+        #[cfg(target_os = "macos")]
+        let parent = Path::new("/tmp").canonicalize().unwrap();
+        #[cfg(not(target_os = "macos"))]
         let parent = std::env::temp_dir().canonicalize().unwrap();
         let root = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))

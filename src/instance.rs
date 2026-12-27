@@ -32,8 +32,6 @@ use std::{
 };
 
 mod daemon_admission;
-#[cfg(feature = "ui")]
-pub mod new_chat;
 mod ui_update_guard;
 #[cfg(all(target_os = "macos", feature = "host"))]
 pub(crate) use ui_update_guard::reserve_standby_legacy_fence;
@@ -97,7 +95,8 @@ const APPLICATION_LOCK_FILE: &str = if IS_DEVELOPMENT {
 } else {
     "cagents-ui.lock"
 };
-const ACTIVATION_SOCKET_FILE: &str = if IS_DEVELOPMENT {
+#[doc(hidden)]
+pub const ACTIVATION_SOCKET_FILE: &str = if IS_DEVELOPMENT {
     "cagents-development-ui.activate"
 } else {
     "cagents-ui.activate"
@@ -531,7 +530,8 @@ fn caused_by<T: std::error::Error + 'static>(error: &(dyn std::error::Error + 's
 
 /// Observe an existing private lock without creating, repairing, or retaining
 /// it. This is a point-in-time status observation, never launch admission.
-pub(crate) fn private_lock_is_held(path: &Path) -> io::Result<bool> {
+#[doc(hidden)]
+pub fn private_lock_is_held(path: &Path) -> io::Result<bool> {
     let named = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -563,7 +563,8 @@ pub(crate) fn private_lock_is_held(path: &Path) -> io::Result<bool> {
     Ok(held)
 }
 
-pub(crate) fn update_fence_path() -> io::Result<PathBuf> {
+#[doc(hidden)]
+pub fn update_fence_path() -> io::Result<PathBuf> {
     Ok(daemon_admission::fence_path_in(&runtime_directory()?))
 }
 
@@ -597,13 +598,25 @@ pub struct WindowLease {
     _state: Option<state_claim::StateClaim>,
     _legacy_fence: OwnedLock,
     _slot: OwnedLock,
+    trial_takeover: bool,
 }
 
 impl WindowLease {
+    /// Whether this lease was admitted for a verified trial window takeover.
+    pub fn is_trial_takeover(&self) -> bool {
+        self.trial_takeover
+    }
+
     /// Take this window's lease, waiting quietly while a starting daemon
     /// holds the launch fence. See [`WindowLease::acquire_waiting`].
     pub fn acquire(new_window: bool, requested: Option<&str>) -> io::Result<Self> {
         Self::acquire_waiting(new_window, requested, &mut |_| {})
+    }
+
+    /// Take this window's lease during a daemon-verified window takeover while
+    /// a trial version is running ahead of `current`.
+    pub fn acquire_for_takeover(slot: &str) -> io::Result<Self> {
+        Self::acquire_waiting_with(false, Some(slot), &mut |_| {}, true)
     }
 
     /// Take this window's lease. While a starting daemon holds the launch
@@ -616,8 +629,21 @@ impl WindowLease {
         requested: Option<&str>,
         waiting: &mut dyn FnMut(Duration),
     ) -> io::Result<Self> {
+        Self::acquire_waiting_with(new_window, requested, waiting, false)
+    }
+
+    fn acquire_waiting_with(
+        new_window: bool,
+        requested: Option<&str>,
+        waiting: &mut dyn FnMut(Duration),
+        takeover: bool,
+    ) -> io::Result<Self> {
         #[cfg(target_os = "macos")]
-        let publication = crate::install_guard::admit_darwin_state_access()?;
+        let publication = if takeover {
+            crate::install_guard::admit_darwin_trial_state_access()?
+        } else {
+            crate::install_guard::admit_darwin_state_access()?
+        };
         #[cfg(target_os = "macos")]
         let require_state = publication.is_some();
         #[cfg(not(target_os = "macos"))]
@@ -643,7 +669,7 @@ impl WindowLease {
             }
         };
         let runtime = runtime_directory()?;
-        let (lease, slot) = Self::acquire_waiting_in(
+        let (mut lease, slot) = Self::acquire_waiting_in(
             &runtime,
             claims.as_deref(),
             require_state,
@@ -652,6 +678,7 @@ impl WindowLease {
             daemon_admission::admission_wait_timeout(),
             waiting,
         )?;
+        lease.trial_takeover = takeover;
         if let Some(device) = crate::device::selected() {
             let mut identity = owned_lock(
                 &runtime.join(device_identity_file_name(&slot)),
@@ -719,7 +746,7 @@ impl WindowLease {
         }
         mark_lease_capable_process()?;
         let legacy = share_application_lock(runtime)?;
-        if !IS_DEVELOPMENT && legacy_ui_process_running(Path::new("/proc"))? {
+        if !IS_DEVELOPMENT && legacy_ui_process_running(Path::new("/proc"), PEER_NAMING_PATIENCE)? {
             return Err(io::Error::other(ApplicationLeaseError::AlreadyRunning));
         }
         if let Some(slot) = requested {
@@ -781,6 +808,7 @@ impl WindowLease {
                             _state: state,
                             _legacy_fence: legacy,
                             _slot: lock,
+                            trial_takeover: false,
                         },
                         slot,
                     ));
@@ -1426,7 +1454,8 @@ fn editor_ready_path(runtime: &Path, pid: u32) -> PathBuf {
 
 /// A shared launch fence for operations that must exclude an update or daemon
 /// admission and report contention immediately.
-pub(crate) fn try_shared_launch_fence() -> io::Result<OwnedLock> {
+#[doc(hidden)]
+pub fn try_shared_launch_fence() -> io::Result<OwnedLock> {
     daemon_admission::shared_launch_fence(&runtime_directory()?, Duration::ZERO, &mut |_| {})
 }
 
@@ -1629,10 +1658,11 @@ pub(crate) fn window_protection_ready() -> io::Result<OwnedLock> {
 }
 
 /// Blocks new windows while automatic cleanup authenticates existing owners.
-/// Windows launched meanwhile wait for it rather than report an update.
+/// Windows launched meanwhile wait for it rather than report an update, and
+/// this daemon goes on accepting work.
 #[cfg(feature = "host")]
-pub(crate) fn worktree_mutation_launch_fence() -> io::Result<AdmissionFence> {
-    AdmissionFence::acquire()
+pub(crate) fn worktree_mutation_launch_fence() -> io::Result<daemon_admission::WorktreeFence> {
+    daemon_admission::WorktreeFence::acquire()
 }
 
 pub struct VerifiedWindow {
@@ -1824,6 +1854,11 @@ const UNLEASED_OWNER_POLL: Duration = Duration::from_millis(25);
 /// How long a launcher waits for a peer's lock probe to finish.
 pub(crate) const PEER_PROBE_ALLOWANCE: Duration = Duration::from_millis(250);
 pub(crate) const PEER_PROBE_POLL: Duration = Duration::from_millis(5);
+/// How long a starting window gives another process to say that it isn't a
+/// legacy UI. One started at the same moment names itself first thing in
+/// `main`, which can take a while on a busy computer. The window shares the
+/// application lock meanwhile, so this stays below [`UNLEASED_OWNER_PATIENCE`].
+const PEER_NAMING_PATIENCE: Duration = Duration::from_secs(1);
 const OLDER_WINDOW_RUNNING: &str = "an older cagents window is running; close it and try again";
 
 fn verified_windows_in(runtime: &Path, proc_root: &Path) -> io::Result<Vec<VerifiedWindow>> {
@@ -2252,7 +2287,7 @@ impl ApplicationLease {
             .map_err(ApplicationLeaseError::Io)?
             .ok_or(ApplicationLeaseError::MissingRuntimeDirectory)?;
         let lease = Self::acquire_in(&runtime_directory)?;
-        if !IS_DEVELOPMENT && legacy_ui_process_running(Path::new("/proc"))? {
+        if !IS_DEVELOPMENT && legacy_ui_process_running(Path::new("/proc"), PEER_NAMING_PATIENCE)? {
             return Err(ApplicationLeaseError::AlreadyRunning);
         }
         Ok(lease)
@@ -3313,12 +3348,16 @@ fn peer_ui_predates_lease(peer_directory: &Path) -> bool {
 
 /// No macOS release predates the session-store lease.
 #[cfg(target_os = "macos")]
-fn legacy_ui_process_running(_proc_root: &Path) -> io::Result<bool> {
+fn legacy_ui_process_running(_proc_root: &Path, _patience: Duration) -> io::Result<bool> {
     Ok(false)
 }
 
+/// Whether a UI that predates the session-store lease runs. A current one also
+/// carries the old name until it reaches `main`, so a process with that name
+/// is looked at again for `patience` before it counts.
 #[cfg(target_os = "linux")]
-fn legacy_ui_process_running(proc_root: &Path) -> io::Result<bool> {
+fn legacy_ui_process_running(proc_root: &Path, patience: Duration) -> io::Result<bool> {
+    let mut suspects = Vec::new();
     for entry in fs::read_dir(proc_root)? {
         let Ok(entry) = entry else {
             continue;
@@ -3339,49 +3378,72 @@ fn legacy_ui_process_running(proc_root: &Path) -> io::Result<bool> {
         if metadata.uid() != current_uid() {
             continue;
         }
-        let Ok(name) = fs::read_to_string(entry.path().join("comm")) else {
-            continue;
-        };
-        if name.trim_end() == LEGACY_PROCESS_NAME {
-            let stat = match fs::read_to_string(entry.path().join("stat")) {
-                Ok(stat) => stat,
-                Err(error) if process_exited(&error) => continue,
-                Err(error) => return Err(error),
-            };
-            let fields = stat
-                .rsplit_once(')')
-                .map(|(_, fields)| fields.split_whitespace().collect::<Vec<_>>())
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid legacy UI process state",
-                    )
-                })?;
-            let state = fields.first().copied().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "missing legacy UI process state",
-                )
-            })?;
-            // An exited single-thread UI has released its descriptors and
-            // cannot write the store, even if its parent never collects it.
-            // A zombie leader may still have live worker threads.
-            if matches!(state, "Z" | "X") && fields.get(17) == Some(&"1") {
-                continue;
-            }
-            // Every helper mode postdates the lease, so one still carrying the
-            // old name is a lease-aware build's helper. A launcher started
-            // before an update can open the progress window from a build that
-            // does not rename its helpers; refusing on it would block the
-            // update's own windows.
-            match runs_helper_mode(&entry.path()) {
-                Ok(true) => continue,
-                Err(error) if process_exited(&error) => continue,
-                Ok(false) | Err(_) => return Ok(true),
-            }
+        let process = entry.path();
+        if looks_like_legacy_ui(&process)? {
+            suspects.push(process);
         }
     }
+    let started = Instant::now();
+    while let Some(process) = suspects.last() {
+        if !looks_like_legacy_ui(process)? {
+            suspects.pop();
+            continue;
+        }
+        let remaining = patience.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Ok(true);
+        }
+        std::thread::sleep(PEER_PROBE_POLL.min(remaining));
+    }
     Ok(false)
+}
+
+/// Whether the process at this `/proc` entry has a legacy UI's name, runs none
+/// of the helper modes, and is still alive.
+#[cfg(target_os = "linux")]
+fn looks_like_legacy_ui(process: &Path) -> io::Result<bool> {
+    let Ok(name) = fs::read_to_string(process.join("comm")) else {
+        return Ok(false);
+    };
+    if name.trim_end() != LEGACY_PROCESS_NAME {
+        return Ok(false);
+    }
+    let stat = match fs::read_to_string(process.join("stat")) {
+        Ok(stat) => stat,
+        Err(error) if process_exited(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let fields = stat
+        .rsplit_once(')')
+        .map(|(_, fields)| fields.split_whitespace().collect::<Vec<_>>())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid legacy UI process state",
+            )
+        })?;
+    let state = fields.first().copied().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing legacy UI process state",
+        )
+    })?;
+    // An exited single-thread UI has released its descriptors and
+    // cannot write the store, even if its parent never collects it.
+    // A zombie leader may still have live worker threads.
+    if matches!(state, "Z" | "X") && fields.get(17) == Some(&"1") {
+        return Ok(false);
+    }
+    // Every helper mode postdates the lease, so one still carrying the
+    // old name is a lease-aware build's helper. A launcher started
+    // before an update can open the progress window from a build that
+    // does not rename its helpers; refusing on it would block the
+    // update's own windows.
+    match runs_helper_mode(process) {
+        Ok(true) => Ok(false),
+        Err(error) if process_exited(&error) => Ok(false),
+        Ok(false) | Err(_) => Ok(true),
+    }
 }
 
 /// A process that ended after its name was read: opening one of its `/proc`

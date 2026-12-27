@@ -24,6 +24,7 @@ pub(in crate::host) use retained_automation::{HandedOver, isolated_retained};
 mod sandbox_approval;
 mod saved_run;
 mod transcript;
+mod waiting_account;
 mod waiting_automation;
 mod working_directory;
 
@@ -1734,7 +1735,9 @@ done
         .unwrap()
         .id();
     let handle = host.lock().unwrap().chats[&session_id].handle();
-    assert!(String::from(handle.interrupt_run(RunId::new()).unwrap_err()).contains("active turn"));
+    assert!(
+        String::from(handle.interrupt_run(RunId::new(), None).unwrap_err()).contains("active turn")
+    );
     assert!(!path.parent().unwrap().join("interrupts").exists());
     cancel_agent_run(&host, &active).unwrap();
     let finished = settled(&host, active.id);
@@ -2404,7 +2407,7 @@ fn delegating_run(host: &SharedHost, spec: Spec) -> Accepted {
                 timezone: "UTC".into(),
             }),
             builtin: None,
-            visibility: Some(crate::automations::Visibility::Headless),
+            visibility: None,
             session_mode: crate::automations::SessionMode::Fresh,
             reuse_minutes: None,
             account_chosen: false,
@@ -2574,7 +2577,7 @@ fn a_reused_agent_idle_past_its_reuse_time_stops_and_the_next_run_starts_anew() 
                 timezone: "UTC".into(),
             }),
             builtin: None,
-            visibility: Some(crate::automations::Visibility::Headless),
+            visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: Some(1),
             account_chosen: false,
@@ -3470,6 +3473,18 @@ fn an_owning_sessions_follow_up_arrives_as_its_message() {
     )
     .unwrap();
     assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    // Asked again, as a caller that lost the answer asks, it finds its agent.
+    let again = submit(
+        &host,
+        &authority,
+        Submit {
+            prompt: "Measure the gate".into(),
+            idempotency_key: "child".into(),
+            ..request.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!((again.run.id, again.created), (child.run.id, false));
     let follow_up = |authority: &Authority, agent, prompt: &str, key: &str| {
         let accepted = submit(
             &host,
@@ -3520,9 +3535,13 @@ fn an_owning_sessions_follow_up_arrives_as_its_message() {
     let sent: Vec<_> = sent.lines().collect();
     assert_eq!(sent.len(), 5, "{sent:?}");
     let parent_short = short(parent_session);
+    // The task the session started the agent with is its message too.
     assert!(
-        sent[1].contains("\"Measure the gate\"") && !sent[1].contains("[cagents "),
-        "the task is the agent's own: {}",
+        sent[1].contains(&format!("[cagents message from session {parent_short}"))
+            && sent[1].contains(
+                "; it started you as its agent]\\nMeasure the gate\\n[Your final answer this turn is the result they read]"
+            ),
+        "{}",
         sent[1]
     );
     // Named by the session's title where it has one, after its ID.
@@ -3563,26 +3582,24 @@ fn an_owning_sessions_follow_up_arrives_as_its_message() {
         .filter(|item| item.role == chat::Role::User)
         .map(|item| item.content.clone())
         .collect();
-    assert!(
-        matches!(&prompts[0], chat::ItemContent::Text { text, .. } if text == "Measure the gate"),
-        "{prompts:?}"
-    );
-    let chat::ItemContent::Delivery {
-        kind: chat::DeliveryKind::Message,
-        from,
-        sender,
-        summary,
-        body,
-    } = &prompts[1]
-    else {
-        panic!("the follow-up is the owner's message: {prompts:?}");
-    };
-    // The exact session that sent it.
-    assert_eq!(*sender, parent_short, "{from:?}");
-    assert_eq!(
-        (summary.as_str(), body.as_str()),
-        ("", "Build on the review")
-    );
+    for (prompt, said) in [
+        (&prompts[0], "Measure the gate"),
+        (&prompts[1], "Build on the review"),
+    ] {
+        let chat::ItemContent::Delivery {
+            kind: chat::DeliveryKind::Message,
+            from,
+            sender,
+            summary,
+            body,
+        } = prompt
+        else {
+            panic!("the task and the follow-up are the owner's messages: {prompts:?}");
+        };
+        // The exact session that sent it.
+        assert_eq!(*sender, parent_short, "{from:?}");
+        assert_eq!((summary.as_str(), body.as_str()), ("", said));
+    }
     assert!(
         matches!(&prompts[2], chat::ItemContent::Text { text, .. } if text == "Typed at the console"),
         "{prompts:?}"
@@ -3590,8 +3607,8 @@ fn an_owning_sessions_follow_up_arrives_as_its_message() {
 }
 
 /// A linked computer's session has none here, yet a prompt it gives an agent
-/// it started is its message, from its computer, and never the person's. Its
-/// first task stays the prompt as written, as a session's here does.
+/// it started is its message, from its computer, and never the person's: its
+/// first task as much as what it sends later.
 #[test]
 fn a_linked_sessions_follow_up_names_its_computer() {
     use crate::{
@@ -3651,11 +3668,22 @@ fn a_linked_sessions_follow_up_names_its_computer() {
         Submit {
             prompt: "Measure the gate".into(),
             idempotency_key: "linked".into(),
-            ..request
+            ..request.clone()
         },
     )
     .unwrap();
     assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let again = submit(
+        &host,
+        &remote,
+        Submit {
+            prompt: "Measure the gate".into(),
+            idempotency_key: "linked".into(),
+            ..request.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!((again.run.id, again.created), (child.run.id, false));
     let follow_up = |prompt: &str, key: &str| Submit {
         name: None,
         destination: Destination::Existing(child.agent.id),
@@ -3704,7 +3732,13 @@ fn a_linked_sessions_follow_up_names_its_computer() {
     let sent: Vec<_> = sent.lines().collect();
     assert_eq!(sent.len(), 5, "{sent:?}");
     let id = short(linked.0);
-    assert!(!sent[1].contains("[cagents "), "{}", sent[1]);
+    assert!(
+        sent[1].contains(&format!(
+            "[cagents message from session {id}; sent from laptop; it started you as its agent]\\nMeasure the gate\\n"
+        )),
+        "{}",
+        sent[1]
+    );
     assert!(
         sent[2].contains(&format!(
             "[cagents message from session {id}; sent from laptop; it started you as its agent]\\nBuild on it\\n"
@@ -3749,7 +3783,7 @@ fn a_linked_sessions_follow_up_names_its_computer() {
     assert_eq!(
         shown,
         [
-            ("", "Measure the gate"),
+            (laptop.as_str(), "Measure the gate"),
             (laptop.as_str(), "Build on it"),
             ("", "Typed at the console"),
             (unknown.as_str(), "Waited"),
@@ -3960,31 +3994,24 @@ fn a_linked_sessions_prompt_is_never_left_bare() {
 }
 
 /// Only an agent session's own follow-up is kept as its message: the
-/// person's has no session, and a sign-in retry repeats the agent's first
-/// task, whoever asked for it.
+/// person's has no session.
 #[test]
 fn only_a_sessions_own_follow_up_is_kept_as_its_message() {
     use crate::agent_execution::{OWNER_RUN_KEY, owner_run_session};
     let session = TerminalId::new();
-    let owned = follow_up_key(Some(session), false, "follow-up".into());
+    let owned = follow_up_key(Some(session), "follow-up".into());
     assert!(owned.starts_with(OWNER_RUN_KEY), "{owned}");
     assert_eq!(owner_run_session(&owned), Some(session));
     // The same request maps to the same key, so a retry finds its run.
-    assert_eq!(
-        owned,
-        follow_up_key(Some(session), false, "follow-up".into())
-    );
-    assert_eq!(follow_up_key(None, false, "typed".into()), "typed");
-    let retry = format!("resume-sign-in:{}", RunId::new());
-    assert_eq!(follow_up_key(Some(session), true, retry.clone()), retry);
-    assert_eq!(owner_run_session(&retry), None);
+    assert_eq!(owned, follow_up_key(Some(session), "follow-up".into()));
+    assert_eq!(follow_up_key(None, "typed".into()), "typed");
     // A key too long to keep beside the session is kept by its digest.
     let long = "k".repeat(256);
-    let kept = follow_up_key(Some(session), false, long.clone());
+    let kept = follow_up_key(Some(session), long.clone());
     assert!(kept.len() <= 256, "{}", kept.len());
     assert_eq!(owner_run_session(&kept), Some(session));
-    assert_eq!(kept, follow_up_key(Some(session), false, long));
-    assert_ne!(kept, follow_up_key(Some(session), false, "k".repeat(255)));
+    assert_eq!(kept, follow_up_key(Some(session), long));
+    assert_ne!(kept, follow_up_key(Some(session), "k".repeat(255)));
 }
 
 #[test]
@@ -4359,7 +4386,8 @@ fn failed_shutdown_stop_keeps_process_authority_until_the_stop_can_be_saved() {
     );
 }
 
-fn fixture_with_codex_listener() -> (tempfile::TempDir, SharedHost, Submit, std::path::PathBuf) {
+pub(in crate::host) fn fixture_with_codex_listener()
+-> (tempfile::TempDir, SharedHost, Submit, std::path::PathBuf) {
     // Keep the Unix address short even when fixture data lives under a long TMPDIR.
     let socket_root = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -12039,10 +12067,9 @@ fn a_message_reaches_an_agent_at_work_in_its_running_turn() {
     let root = path.parent().unwrap();
     let first = agent_taking_messages(&host, request, root);
     let agent = first.agent.id;
-    let courier = mailbox::Courier::start(&host).unwrap();
-    // The turn's start wakes the courier too, which could take the message
-    // before its sender does.
-    courier.wake_and_wait_for_scan();
+    // The sender hands it over by itself: a courier at work could take it
+    // first, on any wake, and the sender would then hear nothing of the turn.
+    mailbox::Courier::paused_for_test(&host).unwrap();
 
     let handed = deliver(&host, agent.to_string(), "Look at the other file");
     assert_eq!(handed.agent, None, "no run of its own: {handed:?}");
@@ -12066,6 +12093,7 @@ fn a_message_reaches_an_agent_at_work_in_its_running_turn() {
     let ended = settled(&host, first.run.id);
     assert_eq!(ended.state, State::Succeeded, "{ended:?}");
     assert_eq!(ended.result.text, "SERVICE_RESULT_1");
+    let courier = mailbox::Courier::start(&host).unwrap();
     courier.wake_and_wait_for_scan();
     assert_eq!(latest_run(&host, agent), first.run.id);
     assert_eq!(steered(root).len(), 2);
@@ -12206,8 +12234,8 @@ fn a_message_the_turn_ended_before_leaves_the_run_its_own_answer() {
         "the run never entered Running",
     );
     handle.command(chat::Command::LoadLater).unwrap();
-    let courier = mailbox::Courier::start(&host).unwrap();
-    courier.wake_and_wait_for_scan();
+    // As above, only the sender hands it over.
+    mailbox::Courier::paused_for_test(&host).unwrap();
     let handed = deliver(&host, agent.to_string(), "After all, stop");
     assert_eq!(handed.agent, None, "{handed:?}");
     assert_eq!(handed.delivery.taken, Some(Taken::NextStep), "{handed:?}");
@@ -12217,6 +12245,7 @@ fn a_message_the_turn_ended_before_leaves_the_run_its_own_answer() {
     assert_eq!(ended.result.text, "SERVICE_RESULT_1");
     eventually(|| prompts(root) == 2, "Claude never went on with it");
     eventually(|| handle.is_idle(), "that turn never ended");
+    let courier = mailbox::Courier::start(&host).unwrap();
     courier.wake_and_wait_for_scan();
     let id = handed.delivery.sent.message.id;
     assert_eq!(message_state(&host, id), Delivery::Delivered);
@@ -13785,6 +13814,7 @@ fn a_late_follow_up_interrupt_leaves_the_already_dispatched_prompt_running() {
         next.run.id,
         Some(first.run.id),
         target.unwrap(),
+        Some(chat::StopCause::Person),
     )
     .unwrap();
 
@@ -17561,4 +17591,131 @@ fn a_message_to_a_pausing_chat_is_answered_before_the_next_daemon() {
     );
     work.finish(false);
     releaser.join().unwrap();
+}
+
+/// Claude Code's read-only mode, in which an agent answers permission prompts,
+/// is the launch that confines it: whatever the recipe named before, the last
+/// mode is `dontAsk`, only the tools that read exist, and neither MCP servers
+/// nor a project's settings come with it.
+#[test]
+fn a_claude_agent_that_only_reads_is_launched_confined() {
+    use crate::agent::{
+        Provider,
+        claude::{READ_ONLY, READ_ONLY_OPTIONS, READ_ONLY_TOOLS},
+    };
+    use crate::agent_execution::{Spec, Surface, Target};
+    let spec = Spec {
+        provider: Provider::Claude,
+        account: None,
+        target: Target {
+            repository: "/work".into(),
+            directory: "/work".into(),
+            placement: None,
+        },
+        surface: Surface::Chat,
+        model: Some("haiku".into()),
+        permission_mode: Some(READ_ONLY.into()),
+        reasoning_effort: Some("low".into()),
+    };
+    let options = launch_options(&spec);
+    let mut expected = vec!["--model".to_owned(), "haiku".into()];
+    expected.extend(READ_ONLY_OPTIONS.map(str::to_owned));
+    expected.extend(["--effort".into(), "low".into()]);
+    assert_eq!(options, expected);
+    // A fresh recipe can already name the person's default mode.
+    let mut arguments = vec!["--permission-mode".to_owned(), "bypassPermissions".into()];
+    arguments.extend(options);
+    let option = |flag| crate::chat::fresh::claude_option(&arguments, flag);
+    assert_eq!(option("--permission-mode"), Some("dontAsk"));
+    assert_eq!(option("--setting-sources"), Some("user"));
+    let tools = arguments.iter().position(|argument| argument == "--tools");
+    assert_eq!(
+        tools.map(|at| arguments[at + 1].as_str()),
+        Some(READ_ONLY_TOOLS)
+    );
+    assert!(
+        arguments
+            .windows(2)
+            .any(|pair| pair == ["--disallowedTools", "mcp__*"])
+    );
+    for switch in ["--strict-mcp-config", "--no-chrome"] {
+        assert!(
+            arguments.iter().any(|argument| argument == switch),
+            "{switch}"
+        );
+    }
+    // `dontAsk` alone is no such mode.
+    let mut asks = spec.clone();
+    asks.permission_mode = Some("dontAsk".into());
+    assert!(
+        !launch_options(&asks)
+            .iter()
+            .any(|argument| argument == "--tools")
+    );
+}
+
+/// A stop says who asked for it: the person, the agent by its tab's name,
+/// a linked computer's agent, or cagents for an automation's own ends.
+#[test]
+fn a_stop_names_who_asked_for_it() {
+    use chat::StopCause;
+    let session = TerminalId::new();
+    let lead = Origin::Child {
+        parent: Lineage(session),
+    };
+    let named = |id: TerminalId| (id == session).then(|| "lead".to_owned());
+    let unnamed = |_: TerminalId| None;
+    let computer = |_: Lineage| "laptop".to_owned();
+    let unreached = |_: Lineage| -> String { panic!("not a linked computer's") };
+
+    // The person, wherever they ask from, agents' shells included.
+    assert_eq!(
+        stop_cause(&lead, true, false, Some(session), named, unreached),
+        StopCause::Person
+    );
+    assert_eq!(
+        stop_cause(&Origin::User, false, false, None, unnamed, unreached),
+        StopCause::Person
+    );
+    assert_eq!(
+        stop_cause(&Origin::Browser, false, false, None, unnamed, unreached),
+        StopCause::Person
+    );
+    // An agent session by the name its tab has, and one with none yet.
+    assert_eq!(
+        stop_cause(&lead, false, false, Some(session), named, unreached),
+        StopCause::agent("lead")
+    );
+    assert_eq!(
+        stop_cause(
+            &lead,
+            false,
+            false,
+            Some(TerminalId::new()),
+            named,
+            unreached
+        ),
+        StopCause::agent("Another agent")
+    );
+    assert_eq!(
+        stop_cause(&lead, false, false, None, unnamed, unreached),
+        StopCause::agent("Another agent")
+    );
+    // A linked computer's agent, by the computer.
+    assert_eq!(
+        stop_cause(&lead, false, true, None, unnamed, computer),
+        StopCause::agent("An agent on laptop")
+    );
+    // An automation is cagents, unless it asks from an agent's session.
+    let automation = Origin::Automation {
+        id: uuid::Uuid::new_v4(),
+    };
+    assert_eq!(
+        stop_cause(&automation, false, false, None, unnamed, unreached),
+        StopCause::Cagents
+    );
+    assert_eq!(
+        stop_cause(&automation, false, false, Some(session), named, unreached),
+        StopCause::agent("lead")
+    );
 }

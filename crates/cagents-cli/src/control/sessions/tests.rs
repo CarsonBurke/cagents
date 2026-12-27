@@ -1540,8 +1540,9 @@ fn only_accounts_that_need_attention_are_tabled() {
     );
     assert_eq!(listed(with(UsageStatus::Ok, true), true), (true, false));
 
-    // A special allowance running out does not put an account in the table;
-    // a main week running low or a shorter limit next to its end does.
+    // Neither a special allowance running out nor a shorter 5-hour limit next
+    // to its end puts an account with a healthy main week in the table; only
+    // the main week running low (or needing sign-in) does.
     let mut agy_special_only = SessionAccount {
         id: "agy/system".parse().unwrap(),
         label: Some("Antigravity".into()),
@@ -1593,11 +1594,17 @@ fn only_accounts_that_need_attention_are_tabled() {
     };
     assert_eq!(listed(agy_special_only.clone(), false), (false, true));
 
-    // Once the shorter 5-hour limit passes critical, the account is tabled
-    // and still leads with the main week plus the 5-hour warning.
+    // A critical shorter 5-hour limit still does not move a healthy-week
+    // account into the pressing accounts table.
     agy_special_only.remaining[1].window.used = 0.94;
     agy_special_only.remaining[1].remaining_fraction = 0.06;
-    assert_eq!(listed(agy_special_only.clone(), false), (true, false));
+    assert_eq!(listed(agy_special_only.clone(), false), (false, true));
+
+    // Once the main week itself runs low, the account is tabled.
+    let mut low_week = agy_special_only.clone();
+    low_week.remaining[0].window.used = 0.85;
+    low_week.remaining[0].remaining_fraction = 0.15;
+    assert_eq!(listed(low_week, false), (true, false));
 
     // Account phrases lead with the Gemini week for Gemini chats and switch
     // to the third-party pool's week for a chat on a Claude model.

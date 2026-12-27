@@ -54,7 +54,6 @@ mod reset_contract_tests;
 mod reset_transport;
 pub mod shell_key;
 pub use reset_consume::consume;
-pub(super) use reset_transport::BASE as CLAUDE_ADDRESS;
 
 /// The standard deadline for one provider read or a bounded account operation.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
@@ -1965,7 +1964,8 @@ fn observed_json(bytes: &[u8], now: impl FnOnce() -> u64) -> Result<Observed<Val
 /// Signs out a managed home through the provider CLI, including when its login
 /// lives in the system keyring. A failed or unknown result cannot settle an archive.
 #[cfg(feature = "host")]
-pub(crate) async fn logout(account: Account) -> Result<(), String> {
+#[doc(hidden)]
+pub async fn logout(account: Account) -> Result<(), String> {
     let super::AccountHome::Managed { key, .. } = account.home else {
         return Err("Only managed accounts can be signed out by cagents".into());
     };

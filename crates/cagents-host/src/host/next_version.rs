@@ -452,7 +452,7 @@ fn by_itself() -> bool {
     setting(|settings| settings.check_for_updates).unwrap_or(false) || wanted().is_some()
 }
 
-/// Whether this computer takes versions before everybody is offered them.
+/// Whether this computer takes nightlies.
 fn early() -> bool {
     setting(|settings| settings.early_updates).unwrap_or(false)
 }

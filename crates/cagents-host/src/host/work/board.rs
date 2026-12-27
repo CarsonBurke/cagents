@@ -1,7 +1,7 @@
 //! Turns local scans, forge listings, pins and live sessions into cards. Pure,
 //! so a board costs no process and is assembled fresh for every request.
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -60,7 +60,7 @@ pub(super) fn assemble(projects: &[ProjectView<'_>], context: &Context<'_>) -> B
                 .iter()
                 .map(|worktree| worktree.path.as_path())
         })
-        .collect::<Vec<_>>();
+        .collect::<HashSet<_>>();
     let sessions = sessions_by_worktree(context.sessions, &worktrees);
     let mut items = projects
         .iter()
@@ -95,19 +95,18 @@ pub(super) fn assemble(projects: &[ProjectView<'_>], context: &Context<'_>) -> B
 /// own sessions.
 fn sessions_by_worktree<'a>(
     sessions: &'a [LiveSession],
-    worktrees: &[&Path],
-) -> HashMap<PathBuf, Vec<&'a LiveSession>> {
-    let mut placed: HashMap<PathBuf, Vec<&LiveSession>> = HashMap::new();
+    worktrees: &HashSet<&'a Path>,
+) -> HashMap<&'a Path, Vec<&'a LiveSession>> {
+    let mut placed: HashMap<&Path, Vec<&LiveSession>> = HashMap::new();
     for session in sessions {
-        if let Some(worktree) = worktrees
-            .iter()
-            .filter(|worktree| session.directory.starts_with(worktree))
-            .max_by_key(|worktree| worktree.components().count())
+        // The nearest folder above it that is one, rather than each of them
+        // in turn: a project can have a thousand.
+        if let Some(worktree) = session
+            .directory
+            .ancestors()
+            .find_map(|folder| worktrees.get(folder).copied())
         {
-            placed
-                .entry(worktree.to_path_buf())
-                .or_default()
-                .push(session);
+            placed.entry(worktree).or_default().push(session);
         }
     }
     placed
@@ -115,7 +114,7 @@ fn sessions_by_worktree<'a>(
 
 fn project_items(
     project: &ProjectView<'_>,
-    sessions: &HashMap<PathBuf, Vec<&LiveSession>>,
+    sessions: &HashMap<&Path, Vec<&LiveSession>>,
     context: &Context<'_>,
 ) -> Vec<Item> {
     let mut items = Vec::new();
@@ -152,7 +151,7 @@ fn project_items(
     if let Some(local) = project.local {
         for worktree in &local.worktrees {
             let attached = sessions
-                .get(&worktree.path)
+                .get(worktree.path.as_path())
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             let ahead = worktree

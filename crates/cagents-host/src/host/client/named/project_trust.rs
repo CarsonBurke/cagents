@@ -51,7 +51,7 @@ fn carry_out(
     client_id: ClientId,
     request: Request,
 ) -> Result<Reply, ProtocolError> {
-    // Before the baseline, whose refusal is about linking computers.
+    // Before the baseline, which admits an agent with Full approvals.
     admit_person_only(host, client_id, Guardrail::ProjectTrust)?;
     let gate = control_gate(host);
     let shared = gate.shared();

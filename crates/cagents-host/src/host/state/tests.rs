@@ -4785,7 +4785,7 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
             termination_requested: true
         }
     );
-    handle.interrupt_owned(None, true).unwrap();
+    handle.interrupt_owned(None, true, None).unwrap();
     handle.close().unwrap();
 }
 

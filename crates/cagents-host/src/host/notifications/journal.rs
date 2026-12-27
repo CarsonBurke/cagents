@@ -751,7 +751,8 @@ impl Journal {
             .transpose()
             .map_err(|error| error.to_string())?;
         let session = event.target().storage_key();
-        let evidence = serde_json::to_string(&event.evidence).map_err(|error| error.to_string())?;
+        let evidence =
+            serde_json::to_string(&event.evidence.boundary()).map_err(|error| error.to_string())?;
         let serialized = serde_json::to_string(&event).map_err(|error| error.to_string())?;
         let tx = self.0.transaction().map_err(|error| error.to_string())?;
         if let Some((actor, sequence)) = &retained
@@ -822,7 +823,7 @@ impl Journal {
                         .optional()
                         .map_err(|error| error.to_string())?
                 {
-                    remember_owner(&tx, &session, &window).map_err(|error| error.to_string())?;
+                    keep_owner(&tx, &session, &window).map_err(|error| error.to_string())?;
                 }
                 tx.commit().map_err(|error| error.to_string())?;
             }
@@ -1732,6 +1733,23 @@ fn remember_owner(connection: &Connection, session: &str, window: &str) -> rusql
             params![session, window, ordinal],
         )
         .map(|_| ())
+}
+
+/// As [`remember_owner`], for an arrival that is told again in every pass of
+/// the courier while it waits. The row is written only for another window, or
+/// once enough others came after it that [`prune_owners`] could reach it before
+/// long. Otherwise each pass would be a commit, synced to disk.
+fn keep_owner(connection: &Connection, session: &str, window: &str) -> rusqlite::Result<()> {
+    let kept: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM owners WHERE session = ?1 AND window = ?2 \
+             AND ordinal > (SELECT max(ordinal) FROM owners) - ?3)",
+        params![session, window, MAX_SESSIONS / 2],
+        |row| row.get(0),
+    )?;
+    if kept {
+        return Ok(());
+    }
+    remember_owner(connection, session, window)
 }
 
 fn prune_owners(connection: &Connection) -> rusqlite::Result<()> {

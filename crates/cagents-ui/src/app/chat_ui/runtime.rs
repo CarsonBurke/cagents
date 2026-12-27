@@ -17,6 +17,30 @@ pub(in crate::app) enum TranscriptPass {
     Skipped,
 }
 
+/// The pictures shown of the messages in the queue docked on the composer, in
+/// the order [`Runtime::queue_view`] lists them.
+fn queue_pictures<'a>(
+    snapshot: &'a Snapshot,
+    commands: &'a commands::Commands,
+    followups: &'a [Followup],
+) -> impl Iterator<Item = &'a Attachment> {
+    let outgoing = commands
+        .unconfirmed()
+        .iter()
+        .map(|unconfirmed| &unconfirmed.outgoing)
+        .chain(commands.accepted())
+        .chain(commands.unsent())
+        .filter(|outgoing| !outgoing.in_transcript())
+        .map(|outgoing| &outgoing.prompt.attachments);
+    snapshot
+        .queued_messages
+        .iter()
+        .map(|queued| &queued.attachments)
+        .chain(outgoing)
+        .chain(followups.iter().map(|followup| &followup.attachments))
+        .flat_map(|attachments| view::queue_row_pictures(attachments))
+}
+
 impl Runtime {
     pub(in crate::app) fn completion_token(&self) -> Option<completion::Token> {
         let caret = self.composer.cursor();
@@ -757,8 +781,19 @@ impl Runtime {
         old
     }
 
+    /// Previews the queue's pictures as messages join it, from this window
+    /// or another. One that left goes with the next [`Self::sync_thumbnails`].
+    pub(super) fn preview_queue(&mut self) {
+        if queue_pictures(&self.snapshot, &self.commands, &self.followups)
+            .any(|picture| !self.thumbnails.keeps(picture))
+        {
+            self.sync_thumbnails();
+        }
+    }
+
     /// Previews for the draft's images and for those of the reader's
-    /// messages shown ahead of the conversation, the draft's first.
+    /// messages shown ahead of the conversation or waiting in the queue, the
+    /// draft's first.
     pub(in crate::app) fn sync_thumbnails(&mut self) {
         if self
             .opening_attachment
@@ -781,7 +816,12 @@ impl Runtime {
                     .map(|outgoing| &outgoing.prompt),
             )
             .flat_map(|prompt| &prompt.attachments);
-        let attachments: Vec<&Attachment> = shown.chain(&self.attachments).collect();
+        // The last of these are kept where there are too many, so the queue
+        // is listed with the message that goes next at its end.
+        let mut attachments: Vec<&Attachment> =
+            queue_pictures(&self.snapshot, &self.commands, &self.followups).collect();
+        attachments.reverse();
+        attachments.extend(shown.chain(&self.attachments));
         self.thumbnails.sync(attachments);
     }
 
@@ -2330,6 +2370,7 @@ impl Runtime {
             model_catalogs: Default::default(),
             continuing: Default::default(),
             has_keyboard: Default::default(),
+            under_toggle: Default::default(),
             cut_off: Default::default(),
             ending: Default::default(),
             unalerted: Default::default(),
@@ -2398,6 +2439,7 @@ impl Runtime {
             copy_feedback: None,
             interrupt_armed: None,
             plan_turn: 0,
+            plan_collapsed: false,
             drop_hover: false,
             cache: Revised::default(),
             child_cache: HashMap::new(),
@@ -2508,7 +2550,7 @@ impl Runtime {
             close_refusal: None,
             resume_failed: false,
             idle_resume: None,
-            stop_on_return: false,
+            stop_on_return: None,
             terminal_handoff_stopped: false,
             start_blocked: None,
             update_wait: UpdateWait::default(),
@@ -2575,6 +2617,8 @@ impl Runtime {
         self.last_presented_tail = None;
         self.last_presented_start = None;
         self.turns = Revised::default();
+        self.plan_turn = 0;
+        self.plan_collapsed = false;
         self.settled_folds.clear();
         self.reports.clear();
         self.held_results = Revised::default();

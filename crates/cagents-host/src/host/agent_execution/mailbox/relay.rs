@@ -125,7 +125,7 @@ pub(in crate::host) fn serve_at(
             outgoing.validate().map_err(invalid)?;
             // The linked computer's session answers as the lineage it reads
             // and sends mail as here, named as its link names that computer.
-            let (delivery, _) = leave_as(
+            let (delivery, _, _) = leave_as(
                 host,
                 &Authority::default(),
                 Sender {

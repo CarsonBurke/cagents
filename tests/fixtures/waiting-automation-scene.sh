@@ -1,6 +1,5 @@
 #!/bin/bash
-# An automation that keeps its runs in the background, with one run that waits
-# for the person: "Nightly review" of the fixture's project asks a question.
+# An automation with one run that waits for the person: "Nightly review" of the fixture's project asks a question.
 # No live provider, account or model is contacted, and the question is
 # invented.
 #
@@ -56,8 +55,7 @@ jq -n --arg project "$project" '{
     },
     schedule: {pattern: {daily: {hour: 2, minute: 0}}, timezone: "UTC"},
     session_mode: "fresh",
-    precheck: null,
-    visibility: "headless"
+    precheck: null
 }' >"$definition"
 
 evidence cli project open "$project" >/dev/null

@@ -60,14 +60,11 @@ pub fn agent_label(name: &str, task: Option<&str>) -> String {
 /// ([`request_title`]), as its conversation is, with no task after it; "an
 /// agent" names only an agent with neither.
 pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<String>) {
+    /// At most `limit` characters of `text`; where it shows, a name too long
+    /// for its room fades rather than ending in an ellipsis.
     fn preview(text: &str, limit: usize) -> Option<String> {
         let text = crate::names::normalize_card_name(text)?;
-        let mut chars = text.chars();
-        let mut preview: String = chars.by_ref().take(limit).collect();
-        if chars.next().is_some() {
-            preview.push('…');
-        }
-        Some(preview)
+        Some(text.chars().take(limit).collect())
     }
 
     // Already normalized and bounded.
@@ -1126,6 +1123,11 @@ pub enum Operation {
     /// whose answer was lost and that can't, or shouldn't, build the same
     /// request again. Answered with [`Reply::Submitted`]. Since protocol
     /// [`crate::terminal_ipc::SAVED_CONVERSATIONS`].
+    ///
+    /// The person can also give the ID of an agent, whoever started it. If
+    /// everything asked of it ended without being sent, that finds the
+    /// request that created it, its prompt followed by those that waited
+    /// behind it. Anything else, or an older daemon, finds nothing.
     Submitted(String),
 }
 
@@ -1201,6 +1203,12 @@ pub struct Interrupted {
 /// daemon knows such a run by exactly this text.
 pub const WAITS_FOR_SLOT: &str =
     "Not sent yet: no agent slot is free for its owner. It starts once one is.";
+
+/// How the diagnostic of a new agent's first run begins, once it is settled
+/// which account the agent starts on where its project was given another while
+/// it waited. The daemon knows by this text that it is settled, so rewording it
+/// would have saved runs that still wait settled again.
+pub const STARTED_ON: &str = "Started on ";
 
 /// What the diagnostic of an unfinished run says that this version leaves to a
 /// later one. A CLI knows such a run by this text.
@@ -1518,7 +1526,9 @@ mod tests {
             "check-expiry · Check expiry alerts"
         );
         let label = agent_label(&"界".repeat(100), Some(&"界".repeat(300)));
-        assert_eq!(label.chars().count(), 60 + 1 + 3 + 36 + 1);
+        // Bounded, with no ellipsis: where it shows, what has no room fades.
+        assert_eq!(label.chars().count(), 60 + 3 + 80);
+        assert!(!label.contains('…'));
         assert!(!label.chars().any(char::is_control));
     }
 

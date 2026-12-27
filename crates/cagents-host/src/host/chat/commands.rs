@@ -37,6 +37,8 @@ pub(super) fn close_attached(
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         attached(&state, client, chat_id).and_then(|record| CloseTarget::capture(&state, record))
     }?;
+    // A window closes it at the person's word.
+    target.decide_close_cause(chat::StopCause::Person);
     if for_good {
         close_for_good(host, target)
     } else {
@@ -154,10 +156,6 @@ pub(super) fn begin_chat_command(
 ) -> Result<Begun, ProtocolError> {
     let reads_cache = reads_chat_cache(&command);
     let gives_work = command.gives_work();
-    // Whether the person says something with it. Send now does, though the
-    // messages it hurries were given earlier: a Stop holds those back.
-    let writes = gives_work && !matches!(command, chat::Command::Compact)
-        || matches!(command, chat::Command::SendQueuedNow);
     let stops = unfinished::stops(host);
     let delivery = delivery.filter(|_| gives_work);
     if host.lifecycle().shutting_down() {
@@ -166,6 +164,11 @@ pub(super) fn begin_chat_command(
     let (handle, provider) =
         host.chat_presentation()
             .command_target(client, chat_id, reads_cache)?;
+    let only_asks = command.only_asks(provider);
+    // Whether the person says something with it. Send now does, though the
+    // messages it hurries were given earlier: a Stop holds those back.
+    let writes = gives_work && !only_asks && !matches!(command, chat::Command::Compact)
+        || matches!(command, chat::Command::SendQueuedNow);
     if matches!(command, chat::Command::Interrupt) {
         // This runs on its connection's thread, so it waits for the disk once:
         // `stopping` follows whatever happens in between.
@@ -262,11 +265,14 @@ pub(super) fn begin_chat_command(
     // Whether this request tried to give its work, rather than being answered
     // from what became of its delivery key before.
     let tried = std::cell::Cell::new(false);
-    use super::super::agent_execution::{admit_answer, admit_chat_input, admit_turn_input};
+    use super::super::agent_execution::{
+        admit_answer, admit_chat_input, admit_chat_question, admit_turn_input,
+    };
     // Send now hands over messages that wait, and begins a turn with them
     // where none runs.
     let sends_now = matches!(command, chat::Command::SendQueuedNow);
     let admit = match &command {
+        _ if only_asks => admit_chat_question,
         chat::Command::Answer {
             request_id, action, ..
         } if chat::declines(action)
@@ -353,7 +359,9 @@ pub(super) fn begin_chat_command(
         })?
         .map_or(chat_id, |lineage| lineage.0);
         let aside = awaits_prompt_receipt;
-        sending = Sending::note(host, client, chat_id, &command);
+        if !only_asks {
+            sending = Sending::note(host, client, chat_id, &command);
+        }
         match handle.deliver(&deliveries, lineage, command, key, aside, || {
             begin().map(|work| {
                 torture_fault::hit(torture_fault::CHAT_DELIVER_AFTER_RESERVE_BEFORE_ENQUEUE);
@@ -376,7 +384,9 @@ pub(super) fn begin_chat_command(
             delivery => delivery.settle(),
         }
     } else if gives_work || sends_now {
-        sending = Sending::note(host, client, chat_id, &command);
+        if !only_asks {
+            sending = Sending::note(host, client, chat_id, &command);
+        }
         begin().and_then(|work| {
             let result = handle.try_command(command);
             work.finish(!matches!(
@@ -745,6 +755,12 @@ pub(super) fn prepare_resume(
         } else {
             retirement.final_queue(&ended)
         };
+    }
+    // An orphaned Codex holder whose app-server already exited cannot be
+    // restored. Release it (retaining its close receipt) so `has_native_owner`
+    // clears and resume proceeds from disk instead of looping forever.
+    if !retirement.is_classified() {
+        native_recovery::release_exited_codex_owner_for_start(host, &ended).map_err(setup_error)?;
     }
     // A present owner must be restored, not replaced. Missing evidence
     // is never proof of a completed close; a runtime record left by a

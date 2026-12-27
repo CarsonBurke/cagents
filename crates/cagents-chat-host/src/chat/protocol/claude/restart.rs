@@ -444,7 +444,7 @@ impl Claude {
         self.ready
             && !self.activity.is_busy()
             && !self.turn_start.is_started()
-            && self.execution.is_none()
+            && self.execution.is_empty()
             && self.pending.is_empty()
             && !self
                 .controls
@@ -456,9 +456,9 @@ impl Claude {
                 .values()
                 .all(|submission| submission.released)
             && self.hand_over.is_none()
-            && self.courier_steer.is_none()
+            && !self.courier.has_outcome()
             && self.deferred_attention.is_empty()
-            && self.tracked_compaction.is_none()
+            && !self.compaction.pending()
             && self.restart_holders() == 0
             && self.background_reported.is_none_or(|at| at <= now)
     }
@@ -637,8 +637,7 @@ impl Claude {
                 held_for_restart,
                 bypass_refused_as_root,
                 launch_mode,
-                courier_steer,
-                courier_refused_turn,
+                courier,
                 held_stop_notice,
                 attention_generation,
                 retired_prompts,
@@ -746,6 +745,7 @@ impl Claude {
                 login,
             ],
             forget: [
+                stop_causes,
                 settings,
                 restore_settings,
                 reported_permission_mode,
@@ -795,7 +795,7 @@ impl Claude {
                 task_parents,
                 stranded_agents,
                 started_tasks,
-                tracked_compaction,
+                compaction,
                 compaction_failed,
                 trying_again,
                 compacted,

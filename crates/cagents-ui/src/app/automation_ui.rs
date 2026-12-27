@@ -38,10 +38,11 @@ pub(super) type AutomationReply = (
     HostSessionProof,
 );
 
-/// Sends `request` on a fresh automation connection; when `opens_run` is set
-/// and the reply carries an openable run agent, opens its writable pane if
-/// allowed, reads back the updated workspace model, and fetches agent labels
-/// so the accepted title reaches this window before adoption.
+/// Sends `request` on a fresh automation connection. When `opens_run` is set
+/// and the reply carries an openable run agent, a run that has no pane gets a
+/// writable one if allowed, which makes it the person's. Reads back the
+/// workspace model and the agent labels too, so the pane and its accepted
+/// title reach this window before adoption.
 pub(super) fn open_run_on_client(
     context: transport::Context,
     request: crate::automations::Request,
@@ -66,7 +67,12 @@ pub(super) fn open_run_on_client(
                 Surface::Terminal => agent.console.clone().map(HostedSession::Terminal),
             };
             let opens_chat = agent.spec.surface == Surface::Chat;
-            if let Some(session) = session.filter(HostedSession::has_complete_proof)
+            let model = client.read_workspace_model().map_err(failed)?;
+            let card = CardId::from_uuid(agent.id.as_uuid());
+            if super::automation_pane::pane_view_revision(&model, card).is_some() {
+                // Going to a run that is shown only reads it.
+                opened_model = Some(model);
+            } else if let Some(session) = session.filter(HostedSession::has_complete_proof)
                 && client
                     .open_automation_pane(agent.id, session)
                     .map_err(failed)?
@@ -527,7 +533,6 @@ impl Cagents {
         // else it reads must not be answered from before it was asked for.
         let follows = matches!(action, Action::Received { .. });
         let wrote_placeholder = matches!(action, Action::Placeholder(_));
-        let starts_new = matches!(action, Action::New);
         let effect = self.automation_ui.update(action);
         if let Some(automation) = self.automation_ui.take_opened() {
             self.acknowledge_automation_pauses(automation);
@@ -570,15 +575,18 @@ impl Cagents {
                 iced::widget::operation::focus(crate::automation_ui::draft_dialog_focus_id())
                     .map(cosmic::Action::App)
             }
-            // A new automation begins with its instructions, and what was
-            // pressed into them is typed on from there.
+            // Opening an automation draft begins with its instructions, and
+            // what was pressed into them is typed on from there.
             None if !self.modal_is_open()
-                && (wrote_placeholder || (starts_new && self.automation_ui.has_draft())) =>
+                && (wrote_placeholder
+                    || (!was_draft_dialog && starts_draft && self.automation_ui.has_draft())) =>
             {
                 iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
                     .map(cosmic::Action::App)
             }
             None => Task::none(),
+            Some(Effect::EnterMenu(content)) => crate::ui_controls::enter_popover(content),
+            Some(Effect::ReturnFocus(opener)) => crate::ui_controls::return_focus(opener),
             Some(Effect::ReadRun(run)) => {
                 if let Some((card, host)) = receipt_source {
                     self.defer_run_attention(card, run, host);

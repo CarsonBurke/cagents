@@ -355,11 +355,6 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) 
         },
         None => "A new channel named after it".into(),
     };
-    let place = if definition.visibility == Some(Visibility::Headless) {
-        format!("{place}, once it waits for you")
-    } else {
-        place
-    };
     let default = "The agent's default";
     let permissions = agent.permission_mode.as_deref().map_or_else(
         || default.to_owned(),

@@ -55,6 +55,9 @@ pub struct Button<'a, Message> {
     focus_stop: bool,
     width: Length,
     id: Option<widget::Id>,
+    /// The most characters of its label it shows, fading out the last of
+    /// them where there are more.
+    limit: Option<usize>,
 }
 
 /// The one action a surface exists to offer. At most one per surface.
@@ -82,6 +85,24 @@ pub fn quiet<'a, Message>(label: impl Into<Cow<'a, str>>) -> Button<'a, Message>
 /// beside it.
 pub fn soft<'a, Message>(label: impl Into<Cow<'a, str>>) -> Button<'a, Message> {
     Button::new(label, Weight::Soft)
+}
+
+/// A link as [`widget::button::link`] draws one, at its size and with its
+/// room around the words, whose `label` fades where it runs out of room or
+/// past a [`FadeText::limit`](super::FadeText::limit) instead of being cut:
+/// for one that names something of any length, such as an agent. Name it
+/// whole, as a label held to a budget does not say all of itself.
+pub fn link<'a, Message: Clone + 'a>(label: super::FadeText<'a>) -> widget::Button<'a, Message> {
+    widget::button::custom(
+        widget::container(
+            label
+                .size(14.0)
+                .line_height(iced::widget::text::LineHeight::Absolute(20.0.into())),
+        )
+        .padding(4),
+    )
+    .padding(0)
+    .class(cosmic::theme::Button::Link)
 }
 
 /// A quiet control that shows or hides the section below it: led by a
@@ -117,7 +138,16 @@ impl<'a, Message> Button<'a, Message> {
             focus_stop: false,
             width: Length::Shrink,
             id: None,
+            limit: None,
         }
+    }
+
+    /// Shows at most `chars` characters of the label, fading out the last
+    /// of them where it goes on, for a label that names something of any
+    /// length, such as a branch; it is still named whole.
+    pub fn limit(mut self, chars: usize) -> Self {
+        self.limit = Some(chars);
+        self
     }
 
     /// A button without a press message is drawn and announced as disabled.
@@ -248,6 +278,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             focus_stop,
             width,
             id,
+            limit,
         } = button;
         // A button given a reason keeps the reason's tooltip wrapper while
         // it can be pressed too, so turning disabled doesn't rebuild it and
@@ -276,7 +307,14 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
                 content = content.push(widget::icon(icon.clone()).size(icon_size));
             }
             content
-                .push(design::heading(label).wrapping(iced::widget::text::Wrapping::None))
+                // A label longer than the button is wide fades at its end.
+                .push({
+                    let label = super::FadeText::heading(label);
+                    match limit {
+                        Some(limit) => label.limit(limit),
+                        None => label,
+                    }
+                })
                 .push_maybe(
                     count
                         .clone()
@@ -518,8 +556,39 @@ pub fn soft_class() -> cosmic::theme::Button {
 fn style(weight: Weight) -> cosmic::theme::Button {
     let appearance = move |status: Status, focused: bool, theme: &cosmic::Theme| {
         let Paint { fill, edge, ink } = paint(weight, status, theme);
+        let show_focus = focused && !crate::interaction::pointer_pressed_last();
+        let hc = theme.cosmic().is_high_contrast;
+        let quiet_focus = show_focus
+            && matches!(weight, Weight::Quiet)
+            && matches!(status, Status::Active | Status::Hovered);
+        let background = if quiet_focus {
+            Some(iced::Background::Color(design::focus_fill(theme)))
+        } else {
+            fill.map(iced::Background::Color)
+        };
+        let (outline_width, outline_color) = if !show_focus {
+            (0.0, iced::Color::TRANSPARENT)
+        } else if quiet_focus {
+            if hc {
+                (design::BORDER_WIDTH, design::focus_edge(theme))
+            } else {
+                (0.0, iced::Color::TRANSPARENT)
+            }
+        } else {
+            let width = match weight {
+                Weight::Primary | Weight::Destructive => 2.0 * design::BORDER_WIDTH,
+                Weight::Secondary | Weight::Quiet | Weight::Soft => {
+                    if hc {
+                        2.0 * design::BORDER_WIDTH
+                    } else {
+                        design::BORDER_WIDTH
+                    }
+                }
+            };
+            (width, design::focus_edge(theme))
+        };
         widget::button::Style {
-            background: fill.map(iced::Background::Color),
+            background,
             border_radius: design::RADIUS_S.into(),
             border_width: if edge.is_some() {
                 design::BORDER_WIDTH
@@ -527,21 +596,8 @@ fn style(weight: Weight) -> cosmic::theme::Button {
                 0.0
             },
             border_color: edge.unwrap_or(iced::Color::TRANSPARENT),
-            // Keyboard focus is a ring outside the control, so it reads the
-            // same on a filled button as on a quiet one. Beside a bright
-            // fill a hairline disappears, so a filled button's ring is
-            // twice as wide: in a question that answers Enter, which choice
-            // has focus is the thing to see.
-            outline_width: match (focused, weight) {
-                (false, _) => 0.0,
-                (true, Weight::Primary | Weight::Destructive) => 2.0 * design::BORDER_WIDTH,
-                (true, Weight::Secondary | Weight::Quiet | Weight::Soft) => design::BORDER_WIDTH,
-            },
-            outline_color: if focused {
-                design::accent_color(theme)
-            } else {
-                iced::Color::TRANSPARENT
-            },
+            outline_width,
+            outline_color,
             icon_color: Some(ink),
             text_color: Some(ink),
             ..design::button_style()

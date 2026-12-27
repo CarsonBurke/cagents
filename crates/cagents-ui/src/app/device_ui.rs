@@ -1377,6 +1377,9 @@ impl Cagents {
                     }
                     ReadFailure::Failed(_) => {
                         was_disconnected = self.device_ui.disconnected.remove(&project_id);
+                        if was_disconnected {
+                            self.device_ui.statuses.reconnected(project_id);
+                        }
                         self.device_ui.probe.forget(project_id);
                         Some(TransientNotice::warning(Raised::Background, reason.clone()))
                     }
@@ -1476,18 +1479,20 @@ impl Cagents {
             .filter(|_| !becomes_folder)
             .map(|row| (row.id, row))
             .collect::<HashMap<_, _>>();
-        // One that appeared or changed branch is read without a rest.
-        let mut unread = false;
+        // One that appeared or changed branch is read while the others rest.
+        let mut unread = Vec::new();
         project.worktrees = records
             .iter()
             .map(|record| {
                 let Some(mut row) = shown.remove(&record.id) else {
-                    unread = true;
+                    unread.push(record.path.clone());
                     return SidebarWorktree::from_repository(record, None);
                 };
                 let was_on = row.branch.clone();
                 row.apply_repository(record, None, None);
-                unread |= row.branch != was_on;
+                if row.branch != was_on {
+                    unread.push(record.path.clone());
+                }
                 row
             })
             .collect();
@@ -1518,6 +1523,9 @@ impl Cagents {
             }
         }
         let was_disconnected = self.device_ui.disconnected.remove(&project_id);
+        if was_disconnected {
+            self.device_ui.statuses.reconnected(project_id);
+        }
         // The device answered: any project still lost is read now.
         self.device_ui.probe.recovered(project_id, Instant::now());
         self.refresh_ui.finished(project_id, true);
@@ -1539,10 +1547,15 @@ impl Cagents {
                 }
             }
         }
+        let unwritten = records
+            .iter()
+            .filter(|record| record.lock.reason.as_deref() == Some(GIT_INITIALIZING))
+            .map(|record| record.path.clone())
+            .collect();
         let github = self.device_checkouts_listed(project_id, records, asked);
-        if unread {
-            self.device_ui.statuses.wake(project_id);
-        }
+        self.device_ui
+            .statuses
+            .listed(project_id, unread, unwritten);
         let statuses = self.read_device_statuses(project_id, asked);
         let pull_requests = if was_disconnected {
             // Reconnecting lifts transient transport backoff for this device
@@ -5400,26 +5413,25 @@ impl Cagents {
         } else {
             None
         };
-        let file_action = |glyph: Icon, label: &'static str, value: Action| {
-            let discard = matches!(value, Action::DiscardChanges);
-            let unavailable = if !discard && !editable {
-                Some("Update cagents on the device to edit")
-            } else {
-                unavailable
+        let file_action =
+            |glyph: Icon, label: &'static str, value: Action| -> Element<'_, Message> {
+                let discard = matches!(value, Action::DiscardChanges);
+                let unavailable = if !discard && !editable {
+                    Some("Update cagents on the device to edit")
+                } else {
+                    unavailable
+                };
+                let mut control = crate::ui_controls::icon_button(glyph, label)
+                    .selected(!discard && dirty)
+                    .on_press_maybe(unavailable.is_none().then(|| action(value)));
+                if let Some(reason) = unavailable {
+                    control = control.disabled_reason(reason);
+                }
+                if discard {
+                    control = control.tone(design::Tone::Themed(design::destructive_color));
+                }
+                control.into()
             };
-            let control = crate::ui_controls::icon_button(glyph, label)
-                .selected(!discard && dirty)
-                .on_press_maybe(unavailable.is_none().then(|| action(value)));
-            let control = if discard {
-                control.tone(design::Tone::Themed(design::destructive_color))
-            } else {
-                control
-            };
-            match unavailable {
-                Some(reason) => crate::interaction::disabled_tooltip(control, reason),
-                None => control.into(),
-            }
-        };
         header.push(crate::ui_controls::toolbar_actions(vec![
             file_action(
                 Icon::RevertFile,
@@ -5435,16 +5447,10 @@ impl Cagents {
                 },
                 Action::Save,
             ),
-            {
-                let control =
-                    crate::ui_controls::icon_button(Icon::PopOut, "Open in this computer's app")
-                        .on_press_maybe((!state.busy).then(|| action(Action::OpenInSystemApp)));
-                if state.busy {
-                    crate::interaction::disabled_tooltip(control, "Waiting for the device")
-                } else {
-                    control.into()
-                }
-            },
+            crate::ui_controls::icon_button(Icon::PopOut, "Open in this computer's app")
+                .disabled_reason("Waiting for the device")
+                .on_press_maybe((!state.busy).then(|| action(Action::OpenInSystemApp)))
+                .into(),
         ]));
         let content: Element<'_, Message> = match &state.preview {
             Some(preview) => {

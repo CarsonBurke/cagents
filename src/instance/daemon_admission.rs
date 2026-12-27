@@ -269,6 +269,74 @@ impl AdmissionFence {
     }
 }
 
+/// The runtime directories whose launch fence this process holds to check the
+/// windows for a worktree removal. The fence is taken and released under this
+/// lock, so whoever holds it knows whether an exclusive holder is this process.
+#[cfg(any(feature = "host", test))]
+static WORKTREE_CHECKS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(any(feature = "host", test))]
+fn worktree_checks() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<PathBuf>> {
+    WORKTREE_CHECKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// An admission that keeps new windows out while the running daemon checks the
+/// open ones for a worktree removal. The daemon knows it for its own, and so
+/// never takes it for an update.
+#[cfg(any(feature = "host", test))]
+pub(crate) struct WorktreeFence {
+    admission: Option<AdmissionFence>,
+    runtime: PathBuf,
+}
+
+#[cfg(any(feature = "host", test))]
+impl WorktreeFence {
+    #[cfg(feature = "host")]
+    pub(super) fn acquire() -> io::Result<Self> {
+        Self::acquire_in(&runtime_directory()?)
+    }
+
+    fn acquire_in(runtime: &Path) -> io::Result<Self> {
+        // Declaring can wait for a window's probe; do that before the lock.
+        let declaration = declare_admission(runtime);
+        let mut checks = worktree_checks();
+        let fence = owned_lock(&fence_path_in(runtime), libc::LOCK_EX | libc::LOCK_NB)?;
+        checks.insert(runtime.to_owned());
+        Ok(Self {
+            admission: Some(AdmissionFence { fence, declaration }),
+            runtime: runtime.to_owned(),
+        })
+    }
+}
+
+#[cfg(any(feature = "host", test))]
+impl Drop for WorktreeFence {
+    fn drop(&mut self) {
+        let mut checks = worktree_checks();
+        drop(self.admission.take());
+        checks.remove(&self.runtime);
+    }
+}
+
+/// What `probe` finds at the launch fence, or `None` while this process itself
+/// holds it for a worktree check, when no update can. `probe` must not block:
+/// no such check starts or ends while it runs.
+pub(super) fn probe_foreign_fence<T>(
+    runtime: &Path,
+    probe: impl FnOnce(&Path) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    #[cfg(any(feature = "host", test))]
+    let checks = worktree_checks();
+    #[cfg(any(feature = "host", test))]
+    if checks.contains(runtime) {
+        return Ok(None);
+    }
+    probe(&fence_path_in(runtime)).map(Some)
+}
+
 /// Starting windows hold the declaration exclusively only for the moment it
 /// takes them to check the fence. A declaration that is still unavailable
 /// after that, or cannot be opened at all, is not worth refusing the admission
@@ -594,23 +662,50 @@ impl DaemonAdmissionGuard {
 
     /// Goes on with the fence that the daemon before this one passed on, if it
     /// did.
-    pub fn acquire_after(passed: Option<PassedFence>) -> io::Result<Self> {
+    pub fn acquire_after(mut passed: Option<PassedFence>) -> io::Result<Self> {
         Self::acquire_with_publication(
-            passed,
+            &mut passed,
+            #[cfg(target_os = "macos")]
+            false,
             #[cfg(target_os = "macos")]
             false,
         )
     }
 
+    /// Goes on with the fence that the daemon before this one passed on,
+    /// keeping `passed` intact if admission has to retry before taking it.
+    #[cfg(feature = "host")]
+    pub fn acquire_after_retryable(passed: &mut Option<PassedFence>) -> io::Result<Self> {
+        Self::acquire_with_publication(
+            passed,
+            #[cfg(target_os = "macos")]
+            false,
+            #[cfg(target_os = "macos")]
+            false,
+        )
+    }
+
+    /// Goes on with the fence and runtime lease handed over by the supervisor
+    /// for a trial update or rollback, admitting `current`, `next`, or
+    /// `previous` while enforcing saved-state admission, mapped binary
+    /// identity, and offline publication serialization. Keeps `passed` intact
+    /// if Darwin admission returns an early retryable error.
+    #[cfg(all(target_os = "macos", feature = "host"))]
+    pub fn acquire_supervised(passed: &mut Option<PassedFence>) -> io::Result<Self> {
+        Self::acquire_with_publication(passed, false, true)
+    }
+
     #[doc(hidden)]
     #[cfg(all(target_os = "macos", feature = "host"))]
     pub fn acquire_for_standby(standby: &crate::daemon::standby::Activated) -> io::Result<Self> {
-        Self::acquire_with_publication(None, standby.holds_darwin_publication())
+        let mut none = None;
+        Self::acquire_with_publication(&mut none, standby.holds_darwin_publication(), false)
     }
 
     fn acquire_with_publication(
-        passed: Option<PassedFence>,
+        passed: &mut Option<PassedFence>,
         #[cfg(target_os = "macos")] authenticated_publication: bool,
+        #[cfg(target_os = "macos")] supervised: bool,
     ) -> io::Result<Self> {
         let runtime = runtime_directory()?;
         let inherited = inherited_fence()?;
@@ -623,10 +718,12 @@ impl DaemonAdmissionGuard {
             }
             // Activated retains the same exclusive account description.
             None
-        } else if inherited.is_none() {
-            crate::install_guard::admit_darwin_state_access()?
-        } else {
+        } else if inherited.is_some() {
             Some(crate::install_guard::admit_darwin_inherited_state_access()?)
+        } else if supervised {
+            crate::install_guard::admit_darwin_trial_state_access()?
+        } else {
+            crate::install_guard::admit_darwin_state_access()?
         };
         let launch = if let Some((file, descriptor)) = inherited {
             upgrade_fence(&file)?;
@@ -639,7 +736,7 @@ impl DaemonAdmissionGuard {
                 _fence: LaunchFence::Inherited { file, descriptor },
             }
         } else {
-            let passed = passed.and_then(|passed| {
+            let passed = passed.take().and_then(|passed| {
                 AdmissionFence::go_on_with(passed, &runtime)
                     .inspect_err(|error| {
                         tracing::warn!(%error, "the launch fence passed on to this daemon is of no use");
@@ -1090,6 +1187,57 @@ mod tests {
             fence_holder(runtime.path()).unwrap(),
             FenceHolder::Nobody(_)
         ));
+    }
+
+    #[test]
+    fn a_worktree_check_is_not_an_update() {
+        let runtime = tempfile::tempdir().unwrap();
+        let fence = fence_path_in(runtime.path());
+        let updating = || update_fence_held_in(runtime.path()).unwrap();
+        // What new agents wait for.
+        #[cfg(feature = "host")]
+        let holds_agents = || {
+            UpdateFenceRelease::observe(runtime.path())
+                .unwrap()
+                .is_some()
+        };
+        assert!(!updating());
+        let check = WorktreeFence::acquire_in(runtime.path()).unwrap();
+        assert!(!updating());
+        #[cfg(feature = "host")]
+        assert!(!holds_agents());
+        // Starting windows still stay out, and wait rather than give up.
+        assert!(matches!(
+            fence_holder(runtime.path()).unwrap(),
+            FenceHolder::Admission
+        ));
+        // It says nothing about another runtime directory's fence.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let _installing = owned_lock(
+            &fence_path_in(elsewhere.path()),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+        .unwrap();
+        assert!(update_fence_held_in(elsewhere.path()).unwrap());
+        drop(check);
+        assert!(!updating());
+
+        let update = owned_lock(&fence, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+        assert!(updating());
+        #[cfg(feature = "host")]
+        assert!(holds_agents());
+        // Neither a refused check nor a starting window's probe hides it.
+        assert!(WorktreeFence::acquire_in(runtime.path()).is_err());
+        assert!(updating());
+        let probe = owned_lock(
+            &declaration_path_in(runtime.path()),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+        .unwrap();
+        assert!(updating());
+        drop(probe);
+        drop(update);
+        assert!(!updating());
     }
 
     #[test]

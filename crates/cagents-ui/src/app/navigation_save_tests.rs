@@ -757,3 +757,119 @@ async fn an_update_waits_for_an_unsaved_default_until_it_is_removed() {
     assert!(!app.new_chat_defaults().are_set());
     assert_eq!(prepare_update(&mut app).await, "ok");
 }
+
+#[tokio::test]
+async fn folder_editor_navigation_survives_saved_file_and_sqlite_restart() {
+    use crate::model::{CardId, CardKind, CardState, ProjectId, RepositoryView, WorkspaceState};
+    use crate::persistence::{SnapshotBase, StateStore};
+    use crate::repository_widget::{
+        self, RepositoryAction, RepositoryRuntime, editor_focus_id, text_editor,
+    };
+
+    if repository_widget::test_support::isolated_test(
+        "app::tests::navigation_saves::folder_editor_navigation_survives_saved_file_and_sqlite_restart",
+    ) {
+        return;
+    }
+    let parent = tempfile::tempdir().unwrap();
+    let checkout = parent.path().join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    let root = checkout.canonicalize().unwrap();
+    std::fs::write(root.join("notes.txt"), "first\nsecond\nthird\n").unwrap();
+    let card = CardId::new();
+    let view = RepositoryView {
+        project: ProjectId::new(),
+        repository: root.clone(),
+        worktree: root.clone(),
+        selected_file: None,
+        reveal: None,
+    };
+    let mut runtime = RepositoryRuntime::new_directory(view.clone());
+    let task = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "notes.txt".into(),
+    });
+    drop(repository_widget::test_support::finish(&mut runtime, task).await);
+    let task = runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+    });
+    drop(task);
+    assert!(runtime.configure_save_recovery(Default::default(), vec![root.clone()]));
+    let task = runtime.request_save(card, false);
+    drop(repository_widget::test_support::finish(&mut runtime, task).await);
+    assert!(!runtime.is_dirty());
+    repository_widget::test_support::set_editor_cursor_and_scroll(
+        &mut runtime,
+        text_editor::Cursor {
+            position: text_editor::Position { line: 2, column: 3 },
+            selection: Some(text_editor::Position { line: 1, column: 2 }),
+        },
+        text_editor::ScrollPosition {
+            line: 1,
+            vertical: 2.5,
+            horizontal: 7.0,
+        },
+    );
+    let navigation = runtime.navigation().unwrap();
+    assert!(
+        runtime.descriptor.selected_file.is_none(),
+        "folder mode remains a browser"
+    );
+    let mut workspace = WorkspaceState::default();
+    workspace.cards.push(CardState {
+        id: card,
+        generation: 0,
+        title: "Folder".into(),
+        width_fraction: 1.0,
+        existence: crate::model::Existence::Open,
+        kind: CardKind::Repository(view.clone()),
+    });
+    workspace
+        .repository_navigation
+        .insert(card, navigation.clone());
+    let store = StateStore::open(
+        root.join("navigation.sqlite3"),
+        crate::model::BootId::new("editor-navigation-test"),
+    )
+    .unwrap();
+    store
+        .save_workspace(
+            &workspace,
+            SnapshotBase {
+                workspace: 0,
+                cards: &std::collections::BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert_eq!(restored.repository_navigation[&card], navigation);
+    let mut reopened = RepositoryRuntime::new_directory(view);
+    reopened.restore_navigation(&restored.repository_navigation[&card]);
+    let task = reopened.initial_load(card);
+    assert_eq!(
+        reopened.navigation(),
+        Some(navigation.clone()),
+        "a snapshot during hydration retains the pending caret"
+    );
+    drop(repository_widget::test_support::finish(&mut reopened, task).await);
+    assert_eq!(
+        reopened.selected_path(),
+        Some(std::path::Path::new("notes.txt"))
+    );
+    assert_eq!(reopened.navigation(), Some(navigation));
+    assert_eq!(
+        reopened.editor_text().as_deref(),
+        Some(
+            std::fs::read_to_string(root.join("notes.txt"))
+                .unwrap()
+                .as_str()
+        )
+    );
+    assert!(!reopened.is_dirty());
+    assert_eq!(
+        reopened.take_restored_editor_focus(card),
+        Some(editor_focus_id(card))
+    );
+    assert!(reopened.take_restored_editor_focus(card).is_none());
+}

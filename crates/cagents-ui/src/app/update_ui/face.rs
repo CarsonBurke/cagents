@@ -15,7 +15,19 @@ use crate::{
     },
 };
 
-const CARRY_ON: &str = "Chats and terminals carry on";
+const CARRY_ON: &str = "chats and terminals carry on";
+
+fn chip_label(button: &Button) -> &'static str {
+    match button {
+        Button::Update { .. } => "Update",
+        Button::Updating { .. } => "Updating…",
+        Button::GoingBack { .. } => "Going back…",
+    }
+}
+
+fn chip_tip(button: &Button) -> String {
+    format!("{} — {CARRY_ON}", button.label())
+}
 
 #[derive(Default)]
 pub(super) struct Face {
@@ -24,10 +36,16 @@ pub(super) struct Face {
     pressed: Option<Button>,
     /// The button's label and its shaped width, measured as it changes rather
     /// than on every layout of the tab strip.
-    chip: Option<(String, f32)>,
-    /// Whether this window said that it was updated, and so also says when
-    /// the linked computers have followed.
-    said_updated: bool,
+    chip: Option<(&'static str, f32)>,
+    /// The version this window announced as updated, while waiting for linked
+    /// computers to follow.
+    said_updated: Option<String>,
+    /// Last rendered `(news, exceptions)` for the active updated notice, so
+    /// identical status updates do not re-record it.
+    last_updated_notice: Option<(String, Vec<String>)>,
+    /// Whether a manual "Check again" request to the local background service
+    /// is currently in flight, preventing duplicate concurrent IPC calls.
+    asking_check: bool,
     news: Option<async_channel::Receiver<Status>>,
 }
 
@@ -49,10 +67,10 @@ impl Face {
     }
 
     fn measure(&mut self) {
-        let label = self.button().map(|button| button.label());
-        if label.as_ref() != self.chip.as_ref().map(|(label, _)| label) {
+        let label = self.button().map(|button| chip_label(&button));
+        if label != self.chip.map(|(label, _)| label) {
             self.chip = label.map(|label| {
-                let width = chrome_ui::measure_tab_title(&label);
+                let width = chrome_ui::measure_tab_title(label);
                 (label, width)
             });
         }
@@ -223,21 +241,53 @@ impl Cagents {
     pub(super) fn update_stands(&mut self, status: Status) -> Task<Message> {
         let mut task = Task::none();
         let running = &status.here.running;
-        let news = if status.here.updated.is_some() {
-            self.update_ui.face.said_updated = status.all_run().is_none();
+        let went_back_by_choice = status
+            .here
+            .updated
+            .as_ref()
+            .is_some_and(|from| precedes(running, from));
+        let notice_update = if status.here.updated.is_some() {
+            let news = status.updated();
+            let exceptions = status.exceptions();
+            let waiting = !went_back_by_choice
+                && status.computer_counts().is_some()
+                && status.all_run().is_none();
+            self.update_ui.face.said_updated = waiting.then(|| running.clone());
+            self.update_ui.face.last_updated_notice =
+                waiting.then(|| (news.clone(), exceptions.clone()));
             task = seen(running.clone());
-            Some(status.updated())
-        } else if self.update_ui.face.said_updated {
-            status.all_run().inspect(|_| {
-                self.update_ui.face.said_updated = false;
-            })
+            Some((news, exceptions))
+        } else if let Some(announced) = self.update_ui.face.said_updated.as_deref() {
+            if announced != running || status.computer_counts().is_none() {
+                self.update_ui.face.said_updated = None;
+                self.update_ui.face.last_updated_notice = None;
+                None
+            } else {
+                let next = (status.updated(), status.exceptions());
+                let all_done = status.all_run().is_some();
+                if all_done {
+                    self.update_ui.face.said_updated = None;
+                }
+                if self.update_ui.face.last_updated_notice.as_ref() != Some(&next) {
+                    self.update_ui.face.last_updated_notice = (!all_done).then(|| next.clone());
+                    Some(next)
+                } else {
+                    if all_done {
+                        self.update_ui.face.last_updated_notice = None;
+                    }
+                    None
+                }
+            }
         } else {
             None
         };
-        if let Some(news) = news {
-            let mut notice = TransientNotice::success(Raised::Asked, news)
-                .with_key(NoticeKey::Updated(running.clone()));
-            let exceptions = status.exceptions();
+        if let Some((news, exceptions)) = notice_update {
+            let key = if went_back_by_choice {
+                NoticeKey::WentBackByChoice(running.clone())
+            } else {
+                NoticeKey::Updated(running.clone())
+            };
+            let mut notice = TransientNotice::success(Raised::Asked, news).with_key(key);
             if !exceptions.is_empty() {
                 notice = notice.with_details(exceptions.join("\n"));
             }
@@ -336,33 +386,49 @@ impl Cagents {
     }
 
     /// Someone puts away the notice `id`, or every one. A version that didn't
-    /// work here is then no news in any window.
-    pub(in crate::app) fn put_update_news_aside(&self, id: Option<u64>) -> Task<Message> {
-        Task::batch(self.notices.recent().filter_map(|entry| {
-            let Some(NoticeKey::WentBack(version)) = &entry.notice.key else {
-                return None;
-            };
-            id.is_none_or(|id| entry.id == id)
-                .then(|| seen(version.clone()))
-        }))
+    /// work here is then no news in any window, and a dismissed updated notice
+    /// stops re-opening for intermediate linked-computer updates.
+    pub(in crate::app) fn put_update_news_aside(&mut self, id: Option<u64>) -> Task<Message> {
+        let mut clear_updated = false;
+        let seen_went_back: Vec<_> = self
+            .notices
+            .recent()
+            .filter(|entry| id.is_none_or(|id| entry.id == id))
+            .filter_map(|entry| match &entry.notice.key {
+                Some(NoticeKey::WentBack(version)) => Some(seen(version.clone())),
+                Some(NoticeKey::Updated(version))
+                    if self.update_ui.face.said_updated.as_deref() == Some(version.as_str()) =>
+                {
+                    clear_updated = true;
+                    None
+                }
+                _ => None,
+            })
+            .collect();
+        if clear_updated {
+            self.update_ui.face.said_updated = None;
+            self.update_ui.face.last_updated_notice = None;
+        }
+        Task::batch(seen_went_back)
     }
 
     pub(super) fn face_control(&self) -> Option<Element<'_, Message>> {
         let button = self.update_ui.face.button()?;
-        let (hint, press) = match &button {
+        let (selected, press) = match &button {
             Button::Update { version } => (
-                CARRY_ON,
+                true,
                 (!self.modal_is_open())
                     .then(|| Message::UpdateUi(Action::UpdateTo(version.clone()))),
             ),
-            Button::Updating { .. } | Button::GoingBack { .. } => (CARRY_ON, None),
+            Button::Updating { .. } | Button::GoingBack { .. } => (false, None),
         };
-        let label = button.label();
+        let label = chip_label(&button);
+        let hint = chip_tip(&button);
         let content = widget::row::with_children(vec![
             widget::icon(Icon::Update.into())
                 .size(design::ROW_ICON_SIZE)
                 .into(),
-            widget::text(label.clone())
+            widget::text(label)
                 .size(design::TEXT_BODY)
                 .line_height(iced::widget::text::LineHeight::Absolute(
                     design::LINE_BODY.into(),
@@ -378,13 +444,17 @@ impl Cagents {
                 .center_y(Length::Fill),
         )
         .name(label)
-        .selected(true)
-        .class(crate::ui_controls::control_style(true, None))
+        .selected(selected)
+        .class(crate::ui_controls::control_style(selected, None))
         .height(design::PRIMARY_CONTROL_SIZE)
         .padding([0.0, space::S])
         .id(widget::Id::new(WAITING_CONTROL_ID))
         .on_press_maybe(press);
-        Some(crate::interaction::tooltip(control, hint))
+        Some(if selected {
+            crate::interaction::tooltip(control, hint)
+        } else {
+            crate::interaction::disabled_tooltip(control, hint)
+        })
     }
 
     /// Whether the service gets new versions and starts them, so that this
@@ -399,13 +469,91 @@ impl Cagents {
         self.settings.check_for_updates && !self.service_updates()
     }
 
+    /// Whether a background-service check or switch is already in flight, so
+    /// manual check actions should be ignored.
+    pub(super) fn face_check_in_flight(&self) -> bool {
+        self.update_ui.face.asking_check
+            || matches!(
+                self.update_ui.face.button(),
+                Some(Button::Updating { .. } | Button::GoingBack { .. })
+            )
+            || self
+                .update_ui
+                .face
+                .status
+                .as_ref()
+                .is_some_and(|status| status.here.checking)
+    }
+
+    /// Whether About offers "Check again" to wake the local background service.
+    pub(super) fn can_retry_service_check(&self) -> bool {
+        let Some(status) = self.update_ui.face.status.as_ref() else {
+            return false;
+        };
+        self.update_ui.face.button().is_none()
+            && status.here.preparing.is_none()
+            && !status.here.checking
+            && !self.update_ui.face.asking_check
+            && (status.here.trouble.is_some() || status.here.offline)
+    }
+
+    /// Asks the local background service to check for updates now.
+    pub(super) fn ask_service_to_check(&mut self) -> Task<Message> {
+        if self.update_ui.face.asking_check {
+            return Task::none();
+        }
+        self.update_ui.face.asking_check = true;
+        cosmic::task::future(async {
+            let result = tokio::task::spawn_blocking(|| {
+                let socket = crate::terminal_ipc::local_daemon_socket_path()
+                    .map_err(|error| error.to_string())?;
+                let answer = crate::terminal_ipc::any_version::ask(
+                    &socket,
+                    &crate::terminal_ipc::any_version::Ask::new(
+                        crate::terminal_ipc::any_version::PREPARE,
+                    ),
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .map_err(|error| error.to_string())?;
+                match answer {
+                    crate::terminal_ipc::any_version::Answer {
+                        prepare: Some(accepted),
+                        ..
+                    } if accepted.accepted => Ok(()),
+                    crate::terminal_ipc::any_version::Answer {
+                        refused: Some(refused),
+                        ..
+                    } => Err(refused.why),
+                    _ => Err("The background service is an older version.".to_owned()),
+                }
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+            Message::UpdateUi(Action::ServiceCheckAsked(result))
+        })
+    }
+
+    pub(super) fn service_check_answered(&mut self, result: Result<(), String>) {
+        self.update_ui.face.asking_check = false;
+        if let Err(error) = result {
+            self.status = Some(TransientNotice::failure(
+                Raised::Asked,
+                "Couldn't check for updates. Try again.",
+                error,
+            ));
+        }
+    }
+
     /// Where updates stand, for About, once the service has something to say.
     /// `looked` and `check` are what this window found when it was asked to
     /// look, and the button that asks it.
     pub(super) fn face_summary(
         &self,
         looked: &str,
+        looked_failed: bool,
         check: Option<&'static str>,
+        can_check_by_hand: bool,
     ) -> Option<UpdateFace> {
         let status = self.update_ui.face.status.as_ref()?;
         let button = self.update_ui.face.button();
@@ -413,11 +561,16 @@ impl Cagents {
         if !(serves || status.speaks() || button.is_some()) {
             return None;
         }
+        let asking =
+            self.update_ui.face.asking_check && button.is_none() && status.here.preparing.is_none();
         // The service doesn't look by itself then, so the person does it here.
         let by_hand = serves
             && !self.settings.check_for_updates
             && button.is_none()
             && status.here.preparing.is_none()
+            && !status.here.checking
+            && !status.here.offline
+            && !asking
             && status.here.trouble.is_none();
         let found = match &self.update_ui.result {
             Some(UpdateState::Available { release }) if by_hand => Some(release),
@@ -426,12 +579,36 @@ impl Cagents {
         // A window can stay open while the service goes on to what it found.
         let runs = found.is_some_and(|it| !precedes(&status.here.running, &it.version));
         let found = found.filter(|_| !runs);
+        let manual_result = self.update_ui.checking
+            || self.update_ui.check_error.is_some()
+            || self.update_ui.result.is_some();
+        let use_looked = by_hand
+            && !runs
+            && (manual_result
+                || (status.here.went_back.is_none() && status.here.skipped.is_none()));
+        let stands = match &button {
+            Some(going @ (Button::Updating { .. } | Button::GoingBack { .. })) => going.label(),
+            None if asking => "Checking for updates…".to_owned(),
+            None if use_looked => looked.to_owned(),
+            Some(Button::Update { .. }) | None => status.stands(),
+        };
+        let trouble = match &button {
+            Some(_) => false,
+            None if asking => false,
+            None if use_looked => looked_failed,
+            None => status.has_trouble(),
+        };
+        let (check, can_check) = if self.can_retry_service_check() {
+            (Some("Check again"), true)
+        } else {
+            (
+                check.filter(|_| by_hand && found.is_none()),
+                can_check_by_hand,
+            )
+        };
         Some(UpdateFace {
-            stands: match &button {
-                Some(going @ (Button::Updating { .. } | Button::GoingBack { .. })) => going.label(),
-                None if by_hand && !runs => looked.to_owned(),
-                Some(Button::Update { .. }) | None => status.stands(),
-            },
+            stands,
+            trouble,
             back: match &button {
                 Some(Button::Updating { .. } | Button::GoingBack { .. }) => None,
                 Some(Button::Update { .. }) | None => status.here.back.clone(),
@@ -440,12 +617,14 @@ impl Cagents {
                 Some(Button::Update { version }) => Some(version),
                 _ => found.map(|release| release.version.clone()),
             },
-            check: check.filter(|_| by_hand && found.is_none()),
+            check,
+            can_check,
             notes: match found {
                 Some(release) => Some(release.url.clone()),
                 None => status.offer.as_ref().and_then(|offer| offer.notes.clone()),
             },
             computers: status.exceptions(),
+            linked_computers: status.linked_computers(),
         })
     }
 }

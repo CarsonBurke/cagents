@@ -836,7 +836,8 @@ fn model_scope(provider: Provider, window: &UsageWindow) -> Option<&str> {
 /// Whether `window` is an allowance of `model`'s own, apart from what all of
 /// the account's work draws on.
 #[cfg(feature = "host")]
-pub(super) fn draws_on(provider: Provider, model: &str, window: &UsageWindow) -> bool {
+#[doc(hidden)]
+pub fn draws_on(provider: Provider, model: &str, window: &UsageWindow) -> bool {
     let variant = CommandVariant {
         provider,
         model: Some(model),
@@ -982,7 +983,11 @@ impl fmt::Display for RoutingRefusal {
             Self::UsageUnconfirmed { gap } => {
                 write!(f, "Model usage limit could not be verified because {gap}")
             }
-            Self::Limited { .. } => f.write_str("The provider is limiting usage"),
+            Self::Limited { reset_ms: Some(_) } => f.write_str("The provider is limiting usage"),
+            // The provider said no, and none of its figures says why.
+            Self::Limited { reset_ms: None } => {
+                f.write_str("The provider isn't taking work on this account right now")
+            }
             Self::PermissionDenied => f.write_str("Permission denied"),
             Self::AccountUnavailable => f.write_str("Account unavailable"),
             Self::LowAllowance {
@@ -1980,13 +1985,14 @@ pub fn keep_antigravity_pool(model: Option<&str>, windows: &mut Vec<RemainingWin
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum AntigravityPool {
+#[doc(hidden)]
+pub enum AntigravityPool {
     Gemini,
     ClaudeAndGpt,
 }
 
 impl AntigravityPool {
-    pub(super) fn for_model(model: &str) -> Option<Self> {
+    pub fn for_model(model: &str) -> Option<Self> {
         if model.starts_with("gemini-") {
             Some(Self::Gemini)
         } else if model.starts_with("claude-") || model.starts_with("gpt-oss-") {
@@ -1996,10 +2002,7 @@ impl AntigravityPool {
         }
     }
 
-    pub(super) fn group<'a>(
-        self,
-        windows: impl IntoIterator<Item = &'a UsageWindow>,
-    ) -> Option<&'a str> {
+    pub fn group<'a>(self, windows: impl IntoIterator<Item = &'a UsageWindow>) -> Option<&'a str> {
         // The provider's bucket IDs identify the group. All windows in
         // that group apply, including periods added by the provider.
         let mut groups = windows
@@ -2063,7 +2066,7 @@ impl AntigravityPool {
         )
     }
 
-    pub(super) fn bucket(window: &super::UsageWindow) -> Option<(&str, &str)> {
+    pub fn bucket(window: &super::UsageWindow) -> Option<(&str, &str)> {
         if window.kind != WindowKind::Scoped {
             return None;
         }

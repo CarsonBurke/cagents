@@ -51,14 +51,6 @@ pub struct Archived {
     pub moved: usize,
 }
 
-#[cfg(feature = "host")]
-mod removal;
-#[cfg(feature = "host")]
-pub use removal::{archive, archive_accounts, removal_plan};
-
-#[cfg(feature = "host")]
-pub mod transactions;
-
 #[cfg(any(feature = "ui", feature = "host"))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Created {

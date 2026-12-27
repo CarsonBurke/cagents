@@ -185,9 +185,9 @@ use super::{
     permission_mode, permission_settings, rollout, sandbox_limit, session_notice, string,
     thread_name,
 };
-use crate::account::handoff::{codex_histories, codex_history};
 use crate::agent::Provider;
 use crate::chat::protocol::RecordedMode;
+use crate::handoff::{codex_histories, codex_history};
 use crate::project_trust::CodexTrust;
 
 /// Why the mode of a chat isn't confirmed. [`Codex::ask_for_mode`] adds what

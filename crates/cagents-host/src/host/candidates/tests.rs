@@ -1220,7 +1220,14 @@ fn feedback_whose_new_agent_ends_while_it_waits_for_a_slot_failed_to_start() {
         SessionStatus::Pending,
     );
 
-    agent_execution::close_owned(&host, &Origin::User, agent, None).unwrap();
+    agent_execution::close_owned(
+        &host,
+        &Origin::User,
+        agent,
+        None,
+        crate::chat::StopCause::Person,
+    )
+    .unwrap();
     assert_delivery(
         FeedbackDelivery::FailedToStart {
             agent,

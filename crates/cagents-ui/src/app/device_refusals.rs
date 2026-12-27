@@ -87,6 +87,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::ContinueOperation { key, .. }
         | A::SkipOperation { key, .. }
         | A::UndoDiscard { key }
+        | A::DismissDiscardUndo { key, .. }
         | A::CommitMessageChanged { key, .. }
         | A::CommitSubjectEditorCursor { key, .. }
         | A::CommitEditorCursor { key, .. }
@@ -203,6 +204,8 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::OpenCard { .. }
         | A::OpenInNewSlot(_)
         | A::OpenPaletteResultInNewSlot(_)
+        // Which tabs are closed is this window's own.
+        | A::ReopenTabs(_)
         // Marking read is this window's own record of what was seen.
         | A::MarkChannelRead(_)
         | A::MarkWorktreeRead(..)
@@ -222,7 +225,6 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::NextFailed
         | A::SetWorktreePanel { .. }
         | A::CancelDiscard
-        | A::DismissDiscardUndo { .. }
         | A::CancelGitConfirmation
         | A::CancelPublish { .. }
         | A::Resize { .. }
@@ -743,6 +745,7 @@ mod tests {
         }
         for action in [
             SidebarAction::MarkChannelRead(channel),
+            SidebarAction::ReopenTabs(channel),
             SidebarAction::DeleteRow(SelectionRow::Card(card)),
             SidebarAction::ProjectCommand {
                 project_id: there,
@@ -1182,7 +1185,9 @@ mod tests {
         drop(task);
         place_card_on(&mut app, card, away());
         let entries = app.inspector_toolbar_entries(card, false);
-        assert_eq!(entries.len(), super::super::inspector_toolbar::ORDER.len());
+        // An editor's inspector lists its changes, so it has no View changes.
+        let kinds: Vec<_> = entries.iter().map(|entry| entry.kind).collect();
+        assert_eq!(kinds, super::super::inspector_toolbar::ORDER[..3]);
         for entry in &entries {
             assert_eq!(
                 entry.press.as_ref().err().map(|reason| reason.as_ref()),

@@ -1,5 +1,3 @@
-mod tall_rows;
-
 fn sidebar_props(model: &SidebarModel, state: &SidebarState) -> SidebarProjectsProps {
     SidebarProjectsProps::capture(model, state, false, false)
 }
@@ -393,6 +391,90 @@ fn compact_attention_terminal(id: CardId) -> crate::model::CardState {
             },
         }),
     }
+}
+
+/// A chat is told of on its channel's project, through any open pane of its
+/// conversation; on no row when channels of two projects hold it or two rows
+/// share its checkout; and not at all once its own pane closes.
+#[test]
+fn a_chat_is_placed_by_its_whole_conversation() {
+    use crate::model::{CardKind, Existence, ProjectChannel, Tombstone, WorkspaceState};
+
+    let closed = || Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 0,
+            reason: None,
+        },
+    };
+    let first = project();
+    let mut second = project();
+    second.id = project_id(99);
+    let terminal = compact_attention_terminal(CardId::new());
+    let CardKind::Terminal(session) = &terminal.kind else {
+        unreachable!("the card holds a terminal");
+    };
+    let mut chat = terminal.clone();
+    chat.id = CardId::new();
+    chat.kind = CardKind::Chat(crate::chat::Session {
+        id: session.id,
+        launch: crate::chat::Launch {
+            provider: crate::agent::Provider::Claude,
+            recipe: session.launch.clone(),
+            session_id: None,
+            draft_model: None,
+        },
+        proof: None,
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: Default::default(),
+    });
+    // Each holds the conversation's terminal rather than its chat.
+    let channel = |project: ProjectId| ProjectChannel {
+        id: ChannelId::new(),
+        project_id: project,
+        title: "Tokens".into(),
+        title_source: Default::default(),
+        ordinal: 0,
+        shared: false,
+        cards: vec![terminal.id],
+        focused: None,
+        checkout: None,
+    };
+    let state = SidebarState::default();
+    let told = |durable: &WorkspaceState, projects: &[SidebarProject]| {
+        state
+            .chat_rows(&ChatPlaces::new(durable, projects), [(chat.id, ())])
+            .into_keys()
+            .collect::<Vec<_>>()
+    };
+    let mut durable = WorkspaceState {
+        cards: vec![terminal.clone(), chat.clone()].into(),
+        channels: vec![channel(first.id)],
+        ..Default::default()
+    };
+    let linked = &first.worktrees[1];
+    durable.card_scopes.insert(chat.id, linked.path.clone());
+    let alone = [first.clone()];
+    let both = [first.clone(), second.clone()];
+    assert_eq!(told(&durable, &alone), vec![ChatRow::Project(first.id)]);
+    durable.channels.push(channel(second.id));
+    assert!(told(&durable, &alone).is_empty(), "two projects hold it");
+
+    // A closed pane keeps its conversation in no channel.
+    durable.cards[0].existence = closed();
+    assert_eq!(
+        told(&durable, &alone),
+        vec![
+            ChatRow::Worktree(first.id, linked.id),
+            ChatRow::Worktrees(first.id),
+            ChatRow::Project(first.id),
+        ]
+    );
+    assert!(told(&durable, &both).is_empty(), "two rows share the path");
+
+    durable.cards[1].existence = closed();
+    assert!(told(&durable, &alone).is_empty(), "its pane closed");
 }
 
 #[test]
@@ -1420,7 +1502,7 @@ fn shuffled_unknown_projects_use_a_stable_fallback_then_durable_order() {
 
 #[test]
 fn required_review_policy_does_not_claim_the_viewer_was_requested() {
-    let mut pull_request = crate::pull_request_review::test_support::pull_request(51);
+    let mut pull_request = crate::github::fixture_pull_request(51);
     for decision in ["REVIEW_REQUIRED", "CHANGES_REQUESTED"] {
         pull_request.review_decision = Some(crate::github::RemoteValue(decision.into()));
         let row =
@@ -3387,8 +3469,7 @@ fn rail_cells_keep_one_size_and_their_badges_inside_it() {
             true,
             Some(1),
             "",
-            false,
-            None,
+            ChannelOffers::default(),
         );
         let mut tree = Tree::new(&element);
         let node = element.as_widget_mut().layout(
@@ -3434,8 +3515,7 @@ fn channel_hover_delete_targets_its_row_and_the_rail_cell_opens_it() {
             compact,
             Some(1),
             "",
-            false,
-            None,
+            ChannelOffers::default(),
         );
         let mut tree = Tree::new(&element);
         let width = if compact { rail::CELL_WIDTH } else { 240.0 };
@@ -3669,8 +3749,7 @@ fn channel_row_layout(channel: &SidebarChannel, width: f32, hovered: bool) -> Ch
         false,
         Some(1),
         "",
-        false,
-        None,
+        ChannelOffers::default(),
     );
     let renderer = headless_renderer();
     let mut tree = Tree::new(&element);
@@ -3885,10 +3964,12 @@ fn left_words(words: &str, detail: Option<&str>) -> Option<Unfinished> {
     Unfinished::of([&left_fact(words, detail)])
 }
 
-/// An agent out of usage goes on by itself or waits for the person, so its
-/// row says until when, counts it once and offers nothing to settle.
+/// An agent out of usage goes on by itself or waits for the person. Its
+/// row's mark says so and its tooltip says until when: the words never stand
+/// beside the mark to take the title's room. It is counted once and offers
+/// nothing to settle.
 #[test]
-fn a_row_says_until_when_its_agent_is_out_of_usage() {
+fn a_row_marks_an_agent_out_of_usage_and_its_tooltip_says_until_when() {
     let limit = crate::agent_execution::directory::UsageLimit {
         summary: "Claude weekly limit reached".into(),
         reset: None,
@@ -3904,24 +3985,28 @@ fn a_row_says_until_when_its_agent_is_out_of_usage() {
     let left = Unfinished::of([&fact]).unwrap();
     let attention = AttentionSummary::card(Some(crate::agent::ActivityState::Working), false, None)
         .limited(true);
-    assert_eq!(
-        Unfinished::shown(Some(&left), attention),
-        Some(fact.words.as_str())
+    assert_eq!(attention.state(), Some(AttentionState::Limited));
+    assert!(!Unfinished::shows(Some(&left), attention));
+    assert!(
+        left.described
+            .to_lowercase()
+            .contains(&fact.words.to_lowercase()),
+        "{:?}",
+        left.described
     );
     assert_eq!(Unfinished::news(Some(&left), attention), "");
     assert!(!left.settles);
-    // Another stop's words never stand beside the mark, whichever is first.
+    // Nor does another stop's mark, whichever is first.
     let both = [left_fact("cut off", None), fact.clone()];
     let both = Unfinished::of(&both).unwrap();
     assert!(both.settles);
-    assert_eq!(
-        Unfinished::shown(Some(&both), attention),
-        Some(fact.words.as_str())
-    );
-    assert_eq!(
-        Unfinished::shown(left_words("cut off", None).as_ref(), attention),
-        None
-    );
+    assert!(!Unfinished::shows(Some(&both), attention));
+    // A stop that has no mark of its own has the one for what may be
+    // unfinished, but being out of usage never does.
+    let rest = AttentionSummary::default();
+    let refused = left_words("start refused", None);
+    assert!(Unfinished::shows(refused.as_ref(), rest));
+    assert!(!Unfinished::shows(Some(&left), rest));
 }
 
 /// A failure that both the members and the line on what stopped them tell is
@@ -3954,86 +4039,71 @@ fn left_unfinished(channel: SidebarChannel, words: &str, detail: Option<&str>) -
     channel.with_unfinished(left_words(words, detail))
 }
 
-/// The words stand whole at the row's end at every width the sidebar takes,
-/// and the title has the rest of the room, which a long one fades in. A row
-/// that left nothing keeps all of it for its title.
+/// What a channel left unfinished is one mark at its row's end, never words
+/// that would take the title's room, and only at rest: an agent at work
+/// there, or one that waits on the person or a usage limit, or a run whose
+/// outcome is unknown, has the end instead.
 #[test]
-fn what_a_channel_left_unfinished_shortens_its_title() {
-    for title in [
-        "Release prep".to_owned(),
-        "Investigate the stall ".repeat(4),
-    ] {
-        let quiet = channel_with(&title, &[], 1);
-        let left = left_unfinished(quiet.clone(), "cut off", None);
-        let mut whole = None;
-        for width in [
-            EXPANDED_WIDTH_MIN,
-            DEFAULT_EXPANDED_WIDTH,
-            EXPANDED_WIDTH_MAX,
-        ] {
-            let row = channel_row_layout(&left, width, false);
-            let words = row
-                .texts
-                .iter()
-                .find(|(text, _)| text == "cut off")
-                .unwrap_or_else(|| panic!("{title:?} shows its words at {width}px"))
-                .1;
-            assert_eq!(*whole.get_or_insert(words.width), words.width, "{width}px");
-            assert!(row.title.x + row.title.width <= words.x, "{width}px");
-            assert!(words.x + words.width <= width, "{width}px");
+fn what_a_channel_left_unfinished_is_one_mark_at_rest() {
+    let one = AttentionSummary::default;
+    let cases = [
+        (one(), true),
+        (AttentionSummary { unread: 2, ..one() }, true),
+        (
+            AttentionSummary {
+                working: 1,
+                ..one()
+            },
+            false,
+        ),
+        (
+            AttentionSummary {
+                waiting: 1,
+                ..one()
+            },
+            false,
+        ),
+        (
+            AttentionSummary {
+                limited: 1,
+                ..one()
+            },
+            false,
+        ),
+        (
+            AttentionSummary {
+                unconfirmed: 1,
+                ..one()
+            },
+            false,
+        ),
+    ];
+    let left = left_words("cut off", None);
+    for (attention, marks) in cases {
+        assert_eq!(
+            Unfinished::shows(left.as_ref(), attention),
+            marks,
+            "{attention:?}"
+        );
+        let quiet = channel_with("Release prep", &[], 1).with_attention(attention);
+        let row = left_unfinished(quiet.clone(), "cut off", None);
+        for width in [EXPANDED_WIDTH_MIN, DEFAULT_EXPANDED_WIDTH] {
+            let with = channel_row_layout(&row, width, false);
             assert!(
-                row.title.width >= 80.0,
-                "{title:?} is still readable at {width}px: {:?}",
-                row.title
+                !with.texts.iter().any(|(text, _)| text == "cut off"),
+                "{attention:?} at {width}px says it in words"
             );
-            let unmarked = channel_row_layout(&quiet, width, false).title;
-            assert_eq!(row.title.x, unmarked.x, "{width}px");
-            assert!(row.title.width < unmarked.width, "{width}px");
+            // One mark is as wide as any other, so the title loses its room
+            // only where the row had no mark at all.
+            let without = channel_row_layout(&quiet, width, false);
+            let gives_way = with.title.width < without.title.width - 0.5;
+            assert_eq!(
+                gives_way,
+                attention.state().is_none(),
+                "{attention:?} at {width}px"
+            );
         }
     }
-}
-
-/// An agent at work in the channel, or waiting on the person or a usage
-/// limit, is what its row shows, and so is a run whose outcome is unknown.
-/// Other news leaves the words.
-#[test]
-fn a_channel_shows_what_it_left_unfinished_only_at_rest() {
-    let row = |attention: AttentionSummary| {
-        let channel = channel_with("Release prep", &[], 1).with_attention(attention);
-        let left = left_unfinished(channel.clone(), "cut off", None);
-        let without = channel_row_layout(&channel, 300.0, false);
-        let with = channel_row_layout(&left, 300.0, false);
-        let words = with.texts.iter().any(|(text, _)| text == "cut off");
-        (words, without, with)
-    };
-    let one = AttentionSummary::default;
-    for attention in [
-        AttentionSummary {
-            working: 1,
-            ..one()
-        },
-        AttentionSummary {
-            waiting: 1,
-            ..one()
-        },
-        AttentionSummary {
-            limited: 1,
-            ..one()
-        },
-    ] {
-        let (words, without, with) = row(attention);
-        assert!(!words, "{attention:?}");
-        assert_eq!(without.leaves, with.leaves, "{attention:?}");
-    }
-    let (words, _, _) = row(AttentionSummary { unread: 2, ..one() });
-    assert!(words, "unread news stands beside the words");
-    let unknown = AttentionSummary {
-        unconfirmed: 1,
-        ..one()
-    };
-    let (words, without, with) = row(unknown);
-    assert!(!words, "an unknown outcome is for the user to look at");
-    assert_eq!(without.leaves, with.leaves, "so its mark stands instead");
 }
 
 /// The row's tooltip and name say all of it, whether or not the row has
@@ -4054,11 +4124,12 @@ fn a_channels_tooltip_and_name_say_what_it_left_unfinished() {
     );
 }
 
-/// Only a row that speaks for unfinished work offers to settle it, and only
-/// a worktree's with news to read it.
+/// Only a row that speaks for unfinished work offers to settle it, only a
+/// worktree's with news to read it, and only a channel's with closed tabs to
+/// reopen them.
 #[test]
 fn a_row_offers_to_settle_and_read_what_it_shows() {
-    use super::project_list::{MARK_DONE_LABEL, MARK_READ_LABEL};
+    use super::project_list::{MARK_DONE_LABEL, MARK_READ_LABEL, REOPEN_TABS_LABEL};
     let row = |unfinished: bool| {
         let channel = channel_with("Release prep", &[], 1);
         let channel = if unfinished {
@@ -4075,8 +4146,7 @@ fn a_row_offers_to_settle_and_read_what_it_shows() {
             false,
             Some(1),
             "",
-            false,
-            None,
+            ChannelOffers::default(),
         );
         (channel.id, chosen_in_menu(element, MARK_DONE_LABEL))
     };
@@ -4085,6 +4155,31 @@ fn a_row_offers_to_settle_and_read_what_it_shows() {
     assert_eq!(
         sent.expect("the menu offers it").last(),
         Some(&SidebarAction::MarkDone(SelectionRow::Channel(channel)))
+    );
+
+    let reopen = |closed_tabs| {
+        let channel = channel_with("Release prep", &[], 1);
+        let element = channel_view(
+            &project(),
+            &channel,
+            Listing::Live,
+            channel.attention,
+            false,
+            false,
+            Some(1),
+            "",
+            ChannelOffers {
+                closed_tabs,
+                ..Default::default()
+            },
+        );
+        (channel.id, chosen_in_menu(element, REOPEN_TABS_LABEL))
+    };
+    assert_eq!(reopen(false).1, None);
+    let (channel, sent) = reopen(true);
+    assert_eq!(
+        sent.expect("the menu offers it").last(),
+        Some(&SidebarAction::ReopenTabs(channel))
     );
 
     let (project, worktree) = (project_id(17), worktree(1, "feature", false).id);
@@ -4225,8 +4320,7 @@ fn a_channels_tooltip_and_name_list_every_member() {
             false,
             Some(1),
             "",
-            false,
-            None,
+            ChannelOffers::default(),
         ),
     );
     assert!(names.iter().any(|name| name.contains(members)), "{names:?}");
@@ -4259,7 +4353,7 @@ fn a_channel_title_reaches_the_row_end_under_its_delete() {
             );
             if let Some((_, badge)) = row.badge() {
                 assert!(
-                    badge.x + badge.width <= row.delete.x - QUICK_DELETE_LEAD,
+                    badge.x + badge.width <= row.delete.x - END_CONTROLS_LEAD,
                     "{:?} at {width}px: the badge {badge:?} runs under {:?}",
                     channel.title,
                     row.delete
@@ -4414,8 +4508,7 @@ fn row_quick_delete_centers_its_glyph_in_the_whole_hit_area() {
             false,
             Some(1),
             "",
-            false,
-            None,
+            ChannelOffers::default(),
         ),
         Size::new(width, WORKTREE_ROW_HEIGHT),
         hover,
@@ -5246,7 +5339,6 @@ fn project_filters_restore_native_scroll_without_viewport_messages() {
                 .into(),
             filter,
             row_interaction::StickyViewport::default(),
-            Default::default(),
         )
     };
     let mut element = make(SidebarFilter::All, 1_000.0);
@@ -5584,7 +5676,6 @@ fn navigation_rows_share_one_content_grid() {
                 None,
                 false,
                 row_interaction::StickyViewport::default(),
-                &Default::default(),
             ),
             width,
         )
@@ -5650,18 +5741,15 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
     assert!(active(false, &theme).background.is_none());
     assert!(hovered(false, &theme).background.is_none());
     assert!(pressed(false, &theme).background.is_none());
-    // Keyboard focus is an accent ring, never a fill: a fill would read as
-    // hover or as a second selection.
+    // Keyboard focus on an unselected row uses the soft neutral focus fill
+    // with no accent outline.
     let focused = hovered(true, &theme);
-    assert!(
-        focused.background.is_none(),
-        "keyboard focus does not fill the row"
+    assert_eq!(
+        focused.background,
+        Some(cosmic::iced::Background::Color(design::focus_fill(&theme))),
+        "keyboard focus fills an unselected row with the neutral focus fill"
     );
-    assert!(
-        focused.outline_width > 0.0,
-        "keyboard focus remains visible"
-    );
-    assert_eq!(focused.outline_color, design::accent_color(&theme));
+    assert_eq!(focused.outline_width, 0.0);
     assert_eq!(
         focused.border_radius,
         theme.cosmic().corner_radii.radius_s.into()
@@ -5697,10 +5785,14 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
 #[test]
 fn a_row_of_a_list_whose_headers_pin_is_ringed_inside_itself() {
     let theme = cosmic::Theme::dark();
-    for style in [
-        row_button_style::<false, false, PINNING_FILL>(false),
-        pinning_row_style(false),
-        pinning_row_style(true),
+    let hc = cosmic::Theme::dark_hc();
+    // Selected pinning rows draw a neutral focus edge inside themselves;
+    // unselected ones use the neutral focus fill (plus an inner neutral edge
+    // in high contrast). Never an outer outline or accent color.
+    for (style, selected) in [
+        (row_button_style::<false, false, PINNING_FILL>(false), false),
+        (pinning_row_style(false), false),
+        (pinning_row_style(true), true),
     ] {
         let theme::Button::Custom {
             active,
@@ -5715,8 +5807,15 @@ fn a_row_of_a_list_whose_headers_pin_is_ringed_inside_itself() {
             assert_eq!(state(false, &theme).border_width, 0.0);
             let focused = state(true, &theme);
             assert_eq!(focused.outline_width, 0.0);
-            assert!(focused.border_width > 0.0);
-            assert_eq!(focused.border_color, design::accent_color(&theme));
+            assert!(focused.background.is_some());
+            if selected {
+                assert!(focused.border_width > 0.0);
+                assert_eq!(focused.border_color, design::focus_edge(&theme));
+            }
+            let hc_focused = state(true, &hc);
+            assert_eq!(hc_focused.outline_width, 0.0);
+            assert!(hc_focused.border_width > 0.0);
+            assert_eq!(hc_focused.border_color, design::focus_edge(&hc));
         }
     }
 }
@@ -5965,8 +6064,7 @@ fn idle_rows_keep_full_strength_names() {
             false,
             None,
             "",
-            false,
-            None,
+            ChannelOffers::default(),
         )
     };
     // How much ink the name lays down: its pixels' departure from the
@@ -6065,13 +6163,14 @@ fn worktree_pane_occupancy_is_keyed_by_project_and_worktree() {
 fn a_paneless_worktree_says_so_to_assistive_technology() {
     let row = worktree(1, "feature", false);
     assert!(
-        worktree_accessible_name(&row, &WorktreeRowState::default()).ends_with(", no open panes")
+        worktree_accessible_name(&row, false, &WorktreeRowState::default())
+            .ends_with(", no open panes")
     );
     let with_panes = WorktreeRowState {
         has_panes: true,
         ..WorktreeRowState::default()
     };
-    assert!(!worktree_accessible_name(&row, &with_panes).contains("no open panes"));
+    assert!(!worktree_accessible_name(&row, false, &with_panes).contains("no open panes"));
 }
 
 /// A worktree row's name counts every agent in it by what it is doing, in
@@ -6091,7 +6190,7 @@ fn a_worktree_name_counts_each_agent_by_what_it_is_doing() {
             unfinished: None,
             background: None,
         };
-        let name = worktree_accessible_name(&row, &state).into_owned();
+        let name = worktree_accessible_name(&row, false, &state).into_owned();
         assert_eq!(
             name.strip_prefix(&*row.chrome.accessible_name),
             Some(format!(", {}", attention.description()).as_str()),
@@ -6153,8 +6252,7 @@ fn row_indicators_end_the_label_without_moving_it() {
             false,
             Some(1),
             "",
-            false,
-            None,
+            ChannelOffers::default(),
         );
         let mut tree = Tree::new(&element);
         let node = element.as_widget_mut().layout(
@@ -6195,82 +6293,251 @@ fn row_indicators_end_the_label_without_moving_it() {
     );
 }
 
-/// However much news there is, a row's end draws a mark and never a number;
-/// a failure adds its word, and its own mark where something more pressing
-/// has the end. The status stays within the room its delete control covers.
+/// A status is one mark in its slot, whatever the row has to say: the most
+/// pressing state's, with no word beside it. Its tooltip says the rest.
 #[test]
-fn a_status_is_its_marks_and_a_failures_word() {
+fn a_status_is_one_mark_and_no_words() {
     let renderer = headless_renderer();
     let failed = |failure| AttentionSummary::default().failing(Some(failure));
+    let working = AttentionSummary {
+        working: 1,
+        ..AttentionSummary::default()
+    };
     let waiting = AttentionSummary {
         waiting: 1,
         ..AttentionSummary::default()
     };
     let cases = [
-        ("unread", AttentionSummary::default(), None),
-        (
-            "working",
-            AttentionSummary {
-                working: 1,
-                ..AttentionSummary::default()
-            },
-            None,
-        ),
-        ("waiting", waiting, None),
-        ("failed", failed(Failure::Failed), Some("failed")),
-        ("crashed", failed(Failure::Crashed), Some("crashed")),
-        ("cut off", failed(Failure::CutOff), Some("cut off")),
+        ("unread", AttentionSummary::default()),
+        ("working", working),
+        ("waiting", waiting),
+        ("failed", failed(Failure::Failed)),
+        ("crashed", failed(Failure::Crashed)),
+        ("cut off", failed(Failure::CutOff)),
         (
             "waiting beside a failure",
             waiting.failing(Some(Failure::Crashed)),
-            Some("crashed"),
         ),
     ];
-    for (name, mut summary, word) in cases {
+    for (name, mut summary) in cases {
         for unread in [1, 120] {
             summary.unread = unread;
-            for shown in [FailureWord::Shown, FailureWord::Hidden] {
-                let status: RowStatus<SidebarAction> =
-                    attention_status(summary, StatusTooltip::Mark, shown).expect(name);
-                let mut element = status.element;
-                let mut tree = Tree::new(&element);
-                let node = element.as_widget_mut().layout(
-                    &mut tree,
-                    &renderer,
-                    &layout::Limits::new(Size::ZERO, Size::new(200.0, WORKTREE_ROW_HEIGHT)),
-                );
-                let mut collect = TextsAndControls::default();
-                element.as_widget_mut().operate(
-                    &mut tree,
-                    Layout::new(&node),
-                    &renderer,
-                    &mut collect,
-                );
-                let texts: Vec<_> = collect
-                    .texts
-                    .iter()
-                    .map(|(text, _)| text.as_str())
-                    .collect();
-                let expected: Vec<_> = word
-                    .filter(|_| shown == FailureWord::Shown)
-                    .into_iter()
-                    .collect();
-                assert_eq!(texts, expected, "{name}");
-                assert!(
-                    node.bounds().width <= status.width_bound,
-                    "{name} is wider than the delete control covers: {:?}, {}",
-                    node.bounds(),
-                    status.width_bound,
-                );
-            }
+            let status: RowStatus<SidebarAction> =
+                attention_status(summary, StatusTooltip::Mark).expect(name);
+            assert_eq!(status.width_bound, ROW_STATUS_WIDTH, "{name}");
+            let mut element = status.element;
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(200.0, WORKTREE_ROW_HEIGHT)),
+            );
+            let mut collect = TextsAndControls::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut collect);
+            assert!(collect.texts.is_empty(), "{name}: {:?}", collect.texts);
+            assert_eq!(node.bounds().width, ROW_STATUS_WIDTH, "{name}");
         }
     }
 }
 
-/// Fading the end off names that share a start leaves them reading the same,
-/// so those keep both ends; a name that is told apart sooner fades as usual.
+/// A checkout's row ends in one mark however much there is to say of it, the
+/// most pressing first: an agent waiting for the person, a deletion that
+/// failed, the agents' own states, then the branch's review and checks, then
+/// what is only so.
 #[test]
-fn only_names_a_narrow_list_would_show_alike_keep_both_ends() {
+fn a_worktree_row_ends_in_its_most_pressing_mark() {
+    let renderer = headless_renderer();
+    let mut worktree = worktree(3, "feature", false);
+    worktree.locked = true;
+    let mut pr = project().pull_requests.remove(0);
+    pr.state = Some(WorktreePullRequestState::Open);
+    pr.needs_review = true;
+    worktree.set_pull_request(pr);
+    let failed_deletion = || {
+        Some(RowDeletion::Failed {
+            reason: "busy".into(),
+            can_keep: true,
+            review: false,
+        })
+    };
+    let end = |worktree: &SidebarWorktree, attention: AttentionSummary| {
+        let row_state = WorktreeRowState {
+            attention,
+            ..WorktreeRowState::default()
+        };
+        let mut element = worktree_view(
+            &project(),
+            worktree,
+            true,
+            None,
+            false,
+            GitHubOffer::Ready,
+            ProjectMenus::default(),
+            row_state,
+            false,
+            Some(1),
+            "",
+            true,
+        );
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(300.0, WORKTREE_ROW_HEIGHT)),
+        );
+        let mut collect = TextsAndControls::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut collect);
+        assert_eq!(collect.texts.len(), 1, "{:?}", collect.texts);
+        let title = collect.texts[0].1;
+        300.0 - ROW_GUTTER - (title.x + title.width)
+    };
+    // However many facts and states hold, the title ends one slot and its
+    // gutter before the row's end.
+    let one = ROW_STATUS_WIDTH + ROW_GUTTER;
+    let states = [
+        AttentionSummary::default(),
+        AttentionSummary {
+            waiting: 1,
+            unread: 3,
+            ..AttentionSummary::default()
+        }
+        .failing(Some(Failure::Crashed)),
+    ];
+    for deletion in [None, failed_deletion(), Some(RowDeletion::Deleting)] {
+        worktree.deletion = deletion;
+        for attention in states {
+            let taken = end(&worktree, attention);
+            assert!(
+                (taken - one).abs() < 0.5,
+                "{:?}, {attention:?}: {taken}px",
+                worktree.deletion
+            );
+        }
+    }
+}
+
+/// What an agent left running can go on for days, so a branch held up by a
+/// review or a failed check shows that instead; news of an agent does not
+/// give way. Only a branch's marks have a tooltip of their own.
+#[test]
+fn a_held_up_branch_outranks_what_an_agent_left_running() {
+    let mut worktree = worktree(3, "feature", false);
+    let mut pr = project().pull_requests.remove(0);
+    pr.state = Some(WorktreePullRequestState::Open);
+    pr.needs_review = true;
+    worktree.set_pull_request(pr);
+    let of_branch = |worktree: &SidebarWorktree, attention| {
+        let row_state = WorktreeRowState {
+            attention,
+            ..WorktreeRowState::default()
+        };
+        let status = worktree_status(worktree, &row_state, true, true).expect("a mark");
+        crate::interaction::has_tooltip(&Tree::new(&status.element))
+    };
+    let background = AttentionSummary {
+        background: 1,
+        ..AttentionSummary::default()
+    };
+    let unread = AttentionSummary {
+        unread: 1,
+        ..AttentionSummary::default()
+    };
+    assert!(of_branch(&worktree, background));
+    assert!(!of_branch(&worktree, unread));
+    let plain = self::worktree(3, "feature", false);
+    assert!(!of_branch(&plain, background));
+}
+
+/// Failing checks are for the person to act on, so they take the place of the
+/// mark that says only that something may not be finished, whether a stopped
+/// chat left it or a run ended without saying how. A requested review does
+/// not, nor do failing checks take the place of any other news.
+#[test]
+fn failing_checks_outrank_what_may_not_be_finished() {
+    let with_checks = |checks, needs_review| {
+        let mut worktree = worktree(3, "feature", false);
+        let mut pr = project().pull_requests.remove(0);
+        pr.state = Some(WorktreePullRequestState::Open);
+        pr.checks = checks;
+        pr.needs_review = needs_review;
+        worktree.set_pull_request(pr);
+        worktree
+    };
+    // Only a branch's marks have a tooltip of their own.
+    let of_branch = |worktree: &SidebarWorktree, row_state: &WorktreeRowState| {
+        let status = worktree_status(worktree, row_state, true, true).expect("a mark");
+        crate::interaction::has_tooltip(&Tree::new(&status.element))
+    };
+    let failing = with_checks(CheckStatus::Failing, false);
+    let review = with_checks(CheckStatus::Passing, true);
+    let unknown = AttentionSummary::card(None, true, Some(UpdateConcern::Unconfirmed));
+    let quiet = AttentionSummary::default();
+    let unread = AttentionSummary { unread: 1, ..quiet };
+    let left = || left_words("console disconnected", None);
+    for (attention, unfinished) in [(unknown, None), (quiet, left()), (unread, left())] {
+        let state = WorktreeRowState {
+            attention,
+            unfinished,
+            ..WorktreeRowState::default()
+        };
+        assert!(of_branch(&failing, &state), "{state:?}");
+        assert!(!of_branch(&review, &state), "{state:?}");
+    }
+    let working = AttentionSummary {
+        working: 1,
+        ..quiet
+    };
+    let failed = quiet.failing(Some(crate::agent::standing::Failure::Failed));
+    for attention in [unread, working, failed] {
+        let state = WorktreeRowState {
+            attention,
+            ..WorktreeRowState::default()
+        };
+        assert!(!of_branch(&failing, &state), "{attention:?}");
+    }
+}
+
+/// A row being deleted ends in the deletion's mark, so only its tooltip can
+/// say what goes on in the sessions that end with it.
+#[test]
+fn a_worktree_being_deleted_still_tells_its_sessions_news() {
+    let mut row = worktree(1, "feature", false);
+    let state = WorktreeRowState {
+        attention: AttentionSummary {
+            working: 2,
+            ..AttentionSummary::default()
+        },
+        unfinished: left_words("console disconnected", None),
+        background: Some("Waiting for a background command: cargo build".into()),
+        ..WorktreeRowState::default()
+    };
+    let news = "2 agents working\nConsole disconnected\n\
+                Waiting for a background command: cargo build";
+    let kept = worktree_tooltip(&row, false, &state).plain();
+    assert!(kept.ends_with(news), "{kept}");
+    row.deletion = Some(RowDeletion::Deleting);
+    assert_eq!(
+        worktree_tooltip(&row, false, &state).plain(),
+        format!("{kept}\nDeleting…")
+    );
+}
+
+#[test]
+fn the_main_checkouts_name_says_what_it_is() {
+    let row = worktree(1, "feature", false);
+    let state = WorktreeRowState::default();
+    assert!(worktree_accessible_name(&row, true, &state).contains("Main checkout"));
+    assert!(!worktree_accessible_name(&row, false, &state).contains("Main checkout"));
+}
+
+/// Fading the end off names that share a start leaves them reading the same,
+/// so those fade their start; a name that is told apart sooner fades as usual.
+#[test]
+fn only_names_a_narrow_list_would_show_alike_keep_their_end() {
     let named = |number, name: &str| {
         let mut project = project();
         project.id = project_id(number);
@@ -6308,7 +6575,7 @@ fn attention_mark_keeps_its_tooltip_only_when_the_row_does_not_describe_it() {
             approval: 1,
             ..AttentionSummary::default()
         };
-        let status = channel_status(summary, 1, None).expect("channel has an attention mark");
+        let status = channel_status(summary, None, 1, None).expect("channel has an attention mark");
         assert!(!crate::interaction::has_tooltip(&Tree::new(
             &status.element
         )));
@@ -6351,7 +6618,7 @@ fn a_scheduled_channel_shows_its_loop_mark_below_attention() {
         "{}",
         quiet.accessible_name_for_test()
     );
-    let status = channel_status(quiet.attention, quiet.chats, Some(scheduled))
+    let status = channel_status(quiet.attention, None, quiet.chats, Some(scheduled))
         .expect("a scheduled channel shows its mark");
     assert_eq!(status.width_bound, ROW_STATUS_WIDTH);
     assert!(!crate::interaction::has_tooltip(&Tree::new(
@@ -6396,16 +6663,18 @@ fn a_scheduled_worktree_shows_its_loop_mark_below_attention() {
         ..WorktreeRowState::default()
     };
     assert!(
-        worktree_accessible_name(&row, &quiet).ends_with(&format!(", Scheduled: {scheduled}")),
+        worktree_accessible_name(&row, false, &quiet)
+            .ends_with(&format!(", Scheduled: {scheduled}")),
         "{}",
-        worktree_accessible_name(&row, &quiet)
+        worktree_accessible_name(&row, false, &quiet)
     );
-    let status = worktree_status(&quiet).expect("a scheduled worktree shows its mark");
+    let status =
+        worktree_status(&row, &quiet, false, true).expect("a scheduled worktree shows its mark");
     assert_eq!(status.width_bound, ROW_STATUS_WIDTH);
     assert!(!crate::interaction::has_tooltip(&Tree::new(
         &status.element
     )));
-    assert!(worktree_status(&WorktreeRowState::default()).is_none());
+    assert!(worktree_status(&row, &WorktreeRowState::default(), false, true).is_none());
 
     assert_eq!(
         worktree_indicator(&quiet),
@@ -6429,8 +6698,15 @@ fn a_scheduled_worktree_shows_its_loop_mark_below_attention() {
     for (state, set) in states {
         let mut news = quiet.clone();
         set(&mut news.attention);
-        let status = worktree_status(&news).expect("worktree attention has a mark");
-        assert!(crate::interaction::has_tooltip(&Tree::new(&status.element)));
+        let status =
+            worktree_status(&row, &news, false, true).expect("worktree attention has a mark");
+        assert!(
+            !crate::interaction::has_tooltip(&Tree::new(&status.element)),
+            "the row's own tooltip says {state}"
+        );
+        assert!(
+            worktree_accessible_name(&row, false, &news).contains(&news.attention.description())
+        );
         assert_eq!(
             worktree_indicator(&news),
             Some(WorktreeIndicator::Attention(news.attention)),
@@ -6480,133 +6756,52 @@ fn a_scheduled_worktree_shows_its_loop_mark_below_attention() {
     );
 }
 
-/// A status wider than its slot widens the slot towards the title rather
-/// than drawing over it, and stays under the delete control's fill.
+/// A chat count wider than the slot widens it towards the title rather than
+/// being drawn over it, and stays under the delete control's fill.
 #[test]
-fn a_wide_channel_status_gives_way_to_its_title_and_hides_under_delete() {
-    let mut channel = SidebarChannel::new(
+fn a_wide_chat_count_gives_way_to_its_title_and_hides_under_delete() {
+    let channel = SidebarChannel::new(
         ChannelId::new(),
         "Investigate why switching channels stalls".into(),
         false,
-        Some(crate::agent::ActivityState::Waiting),
-        true,
+        None,
+        false,
         120,
         true,
         1,
     );
-    channel.attention.unread = 120;
-    channel.attention = channel.attention.failing(Some(Failure::CutOff));
-    let cover = quick_delete_width(
-        channel_status(channel.attention, channel.chats, None)
-            .expect("the channel has news")
+    let cover = end_controls_width(
+        1,
+        channel_status(channel.attention, None, channel.chats, None)
+            .expect("the channel counts its chats")
             .width_bound,
-    );
-    assert!(
-        cover > ICON_CONTROL_SIZE,
-        "the fixture's status outgrows the delete button"
     );
     for width in (160..=360).step_by(20) {
         let width = width as f32;
         let row = channel_row_layout(&channel, width, false);
-        let (count, badge) = row.badge().expect("the row says how it failed");
-        assert_eq!(count, "cut off");
+        let (count, badge) = row.badge().expect("the row counts its chats");
+        assert_eq!(count, "99+");
         assert!(
             row.title.x + row.title.width <= badge.x,
-            "at {width}px the title {:?} runs under the word {badge:?}",
+            "at {width}px the title {:?} runs under the count {badge:?}",
             row.title
         );
         assert!(
             badge.x >= width - cover,
-            "at {width}px the word {badge:?} peeks past the delete fill, {cover}px wide"
+            "at {width}px the count {badge:?} peeks past the delete fill, {cover}px wide"
         );
     }
 }
 
+/// The controls over a row's end are opaque across all of them, and across a
+/// status wider than they are.
 #[test]
-fn a_merged_worktrees_wide_status_hides_under_its_delete() {
-    fn nodes(layout: Layout<'_>, out: &mut Vec<Rectangle>) {
-        out.push(layout.bounds());
-        for child in layout.children() {
-            nodes(child, out);
-        }
-    }
-    let renderer = headless_renderer();
-    let mut worktree = worktree(3, "feature", false);
-    let mut pr = project().pull_requests.remove(0);
-    pr.state = Some(WorktreePullRequestState::Merged);
-    worktree.set_pull_request(pr);
-    let mut row_state = WorktreeRowState::default();
-    row_state.attention.unread = 120;
-    row_state.attention.waiting = 1;
-    row_state.attention = row_state.attention.failing(Some(Failure::Crashed));
-    let bound = worktree_status(&row_state)
-        .expect("the worktree has news")
-        .width_bound;
-    for width in (200..=360).step_by(40) {
-        let width = width as f32;
-        let mut element = worktree_view(
-            &project(),
-            &worktree,
-            false,
-            None,
-            false,
-            GitHubOffer::Ready,
-            ProjectMenus::default(),
-            row_state.clone(),
-            false,
-            Some(1),
-            "",
-            false,
-        );
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(width, WORKTREE_ROW_HEIGHT)),
-        );
-        let mut collect = TextsAndControls::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut collect);
-        let badge = collect
-            .texts
-            .iter()
-            .find(|(text, _)| text == "crashed")
-            .expect("the row says how it failed")
-            .1;
-        let delete = collect
-            .controls
-            .iter()
-            .find(|(id, _)| *id == worktree_row_id("worktree.delete", project_id(1), worktree.id))
-            .expect("the row mounts its delete button")
-            .1;
-        // The fill behind the button: the narrowest box that ends with the
-        // button and spans the row's height, short of the whole row.
-        let mut boxes = Vec::new();
-        nodes(Layout::new(&node), &mut boxes);
-        let fill = boxes
-            .into_iter()
-            .filter(|bounds| {
-                (bounds.x + bounds.width - (delete.x + delete.width)).abs() < 0.5
-                    && bounds.x < delete.x
-                    && bounds.height >= WORKTREE_ROW_HEIGHT - 0.5
-                    && bounds.width < width - 0.5
-            })
-            .min_by(|a, b| a.width.total_cmp(&b.width))
-            .expect("the delete button has a fill wider than itself");
-        // The status ends with the failure's mark and the waiting one after
-        // the word. A font drawing the status
-        // as wide as its bound must still be covered, so the fill reaches
-        // the bound back from that end, not just the figures drawn here.
-        // The fill fades in over the title before it is opaque.
-        let opaque = fill.x + QUICK_DELETE_LEAD;
-        let status_end = badge.x + badge.width + 2.0 * (STATUS_GAP + ROW_STATUS_WIDTH);
-        assert!(
-            status_end - bound >= opaque - 0.5,
-            "at {width}px a status {bound}px wide ending at {status_end} peeks past the \
-             delete fill {fill:?}"
-        );
-    }
+fn end_controls_cover_themselves_and_the_status() {
+    assert_eq!(end_controls_width(1, ROW_STATUS_WIDTH), {
+        ICON_CONTROL_SIZE.max(ROW_GUTTER + ROW_STATUS_WIDTH).ceil()
+    });
+    assert!(end_controls_width(2, ROW_STATUS_WIDTH) >= 2.0 * ICON_CONTROL_SIZE);
+    assert!(end_controls_width(1, 90.0) >= ROW_GUTTER + 90.0);
 }
 
 /// How far right anything inside the scroll viewport's padded content
@@ -7909,7 +8104,7 @@ fn a_stash_that_goes_leaves_the_keyboard_on_the_files_or_the_next_delete() {
     panel.focus_control(&idle, &delete(1));
     panel.focus_control(
         &idle,
-        &PanelScope::Standalone.entity("panel.commit.amend", main_key().worktree_id),
+        &PanelScope::Standalone.entity("panel.commit.message", main_key().worktree_id),
     );
     panel.focus_control(&idle, &restore(2));
     list(&mut panel, &[1]);
@@ -12454,7 +12649,6 @@ fn project_section(
         state.drawn_selection(),
         false,
         row_interaction::StickyViewport::default(),
-        &Default::default(),
     )
 }
 
@@ -14318,8 +14512,10 @@ fn a_rows_description_repeats_nothing_its_name_says() {
         false,
         None,
         "",
-        true,
-        None,
+        ChannelOffers {
+            new_slot: true,
+            ..Default::default()
+        },
     );
     assert_eq!(of(row, "Open channel "), [""]);
 
@@ -15313,7 +15509,6 @@ fn rows_out_of_view_of_the_project_scroll_let_frame_broadcasts_pass() {
         logs.rows(100),
         SidebarFilter::All,
         row_interaction::StickyViewport::default(),
-        Default::default(),
     );
     let renderer = headless_renderer();
     let mut tree = Tree::new(&list);
@@ -17782,7 +17977,7 @@ fn the_controls_toggle_is_offered_only_where_it_opens_something() {
 #[test]
 fn check_status_follows_the_pull_requests_checks() {
     let status = |states: &[&str]| {
-        let mut pull_request = crate::pull_request_review::test_support::pull_request(51);
+        let mut pull_request = crate::github::fixture_pull_request(51);
         pull_request.status_check_rollup = Some(
             states
                 .iter()
@@ -19851,6 +20046,100 @@ fn a_discard_offers_undo_until_its_files_are_back() {
     assert!(state.discard_undo(&key).is_none());
 }
 
+/// The offer outlives the window that made the discard, and where it can't be
+/// made the panel says where the files are.
+#[test]
+fn a_new_window_offers_the_discards_kept_from_before_it() {
+    let key = main_key();
+    let source = source_control();
+    let mut state = SidebarState::default();
+    let saved = |recovery: &str, names: &[&str]| SavedDiscard {
+        recovery: recovery.into(),
+        paths: names
+            .iter()
+            .map(|name| RepoPath::parse(name).unwrap())
+            .collect(),
+        conflict: false,
+    };
+    let notices = |state: &SidebarState| -> Vec<String> {
+        laid_out_texts(
+            worktree_panel::source_control_notices(state, &source, false, PanelScope::default())
+                .into(),
+            Size::new(300.0, 400.0),
+        )
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
+    };
+    // One made in this window before the answer came is the latest.
+    state.offer_discard_undo(&key, saved("3", &["now.rs"]));
+    state.offer_kept_discards(
+        &key,
+        KeptDiscards {
+            undoable: vec![
+                saved("3", &["now.rs"]),
+                saved("2", &["later.rs"]),
+                saved("1", &["src/earlier.rs"]),
+            ],
+            stranded: vec![StrandedDiscard {
+                saved: saved("0", &["notes.txt"]),
+                folder: "/srv/.saved/discard-0".into(),
+                copies: vec!["0".into()],
+            }],
+        },
+    );
+    for (recovery, said) in [
+        ("3", "Discarded now.rs."),
+        ("2", "Discarded later.rs."),
+        ("1", "Discarded earlier.rs."),
+    ] {
+        assert_eq!(state.discard_undo(&key).unwrap().recovery, recovery);
+        assert!(notices(&state).contains(&said.to_owned()));
+        state.apply(&SidebarAction::DismissDiscardUndo {
+            key: key.clone(),
+            recovery: recovery.into(),
+        });
+    }
+    assert!(state.discard_undo(&key).is_none());
+    let stranded = notices(&state).concat();
+    assert!(
+        stranded.contains("Can’t undo discarding notes.txt here")
+            && stranded.contains("/srv/.saved/discard-0/0"),
+        "{stranded}"
+    );
+    state.apply(&SidebarAction::DismissDiscardUndo {
+        key: key.clone(),
+        recovery: "0".into(),
+    });
+    assert!(state.stranded_discard(&key).is_none());
+    assert!(!notices(&state).concat().contains("notes.txt"));
+
+    // A file that had been deleted has no copy, so the numbers can skip.
+    let strand = |names: &[&str], copies: &[&str]| KeptDiscards {
+        undoable: Vec::new(),
+        stranded: vec![StrandedDiscard {
+            saved: saved("4", names),
+            folder: "/srv/.saved/discard-4".into(),
+            copies: copies.iter().map(|&copy| copy.to_owned()).collect(),
+        }],
+    };
+    state.offer_kept_discards(&key, strand(&["a.rs", "src/b.rs"], &["1", "3"]));
+    let few = notices(&state).concat();
+    assert!(
+        few.contains("/srv/.saved/discard-4: 1 is a.rs, 3 is src/b.rs"),
+        "{few}"
+    );
+    state.offer_kept_discards(
+        &key,
+        strand(&["a", "b", "c", "d", "e"], &["0", "1", "2", "3", "5"]),
+    );
+    let many = notices(&state).concat();
+    assert!(
+        many.contains("original-paths after the first two"),
+        "{many}"
+    );
+}
+
 #[test]
 fn stashes_are_listed_this_branch_s_first_and_deleted_only_once_confirmed() {
     let key = main_key();
@@ -20638,6 +20927,40 @@ fn a_clean_worktree_draws_no_commit_box() {
     );
 }
 
+/// Until a message is begun, the box is the line it is written on. Amending
+/// needs none, so it is offered apart.
+#[test]
+fn an_empty_commit_box_is_one_line() {
+    let renderer = headless_renderer();
+    let mut staged = snapshot();
+    staged
+        .status
+        .entries
+        .retain(|entry| entry.area == ChangeArea::Staged);
+    let (model, mut state) = operation_panel(&staged);
+    let shown = |state: &SidebarState| {
+        let panel = git_inspector_panel(&model, state, false);
+        let commands: Vec<_> = panel
+            .commands
+            .iter()
+            .map(|command| command.label.to_string())
+            .collect();
+        let names = accessible_names(&renderer, panel.body);
+        let has = |wanted: &str| names.iter().any(|name| name == wanted);
+        (
+            has("Commit subject"),
+            has("Commit") || has("Amend"),
+            commands.iter().any(|label| label == "Amend last commit"),
+        )
+    };
+    assert_eq!(shown(&state), (true, false, true));
+    state.apply(&SidebarAction::CommitMessageChanged {
+        key: main_key(),
+        message: "Say something".into(),
+    });
+    assert_eq!(shown(&state), (true, true, false));
+}
+
 /// A Commit that can't be pressed says what it waits for.
 #[test]
 fn a_disabled_commit_says_why() {
@@ -20662,7 +20985,11 @@ fn a_disabled_commit_says_why() {
     let mut clean = snapshot();
     clean.status.entries.clear();
 
-    assert_eq!(described(&staged, ""), "Enter a commit subject");
+    // A description alone is a message begun.
+    assert_eq!(
+        described(&staged, "\nWhy it changed"),
+        "Enter a commit subject"
+    );
     assert_eq!(
         described(&conflicted, "Subject"),
         "Resolve conflicts to commit"
@@ -22649,7 +22976,7 @@ fn inspector_panels_split_out_their_title_and_controls() {
         Some("main")
     );
     assert_eq!(git.busy, None);
-    // Push stands apart, for a summary that offers it in words to replace.
+    // Push stands apart from the controls that arrange the rows.
     let upload = git
         .upload
         .expect("a branch ahead of its upstream is pushed");
@@ -22659,22 +22986,27 @@ fn inspector_panels_split_out_their_title_and_controls() {
             .map(String::as_str),
         Some("Push 2 commits to origin/main")
     );
-    let names = accessible_names(&renderer, widget::row::with_children(git.controls).into());
+    // What is wanted now and then waits in the inspector's menu.
+    assert!(git.controls.is_empty());
+    let names: Vec<_> = git
+        .commands
+        .iter()
+        .map(|command| command.label.to_string())
+        .collect();
     assert!(
         !names.iter().any(|name| name.starts_with("Push")),
         "{names:?}"
     );
+    assert!(
+        names.iter().any(|name| name == "Fetch from origin"),
+        "{names:?}"
+    );
+    assert!(git.download.is_none(), "there is nothing to pull");
     // Copy branch belongs to the branch the title names, so it stays in
     // the header whether or not the list is shown.
     let copy_branch = git.copy_branch.expect("a branch can be copied");
-    assert_eq!(
-        accessible_names(&renderer, copy_branch),
-        ["Copy branch main"]
-    );
-    assert!(
-        !names.iter().any(|name| name == "Copy branch main"),
-        "{names:?}"
-    );
+    assert_eq!(copy_branch.label, "Copy branch");
+    assert!(!names.iter().any(|name| name == "Copy branch"), "{names:?}");
     assert!(names.iter().any(|name| name == "View as tree"), "{names:?}");
     assert!(
         !names.iter().any(|name| name == "Filter files"),
@@ -22691,6 +23023,27 @@ fn inspector_panels_split_out_their_title_and_controls() {
     assert!(
         !names.iter().any(|name| name.starts_with("Push")),
         "{names:?}"
+    );
+
+    // Commits to pull get a control of their own, and Fetch stays where it was.
+    let mut behind = panel_model();
+    behind.source_control.as_mut().unwrap().tracking = TrackingState::Compared {
+        upstream: "refs/remotes/origin/main".into(),
+        ahead: 0,
+        behind: 3,
+    };
+    let git = git_inspector_panel(&behind, &state, false);
+    let pull = git.download.expect("there are commits to pull");
+    assert_eq!(
+        accessible_names(&renderer, pull)
+            .first()
+            .map(String::as_str),
+        Some("Pull 3 commits from origin/main")
+    );
+    assert!(
+        git.commands
+            .iter()
+            .any(|command| command.label == "Fetch from origin")
     );
 
     // Before the worktree is read there is no title, only the spinner.
@@ -22732,43 +23085,23 @@ fn files_filter_toggle_uses_filter_icon_and_keeps_labels() {
     );
 }
 
-/// While a summary folds the changes away, the Git panel builds none of its
-/// rows, yet keeps every header control and a notice such as a failed push.
+/// A failed push is a notice of its own for the app to draw above the rows,
+/// which stay listed.
 #[test]
-fn a_folded_inspector_panel_builds_no_rows_but_keeps_its_header_and_notices() {
+fn an_inspector_panel_keeps_a_failed_push_apart_from_its_rows() {
     let renderer = headless_renderer();
     let mut model = panel_model();
+    let state = panel_state(&model);
+    assert!(git_inspector_panel(&model, &state, false).notices.is_none());
     model.source_control.as_mut().unwrap().error = Some(MutationProblem {
         headline: "Push was rejected".into(),
         cause: String::new(),
         output: None,
         behind: false,
     });
-    let state = panel_state(&model);
-    let names = |panel: InspectorPanel<'_>| {
-        let header = panel
-            .upload
-            .into_iter()
-            .chain(panel.copy_branch)
-            .chain(panel.controls)
-            .collect::<Vec<_>>();
-        (
-            accessible_names(&renderer, widget::row::with_children(header).into()),
-            panel
-                .notices
-                .map(|notices| accessible_names(&renderer, notices)),
-            accessible_names(&renderer, panel.body),
-        )
-    };
-    let (shown_header, shown_notices, shown_body) =
-        names(git_inspector_panel(&model, &state, false));
-    let (folded_header, folded_notices, folded_body) =
-        names(folded_git_inspector_panel(&model, &state, false));
-    assert!(!shown_body.is_empty(), "the shown panel lists its changes");
-    assert!(folded_body.is_empty(), "{folded_body:?}");
-    assert_eq!(folded_header, shown_header);
-    assert!(folded_notices.is_some());
-    assert_eq!(folded_notices, shown_notices);
+    let failed = git_inspector_panel(&model, &state, false);
+    assert!(failed.notices.is_some());
+    assert!(!accessible_names(&renderer, failed.body).is_empty());
 }
 
 /// More files than a page puts the page controls after the rows they turn,
@@ -22851,18 +23184,10 @@ fn the_inspector_offers_no_branch_view_on_the_base_branch() {
     model.source_control.as_mut().unwrap().branch_changes = BranchChanges::OnBase;
     let mut state = panel_state(&model);
     state.worktree_view.changes_tab = ChangesTab::Branch;
-    let body = accessible_names(&renderer, git_inspector_panel(&model, &state, false).body);
-    assert!(
-        !body
-            .iter()
-            .any(|name| name.starts_with(ChangesTab::Branch.description())),
-        "{body:?}"
-    );
-    assert!(
-        body.iter()
-            .any(|name| name.starts_with(ChangesTab::History.description())),
-        "{body:?}"
-    );
+    let panel = git_inspector_panel(&model, &state, false);
+    let tabs: Vec<_> = panel.tabs.iter().map(|tab| &*tab.label).collect();
+    assert_eq!(tabs, ["Changes", "History"]);
+    let body = accessible_names(&renderer, panel.body);
     assert!(body.iter().any(|name| name == "Commit subject"), "{body:?}");
 
     let mut clean = snapshot();
@@ -22904,65 +23229,54 @@ fn the_push_control_counts_commits_to_a_named_branch() {
     assert_eq!(grouped_count(1_000_000), "1,000,000");
 }
 
-/// The Git views are pills named for what they hold, the working tree's
-/// among them as Uncommitted with its count; the one on screen raises
-/// nothing, the others switch to themselves.
+/// The Git views are tabs named for what they hold, and only the working
+/// tree's, which waits to be committed, shows its count. The one on screen
+/// raises nothing, the others switch to themselves; none is on screen beside
+/// the files or a search of them.
 #[test]
-fn the_inspector_git_views_are_named_pills() {
-    let renderer = headless_renderer();
+fn the_inspector_git_views_are_named_tabs() {
     let model = panel_model();
     let mut state = panel_state(&model);
     state.worktree_view.changes_tab = ChangesTab::Changes;
-    assert_eq!(ChangesTab::Changes.label(), "Uncommitted");
-    let names = accessible_names(&renderer, git_inspector_panel(&model, &state, false).body);
-    assert!(
-        names
-            .iter()
-            .any(|name| name == "Uncommitted changes in this worktree: 4"),
-        "{names:?}"
+    let panel = git_inspector_panel(&model, &state, false);
+    let shown: Vec<_> = panel
+        .tabs
+        .iter()
+        .map(|tab| (&*tab.label, tab.count.as_ref().map(|(count, _)| &**count)))
+        .collect();
+    assert_eq!(
+        shown,
+        [("Changes", Some("4")), ("Branch", None), ("History", None)]
     );
-    for tab in [ChangesTab::Branch, ChangesTab::History] {
-        assert!(
-            names.iter().any(|name| name.starts_with(tab.description())),
-            "{tab:?} is missing from {names:?}"
-        );
-    }
-    let tabs: Vec<ChangesTab> =
-        frame_enter_presses(&renderer, git_inspector_panel(&model, &state, false).body)
-            .into_iter()
-            .filter_map(|action| match action {
-                SidebarAction::SetChangesTab { tab, .. } => Some(tab),
-                _ => None,
-            })
-            .collect();
-    assert_eq!(tabs, vec![ChangesTab::Branch, ChangesTab::History]);
-}
-
-/// Under a summary that counts them, the uncommitted files aren't counted
-/// again on their pill, whose name still says how many there are.
-#[test]
-fn a_summary_and_the_pill_beneath_it_count_the_changes_once() {
-    let model = panel_model();
-    let mut state = panel_state(&model);
-    state.worktree_view.changes_tab = ChangesTab::Changes;
-    let source = model.source_control.as_ref();
-    let count = source.unwrap().change_count_label.clone().unwrap();
-    let counts = |panel: InspectorPanel<'_>| {
-        laid_out_texts(panel.body, Size::new(400.0, 2000.0))
-            .iter()
-            .filter(|(text, _)| text.as_str() == &*count)
-            .count()
+    let switches = |tabs: Vec<crate::ui_controls::ViewTab<'_, SidebarAction>>| {
+        let selected: Vec<_> = tabs.iter().map(|tab| tab.selected).collect();
+        let renderer = headless_renderer();
+        let raised: Vec<ChangesTab> =
+            frame_enter_presses(&renderer, crate::ui_controls::pill_tabs(tabs))
+                .into_iter()
+                .filter_map(|action| match action {
+                    SidebarAction::SetChangesTab { tab, .. } => Some(tab),
+                    _ => None,
+                })
+                .collect();
+        (selected, raised)
     };
-    let scope = PanelScope::Standalone;
-    let alone = git_inspector_panel_for(&model, &state, source, scope, false);
-    let beneath = || summarized_git_inspector_panel_for(&model, &state, source, scope, false);
-    assert_eq!(counts(alone), counts(beneath()) + 1);
-    let names = accessible_names(&headless_renderer(), beneath().body);
-    assert!(
-        names
-            .iter()
-            .any(|name| name == "Uncommitted changes in this worktree: 4"),
-        "{names:?}"
+    assert_eq!(
+        switches(panel.tabs),
+        (
+            vec![true, false, false],
+            vec![ChangesTab::Branch, ChangesTab::History]
+        )
+    );
+    let beside_files = (vec![false; 3], ChangesTab::ALL.to_vec());
+    assert_eq!(
+        switches(files_inspector_panel(&model, &state, false).tabs),
+        beside_files
+    );
+    let source = model.source_control.as_ref().unwrap();
+    assert_eq!(
+        switches(inspector_git_tabs(source, PanelScope::Standalone, false)),
+        beside_files
     );
 }
 
@@ -24575,4 +24889,186 @@ fn escape_clears_files_filter_when_non_empty_and_propagates_when_empty() {
             "modal_open Escape should propagate: {messages:?}"
         );
     }
+}
+
+/// What is read for the drawn checkouts must cover every row the list shows.
+#[test]
+fn the_drawn_checkouts_are_those_the_list_shows() {
+    use crate::settings::SidebarWorktrees;
+    let mut entity = project();
+    entity.primary = Some(entity.worktrees[0].path.clone());
+    entity.worktrees.push(worktree(4, "another", false));
+    let id = entity.id;
+    let ids = entity
+        .worktrees
+        .iter()
+        .map(|worktree| worktree.id)
+        .collect::<Vec<_>>();
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entity]);
+    let entity = &model.projects[0];
+    let mut counts = HashSet::new();
+    for display in SidebarWorktrees::ALL {
+        for filter in [SidebarFilter::All, SidebarFilter::Attention] {
+            for query in ["", "fix", "cagents", "nothing like it"] {
+                for (open, group) in [(true, false), (true, true), (false, true)] {
+                    for selected in [None, Some(ids[0]), Some(ids[2])] {
+                        let mut state = SidebarState::default();
+                        state.nav.sidebar_worktrees = display;
+                        state.nav.filter = filter;
+                        state.nav.query = query.into();
+                        if !open {
+                            state.nav.collapsed_projects.insert(id);
+                        }
+                        if group {
+                            state.nav.expanded_worktree_groups.insert(id);
+                        }
+                        state.nav.selection =
+                            selected.map(|worktree_id| SidebarSelection::Worktree {
+                                project_id: id,
+                                worktree_id,
+                            });
+                        let drawn = state
+                            .drawn_worktrees(entity, false)
+                            .into_iter()
+                            .map(|worktree| worktree.id)
+                            .collect::<HashSet<_>>();
+                        let shown = visible_selection_rows(&model, &state, false)
+                            .into_iter()
+                            .filter_map(|row| match row {
+                                SelectionRow::Worktree(_, worktree) => Some(worktree),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        let in_order = state
+                            .drawn_worktrees_in_order(entity, false)
+                            .into_iter()
+                            .map(|worktree| worktree.id)
+                            .collect::<Vec<_>>();
+                        let case =
+                            format!("{display:?} {filter:?} {query:?} {open} {group} {selected:?}");
+                        assert_eq!(
+                            drawn,
+                            shown.iter().copied().collect::<HashSet<_>>(),
+                            "{case}"
+                        );
+                        assert_eq!(in_order, shown, "{case}");
+                        counts.insert(drawn.len());
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(counts, HashSet::from([0, 1, 2, 3]), "each case arises");
+}
+
+/// What is read first follows the rows from the top, however they are sorted,
+/// placed or searched, in the list and in the compact rail.
+#[test]
+fn the_drawn_checkouts_come_in_the_order_of_their_rows() {
+    use crate::settings::{SidebarWorktrees, WorktreeSort};
+    use crate::workspace_model::NavigationItem;
+    let mut entity = project();
+    entity.primary = Some(entity.worktrees[0].path.clone());
+    for (id, branch) in [(4, "another"), (5, "suffix"), (6, "fix"), (7, "zebra")] {
+        entity.worktrees.push(worktree(id, branch, false));
+    }
+    for (row, created) in entity.worktrees.iter_mut().zip([9, 3, 5, 1, 7]) {
+        row.created_at_unix_ms = Some(created);
+    }
+    let id = entity.id;
+    let mut placed = entity.clone();
+    placed.navigation_order = [5, 0, 3]
+        .iter()
+        .filter_map(|row| entity.worktrees.get(*row))
+        .map(|row| NavigationItem::Worktree(row.path.clone()))
+        .collect();
+    let mut orders = HashSet::new();
+    for entity in [entity, placed] {
+        let with_panes = entity
+            .worktrees
+            .iter()
+            .map(|row| (id, row.id))
+            .step_by(2)
+            .collect::<Vec<_>>();
+        let model = SidebarModel::ready(SidebarMode::Expanded, vec![entity]);
+        let entity = &model.projects[0];
+        for display in [SidebarWorktrees::Expanded, SidebarWorktrees::Grouped] {
+            for sort in [
+                WorktreeSort::Newest,
+                WorktreeSort::Oldest,
+                WorktreeSort::Alphabetical,
+            ] {
+                for query in ["", "fix"] {
+                    for (compact, controls) in [(false, false), (true, false), (true, true)] {
+                        let mut state = SidebarState::default();
+                        state.nav.sidebar_worktrees = display;
+                        state.nav.worktree_sort = sort;
+                        state.nav.query = query.into();
+                        state.nav.controls_expanded = controls;
+                        state.nav.expanded_worktree_groups.insert(id);
+                        state.nav.worktrees_with_panes.extend(with_panes.clone());
+                        let rows = visible_selection_rows(&model, &state, compact)
+                            .into_iter()
+                            .filter_map(|row| match row {
+                                SelectionRow::Worktree(_, worktree) => Some(worktree),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        let in_order = state
+                            .drawn_worktrees_in_order(entity, compact)
+                            .into_iter()
+                            .map(|worktree| worktree.id)
+                            .collect::<Vec<_>>();
+                        let case = format!("{display:?} {sort:?} {query:?} {compact} {controls}");
+                        assert!(rows.len() > 1, "{case}");
+                        // The rail's others follow the ones it draws.
+                        assert_eq!(in_order[..rows.len()], rows, "{case}");
+                        assert!(compact || in_order.len() == rows.len(), "{case}");
+                        orders.insert(rows);
+                    }
+                }
+            }
+        }
+    }
+    assert!(orders.len() > 6, "the cases differ: {orders:?}");
+}
+
+/// The compact rail draws few of the checkouts it speaks for: those it draws
+/// come first, and a search counts only while its popover is open.
+#[test]
+fn the_compact_rail_puts_the_checkouts_it_draws_before_those_it_counts() {
+    let mut entity = project();
+    entity.primary = Some(entity.worktrees[0].path.clone());
+    entity.worktrees.push(worktree(4, "another", false));
+    let id = entity.id;
+    let ids = entity
+        .worktrees
+        .iter()
+        .map(|worktree| worktree.id)
+        .collect::<Vec<_>>();
+    let model = SidebarModel::ready(SidebarMode::Compact, vec![entity]);
+    let entity = &model.projects[0];
+    let mut state = SidebarState::default();
+    state.nav.sidebar_worktrees = crate::settings::SidebarWorktrees::Expanded;
+    state.nav.selection = Some(SidebarSelection::Worktree {
+        project_id: id,
+        worktree_id: ids[2],
+    });
+    let drawn = |state: &SidebarState| {
+        state
+            .drawn_worktrees_in_order(entity, true)
+            .into_iter()
+            .map(|worktree| worktree.id)
+            .collect::<Vec<_>>()
+    };
+    let rail = visible_selection_rows(&model, &state, true);
+    assert!(rail.contains(&SelectionRow::Worktree(id, ids[2])));
+    assert!(!rail.contains(&SelectionRow::Worktree(id, ids[0])));
+    assert_eq!(drawn(&state), [ids[2], ids[0], ids[1]]);
+
+    state.nav.selection = None;
+    state.nav.query = "fix".into();
+    assert_eq!(drawn(&state).len(), 3, "a query nobody can see");
+    state.nav.controls_expanded = true;
+    assert_eq!(drawn(&state), [ids[1]]);
 }

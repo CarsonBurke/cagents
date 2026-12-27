@@ -511,7 +511,11 @@ mod tests {
             .map(
                 |&(label, used, resets_at, binding)| cagents::account::UsageWindow {
                     key: label.to_lowercase(),
-                    kind: cagents::account::WindowKind::Weekly,
+                    kind: if label.eq_ignore_ascii_case("session") {
+                        cagents::account::WindowKind::Session
+                    } else {
+                        cagents::account::WindowKind::Weekly
+                    },
                     label: label.into(),
                     used,
                     resets_at: Some(resets_at),
@@ -615,7 +619,7 @@ mod tests {
             (
                 vec![session(1.0, -HOUR), weekly(0.5)],
                 Some(false),
-                "50% of Weekly; Session: out",
+                "50% of Weekly; 5-hour: out",
                 "in 3 days",
                 false,
             ),
@@ -913,7 +917,7 @@ mod tests {
         // `account info` names the same plans, in its text and its JSON.
         let info = super::super::human(&report, false, None, None, None);
         assert!(
-            info.contains("\nclaude  system login\n  Plan: Max 20x (reported tier default_claude_max_20x)\n  Usage: ok, as of 1 min ago (from a usage probe)\n  Session: 75% left; resets in 3 hr ("),
+            info.contains("\nclaude  system login\n  Plan: Max 20x (reported tier default_claude_max_20x)\n  Usage: ok, as of 1 min ago (from a usage probe)\n  5-hour: 75% left; resets in 3 hr ("),
             "{info}"
         );
         assert!(
@@ -944,7 +948,7 @@ mod tests {
             "{info}"
         );
         assert!(
-            info.contains("  Session: 0% left; resets 1 hr ago ("),
+            info.contains("  5-hour: 0% left; resets 1 hr ago ("),
             "{info}"
         );
         assert!(info.contains(" (reset passed; refresh required)"), "{info}");

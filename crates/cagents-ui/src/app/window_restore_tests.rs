@@ -237,6 +237,7 @@ fn saving_the_window_before_panes_arrive_preserves_their_inspector_choices() {
         pane_inspector::PaneInspectors::restore_choices(pane_inspector::Choices {
             opened: vec![opened.id, retained.id, retired, settings.id],
             closed: vec![closed.id],
+            every: None,
         });
 
     assert!(app.card_state(opened.id).is_none());

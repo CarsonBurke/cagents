@@ -272,6 +272,41 @@ impl DeviceFileOpen {
     }
 }
 
+/// Why a file didn't open in its default app.
+#[derive(Clone, Debug)]
+pub enum NotOpened {
+    /// Nothing is at its path any more.
+    Gone,
+    /// What the opener reported.
+    Failed(String),
+}
+
+impl NotOpened {
+    /// Why the file at `path`, which the opener failed on with `error`, didn't
+    /// open. The disk is asked off the UI thread.
+    pub(super) async fn of(path: &Path, error: String) -> Self {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        match tokio::fs::metadata(path).await {
+            Err(missing) if matches!(missing.kind(), NotFound | NotADirectory) => Self::Gone,
+            _ => Self::Failed(error),
+        }
+    }
+
+    /// Says so of the file called `name`.
+    pub(super) fn notice(self, name: &str) -> TransientNotice {
+        match self {
+            Self::Gone => {
+                TransientNotice::error(Raised::Asked, format!("{name} no longer exists."))
+            }
+            Self::Failed(error) => TransientNotice::failure(
+                Raised::Asked,
+                format!("Couldn't open {name} in its default app."),
+                error,
+            ),
+        }
+    }
+}
+
 pub(super) fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
@@ -537,11 +572,15 @@ impl Cagents {
             return Task::none();
         };
         let opened = self.system_url_opener.open_item(url);
+        let path = path.to_owned();
         cosmic::task::future(async move {
             Message::SystemFileOpened {
                 name,
                 in_dialog,
-                result: opened.await,
+                result: match opened.await {
+                    Ok(opened) => Ok(opened),
+                    Err(error) => Err(NotOpened::of(&path, error).await),
+                },
             }
         })
     }
@@ -1618,6 +1657,37 @@ mod tests {
         assert_eq!(
             *opened.lock().unwrap(),
             [Url::from_file_path(home.join(".config/app/my settings.toml")).unwrap()]
+        );
+    }
+
+    /// A link to a file that is gone says so, rather than what the desktop
+    /// made of it. Any other failure keeps the desktop's own words.
+    #[tokio::test]
+    async fn a_file_that_is_gone_says_so_when_opened() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = app();
+        // The desktop's own opener fails on such a file before it starts
+        // anything.
+        app.system_url_opener = cagents_ui_kit::file_manager::SystemUrlOpener::Desktop;
+        for (gone, name) in [("plan.md", "plan.md"), ("removed/notes.md", "notes.md")] {
+            let task = app.open_file_in_system(directory.path().join(gone));
+            let mut stream = iced::runtime::task::into_stream(task).unwrap();
+            let Some(iced::runtime::Action::Output(cosmic::Action::App(message))) =
+                stream.next().await
+            else {
+                panic!("the opener's answer");
+            };
+            drop(app.update(message));
+            let notice = super::super::tests::last_notice(&app).unwrap().clone();
+            assert_eq!(notice.into_text(), format!("{name} no longer exists."));
+        }
+
+        let kept = directory.path().join("kept.md");
+        std::fs::write(&kept, "kept").unwrap();
+        let why = NotOpened::of(&kept, "no application handles it".into()).await;
+        assert_eq!(
+            why.notice("kept.md").into_text(),
+            "Couldn't open kept.md in its default app.\nno application handles it"
         );
     }
 

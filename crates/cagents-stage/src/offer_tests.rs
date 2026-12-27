@@ -486,6 +486,39 @@ fn what_was_taken_back_counts_even_if_it_cannot_be_written_down() {
     assert_eq!(noted, u64::from(unsafe { libc::geteuid() } == 0));
 }
 
+/// The name of the nightly can be written down right after what was taken back
+/// could not.
+#[test]
+fn no_look_offers_what_was_taken_back_but_could_not_be_written_down() {
+    let _alone = alone();
+    for named in ["0.2.21", "0.2.22"] {
+        let world = World::new("0.2.20", &version("0.2.20", OK));
+        for newer in ["0.2.21", "0.2.22"] {
+            world.publish(newer, &version(newer, OK), &[]);
+        }
+        world.latest("0.2.20");
+        let early = Stager {
+            early: true,
+            ..world.stager(false)
+        };
+        world.name_nightly(Some(r#"{"version":"0.2.21"}"#));
+        assert!(early.offer(&mut |_| {}).unwrap().is_some());
+        world.name_nightly(Some(&json!({ "version": named }).to_string()));
+        let withdrawn =
+            ["0.2.21", "0.2.22"].map(|it| json!({"version": it, "reason": "it is slow"}));
+        world.say(
+            Purpose::Status,
+            json!({"number": 1, "withdrawn": withdrawn}),
+        );
+        world.full_until_the_nightly();
+        assert!(early.offer(&mut |_| {}).unwrap().is_none(), "{named}");
+        assert_eq!(next(&world), None, "{named}");
+        // It is written down together with the newer name.
+        let noted = world.install.state().withdrawn.len();
+        assert_eq!(noted, if named == "0.2.22" { 2 } else { 0 });
+    }
+}
+
 #[test]
 fn a_press_during_a_look_counts_for_the_next_one() {
     let _alone = alone();
@@ -503,14 +536,14 @@ fn a_press_during_a_look_counts_for_the_next_one() {
 }
 
 #[test]
-fn a_candidate_is_offered_only_to_those_who_want_it_early() {
+fn a_nightly_is_offered_only_to_those_who_want_them() {
     let _alone = alone();
     let world = World::new("0.2.20", &version("0.2.20", OK));
     world.publish("0.2.21", &version("0.2.21", OK), &[]);
     world.latest("0.2.20");
-    let candidate = json!({"number": 1, "latest": "0.2.20", "candidate": "0.2.21"});
-    world.say(Purpose::Status, candidate);
+    world.name_nightly(Some(r#"{"version":"0.2.21"}"#));
     assert!(offer(&world).unwrap().is_none());
+    assert_eq!(world.install.state().candidate, None);
     let early = Stager {
         early: true,
         ..world.stager(false)
@@ -519,13 +552,133 @@ fn a_candidate_is_offered_only_to_those_who_want_it_early() {
     let tree = offered().unwrap();
     assert_eq!(tree.version(), "0.2.21");
     assert_eq!(early.taken_back(&tree).unwrap(), None);
-    // What nobody signed changes nothing.
-    world.say(Purpose::Release, json!({"number": 2}));
+    // A name that is being replaced, or that nobody can read, changes nothing.
+    for unusable in [None, Some("{"), Some(r#"{"version":"../0.2.22"}"#)] {
+        world.name_nightly(unusable);
+        assert_eq!(offered().unwrap().version(), "0.2.21");
+    }
+    // Whoever turns nightlies off is not offered it any more.
+    assert!(offer(&world).unwrap().is_none());
+    assert!(next(&world).is_none());
     assert_eq!(offered().unwrap().version(), "0.2.21");
-    world.say(Purpose::Status, json!({"number": 3}));
+    // Nor is anybody once an older version is named instead.
+    world.name_nightly(Some(r#"{"version":"0.2.20"}"#));
     assert!(early.taken_back(&tree).unwrap().is_some());
     assert!(offered().is_none());
     assert!(next(&world).is_none());
+}
+
+/// Somebody can update to the one that is ready before the next look finds the
+/// newer one, and has it until that is ready too.
+#[test]
+fn a_newer_nightly_takes_back_none_before_it() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    let broken = r#"echo '{"ok":false,"reason":"it cannot read your chats"}'"#;
+    world.publish("0.2.22", &version("0.2.22", broken), &[]);
+    world.latest("0.2.20");
+    let early = Stager {
+        early: true,
+        ..world.stager(false)
+    };
+    world.name_nightly(Some(r#"{"version":"0.2.21"}"#));
+    let tree = early.offer(&mut |_| {}).unwrap().unwrap();
+    assert_eq!(tree.version(), "0.2.21");
+    world.name_nightly(Some(r#"{"version":"0.2.22"}"#));
+    assert_eq!(early.taken_back(&tree).unwrap(), None);
+    // The newer one does not work here.
+    early.offer(&mut |_| {}).unwrap_err();
+    assert_eq!(next(&world).as_deref(), Some("0.2.21"));
+}
+
+/// Also where it is ready, before the newer one is.
+#[test]
+fn a_nightly_that_was_withheld_is_not_offered_until_it_is_named_again() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    let broken = r#"echo '{"ok":false,"reason":"it cannot read your chats"}'"#;
+    world.publish("0.2.22", &version("0.2.22", broken), &[]);
+    world.latest("0.2.20");
+    let early = Stager {
+        early: true,
+        ..world.stager(false)
+    };
+    let look = |named: &str| {
+        world.name_nightly(Some(named));
+        let _ = early.offer(&mut |_| {});
+        next(&world)
+    };
+    let ready = Some("0.2.21".to_owned());
+    assert_eq!(look(r#"{"version":"0.2.21"}"#), ready);
+    let tree = world.install.next().unwrap().unwrap();
+    world.name_nightly(Some(r#"{"version":"0.2.22","withheld":"0.2.21"}"#));
+    assert!(early.taken_back(&tree).unwrap().is_some());
+    assert_eq!(look(r#"{"version":"0.2.22","withheld":"0.2.21"}"#), None);
+    assert_eq!(world.install.state().withheld.as_deref(), Some("0.2.21"));
+    // What cannot be read changes nothing.
+    assert_eq!(look(r#"{"version":"0.2.21","withheld":"all"}"#), None);
+    assert_eq!(look(r#"{"version":"0.2.21"}"#), ready);
+    // All up to the one that was withheld last are, but not the one named.
+    assert_eq!(look(r#"{"version":"0.2.23","withheld":"0.2.22"}"#), None);
+    assert_eq!(look(r#"{"version":"0.2.21","withheld":"0.2.22"}"#), ready);
+    assert_eq!(look(r#"{"version":"0.2.21","withheld":"0.2.21"}"#), None);
+    // A release for everybody is no nightly.
+    world.latest("0.2.21");
+    assert_eq!(look(r#"{"version":"0.2.21","withheld":"0.2.21"}"#), ready);
+}
+
+/// Which nightly is the newest matters less than what was taken back.
+#[test]
+fn a_nightly_taken_back_is_gone_also_while_the_newest_is_unknown() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    world.latest("0.2.20");
+    let early = Stager {
+        early: true,
+        ..world.stager(false)
+    };
+    world.name_nightly(Some(r#"{"version":"0.2.21"}"#));
+    let tree = early.offer(&mut |_| {}).unwrap().unwrap();
+    world.nightly_offline(true);
+    assert_eq!(early.taken_back(&tree).unwrap(), None);
+    let withdrawn = json!([{"version": "0.2.21", "reason": "it is slow"}]);
+    world.say(
+        Purpose::Status,
+        json!({"number": 1, "withdrawn": withdrawn}),
+    );
+    let reason = early.taken_back(&tree).unwrap().unwrap();
+    assert!(reason.contains("it is slow"), "{reason}");
+}
+
+#[test]
+fn a_nightly_gives_way_to_a_newer_release_for_everybody() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    for newer in ["0.2.21", "0.2.22"] {
+        world.publish(newer, &version(newer, OK), &[]);
+    }
+    let early = Stager {
+        early: true,
+        ..world.stager(false)
+    };
+    let offered = || early.offer(&mut |_| {}).unwrap().unwrap();
+    world.name_nightly(Some(r#"{"version":"0.2.21"}"#));
+    assert_eq!(offered().version(), "0.2.22");
+    // One that is named but not published keeps nobody from that.
+    world.name_nightly(Some(r#"{"version":"0.2.23"}"#));
+    assert_eq!(offered().version(), "0.2.22");
+    // A nightly that was taken back is offered to nobody.
+    world.publish("0.2.23", &version("0.2.23", OK), &[]);
+    world.latest("0.2.22");
+    let withdrawn = json!([{"version": "0.2.23", "reason": "it is slow"}]);
+    world.say(
+        Purpose::Status,
+        json!({"number": 1, "withdrawn": withdrawn}),
+    );
+    assert_eq!(offered().version(), "0.2.22");
 }
 
 #[test]

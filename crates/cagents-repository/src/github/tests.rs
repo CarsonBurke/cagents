@@ -1021,14 +1021,29 @@ fn a_cancelled_check_counts_until_a_later_run_replaces_it() {
             "url": "https://github.com/owner/repo/pull/7", "statusCheckRollup": rollup,
         }]);
         let listed: Vec<PullRequest> = serde_json::from_value(output).unwrap();
-        listed[0]
-            .check_summaries()
+        let summaries = listed[0].check_summaries();
+        // What a board counts is those same checks.
+        assert_eq!(
+            listed[0].check_states(),
+            summaries
+                .iter()
+                .map(PullRequestCheck::work_state)
+                .collect::<Vec<_>>()
+        );
+        summaries
             .into_iter()
             .map(|check| check.state.0)
             .collect::<Vec<_>>()
     };
     let (early, late) = ("2026-12-01T10:00:00Z", "2026-12-01T10:05:00Z");
     let cancelled = ("CI", "test", "CANCELLED", early);
+    let uncancelled = [
+        "SUCCESS", "FAILURE", "SKIPPED", "QUEUED", "NEUTRAL", "LATER",
+    ];
+    assert_eq!(
+        read(&uncancelled.map(|state| ("CI", "test", state, early))),
+        uncancelled
+    );
     assert_eq!(
         read(&[cancelled, ("CI", "test", "SUCCESS", late)]),
         ["SUCCESS"]
@@ -1099,6 +1114,69 @@ fn a_cancelled_check_counts_until_a_later_run_replaces_it() {
             ("CI", "test", "SUCCESS", late)
         ]),
         ["FAILURE", "SUCCESS"]
+    );
+}
+
+/// Two workflow files can give their workflows, and the checks in them, the
+/// same names.
+#[test]
+fn workflows_that_share_a_name_are_told_apart_by_their_numbers() {
+    let run = |workflow: Option<u64>, state: &str, minute: u8| {
+        let mut run = serde_json::json!({
+            "__typename": "CheckRun", "name": "test", "status": "COMPLETED",
+            "conclusion": state, "startedAt": format!("2026-12-01T10:{minute:02}:00Z"),
+            "workflowName": "CI", "event": "push",
+        });
+        if let Some(workflow) = workflow {
+            run["workflowId"] = workflow.into();
+        }
+        serde_json::from_value::<PullRequestCheckRollup>(run).unwrap()
+    };
+    let listed = |checks: Vec<PullRequestCheckRollup>| {
+        let mut listed = fixture_pull_request(7);
+        listed.status_check_rollup = Some(checks);
+        // As a window keeps it and another reads it.
+        serde_json::from_slice::<PullRequest>(&serde_json::to_vec(&listed).unwrap())
+            .unwrap()
+            .check_summaries()
+    };
+    let states = |checks: Vec<PullRequestCheck>| {
+        checks
+            .into_iter()
+            .map(|check| check.state.0)
+            .collect::<Vec<_>>()
+    };
+    let cancelled = run(Some(7), "CANCELLED", 1);
+    assert_eq!(
+        states(listed(vec![cancelled.clone(), run(Some(8), "SUCCESS", 5)])),
+        ["CANCELLED", "SUCCESS"]
+    );
+    assert_eq!(
+        states(listed(vec![cancelled, run(Some(7), "SUCCESS", 5)])),
+        ["SUCCESS"]
+    );
+    // One saved by an earlier version, or listed by gh, has no number.
+    assert_eq!(
+        states(listed(vec![
+            run(None, "CANCELLED", 1),
+            run(None, "SUCCESS", 5)
+        ])),
+        ["SUCCESS"]
+    );
+
+    // Nor does a pass in one hide a failure in the other.
+    let newest = |checks| {
+        states(PullRequestCheck::newest_runs(listed(checks), |check| {
+            check.started_at.clone()
+        }))
+    };
+    assert_eq!(
+        newest(vec![run(Some(7), "FAILURE", 1), run(Some(8), "SUCCESS", 5)]),
+        ["FAILURE", "SUCCESS"]
+    );
+    assert_eq!(
+        newest(vec![run(Some(7), "FAILURE", 1), run(Some(7), "SUCCESS", 5)]),
+        ["SUCCESS"]
     );
 }
 
@@ -2377,5 +2455,54 @@ fn an_ssh_alias_is_another_host_with_the_same_repository() {
         ("/srv/o/r", false),
     ] {
         assert_eq!(is_ssh_alias(address, &key), alias, "{address}");
+    }
+}
+
+#[test]
+fn only_a_query_github_failed_to_answer_is_unanswered() {
+    let failed = |kind, stdout: &str, stderr: &str| {
+        GitHubError::Process(ProcessFailure {
+            kind,
+            program: "gh".into(),
+            exit_code: Some(1),
+            signal: None,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            message: "gh failed".into(),
+            started: true,
+        })
+    };
+    let exit = |stdout, stderr| failed(ProcessFailureKind::Exit, stdout, stderr);
+    let gave_up = "Something went wrong while executing your query.";
+    let partial = r#"{"data":{"viewer":{"login":"me"},"open":null},"errors":[{"type":"RESOURCE_LIMITS_EXCEEDED","message":"Resource limits for this query exceeded."}]}"#;
+    for (error, unanswered) in [
+        (failed(ProcessFailureKind::TimedOut, "", ""), true),
+        (exit("HTTP/2.0 502 Bad Gateway\r\n\r\n", ""), true),
+        (exit("HTTP/2.0 200 OK\r\n\r\n{}", gave_up), true),
+        (
+            exit(
+                &format!("HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 4000\r\n\r\n{partial}"),
+                "gh: Resource limits for this query exceeded.\n",
+            ),
+            true,
+        ),
+        (parse_graphql(partial.as_bytes()).unwrap_err(), true),
+        (
+            GitHubError::Inspection(format!("GitHub GraphQL error: {gave_up}")),
+            true,
+        ),
+        (exit("", "error connecting to api.github.com"), false),
+        (exit("HTTP/2.0 401 Unauthorized\r\n\r\n", ""), false),
+        // It says when to ask again, so it is a refusal.
+        (
+            exit(
+                "HTTP/2.0 503 Service Unavailable\r\nRetry-After: 60\r\n\r\n",
+                "",
+            ),
+            false,
+        ),
+        (GitHubError::Renamed("me/renamed".into()), false),
+    ] {
+        assert_eq!(error.is_unanswered(), unanswered, "{error:?}");
     }
 }

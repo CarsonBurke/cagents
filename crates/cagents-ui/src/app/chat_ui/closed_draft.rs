@@ -45,12 +45,16 @@ impl Cagents {
                 }
             }
             if closed {
+                runtime.clear_stop_on_return();
                 runtime.return_set_aside();
                 runtime.return_answers();
             }
         }
         if let Some(runtime) = self.chat_ui.parked.get_mut(&card) {
             runtime.closed_elsewhere = closed;
+            if closed {
+                runtime.clear_stop_on_return();
+            }
         }
     }
 

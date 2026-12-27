@@ -5221,7 +5221,7 @@ pub(in crate::app) fn mounted_automation_chat() -> (
 }
 
 #[test]
-fn an_automatic_pane_can_disappear_for_a_headless_run_and_reopen_later() {
+fn an_automatic_pane_can_make_way_for_another_run_and_reopen_later() {
     use crate::workspace_model::views::Scope;
 
     let (mut app, mut model, pane, destination) = mounted_automation_chat();
@@ -6041,9 +6041,9 @@ fn focus_and_first_chat_edit_claim_an_automatic_pane_before_withdrawal() {
     }
 }
 
-/// Answers a request about the pane of a background run that waits: its
+/// Answers a request about the pane of a run that is only read: its
 /// automation keeps the conversation.
-fn keep_background_run(app: &mut Cagents, card: CardId) {
+fn keep_run(app: &mut Cagents, card: CardId) {
     let mut opened = app
         .shared_views
         .automation_interaction
@@ -6084,12 +6084,12 @@ fn typing_for_a_lost_pane_does_not_open_a_run_in_its_place() {
 }
 
 #[test]
-fn a_background_run_stays_while_it_is_read_and_goes_once_left() {
+fn a_run_stays_while_it_is_read_and_goes_once_left() {
     for closed_agent in [false, true] {
         let (mut app, mut model, pane, _) = mounted_automation_chat();
         let elsewhere = model.agents[0].spec.target.channel().unwrap();
         drop(app.update(Message::FocusCard(pane.id)));
-        keep_background_run(&mut app, pane.id);
+        keep_run(&mut app, pane.id);
         assert!(
             !app.shared_views.automation_interaction.protects(pane.id),
             "reading the run does not make it the person's"
@@ -6126,7 +6126,7 @@ fn a_background_run_stays_while_it_is_read_and_goes_once_left() {
 }
 
 #[test]
-fn a_background_run_in_view_stays_without_being_focused() {
+fn a_run_in_view_stays_without_being_focused() {
     for kept in [false, true] {
         let (mut app, mut model, pane, _) = mounted_automation_chat();
         assert_eq!(
@@ -6154,6 +6154,23 @@ fn a_background_run_in_view_stays_without_being_focused() {
     }
 }
 
+/// Run history goes to the pane a run has, which leaves it with its automation.
+/// Only one without a pane is opened for the person.
+#[test]
+fn going_to_a_shown_run_from_history_only_reads_it() {
+    use super::super::automation_pane::pane_view_revision;
+
+    let (mut app, mut model, pane, _) = mounted_automation_chat();
+    assert!(pane_view_revision(&model, pane.id).is_some());
+    drop(app.open_agent_pane(&model.agents[0], ""));
+    assert_eq!(app.workspace.focused(), Some(pane.id));
+    keep_run(&mut app, pane.id);
+    assert!(!app.shared_views.automation_interaction.protects(pane.id));
+
+    model.views[0].panes.clear();
+    assert!(pane_view_revision(&model, pane.id).is_none());
+}
+
 /// The next run of a reused conversation can wait while the person still has
 /// the last one's pane in view.
 #[test]
@@ -6161,7 +6178,7 @@ fn a_run_that_waits_while_the_last_ones_pane_is_held_goes_on_in_it() {
     let (mut app, mut model, pane, _) = mounted_automation_chat();
     let elsewhere = model.agents[0].spec.target.channel().unwrap();
     drop(app.update(Message::FocusCard(pane.id)));
-    keep_background_run(&mut app, pane.id);
+    keep_run(&mut app, pane.id);
     let published = intercept_publishes(&mut app);
     let mut list = |app: &mut Cagents, listed: bool| {
         model.sequence += 1;
@@ -6194,7 +6211,7 @@ fn a_run_that_waits_while_the_last_ones_pane_is_held_goes_on_in_it() {
 }
 
 #[test]
-fn answering_a_background_run_leaves_it_and_typing_claims_it() {
+fn answering_a_run_leaves_it_and_typing_claims_it() {
     use super::super::chat_ui::Action;
 
     let (mut app, model, pane, _) = mounted_automation_chat();
@@ -6203,7 +6220,7 @@ fn answering_a_background_run_leaves_it_and_typing_claims_it() {
     // the same.
     let target = automation_chat_target(&app, pane.id);
     drop(app.handle_chat_ui(Action::CloseDenialNote(target, "request".into())));
-    keep_background_run(&mut app, pane.id);
+    keep_run(&mut app, pane.id);
     let claim = |app: &Cagents| {
         app.shared_views
             .automation_interaction
@@ -6235,9 +6252,10 @@ fn answering_a_background_run_leaves_it_and_typing_claims_it() {
     assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(draft));
 }
 
-/// Closing the tab of a run that waits is not ending its chat: the row stays.
+/// Closing the tab of a run that waits is not ending its chat: the row stays,
+/// and opening it again leaves the run with its automation.
 #[test]
-fn closing_a_waiting_background_runs_tab_keeps_its_row() {
+fn closing_a_waiting_runs_tab_keeps_its_row() {
     let (mut app, _, pane, destination) = mounted_automation_chat();
     let Some(CardRuntime::Chat(runtime)) = app.cards.get(&pane.id) else {
         panic!("expected the automation chat to attach");
@@ -6265,6 +6283,12 @@ fn closing_a_waiting_background_runs_tab_keeps_its_row() {
         edit,
         ModelEdit::ChangeView { change, .. } if change.pane_id() == pane.id
     )));
+
+    // Going back to it is another look, not taking it over.
+    drop(app.update(Message::FocusCard(pane.id)));
+    assert!(app.workspace.shown().any(|shown| shown == pane.id));
+    keep_run(&mut app, pane.id);
+    assert!(!app.shared_views.automation_interaction.protects(pane.id));
 }
 
 #[test]

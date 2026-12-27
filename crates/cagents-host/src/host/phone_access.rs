@@ -18,7 +18,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    agent_execution::terminals::{Guardrail, admit_person_only},
+    agent_execution::terminals::{Act, Guardrail, admit_person_only, admit_person_or_full},
     private_store::{self, LoadError},
     state::{ClientId, SharedHost},
 };
@@ -357,18 +357,40 @@ fn invalid(message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
 }
 
-/// Answers the person, or the bridge of a phone that acts for them.
+/// Answers the person, an agent with Full approvals, or the bridge of a phone
+/// that acts for the person, which no agent is.
 pub(super) fn process(
     host: &SharedHost,
     client: ClientId,
     request: Request,
 ) -> Result<Reply, ProtocolError> {
-    admit_person_only(host, client, Guardrail::Phones)?;
-    host.phone_access().answer(client, request, |ended| {
+    let act = match &request {
+        Request::Connect { .. } => {
+            admit_person_only(host, client, Guardrail::Attention)?;
+            None
+        }
+        Request::List => {
+            admit_person_or_full(host, client)?;
+            None
+        }
+        Request::Allow { phone, .. } => {
+            admit_person_or_full(host, client)?;
+            Some(Act::begin(host, client, "allow_phone", phone.clone()))
+        }
+        Request::Remove { phone } => {
+            admit_person_or_full(host, client)?;
+            Some(Act::begin(host, client, "remove_phone", phone.clone()))
+        }
+    };
+    let answer = host.phone_access().answer(client, request, |ended| {
         for delivery in host.watchers().deliveries_for(&ended) {
             delivery.abort("what its phone may do changed");
         }
-    })
+    });
+    if let Some(act) = act {
+        act.end_with(&answer);
+    }
+    answer
 }
 
 fn refused(message: &str) -> ProtocolError {

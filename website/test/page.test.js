@@ -516,3 +516,22 @@ test("a feature page's breadcrumb ends at the page, as its structured data does"
     assert.deepEqual(trail.itemListElement.map((item) => item.name), names, name);
   }
 });
+
+test("the memory chart shows the recorded runs, and its page's claim about them holds", () => {
+  const { runs } = JSON.parse(readFileSync(new URL("fixtures/app-memory-reference.json", repository), "utf8"));
+  const performance = renderSitePage(pageSource("performance", root), { root, screens, release: null, page: "performance" });
+  const medians = ["cagents", "t3", "orca", "vscode"].map((app) => {
+    const totals = runs.filter((run) => run.app === app && run.step === "terminals").map((run) => run.pss_mib + run.swap_mib);
+    assert.equal(totals.length, 3, app);
+    return totals.sort((a, b) => a - b)[1];
+  });
+  for (const html of [page, performance]) {
+    const shown = [...html.matchAll(/--share: ([\d.]+)"><th scope="row">.*?<td>([\d,]+)&nbsp;MiB/g)];
+    assert.deepEqual(shown.map(([, , value]) => Number(value.replace(",", ""))), medians);
+    assert.deepEqual(shown.map(([, share]) => share), medians.map((value) => (value / Math.max(...medians)).toFixed(3)));
+  }
+  assert.match(page, /Graphics memory is extra: 160&nbsp;MiB for cagents, 103–177 for the others\./);
+  assert.match(performance.replace(/\s+/g, " "), /three to five times the memory/);
+  const [ours, ...others] = medians;
+  assert.deepEqual([Math.round(Math.min(...others) / ours), Math.round(Math.max(...others) / ours)], [3, 5]);
+});

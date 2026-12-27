@@ -117,7 +117,7 @@ fn text(
             "RESPONSES",
             "TOKENS",
             "REPORTED COST",
-            "AT API PRICES",
+            api_prices(report),
         ],
         rows,
         Fit::flex(0),
@@ -175,6 +175,16 @@ fn text(
         sections.push(notes.join("\n"));
     }
     sections.join("\n\n")
+}
+
+/// The heading over the estimates. Beside a reported cost they are for the
+/// other turns alone.
+fn api_prices(report: &Report) -> &'static str {
+    if report.total.reported_microusd.is_some() {
+        "REST AT API PRICES"
+    } else {
+        "AT API PRICES"
+    }
 }
 
 fn omitted_groups(groups: &[Group]) -> usize {
@@ -271,7 +281,7 @@ fn conversations_section(report: &Report, limit: Option<usize>, width: usize) ->
             "SHARE",
             "TOKENS",
             "REPORTED COST",
-            "AT API PRICES",
+            api_prices(report),
         ],
         rows,
         Fit {
@@ -613,6 +623,38 @@ mod tests {
         assert!(lines[5].starts_with("Total"), "{shown}");
         // No provider reported a cost, so there is no column for it.
         assert!(!shown.contains("REPORTED"), "{shown}");
+    }
+
+    #[test]
+    fn estimates_beside_a_reported_cost_are_headed_as_the_rest() {
+        let mut report = report();
+        report.groups[0].figures.reported_microusd = Some(500_000);
+        report.total.reported_microusd = Some(500_000);
+        report.conversations = vec![Conversation {
+            provider: Provider::Claude,
+            session: "c1".into(),
+            title: Some("Fix invoice totals".into()),
+            hosted: true,
+            project: "shop".into(),
+            worktree: None,
+            models: vec!["claude-opus-5-6".into()],
+            from_ms: 0,
+            until_ms: 1,
+            figures: report.groups[0].figures,
+        }];
+        let both = shown(&report, None);
+        assert_eq!(
+            both.matches("REPORTED COST  REST AT API PRICES").count(),
+            2,
+            "{both}"
+        );
+
+        report.groups[0].figures.reported_microusd = None;
+        report.conversations[0].figures.reported_microusd = None;
+        report.total.reported_microusd = None;
+        let estimated = shown(&report, None);
+        assert!(!estimated.contains("REST AT"), "{estimated}");
+        assert_eq!(estimated.matches("AT API PRICES").count(), 2, "{estimated}");
     }
 
     #[test]

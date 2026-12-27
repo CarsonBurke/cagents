@@ -18,7 +18,7 @@
 //! request without either, such as an older helper's, is read from its text.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -572,10 +572,10 @@ fn asked(
             relative(root, directory)
         };
         let mut read = Read::part(format!("{asker}Write anywhere in {place}"), 0);
-        let count = subject.changes.len();
+        let count = files(&subject.changes);
         if count > 0 {
-            let files = if count == 1 { "file" } else { "files" };
-            read.besides.push(format!("changes {count} {files} now"));
+            let noun = if count == 1 { "file" } else { "files" };
+            read.besides.push(format!("changes {count} {noun} now"));
             read.besides.extend(removals(&subject.changes));
         }
         read
@@ -816,8 +816,14 @@ fn changed(changes: &[FileChange], writes: bool, directory: Option<&Path>) -> Re
     let others = changes[..first].iter().chain(&changes[first + 1..]);
     Read {
         besides: removals(others),
-        ..Read::part(text, changes.len() - 1)
+        ..Read::part(text, files(changes) - 1)
     }
+}
+
+/// How many files `changes` are to: an agent may ask for several edits of one.
+fn files(changes: &[FileChange]) -> usize {
+    let paths: BTreeSet<&str> = changes.iter().map(|change| change.path.as_str()).collect();
+    paths.len()
 }
 
 /// How many of `changes` take a file away from where it is.

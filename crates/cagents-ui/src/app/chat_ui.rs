@@ -12,11 +12,11 @@ use crate::file_drop;
 use crate::model::{
     ChatDraftDelivery, ChatDraftModel, ExitedQueueKey, RestoredQueue, SavedQueue, SentAfter,
 };
-use crate::performance::chat_stage::{self, Stage};
 use crate::terminal_ipc::RemovedAccount;
 use crate::update::in_flight::ResumePoint;
 use base64::Engine as _;
 use cagents_ui_composer::{admission as draft_input, history::message_key};
+use cagents_ui_transcript::chat_stage::{self, Stage};
 use cagents_window_store::CarriedBarrier;
 use cosmic::widget::text_editor;
 use std::collections::VecDeque;
@@ -137,10 +137,11 @@ macro_rules! application_atomic {
 // `chat_ui::fold`, from when they were this module's.
 pub(super) use cagents_ui_transcript::chat_ui::patch_view;
 use cagents_ui_transcript::chat_ui::{
-    artifacts, attachment_draft, attachment_tile, clipboard_image, draft_choice, draft_images,
-    edit_card, find, fold, hover, layout, markdown, markdown_source, math, picture_grid,
-    prose_document, pull_request_links, quotes, reader_source, reasoning, retained, revised,
-    row_owners, syntax_fences, table_layout, tool_title, unloaded, virtualized,
+    artifacts, attachment_draft, attachment_tile, clipboard_image, configured_model, draft_choice,
+    draft_images, edit_card, field_value, find, fold, hover, layout, markdown, markdown_source,
+    math, picture_grid, plan_text, prose_document, pull_request_links, quotes, reader_source,
+    reasoning, reported_reset, retained, revised, row_owners, syntax_fences, table_layout,
+    tool_title, unloaded, virtualized, wakes,
 };
 use draft_images::TrayPlace;
 mod ask_about_lines;
@@ -167,7 +168,6 @@ use commands::ChosenModel;
 mod completion;
 mod composer_history;
 mod composer_note;
-mod configured_model;
 mod coordination;
 #[cfg(test)]
 mod diagnostic_chronology_tests;
@@ -198,7 +198,6 @@ mod ending;
 mod failed_reply;
 mod failure;
 mod field_menu;
-mod field_value;
 mod file_suggestions;
 mod filed_turn;
 mod find_navigation;
@@ -209,7 +208,6 @@ pub(super) mod images;
 mod kept_draft;
 mod kept_place;
 pub(in crate::app) mod limit_wait;
-mod reported_reset;
 use field_value::FieldValue;
 use kept_draft::ConfirmedLoss;
 pub(super) use kept_draft::KeptWork;
@@ -241,11 +239,8 @@ mod project_trust;
 pub(in crate::app) use project_trust::Answers as TrustAnswers;
 mod prompt;
 mod prose;
-#[cfg(test)]
-mod prose_document_cost;
 mod pull_request_card;
 pub(super) use pull_request_links::Board as PullRequestBoard;
-mod plan_text;
 mod reattach;
 mod refused;
 mod refused_draft;
@@ -280,7 +275,6 @@ mod update_recovery;
 mod view;
 pub(in crate::app) use view::{ModelCatalogs, resolve_model_label};
 pub(in crate::app) mod waiting_work;
-mod wakes;
 mod warm;
 mod worked;
 
@@ -1802,18 +1796,7 @@ impl State {
 /// FNV-1a over the last bytes of `text`, seeded with `seed` and the text's
 /// byte length.
 ///
-/// This bounded digest is a hint, not proof of complete content identity.
-/// Earlier bytes may differ while length and trailing bytes remain identical.
-fn tail_digest(seed: u64, text: &str) -> u64 {
-    const WINDOW: usize = 64;
-    let bytes = text.as_bytes();
-    let mut hash = seed ^ text.len() as u64;
-    for byte in &bytes[bytes.len().saturating_sub(WINDOW)..] {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
+use cagents_ui_transcript::chat_ui::tool_text_source::tail_digest;
 
 /// A bounded hint describing an item's shape, length and trailing bytes.
 ///
@@ -2899,7 +2882,7 @@ impl CachedItem {
                 cached
                     .prepared_tools
                     .clone()
-                    .unwrap_or_else(|| Arc::new(tool_text::PreparedSources::retained(cached)))
+                    .unwrap_or_else(|| Arc::new(tool_text::retained_sources(cached)))
             });
         let literal = previous
             .as_mut()
@@ -3199,7 +3182,7 @@ impl CachedItem {
                     | ItemContent::Changes { .. }
             )
         {
-            cached.prepared_tools = Some(Arc::new(tool_text::PreparedSources::retained(&cached)));
+            cached.prepared_tools = Some(Arc::new(tool_text::retained_sources(&cached)));
         }
         if fresh_coordination {
             cached.highlight_fences(theme, syntax_fences::InlineEdit::Update);
@@ -3567,9 +3550,11 @@ impl ComposerRow {
         match self {
             Self::Attach => "attach files images add upload attachment",
             Self::Plan => "plan mode leave permissions explore",
-            Self::Steering => "steering steer after turn tools interrupt",
-            Self::Fork => "fork conversation branch",
-            Self::Compact => "compact conversation summarize context",
+            Self::Steering => {
+                "steering steer read reads at after when its next step wait waits until the turn ends done now send while it works messages queue tools interrupt"
+            }
+            Self::Fork => "fork chat conversation branch",
+            Self::Compact => "compact chat conversation summarize context",
         }
     }
 }
@@ -4483,6 +4468,87 @@ impl RestoredWaiting {
 const CAPACITY_GUIDANCE: &str =
     "Close a chat you have finished with, then retry. Your message and chat are kept.";
 
+/// A Stop pressed while a busy chat was disconnected, kept for the exact turn
+/// the person saw until it reaches that turn, that turn ends, a newer turn
+/// begins, or the person sends something new.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::app::chat_ui) struct StopOnReturn {
+    /// The chat pane's daemon-side `TerminalId` when Stop was pressed.
+    chat_id: TerminalId,
+    /// The conversation session ID when Stop was pressed (if known).
+    session_id: Option<String>,
+    /// The `Snapshot::turn_generation` seen when Stop was pressed.
+    turn_generation: u64,
+    /// Whether the session ran in a retained-actor helper whose `Actor` (and
+    /// therefore `turn_generation`) survives daemon restarts.
+    retained_actor: bool,
+    /// The daemon proof before disconnect, to distinguish same-daemon
+    /// reconnects from daemon restarts where a non-retained actor starts its
+    /// `turn_generation` anew.
+    proof: Option<HostSessionProof>,
+    /// Latest non-steered user prompt item ID visible when Stop was pressed
+    /// (captured when `!snapshot.has_later`). Used to confirm turn identity
+    /// across a recreated non-retained actor whose `turn_generation` restarted.
+    last_user_item: Option<String>,
+}
+
+impl StopOnReturn {
+    pub(in crate::app::chat_ui) fn capture(runtime: &Runtime) -> Self {
+        Self {
+            chat_id: runtime.session.id,
+            session_id: runtime.session.launch.session_id.clone(),
+            turn_generation: runtime.snapshot.turn_generation,
+            retained_actor: runtime.session.native_continuity.is_retained_actor(),
+            proof: runtime.session.proof.clone(),
+            last_user_item: last_turn_user_item(&runtime.snapshot),
+        }
+    }
+
+    pub(in crate::app::chat_ui) fn matches(
+        &self,
+        session: &chat::Session,
+        snapshot: &chat::Snapshot,
+    ) -> bool {
+        if !snapshot.busy || snapshot.exited || snapshot.read_only_reason.is_some() {
+            return false;
+        }
+        if session.id != self.chat_id {
+            return false;
+        }
+        if self.session_id.is_some() && session.launch.session_id != self.session_id {
+            return false;
+        }
+        let same_boot = self
+            .proof
+            .as_ref()
+            .zip(session.proof.as_ref())
+            .is_none_or(|(old, new)| old.boot_id == new.boot_id);
+        let same_actor = (self.proof.is_some() && session.proof == self.proof)
+            || (same_boot && self.retained_actor && session.native_continuity.is_retained_actor());
+        if same_actor {
+            snapshot.turn_generation == self.turn_generation
+        } else {
+            snapshot.turn_generation <= 1
+                && self.last_user_item.is_some()
+                && !snapshot.has_later
+                && last_turn_user_item(snapshot) == self.last_user_item
+        }
+    }
+}
+
+/// The latest non-steered user prompt item ID at the live end of `snapshot`.
+fn last_turn_user_item(snapshot: &chat::Snapshot) -> Option<String> {
+    if snapshot.has_later {
+        return None;
+    }
+    snapshot
+        .items
+        .iter()
+        .rev()
+        .find(|item| item.role == chat::Role::User && !item.steered())
+        .map(|item| item.id.clone())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum IdleResumeAction {
     /// Submit the composer draft (prompt, slash command, or `/btw` side question).
@@ -4557,6 +4623,8 @@ pub(super) struct Runtime {
     /// `turn_generation` counts turns: only that turn is at work on its step
     /// in hand, and a finished plan is put away once a later turn starts.
     pub(super) plan_turn: u64,
+    /// Whether the reader folded the pinned Plan card to its single-line summary.
+    pub(super) plan_collapsed: bool,
     drop_hover: bool,
     file_suggestions: file_suggestions::State,
     pub(super) target: Target,
@@ -4587,6 +4655,9 @@ pub(super) struct Runtime {
     continuing: std::cell::Cell<bool>,
     /// Whether the keyboard belonged to the pane when it was last drawn.
     has_keyboard: std::cell::Cell<bool>,
+    /// How far the inspector's toggle, floating at the pane's top right,
+    /// reaches over the reading column; `0.0` where it doesn't.
+    under_toggle: std::cell::Cell<f32>,
     /// How the chat was cut off, by the daemon's word when the pane was last
     /// drawn, until it goes on or the person says it is done.
     cut_off: std::cell::RefCell<Option<cut_off::CutOff>>,
@@ -4623,11 +4694,11 @@ pub(super) struct Runtime {
     /// or this chat's next connection, with the start it waits for. `None` is
     /// whichever start brings back a chat that reconnects quietly.
     idle_resume: Option<(Option<Target>, IdleResumeAction)>,
-    /// Whether Stop was pressed while this chat reconnects quietly and waits
-    /// for its connection to come back. Kept apart from `idle_resume` so the
-    /// composer stays editable, a draft submitted meanwhile does not collide
-    /// with it, and ending the quiet window clears it without a refusal note.
-    stop_on_return: bool,
+    /// A Stop pressed while this chat was disconnected, bound to the turn the
+    /// person saw. Survives `Rejoin::Quiet` turning visible or away until the
+    /// chat returns to that exact turn, that turn ends, a newer turn begins,
+    /// the person sends something new, or reconnect cannot reach a live turn.
+    stop_on_return: Option<StopOnReturn>,
     /// The first message of a draft, while its conversation starts.
     queued: Option<Queued>,
     /// Messages held here for the next turn, oldest first.

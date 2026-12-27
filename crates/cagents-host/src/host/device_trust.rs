@@ -930,7 +930,7 @@ pub(in crate::host) fn authenticate_at(
         .peer(peer)
         .map(|stored| stored.key.0.clone())
         .ok_or_else(|| {
-            denied("This computer is not linked to this device; a person can link it again with `cagents device link`")
+            denied("This computer is not linked to this device; link it again with `cagents device link`")
         })?;
     if !crate::device_trust::verify(&key, &nonce, peer, claim, proof) {
         return Err(denied("The device proof is not valid"));
@@ -1019,7 +1019,7 @@ pub(in crate::host) fn authenticate_relay_at(
         .peer(peer)
         .map(|stored| stored.key.0.clone())
         .ok_or_else(|| {
-            denied("This computer is not linked to this device; a person can link it again with `cagents device link`")
+            denied("This computer is not linked to this device; link it again with `cagents device link`")
         })?;
     if !crate::device_trust::verify_relay(&key, &nonce, peer, proof) {
         return Err(denied("The device proof is not valid"));

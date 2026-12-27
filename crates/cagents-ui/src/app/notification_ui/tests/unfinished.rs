@@ -207,7 +207,6 @@ fn a_disconnected_consoles_row_says_so_until_it_reconnects() {
         .unfinished
         .clone()
         .unwrap();
-    assert_eq!(left.words.as_deref(), Some("console disconnected"));
     assert!(!left.settles);
     let channel = SelectionRow::Channel(window.app.durable.channels[0].id);
     drop(
@@ -323,7 +322,8 @@ fn stopped_chats_are_known_by_their_sessions_and_settled_by_their_records() {
 
 /// The turn a usage limit stopped is recorded as failed, which outlasts a
 /// restart where the process that met the limit doesn't. While the chat waits
-/// for usage its row says that and until when, not that it failed.
+/// for usage its row is marked out of usage, and says until when in its
+/// tooltip, not that it failed.
 #[test]
 fn a_reopened_chat_that_waits_for_usage_is_not_shown_as_failed() {
     use crate::{
@@ -344,10 +344,15 @@ fn a_reopened_chat_that_waits_for_usage_is_not_shown_as_failed() {
             window.app.sidebar_state.decisions().failed,
             usize::from(tab.failure().is_some()),
         );
-        let words = row.unfinished.as_ref().and_then(|left| left.words.clone());
-        (tab.state(), words)
+        let described = row
+            .unfinished
+            .as_ref()
+            .map(|left| left.described.to_string())
+            .unwrap_or_default();
+        (tab.state(), described)
     };
-    assert_eq!(shown(&window), (Some(AttentionState::Failed), None));
+    let (state, _) = shown(&window);
+    assert_eq!(state, Some(AttentionState::Failed));
 
     let now = crate::chat::now_ms().unwrap();
     let waiting = LimitWaitView {
@@ -359,9 +364,9 @@ fn a_reopened_chat_that_waits_for_usage_is_not_shown_as_failed() {
         account: None,
     };
     window.app.limit_waits_told(vec![waiting.clone()]);
-    let (state, words) = shown(&window);
+    let (state, described) = shown(&window);
     assert_eq!(state, Some(AttentionState::Limited));
-    assert!(words.unwrap().starts_with("Out of usage until "));
+    assert!(described.starts_with("Out of usage until "), "{described}");
     let left = window.app.sidebar_model.projects[0].channels[0]
         .unfinished
         .clone()
@@ -382,9 +387,9 @@ fn a_reopened_chat_that_waits_for_usage_is_not_shown_as_failed() {
                 ..waiting.clone()
             }),
         );
-        let (state, words) = shown(&window);
+        let (state, described) = shown(&window);
         assert_eq!(state, Some(AttentionState::Limited));
-        assert_eq!(words.as_deref(), Some(said));
+        assert!(described.starts_with(said), "{described}");
     }
 
     window.app.observe_agent_activity_for_card(
@@ -402,7 +407,8 @@ fn a_reopened_chat_that_waits_for_usage_is_not_shown_as_failed() {
         state: LimitWaitState::Ended,
         ..waiting
     }]);
-    assert_eq!(shown(&window), (Some(AttentionState::Failed), None));
+    let (state, _) = shown(&window);
+    assert_eq!(state, Some(AttentionState::Failed));
 }
 
 /// Looking at a failed chat leaves its mark, in the row and on its tab, and

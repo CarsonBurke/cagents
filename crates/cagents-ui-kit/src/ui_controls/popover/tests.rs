@@ -93,6 +93,44 @@ fn a_menu_row_fills_where_the_keyboard_is_and_never_rings_it() {
     }
 }
 
+/// An item with nothing to add to its title is one line, as high as the rows
+/// of the menus drawn from list rows; only a description makes it taller.
+#[test]
+fn a_menu_item_without_a_description_is_as_high_as_a_list_row() {
+    use iced::{
+        Size,
+        advanced::{layout, widget::Tree},
+    };
+    let renderer = headless_renderer();
+    let height = |mut item: Element<'_, u8>| {
+        let mut tree = Tree::new(item.as_widget());
+        item.as_widget_mut()
+            .layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(300.0, 300.0)),
+            )
+            .size()
+            .height
+    };
+    let icon = || crate::ui_controls::Icon::Folder.handle();
+    let row = height(
+        crate::ui_controls::list_row(None, "Copy branch")
+            .menu()
+            .on_press(1)
+            .into(),
+    );
+    assert_eq!(
+        height(popover_item(icon(), "Copy branch", "", 1).into()),
+        row
+    );
+    assert_eq!(
+        height(popover_choice(icon(), "Any", "", true, 1).into()),
+        row
+    );
+    assert!(height(popover_item(icon(), "Copy path", "~/src/cagents", 1).into()) > row);
+}
+
 /// An item that can't be pressed is still a stop for the arrows and Tab, says
 /// why, shows that it has the keyboard, and does nothing for Enter.
 #[test]
@@ -195,7 +233,14 @@ fn an_unavailable_menu_item_takes_the_keyboard_and_says_why() {
     else {
         panic!("a custom style");
     };
-    assert!(active(true, &cosmic::Theme::dark()).outline_width > 0.0);
+    let focused = active(true, &cosmic::Theme::dark());
+    assert_eq!(
+        focused.background,
+        Some(iced::Background::Color(design::focus_fill(
+            &cosmic::Theme::dark()
+        )))
+    );
+    assert_eq!(focused.outline_width, 0.0);
 }
 
 /// The menus COSMIC draws, a context menu's rows, a popover menu's and

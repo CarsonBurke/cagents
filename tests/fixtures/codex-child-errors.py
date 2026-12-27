@@ -11,7 +11,8 @@ its command approval. `delete-with-pending-approval` removes a child
 while its approval is pending. `delete-with-late-approval` also delivers an
 approval for that child after deletion. `request-limit` leaves more parent
 approvals pending than the adapter's 128-request table holds. `large` adds a multi-page UTF-8 original; `unavailable`
-exceeds the per-original quota. This models protocol/UI behavior only, not
+exceeds the per-original quota. Each prompt Codex takes is reported as the
+userMessage item its turn starts with. This models protocol/UI behavior only, not
 provider execution or account recovery.
 One fixture process owns one synthetic parent conversation.
 """
@@ -40,6 +41,14 @@ transport = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(transport)
 
 
+def user_message(params, turn):
+    """A prompt as Codex records it: under the ID its sender gave it, if any."""
+    message = {"id": f"{turn}-user", "type": "userMessage", "content": params.get("input", [])}
+    if "clientUserMessageId" in params:
+        message["clientId"] = params["clientUserMessageId"]
+    return message
+
+
 class Scenario:
     def __init__(self):
         self.parent, self.child, self.sibling = (str(uuid.uuid4()) for _ in range(3))
@@ -53,7 +62,7 @@ class Scenario:
                 "agentNickname": "Quinn" if thread == self.child else "Nora",
                 "status": {"type": "idle"}, "canAcceptDirectInput": not child}
 
-    def notifications(self, text, parent_turn):
+    def notifications(self, text, parent_turn, user):
         def notify(method, thread, **params):
             return {"method": method, "params": {"threadId": thread, **params}}
         def turn(thread, status, items=None, error=None):
@@ -66,7 +75,10 @@ class Scenario:
             self.latest[thread] = value
             return value
         self.turns[self.parent] = parent_turn
-        frames = [notify("turn/started", self.parent, turn=turn(self.parent, "inProgress"))]
+        frames = [notify("turn/started", self.parent, turn=turn(self.parent, "inProgress")),
+                  notify("item/completed", self.parent, turnId=parent_turn, item=user)]
+        # The turn's record has it from here on, though its start didn't.
+        turn(self.parent, "inProgress", [user])
         for thread in (self.child, self.sibling):
             self.turns[thread] = str(uuid.uuid4())
             frames.append(notify("turn/started", thread, turn=turn(thread, "inProgress", [
@@ -167,7 +179,7 @@ class Scenario:
                     "code": -32000, "message": "Not logged in. Sign in again to continue."}}]
             turn = str(uuid.uuid4())
             result = {"turn": {"id": turn, "status": "inProgress", "items": []}}
-            after = self.notifications(json.dumps(params.get("input", [])), turn)
+            after = self.notifications(json.dumps(params.get("input", [])), turn, user_message(params, turn))
         elif method in ("thread/unsubscribe", "turn/interrupt"):
             result = {}
         else:
@@ -223,7 +235,7 @@ class SaturatedChildren(Scenario):
                         "turn": {"id": "cedar-restart", "status": "interrupted", "items": []}}}]
         return super().request(frame, codex_home)
 
-    def notifications(self, text, parent_turn):
+    def notifications(self, text, parent_turn, user):
         def notify(method, thread, **params):
             return {"method": method, "params": {"threadId": thread, **params}}
 
@@ -233,7 +245,8 @@ class SaturatedChildren(Scenario):
         def item(thread, turn_id, **fields):
             return notify("item/completed", thread, turnId=turn_id, item=fields)
 
-        frames = [notify("turn/started", self.parent, turn=turn(parent_turn, "inProgress"))]
+        frames = [notify("turn/started", self.parent, turn=turn(parent_turn, "inProgress")),
+                  item(self.parent, parent_turn, **user)]
         if "Add a subagent" in text:
             frames.append(item(self.parent, parent_turn, type="subAgentActivity", id="spawn",
                                kind="started", agentThreadId=self.new, agentNickname="Dune"))

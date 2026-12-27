@@ -1433,7 +1433,7 @@ fn real_retirement_commit_failure_cannot_reinstall_a_completed_cleanup_owner() {
         )
         .unwrap();
     assert!(
-        super::native_cleanup::close_retained(&fixture.host, &fixture.original)
+        super::native_cleanup::close_from_pane(&fixture.host, &fixture.original)
             .is_err_and(|error| error.contains("fixture reinstall retirement commit failure"))
     );
     assert!(!fixture.identity.record.root.is_current());
@@ -1495,7 +1495,7 @@ fn real_retirement_commit_failure_cannot_reinstall_a_completed_cleanup_owner() {
         .execute_batch("DROP TRIGGER reject_reinstall_retirement;")
         .unwrap();
     drop(fault);
-    super::native_cleanup::close_retained(&fixture.host, &fixture.original).unwrap();
+    super::native_cleanup::close_from_pane(&fixture.host, &fixture.original).unwrap();
     assert!(
         !fixture
             .host

@@ -428,3 +428,39 @@ pub struct WorkDone {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
+
+/// Whether a listed item is in the steward queue, and how it stands there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stewarding {
+    /// Absent for one that isn't in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<StewardState>,
+    /// The same in words, with how far it is to be taken and its place while
+    /// it waits.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// What `text` doesn't say: which automation takes or has it, and why it
+    /// can't go on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// `work.steward` would put it at the end of the queue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_mark: bool,
+    /// `work.unsteward` would take it off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_remove: bool,
+}
+
+/// How an item stands in the steward queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StewardState {
+    Queued,
+    Running,
+    NeedsYou,
+    Finished,
+    Failed,
+    /// A state from a newer server.
+    #[serde(other)]
+    Unknown,
+}

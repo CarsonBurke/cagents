@@ -2114,6 +2114,194 @@ fn an_interrupt_says_what_it_withdrew_and_what_runs_next() {
 }
 
 #[test]
+fn an_interrupt_says_what_it_left_running_once_the_turn_has_ended() {
+    use cagents::agent::{
+        ActivityState,
+        background::{Background, Task, Tasks},
+        standing::Standing,
+    };
+    let sample = |state, standing, command: Option<&str>| {
+        let mut entry = super::super::sessions::tests::entry();
+        entry.state = state;
+        let mut member = super::super::sessions::tests::live(entry);
+        member.standing = standing;
+        member.background = command.map(|command| Background {
+            tasks: Tasks::new([Task::new(None, command, true)]),
+            ..Default::default()
+        });
+        member
+    };
+    // What is said, with how many times the agent was read.
+    let said = |samples: Vec<Member>, timeout| {
+        let mut reads = 0;
+        let member = once_interrupted(
+            |_| {
+                let member = samples.get(reads).or(samples.last()).cloned();
+                reads += 1;
+                member
+            },
+            Duration::ZERO,
+            timeout,
+        );
+        let (mut human, mut data) = ("Interrupted agent 1234".to_owned(), json!({}));
+        tell_left_running(&mut human, &mut data, member.as_ref(), 0);
+        (human, data, reads)
+    };
+    let long = Duration::from_secs(60);
+    let stopping = || sample(ActivityState::Working, Some(Standing::Stopping), None);
+    let idle = || sample(ActivityState::Idle, Some(Standing::Idle), None);
+    let left = |standing| sample(ActivityState::LeftRunning, standing, Some("npm run dev"));
+    let says = "A background command is still running: npm run dev";
+
+    // The turn ends, and only then is what still runs known.
+    let (human, data, reads) = said(
+        vec![stopping(), idle(), left(Some(Standing::Background))],
+        long,
+    );
+    assert_eq!(human, format!("Interrupted agent 1234\n{says}"));
+    assert_eq!(
+        data,
+        json!({"standing": Standing::Background.name(), "background": says})
+    );
+    assert_eq!(reads, 3);
+
+    // A turn that waited for the command no longer does once it ended.
+    let waiting = sample(
+        ActivityState::Background,
+        Some(Standing::Background),
+        Some("npm run dev"),
+    );
+    let (human, ..) = said(vec![waiting, left(Some(Standing::Background))], long);
+    assert_eq!(human, format!("Interrupted agent 1234\n{says}"));
+
+    // A daemon that predates standings.
+    let working = |standing| sample(ActivityState::Working, standing, None);
+    let (human, data, _) = said(vec![working(None), left(None)], long);
+    assert_eq!(human, format!("Interrupted agent 1234\n{says}"));
+    assert_eq!(data, json!({"background": says}));
+
+    // A saved request is named ahead of the turn that was told to stop.
+    let hidden = || working(Some(Standing::Approval));
+    let (human, _, reads) = said(
+        vec![hidden(), hidden(), left(Some(Standing::Background))],
+        long,
+    );
+    assert_eq!(human, format!("Interrupted agent 1234\n{says}"));
+    assert_eq!(reads, 3);
+
+    // Nothing left, other work under way, or an agent that can't be read.
+    for (samples, count) in [
+        (vec![idle()], 2),
+        (vec![working(Some(Standing::Working))], 2),
+        (Vec::new(), 1),
+    ] {
+        let (human, data, reads) = said(samples, long);
+        assert_eq!(human, "Interrupted agent 1234");
+        assert!(data.get("background").is_none(), "{data}");
+        assert_eq!(reads, count);
+    }
+
+    let (human, data, _) = said(vec![stopping()], Duration::ZERO);
+    assert_eq!(
+        human,
+        "Interrupted agent 1234\nIt was told to stop, and its turn hasn't ended yet."
+    );
+    assert_eq!(data["standing"], Standing::Stopping.name());
+
+    // Once it can't be read any more, what was read last is told.
+    let mut samples = [stopping()].into_iter();
+    let last = once_interrupted(|_| samples.next(), Duration::ZERO, long);
+    assert_eq!(last, Some(stopping()));
+}
+
+/// A service that stops answering, at either of the two reads, holds up an
+/// interrupt that worked no longer than its look-again may take. It isn't
+/// asked again, and no other is started for it.
+#[test]
+fn an_interrupt_waits_only_briefly_for_a_service_that_stopped_answering() {
+    use cagents::{
+        agent::{
+            ActivityState,
+            background::{Background, Task, Tasks},
+        },
+        agent_execution::directory::Sessions,
+        terminal::ipc::capabilities::Capabilities,
+    };
+    use std::io::Read as _;
+
+    let mut entry = super::super::sessions::tests::entry();
+    entry.state = ActivityState::LeftRunning;
+    let agent = entry.delegation.as_ref().unwrap().agent;
+    let mut member = super::super::sessions::tests::live(entry);
+    member.background = Some(Background {
+        tasks: Tasks::new([Task::new(None, "npm run dev", true)]),
+        ..Default::default()
+    });
+    for listed in [None, Some(member)] {
+        let (client, mut stream) = UnixStream::pair().unwrap();
+        let sessions = listed.clone();
+        let service = thread::spawn(move || {
+            let hello: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+            let welcome = ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(hello.request_id),
+                proof: proof(),
+                message: ServerMessage::Response {
+                    response: connected(),
+                },
+            };
+            let offer = Capabilities::only(Capability::AgentStandings);
+            write_frame(&mut stream, &offer.with_frame(welcome)).unwrap();
+            if let Some(member) = sessions {
+                answer(
+                    &mut stream,
+                    |request| {
+                        matches!(
+                            request,
+                            ClientRequest::Agent {
+                                operation: Operation::Sessions(Scope::All),
+                                ..
+                            }
+                        )
+                    },
+                    ServerResponse::Agent(Reply::Sessions(Sessions {
+                        caller: None,
+                        scope: Scope::All,
+                        sessions: vec![member],
+                    })),
+                );
+            }
+            // The next request gets no answer, and then the caller is gone.
+            let mut unanswered = Vec::new();
+            stream.read_to_end(&mut unanswered).unwrap();
+            assert!(!unanswered.is_empty());
+        });
+
+        let mut session = Session::new(&ServiceRequestContext::capture());
+        session.connection = Some(ControlClient::from_stream(client).unwrap());
+        let started = Instant::now();
+        let mut reads = 0;
+        let last = once_interrupted(
+            |deadline| {
+                reads += 1;
+                session.members_before(&[agent], Some(deadline)).pop()
+            },
+            Duration::ZERO,
+            Duration::from_millis(300),
+        );
+        assert!(started.elapsed() < IO_TIMEOUT, "{:?}", started.elapsed());
+        assert_eq!(reads, 1);
+        // What the first read said is still told.
+        assert_eq!(last, listed);
+        assert!(session.connection.is_none());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        assert!(session.members_before(&[agent], Some(deadline)).is_empty());
+        assert!(session.connection.is_none(), "it started none");
+        service.join().unwrap();
+    }
+}
+
+#[test]
 fn an_interrupting_prompt_that_stopped_nothing_is_not_to_be_retried() {
     let run = cagents::model::RunId::new();
     let message = format!(
@@ -3115,15 +3303,23 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
             on_claude.contains("Account agy/system: 0% of Claude and GPT models · Weekly left"),
             "{on_claude}"
         );
-        // Once Gemini's 5-hour window is nearly gone, the Gemini agent shows
-        // Gemini's week followed by the 5-hour warning.
+        // Gemini's 5-hour window running low does not trigger an account
+        // warning while Gemini's week still has 31% left.
         agy.account.as_mut().unwrap().remaining[0].window.used = 0.94;
         agy.account.as_mut().unwrap().remaining[0].remaining_fraction = 0.06;
-        let low_5h = with_standing(status.into(), Some(&agy), Some("gemini-3.8-flash"), 0);
+        assert_eq!(
+            with_standing(status.into(), Some(&agy), Some("gemini-3.8-flash"), 0),
+            status
+        );
+        // Once Gemini's week itself runs low, the Gemini agent reports the
+        // week followed by the 5-hour warning.
+        agy.account.as_mut().unwrap().remaining[1].window.used = 0.85;
+        agy.account.as_mut().unwrap().remaining[1].remaining_fraction = 0.15;
+        let low_week = with_standing(status.into(), Some(&agy), Some("gemini-3.8-flash"), 0);
         assert!(
-            low_5h.contains("Account agy/system: 31% of Weekly left")
-                && low_5h.contains("; 5-hour: 6% left"),
-            "{low_5h}"
+            low_week.contains("Account agy/system: 15% of Weekly left")
+                && low_week.contains("; 5-hour: 6% left"),
+            "{low_week}"
         );
     }
 
@@ -5251,6 +5447,121 @@ fn requests_and_answer_commands_render_daemon_filtered_requests_without_extra_rp
     );
     drop(session);
     server.join().unwrap();
+}
+
+/// `cagents agent status` surfaces wait diagnostics for sign-in, usage/no-allowance,
+/// and launch failures — including when a later prompt is queued behind the held
+/// head — in both human output and `--json`, without duplicating the usage-limit
+/// continuation boilerplate.
+#[test]
+fn status_shows_wait_reasons_for_held_and_queued_runs_without_duplicating_usage_line() {
+    use cagents::agent_execution::{
+        State,
+        directory::{Delegation, Entry, Member, Owner, Relation, Surface, UsageLimit},
+    };
+
+    let cases = [
+        (
+            "sign-in on held head",
+            "Waiting for Claude Code sign-in. Sign in under Accounts and this run goes on by itself, or withdraw with `cagents agent interrupt`.",
+        ),
+        (
+            "usage/no-allowance behind held head",
+            "Queued behind an earlier run: Waiting because this Muse login has no usage allowance (No active subscription). Add a subscription or switch logins and retry, or withdraw with `cagents agent interrupt`.",
+        ),
+        (
+            "launch failure behind held head",
+            "Queued behind an earlier run: Waiting because Claude Code could not start (executable not found). Install or fix `claude` and this run goes on by itself, or withdraw with `cagents agent interrupt`.",
+        ),
+    ];
+
+    let show = ShowArgs {
+        full: false,
+        tail: 20,
+    };
+
+    for (label, diagnostic) in cases {
+        let (_, Reply::Status { agent, mut run }) = running() else {
+            unreachable!()
+        };
+        run.state = State::Accepted;
+        run.result.diagnostic = Some(diagnostic.into());
+        let observed = ObservedStatus {
+            agent: agent.clone(),
+            run: run.clone(),
+            state: run.state,
+        };
+        let rendered = observed.lines(false, show, Handles::default(), true);
+        assert!(rendered.contains("Accepted"), "{label}: {rendered}");
+        assert!(rendered.contains(diagnostic), "{label}: {rendered}");
+        let data = observed.data();
+        assert_eq!(
+            data["run"]["result"]["diagnostic"], diagnostic,
+            "{label}: {data}"
+        );
+
+        // When a usage limit is also reported on the member, `with_standing`
+        // keeps the daemon's explicit wait diagnostic without duplicating the
+        // older generic continuation line.
+        let id = cagents::model::TerminalId::new();
+        let mut member = Member {
+            session: Entry {
+                id,
+                surface: Surface::Chat,
+                provider: Some(Provider::Claude),
+                title: None,
+                channel: None,
+                view_scope: None,
+                channel_repository: None,
+                lineage_channel: None,
+                state: cagents::agent::ActivityState::Idle,
+                directory: None,
+                worktree: None,
+                project: None,
+                project_name: None,
+                delegation: Some(Delegation {
+                    agent: agent.id,
+                    owner: Owner::User,
+                    run: Some(run.id),
+                    run_state: Some(State::Accepted),
+                }),
+                relation: Relation::Child,
+                lineage: cagents::agent_execution::Lineage(id),
+            },
+            exited: false,
+            failure: None,
+            active_at: None,
+            limit: Some(UsageLimit {
+                summary: "Claude weekly limit reached".into(),
+                reset: Some("3pm".into()),
+                resets_at: None,
+            }),
+            account: None,
+            cache: None,
+            context: None,
+            request: None,
+            background: None,
+            standing: None,
+        };
+        let standing_output = with_standing(rendered.clone(), Some(&member), None, 0);
+        assert!(
+            standing_output.contains(diagnostic),
+            "{label}: {standing_output}"
+        );
+        assert!(
+            !standing_output.contains("The run goes on by itself once there is usage again"),
+            "{label}: should not duplicate generic line: {standing_output}"
+        );
+
+        // Without a member limit (e.g., sign-in, no-allowance, or launch
+        // failure), the wait diagnostic is still clearly shown.
+        member.limit = None;
+        let without_limit = with_standing(rendered, Some(&member), None, 0);
+        assert!(
+            without_limit.contains(diagnostic),
+            "{label}: {without_limit}"
+        );
+    }
 }
 
 #[test]

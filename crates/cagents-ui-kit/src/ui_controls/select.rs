@@ -68,6 +68,7 @@ where
     placeholder: Option<Cow<'a, str>>,
     width: Length,
     text_size: f32,
+    quiet: bool,
 }
 
 /// Builds a [`Select`] control over `options`.
@@ -90,6 +91,7 @@ where
         placeholder: None,
         width: Length::Shrink,
         text_size: design::TEXT_BODY,
+        quiet: false,
     }
 }
 
@@ -110,6 +112,13 @@ where
 
     pub fn id(mut self, id: Id) -> Self {
         self.id = Some(id);
+        self
+    }
+
+    /// Fills the trigger only under the pointer and while its menu is open,
+    /// as the icons of a bar are.
+    pub fn quiet(mut self) -> Self {
+        self.quiet = true;
         self
     }
 
@@ -140,7 +149,13 @@ pub(crate) struct State {
     scroll_to_highlighted: bool,
     source: Vec<String>,
     selected: Option<usize>,
+    /// Each option's width in bold, as the menu draws the chosen one.
     measured_widths: Vec<f32>,
+    /// Each option's width in the regular face, as the trigger and the menu
+    /// draw the rest, which decides where they fade.
+    regular_widths: Vec<f32>,
+    /// The placeholder's width, while it shows.
+    placeholder_width: f32,
     max_option_width: f32,
     text_size: f32,
     /// Where the open menu was last laid out, in the window.
@@ -150,6 +165,22 @@ pub(crate) struct State {
     translation: Vector,
     list_id: Id,
     option_ids: RefCell<Vec<Id>>,
+}
+
+impl State {
+    /// Measures each of the options, `source`, set at `text_size`.
+    fn measure(&mut self, text_size: f32) {
+        let measure = |bold| {
+            self.source
+                .iter()
+                .map(|label| measure_label(label, text_size, bold))
+                .collect::<Vec<_>>()
+        };
+        self.measured_widths = measure(true);
+        self.regular_widths = measure(false);
+        self.max_option_width = self.measured_widths.iter().copied().fold(0.0, f32::max);
+        self.text_size = text_size;
+    }
 }
 
 impl Default for State {
@@ -165,6 +196,8 @@ impl Default for State {
             source: Vec::new(),
             selected: None,
             measured_widths: Vec::new(),
+            regular_widths: Vec::new(),
+            placeholder_width: 0.0,
             max_option_width: 0.0,
             text_size: 0.0,
             menu: Rectangle::default(),
@@ -302,13 +335,7 @@ where
                     .iter()
                     .map(|item| item.as_ref().to_owned())
                     .collect();
-                state.measured_widths = state
-                    .source
-                    .iter()
-                    .map(|label| measure_label(label, self.text_size, true))
-                    .collect();
-                state.max_option_width = state.measured_widths.iter().copied().fold(0.0, f32::max);
-                state.text_size = self.text_size;
+                state.measure(self.text_size);
             }
             state.selected = self.selected;
             if self.options.is_empty() {
@@ -334,21 +361,25 @@ where
         if state.measured_widths.len() != self.options.len()
             || (state.text_size - self.text_size).abs() > f32::EPSILON
         {
-            state.measured_widths = self
+            state.source = self
                 .options
                 .iter()
-                .map(|label| measure_label(label.as_ref(), self.text_size, true))
+                .map(|item| item.as_ref().to_owned())
                 .collect();
-            state.max_option_width = state.measured_widths.iter().copied().fold(0.0, f32::max);
-            state.text_size = self.text_size;
+            state.measure(self.text_size);
         }
+        state.placeholder_width = self
+            .placeholder
+            .as_deref()
+            .filter(|_| self.selected.is_none())
+            .map_or(0.0, |text| measure_label(text, self.text_size, false));
         let label_width = self
             .selected
             .and_then(|i| state.measured_widths.get(i).copied())
             .or_else(|| {
                 self.placeholder
-                    .as_deref()
-                    .map(|text| measure_label(text, self.text_size, false))
+                    .is_some()
+                    .then_some(state.placeholder_width)
             })
             .unwrap_or(state.max_option_width.max(48.0));
         let intrinsic = Size::new(
@@ -518,16 +549,26 @@ where
         let disabled = self.options.is_empty();
         let on: Color = theme.current_container().on.into();
 
-        let background = if disabled {
+        let background = if self.quiet && (disabled || !(hovered || state.is_open)) {
+            Color::TRANSPARENT
+        } else if disabled {
             super::button::disabled_fill(theme)
         } else {
             super::button::secondary_fill(theme, hovered, state.is_open)
         };
 
-        // Keyboard focus is the ring every button draws, outside the
-        // control, rather than an edge that changes its size.
-        if state.focused && state.focus_visible && !disabled {
-            let ring = design::BORDER_WIDTH;
+        // Keyboard focus draws a subtle neutral edge outside the filled
+        // trigger (never an accent ring, and nothing after a pointer click).
+        if state.focused
+            && state.focus_visible
+            && !disabled
+            && !crate::interaction::pointer_pressed_last()
+        {
+            let ring = if theme.cosmic().is_high_contrast {
+                design::BORDER_WIDTH * 1.5
+            } else {
+                design::BORDER_WIDTH
+            };
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: Rectangle {
@@ -537,7 +578,7 @@ where
                         height: bounds.height + 2.0 * ring,
                     },
                     border: Border {
-                        color: design::accent_color(theme),
+                        color: design::focus_edge(theme),
                         width: ring,
                         radius: design::RADIUS_S.into(),
                     },
@@ -602,11 +643,18 @@ where
                 height: bounds.height,
             };
             if let Some(clip) = text_clip.intersection(viewport) {
-                text::Renderer::fill_text(
+                let natural = if is_placeholder {
+                    state.placeholder_width
+                } else {
+                    self.selected
+                        .and_then(|i| state.regular_widths.get(i).copied())
+                        .unwrap_or(0.0)
+                };
+                super::fade_text::fill_faded(
                     renderer,
                     Text {
                         content: content.to_owned(),
-                        bounds: Size::new(text_width, design::LINE_BODY),
+                        bounds: Size::new(f32::INFINITY, design::LINE_BODY),
                         size: Pixels(self.text_size),
                         line_height: text::LineHeight::Absolute(Pixels(design::LINE_BODY)),
                         font: cosmic::font::default(),
@@ -614,11 +662,12 @@ where
                         align_y: alignment::Vertical::Center,
                         shaping: text::Shaping::Advanced,
                         wrapping: text::Wrapping::None,
-                        ellipsize: text::Ellipsize::End(text::EllipsizeHeightLimit::Lines(1)),
+                        ellipsize: text::Ellipsize::None,
                     },
                     Point::new(bounds.x + TRIGGER_PAD_LEFT, bounds.center_y()),
                     text_color,
                     clip,
+                    natural,
                 );
             }
         }
@@ -1091,7 +1140,7 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                 if let Some(fill) = fill {
                     let border = if is_highlighted && high_contrast {
                         Border {
-                            color: design::accent_color(theme),
+                            color: design::focus_edge(theme),
                             width: design::BORDER_WIDTH * 1.5,
                             radius: design::RADIUS_S.into(),
                         }
@@ -1129,11 +1178,24 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                 }
 
                 let text_width = (check_x - MENU_CHECK_GAP - (row.x + MENU_ROW_PAD_X)).max(0.0);
-                text::Renderer::fill_text(
+                let widths = if is_selected {
+                    &self.state.measured_widths
+                } else {
+                    &self.state.regular_widths
+                };
+                let slot = Rectangle {
+                    x: row.x + MENU_ROW_PAD_X,
+                    width: text_width,
+                    ..row
+                };
+                let Some(slot) = slot.intersection(&inner) else {
+                    continue;
+                };
+                super::fade_text::fill_faded(
                     renderer,
                     Text {
                         content: option.as_ref().to_owned(),
-                        bounds: Size::new(text_width, design::LINE_BODY),
+                        bounds: Size::new(f32::INFINITY, design::LINE_BODY),
                         size: Pixels(self.text_size),
                         line_height: text::LineHeight::Absolute(Pixels(design::LINE_BODY)),
                         font: if is_selected {
@@ -1145,11 +1207,12 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                         align_y: alignment::Vertical::Center,
                         shaping: text::Shaping::Advanced,
                         wrapping: text::Wrapping::None,
-                        ellipsize: text::Ellipsize::End(text::EllipsizeHeightLimit::Lines(1)),
+                        ellipsize: text::Ellipsize::None,
                     },
                     Point::new(row.x + MENU_ROW_PAD_X, row.center_y()),
                     on,
-                    inner,
+                    slot,
+                    widths.get(index).copied().unwrap_or(0.0),
                 );
             }
 

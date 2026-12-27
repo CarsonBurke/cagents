@@ -314,6 +314,39 @@ impl RemoteActor {
             Duration::ZERO,
         )
     }
+    /// Status of inputs submitted by this daemon's local proxy.
+    pub(in crate::chat::runtime) fn local_input_status(
+        &self,
+    ) -> crate::chat::runtime::LocalInputStatus {
+        let pending = self.0.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let uncertain = self
+            .0
+            .uncertain_input
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(uncertain) = uncertain.as_ref() {
+            if uncertain.unsettleable && uncertain.retransmit.is_none() {
+                return crate::chat::runtime::LocalInputStatus::Unsettleable;
+            }
+            return crate::chat::runtime::LocalInputStatus::InFlight;
+        }
+        if !pending.is_empty() || self.0.recovering_inputs.load(Ordering::Acquire) {
+            return crate::chat::runtime::LocalInputStatus::InFlight;
+        }
+        crate::chat::runtime::LocalInputStatus::Clear
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::chat::runtime) fn fixture_stop_settling_uncertain_input(&self) {
+        let identity = self
+            .0
+            .uncertain_input
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|uncertain| uncertain.identity.clone())
+            .expect("expected an uncertain input to mark unsettleable");
+        self.stop_settling(&identity, "fixture: uncertain input cannot be settled");
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn pending_inputs(&self) -> Vec<InputIdentity> {
         self.0
@@ -1324,18 +1357,24 @@ impl RemoteActor {
         run: Option<crate::model::RunId>,
         including_subagents: bool,
         by_owner: bool,
+        by: Option<crate::chat::StopCause>,
     ) -> Result<(), Rejection> {
         self.request_stop(InputPayload::Interrupt {
             run,
             including_subagents,
             by_owner,
+            by,
         })
     }
 
     /// Stops the parent turn numbered `generation`, for a helper that
     /// [`stops_one_turn`](super::Resident::stops_one_turn).
-    pub fn interrupt_turn(&self, generation: u64) -> Result<(), Rejection> {
-        self.request_stop(InputPayload::InterruptTurn { generation })
+    pub fn interrupt_turn(
+        &self,
+        generation: u64,
+        by: Option<crate::chat::StopCause>,
+    ) -> Result<(), Rejection> {
+        self.request_stop(InputPayload::InterruptTurn { generation, by })
     }
 
     /// Stops one task left running, for a helper that
@@ -1794,15 +1833,29 @@ impl RemoteActor {
         Ok(())
     }
     pub fn finish_close(&self) -> Result<(), String> {
+        let proved = || -> Result<bool, String> {
+            if final_snapshot::retirement_proved(&self.0.identity, &self.0.proof)? {
+                return Ok(true);
+            }
+            if final_snapshot::retire_dead_discovery(
+                &self.0.identity.record,
+                &self.0.proof,
+                Some(&self.0.identity),
+                true,
+            )? {
+                return final_snapshot::retirement_proved(&self.0.identity, &self.0.proof);
+            }
+            Ok(false)
+        };
         if let Err(error) = self.call::<()>("retire", Value::Null) {
-            if !final_snapshot::retirement_proved(&self.0.identity, &self.0.proof)? {
+            if !proved()? {
                 return Err(error);
             }
             return Ok(());
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if final_snapshot::retirement_proved(&self.0.identity, &self.0.proof)? {
+            if proved()? {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -1826,10 +1879,30 @@ impl RemoteActor {
             .spare_detached
             .store(detached == DetachedWork::Spare, Ordering::Release);
     }
+    /// Who closes the conversation; see
+    /// [`crate::chat::runtime::Handle::decide_close_cause`].
+    pub(crate) fn decide_close_cause(&self, by: crate::chat::StopCause) {
+        *self.0.close_cause.lock().unwrap_or_else(|p| p.into_inner()) = Some(by);
+    }
     /// A helper from before sparing ignores the decision and stops it all.
+    /// The cause goes last, after the scope a macOS helper reads second, so
+    /// a helper from before close causes passes over it, and draws the marker
+    /// it always drew.
     pub fn close(&self) -> Result<(), String> {
         let spare = self.0.spare_detached.load(Ordering::Acquire);
-        self.close_method("close", json!([spare]), !spare, CLOSE_TIMEOUT)
+        let mut args = self.close_args(json!([spare]), !spare);
+        if let Some(by) = self
+            .0
+            .close_cause
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            && let Value::Array(args) = &mut args
+        {
+            args.push(json!({ CLOSE_CAUSE: by }));
+        }
+        let result = self.call_until("close", args, Instant::now() + CLOSE_TIMEOUT);
+        self.publish_close_result(result, !spare)
     }
 }
 impl RemoteActor {

@@ -246,6 +246,14 @@ impl<'a> Query<'a> {
 pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
     match message {
         Message::RunCommand(command) => command_names(*command),
+        Message::InspectorToolbar(inspector_toolbar::Action::ViewChanges(_)) => &[
+            "diff",
+            "review",
+            "changes",
+            "git diff",
+            "source control",
+            "commit",
+        ],
         Message::ContextSection(context_sections::Action::Commit(_)) => &[
             "commit",
             "git commit",
@@ -280,6 +288,15 @@ pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
             &["close others", "close all others"]
         }
         Message::ChatUi(chat_ui::Action::BranchPicker(..)) => &["fork", "branch chat"],
+        Message::Slots(slots::Action::Pick(slots::Pick::Replace(_))) => {
+            &["swap", "replace", "change pane", "choose pane", "slot"]
+        }
+        Message::Slots(slots::Action::Pick(slots::Pick::Add)) => {
+            &["add slot", "split", "workspace slot"]
+        }
+        Message::Slots(slots::Action::OpenInChannel(_)) => {
+            &["home", "channel", "worktree", "open in channel"]
+        }
         _ => &[],
     }
 }

@@ -276,12 +276,12 @@ impl Worker {
                                 format!("reset terminal after an unreplayable history: {error}")
                             })?;
                     }
+                    terminal.vt_write(&adopted.screen);
                     if adopted.screen_lost
                         && (adopted.screen.is_empty() || adopted.held.child.unreaped())
                     {
                         lost_output_marker(&mut terminal, !adopted.screen.is_empty())?;
                     }
-                    terminal.vt_write(&adopted.screen);
                     // Keep Worker::prepare strictly read-only on shared History;
                     // rebase and Recorder::new run in commit_start once custody
                     // is committed.

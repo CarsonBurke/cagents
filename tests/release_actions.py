@@ -11,11 +11,15 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import lane_manifest
+import warm_target
 HANG_GUARD = 60
 VERSION = "0.2.5"
 TARGET = "x86_64-unknown-linux-gnu"
@@ -27,15 +31,32 @@ def workflow():
     return (ROOT / ".github/workflows/release.yml").read_text()
 
 
+def macos_shard_action():
+    return (ROOT / ".github/actions/release-macos-shard/action.yml").read_text()
+
+
+def macos_bundle_action():
+    return (ROOT / ".github/actions/release-macos-bundle/action.yml").read_text()
+
+
 def jobs():
     return dict(re.findall(r"^  ([\w-]+):\n((?:^    .*\n|\n)*)", workflow(), re.MULTILINE))
 
 
 def workflow_step(name):
-    step = workflow().split(f"- name: {name}\n", 1)[1].split("      - name:", 1)[0]
-    if "        run: |\n" in step:
-        return textwrap.dedent(step.split("        run: |\n", 1)[1])
-    return step.split("        run: ", 1)[1].splitlines()[0] + "\n"
+    for text, next_step, run_block, run_inline in (
+        (workflow(), "      - name:", "        run: |\n", "        run: "),
+        (macos_shard_action(), "    - name:", "      run: |\n", "      run: "),
+        (macos_bundle_action(), "    - name:", "      run: |\n", "      run: "),
+    ):
+        marker = f"- name: {name}\n"
+        if marker in text:
+            step = text.split(marker, 1)[1].split(next_step, 1)[0]
+            if run_block in step:
+                return textwrap.dedent(step.split(run_block, 1)[1])
+            if run_inline in step:
+                return step.split(run_inline, 1)[1].splitlines()[0] + "\n"
+    raise KeyError(f"workflow step not found: {name}")
 
 
 def checksum_file(directory, name, members):
@@ -72,7 +93,6 @@ case "$1 $2" in
             *) exit 99 ;;
         esac
         printf '{"object":{"sha":"%s","type":"%s"}}\n' "$sha" "$kind" ;;
-    "api repos/"*/status\?per_page=100) cat "$FIXTURE/status-response" ;;
     "api --method")
         [[ $3 == GET ]] || exit 99
         case $4 in
@@ -81,10 +101,25 @@ case "$1 $2" in
                     repos/*/environments/update-status) cat "$FIXTURE/environment" ;;
                     repos/*/environments/update-status/deployment-branch-policies) cat "$FIXTURE/policies" ;;
                     repos/*/actions/workflows/release.yml/runs) cat "$FIXTURE/prepared-runs" ;;
+                    repos/*/actions/workflows/rust.yml/runs)
+                        page=1
+                        for arg in "$@"; do
+                            case $arg in page=*) page=${arg#page=} ;; esac
+                        done
+                        if [[ $page != 1 && -f $FIXTURE/rust-runs-page-$page ]]; then
+                            cat "$FIXTURE/rust-runs-page-$page"
+                        elif [[ $page == 1 ]]; then
+                            cat "$FIXTURE/rust-runs"
+                        else
+                            printf '{"workflow_runs":[]}\n'
+                        fi ;;
                     repos/*/actions/runs/*/attempts/*/jobs)
                         attempt=${4%/jobs}
                         run=${attempt%/attempts/*}
                         cat "$FIXTURE/prepared-jobs-${run##*/}-${attempt##*/}" ;;
+                    repos/*/actions/runs/*/jobs)
+                        run=${4%/jobs}
+                        cat "$FIXTURE/rust-jobs-${run##*/}" ;;
                     repos/*/actions/runs/*/artifacts)
                         run=${4%/artifacts}
                         cat "$FIXTURE/prepared-artifacts-${run##*/}" ;;
@@ -113,16 +148,29 @@ esac
 METADATA = r"""#!/bin/bash
 echo "release-metadata $*" >> "$FIXTURE/calls.log"
 [[ ! -e $FIXTURE/bundle-mismatch ]] || exit 1
-sha256sum < "$3/release-metadata.json" | cut -d' ' -f1
+dist=$3; [[ $1 != check-listed ]] || dist=${3%/*}
+sha256sum < "$dist/release-metadata.json" | cut -d' ' -f1
 """
 
 
+MACOS_SHARD_JOBS = (
+    "build-macos-ui-15",
+    "build-macos-ui-26",
+    "build-macos-ui-retry-15",
+    "build-macos-ui-retry-26",
+    "build-macos-core-15",
+    "build-macos-core-26",
+    "build-macos-core-retry-15",
+    "build-macos-core-retry-26",
+)
+
+
 class ReleaseWorkflow(unittest.TestCase):
-    def test_the_hosted_workflow_requires_the_exact_commit_status_before_signing(self):
+    def test_the_hosted_workflow_requires_the_exact_commit_rust_tests_before_signing(self):
         release_jobs = jobs()
-        admit, linux_shard, build, macos_shard, macos, macos_fallback, files, sign = (
+        admit, linux_shard, build, macos, macos_fallback, files, sign = (
             release_jobs[name]
-            for name in ("admit", "build-linux-shard", "build", "build-macos-shard", "build-macos",
+            for name in ("admit", "build-linux-shard", "build", "build-macos",
                          "build-macos-fallback", "files", "sign")
         )
         gate = next(step for step in admit.split("      - name:") if "scripts/release-actions require-tests" in step)
@@ -130,7 +178,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("COMMIT: ${{ steps.admit.outputs.commit }}", gate)
         self.assertIn('run: scripts/release-actions require-tests "$COMMIT"', gate)
         self.assertNotIn("continue-on-error:", gate)
-        self.assertIn("statuses: read", admit)
+        self.assertNotIn("statuses: read", admit)
         self.assertIn("actions: read", admit)
         self.assertIn("prepared_linux: ${{ steps.prepared-linux.outputs.artifact_id }}", admit)
         self.assertIn("prepared_macos: ${{ steps.prepared-macos.outputs.artifact_id }}", admit)
@@ -138,8 +186,8 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("needs.admit.result == 'success'", linux_shard)
         self.assertIn("needs.admit.outputs.prepared_linux == ''", linux_shard)
         self.assertNotIn("RELEASE_SIGNING_KEY", linux_shard)
-        for shard in ("full-ui", "core", "editor"):
-            self.assertIn(f"shard: {shard}", linux_shard)
+        self.assertIn("shard: [full-ui, core, editor]", linux_shard)
+        self.assertIn("actions: read", linux_shard)
         self.assertIn("needs: [admit, qualify, build-linux-shard]", build)
         self.assertIn("needs.admit.result == 'success'", build)
         self.assertIn("needs: [admit, build, build-macos, build-macos-fallback, files]", sign)
@@ -150,66 +198,171 @@ class ReleaseWorkflow(unittest.TestCase):
         for job in (files, sign):
             self.assertIn("needs.admit.result == 'success' && needs.admit.outputs.sign == 'true'", job)
             self.assertIn("needs.build.result == 'success'", job)
-            self.assertIn("(needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success')", job)
+            self.assertIn(
+                "(needs.build-macos.outputs.artifact_id != '' || needs.build-macos-fallback.outputs.artifact_id != '')",
+                job,
+            )
         self.assertIn("COMMIT: ${{ needs.admit.outputs.commit }}", sign)
-        self.assertIn("needs: [admit, qualify]", macos_shard)
-        self.assertIn("runs-on: macos-15", macos_shard)
-        self.assertIn("needs.admit.result == 'success'", macos_shard)
-        self.assertIn("needs.admit.outputs.prepared_macos == ''", macos_shard)
-        self.assertNotIn("RELEASE_SIGNING_KEY", macos_shard)
-        for shard in ("ui", "core"):
-            self.assertIn(f"shard: {shard}", macos_shard)
-        self.assertIn("needs: [admit, qualify, build-macos-shard]", macos)
-        self.assertIn("runs-on: macos-15", macos)
-        self.assertIn("ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}", macos)
-        self.assertIn("needs.admit.result == 'success' && needs.admit.outputs.sign == 'true'", macos)
-        self.assertIn("needs.qualify.result == 'success' && inputs.verify_macos", macos)
-        self.assertIn("needs: [admit, qualify, build-macos-shard, build-macos]", macos_fallback)
-        self.assertIn("runs-on: macos-26", macos_fallback)
-        self.assertIn("!cancelled()", macos_fallback)
-        self.assertIn("ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}", macos_fallback)
-        self.assertNotIn("RELEASE_SIGNING_KEY", macos_fallback)
+        for job_name in MACOS_SHARD_JOBS:
+            shard_job = release_jobs[job_name]
+            expected_runner = "macos-15" if job_name.endswith("-15") else "macos-26"
+            self.assertIn(f"runs-on: {expected_runner}", shard_job, job_name)
+            self.assertIn("actions: read", shard_job, job_name)
+            self.assertIn("needs.admit.result == 'success'", shard_job, job_name)
+            self.assertIn("needs.admit.outputs.prepared_macos == ''", shard_job, job_name)
+            self.assertNotIn("RELEASE_SIGNING_KEY", shard_job, job_name)
+            if "-retry-" not in job_name:
+                self.assertIn("needs: [admit, qualify]", shard_job, job_name)
+            else:
+                shard_kind = "ui" if "-ui-" in job_name else "core"
+                self.assertIn(
+                    f"needs: [admit, qualify, build-macos-{shard_kind}-15, build-macos-{shard_kind}-26]",
+                    shard_job,
+                    job_name,
+                )
+        for job_name, expected_runner in (("build-macos", "macos-15"), ("build-macos-fallback", "macos-26")):
+            pkg = release_jobs[job_name]
+            self.assertIn(
+                "needs: [admit, qualify, build-macos-ui-15, build-macos-ui-26, build-macos-ui-retry-15, "
+                "build-macos-ui-retry-26, build-macos-core-15, build-macos-core-26, "
+                "build-macos-core-retry-15, build-macos-core-retry-26]",
+                pkg,
+            )
+            self.assertIn(f"runs-on: {expected_runner}", pkg)
+            self.assertIn("!cancelled()", pkg)
+            self.assertIn("ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}", pkg)
+            self.assertIn("needs.admit.result == 'success' && needs.admit.outputs.sign == 'true'", pkg)
+            self.assertIn("needs.qualify.result == 'success' && inputs.verify_macos", pkg)
+            self.assertNotIn("RELEASE_SIGNING_KEY", pkg)
+            # Packaging jobs must never fall back to a monolithic Rust build.
+            self.assertNotIn("install-toolchains", pkg)
+            self.assertNotIn("release-macos-sccache-v1-", pkg)
         self.assertRegex(workflow(), r"(?m)^      verify_macos:\n        description: .+\n"
                                      r"        type: boolean\n        default: false$")
         self.assertIn("github.event_name == 'push'", sign)
         self.assertIn("needs: [admit, sign]", release_jobs["publish"])
         self.assertIn("  cancel-in-progress: false\n", workflow())
 
-    def test_the_mac_fallback_runs_for_want_of_a_runner_and_not_after_a_failed_step(self):
+    def test_the_mac_shard_retries_and_claim_race_are_sound(self):
         release_jobs = jobs()
-        condition = " ".join(release_jobs["build-macos-fallback"].split("    if: >-\n", 1)[1]
-                             .split("    runs-on:", 1)[0].split())
-        for name, value in ((r"&&", " and "), (r"\|\|", " or "), (r"!(?!=)", " not "), (r"\binputs\.verify_macos\b", "True"),
-                            (r"needs\.([\w-]+)\.result", r"result['\1']"),
-                            (r"needs\.([\w-]+)\.outputs\.(\w+)", r"outputs.get('\1.\2', '')")):
-            condition = re.sub(name, value, condition)
 
-        def runs(shard, bundle, *failed, cancelled=False):
-            return eval(condition, {"cancelled": lambda: cancelled, "outputs": dict.fromkeys(failed, "true"), "result": {
-                "admit": "skipped", "qualify": "success", "build-macos-shard": shard, "build-macos": bundle}})
+        def eval_if(job_text, outputs, result, *, cancelled=False):
+            condition = " ".join(job_text.split("    if: >-\n", 1)[1].split("    runs-on:", 1)[0].split())
+            for name, value in (
+                (r"&&", " and "),
+                (r"\|\|", " or "),
+                (r"!(?!=)", " not "),
+                (r"\binputs\.verify_macos\b", "True"),
+                (r"needs\.([\w-]+)\.result", r"result.get('\1', '')"),
+                (r"needs\.([\w-]+)\.outputs\.(\w+)", r"outputs.get('\1.\2', '')"),
+            ):
+                condition = re.sub(name, value, condition)
+            return bool(eval(condition, {"cancelled": lambda: cancelled, "outputs": outputs, "result": result}))
 
-        # Nobody has seen which result GitHub gives a job without a runner, so any will do.
-        for lost in ("failure", "cancelled", "skipped", ""):
-            self.assertTrue(runs(lost, "skipped"))
-            self.assertTrue(runs("success", lost))
-            self.assertTrue(runs("skipped", lost))
-            self.assertFalse(runs(lost, "skipped", cancelled=True))
-        self.assertFalse(runs("success", "success"))
+        base_res = {"admit": "skipped", "qualify": "success"}
+        # Wave 2 per-shard retry runs ONLY when both wave-1 pools produced no artifact and neither failed.
         for shard in ("ui", "core"):
-            self.assertFalse(runs("failure", "skipped", f"build-macos-shard.failed_{shard}"))
-        self.assertFalse(runs("success", "failure", "build-macos.failed"))
+            for tag in ("15", "26"):
+                retry_job = release_jobs[f"build-macos-{shard}-retry-{tag}"]
+                w1_15, w1_26 = f"build-macos-{shard}-15", f"build-macos-{shard}-26"
+                self.assertTrue(eval_if(retry_job, {}, base_res))
+                self.assertFalse(eval_if(retry_job, {}, base_res, cancelled=True))
+                self.assertFalse(eval_if(retry_job, {f"{w1_15}.artifact_id": "10"}, base_res))
+                self.assertFalse(eval_if(retry_job, {f"{w1_26}.artifact_id": "11"}, base_res))
+                self.assertFalse(eval_if(retry_job, {f"{w1_15}.failed": "true"}, base_res))
+                self.assertFalse(eval_if(retry_job, {f"{w1_26}.failed": "true"}, base_res))
 
-        # The outputs come from a last step that runs only after a failed one, each shard's under its own name:
-        # shards that set one name would overwrite each other.
-        shard, bundle = release_jobs["build-macos-shard"], release_jobs["build-macos"]
-        for name in ("ui", "core"):
-            self.assertIn(f"      failed_{name}: ${{{{ steps.failed.outputs.{name} }}}}\n", shard)
-        self.assertIn("      failed: ${{ steps.failed.outputs.failed }}\n", bundle)
-        for job, setting in ((shard, 'echo "$SHARD=true" >> "$GITHUB_OUTPUT"'),
-                             (bundle, "echo 'failed=true' >> \"$GITHUB_OUTPUT\"")):
-            last = job.rsplit("      - name: ", 1)[1]
-            self.assertIn("        id: failed\n        if: failure()\n", last)
-            self.assertIn(f"        run: {setting}\n", last)
+        # Packaging jobs run only when both ui and core shards produced an artifact (from either wave),
+        # or on a tag reusing a prepared bundle — never when a shard is missing.
+        for pkg_name in ("build-macos", "build-macos-fallback"):
+            pkg_job = release_jobs[pkg_name]
+            self.assertFalse(eval_if(pkg_job, {}, base_res))
+            self.assertFalse(eval_if(pkg_job, {"build-macos-ui-26.artifact_id": "1"}, base_res))
+            self.assertFalse(eval_if(pkg_job, {"build-macos-core-15.artifact_id": "2"}, base_res))
+            self.assertTrue(eval_if(
+                pkg_job,
+                {"build-macos-ui-26.artifact_id": "1", "build-macos-core-retry-15.artifact_id": "2"},
+                base_res,
+            ))
+            self.assertFalse(eval_if(
+                pkg_job,
+                {"build-macos-ui-26.artifact_id": "1", "build-macos-core-retry-15.artifact_id": "2"},
+                base_res,
+                cancelled=True,
+            ))
+            self.assertTrue(eval_if(
+                pkg_job,
+                {"admit.sign": "true", "admit.prepared_macos": "99"},
+                {"admit": "success", "qualify": "skipped"},
+            ))
+
+        # Verify every Mac job delegates the twin race claim to the single shared script.
+        claim_steps = workflow().count("- name: Claim Apple Silicon job\n")
+        self.assertEqual(claim_steps, len(MACOS_SHARD_JOBS) + 2)
+        self.assertEqual(workflow().count(".release-claim/scripts/release-macos-claim claim"), claim_steps)
+        claim_script = ROOT / "scripts/release-macos-claim"
+
+        def run_claim(jobs_payload, self_name="A", peer_name="B"):
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tmp:
+                json.dump({"jobs": jobs_payload}, tmp)
+                tmp_path = tmp.name
+            try:
+                out = subprocess.check_output(
+                    [sys.executable, "-I", "-B", str(claim_script), "claim",
+                     "--self-job", self_name, "--peer-job", peer_name,
+                     "--next-step", "Check out the release source",
+                     "--delay", "0", "--jobs-file", tmp_path],
+                    text=True,
+                ).strip()
+            finally:
+                Path(tmp_path).unlink(missing_ok=True)
+            return out.rsplit(": ", 1)[-1]
+
+        # 1. Peer still queued -> claim.
+        self.assertTrue(run_claim([
+            {"id": 100, "name": "A", "status": "in_progress", "started_at": "2026-12-26T00:00:01Z", "steps": []},
+            {"id": 101, "name": "B", "status": "queued", "started_at": None, "steps": []},
+        ]).startswith("claim:"))
+        # 2. Both got their machine in the same second and nobody has begun -> lower id wins, higher yields.
+        # GitHub lists the steps a job has yet to begin as pending; queued and none at all mean the same.
+        for ahead in ([{"name": "Check out the release source", "status": "pending", "conclusion": None}],
+                      [{"name": "Check out the release source", "status": "queued", "conclusion": None}], []):
+            simul = [
+                {"id": 100, "name": "A", "status": "in_progress", "started_at": "2026-12-26T00:00:01Z", "steps": ahead},
+                {"id": 101, "name": "B", "status": "in_progress", "started_at": "2026-12-26T00:00:01Z", "steps": ahead},
+            ]
+            with self.subTest(ahead=ahead):
+                self.assertTrue(run_claim(simul, "A", "B").startswith("claim:"))
+                self.assertTrue(run_claim(simul, "B", "A").startswith("yield:"))
+                # A second apart, the earlier one wins whatever the ids are.
+                simul[0]["started_at"] = "2026-12-26T00:00:02Z"
+                self.assertTrue(run_claim(simul, "A", "B").startswith("yield:"))
+                self.assertTrue(run_claim(simul, "B", "A").startswith("claim:"))
+        # 3. Peer already yielded (completed/success, checkout skipped) -> self MUST still claim.
+        self.assertTrue(run_claim([
+            {"id": 100, "name": "A", "status": "in_progress", "started_at": "2026-12-26T00:00:01Z", "steps": []},
+            {"id": 101, "name": "B", "status": "completed", "conclusion": "success", "started_at": "2026-12-26T00:00:02Z",
+             "steps": [{"name": "Check out the release source", "status": "completed", "conclusion": "skipped"}]},
+        ]).startswith("claim:"))
+        # 4. Peer is at work or done -> self yields, however late the peer started.
+        for state in ({"status": "in_progress", "conclusion": None}, {"status": "completed", "conclusion": "success"}):
+            for checkout in ({"status": "in_progress", "conclusion": None}, {"status": "completed", "conclusion": "success"}):
+                self.assertTrue(run_claim([
+                    {"id": 100, "name": "A", "status": "in_progress", "started_at": "2026-12-26T00:00:05Z", "steps": []},
+                    {"id": 101, "name": "B", **state, "started_at": "2026-12-26T00:00:09Z",
+                     "steps": [{"name": "Check out the release source", **checkout}]},
+                ]).startswith("yield:"))
+        # Peer failed at the work -> self, whose machine came later, tries it on its own.
+        self.assertTrue(run_claim([
+            {"id": 100, "name": "A", "status": "in_progress", "started_at": "2026-12-26T00:00:05Z", "steps": []},
+            {"id": 101, "name": "B", "status": "completed", "conclusion": "failure", "started_at": "2026-12-26T00:00:01Z",
+             "steps": [{"name": "Check out the release source", "status": "completed", "conclusion": "success"}]},
+        ]).startswith("claim:"))
+        # 5. Peer cancelled for want of a runner (0 steps) -> self claims.
+        self.assertTrue(run_claim([
+            {"id": 100, "name": "A", "status": "in_progress", "started_at": "2026-12-26T00:15:05Z", "steps": []},
+            {"id": 101, "name": "B", "status": "completed", "conclusion": "cancelled", "started_at": "2026-12-26T00:00:01Z", "steps": []},
+        ]).startswith("claim:"))
 
     def test_a_dispatched_run_builds_the_commit_it_names_and_only_once_it_is_admitted(self):
         self.assertIn("\nrun-name: ${{ inputs.commit && format('Qualify {0}', inputs.commit) || '' }}\n", workflow())
@@ -241,19 +394,20 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertNotIn("GITHUB_SHA", workflow())
         chosen = "${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}"
         for name, job in release_jobs.items():
-            if name in ("build-linux-shard", "build", "build-macos-shard", "build-macos", "build-macos-fallback", "files"):
+            if name in ("build-linux-shard", "build", *MACOS_SHARD_JOBS, "build-macos", "build-macos-fallback", "files"):
                 with self.subTest(job=name):
                     self.assertRegex(job, r"(?m)^    needs: \[admit, qualify\b")
                     self.assertIn("needs.qualify.result == 'success'", job)
                     self.assertNotIn("needs.admit.result == 'skipped'", job)
                     checkout = job.split("uses: actions/checkout@", 1)[1].split("      - name:", 1)[0]
                     self.assertRegex(checkout, r"\n          ref: \$\{\{ .*needs\.qualify\.outputs\.commit \}\}\n")
-                    for key in re.findall(r"^ +key: (.*sccache.*)$", job, re.MULTILINE):
-                        self.assertTrue(key.endswith("-" + chosen), key)
         self.assertIn(f"REF: {chosen}", release_jobs["build-linux-shard"])
         self.assertIn(f"REF: {chosen}", release_jobs["build"])
-        for name in ("build-macos-shard", "build-macos", "build-macos-fallback", "files"):
-            self.assertIn(f"COMMIT: {chosen}", release_jobs[name])
+        self.assertIn(f"COMMIT: {chosen}", release_jobs["files"])
+        for name in (*MACOS_SHARD_JOBS, "build-macos", "build-macos-fallback"):
+            self.assertIn(f"commit: {chosen}", release_jobs[name])
+        self.assertIn("COMMIT: ${{ inputs.commit }}", macos_shard_action())
+        self.assertIn("COMMIT: ${{ inputs.commit }}", macos_bundle_action())
 
     def test_prepared_bundles_keep_signing_on_the_existing_tagged_run_path(self):
         build = jobs()["build"]
@@ -273,46 +427,44 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertLess(check, build.index('scripts/release-metadata write --dir "$dist"'))
         self.assertNotIn("RELEASE_SIGNING_KEY", build)
 
+        shard_action = macos_shard_action()
+        bundle_action = macos_bundle_action()
+        self.assertIn('run: scripts/release-actions prepared-bundle "$COMMIT" macos', bundle_action)
+        self.assertIn("artifact-ids: ${{ " + alias + " }}", bundle_action)
+        self.assertIn("run-id: ${{ steps.prepared.outputs.run_id }}", bundle_action)
+        self.assertIn("continue-on-error: true", bundle_action.split("- name: Take the prepared Apple Silicon artifact", 1)[1]
+                      .split("- name:", 1)[0])
+        self.assertIn("if: steps.download-prepared.outcome == 'success'", bundle_action)
+        for skipped_step in (
+            "Take the Apple Silicon ui shard",
+            "Take the Apple Silicon core shard",
+            "Build and inspect the Apple Silicon package and disk image",
+            "Verify the mounted disk image",
+        ):
+            self.assertIn("steps.reuse.outputs.valid != 'true'",
+                          bundle_action.split(f"- name: {skipped_step}", 1)[1].split("- name:", 1)[0])
+        self.assertNotIn("RELEASE_SIGNING_KEY", bundle_action)
+        self.assertNotIn("RELEASE_SIGNING_KEY", shard_action)
+
         for macos_job_name in ("build-macos", "build-macos-fallback"):
             macos = jobs()[macos_job_name]
             self.assertIn("actions: read", macos)
-            self.assertIn('run: scripts/release-actions prepared-bundle "$COMMIT" macos', macos)
-            self.assertIn("artifact-ids: ${{ " + alias + " }}", macos)
-            self.assertIn("run-id: ${{ steps.prepared.outputs.run_id }}", macos)
-            self.assertIn("continue-on-error: true", macos.split("- name: Take the prepared Apple Silicon artifact", 1)[1]
-                          .split("- name:", 1)[0])
-            self.assertIn("if: steps.download-prepared.outcome == 'success'", macos)
+            self.assertIn("uses: ./.github/actions/release-macos-bundle", macos)
             self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
                           " && format('qualified-macos-{0}', github.run_attempt)", macos)
             upload = macos.split("- name: Keep the verified Apple Silicon assets", 1)[1].split("- name:", 1)[0]
-            self.assertIn("path: ${{ steps.reuse.outputs.valid == 'true' && format('{0}/prepared-macos-dist', runner.temp)"
+            self.assertIn("path: ${{ steps.bundle.outputs.reuse_valid == 'true' && format('{0}/prepared-macos-dist', runner.temp)"
                           " || format('{0}/macos-dist', runner.temp) }}", upload)
             self.assertIn("overwrite: true", upload)
             self.assertIn("retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
                           " && 3 || 1 }}", upload)
-            for skipped_step in (
-                "Take the Apple Silicon ui shard",
-                "Take the Apple Silicon core shard",
-                "Restore the Apple Silicon compilation cache",
-                "Restore the Apple Silicon Ghostty VT cache",
-                "Restore the Apple Silicon sherpa-onnx cache",
-                "Install the release build toolchains",
-                "Build and inspect the Apple Silicon package and disk image",
-                "Verify the mounted disk image",
-                "Show Apple Silicon compilation cache statistics",
-                "Save the Apple Silicon compilation cache",
-                "Save the Apple Silicon Ghostty VT cache",
-                "Save the Apple Silicon sherpa-onnx cache",
-            ):
-                self.assertIn("if: steps.reuse.outputs.valid != 'true'",
-                              macos.split(f"- name: {skipped_step}", 1)[1].split("- name:", 1)[0])
             self.assertNotIn("RELEASE_SIGNING_KEY", macos)
 
         # Release caches fail open (continue-on-error) and never run when reusing a bundle.
         for job_name, expected_keys in (
             ("build-linux-shard", (
                 "release-linux-rootfs-v1-",
-                "release-linux-sccache-v2-",
+                "release-linux-cargo-v1-${{ matrix.shard }}-",
                 "release-linux-ghostty-vt-v1-",
                 "release-linux-cef-v1-",
                 "release-linux-sherpa-onnx-v1-",
@@ -321,77 +473,113 @@ class ReleaseWorkflow(unittest.TestCase):
                 "release-smoke-rootfs-v1-",
                 "release-linux-rootfs-v1-",
                 "release-linux-cef-v1-",
-                "release-linux-sccache-v1-",
-            )),
-            ("build-macos-shard", (
-                "release-macos-sccache-v2-",
-                "release-macos-ghostty-vt-v1-zig0.17.1-",
-                "install-macos.sh",
-                "release-macos-sherpa-onnx-v1-",
-            )),
-            ("build-macos", (
-                "release-macos-sccache-v1-",
-                "release-macos-ghostty-vt-v1-zig0.17.1-",
-                "release-macos-sherpa-onnx-v1-",
-            )),
-            ("build-macos-fallback", (
-                "release-macos-sccache-v1-",
-                "release-macos-ghostty-vt-v1-zig0.17.1-",
-                "release-macos-sherpa-onnx-v1-",
+                "release-linux-cargo-v1-monolithic-",
             )),
             ("publish", ("release-smoke-rootfs-v1-",)),
         ):
             job_text = jobs()[job_name]
             for key_prefix in expected_keys:
                 self.assertIn(key_prefix, job_text)
+            self.assertNotIn("sccache", job_text)
             for block in job_text.split("      - name:")[1:]:
                 if "actions/cache/" in block:
                     self.assertIn("continue-on-error: true", block)
                     self.assertIn("@55cc8345863c7cc4c66a329aec7e433d2d1c52a9", block)
-                    if job_name in ("build", "build-macos", "build-macos-fallback"):
+                    if job_name == "build":
                         self.assertIn("steps.reuse.outputs.valid != 'true'", block)
+
+        for key_prefix in (
+            "release-macos-cargo-v1-${{ inputs.shard }}-${{ inputs.runner }}-",
+            "release-macos-ghostty-vt-v1-zig0.17.1-",
+            "install-macos.sh",
+            "release-macos-sherpa-onnx-v1-",
+        ):
+            self.assertIn(key_prefix, shard_action)
+        self.assertNotIn("sccache", shard_action)
+        install_block = shard_action.split("- name: Install the release build toolchains", 1)[1].split("    - name:", 1)[0]
+        self.assertIn("USE_SCCACHE: 'false'", install_block)
+        for block in shard_action.split("    - name:")[1:]:
+            if "actions/cache/" in block:
+                self.assertIn("continue-on-error: true", block)
+                self.assertIn("@55cc8345863c7cc4c66a329aec7e433d2d1c52a9", block)
+
+        # Warm build outputs fail open, match warm_target.artifact_name, and are written
+        # only by main's qualification dispatches.
+        for job_name, sample_shard, expected_name in (
+            ("build-linux-shard", "linux-full-ui", "release-warm-linux-${{ matrix.shard }}"),
+            ("build", "linux-monolithic", "release-warm-linux-monolithic"),
+        ):
+            job_text = jobs()[job_name]
+            self.assertIn("actions: read", job_text)
+            start_block = job_text.split("- name: Start from main's build output", 1)[1].split("      - name:", 1)[0]
+            self.assertIn("continue-on-error: true", start_block)
+            self.assertIn("scripts/release-warm start", start_block)
+            pack_block = job_text.split("- name: Pack the build output for later runs", 1)[1].split("      - name:", 1)[0]
+            self.assertIn("continue-on-error: true", pack_block)
+            self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'", pack_block)
+            self.assertIn("scripts/release-warm keep", pack_block)
+            keep_block = job_text.split("- name: Keep the build output", 1)[1].split("      - name:", 1)[0]
+            self.assertIn("continue-on-error: true", keep_block)
+            self.assertIn(f"name: {expected_name}\n", keep_block)
+            self.assertIn("retention-days: 1", keep_block)
+            self.assertEqual(
+                expected_name.replace("${{ matrix.shard }}", sample_shard.split("-", 1)[1]),
+                warm_target.artifact_name(sample_shard, warm_target.RELEASE_WORKFLOW),
+            )
+        start_block = shard_action.split("- name: Start from main's build output", 1)[1].split("    - name:", 1)[0]
+        self.assertIn("continue-on-error: true", start_block)
+        self.assertIn("scripts/release-warm start", start_block)
+        pack_block = shard_action.split("- name: Pack the build output for later runs", 1)[1].split("    - name:", 1)[0]
+        self.assertIn("continue-on-error: true", pack_block)
+        self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'", pack_block)
+        self.assertIn("scripts/release-warm keep", pack_block)
+        keep_block = shard_action.split("- name: Keep the build output", 1)[1].split("    - name:", 1)[0]
+        self.assertIn("continue-on-error: true", keep_block)
+        self.assertIn("name: release-warm-${{ inputs.runner }}-${{ inputs.shard }}\n", keep_block)
+        self.assertIn("retention-days: 1", keep_block)
+        for job_name in MACOS_SHARD_JOBS:
+            shard_text = jobs()[job_name]
+            self.assertIn("actions: read", shard_text)
+            self.assertIn("uses: ./.github/actions/release-macos-shard", shard_text)
+            runner = "macos-15" if job_name.endswith("-15") else "macos-26"
+            shard_kind = "ui" if "-ui-" in job_name else "core"
+            self.assertIn(f"runner: {runner}", shard_text)
+            self.assertIn(f"shard: {shard_kind}", shard_text)
+            self.assertEqual(
+                f"release-warm-{runner}-{shard_kind}",
+                warm_target.artifact_name(f"{runner}-{shard_kind}", warm_target.RELEASE_WORKFLOW),
+            )
         self.assertIn("run: .github/release-runner-setup\n", jobs()["build-linux-shard"])
+        self.assertIn('rm -rf -- "$work/release-cache"\n', jobs()["build-linux-shard"])
+        self.assertIn("CAGENTS_RELEASE_TARGET_DIR: ${{ env.CAGENTS_WORK_ROOT }}/warm-target", jobs()["build-linux-shard"])
         self.assertIn("--build-shard \"$SHARD\" --timings-dir \"$TIMINGS_DIR\"", jobs()["build-linux-shard"])
         self.assertIn("name: linux-shard-${{ matrix.shard }}\n", jobs()["build-linux-shard"])
         self.assertIn("name: linux-cargo-timings-${{ matrix.shard }}\n", jobs()["build-linux-shard"])
         self.assertIn("overwrite: true", jobs()["build-linux-shard"])
         self.assertIn("--assemble-shards \"$SHARDS_DIR\"", jobs()["build"])
+        self.assertIn('rm -rf -- "$work/release-cache"\n', jobs()["build"])
+        self.assertIn("CAGENTS_RELEASE_TARGET_DIR:", jobs()["build"])
         for shard in ("full-ui", "core", "editor"):
             self.assertIn(f"name: linux-shard-{shard}\n", jobs()["build"])
-        self.assertIn(
-            "CAGENTS_RELEASE_SCCACHE_BIN: ${{ needs.build-linux-shard.result != 'success' && format('{0}/sccache-bin/sccache', env.CAGENTS_WORK_ROOT) || '' }}",
-            jobs()["build"],
-        )
-        self.assertIn(
-            "CAGENTS_RELEASE_SCCACHE_DIR: ${{ needs.build-linux-shard.result != 'success' && format('{0}/sccache', env.CAGENTS_WORK_ROOT) || '' }}",
-            jobs()["build"],
-        )
         self.assertIn("run: .github/release-runner-setup\n", jobs()["build"])
-        self.assertIn("run: .github/release-macos-steps build-shard\n", jobs()["build-macos-shard"])
-        self.assertIn("CAGENTS_RELEASE_CARGO_TIMINGS_DIR: ${{ runner.temp }}/cargo-timings", jobs()["build-macos-shard"])
-        self.assertIn("name: macos-shard-${{ matrix.shard }}\n", jobs()["build-macos-shard"])
-        self.assertIn("name: macos-cargo-timings-${{ matrix.shard }}\n", jobs()["build-macos-shard"])
-        self.assertIn("overwrite: true", jobs()["build-macos-shard"])
-        for job_name, timings_artifact in (
-            ("build-macos", "macos-cargo-timings-monolithic"),
-            ("build-macos-fallback", "macos-cargo-timings-fallback"),
-        ):
-            for shard in ("ui", "core"):
-                self.assertIn(f"name: macos-shard-{shard}\n", jobs()[job_name])
-            self.assertIn("run: .github/release-macos-steps package\n", jobs()[job_name])
-            self.assertIn("run: .github/release-macos-steps verify-dmg\n", jobs()[job_name])
-            self.assertIn(f"name: {timings_artifact}\n", jobs()[job_name])
+        self.assertIn("run: .github/release-macos-steps build-shard\n", shard_action)
+        self.assertIn("CAGENTS_RELEASE_CARGO_TIMINGS_DIR: ${{ runner.temp }}/cargo-timings", shard_action)
+        self.assertIn("overwrite: true", shard_action)
+        timings_block = shard_action.split("- name: Keep Apple Silicon Cargo build timings", 1)[1]
+        self.assertIn("if: always() && !cancelled()", timings_block)
+        self.assertIn("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", timings_block)
+        self.assertIn("continue-on-error: true", timings_block)
+        self.assertIn("if-no-files-found: ignore", timings_block)
+        self.assertIn("retention-days: 7", timings_block)
+        self.assertIn("Take the Apple Silicon ui shard", bundle_action)
+        self.assertIn("Take the Apple Silicon core shard", bundle_action)
+        self.assertIn("run: .github/release-macos-steps package\n", bundle_action)
+        self.assertIn("run: .github/release-macos-steps verify-dmg\n", bundle_action)
         for job_name, step_name, expected_if in (
             ("build-linux-shard", "Keep Linux Cargo build timings",
              "if: always() && !cancelled() && env.CAGENTS_WORK_ROOT != ''"),
             ("build", "Keep Linux Cargo build timings",
              "if: always() && !cancelled() && steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result != 'success' && env.CAGENTS_WORK_ROOT != ''"),
-            ("build-macos-shard", "Keep Apple Silicon Cargo build timings",
-             "if: always() && !cancelled()"),
-            ("build-macos", "Keep Apple Silicon Cargo build timings",
-             "if: always() && !cancelled() && steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'"),
-            ("build-macos-fallback", "Keep Apple Silicon Cargo build timings",
-             "if: always() && !cancelled() && steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'"),
         ):
             timings_block = jobs()[job_name].split(f"- name: {step_name}", 1)[1].split("      - name:", 1)[0]
             self.assertIn(expected_if, timings_block)
@@ -456,19 +644,20 @@ class ReleaseWorkflow(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             return calls.read_text().splitlines(), gh_env.read_text().splitlines()
 
-        # Default mode: purges unused toolchains and creates 8G swap on /mnt/cagents.
+        # Default mode with >=55 GiB free skips the slow toolchain purge and still creates 8G swap.
         full_calls, full_env = run_setup([], mnt_avail_k=65_000_000, root_avail_k=15_000_000)
         self.assertIn("sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0", full_calls)
         self.assertIn("apt-get -qq install -y bubblewrap", full_calls)
-        self.assertTrue(any(c.startswith("rm -rf /usr/share/dotnet") for c in full_calls))
+        self.assertFalse(any(c.startswith("rm -rf ") for c in full_calls))
         self.assertTrue(any(c.startswith("fallocate -l 8G /mnt/cagents.swap") for c in full_calls))
         self.assertIn("CAGENTS_WORK_ROOT=/mnt/cagents", full_env)
 
-        # Default mode re-measures / after purging so a larger post-purge / wins over /mnt.
+        # Default mode with <55 GiB on both disks purges unused toolchains and re-measures /.
         post_purge_calls, post_purge_env = run_setup(
             [], mnt_avail_k=30_000_000, root_avail_k=20_000_000, post_purge_root_avail_k=45_000_000,
         )
         self.assertTrue(any(c.startswith("rm -rf /usr/share/dotnet") for c in post_purge_calls))
+        self.assertTrue(any(c.startswith("fallocate -l 8G /var/cagents.swap") for c in post_purge_calls))
         self.assertIn("CAGENTS_WORK_ROOT=/var/cagents", post_purge_env)
 
         # --smoke-only with >=20 GiB free on /mnt: skips both toolchain purge and swap.
@@ -498,14 +687,14 @@ class ReleaseWorkflow(unittest.TestCase):
         for job in (files, sign):
             self.assertIn("artifact-ids: ${{ needs.build.outputs.artifact_id }}", job)
             self.assertIn(
-                "artifact-ids: ${{ needs.build-macos.result == 'success' && needs.build-macos.outputs.artifact_id || needs.build-macos-fallback.outputs.artifact_id }}",
+                "artifact-ids: ${{ needs.build-macos.outputs.artifact_id || needs.build-macos-fallback.outputs.artifact_id }}",
                 job,
             )
         self.assertLess(files.index("scripts/release-files make"), files.index("scripts/release-files check"))
         self.assertNotIn("secrets.", files)
         self.assertNotIn("environment:", files)
         # Without an ID the download takes every artifact of the run.
-        self.assertIn("        if: needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success'\n",
+        self.assertIn("        if: needs.build-macos.outputs.artifact_id != '' || needs.build-macos-fallback.outputs.artifact_id != ''\n",
                       files.split("- name: Take the verified Apple Silicon assets\n", 1)[1].split("      - name:", 1)[0])
         self.assertIn("        if: github.event_name == 'push'\n", files.split("- name: Keep the file lists", 1)[1])
         self.assertIn("artifact-ids: ${{ needs.files.outputs.artifact_id }}", sign)
@@ -513,10 +702,51 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertLess(sign.index("scripts/release-metadata assemble"), sign.index("RELEASE_SIGNING_KEY:"))
         self.assertIn("path: ${{ runner.temp }}/dist", sign.split("- name: Keep the signed bundle", 1)[1])
         self.assertIn("artifact-ids: ${{ needs.sign.outputs.artifact_id }}", publish)
-        self.assertEqual(publish.count("uses: actions/download-artifact@"), 1)
         self.assertIn("metadata_sha256: ${{ steps.sign.outputs.metadata_sha256 }}", sign)
-        self.assertIn("METADATA_SHA256: ${{ needs.sign.outputs.metadata_sha256 }}", publish)
-        self.assertIn('--expect-metadata "$METADATA_SHA256"', publish)
+        self.assertEqual(publish.count('--expect-metadata "$METADATA_SHA256"'), 2)
+        self.assertEqual(publish.count("METADATA_SHA256: ${{ needs.sign.outputs.metadata_sha256 }}"), 2)
+
+    def test_a_tag_publishes_the_complete_bundle_its_qualification_made(self):
+        release_jobs = jobs()
+        admit, files, sign, publish = (release_jobs[name] for name in ("admit", "files", "sign", "publish"))
+
+        def step(job, name):
+            return job.split(f"      - name: {name}\n", 1)[1].split("\n      - ", 1)[0]
+        # Only a finished qualification on main makes one, of the files it made and checked.
+        join = step(files, "Join both platforms' files into the complete bundle")
+        self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'", join)
+        self.assertLess(files.index("scripts/release-files check"), files.index("scripts/release-metadata assemble"))
+        for name, artifact in (("Keep the complete bundle for the commit's release", "qualified-release-"),
+                               ("Keep its metadata by itself", "qualified-release-metadata-")):
+            self.assertIn("if: steps.complete.outcome == 'success'", step(files, name))
+            self.assertIn(f"name: {artifact}${{{{ github.run_attempt }}}}\n", step(files, name))
+            # Failing to keep it leaves the commit qualified: its tag then takes the other way.
+            self.assertIn("continue-on-error: true", step(files, name))
+        # Whatever goes wrong while looking for it leaves the tag to the other way.
+        for name in ("Check for a complete bundle of both", "Take the metadata of the complete bundle",
+                     "Refresh the release notes in the metadata", "Keep the metadata for signing"):
+            self.assertIn("continue-on-error: true", step(admit, name))
+        self.assertIn("if: steps.admit.outputs.sign == 'true'", step(admit, "Check for a complete bundle of both"))
+        self.assertIn("if: steps.renote.outcome == 'success'", step(admit, "Keep the metadata for signing"))
+        self.assertIn("metadata: ${{ steps.metadata.outputs.artifact-id }}", admit)
+        self.assertNotIn("secrets.", admit)
+        for name in ("build-linux-shard", "build", *MACOS_SHARD_JOBS, "build-macos", "build-macos-fallback", "files"):
+            condition = release_jobs[name].split("    if: >-\n", 1)[1].split("    runs-on:", 1)[0]
+            self.assertIn("needs.admit.outputs.sign == 'true' && needs.admit.outputs.metadata == ''", condition, name)
+        # Each step that fetches something belongs to one of the two ways.
+        whole, made = "if: needs.admit.outputs.metadata != ''\n", "if: needs.admit.outputs.metadata == ''\n"
+        for job, count in ((sign, (1, 3)), (publish, (2, 1))):
+            downloads = [part for part in job.split("\n      - ") if "uses: actions/download-artifact@" in part]
+            self.assertEqual((sum(whole in part for part in downloads), sum(made in part for part in downloads)), count)
+        signing = step(sign, "Sign the metadata") if "      - name: Sign the metadata\n" in sign else sign
+        self.assertIn("LISTED: ${{ needs.admit.outputs.metadata != '' && 'listed' || '' }}", signing)
+        taken = step(publish, "Take the complete bundle, which the qualification installed and ran")
+        self.assertIn("run-id: ${{ needs.admit.outputs.complete_run }}", taken)
+        self.assertIn("artifact-ids: ${{ needs.admit.outputs.complete }}", taken)
+        draft = step(publish, "Verify the complete bundle against what was signed, then upload it as a draft")
+        self.assertIn(whole, draft)
+        self.assertIn("--draft --smoke-tested", draft)
+        self.assertEqual(publish.count("--smoke-tested"), 1)
 
 
 class ReleaseActions(unittest.TestCase):
@@ -659,6 +889,37 @@ class ReleaseActions(unittest.TestCase):
                 result = self.run_actions("require-desktop-source", commit, version)
                 self.assertEqual(result.returncode, 0 if accepted else 1, result.stderr)
                 self.assertEqual("predates the file lists" in result.stderr, not accepted)
+
+    def test_from_0_2_22_on_a_release_says_where_its_notes_start(self):
+        self.tag("0.2.21", "security", "actions")
+        self.published("v0.2.3", "v0.2.21")
+        (self.root / "leads").write_text("v0.2.21 release-metadata.json 0.2.21\n")
+        self.install_release_workflow()
+        older = self.tag("0.2.22", "security", "actions")
+        result = self.run_actions("require-desktop-source", older, "0.2.22")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{older} would start its notes at the tag before it", result.stderr)
+        self.assertEqual(self.run_actions("require-desktop-source", older, "0.2.21").returncode, 0)
+        script = self.repo / "scripts/release-metadata"
+        script.parent.mkdir(exist_ok=True)
+        shutil.copy2(ROOT / "scripts/release-metadata", script)
+        sha = self.release_commit("0.2.22", "security", "actions")
+        self.git("push", "-q", "origin", "main")
+        self.assertEqual(self.run_actions("require-desktop-source", sha, "0.2.22").returncode, 0)
+        for message, reason in (("v0.2.22", "the tag v0.2.22 doesn't say which release its notes start after"),
+                                ("Notes-since: main", "cannot start after 'main'"),
+                                ("Notes-since: v0.2.23", "cannot start after 'v0.2.23'"),
+                                ("Notes-since: v0.2.22", "cannot start after 'v0.2.22'"),
+                                ("Notes-since: v0.2.20", "v0.2.20, which is not among the tags here"),
+                                ("Notes-since: v0.2.21\nNotes-since: none", "names more than one release"),
+                                ("Notes-since: v0.2.21", None), ("Notes-since: none", None)):
+            with self.subTest(message):
+                self.git("tag", "-f", "-a", "v0.2.22", "-m", message)
+                result = self.run_actions("admit", "v0.2.22")
+                self.assertEqual(result.returncode, 1 if reason else 0, result.stderr)
+                self.assertIn(reason or "", result.stderr)
+                self.assertEqual("the notes of v0.2.22 could not be written" in result.stderr, bool(reason))
+                self.assertEqual(self.outputs().get("sign"), None if reason else "true")
 
     def test_every_published_release_of_the_generation_must_trust_the_actions_key(self):
         # 0.2.5 adds the Actions key partway through generation 2; builds of
@@ -914,43 +1175,240 @@ class ReleaseActions(unittest.TestCase):
     def log_gh(self):
         return (self.root / "gh.log").read_text()
 
-    def test_require_tests_only_accepts_passing_status_for_exact_commit(self):
+    RUST_LANES = lane_manifest.GITHUB_LANES
+
+    def test_rust_test_lanes_match_lane_manifest_github_lanes(self):
+        script = (ROOT / "scripts/release-actions").read_text()
+        match = re.search(r"^RUST_TEST_LANES=\(([^)]+)\)$", script, re.MULTILINE)
+        self.assertIsNotNone(match)
+        self.assertEqual(tuple(match.group(1).split()), lane_manifest.GITHUB_LANES)
+
+    def test_rust_ignored_paths_match_rust_compile_workflow(self):
+        compile_workflow = (ROOT / ".github/workflows/rust-compile.yml").read_text()
+        block = compile_workflow.split("paths-ignore:\n", 1)[1].split("\n\n", 1)[0]
+        ignored = [line.strip().lstrip("- ").strip('"') for line in block.splitlines() if line.strip().startswith("-")]
+        self.assertEqual(ignored, ["docs/**.md", "website/**", "mobile/**"])
+        script = (ROOT / "scripts/release-actions").read_text()
+        self.assertIn("docs/*.md|website/*|mobile/*) return 0 ;;", script)
+
+    def rust_run(self, sha, run_id, *, event="workflow_run", conclusion="success", status="completed",
+                 head_sha=None, head_branch="main", repo_id=94, head_repo_id=94, title=None,
+                 path=".github/workflows/rust.yml", html_url=None):
+        if title is None:
+            title = f"Rust at {sha}" if event == "workflow_run" else "Rust"
+        return {
+            "id": run_id, "path": path, "event": event, "status": status, "conclusion": conclusion,
+            "head_branch": head_branch, "head_sha": head_sha or sha, "display_title": title,
+            "html_url": f"https://github.com/CarsonBurke/cagents/actions/runs/{run_id}" if html_url is None else html_url,
+            "repository": {"id": repo_id}, "head_repository": {"id": head_repo_id},
+        }
+
+    def write_rust_jobs(self, run_id, lane_conclusions=None, *, extra_jobs=()):
+        if lane_conclusions is None:
+            lane_conclusions = dict.fromkeys(self.RUST_LANES, "success")
+        jobs = [{"name": f"Rust {lane}", "status": "completed", "conclusion": conclusion}
+                for lane, conclusion in lane_conclusions.items()]
+        jobs.extend(extra_jobs)
+        (self.root / f"rust-jobs-{run_id}").write_text(json.dumps({"jobs": jobs}))
+
+    def test_require_tests_accepts_passing_six_lane_github_rust_run_and_refuses_incomplete_or_foreign_runs(self):
         sha = self.tag("0.2.5", "security", "actions")
         other_sha = "a" * 40
-        other_check = {"context": "another-check", "state": "success"}
-        verdict = {"context": "cagents/fw16-tests", "state": "success"}
-        status_response = self.root / "status-response"
+        rust_runs = self.root / "rust-runs"
 
+        # API error reading runs exits 1, not 3.
         self.assertEqual(self.run_actions("require-tests", sha).returncode, 1, "API error")
-        for resolved, statuses, code in (
-            (sha, [other_check], 3),
-            (sha, [other_check, verdict | {"state": "failure"}], 3),
-            (sha, [other_check, verdict | {"state": "pending"}], 3),
-            (other_sha, [verdict], 1),
-            (sha, [other_check, verdict], 0),
-        ):
-            with self.subTest(resolved=resolved, statuses=statuses):
-                status_response.write_text(json.dumps({"sha": resolved, "statuses": statuses}))
+
+        # Malformed JSON or non-array workflow_runs/jobs exits 1, not 3.
+        rust_runs.write_text('{"message": "not runs"}')
+        self.assertEqual(self.run_actions("require-tests", sha).returncode, 1, "missing workflow_runs array")
+        rust_runs.write_text("{not json")
+        self.assertEqual(self.run_actions("require-tests", sha).returncode, 1, "malformed runs JSON")
+        rust_runs.write_text(json.dumps({"workflow_runs": [self.rust_run(sha, 98)]}))
+        (self.root / "rust-jobs-98").write_text('{"message": "not jobs"}')
+        self.assertEqual(self.run_actions("require-tests", sha).returncode, 1, "missing jobs array")
+
+        # Missing, failed, cancelled, dispatched, fork, wrong-repo, wrong-workflow, wrong-branch,
+        # mismatched display_title, incomplete 4-lane, duplicate/in-progress jobs, and all-skipped
+        # runs are all refused with exit 3.
+        refused_cases = (
+            ("empty", [], {}),
+            ("failed", [self.rust_run(sha, 10, conclusion="failure")], {}),
+            ("in_progress", [self.rust_run(sha, 11, status="in_progress", conclusion=None)], {}),
+            ("workflow_dispatch", [self.rust_run(sha, 12, event="workflow_dispatch", title=f"Rust at {sha}")],
+             {12: (dict.fromkeys(self.RUST_LANES, "success"), ())}),
+            ("fork", [self.rust_run(sha, 13, head_repo_id=99)],
+             {13: (dict.fromkeys(self.RUST_LANES, "success"), ())}),
+            ("wrong_repo_id", [self.rust_run(sha, 131, repo_id=99)],
+             {131: (dict.fromkeys(self.RUST_LANES, "success"), ())}),
+            ("wrong_workflow_path", [self.rust_run(sha, 132, path=".github/workflows/other.yml")],
+             {132: (dict.fromkeys(self.RUST_LANES, "success"), ())}),
+            ("other_branch", [self.rust_run(sha, 14, head_branch="feature")],
+             {14: (dict.fromkeys(self.RUST_LANES, "success"), ())}),
+            ("head_sha_only_on_workflow_run",
+             [self.rust_run(other_sha, 15, head_sha=sha, title=f"Rust at {other_sha}")],
+             {15: (dict.fromkeys(self.RUST_LANES, "success"), ())}),
+            ("only_four_lanes", [self.rust_run(sha, 16)],
+             {16: (dict.fromkeys(("cli", "editor", "ui", "host"), "success"), ())}),
+            ("all_six_skipped", [self.rust_run(sha, 17)],
+             {17: (dict.fromkeys(self.RUST_LANES, "skipped"), ())}),
+            ("one_lane_cancelled", [self.rust_run(sha, 18)],
+             {18: (dict.fromkeys(self.RUST_LANES, "success") | {"cef": "cancelled"}, ())}),
+            ("duplicate_lane_job", [self.rust_run(sha, 181)],
+             {181: (dict.fromkeys(self.RUST_LANES, "success"),
+                    ({"name": "Rust cef", "status": "in_progress", "conclusion": None},))}),
+            ("in_progress_lane_job", [self.rust_run(sha, 182)],
+             {182: (dict.fromkeys(("cli", "editor", "ui", "host", "dictate"), "success"),
+                    ({"name": "Rust cef", "status": "in_progress", "conclusion": None},))}),
+        )
+        for label, runs, run_jobs in refused_cases:
+            with self.subTest(case=label):
+                rust_runs.write_text(json.dumps({"workflow_runs": runs}))
+                for run_id, (conclusions, extra) in run_jobs.items():
+                    self.write_rust_jobs(run_id, conclusions, extra_jobs=extra)
                 result = self.run_actions("require-tests", sha)
-                self.assertEqual(result.returncode, code, result.stderr)
-        self.assertIn(f"/commits/{sha}/status?per_page=100", (self.root / "gh.log").read_text())
+                self.assertEqual(result.returncode, 3, f"{label}: {result.stderr}")
+                self.assertIn("has no passing GitHub Rust run covering all six lanes", result.stderr)
 
-    def test_record_tests_only_reports_a_passing_sentinel_verdict_for_exact_commit(self):
+        # Passing 6-lane workflow_run (including with a newer head_sha, ", where it compiles",
+        # skipped unchanged lanes, or an older passing run behind a newer all-skipped run)
+        # and passing 6-lane push run all exit 0.
+        accepted_cases = (
+            ("workflow_run_newer_head_sha",
+             [self.rust_run(sha, 20, head_sha=other_sha)],
+             {20: dict.fromkeys(self.RUST_LANES, "success")}),
+            ("where_it_compiles_all_green",
+             [self.rust_run(sha, 21, title=f"Rust at {sha}, where it compiles")],
+             {21: dict.fromkeys(self.RUST_LANES, "success")}),
+            ("unchanged_lanes_skipped",
+             [self.rust_run(sha, 22)],
+             {22: dict.fromkeys(self.RUST_LANES, "success") | {"cef": "skipped", "dictate": "skipped"}}),
+            ("older_passing_behind_newer_all_skipped",
+             [self.rust_run(sha, 221), self.rust_run(sha, 222)],
+             {221: dict.fromkeys(self.RUST_LANES, "success"),
+              222: dict.fromkeys(self.RUST_LANES, "skipped")}),
+            ("push_event",
+             [self.rust_run(sha, 23, event="push")],
+             {23: dict.fromkeys(self.RUST_LANES, "success")}),
+        )
+        for label, runs, run_jobs in accepted_cases:
+            with self.subTest(case=label):
+                rust_runs.write_text(json.dumps({"workflow_runs": runs}))
+                for run_id, conclusions in run_jobs.items():
+                    self.write_rust_jobs(run_id, conclusions)
+                result = self.run_actions("require-tests", sha)
+                self.assertEqual(result.returncode, 0, f"{label}: {result.stderr}")
+
+        # Missing jobs response for a matching run is an API error (exit 1), not exit 3.
+        rust_runs.write_text(json.dumps({"workflow_runs": [self.rust_run(sha, 99)]}))
+        self.assertEqual(self.run_actions("require-tests", sha).returncode, 1)
+
+    def test_require_tests_paginates_rust_runs_and_inherits_across_paths_ignore_commits(self):
+        tested_sha = self.tag("0.2.5", "security", "actions")
+        # A release-summary commit touching only website/releases.json and a docs/*.md commit
+        # never trigger rust-compile.yml and inherit their tested parent's passing verdict.
+        website = self.repo / "website/releases.json"
+        website.parent.mkdir(parents=True, exist_ok=True)
+        website.write_text('[{"tag": "v0.2.5"}]\n')
+        self.git("add", "website/releases.json")
+        self.git("commit", "-qm", "docs(release): add v0.2.5 summary")
+        summary_sha = self.git("rev-parse", "HEAD")
+
+        doc = self.repo / "docs/sub/guide.md"
+        doc.parent.mkdir(parents=True, exist_ok=True)
+        doc.write_text("# Guide\n")
+        self.git("add", "docs/sub/guide.md")
+        self.git("commit", "-qm", "docs: add guide")
+        doc_sha = self.git("rev-parse", "HEAD")
+
+        # Touching a non-ignored file alongside website/ does NOT inherit the parent's verdict.
+        (self.repo / "src/extra.rs").write_text("// code\n")
+        website.write_text('[{"tag": "v0.2.5", "extra": true}]\n')
+        self.git("add", "src/extra.rs", "website/releases.json")
+        self.git("commit", "-qm", "feat: code and summary")
+        code_sha = self.git("rev-parse", "HEAD")
+
+        # Put 100 unrelated runs on page 1 and the passing run for tested_sha on page 2.
+        unrelated = [self.rust_run("b" * 40, 1000 + i) for i in range(100)]
+        (self.root / "rust-runs").write_text(json.dumps({"workflow_runs": unrelated}))
+        (self.root / "rust-runs-page-2").write_text(json.dumps({"workflow_runs": [self.rust_run(tested_sha, 500)]}))
+        self.write_rust_jobs(500)
+
+        for sha in (tested_sha, summary_sha, doc_sha):
+            result = self.run_actions("require-tests", sha)
+            self.assertEqual(result.returncode, 0, f"{sha}: {result.stderr}")
+        refused = self.run_actions("require-tests", code_sha)
+        self.assertEqual(refused.returncode, 3, refused.stderr)
+
+        # test-verdicts resolves both summary_sha and doc_sha to tested_sha and paginates to page 2.
+        verdicts = self.run_actions("test-verdicts", summary_sha, doc_sha, code_sha)
+        self.assertEqual(verdicts.returncode, 0, verdicts.stderr)
+        self.assertEqual(json.loads(verdicts.stdout), {"verdicts": {
+            summary_sha: True, doc_sha: True, code_sha: None,
+        }})
+        # record-tests posts the status against summary_sha with tested_sha's passing run URL.
+        recorded = self.run_actions("record-tests", summary_sha)
+        self.assertEqual(recorded.returncode, 0, recorded.stderr)
+        self.assertIn(f"/statuses/{summary_sha} -f context=cagents/fw16-tests -f state=success "
+                      f"-f description=Every Rust test lane passed on GitHub "
+                      f"-f target_url=https://github.com/CarsonBurke/cagents/actions/runs/500",
+                      self.log_gh())
+
+    def test_record_tests_takes_verdict_from_github_rust_run_and_records_status(self):
         sha = "a" * 40
-        good = {"sha": sha, "passed": True}
-        for verdict in (good | {"passed": False}, good | {"sha": "b" * 40}, good | {"outside_code": ["ui"]}):
-            with self.subTest(verdict=verdict):
-                result = self.run_actions("record-tests", sha, stdin=json.dumps(verdict))
-                self.assertIn("has no passing fw16 sentinel verdict", result.stderr)
-        self.assertFalse((self.root / "gh.log").exists(), "an invalid verdict reached GitHub")
+        rust_runs = self.root / "rust-runs"
+        rust_runs.write_text(json.dumps({"workflow_runs": [self.rust_run(sha, 30, conclusion="failure")]}))
+        result = self.run_actions("record-tests", sha)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("has no passing GitHub Rust run covering all six lanes", result.stderr)
+        self.assertNotIn(f"/statuses/{sha}", self.log_gh())
 
-        result = self.run_actions("record-tests", sha, stdin=json.dumps(good))
+        rust_runs.write_text(json.dumps({"workflow_runs": [self.rust_run(sha, 31)]}))
+        self.write_rust_jobs(31)
+        result = self.run_actions("record-tests", sha)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"/statuses/{sha} -f context=cagents/fw16-tests -f state=success",
-                      (self.root / "gh.log").read_text())
+        self.assertIn(f"/statuses/{sha} -f context=cagents/fw16-tests -f state=success "
+                      f"-f description=Every Rust test lane passed on GitHub "
+                      f"-f target_url=https://github.com/CarsonBurke/cagents/actions/runs/31",
+                      self.log_gh())
+        # Empty html_url omits target_url cleanly.
+        rust_runs.write_text(json.dumps({"workflow_runs": [self.rust_run(sha, 32, html_url="")]}))
+        self.write_rust_jobs(32)
+        result = self.run_actions("record-tests", sha)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"/statuses/{sha} -f context=cagents/fw16-tests -f state=success "
+                      f"-f description=Every Rust test lane passed on GitHub\n",
+                      self.log_gh())
         (self.root / "status-write-fails").touch()
-        result = self.run_actions("record-tests", sha, stdin=json.dumps(good))
-        self.assertIn("cannot record the fw16 test status", result.stderr)
+        result = self.run_actions("record-tests", sha)
+        self.assertIn("cannot record the GitHub test status", result.stderr)
+
+    def test_test_verdicts_reports_pass_fail_and_pending_from_one_rust_runs_read(self):
+        passed_sha, failed_sha, timed_out_sha, startup_sha, pending_sha, four_lane_sha = (
+            "1" * 40, "2" * 40, "5" * 40, "6" * 40, "3" * 40, "4" * 40,
+        )
+        (self.root / "rust-runs").write_text(json.dumps({"workflow_runs": [
+            self.rust_run(passed_sha, 40, conclusion="failure"),
+            self.rust_run(passed_sha, 41, conclusion="success"),
+            self.rust_run(failed_sha, 42, conclusion="failure"),
+            self.rust_run(timed_out_sha, 45, conclusion="timed_out"),
+            self.rust_run(startup_sha, 46, conclusion="startup_failure"),
+            self.rust_run(pending_sha, 43, status="in_progress", conclusion=None),
+            self.rust_run(four_lane_sha, 44, conclusion="success"),
+        ]}))
+        self.write_rust_jobs(41)
+        self.write_rust_jobs(44, dict.fromkeys(("cli", "editor", "ui", "host"), "success"))
+        result = self.run_actions("test-verdicts", passed_sha, failed_sha, timed_out_sha,
+                                  startup_sha, pending_sha, four_lane_sha)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"verdicts": {
+            passed_sha: True, failed_sha: False, timed_out_sha: False,
+            startup_sha: False, pending_sha: None, four_lane_sha: None,
+        }})
+        self.assertEqual(self.log_gh().count("actions/workflows/rust.yml/runs"), 1)
+        self.assertNotEqual(self.run_actions("test-verdicts", "not-a-sha").returncode, 0)
+        (self.root / "rust-runs").unlink()
+        self.assertNotEqual(self.run_actions("test-verdicts", passed_sha).returncode, 0)
 
     def prepared_run(self, sha, run_id, attempt=1, conclusion="success"):
         return {
@@ -1032,7 +1490,24 @@ class ReleaseActions(unittest.TestCase):
         self.assertIn("/runs/27/artifacts -f name=qualified-macos-2", self.log_gh())
         bad = self.find_bundle(sha, "windows")
         self.assertNotEqual(bad.returncode, 0)
-        self.assertIn("must be linux or macos", bad.stderr)
+        self.assertIn("must be linux, macos or release", bad.stderr)
+
+    def test_the_complete_bundle_is_found_with_its_metadata_from_the_attempt_that_made_it(self):
+        sha = self.git("rev-parse", "HEAD")
+        self.write_prepared_runs(self.write_qualified_run(sha, 27, attempt=2, platforms=("linux", "macos", "files")))
+        whole = [self.prepared_artifact(sha, 27, 300 + attempt, attempt, "release") for attempt in (1, 2)]
+        metadata = [self.prepared_artifact(sha, 27, 400 + attempt, attempt, "release-metadata") for attempt in (1, 2)]
+        self.write_prepared_artifacts(27, *whole, *metadata)
+        result = self.find_bundle(sha, "release")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"run_id": "27", "artifact_id": "302", "metadata_artifact_id": "402"})
+        # One without the other, or of another attempt, is no complete bundle.
+        for artifacts in ((whole[1],), (metadata[1],), (whole[1], metadata[0]), (whole[1], metadata[1] | {"expired": True})):
+            with self.subTest(artifacts=[artifact["name"] for artifact in artifacts]):
+                self.write_prepared_artifacts(27, *artifacts)
+                result = self.find_bundle(sha, "release")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.outputs(), {})
 
     def test_a_linux_qualification_counts_whatever_became_of_the_macos_job(self):
         sha = self.git("rev-parse", "HEAD")
@@ -1474,6 +1949,47 @@ class ReleaseActions(unittest.TestCase):
         self.assertEqual(ambiguous.returncode, 0, ambiguous.stderr)
         self.assertEqual(self.outputs(), {})
 
+    def test_prepared_bundle_and_qualified_commits_handle_racing_macos_twins(self):
+        sha = self.git("rev-parse", "HEAD")
+        uploaded_26 = self.prepared_job(sha, 42, platform="macos") | {
+            "name": "Qualify the Apple Silicon bundle (macos-26)",
+            "steps": [{"name": "Keep the verified Apple Silicon assets", "conclusion": "success"}],
+        }
+        yielded_15 = self.prepared_job(sha, 42, platform="macos") | {
+            "name": "Qualify the Apple Silicon bundle (macos-15)",
+            "steps": [
+                {"name": "Claim Apple Silicon job", "conclusion": "success"},
+                {"name": "Keep the verified Apple Silicon assets", "conclusion": "skipped"},
+            ],
+        }
+        linux_job = self.prepared_job(sha, 42, platform="linux")
+        self.write_prepared_runs(self.prepared_run(sha, 42, conclusion="failure"))
+        self.write_prepared_jobs(42, 1, linux_job, yielded_15, uploaded_26)
+        self.write_prepared_artifacts(
+            42,
+            self.prepared_artifact(sha, 42, 701, platform="linux"),
+            self.prepared_artifact(sha, 42, 702, platform="macos"),
+        )
+        found = self.find_bundle(sha, "macos")
+        self.assertEqual(found.returncode, 0, found.stderr)
+        self.assertEqual(self.outputs(), {"run_id": "42", "artifact_id": "702"})
+        listed = self.run_actions("qualified-commits", env={"GITHUB_REPOSITORY_ID": "94"})
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(listed.stdout.splitlines(), [f"{sha}\ttrue"])
+
+        # A lone yielding twin (without uploading) must NOT count as qualified.
+        cancelled_26 = self.prepared_job(sha, 42, platform="macos", conclusion="cancelled") | {
+            "name": "Qualify the Apple Silicon bundle (macos-26)",
+            "steps": [],
+        }
+        self.write_prepared_jobs(42, 1, linux_job, yielded_15, cancelled_26)
+        found = self.find_bundle(sha, "macos")
+        self.assertEqual(found.returncode, 0, found.stderr)
+        self.assertEqual(self.outputs(), {})
+        listed = self.run_actions("qualified-commits", env={"GITHUB_REPOSITORY_ID": "94"})
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(listed.stdout.splitlines(), [f"{sha}\tfalse"])
+
     def write_linux_fixture(self, dist, sha, *, appimage=True, notes=None):
         shutil.copy2(ROOT / "scripts/release-metadata", self.repo / "scripts/release-metadata")
         dist.mkdir()
@@ -1853,6 +2369,19 @@ class ReleaseActions(unittest.TestCase):
         self.assertIn("signed already", self.run_actions("sign", str(dist), "0.2.5", "a" * 40,
                                                          env={"RELEASE_SIGNING_KEY": key}).stderr)
 
+    def test_sign_signs_the_metadata_of_a_complete_bundle_that_is_elsewhere(self):
+        dist = self.root / "listed"
+        dist.mkdir()
+        (dist / "release-metadata.json").write_text("{}\n")
+        key = (self.root / "keys/actions").read_text()
+        result = self.run_actions("sign", str(dist), "0.2.5", "a" * 40, "listed", env={"RELEASE_SIGNING_KEY": key})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((dist / "release-metadata.json.sig").is_file())
+        self.assertIn(f"release-metadata check-listed --metadata {dist}/release-metadata.json --version 0.2.5"
+                      f" --source-commit {'a' * 40}\n", (self.root / "calls.log").read_text())
+        self.assertIn("not anything", self.run_actions("sign", str(dist), "0.2.5", "a" * 40, "anything",
+                                                       env={"RELEASE_SIGNING_KEY": key}).stderr)
+
     def test_sign_refuses_a_bundle_that_does_not_match_or_a_key_that_is_not_the_public_one(self):
         dist = self.root / "dist"
         dist.mkdir()
@@ -1982,6 +2511,194 @@ class ReleaseActions(unittest.TestCase):
         self.assertIn("!cancelled()", block)
         self.assertIn("needs.admit.result == 'success'", block)
         self.assertIn("needs.sign.result == 'success'", block)
+
+
+class ReleaseWarm(unittest.TestCase):
+    """Exercise release warm-start (`scripts/release-warm` and `scripts/warm_target.py`):
+    exported-source dating, builder invalidation, fallback shards, and trust boundaries."""
+
+    HOUR = 3600 * 10 ** 9
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="release-warm-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.now = 10 ** 18
+        self.runs = {}
+        self.git("init", "-q", "-b", "main")
+        self.write({"Cargo.toml": "v1\n", "src/lib.rs": "a\n", "src/unchanged.rs": "u\n"})
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+             "-c", "commit.gpgsign=false", *args],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def write(self, files):
+        for rel, content in files.items():
+            path = self.repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change")
+        return self.git("rev-parse", "HEAD")
+
+    def fake_github(self):
+        runs = self.runs
+
+        class Fake:
+            workflow = warm_target.RELEASE_WORKFLOW
+
+            def newest(self, lane, branch):
+                if lane not in runs:
+                    raise warm_target.Cold(f"no {lane}")
+                return runs[lane]
+
+            def download(self, kept, path):
+                import zipfile
+                with zipfile.ZipFile(path, "w") as packed:
+                    for file in kept.iterdir():
+                        packed.write(file, file.name)
+
+        return Fake()
+
+    def test_release_warm_dates_exported_source_reuses_target_and_invalidates_on_builder_change(self):
+        from unittest import mock
+        sha1 = self.git("rev-parse", "HEAD")
+        with mock.patch.object(warm_target.time, "time_ns", lambda: self.now):
+            t1, s1 = self.root / "t1", self.root / "s1/warm.json"
+            said1 = warm_target.start(
+                self.repo, t1, s1, "macos-15-ui", self.fake_github(),
+                renews=True, ref=sha1, date_root=False, builder="rustc-1.93 sdk-15", check_settings=False,
+            )
+            self.assertIn("building from nothing", said1)
+            (t1 / "release").mkdir(parents=True)
+            artifact = t1 / "release/cagents-ui"
+            artifact.write_text("bin")
+            os.utime(artifact, ns=(self.now + 10, self.now + 10))
+            (t1 / "cargo-timings").mkdir()
+            (t1 / "cargo-timings/report.html").write_text("timing")
+            kept1 = self.root / "kept-1"
+            warm_target.keep(t1, s1, kept1, sha1, left_out=("cargo-timings", "cargo-timings/*"))
+            self.runs["macos-15-ui"] = kept1
+
+            self.now += self.HOUR
+            sha2 = self.write({"src/lib.rs": "b\n"})
+            t2, s2 = self.root / "t2", self.root / "s2/warm.json"
+            said2 = warm_target.start(
+                self.repo, t2, s2, "macos-15-ui", self.fake_github(),
+                renews=True, ref=sha2, date_root=False, builder="rustc-1.93 sdk-15", check_settings=False,
+            )
+            self.assertIn(f"starting from main's output at {sha1}", said2)
+            self.assertTrue((t2 / "release/cagents-ui").is_file())
+            self.assertFalse((t2 / "cargo-timings").exists())
+
+            # Exported source gets dated via `scripts/release-warm date`: unchanged files stay older
+            # than the cached binary, while modified src/lib.rs is newer.
+            exported = self.root / "export"
+            exported.mkdir()
+            archive = subprocess.run(["git", "-C", str(self.repo), "archive", sha2], check=True, capture_output=True)
+            subprocess.run(["tar", "-xmf", "-", "-C", str(exported)], input=archive.stdout, check=True)
+            res = subprocess.run(
+                [sys.executable, "-I", "-B", str(ROOT / "scripts/release-warm"), "date", str(exported), str(s2)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            built_ns = (t2 / "release/cagents-ui").stat().st_mtime_ns
+            self.assertLess((exported / "src/unchanged.rs").stat().st_mtime_ns, built_ns)
+            self.assertLess((exported / "Cargo.toml").stat().st_mtime_ns, built_ns)
+            self.assertGreater((exported / "src/lib.rs").stat().st_mtime_ns, built_ns)
+
+            # Fallback shard lets linux-monolithic reuse linux-full-ui when no monolithic cache exists.
+            t3, s3 = self.root / "t3", self.root / "s3/warm.json"
+            said3 = warm_target.start(
+                self.repo, t3, s3, "linux-monolithic", self.fake_github(),
+                renews=True, ref=sha2, date_root=False, builder="rustc-1.93 sdk-15",
+                check_settings=False, fallback_lanes=("macos-15-ui",),
+            )
+            self.assertIn(f"starting from main's output at {sha1}", said3)
+            self.assertTrue((t3 / "release/cagents-ui").is_file())
+
+            # Builder change refuses without unpacking, falls through to a matching fallback,
+            # and clears any pre-existing target directory on a cold start.
+            t4, s4 = self.root / "t4", self.root / "s4/warm.json"
+            t4.mkdir()
+            (t4 / "stale").write_text("old")
+            with mock.patch.object(warm_target, "unpack", wraps=warm_target.unpack) as unpack_spy:
+                said4 = warm_target.start(
+                    self.repo, t4, s4, "macos-15-ui", self.fake_github(),
+                    renews=True, ref=sha2, date_root=False, builder="rustc-1.93 sdk-26", check_settings=False,
+                )
+            self.assertEqual(unpack_spy.call_count, 0)
+            self.assertIn("building from nothing: the builder changed", said4)
+            self.assertFalse(t4.exists())
+
+            # When primary shard has a mismatched builder, start falls through to fallback_lanes
+            # without unpacking the mismatched primary shard.
+            t_other, s_other = self.root / "t-other", self.root / "s-other/warm.json"
+            warm_target.start(
+                self.repo, t_other, s_other, "linux-monolithic", self.fake_github(),
+                renews=True, ref=sha1, date_root=False, builder="rustc-1.93 sdk-26", check_settings=False,
+            )
+            (t_other / "release").mkdir(parents=True)
+            (t_other / "release/other").write_text("sdk26")
+            kept_other = self.root / "kept-other"
+            warm_target.keep(t_other, s_other, kept_other, sha1)
+            self.runs["linux-monolithic"] = kept_other
+
+            t5, s5 = self.root / "t5", self.root / "s5/warm.json"
+            with mock.patch.object(warm_target, "unpack", wraps=warm_target.unpack) as unpack_spy:
+                said5 = warm_target.start(
+                    self.repo, t5, s5, "linux-monolithic", self.fake_github(),
+                    renews=True, ref=sha2, date_root=False, builder="rustc-1.93 sdk-15",
+                    check_settings=False, fallback_lanes=("macos-15-ui",),
+                )
+            self.assertEqual(unpack_spy.call_count, 1)
+            self.assertIn(f"starting from main's output at {sha1}", said5)
+            self.assertTrue((t5 / "release/cagents-ui").is_file())
+            self.assertFalse((t5 / "release/other").exists())
+
+            # Unsafe traversal paths and intermediate symlinks in warm state are refused.
+            bad_state = self.root / "bad.json"
+            bad_state.write_text(json.dumps({"format": warm_target.FORMAT, "files": {"../escape": ["id", self.now]}}))
+            with self.assertRaises(ValueError):
+                warm_target.give_state(exported, bad_state)
+
+            outside = self.root / "outside"
+            outside.mkdir()
+            (outside / "victim").write_text("v")
+            (exported / "linkdir").symlink_to(outside)
+            link_state = self.root / "link.json"
+            link_state.write_text(json.dumps({"format": warm_target.FORMAT, "files": {"linkdir/victim": ["id", self.now]}}))
+            with self.assertRaises(ValueError):
+                warm_target.give_state(exported, link_state)
+
+    def test_release_warm_github_accepts_only_main_workflow_dispatch_from_release_workflow(self):
+        artifact = {"id": 7, "expired": False, "created_at": "2026-12-25T10:00:00Z",
+                    "workflow_run": {"id": 9, "head_branch": "main", "repository_id": 1, "head_repository_id": 1}}
+        run = {"event": "workflow_dispatch", "path": f"{warm_target.RELEASE_WORKFLOW}@refs/heads/main"}
+
+        def newest(art, meta):
+            gh = warm_target.GitHub("o/r", warm_target.RELEASE_WORKFLOW)
+            gh.read = lambda path: meta if path == "actions/runs/9" else {"artifacts": [art]}
+            return gh.newest("macos-15-ui", "main")
+
+        self.assertEqual(newest(artifact, run)["id"], 7)
+        of = artifact["workflow_run"]
+        for bad_art, bad_run in (
+            (artifact | {"expired": True}, run),
+            (artifact | {"workflow_run": of | {"head_branch": "feature"}}, run),
+            (artifact | {"workflow_run": of | {"head_repository_id": 2}}, run),
+            (artifact | {"workflow_run": of | {"repository_id": None, "head_repository_id": None}}, run),
+            (artifact, run | {"event": "pull_request"}),
+            (artifact, run | {"event": "push"}),
+            (artifact, run | {"path": ".github/workflows/rust.yml"}),
+        ):
+            with self.assertRaises(warm_target.Cold):
+                newest(bad_art, bad_run)
 
 
 if __name__ == "__main__":

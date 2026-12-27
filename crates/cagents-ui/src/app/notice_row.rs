@@ -315,7 +315,10 @@ impl Cagents {
                 let mut recorded = Task::none();
                 match source {
                     Source::Logged(id) => {
-                        recorded = self.put_update_failure_aside(Some(id));
+                        recorded = Task::batch([
+                            self.put_update_failure_aside(Some(id)),
+                            self.put_update_news_aside(Some(id)),
+                        ]);
                         self.notices.put_away(id);
                     }
                     Source::Stop(id) => self
@@ -633,7 +636,9 @@ impl Cagents {
     /// Not while one's popover is open, which hangs from it.
     pub(super) fn answer_takes_figures(&self) -> bool {
         self.window_geometry.width < ROOM_FOR_FIGURES
-            && !self.accounts_popup_is_open()
+            && self
+                .accounts_popup_scope()
+                .is_none_or(|scope| scope == super::account_ui::PopupScope::All)
             && !self.standing_answers().is_empty()
     }
 

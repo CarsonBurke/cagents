@@ -1,0 +1,105 @@
+#!/usr/bin/python3
+"""Warm-start release build shards from main's last candidate output.
+
+  scripts/release-warm start SHARD --target DIR --state FILE --commit SHA
+      [--repository OWNER/REPO] [--branch main] [--date-root DIR]
+      [--builder ID] [--fallback SHARD]... [--renews]
+      Download main's newest release-warm-SHARD artifact, unpack into DIR, and
+      record the dated source mtimes in FILE (applying them to --date-root if
+      given). Always exits 0 on cold/download/unpack errors: losing a warm start
+      costs only time.
+
+  scripts/release-warm date ROOT STATE
+      Apply the dated source mtimes recorded in STATE to an exported source tree
+      at ROOT.
+
+  scripts/release-warm keep SHARD --target DIR --state FILE --out DIR --commit SHA
+      Pack DIR and STATE into OUT for upload as release-warm-SHARD.
+"""
+import argparse
+import os
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = str(Path(__file__).resolve().parent)
+if SCRIPTS not in sys.path:
+    sys.path.insert(0, SCRIPTS)
+sys.dont_write_bytecode = True
+import warm_target
+
+DEFAULT_REPOSITORY = "CarsonBurke/cagents"
+# Scratch and timings that no later release build reads.
+RELEASE_LEFT_OUT = (
+    "tmp/*",
+    "cargo-timings",
+    "cargo-timings/*",
+    "release/incremental",
+    "release/incremental/*",
+    "*/release/incremental",
+    "*/release/incremental/*",
+)
+SHARDS = (
+    "linux-full-ui",
+    "linux-core",
+    "linux-editor",
+    "linux-monolithic",
+    "macos-15-ui",
+    "macos-26-ui",
+    "macos-15-core",
+    "macos-26-core",
+)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="release-warm")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    start = commands.add_parser("start")
+    start.add_argument("shard", choices=SHARDS)
+    start.add_argument("--target", required=True)
+    start.add_argument("--state", required=True)
+    start.add_argument("--commit", default="HEAD")
+    start.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", DEFAULT_REPOSITORY))
+    start.add_argument("--branch", default="main")
+    start.add_argument("--date-root", default=None)
+    start.add_argument("--builder", default=None)
+    start.add_argument("--fallback", action="append", default=[], choices=SHARDS)
+    start.add_argument("--renews", action="store_true")
+
+    date = commands.add_parser("date")
+    date.add_argument("root")
+    date.add_argument("state")
+
+    keep = commands.add_parser("keep")
+    keep.add_argument("shard", choices=SHARDS)
+    keep.add_argument("--target", required=True)
+    keep.add_argument("--state", required=True)
+    keep.add_argument("--out", required=True)
+    keep.add_argument("--commit", required=True)
+
+    options = parser.parse_args(argv)
+    if options.command == "start":
+        github = warm_target.GitHub(options.repository, warm_target.RELEASE_WORKFLOW)
+        date_root = Path(options.date_root) if options.date_root else False
+        print(warm_target.start(
+            ROOT, Path(options.target), Path(options.state), options.shard, github,
+            renews=options.renews, branch=options.branch, ref=options.commit,
+            date_root=date_root, builder=options.builder, check_settings=False,
+            fallback_lanes=tuple(options.fallback),
+        ))
+        return 0
+    if options.command == "date":
+        warm_target.give_state(Path(options.root), Path(options.state))
+        return 0
+    if options.command == "keep":
+        print(warm_target.keep(
+            Path(options.target), Path(options.state), Path(options.out), options.commit,
+            left_out=RELEASE_LEFT_OUT,
+        ))
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

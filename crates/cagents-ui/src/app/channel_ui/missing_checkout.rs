@@ -69,9 +69,6 @@ pub(in crate::app) struct Missing {
 
 const RETRY_SHARING_ID: &str = "missing-checkout.retry-sharing";
 
-/// The most of a path the banner shows before eliding its middle.
-const SHORT_PATH_CHARS: usize = 40;
-
 /// How long a retry shows as in progress, at least.
 const RETRY_FEEDBACK: std::time::Duration = std::time::Duration::from_millis(700);
 
@@ -88,10 +85,10 @@ impl Missing {
     }
 
     /// What the window says about it, in the banner over the panes: one
-    /// sentence naming the folder and why the channel isn't shared.
+    /// sentence naming the folder, whole, and why the channel isn't shared.
     pub(in crate::app) fn notice(&self) -> String {
         let label = self.label();
-        let path = short_path(&self.path);
+        let path = crate::ui_controls::display_path(&self.path);
         if !self.held() {
             return format!(
                 "The {label} worktree at {path} was removed. New terminals open in {}'s main checkout.",
@@ -156,32 +153,6 @@ impl Missing {
     fn held(&self) -> bool {
         self.refused
     }
-}
-
-/// `path` with the home directory as `~`, its middle elided to keep it short
-/// while the folder's own name and its nearest parents stay.
-fn short_path(path: &Path) -> String {
-    let full = crate::ui_controls::display_path(path);
-    if full.chars().count() <= SHORT_PATH_CHARS {
-        return full.into_owned();
-    }
-    let mut parts = full.split('/');
-    let head = parts.next().unwrap_or_default();
-    let rest = parts.collect::<Vec<_>>();
-    let mut length = head.chars().count() + "/…".chars().count();
-    let mut kept = 0;
-    for part in rest.iter().rev() {
-        let added = part.chars().count() + 1;
-        if kept > 0 && length + added > SHORT_PATH_CHARS {
-            break;
-        }
-        length += added;
-        kept += 1;
-    }
-    if kept == rest.len() {
-        return full.into_owned();
-    }
-    format!("{head}/…/{}", rest[rest.len() - kept..].join("/"))
 }
 
 fn label(branch: Option<&str>, path: &Path) -> String {
@@ -514,7 +485,12 @@ impl Cagents {
             .map(notice_surface_details);
         notice_surface_with_footer(
             severity,
-            design::body(text).width(Length::Fill).into(),
+            // A long path in the sentence breaks where it must rather than
+            // running past the banner.
+            design::body(text)
+                .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .into(),
             Some(
                 widget::row::with_children(actions)
                     .spacing(space::XS)
@@ -557,35 +533,11 @@ mod tests {
     }
 
     #[test]
-    fn a_short_path_names_home_and_keeps_the_folder_when_eliding_the_middle() {
-        assert_eq!(
-            short_path(&home().join("atlas/reporting")),
-            "~/atlas/reporting"
-        );
-        assert_eq!(
-            short_path(&home().join(".local/state/cev/pr6325-absence/fixture/reporting")),
-            "~/…/cev/pr6325-absence/fixture/reporting"
-        );
-        assert_eq!(
-            short_path(Path::new(
-                "/srv/checkouts/a-very-long-folder-name/nested/deeper/reporting"
-            )),
-            "/…/nested/deeper/reporting"
-        );
-        // A name too long to keep anything else still shows whole.
-        let long = "a".repeat(SHORT_PATH_CHARS + 5);
-        assert_eq!(
-            short_path(&home().join("projects").join(&long)),
-            format!("~/…/{long}")
-        );
-    }
-
-    #[test]
     fn an_occupied_checkout_names_the_folder_in_one_sentence() {
         let mut held = missing(Absence::Occupied, true);
         assert_eq!(
             held.notice(),
-            "This channel isn't shared: ~/…/cagents-fixture/atlas/reporting is a different folder, not the reporting worktree."
+            "This channel isn't shared: ~/.local/state/cagents-fixture/atlas/reporting is a different folder, not the reporting worktree."
         );
         let (heading, caption) = held.explanation();
         assert_eq!(heading, "A different folder is where reporting was");
@@ -598,7 +550,7 @@ mod tests {
         held.retry_failed = true;
         assert_eq!(
             held.notice(),
-            "Still blocked: ~/…/cagents-fixture/atlas/reporting is a different folder, not the reporting worktree."
+            "Still blocked: ~/.local/state/cagents-fixture/atlas/reporting is a different folder, not the reporting worktree."
         );
     }
 
@@ -607,7 +559,7 @@ mod tests {
         let removed = missing(Absence::Removed, false);
         assert_eq!(
             removed.notice(),
-            "The reporting worktree at ~/…/cagents-fixture/atlas/reporting was removed. New terminals open in Atlas's main checkout."
+            "The reporting worktree at ~/.local/state/cagents-fixture/atlas/reporting was removed. New terminals open in Atlas's main checkout."
         );
         assert_eq!(removed.explanation().0, "reporting was removed");
 
@@ -615,7 +567,7 @@ mod tests {
         held.retry_failed = true;
         assert_eq!(
             held.notice(),
-            "Still blocked: the reporting worktree at ~/…/cagents-fixture/atlas/reporting was removed."
+            "Still blocked: the reporting worktree at ~/.local/state/cagents-fixture/atlas/reporting was removed."
         );
         assert!(
             held.explanation()
@@ -626,7 +578,7 @@ mod tests {
         let unverified = missing(Absence::Unverified, true);
         assert_eq!(
             unverified.notice(),
-            "This channel isn't shared: the reporting worktree at ~/…/cagents-fixture/atlas/reporting couldn't be confirmed."
+            "This channel isn't shared: the reporting worktree at ~/.local/state/cagents-fixture/atlas/reporting couldn't be confirmed."
         );
         assert_eq!(
             unverified.explanation().0,
@@ -640,7 +592,7 @@ mod tests {
         assert!(!forgotten.recreatable());
         assert_eq!(
             forgotten.notice(),
-            "This channel isn't shared: Git no longer lists ~/…/cagents-fixture/atlas/reporting as the reporting worktree."
+            "This channel isn't shared: Git no longer lists ~/.local/state/cagents-fixture/atlas/reporting as the reporting worktree."
         );
         let (heading, caption) = forgotten.explanation();
         assert_eq!(heading, "Git no longer lists reporting");

@@ -686,6 +686,7 @@ fn an_image_attachment_is_named_by_its_reference_and_its_source() {
     assert_eq!(attachment_source(&file), None);
 
     let attachments = [pasted, file];
+    let thumbnails = thumbnails::Cache::default();
     let mut row = queue_row(
         QueueRow {
             key: [0; 32],
@@ -697,6 +698,7 @@ fn an_image_attachment_is_named_by_its_reference_and_its_source() {
             controls: Vec::new(),
         },
         QueueRowEnds {
+            thumbnails: &thumbnails,
             place: None,
             status: None,
             reason: None,

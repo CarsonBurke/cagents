@@ -65,6 +65,24 @@ struct Tracked {
     shown: Option<Shown>,
 }
 
+impl Tracked {
+    fn new(owner: Uuid, request: chat::Request, seen_ms: u64) -> Self {
+        Self {
+            owner,
+            request,
+            seen_ms,
+            reviewing: false,
+            failures: 0,
+            failed_ms: 0,
+            own_failures: 0,
+            others_decided: false,
+            unread: 0,
+            decided_anew: BTreeSet::new(),
+            shown: None,
+        }
+    }
+}
+
 /// Why a prompt is decided again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Why {
@@ -373,19 +391,9 @@ impl Ledger {
                 continue;
             }
             // A prompt keeps the automation it went to first.
-            self.prompts.entry(key).or_insert(Tracked {
-                owner,
-                request,
-                seen_ms: now_ms,
-                reviewing: false,
-                failures: 0,
-                failed_ms: 0,
-                own_failures: 0,
-                others_decided: false,
-                unread: 0,
-                decided_anew: BTreeSet::new(),
-                shown: None,
-            });
+            self.prompts
+                .entry(key)
+                .or_insert_with(|| Tracked::new(owner, request, now_ms));
         }
         newly_settled
     }
@@ -476,6 +484,30 @@ impl Ledger {
             settled.push((key, request));
         }
         settled
+    }
+
+    /// Gives `owner` each of `waiting` that was left for the person, and has it
+    /// try those it failed on without waiting any longer, as the person asked.
+    /// Returns those given back, which the store is to forget as settled.
+    pub(super) fn take_back(
+        &mut self,
+        owner: Uuid,
+        waiting: impl IntoIterator<Item = (TerminalId, chat::Request)>,
+        now_ms: u64,
+    ) -> Vec<Key> {
+        if let Some(ready) = self.retries.get_mut(&owner) {
+            *ready = (*ready).min(now_ms);
+        }
+        let mut given = Vec::new();
+        for (key, request) in waiting.into_iter().map(keyed) {
+            if self.settled.remove(&key).is_none() {
+                continue;
+            }
+            self.prompts
+                .insert(key.clone(), Tracked::new(owner, request, now_ms));
+            given.push(key);
+        }
+        given
     }
 
     /// The prompts each automation's next turn should decide, oldest first:

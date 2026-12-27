@@ -98,6 +98,8 @@ impl LeftAlone {
         });
         if back.contains(&true) {
             settle_in(host);
+            #[cfg(target_os = "macos")]
+            crate::host::chat::capacity::provider_retirement::wake();
         }
         if taking_up.returning().is_empty() {
             Next::Stop

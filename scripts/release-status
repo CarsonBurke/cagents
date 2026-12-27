@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """Make, sign, check and publish the status that says which versions of cagents
-were taken back, and which one is offered early.
+were taken back.
 
 Installed builds from 0.2.20 on read it at one address that never moves: the
 asset cagents-update-status.json of the release `update-status`, a prerelease
@@ -19,16 +19,15 @@ statements are in packaging/update-status-keys, and the newest one counts.
 See docs/releasing.md#the-update-status.
 
   make [--withdraw V --reason TEXT [--target PLATFORM]... [--go-back]]...
-       [--restore V]... [--candidate V|none] [--latest V|none]
+       [--restore V]... [--latest V|none]
        [--new-turn] [--keep V|all]... [--status-key] --output DOCUMENT
         write the status that follows the published one, with these changes, and
         print it with its SHA-256. --withdraw takes V back, for every platform
         unless some are named; --go-back also asks computers that run it to
-        leave it. --restore undoes that. --candidate offers V early, to those
-        who asked for it. --latest notes the version offered to everybody.
-        --new-turn begins one, for a release key to sign; of a status that a
-        status key signed, --keep says what still counts in it. --status-key
-        makes what the status key can sign
+        leave it. --restore undoes that. --latest notes the version offered to
+        everybody. --new-turn begins one, for a release key to sign; of a status
+        that a status key signed, --keep says what still counts in it.
+        --status-key makes what the status key can sign
   sign DOCUMENT --output STATUS [--key KEY]...
         sign it with KEY (default: CAGENTS_RELEASE_SIGNING_KEY), or with several
         during a change of keys: release keys, or the status key
@@ -300,13 +299,12 @@ def require_count(document: dict, name: str, least: int) -> None:
 def read_document(text: str) -> dict:
     """The status TEXT holds, if it is one an installed build reads as meant."""
     document = decode(text)
-    require_fields(document, {"product", "schema", "turn", "number", "withdrawn"}, {"latest", "candidate"}, "the status")
+    require_fields(document, {"product", "schema", "turn", "number", "withdrawn"}, {"latest"}, "the status")
     require_ours(document)
     require_count(document, "turn", 1)
     require_count(document, "number", 1)
-    for name in ("latest", "candidate"):
-        if name in document:
-            require_version(document[name], name)
+    if "latest" in document:
+        require_version(document["latest"], "latest")
     if not isinstance(document["withdrawn"], list):
         raise Refused("withdrawn is not a list")
     for entry in document["withdrawn"]:
@@ -332,8 +330,7 @@ def read_document(text: str) -> dict:
 
 def write_document(document: dict) -> str:
     """DOCUMENT as the text to sign, the same for the same status."""
-    ordered = {name: document[name] for name in ("product", "schema", "turn", "number", "latest", "candidate")
-               if name in document}
+    ordered = {name: document[name] for name in ("product", "schema", "turn", "number", "latest") if name in document}
     ordered["withdrawn"] = [
         {name: entry[name] for name in ("version", "reason", "go_back", "targets") if name in entry}
         for entry in sorted(document["withdrawn"], key=lambda entry: release.version_key(entry["version"]))]
@@ -519,33 +516,6 @@ def asset_bytes(asset: dict, limit: int) -> bytes:
     return raw
 
 
-def require_complete(listing: list[dict], version: str) -> None:
-    """Refuse VERSION unless GitHub has every file that its signed metadata
-    names, and both platforms' file lists and pieces are among them."""
-    assets = {asset["name"]: asset for asset in published_release(listing, version)["assets"]}
-    # Its own metadata is under the newest name; the older names are for older builds.
-    names = [name for name in assets if release.PUBLISHED_METADATA.fullmatch(name) and not name.endswith(".sig")]
-    own = max(names, key=lambda name: int((release.PUBLISHED_METADATA.fullmatch(name)[1] or "-1")[1:]), default=None)
-    if own is None or f"{own}.sig" not in assets:
-        raise Refused(f"the release of {version} has no signed metadata")
-    raw = asset_bytes(assets[own], release.METADATA_LIMIT)
-    try:
-        verify(raw, asset_bytes(assets[f"{own}.sig"], LIMIT).decode(errors="replace"), "cagents-release", trusted_keys())
-        metadata = decode(raw.decode(errors="replace"))
-    except Refused as error:
-        raise Refused(f"{own} of {version} is not to be trusted: {error}") from None
-    if metadata.get("version") != version or metadata.get("repository") != release.REPOSITORY:
-        raise Refused(f"{own} of {version} is that of another release")
-    named = metadata["assets"]
-    if missing := sorted(release.desktop_file_lists(version) - named.keys()):
-        raise Refused(f"{version} has no {', '.join(missing)}, which builds update from")
-    for name, file in named.items():
-        served = assets.get(name, {})
-        if (served.get("state"), served.get("size"), served.get("digest")) \
-                != ("uploaded", file["size"], f"sha256:{file['sha256']}"):
-            raise Refused(f"{name} of {version} on GitHub is not the file its metadata names")
-
-
 def status_release(listing: list[dict]) -> dict | None:
     found = [entry for entry in listing if entry["tag_name"] == TAG]
     if not found:
@@ -584,15 +554,6 @@ def published_status(entry: dict | None) -> Published | None:
     return Published(status, raw, asset, strange)
 
 
-def spent(listing: list[dict], version: str) -> str | None:
-    """Why the published VERSION is not to be offered to anybody again."""
-    if f"v{version}" in release.ABANDONED_TAGS:
-        return "it was given up"
-    if OFFERED_MARKER in (published_release(listing, version).get("body") or ""):
-        return "it was offered to everybody before"
-    return None
-
-
 def leads_to(listing: list[dict], version: str) -> set[str]:
     """The releases that VERSION's names to builds of each trust generation: it
     is what they are offered while it is the latest."""
@@ -623,15 +584,6 @@ def require_true(document: dict, before: Published | None, listing: list[dict], 
         raise Refused(f"GitHub's latest release, {latest}, leads builds of an older trust generation to {led[0]}; {first}")
     if "latest" in document and document["latest"] != latest:
         raise Refused(f"GitHub offers {latest} to everybody, not {document['latest']}")
-    candidate = document.get("candidate")
-    if candidate is not None:
-        if candidate in withdrawn:
-            raise Refused(f"the candidate {candidate} is taken back")
-        if release.version_key(candidate) <= release.version_key(latest):
-            raise Refused(f"the candidate {candidate} is not newer than {latest}, which everybody is offered")
-        if why := spent(listing, candidate):
-            raise Refused(f"{candidate} cannot be the candidate: {why}")
-        require_complete(listing, candidate)
 
 
 # Commands
@@ -758,19 +710,12 @@ def make(arguments: argparse.Namespace) -> None:
         lost = error
     document = next_status(arguments, before, lost)
     withdraw(arguments, before, document)
-    for name, value in (("candidate", arguments.candidate), ("latest", arguments.latest)):
-        if value == "none":
-            document.pop(name, None)
-        elif value is not None:
-            document[name] = value
+    if arguments.latest == "none":
+        document.pop("latest", None)
+    elif arguments.latest is not None:
+        document["latest"] = arguments.latest
     read_document(write_document(document))
     # What the last status said may have been overtaken since; asked for now, it is refused below instead.
-    candidate = document.get("candidate")
-    if candidate is not None and arguments.candidate is None and (
-            candidate in taken_back(document) or release.version_key(candidate) <= release.version_key(latest)
-            or spent(listing, candidate)):
-        del document["candidate"]
-        print(f"{candidate} is no candidate any more: everybody was offered it, or {latest}, or it was taken back.")
     if document.get("latest", latest) != latest and arguments.latest is None:
         print(f"GitHub now offers {latest} to everybody, not {document.pop('latest')}, so the note of it is dropped.")
     if arguments.status_key:
@@ -1070,7 +1015,6 @@ def main() -> int:
     make_parser.add_argument("--target", dest="targets", action=OfWithdrawn, choices=PLATFORMS)
     make_parser.add_argument("--go-back", action=OfWithdrawn, nargs=0)
     make_parser.add_argument("--restore", metavar="VERSION", action="append", default=[])
-    make_parser.add_argument("--candidate", metavar="VERSION|none")
     make_parser.add_argument("--latest", metavar="VERSION|none")
     make_parser.add_argument("--new-turn", action="store_true")
     make_parser.add_argument("--keep", metavar="VERSION|all", action="append", default=[])

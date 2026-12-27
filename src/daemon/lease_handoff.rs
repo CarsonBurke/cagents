@@ -60,7 +60,8 @@ pub(crate) fn decode_owner(bytes: &[u8]) -> io::Result<(HostSessionProof, u32)> 
         proof: HostSessionProof,
         pid: u32,
     }
-    let owner: Owner = serde_json::from_slice(bytes)?;
+    let owner: Owner = parse_lock_metadata(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     Ok((owner.proof, owner.pid))
 }
 
@@ -280,6 +281,24 @@ pub(super) fn validate_inherited(lock: &File, paths: &RuntimePaths) -> Result<()
     validate_inode(lock, paths)?;
     crate::flock::verify_inherited_exclusive(lock)?;
     validate_inode(lock, paths)
+}
+
+/// Verify that a supervisor-handed daemon lease descriptor holds the exclusive
+/// lock on `paths.lock` and records a prior live daemon session.
+#[cfg(all(target_os = "macos", feature = "host"))]
+pub fn validate_supervised_lease(lock: &File, paths: &RuntimePaths) -> Result<(), PlatformError> {
+    validate_inherited(lock, paths)?;
+    let (proof, pid) = recorded_owner(lock).map_err(|error| {
+        io::Error::other(format!(
+            "supervised daemon lease carries no prior owner record: {error}"
+        ))
+    })?;
+    if pid <= 1 || !proof.is_complete() {
+        return Err(
+            io::Error::other("supervised daemon lease carries an incomplete owner record").into(),
+        );
+    }
+    Ok(())
 }
 
 fn read_inherited() -> io::Result<Option<File>> {

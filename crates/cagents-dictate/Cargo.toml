@@ -1,6 +1,6 @@
 [package]
 name = "cagents-dictate"
-version = "0.2.20"
+version = "0.2.23"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"
@@ -37,7 +37,11 @@ required-features = ["engine"]
 test = false
 bench = false
 
+[build-dependencies]
+cagents-build-meta = { path = "../cagents-build-meta" }
+
 [dependencies]
+cagents-build-meta = { path = "../cagents-build-meta" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 clap = { workspace = true, features = ["derive"], optional = true }

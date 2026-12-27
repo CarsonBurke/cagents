@@ -283,3 +283,116 @@ fn an_account_left_is_forgotten_once_it_is_back() {
     assert_eq!(left(&registry, other, HOUR), BTreeSet::new());
     assert_eq!(left(&registry, lineage, 2 * HOUR), BTreeSet::new());
 }
+
+/// `asking_actor` and `asking_revision` round-trip through SQLite while
+/// `WaitPhase::Asking`, stay valid across new-daemon metadata edits, fail
+/// closed if an older daemon edits the row (bumping `revision` while preserving
+/// unknown fields via `over_stored`), are removed from stored JSON when
+/// cleared, and decode as `None` on legacy rows.
+#[test]
+fn a_wait_keeps_and_clears_asking_actor_across_updates() {
+    let (mut registry, _directory) = registry();
+    let actor = uuid::Uuid::new_v4();
+    let mut wait = registry.follow_limit_stop(stopped(HOUR)).unwrap();
+    let lineage = wait.lineage;
+
+    let raw_record = |registry: &Registry| -> String {
+        registry
+            .db
+            .query_row(
+                "SELECT record FROM chat_limit_waits WHERE lineage = ?1",
+                [lineage.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    wait.begin_asking(Some(actor));
+    assert!(registry.change_limit_wait(&mut wait).unwrap());
+
+    let mut saved = registry.limit_wait(lineage).unwrap().unwrap();
+    assert_eq!(saved.phase, WaitPhase::Asking);
+    assert_eq!(saved.asking_actor, Some(actor));
+    assert_eq!(saved.asking_revision, Some(saved.revision));
+    assert_eq!(saved.current_asking_actor(), Some(actor));
+    let raw = raw_record(&registry);
+    assert!(raw.contains("asking_actor"));
+    assert!(raw.contains("asking_revision"));
+
+    // Metadata-only updates made by this daemon preserve the valid
+    // `asking_actor` by advancing `asking_revision` alongside `revision`.
+    saved.kept.model = Some("sonnet".into());
+    assert!(registry.change_limit_wait(&mut saved).unwrap());
+    let updated = registry.limit_wait(lineage).unwrap().unwrap();
+    assert_eq!(updated.current_asking_actor(), Some(actor));
+    assert_eq!(updated.asking_revision, Some(updated.revision));
+
+    // A row saved by an older daemon without `asking_actor`/`asking_revision`
+    // decodes as `None`.
+    let mut earlier = serde_json::to_value(&updated).unwrap();
+    assert!(
+        earlier
+            .as_object_mut()
+            .unwrap()
+            .remove("asking_actor")
+            .is_some()
+    );
+    assert!(
+        earlier
+            .as_object_mut()
+            .unwrap()
+            .remove("asking_revision")
+            .is_some()
+    );
+    let earlier: LimitWait = serde_json::from_value(earlier).unwrap();
+    assert_eq!(earlier.asking_actor, None);
+    assert_eq!(earlier.asking_revision, None);
+    assert_eq!(earlier.current_asking_actor(), None);
+
+    // Simulate a `new -> old -> new` downgrade edit: an older daemon edits the
+    // row (bumping SQLite `revision` while `over_stored` preserves the unknown
+    // `asking_actor` and `asking_revision` keys verbatim). On upgrade back to
+    // the new daemon, `asking_revision != Some(revision)` fails closed and a
+    // subsequent save scrubs the stale keys.
+    registry
+        .db
+        .execute(
+            "UPDATE chat_limit_waits SET revision = revision + 1 WHERE lineage = ?1",
+            [lineage.to_string()],
+        )
+        .unwrap();
+    let mut downgraded = registry.limit_wait(lineage).unwrap().unwrap();
+    assert_eq!(downgraded.asking_actor, Some(actor));
+    assert_ne!(downgraded.asking_revision, Some(downgraded.revision));
+    assert_eq!(
+        downgraded.current_asking_actor(),
+        None,
+        "revision mismatch after an older daemon edit must fail closed"
+    );
+    assert!(registry.change_limit_wait(&mut downgraded).unwrap());
+    let scrubbed = registry.limit_wait(lineage).unwrap().unwrap();
+    assert_eq!(scrubbed.asking_actor, None);
+    assert_eq!(scrubbed.asking_revision, None);
+    let raw = raw_record(&registry);
+    assert!(!raw.contains("asking_actor"));
+    assert!(!raw.contains("asking_revision"));
+
+    // Clearing `asking_actor` via `change_limit_wait` (`over_stored`) removes
+    // both keys from stored JSON.
+    let mut wait = scrubbed;
+    wait.begin_asking(Some(actor));
+    assert!(registry.change_limit_wait(&mut wait).unwrap());
+    assert!(raw_record(&registry).contains("asking_actor"));
+    wait.phase = WaitPhase::Waiting;
+    wait.clear_asking();
+    assert!(registry.change_limit_wait(&mut wait).unwrap());
+    let cleared = registry.limit_wait(lineage).unwrap().unwrap();
+    assert_eq!(cleared.phase, WaitPhase::Waiting);
+    assert_eq!(cleared.asking_actor, None);
+    assert_eq!(cleared.asking_revision, None);
+    let raw = raw_record(&registry);
+    assert!(
+        !raw.contains("asking_actor") && !raw.contains("asking_revision"),
+        "clearing asking metadata must remove both keys from stored JSON"
+    );
+}

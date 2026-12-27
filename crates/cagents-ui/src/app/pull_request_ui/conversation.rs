@@ -574,19 +574,6 @@ impl State {
             .find(|worktree| worktree.pull_request == Some(row.number))
     }
 
-    /// The pull request whose row shows the edited worktree that is on
-    /// `branch` at a path `at` accepts.
-    pub(super) fn pull_request_on(&self, branch: &str, at: impl Fn(&Path) -> bool) -> Option<u64> {
-        self.rows()
-            .iter()
-            .find(|row| {
-                self.worktree_of(row).is_some_and(|worktree| {
-                    worktree.branch.as_deref() == Some(branch) && at(&worktree.path)
-                })
-            })
-            .map(|row| row.number)
-    }
-
     /// The edited worktrees no listed row shows: those whose branch heads
     /// no pull request the conversation worked on.
     pub(super) fn worktrees_alone(&self) -> impl Iterator<Item = &ConversationWorktree> + '_ {
@@ -737,7 +724,7 @@ fn run_work_item(
                 match state {
                     Some(state) => state.label().to_owned(),
                     None if last_state.is_some() => holds.lapsed_words(last_state),
-                    None => "Not read from GitHub yet".to_owned(),
+                    None => "State not known yet".to_owned(),
                 },
             ];
             // Checks that no recent read confirms are not passed off as
@@ -773,7 +760,7 @@ fn run_work_item(
                 || {
                     match worktree.changed_paths {
                         Some(_) => "Nothing uncommitted there now",
-                        None => "Changes not read yet",
+                        None => "Changes not known yet",
                     }
                     .to_owned()
                 },
@@ -1204,16 +1191,14 @@ fn note<'a>(list: &ConversationPullRequests) -> Option<Element<'a, Action>> {
     })
 }
 
-/// What the list says about how much of the conversation it was read from,
-/// when not all of it.
+/// Why the list may lack what the conversation did, when it couldn't be read.
+/// How much of a long one was looked through is nothing a person acts on.
 fn coverage_note(coverage: &TranscriptCoverage) -> Option<String> {
     match coverage {
-        TranscriptCoverage::Partial | TranscriptCoverage::Empty { partial: true } => {
-            Some("Read from the latest part of this long chat.".to_owned())
-        }
         TranscriptCoverage::Unavailable { reason } => Some(reason.clone()),
         TranscriptCoverage::Complete
-        | TranscriptCoverage::Empty { partial: false }
+        | TranscriptCoverage::Partial
+        | TranscriptCoverage::Empty { .. }
         | TranscriptCoverage::Pending
         | TranscriptCoverage::Unsupported => None,
     }
@@ -1955,9 +1940,9 @@ fn menu_entries(
         let above = entries.len();
         if openable {
             entries.push(item(
-                "Show changes",
-                Icon::Changes,
-                Action::ShowChanges {
+                "View changes",
+                Icon::Diff,
+                Action::OpenChanges {
                     card,
                     path: path.to_path_buf(),
                 },

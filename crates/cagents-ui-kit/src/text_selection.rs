@@ -34,8 +34,8 @@ pub mod links;
 mod structure;
 
 use links::{LinkStop, StopFocus};
-#[cfg(test)]
-pub(crate) use structure::copied_whole;
+#[cfg(any(test, feature = "test-support"))]
+pub use structure::copied_whole;
 
 /// The shaped text a selection is hit-tested and painted against.
 pub type Paragraph = <Renderer as iced::advanced::text::Renderer>::Paragraph;
@@ -801,6 +801,9 @@ fn text<Content>(
 /// copies the selection, a line between blocks, or as it reads where they
 /// are Markdown drawn with [`markdown_blocks`]. A press elsewhere clears it.
 /// Links still open on a click, or by key from Tab.
+///
+/// Around the scrollable that holds all of its text, a drag past the top or
+/// bottom scrolls it on. From inside one it can't.
 pub fn scope<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     Element::new(Scope {
         content: content.into(),
@@ -875,6 +878,9 @@ struct ScopeState {
     initial: Option<(Endpoint, Endpoint)>,
     unit: Unit,
     dragging: bool,
+    /// Where a drag was last seen, for frames that come without a pointer.
+    pointer: Option<Point>,
+    edge: document::EdgeScroll,
     /// Whether the last press landed in this scope, which makes Ctrl+A and
     /// Ctrl+C its own.
     focused: bool,
@@ -892,6 +898,8 @@ impl Default for ScopeState {
             initial: None,
             unit: Unit::default(),
             dragging: false,
+            pointer: None,
+            edge: document::EdgeScroll::default(),
             focused: false,
             click: None,
             modifiers: keyboard::Modifiers::empty(),
@@ -988,6 +996,14 @@ impl<'a, Message: 'a> Scope<'a, Message> {
             .map(|(_, hit)| hit)
             .or(locate.below)
             .or(locate.last)
+    }
+
+    /// Extends a drag's selection to the text under `point`.
+    fn follow(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, point: Point) {
+        let unit = tree.state.downcast_ref::<ScopeState>().unit;
+        if let Some(hit) = self.locate(tree, layout, renderer, point, unit) {
+            tree.state.downcast_mut::<ScopeState>().extend(&hit);
+        }
     }
 
     /// How many blocks the scope holds, and whether any was edited since
@@ -1176,6 +1192,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Scope<'a, Message> {
             shell,
             viewport,
         );
+        let visible = layout.bounds().intersection(viewport).unwrap_or_default();
         let state = tree.state.downcast_mut::<ScopeState>();
         let before = state.range();
         match event {
@@ -1225,6 +1242,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Scope<'a, Message> {
                         Some(hit) => {
                             state.unit = unit;
                             state.dragging = true;
+                            state.pointer = Some(point);
                             if extend {
                                 state.initial = None;
                                 state.extend(&hit);
@@ -1254,11 +1272,12 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Scope<'a, Message> {
                 }
                 // Past the edge of a scrolled preview the pointer still
                 // selects up to where it is.
-                if let Some(point) = cursor.land().position() {
-                    let unit = state.unit;
-                    if let Some(hit) = self.locate(tree, layout, renderer, point, unit) {
-                        tree.state.downcast_mut::<ScopeState>().extend(&hit);
+                state.pointer = cursor.land().position();
+                if let Some(point) = state.pointer {
+                    if state.dragging && document::edge_delta(point, visible) != 0.0 {
+                        shell.request_redraw();
                     }
+                    self.follow(tree, layout, renderer, point);
                 }
                 let state = tree.state.downcast_mut::<ScopeState>();
                 if !state.dragging
@@ -1269,6 +1288,29 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Scope<'a, Message> {
                         clipboard.write(clipboard::Kind::Primary, text);
                     }
                 }
+            }
+            // The wheel, or a drag past the edge, moves the text under a
+            // pointer that stays where it is.
+            Event::Window(iced::window::Event::RedrawRequested(now)) if state.dragging => {
+                let Some(point) = cursor.land().position().or(state.pointer) else {
+                    return;
+                };
+                if let Some(by) = state.edge.step(*now, Some(point), visible) {
+                    // The scrollable that holds all of the text, never one
+                    // in it, such as a fence's.
+                    let whole = layout.bounds().size();
+                    let own = |shown: Rectangle| {
+                        Vector::new(0.0, if shown.size() == whole { by } else { 0.0 })
+                    };
+                    let content = &mut tree.children[0];
+                    // At the end there is nothing to go on for.
+                    if by == 0.0
+                        || document::scroll(&mut self.content, content, layout, renderer, own)
+                    {
+                        shell.request_redraw();
+                    }
+                }
+                self.follow(tree, layout, renderer, point);
             }
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
@@ -2000,6 +2042,65 @@ pub mod markdown_blocks {
     ) -> Element<'a, Message> {
         structure::table_cell(column, contents)
     }
+}
+
+/// How far a modified Backspace or Delete reaches: the platform's chord
+/// for the adjacent word, or on macOS also Command for the rest of the line.
+///
+/// Ctrl deletes a word on Linux and Option does on macOS, as each system's
+/// own text fields do; iced's editor treats any modified Backspace as a
+/// single character.
+pub(crate) fn deletion_motion_for(
+    modifiers: keyboard::Modifiers,
+    key: &keyboard::Key,
+    macos: bool,
+) -> Option<cosmic::iced::widget::text_editor::Motion> {
+    use cosmic::iced::widget::text_editor::Motion;
+    use keyboard::{Modifiers, key::Named};
+    let forward = match key.as_ref() {
+        keyboard::Key::Named(Named::Backspace) => false,
+        keyboard::Key::Named(Named::Delete) => true,
+        _ => return None,
+    };
+    let held = modifiers.difference(Modifiers::CAPS_LOCK);
+    let (backward, ahead) = if macos {
+        if held == Modifiers::ALT {
+            (Motion::WordLeft, Motion::WordRight)
+        } else if held == Modifiers::LOGO {
+            (Motion::Home, Motion::End)
+        } else {
+            return None;
+        }
+    } else if held == Modifiers::CTRL {
+        (Motion::WordLeft, Motion::WordRight)
+    } else {
+        return None;
+    };
+    Some(if forward { ahead } else { backward })
+}
+
+/// What Backspace or Delete does with the platform's word or line modifier in
+/// a focused text editor, whose text is `selected` or not; `None` for any
+/// other press.
+pub fn deletion_for<Message>(
+    press: &cosmic::iced::widget::text_editor::KeyPress,
+    selected: bool,
+    macos: bool,
+) -> Option<cosmic::iced::widget::text_editor::Binding<Message>> {
+    use cosmic::iced::widget::text_editor::{Binding, Status};
+    if !matches!(press.status, Status::Focused { .. }) {
+        return None;
+    }
+    let motion = deletion_motion_for(press.modifiers, &press.key, macos)?;
+    let delete = match press.key {
+        keyboard::Key::Named(keyboard::key::Named::Delete) => Binding::Delete,
+        _ => Binding::Backspace,
+    };
+    Some(if selected {
+        delete
+    } else {
+        Binding::Sequence(vec![Binding::Select(motion), delete])
+    })
 }
 
 #[cfg(test)]

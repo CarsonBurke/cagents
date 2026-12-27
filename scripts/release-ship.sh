@@ -1,0 +1,723 @@
+# `release ship`, sourced by scripts/release and made of the steps of its other
+# commands: from a commit main has built and tested to a nightly, which those who
+# get nightlies are offered. Offering that to everybody is left to a person who has
+# used it. Where a release stands is read from GitHub each time, so a ship that was
+# interrupted goes on from there, on any computer.
+
+CANARY_WORKFLOW=release-canary.yml
+SHIP_POLL_SECONDS=${CAGENTS_RELEASE_POLL_SECONDS:-15}
+# How often in a row GitHub may show no run, or not answer, before ship gives up.
+SHIP_POLL_LIMIT=12
+STEP_STARTED=0
+# The release that never moves and holds no version of cagents, only this file:
+# it names the version offered to those who get nightlies. It is no more signed
+# than GitHub's own latest release is; the version it names is.
+NIGHTLY_RELEASE=nightly
+NIGHTLY_FILE=cagents-nightly.json
+# What a new one is called until all of it is there; only then does it take the
+# place of the old one, so nothing ever forgets which nightly was withheld.
+NIGHTLY_UPLOADING=cagents-nightly.uploading.json
+
+duration() {
+    if (($1 < 60)); then printf '%d s' "$1"; else printf '%d min %02d s' $(($1 / 60)) $(($1 % 60)); fi
+}
+
+# Says that a step is done, and how long it took.
+step() {
+    printf '%s (%s)\n' "$1" "$(duration $((SECONDS - STEP_STARTED)))"
+    STEP_STARTED=$SECONDS
+}
+
+# One ship at a time on a computer, run with main's release tooling: from a
+# checkout whose own differs, it goes on in a worktree of main it keeps for this.
+prepare_ship() {
+    local changed main repository worktree
+    if [[ -z ${CAGENTS_SHIP_RELAUNCHED:-} ]]; then
+        mkdir -p -- "$BUNDLES"
+        # The lock stays with the process through the exec below.
+        exec 8>"$BUNDLES/.ship.lock"
+        flock -n 8 || fail 'another release ship is running on this computer'
+        main=$(main_on_origin) || exit 1
+        changed=$(tooling_changes "$main") || exit 1
+        if [[ -n $changed ]]; then
+            repository=$(main_worktree)
+            worktree=$repository/.worktrees/ship
+            printf 'Going on with the release tooling of main, in %s.\n' "$worktree"
+            if [[ -e $worktree ]]; then
+                git -C "$worktree" checkout --quiet --detach "$main"
+            else
+                repository_git worktree add --quiet --detach "$worktree" "$main"
+            fi || fail "cannot check out main in $worktree"
+            CAGENTS_SHIP_RELAUNCHED=1 exec "$worktree/scripts/release" "${ARGUMENTS[@]}"
+        fi
+    fi
+    require_current_tooling
+}
+
+# Why the newest candidates that main got after CHOSEN, or at all when that is
+# empty, are not taken. Those of a tagged version count only by name.
+print_passed_over() {
+    local rows=$1 verdicts=$2 chosen=$3 sha state reason shown=0
+    while IFS=$'\t' read -r sha state reason; do
+        [[ $sha =~ ^[0-9a-f]{40}$ ]] || continue
+        repository_git merge-base --is-ancestor "$sha" "$MAIN" 2>/dev/null || continue
+        if [[ -n $chosen ]] && repository_git merge-base --is-ancestor "$sha" "$chosen"; then continue; fi
+        case $state in
+            unchecked) ;;
+            false) reason='it has no Apple Silicon bundle yet' ;;
+            *)
+                case $(jq -r --arg sha "$sha" '.verdicts[$sha]' <<< "$verdicts") in
+                    true)
+                        [[ -n $COMMIT ]] || continue
+                        reason="its version, $(version_at "$sha"), is tagged already"
+                        ;;
+                    false) reason='its tests failed' ;;
+                    *) reason='its tests have not finished' ;;
+                esac
+                ;;
+        esac
+        printf 'Not taken: %s, as %s.\n' "$(repository_git log -1 --format='%h %s' "$sha")" "$reason"
+        (((shown += 1) < 5)) || break
+    done <<< "$rows"
+}
+
+# The commits whose files GitHub is building, or about to.
+print_being_built() {
+    local runs title url
+    runs=$(gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --branch main --event workflow_dispatch --limit 20 \
+        --json status,displayTitle,url | jq -r '.[] | select(.status != "completed") | "\(.displayTitle)\t\(.url)"') || return 0
+    while IFS=$'\t' read -r title url; do
+        [[ $title =~ ^Qualify\ ([0-9a-f]{40})$ ]] || continue
+        printf 'Being built: %s (%s)\n' \
+            "$(repository_git log -1 --format='%h %s' "${BASH_REMATCH[1]}" 2>/dev/null || echo "${BASH_REMATCH[1]}")" "$url"
+    done <<< "$runs"
+}
+
+# Sets SHIP_SHA to the commit to release: COMMIT, or the newest of main whose
+# tests passed and whose files for Linux, Apple Silicon and updates are complete.
+choose_shipped() {
+    local rows verdicts released selected behind declared only=
+    local -a complete=()
+    [[ -z $COMMIT ]] || only=$(commit_on_main "$COMMIT") || exit 1
+    rows=$(CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
+        "$ROOT_DIR/scripts/release-actions" qualified-commits ${only:+"$only"}) \
+        || fail 'cannot read what GitHub Actions has built of main'
+    mapfile -t complete < <(awk -F '\t' '$2 == "true" {print $1}' <<< "$rows")
+    verdicts='{"verdicts": {}}'
+    ((${#complete[@]} == 0)) || verdicts=$(tested_commits "${complete[@]}") || fail 'cannot read which commits passed their tests'
+    released=$(sed -n 's#.*refs/tags/v##p' <<< "$RELEASE_TAGS" | jq -R . | jq -sc .)
+    if ! selected=$(newest_qualified_actions "$(printf '%s\ttrue\n' "${complete[@]}")" "$verdicts" "$released"); then
+        print_passed_over "$rows" "$verdicts" ''
+        print_being_built
+        [[ -n $only ]] || fail "no commit of main can be released yet: each needs passing tests and a finished qualification run (https://github.com/$GITHUB_REPOSITORY/actions/workflows/release.yml). Run ship again once one has both"
+        [[ -n $rows ]] || fail "GitHub has built no bundles of $only; start that: gh workflow run release.yml -R $GITHUB_REPOSITORY --ref main -f commit=$only -f verify_macos=true"
+        fail "$only cannot be released yet"
+    fi
+    read -r SHIP_SHA behind _ <<< "$selected"
+    declared=$VERSION
+    VERSION=$(version_at "$SHIP_SHA") || exit 1
+    TAG=v$VERSION
+    # Main's own version is where a ship that was interrupted looks.
+    if [[ $VERSION != "$declared" ]]; then
+        print_being_built
+        fail "$SHIP_SHA is the newest commit that can be released, and still declares $VERSION, but main declares $declared: run ship again once a commit with that version is complete"
+    fi
+    printf '%s would be %s\n' "$TAG" "$(repository_git log -1 --format='%H (%s)' "$SHIP_SHA")"
+    if ((behind > 0)); then
+        printf 'It is %s commit(s) behind main and leaves out:\n' "$behind"
+        repository_git log --oneline --first-parent -20 "$SHIP_SHA..$MAIN" | sed 's/^/  /'
+        ((behind <= 20)) || printf '  and %s older\n' $((behind - 20))
+    fi
+    [[ -n $only ]] || print_passed_over "$rows" "$verdicts" "$SHIP_SHA"
+}
+
+# What people will read about SHA before they update, without Markdown's escapes.
+print_shipped_notes() {
+    local notes summary changes
+    choose_notes_since
+    notes=$(cut_notes "$1") || exit 1
+    [[ $NOTES_SINCE == none ]] || printf '\nIts notes start after %s, the newest release that everybody is offered.\n' "$NOTES_SINCE"
+    if grep -qx '## Every change' <<< "$notes"; then
+        summary=$(sed -e '/^## Every change$/,$d' -e 's/\\\([[:punct:]]\)/\1/g' -e 's/^./  &/' <<< "$notes")
+        changes=$(sed '1,/^## Every change$/d' <<< "$notes" | grep -c '^- ' || :)
+        printf '\nIts notes, over the list of its %s changes:\n\n%s\n\n' "$changes" "$summary"
+        [[ $summary == *"#$TAG)"* ]] \
+            || printf 'website/releases.json has no summary of %s itself at that commit.\n\n' "$TAG"
+    else
+        printf '\nwebsite/releases.json has no summary of %s at that commit, so people see only the list of its %s changes.\n\n' \
+            "$TAG" "$(grep -c '^- ' <<< "$notes" || :)"
+    fi
+}
+
+# Best-effort cancels queued or running qualification runs on main whose commit
+# still declares VERSION, now that TAG owns VERSION. Never touches runs whose
+# commit declares another version or cannot be read locally.
+cancel_tagged_qualifications() {
+    local runs_json id title head_sha sha run_version
+    runs_json=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs" \
+        -f branch=main -f event=workflow_dispatch -F per_page=20 2>/dev/null) || return 0
+    while IFS=$'\t' read -r id title head_sha; do
+        [[ $id =~ ^[0-9]+$ ]] || continue
+        sha=''
+        if [[ $title =~ ^Qualify\ ([0-9a-f]{40})$ ]]; then
+            sha=${BASH_REMATCH[1]}
+        elif [[ $title == Release && $head_sha =~ ^[0-9a-f]{40}$ ]]; then
+            sha=$head_sha
+        fi
+        [[ -n $sha ]] || continue
+        run_version=$(version_at "$sha" 2>/dev/null) || run_version=''
+        if [[ -n $run_version && $run_version == "$VERSION" ]]; then
+            gh run cancel "$id" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || :
+        fi
+    done < <(jq -r '
+        (.workflow_runs // [])[]
+        | select(.status != "completed")
+        | [(.id | tostring), (.display_title // ""), (.head_sha // "")] | @tsv
+    ' <<< "$runs_json" 2>/dev/null || :)
+}
+
+# Tags the chosen commit and pushes the tag, which starts the workflow that
+# signs its files.
+start_shipped() {
+    local answer sha=$1
+    if [[ $YES == false ]]; then
+        printf 'Its tag cannot be moved. It becomes a nightly, and once two fresh machines updated to it, those who get nightlies are offered it.\n'
+        read -r -p "Type $VERSION to release it: " answer || :
+        [[ $answer == "$VERSION" ]] || fail 'nothing released'
+    fi
+    STEP_STARTED=$SECONDS
+    tag_commit "$sha"
+    require_admission "$sha"
+    record_fw16_tests "$sha"
+    repository_git push --quiet origin "refs/tags/$TAG" || fail "cannot push $TAG to origin"
+    cancel_tagged_qualifications
+    step "Tagged $TAG"
+}
+
+# The newest run of WORKFLOW on BRANCH that EVENT started, named TITLE if that is
+# given, as "ID ATTEMPT STATUS URL"; nothing without one.
+newest_run() {
+    gh run list -R "$GITHUB_REPOSITORY" --workflow "$1" --branch "$2" --event "$3" --limit 50 \
+        --json databaseId,attempt,status,url,displayTitle \
+        | jq -r --arg title "$4" 'map(select($title == "" or .displayTitle == $title))
+            | select(length > 0) | max_by(.databaseId) | "\(.databaseId) \(.attempt) \(.status) \(.url)"'
+}
+
+# Waits until that run has ended, and sets RUN_ID, RUN_ATTEMPT and RUN_URL. Fails
+# if GitHub starts none, or none but AFTER, an "ID ATTEMPT" that ended before.
+await_run() {
+    local workflow=$1 branch=$2 event=$3 title=$4 after=$5 row status shown='' missing=0 failures=0
+    while :; do
+        if row=$(newest_run "$workflow" "$branch" "$event" "$title"); then
+            failures=0
+            read -r RUN_ID RUN_ATTEMPT status RUN_URL <<< "$row"
+            if [[ -n $row && "$RUN_ID $RUN_ATTEMPT" != "$after" ]]; then
+                [[ $status != completed ]] || return 0
+                [[ -n $shown ]] || printf '  %s\n' "$RUN_URL"
+                shown=true
+            elif (((missing += 1) >= SHIP_POLL_LIMIT)); then
+                return 1
+            fi
+        elif (((failures += 1) >= SHIP_POLL_LIMIT)); then
+            fail "cannot read the runs of $workflow on GitHub; run ship again to go on"
+        fi
+        sleep "$SHIP_POLL_SECONDS"
+    done
+}
+
+# Sets DRAFT_REASON to why the draft is not ready, if it is not, asking again
+# while GitHub does not answer.
+read_draft() {
+    local failures=0
+    while DRAFT_REASON=$(draft_not_ready); [[ $DRAFT_REASON == 'cannot read '* ]]; do
+        (((failures += 1) < SHIP_POLL_LIMIT)) || fail "$DRAFT_REASON; run ship again to go on"
+        sleep "$SHIP_POLL_SECONDS"
+    done
+}
+
+# Waits for the workflow's signed draft, whose failed jobs it runs again once,
+# and publishes it as a nightly, which nobody is offered until its canaries passed.
+ship_draft() {
+    local digest
+    local -a run=(release.yml "$TAG" push '')
+    await_run "${run[@]}" '' \
+        || fail "GitHub has started no release workflow run for $TAG: https://github.com/$GITHUB_REPOSITORY/actions/workflows/release.yml"
+    read_draft
+    if [[ -n $DRAFT_REASON ]]; then
+        gh run rerun "$RUN_ID" --failed -R "$GITHUB_REPOSITORY" >/dev/null || fail "$DRAFT_REASON"
+        printf 'Running the failed jobs of the release workflow again.\n'
+        await_run "${run[@]}" "$RUN_ID $RUN_ATTEMPT" || fail "$DRAFT_REASON"
+        read_draft
+        [[ -z $DRAFT_REASON ]] || fail "$DRAFT_REASON. If the fault is in $TAG itself, give it up, and ship releases the next version: scripts/release abandon $VERSION --reason TEXT"
+    fi
+    step "Signed $TAG and left it as a draft"
+    digest=$(published_metadata) || exit 1
+    summaries_arguments
+    "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --promote "$digest" --summaries "$SUMMARIES_FILE" >/dev/null \
+        || fail "$TAG is not published; once the cause is fixed, run ship again"
+    step "Published $TAG as a nightly, which nobody is offered yet"
+}
+
+# What FILE says the canaries of the metadata DIGEST showed: passed, failed, or
+# unfinished, which says nothing about the release. So does a file about another
+# build of the version, or about none, as from before it was published, and one
+# about updates from another version than CANARY_FROM.
+canary_outcome() {
+    [[ -f $1 ]] || { echo unfinished; return 0; }
+    jq -rs --arg version "$VERSION" --arg digest "$2" --arg from "$CANARY_FROM" '
+        if length != 1 or (.[0] | (type != "object") or .version != $version or .metadata_sha256 != $digest) then "unfinished"
+        else (try [.[0].canaries[] | {platform, from_version, to_this, from_this}] catch []) as $canaries
+            | if any($canaries[]; .from_version == $from and (.to_this == "failed" or .from_this == "failed")) then "failed"
+            elif ([$canaries[].platform] | sort) == ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
+                and all($canaries[]; .from_version == $from and .to_this == "passed" and (.from_this | IN("passed", "not run"))) then "passed"
+            else "unfinished" end
+        end' "$1" 2>/dev/null || echo unfinished
+}
+
+# Fetches what the canaries' run RUN_ID wrote down to CANARIES, asking again while
+# GitHub does not answer: a failure in it must not pass for none. A run that
+# wrote nothing leaves no file.
+fetch_canaries() {
+    local error failures=0
+    while :; do
+        rm -rf -- "${CANARIES%/*}"
+        error=$(gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n canaries -D "${CANARIES%/*}" 2>&1 >/dev/null) && return 0
+        case $error in *'no valid artifacts found'*|*'no artifact matches'*) return 0 ;; esac
+        (((failures += 1) < SHIP_POLL_LIMIT)) \
+            || fail "cannot read what the canaries of $TAG showed (${error##*$'\n'}): $RUN_URL. Run $AGAIN again to go on"
+        sleep "$SHIP_POLL_SECONDS"
+    done
+}
+
+# The tag of the newest release before VERSION that everybody was offered and that
+# was not taken back; nothing without one. After one was taken back, GitHub's
+# latest can be an older one. Fails when GitHub cannot be read.
+newest_offered() {
+    gh api --hostname github.com --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -rs --arg version "$VERSION" '
+        def key: ltrimstr("v") | split(".") | map(tonumber);
+        if length == 0 then error("no answer") else . end
+        | [.[][] | select(.draft == false and .prerelease != true and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
+            | .tag_name | select(key < ($version | key))]
+        | max_by(key) // empty'
+}
+
+# The version the canaries update from, as scripts/release-canary and
+# scripts/publish-release choose it.
+canary_source() {
+    local from
+    from=$(newest_offered) && [[ -n $from ]] \
+        || fail "cannot tell from GitHub which release the canaries of $TAG update from"
+    printf '%s\n' "${from#v}"
+}
+
+canary_workflow_on_main() {
+    repository_git cat-file -e "$MAIN:.github/workflows/$CANARY_WORKFLOW" 2>/dev/null
+}
+
+start_canaries() {
+    gh workflow run "$CANARY_WORKFLOW" -R "$GITHUB_REPOSITORY" --ref main -f "version=$VERSION" >/dev/null
+}
+
+# Starts the canaries of a release that is still to be signed, unless some are
+# on their way. They get their machines and set the release before to work
+# meanwhile, and update to this one once it is published. ship_canaries starts
+# those that could not be started here, or gave up waiting.
+prepare_canaries() {
+    local row status=''
+    [[ -z $CANARIES ]] && canary_workflow_on_main || return 0
+    if row=$(newest_run "$CANARY_WORKFLOW" main workflow_dispatch "Canary $VERSION"); then
+        read -r _ _ status _ <<< "$row"
+        if [[ -n $status && $status != completed ]] || start_canaries; then return 0; fi
+    fi
+    printf 'The canaries of %s start once it is published.\n' "$TAG"
+}
+
+# Merges any canary-part-* artifacts already uploaded by RUN_ID into CANARIES
+# when they give a passed or failed verdict for DIGEST. Sets PART_OUTCOME to
+# passed, failed, or unfinished and PART_STATUS to verdict, unfinished, empty,
+# or error; returns 0 only on a verdict. Only reads parts on attempt 1 so a
+# rerun never reads an earlier attempt's part. Any read or merge failure leaves
+# PART_OUTCOME=unfinished so ship falls back to merge.
+try_canary_parts() {
+    local digest=$1 artifacts_json part_info expected_parts part_key parts_dir merged file outcome
+    local -a part_files=() part_args=()
+    PART_OUTCOME=unfinished
+    PART_STATUS=empty
+    [[ $RUN_ATTEMPT == 1 ]] || return 1
+    if ! artifacts_json=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" \
+        -F per_page=100 2>/dev/null); then
+        PART_STATUS=error
+        return 1
+    fi
+    if ! part_info=$(jq -er '
+        [(.artifacts // [])[]
+            | select(.expired != true and (.name | type == "string") and (.name | startswith("canary-part-")))
+            | {id: (.id | tostring), name}]
+        | sort_by(.name, .id)
+        | if length == 0 then "0\t"
+          elif ([.[].name] | unique | length) != length then error("duplicate part artifact names")
+          else "\(length)\t\(map("\(.id):\(.name)") | join(","))" end
+    ' <<< "$artifacts_json" 2>/dev/null); then
+        PART_STATUS=error
+        return 1
+    fi
+    IFS=$'\t' read -r expected_parts part_key <<< "$part_info"
+    if [[ -z $part_key || $expected_parts == 0 ]]; then
+        PART_STATUS=empty
+        return 1
+    fi
+    if [[ $part_key == "$LAST_PART_KEY" ]]; then
+        PART_STATUS=unfinished
+        return 1
+    fi
+    parts_dir=$SHIP_DIR/$RUN_ID-$RUN_ATTEMPT/parts
+    merged=$SHIP_DIR/$RUN_ID-$RUN_ATTEMPT/merged-parts.json
+    rm -rf -- "$parts_dir" "$merged"
+    mkdir -p -- "$parts_dir"
+    if ! gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -p 'canary-part-*' -D "$parts_dir" >/dev/null 2>&1; then
+        PART_STATUS=error
+        return 1
+    fi
+    mapfile -d '' -t part_files < <(find "$parts_dir" -type f -name '*.json' -print0 | LC_ALL=C sort -z)
+    # Do not cache LAST_PART_KEY if GitHub served fewer files than listed.
+    if ((${#part_files[@]} < expected_parts)); then
+        PART_STATUS=error
+        return 1
+    fi
+    for file in "${part_files[@]}"; do
+        part_args+=(--part "$file")
+    done
+    if ! /usr/bin/python3 "$ROOT_DIR/scripts/release-canary" merge \
+        --version "$VERSION" --output "$merged" "${part_args[@]}" >/dev/null 2>&1; then
+        PART_STATUS=error
+        return 1
+    fi
+    LAST_PART_KEY=$part_key
+    outcome=$(canary_outcome "$merged" "$digest")
+    if [[ $outcome == passed || $outcome == failed ]]; then
+        mkdir -p -- "${CANARIES%/*}"
+        mv -f -- "$merged" "$CANARIES"
+        PART_OUTCOME=$outcome
+        PART_STATUS=verdict
+        return 0
+    fi
+    PART_STATUS=unfinished
+    return 1
+}
+
+# Waits for a canary verdict on DIGEST from a run newer than AFTER, setting
+# RUN_ID, RUN_ATTEMPT, RUN_URL, CANARIES and CANARY_OUTCOME. Accepts passed or
+# failed as soon as uploaded canary-part-* artifacts decide it, cancels what is
+# left of the run, and falls back to the merge job's canaries artifact if parts
+# cannot be read.
+await_canaries() {
+    local digest=$1 after=$2 row status shown='' seen_run='' missing=0 failures=0 part_failures=0
+    local LAST_PART_KEY='' PART_OUTCOME=unfinished PART_STATUS=empty
+    CANARY_OUTCOME=unfinished
+    while :; do
+        if row=$(newest_run "$CANARY_WORKFLOW" main workflow_dispatch "Canary $VERSION"); then
+            failures=0
+            read -r RUN_ID RUN_ATTEMPT status RUN_URL <<< "$row"
+            if [[ -n $row && "$RUN_ID $RUN_ATTEMPT" != "$after" ]]; then
+                missing=0
+                if [[ $seen_run != "$RUN_ID $RUN_ATTEMPT" ]]; then
+                    seen_run="$RUN_ID $RUN_ATTEMPT"
+                    shown=''
+                    LAST_PART_KEY=''
+                fi
+                CANARIES=$SHIP_DIR/$RUN_ID-$RUN_ATTEMPT/canaries.json
+                if [[ $status == completed ]]; then
+                    fetch_canaries
+                    CANARY_OUTCOME=$(canary_outcome "$CANARIES" "$digest")
+                    if [[ $CANARY_OUTCOME == unfinished && ! -f $CANARIES ]]; then
+                        part_failures=0
+                        while :; do
+                            if try_canary_parts "$digest"; then
+                                CANARY_OUTCOME=$PART_OUTCOME
+                                break
+                            fi
+                            [[ $PART_STATUS == error ]] || break
+                            (((part_failures += 1) < SHIP_POLL_LIMIT)) || break
+                            sleep "$SHIP_POLL_SECONDS"
+                        done
+                    fi
+                    return 0
+                fi
+                [[ -n $shown ]] || printf '  %s\n' "$RUN_URL"
+                shown=true
+                if try_canary_parts "$digest"; then
+                    CANARY_OUTCOME=$PART_OUTCOME
+                    gh run cancel "$RUN_ID" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || :
+                    return 0
+                fi
+            elif (((missing += 1) >= SHIP_POLL_LIMIT)); then
+                return 1
+            fi
+        elif (((failures += 1) >= SHIP_POLL_LIMIT)); then
+            fail "cannot read the runs of $CANARY_WORKFLOW on GitHub; run $AGAIN again to go on"
+        fi
+        sleep "$SHIP_POLL_SECONDS"
+    done
+}
+
+# Sets CANARIES to a file which says that a Linux computer and a Mac updated to
+# the nightly from the release everybody has. If one of them could not, ship gives the release up; one that was
+# to be offered stays a nightly, as main may have gone on from it.
+ship_canaries() {
+    local digest outcome row after='' started=false
+    local -a run=("$CANARY_WORKFLOW" main workflow_dispatch "Canary $VERSION")
+    digest=$(published_metadata) || exit 1
+    CANARY_FROM=$(canary_source) || exit 1
+    if [[ -n $CANARIES ]]; then
+        [[ -f $CANARIES ]] || fail "there is no $CANARIES"
+        outcome=$(canary_outcome "$CANARIES" "$digest")
+        [[ $outcome != failed ]] || canaries_failed "a canary could not update to it"
+        [[ $outcome == passed ]] || fail "$CANARIES does not say that both canaries updated from $CANARY_FROM to $TAG with metadata $digest; see docs/releasing.md#canaries"
+        return
+    fi
+    if ! canary_workflow_on_main; then
+        print_canary_steps
+        exit 1
+    fi
+    scratch_directory
+    row=$(newest_run "${run[@]}") || fail "cannot read the runs of $CANARY_WORKFLOW on GitHub; run $AGAIN again to go on"
+    while :; do
+        if [[ -z $row ]]; then
+            start_canaries || fail "cannot start the canaries of $TAG; run $AGAIN again to go on"
+            started=true
+        fi
+        await_canaries "$digest" "$after" || fail "GitHub has not started the canaries of $TAG; run $AGAIN again to go on"
+        case $CANARY_OUTCOME in
+            passed) step "A fresh Linux and a fresh Mac machine updated from $CANARY_FROM to $TAG"; return ;;
+            failed) canaries_failed "a canary could not update to it ($RUN_URL)" ;;
+        esac
+        # Machines that never ran or broke off say nothing about the release.
+        [[ $started == false ]] || fail "the canaries of $TAG did not finish, so it stays a nightly: $RUN_URL. Run $AGAIN again to start them anew"
+        after="$RUN_ID $RUN_ATTEMPT" row=
+    done
+}
+
+canaries_failed() {
+    [[ $COMMAND == ship ]] || fail "$TAG is not offered to everybody: $1. If the fault was not in $TAG, run its canaries anew, then this again: gh workflow run $CANARY_WORKFLOW -R $GITHUB_REPOSITORY --ref main -f version=$VERSION"
+    give_up_shipped "$1"
+}
+
+# Whether version $1 is given and not newer than $2.
+up_to() {
+    [[ -n $1 && $(printf '%s\n' "$1" "$2" | sort -V | tail -n1) == "$2" ]]
+}
+
+# Has the new file take the place of the old one, if that is still there.
+place_nightly() {
+    local assets name state url old='' new=''
+    assets=$(gh release view "$NIGHTLY_RELEASE" -R "$GITHUB_REPOSITORY" --json assets \
+        --jq '.assets[] | "\(.name) \(.state) \(.apiUrl)"') || return 1
+    while read -r name state url; do
+        case $name in
+            "$NIGHTLY_FILE") old=${url##*/} ;;
+            "$NIGHTLY_UPLOADING") [[ $state != uploaded ]] || new=${url##*/} ;;
+        esac
+    done <<< "$assets"
+    [[ -n $new ]] || { echo "GitHub does not list $NIGHTLY_UPLOADING as uploaded" >&2; return 1; }
+    [[ -z $old ]] || gh api --hostname github.com --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$old" >/dev/null \
+        || return 1
+    gh api --hostname github.com --method PATCH "repos/$GITHUB_REPOSITORY/releases/assets/$new" -f "name=$NIGHTLY_FILE" >/dev/null
+}
+
+# Sets NAMED to the version offered to those who get nightlies, and WITHHELD to the
+# last one they are not to be offered, each empty without one. Finishes a replacement
+# of the file that was cut off once the old one was gone. NIGHTLY_EXISTS says whether
+# the release is there at all.
+read_nightly() {
+    local file error named
+    NAMED='' WITHHELD='' NIGHTLY_EXISTS=true
+    scratch_directory
+    error=$SHIP_DIR/nightly-error
+    # A file whose upload broke off is listed too, but can't be downloaded.
+    if ! file=$(gh release view "$NIGHTLY_RELEASE" -R "$GITHUB_REPOSITORY" --json assets \
+            --jq "[.assets[] | select(.state == \"uploaded\").name] as \$uploaded
+                | \"$NIGHTLY_FILE\", \"$NIGHTLY_UPLOADING\" | select(IN(\$uploaded[]))" 2>"$error"); then
+        if grep -qi 'not found' "$error"; then NIGHTLY_EXISTS=false; return 0; fi
+    elif file=${file%%$'\n'*}; [[ -z $file ]]; then
+        return 0
+    elif named=$(gh release download "$NIGHTLY_RELEASE" -R "$GITHUB_REPOSITORY" -p "$file" -O - 2>"$error") \
+            && { [[ $file == "$NIGHTLY_FILE" ]] || place_nightly 2>"$error"; }; then
+        named=$(jq -r --arg pattern "$VERSION_PATTERN" '[.version, .withheld]
+            | map(if type == "string" and test($pattern) then . else "none" end) | join(" ")' <<< "$named" 2>/dev/null) || named='none none'
+        read -r NAMED WITHHELD <<< "$named"
+        NAMED=${NAMED#none} WITHHELD=${WITHHELD#none}
+        return 0
+    fi
+    printf '%s: cannot read which nightly is offered: %s\n' "$PROGRAM" "$(head -n1 "$error")" >&2
+    return 1
+}
+
+# Has those who get nightlies offered the version $1, and never one up to $2 again
+# unless somebody asks for it. Needs read_nightly first.
+write_nightly() {
+    jq -n --arg version "$1" --arg withheld "$2" \
+        '{version: $version} + if $withheld == "" then {} else {withheld: $withheld} end' > "$SHIP_DIR/$NIGHTLY_UPLOADING" || return 1
+    # Made without the file, it is public at once: gh keeps one with files a
+    # draft until they are uploaded, and leaves it one if it is cut off.
+    if [[ $NIGHTLY_EXISTS == false ]]; then
+        gh release create "$NIGHTLY_RELEASE" -R "$GITHUB_REPOSITORY" --target main --prerelease --latest=false \
+            --title 'The newest nightly' \
+            --notes "Names the version of cagents offered to those who chose **Get nightly versions**. It holds no version itself, and is never deleted. See docs/releasing.md#nightlies." \
+            >/dev/null || return 1
+    fi
+    # What is left of one that was cut off goes first, while the old file is still there.
+    gh release upload "$NIGHTLY_RELEASE" "$SHIP_DIR/$NIGHTLY_UPLOADING" -R "$GITHUB_REPOSITORY" --clobber >/dev/null || return 1
+    place_nightly
+}
+
+# Has those who get nightlies offered VERSION, unless they are offered a newer one
+# or it was withheld. With "again", also if it was withheld. NAMED is what they are
+# offered then.
+offer_nightly() {
+    read_nightly || return 1
+    if [[ -n $NAMED ]] && ! up_to "$NAMED" "$VERSION"; then
+        printf 'Those who get nightlies are offered v%s already, which is newer.\n' "$NAMED"
+        return 0
+    fi
+    if [[ ${1:-} != again ]] && up_to "$VERSION" "$WITHHELD"; then
+        printf 'Those who get nightlies are not offered %s, as it was withheld. To offer it to them again: scripts/release nightly %s\n' "$TAG" "$VERSION"
+        return 0
+    fi
+    # One before it stays withheld, as computers can still have that ready.
+    # A file that names VERSION can withhold it too, where it is what everybody is offered.
+    if [[ $NAMED != "$VERSION" || $WITHHELD == "$VERSION" ]]; then
+        [[ $WITHHELD != "$VERSION" ]] || WITHHELD=''
+        write_nightly "$VERSION" "$WITHHELD" || return 1
+    fi
+    NAMED=$VERSION
+    printf 'Those who get nightlies are offered %s.\n' "$TAG"
+}
+
+# Has those who get nightlies not offered VERSION, now or by a ship that goes on.
+# If it is what they are offered, they are offered what everybody is.
+withhold_nightly() {
+    local instead withheld latest
+    read_nightly || return 1
+    if [[ -z $NAMED ]] || up_to "$NAMED" "$VERSION"; then
+        # They are offered what everybody is, where that is newer than the nightly named.
+        latest=$(latest_release) || return 1
+        [[ $latest != "$TAG" ]] || fail "everybody is offered $TAG; see docs/releasing.md#taking-a-release-back"
+        instead=$NAMED
+        [[ -n $NAMED && $NAMED != "$VERSION" ]] || instead=${latest#v}
+        # A newer one that is withheld stays so.
+        withheld=$(printf '%s\n' "$VERSION" "$WITHHELD" | sort -V | tail -n1)
+        [[ $NAMED == "$instead" && $WITHHELD == "$withheld" ]] || write_nightly "$instead" "$withheld" || return 1
+    elif ! up_to "$VERSION" "$WITHHELD"; then
+        # They are offered a newer one, but can still have this one ready.
+        write_nightly "$NAMED" "$VERSION" || return 1
+    fi
+}
+
+print_withheld() {
+    printf 'Those who get nightlies are not offered %s. Computers that have it keep it.\n' "$TAG"
+}
+
+# Has those who get nightlies offered the nightly that ship made. One that leads
+# builds of an older trust generation to a release that everybody isn't offered
+# any more is withheld instead, so that main can still go on to the next version.
+# NAMED is VERSION then only if they are offered it.
+offer_shipped() {
+    local releases astray leads
+    scratch_directory
+    releases=$(published_releases) || return 1
+    astray=$(leads_astray "$TAG" "$releases") || return 1
+    if [[ -z $astray ]]; then
+        offer_nightly
+        return
+    fi
+    withhold_nightly || return 1
+    NAMED=
+    read -r leads _ <<< "$astray"
+    print_withheld
+    printf 'It leads builds of an older trust generation to %s, which is not offered to everybody now.\n' "$leads"
+}
+
+withhold() {
+    local state named
+    trap remove_scratch EXIT
+    trap 'exit 1' HUP INT TERM
+    state=$(release_state) || exit 1
+    [[ $state != none && $state != draft ]] || fail "$TAG is not published"
+    withhold_nightly || fail "$TAG may still be offered to those who get nightlies; run the same command again"
+    # A newer one they are offered can lead builds of an older trust generation here.
+    if [[ -n $NAMED ]] && ! up_to "$NAMED" "$VERSION"; then
+        named=$(leads_to "v$NAMED") \
+            || fail "those who get nightlies are not offered $TAG itself any more, but v$NAMED, which may still lead builds of an older trust generation to it"
+        ! grep -q "^$TAG " <<< "$named" \
+            || fail "v$NAMED, which those who get nightlies are offered, still leads builds of an older trust generation to $TAG. To stop that too: scripts/release withhold $NAMED"
+    fi
+    print_withheld
+}
+
+# Gives up the shipped version for REASON: main starts the next one.
+give_up_shipped() {
+    # An earlier ship can have offered it, before canaries that ran anew failed.
+    withhold_nightly || fail "cannot stop offering $TAG to those who get nightlies; run $AGAIN again"
+    print_withheld
+    ABANDON_REASON=$1
+    start_next_version
+    step "Gave up $TAG"
+    fail "$TAG stays a nightly that nobody is offered: $1. Once main has the repair, ship again: it releases the next version"
+}
+
+ship() {
+    local state sha chosen body
+    trap remove_scratch EXIT
+    trap 'exit 1' HUP INT TERM
+    AGAIN='scripts/release ship'
+    read_origin
+    VERSION=$(version_at "$MAIN") || exit 1
+    TAG=v$VERSION
+    sha=$(pushed_commit) || exit 1
+    if [[ -z $sha ]]; then
+        choose_shipped
+        sha=$SHIP_SHA
+        "$ROOT_DIR/scripts/release-actions" require-desktop-source "$sha" "$VERSION" || exit 1
+        require_update_sources "$sha"
+        print_shipped_notes "$sha"
+        [[ $DRY_RUN == false ]] || return 0
+        start_shipped "$sha"
+        state=none
+    else
+        # Main declares a version whose tag is pushed until that release is done.
+        if [[ -n $COMMIT ]]; then
+            chosen=$(commit_on_main "$COMMIT") || exit 1
+            [[ $chosen == "$sha" ]] || fail "$TAG is on its way, from $sha: finish it first, without --commit"
+        fi
+        state=$(release_state) || exit 1
+        case $state in
+            none) printf '%s is tagged, and not signed yet.\n' "$TAG" ;;
+            published) printf '%s is offered to everybody already.\n' "$TAG" ;;
+            *) printf '%s is a %s.\n' "$TAG" "$state" ;;
+        esac
+        [[ $DRY_RUN == false ]] || return 0
+        # Origin's release tags never move, so they win over any made here.
+        repository_git fetch --quiet --no-tags origin '+refs/tags/v*:refs/tags/v*' || fail 'cannot fetch the release tags from origin'
+    fi
+    if [[ $state == none || $state == draft ]]; then
+        prepare_canaries
+        ship_draft
+        state=prerelease
+    fi
+    if [[ $state == prerelease ]]; then
+        ship_canaries
+        body=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq '.body // ""') || fail "cannot read $TAG on GitHub; run $AGAIN again"
+        if [[ $body == *"$OFFERED_MARKER"* ]]; then
+            printf '%s was taken back, so nobody is offered it.\n' "$TAG"
+            NAMED=
+        else
+            offer_shipped || fail "$TAG may not be offered to those who get nightlies yet; run $AGAIN again"
+        fi
+    fi
+    start_next_version
+    step 'Started the next version on main'
+    [[ $state == prerelease ]] || return 0
+    printf '%s is out as a nightly, %s after ship began.\n' "$TAG" "$(duration "$SECONDS")"
+    # Withheld or taken back, it is not one to use and offer.
+    [[ $NAMED != "$VERSION" ]] || print_offer_steps
+}

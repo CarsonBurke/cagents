@@ -87,7 +87,7 @@ impl HistoryHarness {
     /// Read every logical item in Store order, including bodies that normal
     /// presentation windows page or excerpt. No adapter events are compared.
     pub fn items(&mut self) -> Vec<Item> {
-        self.store.flush_append().unwrap();
+        self.store.flush_pending().unwrap();
         let mut statement = self
             .store
             .db

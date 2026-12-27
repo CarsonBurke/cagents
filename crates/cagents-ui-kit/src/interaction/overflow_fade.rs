@@ -31,6 +31,10 @@ pub(super) struct OverflowFade<'a, Message> {
     pub(super) fill: Box<dyn Fn(&Theme) -> Color + 'a>,
     /// Whether the content is a list whose headers pin to its leading edge.
     pub(super) headers: bool,
+    /// Trailing-edge scrollbar gutter left unfaded along the cross axis.
+    pub(super) rail: f32,
+    /// Corner radii kept clear inside rounded frames.
+    pub(super) radius: cosmic::iced::border::Radius,
 }
 
 /// How far the fade reaches at the start and the end of the strip.
@@ -339,35 +343,111 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
         let color = (self.fill)(theme);
         renderer.with_layer(clip, |renderer| match self.axis {
             Axis::Horizontal => {
+                // Leave any visible horizontal scrollbar rail unfaded along the
+                // bottom edge, matching vertical scrollables on the right, and
+                // intersect vertically with `clip` so a horizontal scrollable
+                // nested inside a bounded vertical viewport rounds its bottom
+                // corners right at the visible viewport edge.
+                let y = clip.y;
+                let clip_bottom = clip.y + clip.height;
+                let rail_bottom = bounds.y + bounds.height - self.rail;
+                let bottom_r = self.radius.bottom_left.max(self.radius.bottom_right);
+                let (max_bottom, at_clip_bottom) = if rail_bottom >= clip_bottom - 0.5 {
+                    (clip_bottom, true)
+                } else if bottom_r > 0.0 && rail_bottom > clip_bottom - bottom_r {
+                    // When the horizontal scrollbar is partially scrolled past
+                    // the vertical viewport's bottom, stop above the inner
+                    // corner arc so a square quad edge never clips into it.
+                    ((clip_bottom - bottom_r).max(y), false)
+                } else {
+                    (rail_bottom, false)
+                };
+                let height = (max_bottom - y).max(0.0);
+                let at_clip_top = y <= bounds.y + 0.5;
+                if height <= 0.0 {
+                    return;
+                }
                 if state.start > 0.0 {
                     let fade = Rectangle {
+                        x: bounds.x,
+                        y,
                         width: state.start.min(bounds.width),
-                        ..bounds
+                        height,
                     };
-                    fill_overflow_fade(renderer, fade, Edge::Left, color);
+                    fill_overflow_fade_rounded(
+                        renderer,
+                        fade,
+                        bounds.width,
+                        Edge::Left,
+                        color,
+                        cosmic::iced::border::Radius {
+                            top_left: if at_clip_top {
+                                self.radius.top_left
+                            } else {
+                                0.0
+                            },
+                            bottom_left: if at_clip_bottom {
+                                self.radius.bottom_left
+                            } else {
+                                0.0
+                            },
+                            ..cosmic::iced::border::Radius::from(0.0)
+                        },
+                    );
                 }
                 if state.end > 0.0 {
                     let width = state.end.min(bounds.width);
                     let fade = Rectangle {
                         x: bounds.x + bounds.width - width,
+                        y,
                         width,
-                        ..bounds
+                        height,
                     };
-                    fill_overflow_fade(renderer, fade, Edge::Right, color);
+                    fill_overflow_fade_rounded(
+                        renderer,
+                        fade,
+                        bounds.width,
+                        Edge::Right,
+                        color,
+                        cosmic::iced::border::Radius {
+                            top_right: if at_clip_top {
+                                self.radius.top_right
+                            } else {
+                                0.0
+                            },
+                            bottom_right: if at_clip_bottom {
+                                self.radius.bottom_right
+                            } else {
+                                0.0
+                            },
+                            ..cosmic::iced::border::Radius::from(0.0)
+                        },
+                    );
                 }
             }
             Axis::Vertical => {
                 // The scrollbar's rail keeps full strength: the thumb is the
                 // position indicator, and every vertical scrollable keeps its
                 // content out of the rail.
-                let width = (bounds.width - crate::design::SCROLLBAR_GUTTER).max(0.0);
+                let width = (bounds.width - self.rail).max(0.0);
                 if state.start > 0.0 {
                     let fade = Rectangle {
                         width,
                         height: state.start.min(bounds.height),
                         ..bounds
                     };
-                    fill_overflow_fade(renderer, fade, Edge::Top, color);
+                    fill_overflow_fade_rounded(
+                        renderer,
+                        fade,
+                        bounds.height,
+                        Edge::Top,
+                        color,
+                        cosmic::iced::border::Radius {
+                            top_left: self.radius.top_left,
+                            top_right: self.radius.top_right,
+                            ..cosmic::iced::border::Radius::from(0.0)
+                        },
+                    );
                 }
                 if state.end > 0.0 {
                     let height = state.end.min(bounds.height);
@@ -377,7 +457,18 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
                         height,
                         ..bounds
                     };
-                    fill_overflow_fade(renderer, fade, Edge::Bottom, color);
+                    fill_overflow_fade_rounded(
+                        renderer,
+                        fade,
+                        bounds.height,
+                        Edge::Bottom,
+                        color,
+                        cosmic::iced::border::Radius {
+                            bottom_left: self.radius.bottom_left,
+                            bottom_right: self.radius.bottom_right,
+                            ..cosmic::iced::border::Radius::from(0.0)
+                        },
+                    );
                 }
             }
         });
@@ -672,19 +763,104 @@ pub(super) fn fill_overflow_fade(
     edge: Edge,
     color: Color,
 ) {
-    let (bounds, angle, opaque) = overflow_fade_quad(fade, edge);
+    let max_depth = match edge {
+        Edge::Left | Edge::Right => fade.width,
+        Edge::Top | Edge::Bottom => fade.height,
+    };
+    fill_overflow_fade_rounded(
+        renderer,
+        fade,
+        max_depth,
+        edge,
+        color,
+        cosmic::iced::border::Radius::from(0.0),
+    );
+}
+
+fn fill_overflow_fade_rounded(
+    renderer: &mut Renderer,
+    fade: Rectangle,
+    max_depth: f32,
+    edge: Edge,
+    color: Color,
+    radius: cosmic::iced::border::Radius,
+) {
+    let max_radius = radius
+        .top_left
+        .max(radius.top_right)
+        .max(radius.bottom_right)
+        .max(radius.bottom_left);
+    let (bounds, angle, transparent_end, opaque_start) = if max_radius > 0.0 {
+        // Keep rounded fades flush to `fade` along the outer edge so corner
+        // arcs stay aligned with the enclosing frame's inner border radius,
+        // and expand the quad inward to at least `2 * max_radius` (padded with
+        // transparent lead-in) so the quad shader never clamps `border_radius`
+        // when the fade shrinks below `2 * max_radius` near the scroll end.
+        let (_, angle, _) = overflow_fade_quad(fade, edge);
+        let min_span = (2.0 * max_radius).min(max_depth);
+        let (quad, fade_depth, quad_depth) = match edge {
+            Edge::Left => {
+                let w = fade.width.max(min_span);
+                (Rectangle { width: w, ..fade }, fade.width, w)
+            }
+            Edge::Right => {
+                let w = fade.width.max(min_span);
+                (
+                    Rectangle {
+                        x: fade.x + fade.width - w,
+                        width: w,
+                        ..fade
+                    },
+                    fade.width,
+                    w,
+                )
+            }
+            Edge::Top => {
+                let h = fade.height.max(min_span);
+                (Rectangle { height: h, ..fade }, fade.height, h)
+            }
+            Edge::Bottom => {
+                let h = fade.height.max(min_span);
+                (
+                    Rectangle {
+                        y: fade.y + fade.height - h,
+                        height: h,
+                        ..fade
+                    },
+                    fade.height,
+                    h,
+                )
+            }
+        };
+        let lead = if quad_depth > 0.0 {
+            ((quad_depth - fade_depth) / quad_depth).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (quad, angle, lead, 1.0)
+    } else {
+        let (quad, angle, opaque) = overflow_fade_quad(fade, edge);
+        (quad, angle, 0.0, opaque)
+    };
+    let clear = Color { a: 0.0, ..color };
+    let mut gradient = Linear::new(angle).add_stop(0.0, clear);
+    if transparent_end > 0.0 && transparent_end < 1.0 {
+        gradient = gradient.add_stop(transparent_end, clear);
+    }
+    if opaque_start < 1.0 {
+        gradient = gradient.add_stop(opaque_start, color);
+    }
+    gradient = gradient.add_stop(1.0, color);
     renderer.fill_quad(
         renderer::Quad {
             bounds,
-            border: Border::default(),
+            border: Border {
+                radius,
+                ..Border::default()
+            },
             shadow: Shadow::default(),
             snap: true,
         },
-        Background::Gradient(Gradient::Linear(
-            Linear::new(angle)
-                .add_stop(0.0, Color { a: 0.0, ..color })
-                .add_stop(opaque, color)
-                .add_stop(1.0, color),
-        )),
+        Background::Gradient(Gradient::Linear(gradient)),
     );
 }

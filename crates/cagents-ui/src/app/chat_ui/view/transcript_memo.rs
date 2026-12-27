@@ -822,7 +822,24 @@ impl Runtime {
                 },
             });
         }
-        let empty_state = self.nothing_said().then(|| self.empty_page());
+        let empty_state = self.nothing_said().then(|| {
+            let page = self.empty_page();
+            // When the disconnected recovery notice below already explains how
+            // to continue, omit a second contradictory empty-page caption
+            // ("once Codex connects" / "Send a message to begin").
+            if self.disconnected
+                && !self.reconnects_quietly()
+                && matches!(
+                    page,
+                    super::super::saved_view::EmptyPage::NeedsConnection
+                        | super::super::saved_view::EmptyPage::Unbegun
+                )
+            {
+                super::super::saved_view::EmptyPage::Quiet
+            } else {
+                page
+            }
+        });
         if let Some(page) = empty_state {
             specs.push(LogicalRowSpec {
                 key: 0,
@@ -1125,7 +1142,9 @@ impl Runtime {
                 };
                 let (shown_glyph, shown_label) =
                     self.closing_line(glyph, effective_label, has_failure, None)?;
-                let shown_label = self.words_beside(shown_label, &tasks);
+                let shown_label = self
+                    .closing_tasks(shown_label, tasks.clone(), !has_failure)
+                    .words;
                 let mut hasher = crate::fingerprint::hasher();
                 tasks.hash(&mut hasher);
                 self.snapshot.left_running.more.hash(&mut hasher);
@@ -2090,8 +2109,8 @@ impl Runtime {
                     } else {
                         self.closing_line(glyph, label, failure.is_some(), None)
                             .map(|(glyph, words)| {
-                                let words = self.words_beside(words, &tasks);
-                                self.closing_tasks_row(glyph, words, failure, tasks)
+                                let closing = self.closing_tasks(words, tasks, failure.is_none());
+                                self.closing_tasks_row(glyph, closing, failure)
                             })
                     }
                     .unwrap_or_else(|| widget::Space::new().into())
@@ -2099,7 +2118,8 @@ impl Runtime {
                     widget::Space::new().into()
                 } else {
                     let ended = TurnStateGlyph::Icon(Icon::Ended);
-                    self.closing_tasks_row(ended, String::new(), None, tasks)
+                    let closing = self.closing_tasks(String::new(), tasks, true);
+                    self.closing_tasks_row(ended, closing, None)
                 }
             }
         }

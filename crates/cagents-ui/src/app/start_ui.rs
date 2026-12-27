@@ -658,14 +658,21 @@ impl Cagents {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
             })
-            .unwrap_or_else(|| "Workspace".into());
+            .unwrap_or_else(|| {
+                if self.durable.active_channel.is_some() {
+                    "New channel".into()
+                } else {
+                    "Project".into()
+                }
+            });
+        let shown_dir = display_path(&directory).into_owned();
         let heading = widget::column::with_children(vec![
             design::display(name).into(),
             crate::interaction::tooltip(
-                FadeText::caption(display_path(&directory).into_owned())
+                FadeText::caption(shown_dir.clone())
                     .edge(crate::ui_controls::FadeEdge::Start)
                     .width(Length::Fill),
-                directory.display().to_string(),
+                shown_dir,
             ),
         ])
         .spacing(space::S);
@@ -689,13 +696,16 @@ impl Cagents {
     /// What can start in the open project. A new conversation is what the
     /// page leads with, unless no agent could answer it yet.
     fn scope_actions(&self, needs_agent: bool) -> Element<'_, Message> {
-        let quick = |glyph, label: crate::interaction::TipBody<'static>, id, message| {
-            Element::from(
-                crate::ui_controls::icon_button(glyph, label)
-                    .on_press(message)
-                    .id(widget::Id::new(id)),
-            )
-        };
+        let quick =
+            |glyph, label: &'static str, tip: crate::interaction::TipBody<'static>, id, message| {
+                crate::interaction::tooltip(
+                    button::secondary(label)
+                        .icon(glyph)
+                        .id(widget::Id::new(id))
+                        .on_press(message),
+                    tip,
+                )
+            };
         let tip = |shortcut| {
             workspace_widget::shortcut_tooltip(shortcut, &self.settings.keyboard_shortcuts)
         };
@@ -716,12 +726,14 @@ impl Cagents {
             ),
             quick(
                 Icon::History,
-                "Resume chat".into(),
+                "Resume chat",
+                "Open a saved chat".into(),
                 "empty.resume-conversation",
                 Message::ResumeConversation(resume_ui::Action::Open),
             ),
             quick(
                 Icon::Terminal,
+                "Terminal",
                 tip(workspace_widget::GlobalShortcut::NewTerminal).into(),
                 "empty.new-terminal",
                 Message::NewTerminal,
@@ -732,28 +744,23 @@ impl Cagents {
         if self.editor_worktree().is_some() {
             actions.push(quick(
                 Icon::TextFile,
+                "Editor",
                 tip(workspace_widget::GlobalShortcut::NewEditor).into(),
                 "empty.new-editor",
                 Message::NewEditor,
             ));
         }
-        actions.extend([
-            quick(
-                Icon::Browser,
-                NEW_BROWSER.into(),
-                "empty.new-browser",
-                Message::NewBrowser,
-            ),
-            quick(
-                Icon::Avatar,
-                "Agent accounts".into(),
-                "empty.accounts",
-                Message::AccountUi(account_ui::Action::OpenPane),
-            ),
-        ]);
+        actions.push(quick(
+            Icon::Browser,
+            "Browser",
+            NEW_BROWSER.into(),
+            "empty.new-browser",
+            Message::NewBrowser,
+        ));
         widget::row::with_children(actions)
             .spacing(space::S)
             .align_y(Alignment::Center)
+            .wrap()
             .into()
     }
 
@@ -797,7 +804,9 @@ impl Cagents {
         let state = crate::ui_controls::fade_text(readiness.label())
             .width(Length::Fill)
             .class(cosmic::theme::Text::Custom(match readiness {
-                Readiness::Ready => design::success_text,
+                Readiness::Ready | Readiness::SelfManaged | Readiness::Unreported => {
+                    design::success_text
+                }
                 _ => design::muted_text,
             }));
         // What the last check ran into, where it left the state unknown.

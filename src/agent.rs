@@ -71,6 +71,23 @@ pub fn native_history_path(launch: &crate::chat::Launch) -> Option<PathBuf> {
     }
 }
 
+/// The file that holds what was written last of the exact conversation this
+/// launch names, where its provider leaves it to the kernel when the disk gets
+/// that. Muse flushes its own, after every record.
+#[cfg(feature = "host")]
+pub fn unflushed_history_path(launch: &crate::chat::Launch) -> Option<PathBuf> {
+    let id = launch.session_id.as_deref()?;
+    match launch.provider {
+        Provider::Claude | Provider::Codex => native_history_path(launch),
+        Provider::Omp => omp::session_file(&launch.recipe, id),
+        Provider::Antigravity => {
+            let root = launch.provider.session_root(&launch.recipe)?;
+            antigravity::write_ahead_log(&root, id)
+        }
+        Provider::Muse => None,
+    }
+}
+
 /// Where Omp keeps its data - its sessions and its agent database - for
 /// `launch`, resolved as Omp resolves it: its profile, its configuration
 /// directory, `PI_CODING_AGENT_DIR` and `XDG_DATA_HOME`.
@@ -724,6 +741,8 @@ impl Provider {
             // Antigravity's bypass is a switch of its launch, which a spec
             // names by its meaning.
             || self == Self::Antigravity && mode == crate::chat::ANTIGRAVITY_BYPASS
+            // Claude Code's read-only mode is options of its launch too.
+            || self == Self::Claude && mode == claude::READ_ONLY
         {
             return Ok(());
         }

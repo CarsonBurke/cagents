@@ -716,9 +716,9 @@ impl Claude {
             return;
         };
         let outcome = crate::notifications::Kind::Succeeded;
-        let execution = self.execution.take();
+        let execution = self.execution.take().map(|active| active.run);
         if let Some(run) = execution {
-            RunActivity::Settled.publish(run, &mut step.events);
+            run_execution::publish_settled(run, &mut step.events);
         }
         TurnBoundary::Finished {
             key: Some(key),
@@ -726,7 +726,7 @@ impl Claude {
         }
         .publish(&mut step.events);
         if let Some(run) = execution {
-            RunActivity::Finished { outcome }.publish(run, &mut step.events);
+            run_execution::publish_finished(run, outcome, &mut step.events);
         }
         // A courier message held meanwhile starts the next turn instead.
         self.awaiting_courier = self.courier_held();
@@ -781,9 +781,9 @@ impl Claude {
     ) {
         use crate::notifications::Kind;
 
-        let run = self.execution.take();
+        let run = self.execution.take().map(|active| active.run);
         if let Some(run) = run {
-            RunActivity::Scope.publish(run, &mut step.events);
+            run_execution::publish_scope(run, &mut step.events);
             if !self.turn_start.is_confirmed() {
                 step.execution_without_usage = Some(run);
             }
@@ -798,7 +798,7 @@ impl Claude {
         if let Some(run) = run
             && outcome != Kind::Interrupted
         {
-            RunActivity::Settled.publish(run, &mut step.events);
+            run_execution::publish_settled(run, &mut step.events);
         }
         publish_turn_outcome(Some(format!("claude:{id}")), outcome, run, step);
         self.clear_between_turn_interrupts();
@@ -868,12 +868,12 @@ impl Claude {
         let handing_over = made_way && !self.queued.is_empty();
         self.set_send_now(handing_over.then_some(chat::SendNow::Stopped), &mut step);
         if self
-            .tracked_compaction
-            .as_ref()
+            .compaction
+            .requested()
             .is_some_and(|compact| compact.prompt == id)
         {
             use crate::agent_execution::CompactionOutcome::{Failed, Unconfirmed};
-            self.tracked_compaction = None;
+            self.compaction.reset();
             step.compaction = Some(if stopped || made_way {
                 Failed("Claude compaction was interrupted".into())
             } else {
@@ -943,7 +943,7 @@ impl Claude {
     }
 
     /// Has the marker of the turn that just ended say what stopped it. A Stop
-    /// pressed after the record was drawn makes it the person's, and one
+    /// pressed after the record was drawn makes it a stop, and one
     /// Claude Code refused does not. Without one, a reply cut short for a
     /// Send now stays that, though its messages started or were taken back
     /// first, or the turn failed. The transcript keeps only the record, so
@@ -957,10 +957,11 @@ impl Claude {
             ItemContent::Delivery { summary, .. } if summary == chat::CUT_SHORT_NOTICE
         );
         let cut_short = made_way || (drawn_cut_short && self.interruption.is_none());
+        // Who pressed the Stop is the runtime's to say, which saw it asked.
         let notice = if cut_short {
             chat::CUT_SHORT_NOTICE
         } else {
-            chat::STOPPED_NOTICE
+            chat::STOPPED_UNATTRIBUTED_NOTICE
         };
         if chat::explain_stop(&mut marker, notice) {
             step.events.push(Event::Item(marker));
@@ -986,8 +987,8 @@ impl Claude {
         step: &mut Step,
     ) {
         use crate::chat::runtime::Rejection;
-        self.settle_awaiting_courier(step);
         if released {
+            self.settle_awaiting_courier(step);
             // Claude Code 2.1.325 says what it drops before its answer to a
             // Stop, so this is a later version's: the message stays
             // delivered, at most once.
@@ -998,25 +999,22 @@ impl Claude {
             return;
         }
         let reset = admitted && state == "cleared";
-        if !reset && self.turn_start.is_confirmed() {
-            // Steering the same turn again would only be dropped again, taken
-            // in or not.
-            self.courier_refused_turn = Some(self.attention_generation);
-        }
-        self.courier_steer = Some(Err(if reset {
+        let refused_turn =
+            (!reset && self.turn_start.is_confirmed()).then_some(self.attention_generation);
+        let rejection = if reset {
             Rejection::Unacknowledged(
                 "Claude Code reset the conversation holding the message".into(),
             )
         } else {
             Rejection::Refused(format!("Claude Code {state} the message"))
-        }));
+        };
+        self.courier.reject(rejection, refused_turn);
+        self.settle_awaiting_courier(step);
     }
     /// Whether Claude Code holds a message the courier steered in, which
     /// starts the next turn if the one it was meant for has ended.
     pub(super) fn courier_held(&self) -> bool {
-        self.submissions
-            .values()
-            .any(|submission| submission.courier && !submission.released)
+        self.courier.is_in_flight()
     }
     /// Frees a conversation whose ended turn waited only on courier
     /// messages, once none is left. A turn Claude Code started since frees
@@ -1105,9 +1103,12 @@ impl Claude {
                 step.events.extend(items.into_iter().map(Event::Item));
             }
             submission.deferred_bytes = 0;
-            self.courier_steer = Some(Err(crate::chat::runtime::Rejection::Unacknowledged(
-                "Claude Code took the message into the turn that was stopped".into(),
-            )));
+            self.courier.reject(
+                crate::chat::runtime::Rejection::Unacknowledged(
+                    "Claude Code took the message into the turn that was stopped".into(),
+                ),
+                None,
+            );
         }
     }
     pub(super) fn accept_user_prompt(&mut self, id: &str, step: &mut Step) {
@@ -1651,7 +1652,7 @@ impl Claude {
                 && (latest || ended.execution.is_some())
             {
                 if let Some(run) = ended.execution {
-                    RunActivity::Scope.publish(run, &mut step.events);
+                    run_execution::publish_scope(run, &mut step.events);
                 }
                 step.events.push(Event::Error {
                     message,

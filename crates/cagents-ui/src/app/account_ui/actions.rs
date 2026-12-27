@@ -727,51 +727,68 @@ impl Cagents {
     }
 
     /// Whether the status bar's accounts popup is open: a chrome popup, open
-    /// from the bar's account control.
+    /// from one of the bar's account controls.
     pub(in crate::app) fn accounts_popup_is_open(&self) -> bool {
-        self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Accounts)
+        self.accounts_popup_scope().is_some()
     }
 
-    /// The account whose details the open accounts popup shows, or None
-    /// while it lists them all.
-    pub(super) fn account_popover(&self) -> Option<&AccountState> {
-        if !self.accounts_popup_is_open() {
-            return None;
+    /// Which accounts the open accounts popup is about, if it is open.
+    pub(in crate::app) fn accounts_popup_scope(&self) -> Option<PopupScope> {
+        match self.chrome_ui.open_popup() {
+            Some(chrome_ui::Popup::Accounts(scope)) => Some(scope),
+            _ => None,
         }
-        self.account_ui
-            .popover
-            .as_ref()
-            .and_then(|id| self.account_ui.account(id))
+    }
+
+    /// The account whose details the open accounts popup shows: the one
+    /// opened, or the only one of its scope. None while it lists them.
+    pub(super) fn account_popover(&self) -> Option<&AccountState> {
+        let scope = self.accounts_popup_scope()?;
+        match &self.account_ui.popover {
+            Some(id) => self.account_ui.account(id),
+            // A list of one is that one's details.
+            None => match self.scope_accounts(scope).as_slice() {
+                [only] => Some(*only),
+                _ => None,
+            },
+        }
     }
 
     /// Closes the status bar's accounts popup; whether it was open.
     pub(super) fn close_account_popover(&mut self) -> bool {
         let open = self.accounts_popup_is_open();
         if open {
-            self.chrome_ui.close_popup(chrome_ui::Popup::Accounts);
+            self.chrome_ui.close();
         }
         self.account_ui.popover = None;
+        self.account_ui.popover_bar_choices = false;
         open
     }
 
     /// Keeps the accounts popup and what it shows together, however either
     /// went: the popup closing, or another taking its place, forgets the
-    /// account; the account going, or its agent being turned off, goes back
-    /// to the list; and with nothing left to list, the popup closes.
+    /// account; the account leaving its scope, or its agent being turned
+    /// off, goes back to the list; and with nothing left to list, the popup
+    /// closes.
     pub(in crate::app) fn reconcile_account_popover(&mut self) {
-        if self.accounts_popup_is_open() {
-            if self.popup_accounts().next().is_none() {
-                self.close_account_popover();
-            } else if self
-                .account_ui
-                .popover
-                .as_ref()
-                .is_some_and(|id| !self.popup_accounts().any(|account| &account.id == id))
-            {
+        let Some(scope) = self.accounts_popup_scope() else {
+            if self.account_ui.popover.is_some() {
                 self.account_ui.popover = None;
+                self.account_ui.popover_bar_choices = false;
             }
-        } else if self.account_ui.popover.is_some() {
+            return;
+        };
+        let listed = self.scope_accounts(scope);
+        if listed.is_empty() {
+            self.close_account_popover();
+        } else if self
+            .account_ui
+            .popover
+            .as_ref()
+            .is_some_and(|id| !listed.iter().any(|account| &account.id == id))
+        {
             self.account_ui.popover = None;
+            self.account_ui.popover_bar_choices = false;
         }
     }
 
@@ -792,8 +809,8 @@ impl Cagents {
     /// to, when one is open.
     pub(super) fn account_escape_opener(&self) -> Option<widget::Id> {
         let state = &self.account_ui;
-        if self.accounts_popup_is_open() {
-            return Some(widget::Id::new(BAR_CONTROL_ID));
+        if let Some(scope) = self.accounts_popup_scope() {
+            return Some(scope.opener());
         }
         if state.table.add_menu {
             return Some(table::add_id());
@@ -2008,16 +2025,30 @@ impl Cagents {
                 let shown = self.account_popover().map(|account| account.id.clone());
                 let opening = id
                     .filter(|id| shown.as_ref() != Some(id))
-                    .filter(|id| self.account_ui.account(id).is_some())
-                    .filter(|_| self.settings.show_status_bar && !self.modal_is_open());
-                let Some(id) = opening else {
+                    .filter(|_| self.settings.show_status_bar && !self.modal_is_open())
+                    .and_then(|id| {
+                        let account = self.account_ui.account(&id)?;
+                        // Open, it stays beside the control it opened from
+                        // wherever that lists the account.
+                        let scope = self
+                            .accounts_popup_scope()
+                            .filter(|scope| {
+                                self.scope_accounts(*scope)
+                                    .iter()
+                                    .any(|listed| listed.id == id)
+                            })
+                            .unwrap_or_else(|| self.bar_scope_of(account));
+                        Some((id, scope))
+                    });
+                let Some((id, scope)) = opening else {
                     self.close_account_popover();
                     return Task::none();
                 };
                 self.account_ui.popover = Some(id.clone());
+                self.account_ui.popover_bar_choices = false;
                 // Already open on the list, it moves the keyboard to the
                 // details that took the list's place.
-                let open = self.open_chrome_popup(chrome_ui::Popup::Accounts);
+                let open = self.open_chrome_popup(chrome_ui::Popup::Accounts(scope));
                 let now = now_ms();
                 self.account_ui.now_ms = now;
                 // Opening the popover is the reader looking at the figures.
@@ -2026,12 +2057,13 @@ impl Cagents {
                     .unwrap_or_else(Task::none);
                 Task::batch([open, probe, self.refresh_forecasts()])
             }
-            Action::AccountList => {
+            Action::AccountList(scope) => {
                 if !self.settings.show_status_bar || self.modal_is_open() {
                     return Task::none();
                 }
                 self.account_ui.popover = None;
-                let open = self.open_chrome_popup(chrome_ui::Popup::Accounts);
+                self.account_ui.popover_bar_choices = false;
+                let open = self.open_chrome_popup(chrome_ui::Popup::Accounts(scope));
                 let probe = self.probe_accounts(Trigger::Focus);
                 Task::batch([open, probe, self.refresh_forecasts()])
             }
@@ -2051,16 +2083,21 @@ impl Cagents {
                 if !known {
                     return Task::none();
                 }
+                let default_row = default_preview_row(provider, snapshot, self.account_ui.now_ms);
                 let rows = self
                     .settings
                     .usage_preview_rows
                     .entry(provider.executable().to_owned())
-                    .or_default();
+                    .or_insert_with(|| default_row.into_iter().collect());
                 rows.retain(|row| row != &key);
                 if included {
                     rows.push(key);
                 }
                 self.save_settings_task(false)
+            }
+            Action::ToggleBarChoices => {
+                self.account_ui.popover_bar_choices = !self.account_ui.popover_bar_choices;
+                Task::none()
             }
             Action::OpenPane => {
                 self.close_account_popover();
@@ -2955,6 +2992,7 @@ impl Cagents {
         if !present && self.account_ui.popover.as_ref() == Some(&id) {
             // Back to the list, which closes once it has nothing left.
             self.account_ui.popover = None;
+            self.account_ui.popover_bar_choices = false;
         }
         let remember = registry_key
             .zip(effects.learned_identity)
@@ -5373,6 +5411,7 @@ impl Cagents {
             choices: AccountChoices {
                 accounts: &offered.accounts,
                 current: running,
+                says_reset: self.settings.show_reset_countdown,
             },
             held,
             rerouted: current

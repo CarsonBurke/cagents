@@ -214,7 +214,7 @@ mod tests {
                 )
             }),
         ];
-        let chosen: [Role; 4] = [
+        let chosen: [Role; 5] = [
             ("an inline code chip", design::code_chip),
             ("a message of the person's", design::accent_wash),
             ("a selected row", |theme| {
@@ -222,6 +222,9 @@ mod tests {
                     design::base(theme),
                     design::ink_tint(theme, design::SELECTED_TINT),
                 )
+            }),
+            ("a keyboard-focused control", |theme| {
+                over(design::base(theme), design::focus_fill(theme))
             }),
             ("the current row", |theme| {
                 over(design::base(theme), design::current_row_fill(theme, 0.0))
@@ -271,7 +274,7 @@ mod tests {
         ];
         let shapes: [Role; 6] = [
             ("a muted glyph", design::muted_icon_color),
-            ("a focus ring", design::accent_color),
+            ("a focus edge", design::focus_edge),
             ("a passed mark", design::success_color),
             ("a failed mark", design::destructive_color),
             ("an attention mark", design::warning_color),

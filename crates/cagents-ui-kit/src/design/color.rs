@@ -11,9 +11,6 @@ use cosmic::{
 };
 
 pub const SCRIM_ALPHA: f32 = 0.48;
-/// The attention frame's stroke, as a share of the attention tone: enough to
-/// find the pane at a glance, short of a hard line.
-pub const ATTENTION_BORDER_ALPHA: f32 = 0.6;
 pub const DIFF_DIVIDER_ALPHA: f32 = 0.16;
 
 /// A color resolved when a widget draws, rather than when a view is built.
@@ -316,6 +313,23 @@ pub fn field_edge_hovered(theme: &Theme) -> Color {
     }
 }
 
+/// [`field_edge`] while the field holds keyboard focus.
+pub fn field_edge_focused(theme: &Theme) -> Color {
+    focused_edge(theme, field_edge(theme))
+}
+
+/// The edge of a control resting at `rest` while it holds keyboard focus.
+/// The caret already says where the user is writing, so focus draws no
+/// stronger outline; only a high-contrast theme, which marks every focus,
+/// rings the control.
+pub fn focused_edge(theme: &Theme, rest: Color) -> Color {
+    if theme.cosmic().is_high_contrast {
+        theme.current_container().on.into()
+    } else {
+        rest
+    }
+}
+
 /// The edge of a checkbox's empty tile, on a theme whose surfaces are too
 /// light for the tile's soft fill to show where it is. The tile has no
 /// outline by design (#8851), but on white its fill alone is at 1.3:1, and an
@@ -444,11 +458,34 @@ fn softened(surface: Color, divider: Color, strength: f32) -> Color {
 }
 
 /// How strongly the selected control in a group is tinted with its surface's
-/// ink. A hovered peer takes half of it and a pressed control more, so the
-/// selected control stays the strongest resting surface in its group.
+/// ink. A hovered peer takes half of it, keyboard focus on a quiet control
+/// takes a step beyond selection, and a pressed control takes more, so each
+/// state reads distinctly at a glance without an accent outline.
 pub const SELECTED_TINT: f32 = 0.12;
 pub const HOVERED_TINT: f32 = SELECTED_TINT / 2.0;
+pub const FOCUS_FILL_TINT: f32 = 0.18;
 pub const PRESSED_TINT: f32 = 0.2;
+
+/// The soft neutral fill that shows keyboard focus on a quiet control: clearly
+/// distinct from both hover and selection, with no accent outline.
+pub fn focus_fill(theme: &Theme) -> Color {
+    ink_tint(theme, FOCUS_FILL_TINT)
+}
+
+/// The neutral edge that shows keyboard focus where a soft fill alone cannot
+/// (already-selected controls, filled buttons, cards, checkboxes) or whenever
+/// the system requests high contrast. Never uses the theme's accent color.
+pub fn focus_edge(theme: &Theme) -> Color {
+    let on: Color = theme.current_container().on.into();
+    if theme.cosmic().is_high_contrast {
+        return on;
+    }
+    if strengths(theme).control_edge.is_some() {
+        mix(base(theme), on, 0.72)
+    } else {
+        mix(base(theme), on, 0.36)
+    }
+}
 
 /// The surface's ink at `share` of its strength, translucent, so it darkens a
 /// light surface and lightens a dark one by the same share whichever surface
@@ -595,18 +632,18 @@ pub fn sunken(theme: &Theme) -> Color {
 /// The unfilled part of a gauge.
 ///
 /// A gauge has to read as a whole even where it is empty, so its track is
-/// tinted toward the ink rather than away from it. A track one step below the
-/// surface vanished into the pane, which left a small fill looking like a
-/// stray dot with nothing to measure it against.
+/// drawn from the surface's ink at a low opacity rather than as an opaque
+/// shade off [`base`]. An opaque grey blended from [`base`] matched a
+/// keyboard-focused control's fill and faded into hovered, open, raised and
+/// popover surfaces, leaving a small fill looking like a stray mark with no
+/// ring or bar to measure it against. Translucent ink matches the plain
+/// bar's shade while stepping off whichever fill sits beneath it.
 pub fn track(theme: &Theme) -> Color {
-    mix(
-        base(theme),
-        theme.current_container().on.into(),
-        TRACK_STRENGTH,
-    )
+    ink_tint(theme, TRACK_STRENGTH)
 }
 
-/// How far a gauge's unfilled ring leans from its surface toward the ink.
+/// How far a gauge's unfilled track leans from the surface beneath it toward
+/// the ink.
 const TRACK_STRENGTH: f32 = 0.18;
 
 /// The accent at reading strength: enough to claim a surface as the user's
@@ -695,28 +732,6 @@ pub fn activity_color(theme: &Theme) -> Color {
 /// Text in it takes [`warning_text`], which keeps it legible.
 pub fn warning_color(theme: &Theme) -> Color {
     theme.cosmic().warning.base.into()
-}
-
-/// The fill of a mark that asks the person for something, which must be
-/// found at a glance among glyphs: a bright yellow in either theme. As a
-/// fill, the amber [`warning_color`] takes on a light theme reads as brown.
-pub fn attention_fill(theme: &Theme) -> Color {
-    if theme.cosmic().is_dark {
-        warning_color(theme)
-    } else {
-        Color::from_rgb8(0xF7, 0xD9, 0x4C)
-    }
-}
-
-/// What is drawn on [`attention_fill`], dark in either theme.
-pub fn on_attention_fill(_: &Theme) -> Color {
-    Color::from_rgb8(0x1C, 0x16, 0x00)
-}
-
-/// The line round [`attention_fill`]: the amber on a light theme, where
-/// yellow alone fades into the surface, and none to see on a dark one.
-pub fn attention_edge(theme: &Theme) -> Color {
-    warning_color(theme)
 }
 
 pub fn success_color(theme: &Theme) -> Color {
@@ -1333,6 +1348,83 @@ mod tests {
             ] {
                 let ratio = contrast(ring, ground);
                 assert!(ratio >= CONTROL_CONTRAST, "{name} on {place}: {ratio}");
+            }
+        }
+    }
+
+    /// A gauge's unfilled track has to stay visibly distinct from every fill
+    /// a control holding it can take (rest, hover, focus, open, pressed, and
+    /// menu or card surfaces), in dark, light, high-contrast and bundled
+    /// themes, while matching today's shade on the plain bar.
+    #[test]
+    fn a_gauge_track_stands_off_every_control_fill_in_every_theme() {
+        let over = |surface: Color, fill: Color| mix(surface, Color { a: 1.0, ..fill }, fill.a);
+        for (name, theme) in every_theme() {
+            let empty = track(&theme);
+            assert!(
+                empty.a > 0.0 && empty.a < 1.0,
+                "{name}: track must be translucent so it steps off any fill: {empty:?}"
+            );
+            let ink: Color = theme.current_container().on.into();
+            let plain = base(&theme);
+            let on_plain = over(plain, empty);
+            let legacy = mix(plain, ink, TRACK_STRENGTH);
+            for (actual, expected) in [
+                (on_plain.r, legacy.r),
+                (on_plain.g, legacy.g),
+                (on_plain.b, legacy.b),
+            ] {
+                assert!(
+                    (actual - expected).abs() < 1e-5,
+                    "{name}: track on plain bar drifted ({on_plain:?} vs {legacy:?})"
+                );
+            }
+            let card = raised(&theme);
+            let popup = crate::design::floating_fill(&theme);
+            let fills = [
+                ("rest on bar", plain),
+                ("hover on bar", over(plain, ink_tint(&theme, HOVERED_TINT))),
+                ("open on bar", over(plain, ink_tint(&theme, SELECTED_TINT))),
+                ("focus on bar", over(plain, focus_fill(&theme))),
+                (
+                    "pressed on bar",
+                    over(plain, ink_tint(&theme, PRESSED_TINT)),
+                ),
+                ("rest on card", card),
+                ("hover on card", over(card, ink_tint(&theme, HOVERED_TINT))),
+                ("open on card", over(card, ink_tint(&theme, SELECTED_TINT))),
+                ("focus on card", over(card, focus_fill(&theme))),
+                (
+                    "pressed on card",
+                    over(card, ink_tint(&theme, PRESSED_TINT)),
+                ),
+                ("rest in popup", popup),
+                (
+                    "hover in popup",
+                    over(popup, ink_tint(&theme, HOVERED_TINT)),
+                ),
+                (
+                    "open in popup",
+                    over(popup, ink_tint(&theme, SELECTED_TINT)),
+                ),
+                (
+                    "current row in popup",
+                    over(popup, current_row_fill(&theme, 0.0)),
+                ),
+                (
+                    "pressed row in popup",
+                    over(
+                        popup,
+                        current_row_fill(&theme, crate::sidebar::PRESSED_ROW_ALPHA),
+                    ),
+                ),
+            ];
+            for (state, ground) in fills {
+                let ratio = contrast(over(ground, empty), ground);
+                assert!(
+                    ratio >= 1.25,
+                    "{name} ({state}): track contrast {ratio:.3} < 1.25"
+                );
             }
         }
     }

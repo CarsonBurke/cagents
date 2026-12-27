@@ -819,7 +819,7 @@ fn with_wait_notice<T: Send>(kind: StartupWaitKind, work: impl FnOnce() -> T + S
 fn probe_first_frame() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
 
-    cagents::update::validate_probe_environment()?;
+    cagents_ui::update::startup::validate_probe_environment()?;
     // The shell calls this after successful presentation. Window creation and
     // RedrawRequested can both happen before the renderer has produced a frame.
     iced::runtime::frame::observe(|_| {
@@ -845,7 +845,7 @@ fn watch_window(
         program: cagents::process::current_executable()?,
         arguments: arguments.to_vec(),
     };
-    cagents::window_host::watch(words, &again, inherited.tried);
+    cagents_ui::window_host::watch(words, &again, inherited.tried);
     Ok(())
 }
 
@@ -1003,19 +1003,20 @@ fn open(
             tracing::debug!(%error, "Could not read the fonts ahead");
         }
     };
-    let facts = match &mut words {
+    let (facts, verified_takeover) = match &mut words {
         Some(words) if takes_over => {
             // The window stands still for whatever is only done once it is
             // this program's.
             prepare_renderer();
             let own = take_over::own_tree().ok_or("this program belongs to no version")?;
-            words.take(&own)?
+            let taken = words.take(&own)?;
+            (taken.facts, taken.daemon_verified)
         }
-        _ => Facts::new(),
+        _ => (Facts::new(), false),
     };
     let startup = (|| -> Result<_, Box<dyn std::error::Error>> {
         let lease = if let (true, Some(slot)) = (follows_another, slot) {
-            take_over::lease(slot, take_over::FAILED)?
+            take_over::lease(slot, take_over::FAILED, verified_takeover)?
         } else {
             let mut notice_shown = false;
             cagents::instance::WindowLease::acquire_waiting(new_window, slot, &mut |waited| {
@@ -1242,8 +1243,7 @@ fn open(
             } else {
                 open
             };
-            let mut core = Core::default();
-            core.set_main_window_id(Some(window));
+            let core = cagents_ui::window_system::starting_core(window, startup.app_theme());
             let (shell, initialize) = Shell::init((core, (Some(activation_rx.clone()), startup)));
             let opened = if first_frame_probe {
                 open.discard()
@@ -1575,8 +1575,10 @@ fn run_startup_wait_notice(kind: StartupWaitKind) -> Result<(), Box<dyn std::err
                 icon: Some(cagents_ui::app::application_window_icon()),
                 ..iced::window::Settings::default()
             });
-            let mut core = Core::default();
-            core.set_main_window_id(Some(window));
+            let core = cagents_ui::window_system::starting_core(
+                window,
+                cagents::settings::AppTheme::System,
+            );
             let (shell, task) = Shell::init((core, kind.clone()));
             (shell, iced::Task::batch([open.discard(), task]))
         },
@@ -1662,8 +1664,10 @@ fn run_startup_error_dialog(
                 icon: Some(cagents_ui::app::application_window_icon()),
                 ..iced::window::Settings::default()
             });
-            let mut core = Core::default();
-            core.set_main_window_id(Some(window));
+            let core = cagents_ui::window_system::starting_core(
+                window,
+                cagents::settings::AppTheme::System,
+            );
             let (shell, task) = Shell::init((core, (message.clone(), trouble)));
             (shell, iced::Task::batch([open.discard(), task]))
         },
@@ -1771,8 +1775,7 @@ fn run_component_gallery(args: &[String]) -> Result<(), Box<dyn std::error::Erro
                 icon: Some(cagents_ui::app::application_window_icon()),
                 ..iced::window::Settings::default()
             });
-            let mut core = Core::default();
-            core.set_main_window_id(Some(window));
+            let core = cagents_ui::window_system::starting_core(window, initial);
             let (shell, task) = Shell::init((core, initial));
             (shell, iced::Task::batch([open.discard(), task]))
         },

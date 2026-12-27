@@ -237,10 +237,25 @@ impl Runtime {
     /// reported, falling back to local change tracking for older daemons.
     pub(in crate::app) fn observe_plan(&mut self, snapshot: &Snapshot) -> bool {
         let pinned = self.snapshot.pinned_plan(self.plan_turn).is_some();
+        let was_finished = !self.snapshot.plan.is_empty()
+            && self
+                .snapshot
+                .plan
+                .iter()
+                .all(|step| step.status == chat::PlanState::Done);
+        let replaced = snapshot.plan != self.snapshot.plan
+            && (was_finished
+                || !snapshot
+                    .plan
+                    .iter()
+                    .any(|step| self.snapshot.plan.iter().any(|prev| prev.text == step.text)));
         if let Some(turn) = snapshot.plan_turn {
             self.plan_turn = turn;
         } else if snapshot.plan != self.snapshot.plan {
             self.plan_turn = snapshot.turn_generation;
+        }
+        if !pinned || snapshot.pinned_plan(self.plan_turn).is_none() || replaced {
+            self.plan_collapsed = false;
         }
         pinned
     }
@@ -389,7 +404,12 @@ impl Runtime {
                 .zip(snapshot.items.first())
                 .is_some_and(|((start, later), first)| {
                     *start == first.id && view::later_history(&snapshot) > *later
-                });
+                })
+            && self
+                .last_presented_tail
+                .as_ref()
+                .zip(snapshot.items.last())
+                .is_some_and(|((tail, _), last)| tail == &last.id);
         // A window coming back to the end presents its newest item for the
         // first time, however long ago that arrived.
         let reached_end = self
@@ -408,7 +428,7 @@ impl Runtime {
                             .get(row_cache_key(&self.parent_cache_keys, item))
                             .map_or_else(
                                 || {
-                                    self.last_presented_tail.as_ref().is_none_or(
+                                    self.last_presented_tail.as_ref().is_some_and(
                                         |(id, previous)| id != &item.id || *previous != token,
                                     )
                                 },

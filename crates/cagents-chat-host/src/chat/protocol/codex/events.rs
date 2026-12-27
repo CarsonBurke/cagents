@@ -217,19 +217,21 @@ impl Codex {
                     // be steered in (a review, a compaction, another output
                     // schema), so that turn is not asked again. An app-server
                     // overloaded for the moment asks to be retried.
-                    if error["code"].as_i64() != Some(SERVER_OVERLOADED) {
-                        self.courier_refused_turn = Some(turn);
-                    }
-                    self.courier_steer = Some(Err(crate::chat::runtime::Rejection::Refused(
-                        error["message"]
-                            .as_str()
-                            .unwrap_or("Codex refused the steer")
-                            .to_owned(),
-                    )));
+                    let refused_turn =
+                        (error["code"].as_i64() != Some(SERVER_OVERLOADED)).then_some(turn);
+                    self.courier.reject(
+                        crate::chat::runtime::Rejection::Refused(
+                            error["message"]
+                                .as_str()
+                                .unwrap_or("Codex refused the steer")
+                                .to_owned(),
+                        ),
+                        refused_turn,
+                    );
                     return Ok(step);
                 }
                 if matches!(pending, Pending::Compact) {
-                    self.compaction_starting = false;
+                    self.compaction.clear_requested();
                     if self
                         .tracked_compaction
                         .take()
@@ -590,7 +592,7 @@ impl Codex {
                     } else {
                         Event::Error { message, fatal }
                     });
-                if self.execution.as_ref().is_some_and(|execution| {
+                if self.execution.meta().is_some_and(|execution| {
                     frame["id"].as_str() == Some(execution.request.as_str())
                 }) {
                     let execution = self.execution.take().unwrap();
@@ -665,14 +667,17 @@ impl Codex {
                             .expect("account identity was verified above")
                             .to_owned(),
                     });
-                    if self
-                        .retained_identity
-                        .as_ref()
-                        .is_some_and(|retained| Some(retained) != identity.as_ref())
-                    {
-                        return Err("Retained Codex server identity changed".into());
-                    }
-                    self.server_identity = identity;
+                    self.server_identity = match &self.retained_identity {
+                        // The holder goes on by the identity it confirmed, and
+                        // refuses any other. It can be of an earlier version.
+                        Some(retained) => {
+                            if !identity.is_some_and(|identity| identity.is_same_server(retained)) {
+                                return Err("Retained Codex server identity changed".into());
+                            }
+                            Some(retained.clone())
+                        }
+                        None => identity,
+                    };
                     step.writes
                         .push(json!({"method":"initialized","params":{}}));
                     if self.restore.is_some() {
@@ -1236,7 +1241,7 @@ impl Codex {
                             detail: String::new(),
                         });
                     }
-                    let execution_completion = if let Some(execution) = self.execution.as_mut()
+                    let execution_completion = if let Some(execution) = self.execution.meta_mut()
                         && frame["id"].as_str() == Some(execution.request.as_str())
                     {
                         let turn = string(&result["turn"], "id")?.to_owned();
@@ -1276,7 +1281,7 @@ impl Codex {
                         step.suppress_current_notification = true;
                     }
                     if let Some(completed) = execution_completion
-                        && self.execution.is_some()
+                        && self.execution.is_active()
                     {
                         // The replay above normally settles the exact managed
                         // execution too. Otherwise retain its outcome without
@@ -1922,7 +1927,7 @@ impl Codex {
                         step.suppress_current_notification = true;
                         return Ok(step);
                     }
-                    self.compaction_starting = false;
+                    self.compaction.clear_requested();
                     if thread.is_some()
                         && !self.compaction_attribution_lost
                         && let Some(compaction) = &mut self.tracked_compaction
@@ -2252,13 +2257,12 @@ impl Codex {
                         (params["turnId"].as_str(), params["item"]["id"].as_str())
                 {
                     if !done {
-                        self.compaction_item = Some((turn.into(), item.into()));
-                    } else if self
-                        .compaction_item
-                        .as_ref()
-                        .is_some_and(|(owner, started)| owner == turn && started == item)
-                    {
-                        self.compaction_item = None;
+                        if self.activity.is_busy() && self.turn_boundary.current() == Some(turn) {
+                            self.compaction.start_running((turn.into(), item.into()));
+                        }
+                    } else {
+                        self.compaction
+                            .finish_running_if(|(owner, started)| owner == turn && started == item);
                     }
                 }
                 if thread.is_some()
@@ -2538,10 +2542,33 @@ impl Codex {
                         }
                     }
                 }
-                let notice = self
-                    .explain_reroute(&message)
-                    .unwrap_or_else(|| session_notice(message));
-                step.events.push(notice);
+                match method {
+                    // A setting Codex now ignores changes what the
+                    // conversation does, so it shows, once, as a settings
+                    // notice does.
+                    "deprecationNotice" if ignores_setting(&message) => {
+                        step.events.push(settings_notice(message));
+                    }
+                    // A setting Codex still honours under its old name, or an
+                    // API cagents itself is to move off. The conversation
+                    // goes on the same, and Codex says it again at every
+                    // thread it starts or resumes, so it is the daemon's log
+                    // that keeps it.
+                    "deprecationNotice" => {
+                        if self.noted_deprecations.insert(message.clone()) {
+                            tracing::warn!(notice = %message, "Codex settings use a deprecated option");
+                        }
+                    }
+                    // A setting Codex ignored or could not read, which can
+                    // change what the conversation does. Codex repeats it at
+                    // every thread start and resume; the conversation shows
+                    // it once.
+                    "configWarning" => step.events.push(settings_notice(message)),
+                    _ => step.events.push(
+                        self.explain_reroute(&message)
+                            .unwrap_or_else(|| session_notice(message)),
+                    ),
+                }
             }
             // The turn's cumulative diff restates the file changes its own
             // items show; only the files none of them edited are its own.

@@ -166,30 +166,13 @@
         <!--/theme-showcase-->
       </section>
 
-      <section class="section" id="performance" aria-labelledby="performance-title">
+      <section class="section split memory" id="performance" aria-labelledby="performance-title">
         <header class="section-head">
-          <h2 id="performance-title">Native Rust, not a web page</h2>
-          <p class="lede">
-            cagents is written in Rust, with an iced interface drawn on your
-            GPU. There's no Electron, and a window where nothing changes
-            doesn't redraw.
-          </p>
+          <h2 id="performance-title">Leave your RAM to your agents</h2>
+          <p class="lede">A native Rust app, not a web page in Electron.</p>
+          <a class="arrow-link" href="/performance/">More about performance</a>
         </header>
-        <dl class="stats">
-          <div>
-            <dt>From a keypress to its character on screen in a terminal, at the 95th percentile, with three busy terminals beside it.</dt>
-            <dd>39<span>&nbsp;ms</span></dd>
-          </div>
-          <div>
-            <dt>Wakeups a second, in total, from 45 idle Claude agents.</dt>
-            <dd>6</dd>
-          </div>
-          <div>
-            <dt><code>git status</code> runs a second while a project with 800 worktrees sits idle.</dt>
-            <dd>0</dd>
-          </div>
-        </dl>
-        <p class="stats-note">Keypress latency is from a release build, timed at the compositor, so it's an upper bound. <a class="arrow-link" href="/performance/">How it's built and measured</a></p>
+        <!--memory-chart-->
       </section>
 
       <section class="section" id="long-running" aria-labelledby="long-running-title">

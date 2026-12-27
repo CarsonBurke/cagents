@@ -46,6 +46,17 @@ fn fast_mode_explains_only_what_keeps_it_off() {
     }
 }
 
+/// A short form saved by a version that ended a cut one in an ellipsis, and
+/// left the marks of bold text in, is read without either.
+#[test]
+fn a_saved_short_form_reads_as_one_made_now() {
+    let saved: super::OpeningTitle =
+        serde_json::from_str(r#"{"Prompt":"Work out why the **first** paint…"}"#).unwrap();
+    assert_eq!(saved.text(), "Work out why the first paint");
+    let whole = super::OpeningTitle::Prompt("Tidy the settings loader".into());
+    assert_eq!(whole.text(), "Tidy the settings loader");
+}
+
 /// A conversation is never named by the prompt cagents sent to carry
 /// on after an update, even while only a provisional name stands.
 #[cfg(feature = "host")]
@@ -469,6 +480,44 @@ fn a_side_question_is_refused_before_it_reaches_a_provider() {
     let command = Command::SideQuestion(question("id", "why?", 0, 0));
     assert!(!command.gives_work());
     assert!(!command.queries_file_changes());
+}
+
+/// Only a command that starts nothing and changes nothing is a question to
+/// the provider, however it is typed or sent.
+#[test]
+fn a_command_only_asks_where_nothing_comes_of_it() {
+    use super::PromptMode;
+    use crate::agent::Provider;
+    let slash = |text: &str| Command::Slash {
+        command: text.into(),
+    };
+    let steer = |text: &str| Command::Prompt {
+        text: text.into(),
+        attachments: Vec::new(),
+        mode: PromptMode::Steer,
+    };
+    for text in ["/goal", " /GOAL\n", "/goal edit"] {
+        assert!(slash(text).only_asks(Provider::Codex), "{text:?}");
+        assert!(steer(text).only_asks(Provider::Codex), "{text:?}");
+        for other in [Provider::Claude, Provider::Omp] {
+            assert!(!slash(text).only_asks(other), "{text:?} to {other:?}");
+        }
+    }
+    for text in [
+        "/goal Fix the build",
+        "/goal edit the readme",
+        "/goal clear",
+        "/goal pause",
+        "/goal resume",
+        "/goals",
+        "/clear",
+        "goal",
+        "What is the goal?",
+    ] {
+        assert!(!slash(text).only_asks(Provider::Codex), "{text:?}");
+        assert!(!steer(text).only_asks(Provider::Codex), "{text:?}");
+    }
+    assert!(!Command::Compact.only_asks(Provider::Codex));
 }
 
 /// A message whose outcome only the provider's reply tells is not taken for

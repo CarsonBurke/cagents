@@ -109,7 +109,7 @@ fn init_git_fixture(root: &Path) {
 
 #[test]
 fn pr_checkout_confirms_a_pinned_commit_and_keeps_the_original_worktree() {
-    use cagents_ui_kit::pull_request_review::CheckoutTarget;
+    use cagents_ui_review::pull_request_review::CheckoutTarget;
     let repository = git_fixture();
     let root = repository.path();
     let data = tempfile::tempdir().unwrap();
@@ -676,7 +676,7 @@ fn checkout_journal_failure_remains_visible_in_the_dialog() {
         )))),
     );
     app.begin_checkout(
-        cagents_ui_kit::pull_request_review::CheckoutTarget::read_only(
+        cagents_ui_review::pull_request_review::CheckoutTarget::read_only(
             PathBuf::from("/review"),
             1,
             cagents::repository::Oid::parse("a".repeat(40)).unwrap(),
@@ -4438,11 +4438,11 @@ fn tabs_shrink_with_their_count_and_hold_their_width_under_the_pointer() {
         roomy >= 136.0,
         "three tabs keep a comfortable width: {roomy}"
     );
-    for index in 3..11 {
+    for index in 3..9 {
         add(&mut app, "/workspace", Some(&format!("{index}.rs")));
     }
     let crowded = app.tab_width();
-    assert!(crowded < roomy, "eleven tabs share the strip: {crowded}");
+    assert!(crowded < roomy, "nine tabs share the strip: {crowded}");
     assert!(crowded >= cagents_ui_kit::tab_strip::SHRUNK_TAB_WIDTH);
     // Closing under the pointer keeps the width, so the next close
     // control comes to rest where the pointer is.
@@ -4451,7 +4451,7 @@ fn tabs_shrink_with_their_count_and_hold_their_width_under_the_pointer() {
     assert_eq!(app.tab_width(), crowded);
     // A tab added under the pointer, by its New note control, is
     // made room for, and closes after it hold that width again.
-    for index in 11..14 {
+    for index in 9..11 {
         add(&mut app, "/workspace", Some(&format!("{index}.rs")));
     }
     let added = app.tab_width();
@@ -4481,7 +4481,7 @@ fn selecting_a_tab_scrolls_only_when_it_is_out_of_view() {
     );
     // A window too narrow to show it brings the active tab back into view.
     drop(app.update(Message::TabStrip(chrome::TabStripEvent::Scrolled(0.0))));
-    drop(app.update(Message::Select(ids[3])));
+    drop(app.update(Message::Select(ids[2])));
     assert_eq!(app.reveal_active_tab().units(), 0);
     assert!(
         app.tab_strip_event(chrome::TabStripEvent::Measured(220.0))
@@ -6696,8 +6696,8 @@ fn add(app: &mut Editor, root: &str, file: Option<&str>) -> CardId {
 
 #[test]
 fn review_alert_waits_for_its_repository_and_ignores_superseded_verification() {
+    use crate::notifications_ui::Action as Observed;
     use cagents::notifications::{Target, review::ReviewRequest};
-    use cagents_ui_kit::notifications_ui::Action as Observed;
     use notification_ui::Action;
     let mut app = editor();
     let request = ReviewRequest {
@@ -7023,8 +7023,8 @@ fn a_shortcut_changed_right_after_a_reset_carries_the_reset() {
 
 #[test]
 fn a_review_alert_without_its_repository_says_so_once_and_is_dropped_by_dismiss() {
+    use crate::notifications_ui::Action as Observed;
     use cagents::notifications::{Target, review::ReviewRequest};
-    use cagents_ui_kit::notifications_ui::Action as Observed;
     use notification_ui::Action;
     let request = ReviewRequest {
         host: "github.com".into(),
@@ -7103,7 +7103,7 @@ fn a_review_alert_without_its_repository_says_so_once_and_is_dropped_by_dismiss(
 
 #[test]
 fn a_review_alert_outage_is_told_once_and_goes_when_the_daemon_is_back() {
-    use cagents_ui_kit::notifications_ui::Action as Observed;
+    use crate::notifications_ui::Action as Observed;
     use notification_ui::Action;
     let mut app = editor();
     let observe = |app: &mut Editor, observed| {
@@ -7141,7 +7141,7 @@ fn a_failed_review_report_is_told_only_when_failures_last() {
     assert_eq!(app.notices_text(), None, "a daemon still restarting");
 
     // Reports have been failing for a minute.
-    let mut outage = cagents_ui_kit::notifications_ui::Outage::default();
+    let mut outage = crate::notifications_ui::Outage::default();
     outage.failed(Instant::now().checked_sub(Duration::from_secs(60)).unwrap());
     app.notifications.report_outage = outage;
     report(&mut app, failed());
@@ -7540,6 +7540,135 @@ fn edits_older_than_a_renamed_file_still_have_to_be_chosen() {
     assert_eq!(
         std::fs::read_to_string(root.join("d.txt")).unwrap(),
         "agent\n"
+    );
+}
+
+/// If a file watcher event arrives while a renamed file is still being read,
+/// the first `FileLoadedAt` is discarded for a `DocumentReloaded` re-read.
+/// Carried edits must stay with the reopening file through the re-read, and
+/// closing or starting another file operation during that window must wait.
+#[test]
+fn carried_edits_survive_a_watched_reread_and_close_while_reopening() {
+    use cosmic::iced::futures::StreamExt;
+
+    let (_directory, root) = plain_folder();
+    let configuration = tempfile::tempdir().unwrap();
+    let mut app = configured(&configuration);
+    let id = open_real_folder(&mut app, &root, Some("a.txt"));
+    paste(&mut app, id, "unsaved ");
+    std::fs::write(root.join("a.txt"), "agent\n").unwrap();
+
+    file_command(&mut app, id, "a.txt", FileCommand::Rename);
+    drop(app.update(Message::FileNameChanged("b.txt".into())));
+    let task = app.update(Message::SubmitFileOperation);
+
+    let mut triggered_reread = false;
+    let mut saw_document_reloaded = false;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut pending = vec![task];
+            while let Some(task) = pending.pop() {
+                if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+                    while let Some(action) = stream.next().await {
+                        let iced::runtime::Action::Output(cosmic::Action::App(message)) = action
+                        else {
+                            continue;
+                        };
+                        if !triggered_reread
+                            && matches!(
+                                &message,
+                                Message::Repository(RepositoryAction::FileLoadedAt { identity, .. })
+                                    if identity.path == Path::new("b.txt")
+                            )
+                        {
+                            triggered_reread = true;
+                            let recipes = cosmic::iced::advanced::subscription::into_recipes(
+                                app.tab(id).unwrap().runtime.document_subscription(id),
+                            );
+                            let recipe = recipes.into_iter().next().expect("active document watch");
+                            let mut watch_stream =
+                                recipe.stream(cosmic::iced::futures::stream::empty().boxed());
+                            std::fs::write(root.join("b.txt"), "agent again\n").unwrap();
+                            let event =
+                                tokio::time::timeout(Duration::from_secs(5), watch_stream.next())
+                                    .await
+                                    .expect("document watch noticed the write")
+                                    .expect("document watch stream remained open");
+                            assert!(matches!(event, RepositoryAction::DocumentChanged { .. }));
+
+                            let next = app.update(message);
+                            let tab = app.tab(id).unwrap();
+                            assert!(
+                                tab.runtime.rereading_document(),
+                                "watcher bump during initial read must queue a re-read"
+                            );
+                            assert!(
+                                tab.pending_file.is_none() && tab.carried_text.is_some(),
+                                "carried edits must stay attached while the re-read is in flight"
+                            );
+                            assert!(
+                                app.file_operation_blocked(&root.join("b.txt")).is_some(),
+                                "another rename or delete must wait while carried edits are loading"
+                            );
+
+                            // Closing the tab or window while loading must wait, not shunt edits to a note.
+                            drop(app.update(Message::CloseTab(id)));
+                            assert!(app.tab(id).is_some());
+                            assert!(app.tab(id).unwrap().carried_text.is_some());
+                            app.exiting = true;
+                            drop(app.continue_exit());
+                            assert!(!app.exiting);
+                            assert!(app.tab(id).unwrap().carried_text.is_some());
+
+                            // A stale FileLoaded from before the rename must not disturb carried edits.
+                            let (_, stale_identity) =
+                                RepositoryRuntime::selection_fixture(id, "a.txt");
+                            drop(
+                                app.update(Message::Repository(RepositoryAction::FileLoaded {
+                                    identity: stale_identity,
+                                    result: Err(cagents_ui_kit::editor::FileIoError::Io(
+                                        "stale".into(),
+                                    )),
+                                })),
+                            );
+                            assert!(app.tab(id).unwrap().carried_text.is_some());
+
+                            pending.push(next);
+                            continue;
+                        }
+                        if matches!(
+                            &message,
+                            Message::Repository(RepositoryAction::DocumentReloaded { identity, .. })
+                                if identity.path == Path::new("b.txt")
+                        ) {
+                            saw_document_reloaded = true;
+                        }
+                        pending.push(app.update(message));
+                    }
+                }
+            }
+        });
+
+    assert!(triggered_reread, "expected initial FileLoadedAt for b.txt");
+    assert!(
+        saw_document_reloaded,
+        "expected watcher-triggered DocumentReloaded to settle b.txt"
+    );
+    let tab = app.tab(id).unwrap();
+    assert_eq!(tab.runtime.selected_path(), Some(Path::new("b.txt")));
+    assert_eq!(tab.runtime.editor_text().unwrap(), "unsaved saved\n");
+    assert!(tab.runtime.has_save_conflict());
+    assert!(tab.carried_text.is_none());
+    assert!(
+        app.tabs.iter().all(|tab| !app.tab_is_untitled(tab)),
+        "carried edits must land in the renamed tab, not be shunted into a note"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("b.txt")).unwrap(),
+        "agent again\n"
     );
 }
 

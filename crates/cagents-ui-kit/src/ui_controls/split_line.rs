@@ -16,7 +16,7 @@ const QUALIFIER_SHARE: f32 = 0.5;
 /// Where both fit, each takes its natural width. Where they do not, the
 /// qualifier keeps up to half the line, so what tells the line apart is not
 /// the first thing cut, and the name gives way in what is left. Both should
-/// be [`super::FadeText`]s, which fade or elide where they are held short.
+/// be [`super::FadeText`]s, which fade where they are held short.
 pub fn split_line<'a, Message: 'a>(
     name: impl Into<Element<'a, Message>>,
     qualifier: impl Into<Element<'a, Message>>,

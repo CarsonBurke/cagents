@@ -41,8 +41,8 @@ fn labels(app: &Cagents, target: Target) -> Vec<String> {
     let Some(offer) = app.accounts_to_continue_on(chat_runtime(app, target.card)) else {
         return Vec::new();
     };
-    let mut labels = buttons(offer.button(target));
-    labels.extend(offer.list(target).into_iter().flat_map(buttons));
+    let mut labels = buttons(offer.button(target, true, true));
+    labels.extend(offer.list(target, true).into_iter().flat_map(buttons));
     labels
 }
 

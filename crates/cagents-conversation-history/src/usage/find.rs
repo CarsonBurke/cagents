@@ -5,6 +5,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::UNIX_EPOCH;
 
 /// Directory entries walked per root, which bounds one that holds no
 /// provider's records, such as a home directory configured by mistake.
@@ -27,8 +28,34 @@ pub struct Transcript {
     pub provider: Provider,
     pub account: Arc<str>,
     pub path: PathBuf,
+    /// When its file was made, or last written where that isn't known.
+    pub created_ms: i64,
     pub modified_ms: i64,
     pub len: u64,
+}
+
+impl Transcript {
+    /// Since when it is known to have been there. A file last written before
+    /// it was made is a copy or was restored, and what it holds is older.
+    fn there_ms(&self) -> i64 {
+        self.created_ms.min(self.modified_ms)
+    }
+}
+
+/// The folders in which `root` keeps its transcripts, without links, so that
+/// a transcript has one path however it is reached.
+fn folders(root: &Root) -> impl Iterator<Item = PathBuf> {
+    let names: &[&str] = match root.provider {
+        Provider::Claude => &["projects"],
+        Provider::Codex => &["sessions", "archived_sessions"],
+        Provider::Omp => &["sessions"],
+        // They keep no transcript with figures in it.
+        Provider::Antigravity | Provider::Muse => &[],
+    };
+    names.iter().map(move |name| {
+        let folder = root.path.join(name);
+        folder.canonicalize().unwrap_or(folder)
+    })
 }
 
 /// Every transcript under `roots`. It reads no transcript, only its size and
@@ -37,16 +64,7 @@ pub fn transcripts(roots: &[Root], cancel: &AtomicBool) -> Vec<Transcript> {
     let mut seen = HashSet::new();
     let mut found = Vec::new();
     for root in roots {
-        let folders: &[&str] = match root.provider {
-            Provider::Claude => &["projects"],
-            Provider::Codex => &["sessions", "archived_sessions"],
-            Provider::Omp => &["sessions"],
-            // They keep no transcript with figures in it.
-            Provider::Antigravity | Provider::Muse => &[],
-        };
-        for folder in folders {
-            let folder = root.path.join(folder);
-            let folder = folder.canonicalize().unwrap_or(folder);
+        for folder in folders(root) {
             if seen.insert(folder.clone()) {
                 let mut left = ENTRY_LIMIT;
                 collect(root, &folder, DEPTH, &mut left, cancel, &mut found);
@@ -56,21 +74,61 @@ pub fn transcripts(roots: &[Root], cancel: &AtomicBool) -> Vec<Transcript> {
     found
 }
 
-/// The transcripts of the conversation whose own is at `path`: that one and
-/// those of the helpers kept beside it.
-pub fn of_conversation(root: &Root, path: &Path, cancel: &AtomicBool) -> Vec<Transcript> {
+/// The transcripts of the `provider`'s conversation whose own is at `path`:
+/// that one and those of the helpers kept beside it, on every account that
+/// has it. One that moved to another account is in the same place there.
+pub fn of_conversation(
+    roots: &[Root],
+    provider: Provider,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Vec<Transcript> {
     let mut found = Vec::new();
-    if let Ok(metadata) = std::fs::metadata(path) {
-        found.push(transcript(root, path.to_owned(), &metadata));
+    let Ok(path) = path.canonicalize() else {
+        return found;
+    };
+    let folders: Vec<(&Root, PathBuf)> = roots
+        .iter()
+        .filter(|root| root.provider == provider)
+        .flat_map(|root| folders(root).map(move |folder| (root, folder)))
+        .collect();
+    let Some(place) = folders
+        .iter()
+        .find_map(|(_, folder)| path.strip_prefix(folder).ok())
+    else {
+        return found;
+    };
+    let mut seen = HashSet::new();
+    for (root, folder) in &folders {
+        // One that accounts share is the first's, as in `transcripts`.
+        if !seen.insert(folder) {
+            continue;
+        }
+        let Some(path) = folder
+            .join(place)
+            .canonicalize()
+            .ok()
+            .filter(|path| path.starts_with(folder))
+        else {
+            continue;
+        };
+        if let Ok(metadata) = std::fs::metadata(&path) {
+            found.push(transcript(root, path.clone(), &metadata));
+        }
+        // A link isn't followed, as in `transcripts`: it can lead to the
+        // helpers of another account.
+        let helpers = path.with_extension("");
+        if helpers.symlink_metadata().is_ok_and(|kept| kept.is_dir()) {
+            collect(
+                root,
+                &helpers,
+                DEPTH,
+                &mut { ENTRY_LIMIT },
+                cancel,
+                &mut found,
+            );
+        }
     }
-    collect(
-        root,
-        &path.with_extension(""),
-        DEPTH,
-        &mut { ENTRY_LIMIT },
-        cancel,
-        &mut found,
-    );
     found
 }
 
@@ -109,22 +167,30 @@ fn collect(
 }
 
 fn transcript(root: &Root, path: PathBuf, metadata: &std::fs::Metadata) -> Transcript {
+    let modified_ms = metadata.mtime() * 1_000 + metadata.mtime_nsec() / 1_000_000;
+    let created_ms = metadata
+        .created()
+        .ok()
+        .and_then(|created| created.duration_since(UNIX_EPOCH).ok())
+        .and_then(|created| i64::try_from(created.as_millis()).ok());
     Transcript {
         provider: root.provider,
         account: Arc::clone(&root.account),
         path,
-        modified_ms: metadata.mtime() * 1_000 + metadata.mtime_nsec() / 1_000_000,
+        created_ms: created_ms.unwrap_or(modified_ms),
+        modified_ms,
         len: metadata.len(),
     }
 }
 
 /// Puts `transcripts` in the order to read them: the latest first, so that
 /// recent days are complete soonest, but the copies of one conversation in
-/// the order they were written.
+/// the order they are known to have been there.
 ///
 /// Continuing a conversation on another account copies its transcript there,
 /// and a response counts for the transcript that is read first, which has to
-/// be the one of the account that used it.
+/// be the one of the account that used it. A helper's copy keeps the time its
+/// original was written, so that alone doesn't tell them apart.
 pub fn order(mut transcripts: Vec<Transcript>) -> VecDeque<Transcript> {
     transcripts.sort_by_key(|transcript| std::cmp::Reverse(transcript.modified_ms));
     let mut copies: HashMap<PathBuf, Vec<Transcript>> = HashMap::new();
@@ -137,8 +203,9 @@ pub fn order(mut transcripts: Vec<Transcript>) -> VecDeque<Transcript> {
     let mut ordered = VecDeque::with_capacity(names.len());
     for name in names {
         // The latest takes its earlier copies with it.
-        if let Some(copies) = copies.remove(&name) {
-            ordered.extend(copies.into_iter().rev());
+        if let Some(mut copies) = copies.remove(&name) {
+            copies.sort_by_key(|copy| (copy.there_ms(), copy.created_ms, copy.modified_ms));
+            ordered.extend(copies);
         }
     }
     ordered

@@ -115,6 +115,7 @@ pub(super) mod settings_watch;
 mod start_retryability_tests;
 #[cfg(test)]
 mod startup_tests;
+pub(in crate::host) mod transcript_flush;
 #[cfg(test)]
 mod transcript_retention_tests;
 #[cfg(test)]
@@ -957,6 +958,13 @@ fn changed_for_instance(
             }
             return;
         }
+        if matches!(
+            &update,
+            Update::Activity { .. } | Update::Latest(_) | Update::ConversationNameChanged
+        ) && let Some(flush) = host.services().transcript_flush()
+        {
+            flush.changed(id, stream.current_session().launch);
+        }
         match &update {
             Update::Activity { state, .. } if !stream.handle.is_ending() => {
                 super::unfinished::activity(&host, &stream.current_session(), *state);
@@ -983,6 +991,15 @@ fn changed_for_instance(
             && let Some(work) = host.services().work()
         {
             work.activity_changed(id);
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(&update, Update::Activity { state, .. } if state.at_rest())
+            && stream
+                .handle
+                .actor_identity()
+                .is_some_and(|identity| identity.record.predates_macos_watch_fix())
+        {
+            capacity::provider_retirement::wake();
         }
         if matches!(
             &update,
@@ -1026,16 +1043,19 @@ fn changed_for_instance(
                 super::unfinished::failed(&host, &stream.current_session());
             }
             if let Some(notifications) = host.services().notifications() {
-                let mut event = crate::notifications::Event::session(
-                    id,
-                    stream.session.launch.provider,
-                    stream.session.launch.recipe.working_directory.clone(),
-                    evidence.clone(),
+                let content = match &update {
+                    Update::AttentionContext { content, .. } => content.clone(),
+                    _ => None,
+                };
+                notifications.record(
+                    crate::notifications::Event::session(
+                        id,
+                        stream.session.launch.provider,
+                        stream.session.launch.recipe.working_directory.clone(),
+                        evidence.clone(),
+                    )
+                    .with_content(content),
                 );
-                if let Update::AttentionContext { content, .. } = &update {
-                    event.content = content.clone();
-                }
-                notifications.record(event);
             }
             if evidence.kind == crate::notifications::Kind::Waiting {
                 host.services().sandbox_approvals().provider_waiting(id);
@@ -1422,6 +1442,37 @@ pub(super) fn active_model(host: &SharedHost, chat_id: TerminalId) -> Option<Ser
         revision,
         model,
     })
+}
+
+/// Account usage reports and pending side answers a retained helper already
+/// published, replayed after `ChatAttached` so pre-attach adoption cannot lose
+/// them before a subscriber connects.
+pub(super) fn retained_attachment_reports(
+    host: &SharedHost,
+    chat_id: TerminalId,
+) -> Vec<ServerMessage> {
+    let Some(stream) = host.chat_presentation().stream(chat_id) else {
+        return Vec::new();
+    };
+    let handle = stream.lock().handle.clone();
+    let mut messages = Vec::new();
+    for report in handle.retained_account_reports() {
+        if let Update::AccountUsage {
+            report,
+            observed_at,
+        } = report
+        {
+            messages.push(ServerMessage::ChatAccountUsage {
+                chat_id,
+                report,
+                observed_at,
+            });
+        }
+    }
+    for answer in handle.retained_side_answers() {
+        messages.push(ServerMessage::ChatSideAnswer { chat_id, answer });
+    }
+    messages
 }
 
 fn current_session_snapshot(
@@ -3846,6 +3897,12 @@ pub(super) struct CloseTarget {
 }
 
 impl CloseTarget {
+    /// Who closes the chat, which a turn the close stops says; see
+    /// [`Handle::decide_close_cause`].
+    pub(super) fn decide_close_cause(&self, by: chat::StopCause) {
+        self.handle.decide_close_cause(by);
+    }
+
     fn capture(state: &HostState, record: &Record) -> Result<Self, ProtocolError> {
         if state.shutting_down() || state.chat_handoffs.contains_key(&record.session().id) {
             return Err(unavailable(

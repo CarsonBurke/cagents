@@ -29,8 +29,9 @@ import zipfile
 CLEAN_HOURS = 24
 FORMAT = 1
 ARCHIVE, RECORD = "target.tar.zst", "warm.json"
-# The runs whose output is kept: those that build and test a lane, and those that only compile it.
+# The runs whose output is kept: test lanes, compile checks, and release candidates.
 WORKFLOW, COMPILE_WORKFLOW = ".github/workflows/rust.yml", ".github/workflows/rust-compile.yml"
+RELEASE_WORKFLOW = ".github/workflows/release.yml"
 # What no later build reads: tests' scratch space.
 LEFT_OUT = ("tmp/*", "debug/incremental")
 # Clippy's settings, which Cargo follows only once a build has read them.
@@ -42,20 +43,22 @@ class Cold(Exception):
 
 
 def artifact_name(lane, workflow=WORKFLOW):
+    if workflow == RELEASE_WORKFLOW:
+        return f"release-warm-{lane}"
     return f"rust-warm-{'compile-' if workflow == COMPILE_WORKFLOW else ''}{lane}"
 
 
-def contents(root):
-    """Every tracked file and directory below ROOT, with what identifies its content."""
+def contents(root, ref="HEAD"):
+    """Every tracked file and directory below ROOT at REF, with what identifies its content."""
     def git(*arguments):
         return subprocess.run(["git", "-C", str(root), *arguments], check=True, capture_output=True, text=True).stdout
 
     found = {}
-    for line in git("ls-tree", "-r", "-t", "-z", "--full-tree", "HEAD").split("\0"):
+    for line in git("ls-tree", "-r", "-t", "-z", "--full-tree", ref).split("\0"):
         if line:
             identity, _, path = line.partition("\t")
             found[path] = identity
-    found["."] = git("rev-parse", "HEAD^{tree}").strip()
+    found["."] = git("rev-parse", f"{ref}^{{tree}}").strip()
     return found
 
 
@@ -67,18 +70,41 @@ def times(found, before, now):
 
 def give(root, dated):
     """Gives the files below ROOT their times. One that this checkout leaves out has none."""
+    root = Path(root).resolve()
     for path, (_, when) in dated.items():
+        if path == ".":
+            target = root
+        else:
+            parts = Path(path).parts
+            if not parts or Path(path).is_absolute() or ".." in parts:
+                raise ValueError(f"unsafe path in warm state: {path}")
+            target = root / path
+            parent = target.parent
+            if parent != root and not parent.resolve().is_relative_to(root):
+                raise ValueError(f"unsafe symlink parent in warm state: {path}")
         try:
-            os.utime(root / path, ns=(when, when), follow_symlinks=False)
+            os.utime(target, ns=(when, when), follow_symlinks=False)
         except FileNotFoundError:
             pass
+
+
+def give_state(root, state):
+    """Applies the file times recorded in STATE to ROOT."""
+    record = json.loads(Path(state).read_text())
+    if record.get("format") != FORMAT or not isinstance(record.get("files"), dict):
+        raise ValueError("invalid warm state record")
+    give(root, record["files"])
 
 
 class GitHub:
     """What a run may read of the repository's earlier ones."""
 
-    def __init__(self, repository, workflow=WORKFLOW):
+    def __init__(self, repository, workflow=WORKFLOW, *, events=None):
         self.repository, self.workflow = repository, workflow
+        if events is None:
+            self.events = ("workflow_dispatch",) if workflow == RELEASE_WORKFLOW else ("push", "workflow_run")
+        else:
+            self.events = tuple(events)
 
     def read(self, path):
         answer = subprocess.run(["gh", "api", f"repos/{self.repository}/{path}"], capture_output=True, text=True, timeout=60)
@@ -87,16 +113,18 @@ class GitHub:
         return json.loads(answer.stdout)
 
     def newest(self, lane, branch):
-        """The newest artifact for LANE that a run of BRANCH left which nobody asked for:
-        a push started it, or another workflow's run that a push did. A fork can name a
-        branch and an artifact like ours, so the run itself has to say what it was."""
+        """The newest artifact for LANE that a run of BRANCH left which this workflow
+        recognizes. A fork can name a branch and an artifact like ours, so the run
+        itself has to say what it was."""
         listed = self.read(f"actions/artifacts?per_page=20&name={artifact_name(lane, self.workflow)}")["artifacts"]
         for artifact in sorted(listed, key=lambda one: one["created_at"], reverse=True):
             of = artifact["workflow_run"] or {}
-            if artifact["expired"] or of.get("head_branch") != branch or of.get("head_repository_id") != of.get("repository_id"):
+            repo_id = of.get("repository_id")
+            if (artifact["expired"] or of.get("head_branch") != branch
+                    or repo_id is None or of.get("head_repository_id") != repo_id):
                 continue
             run = self.read(f"actions/runs/{of['id']}")
-            if run["event"] in ("push", "workflow_run") and run["path"].partition("@")[0] == self.workflow:
+            if run["event"] in self.events and run["path"].partition("@")[0] == self.workflow:
                 return artifact
         raise Cold(f"no run of {branch} left any output for this lane")
 
@@ -104,8 +132,11 @@ class GitHub:
         with open(path, "wb") as file:
             subprocess.run(["gh", "api", f"repos/{self.repository}/actions/artifacts/{artifact['id']}/zip"],
                            stdout=file, check=True, timeout=300)
+        hasher = hashlib.sha256()
         with open(path, "rb") as file:
-            digest = f"sha256:{hashlib.file_digest(file, 'sha256').hexdigest()}"
+            for chunk in iter(lambda: file.read(1024 * 1024), b""):
+                hasher.update(chunk)
+        digest = f"sha256:{hasher.hexdigest()}"
         if digest != artifact["digest"]:
             raise Cold(f"the download is not what GitHub lists: {digest}, not {artifact['digest']}")
 
@@ -114,63 +145,142 @@ def settings(files):
     return {path for path in files if path.rpartition("/")[2] in SETTINGS}
 
 
-def unpack(packed, target):
-    """Fills TARGET from the artifact PACKED, and returns its record."""
+def peek(packed):
+    """Reads and validates the record inside PACKED without extracting the archive."""
     with zipfile.ZipFile(packed) as archive:
         record = json.loads(archive.read(RECORD))
         if record["format"] != FORMAT:
             raise Cold("the output was kept in another format")
-        target.mkdir()
-        with archive.open(ARCHIVE) as source, subprocess.Popen(
-                ["tar", "--extract", "--use-compress-program=zstd -d", "--directory", str(target)],
-                stdin=subprocess.PIPE) as tar:
-            shutil.copyfileobj(source, tar.stdin, 4 * 1024 * 1024)
-            tar.stdin.close()
+    return record
+
+
+def unpack(packed, target):
+    """Fills TARGET from the artifact PACKED, and returns its record."""
+    if not shutil.which("zstd"):
+        raise Cold("zstd is not installed")
+    with zipfile.ZipFile(packed) as archive:
+        record = json.loads(archive.read(RECORD))
+        if record["format"] != FORMAT:
+            raise Cold("the output was kept in another format")
+        target.mkdir(parents=True)
+        with archive.open(ARCHIVE) as source, \
+                subprocess.Popen(["zstd", "-d", "-c"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as zstd, \
+                subprocess.Popen(["tar", "--extract", "--file", "-", "--directory", str(target)], stdin=zstd.stdout) as tar:
+            zstd.stdout.close()
+            try:
+                shutil.copyfileobj(source, zstd.stdin, 4 * 1024 * 1024)
+            except BrokenPipeError:
+                pass
+            finally:
+                zstd.stdin.close()
+        if zstd.returncode:
+            raise Cold(f"zstd exited {zstd.returncode}")
         if tar.returncode:
             raise Cold(f"tar exited {tar.returncode}")
     return record
 
 
-def start(root, target, state, lane, github, *, renews, branch="main"):
-    """Fills TARGET for LANE and dates the files below ROOT by it. STATE gets what
-    `keep` needs of it. RENEWS says that this run's own output is kept, so that
-    it starts from nothing when that is due."""
-    # Not beside STATE, whose directory is uploaded with the logs.
-    now, packed, aside = time.time_ns(), state.parent.with_name("warm.zip"), state.parent.with_name("warm-target")
-    found = contents(root)
+def write_state_atomic(state, payload):
+    """Atomically writes STATE so an interrupted step never leaves a partial file."""
+    pending = state.with_name(f".{state.name}.{os.getpid()}.tmp")
+    try:
+        pending.write_text(json.dumps(payload))
+        os.replace(pending, state)
+    except BaseException:
+        pending.unlink(missing_ok=True)
+        raise
+
+
+def start(root, target, state, lane, github, *, renews, branch="main", ref="HEAD",
+          date_root=None, builder=None, check_settings=True, fallback_lanes=()):
+    """Fills TARGET for LANE and dates the files below ROOT (or DATE_ROOT) by it.
+    STATE gets what `keep` needs of it. Pass date_root=False when the caller will
+    export and date the source later via `give_state`. RENEWS says that this run's
+    own output is kept, so that it starts from nothing when that is due."""
+    # Packed zip sits beside STATE's parent (not inside the uploaded log dir).
+    # Unpack aside on TARGET's filesystem so the final rename is atomic and never EXDEV.
+    now = time.time_ns()
+    target, state = Path(target).resolve(), Path(state).resolve()
+    state.parent.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    packed = state.parent.with_name("warm.zip")
+    aside = target.parent / f".warm-target-{os.getpid()}"
+    found = contents(root, ref=ref)
     record = {"clean": now}
     try:
-        artifact = github.newest(lane, branch)
-        github.download(artifact, packed)
-        # Aside, so that a step stopped halfway leaves nothing to build on.
-        kept = unpack(packed, aside)
-        age = (now - kept["clean"]) / 3.6e12
-        if renews and age > CLEAN_HOURS:
-            raise Cold(f"the output goes back {age:.0f} hours, and main starts over after {CLEAN_HOURS}")
-        if settings(found) != settings(kept["files"]):
-            raise Cold("Clippy's settings came or went")
+        kept = age = None
+        last_reason = None
+        for candidate in (lane, *fallback_lanes):
+            try:
+                artifact = github.newest(candidate, branch)
+                github.download(artifact, packed)
+                candidate_record = peek(packed)
+                candidate_age = (now - candidate_record["clean"]) / 3.6e12
+                if renews and candidate_age > CLEAN_HOURS:
+                    raise Cold(f"the output goes back {candidate_age:.0f} hours, and main starts over after {CLEAN_HOURS}")
+                if builder is not None and candidate_record.get("builder") != builder:
+                    raise Cold("the builder changed")
+                if check_settings and settings(found) != settings(candidate_record["files"]):
+                    raise Cold("Clippy's settings came or went")
+                # Aside, so that a step stopped halfway leaves nothing to build on.
+                shutil.rmtree(aside, ignore_errors=True)
+                kept = unpack(packed, aside)
+                age = candidate_age
+                break
+            except Exception as reason:
+                packed.unlink(missing_ok=True)
+                shutil.rmtree(aside, ignore_errors=True)
+                last_reason = reason
+        if kept is None:
+            raise last_reason or Cold(f"no run of {branch} left any output for this lane")
         dated = times(found, kept["files"], now)
-        give(root, dated)
+        if date_root is not False:
+            give(root if date_root is None else date_root, dated)
+        saved = {"format": FORMAT, "clean": kept["clean"], "files": dated}
+        if builder is not None:
+            saved["builder"] = builder
+        # Persist warm state before publishing target so no interrupt leaves a populated
+        # target without its matching source-time record.
+        write_state_atomic(state, saved)
+        if target.exists():
+            shutil.rmtree(target)
         aside.rename(target)
         record, said = kept, f"starting from main's output at {kept['sha']}, first built {age:.1f} hours ago"
     except Exception as reason:  # A lane that can build from nothing must.
         shutil.rmtree(aside, ignore_errors=True)
+        if target.exists():
+            shutil.rmtree(target)
         dated = times(found, {}, now)
-        give(root, dated)
+        if date_root is not False:
+            give(root if date_root is None else date_root, dated)
+        saved = {"format": FORMAT, "clean": record["clean"], "files": dated}
+        if builder is not None:
+            saved["builder"] = builder
+        write_state_atomic(state, saved)
         said = f"building from nothing: {reason}"
     finally:
         packed.unlink(missing_ok=True)
-    state.write_text(json.dumps({"format": FORMAT, "clean": record["clean"], "files": dated}))
+        if aside.exists():
+            shutil.rmtree(aside, ignore_errors=True)
     changed = sum(when == now for _, when in dated.values())
     return f"{said}; {changed} of {len(dated)} files and directories are new to it"
 
 
-def keep(target, state, out, sha):
+def keep(target, state, out, sha, *, left_out=LEFT_OUT):
     """Packs TARGET, and what STATE says of the files it was built from, into OUT."""
-    out.mkdir(parents=True)
-    record = json.loads(state.read_text())
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    record = json.loads(Path(state).read_text())
     (out / RECORD).write_text(json.dumps({**record, "sha": sha}))
-    # Cargo compares times below a second, which only this format keeps.
-    subprocess.run(["tar", "--create", "--format=posix", "--use-compress-program=zstd -T0 -3", "--file", str(out / ARCHIVE),
-                    "--directory", str(target), *(f"--exclude=./{path}" for path in LEFT_OUT), "."], check=True)
+    # Cargo compares times below a second, which POSIX pax keeps on both GNU and BSD tar.
+    tar_command = ["tar", "--create", "--format=pax", "--file", "-", "--directory", str(target),
+                   *(f"--exclude=./{path}" for path in left_out), "."]
+    tar_env = {**os.environ, "COPYFILE_DISABLE": "1"}
+    with subprocess.Popen(tar_command, stdout=subprocess.PIPE, env=tar_env) as tar, \
+            subprocess.Popen(["zstd", "-q", "-T0", "-3", "-f", "-o", str(out / ARCHIVE)], stdin=tar.stdout) as zstd:
+        tar.stdout.close()
+    if tar.returncode:
+        raise subprocess.CalledProcessError(tar.returncode, tar_command)
+    if zstd.returncode:
+        raise subprocess.CalledProcessError(zstd.returncode, ["zstd"])
     return f"kept {(out / ARCHIVE).stat().st_size / 1e6:.0f} MB"

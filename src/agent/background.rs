@@ -104,8 +104,7 @@ impl Background {
         let waits = state == ActivityState::Background;
         let count = self.tasks.len();
         if count > 0 {
-            let commands = self.tasks.listed.iter().all(|task| task.command);
-            let noun = if commands { "command" } else { "task" };
+            let noun = self.noun();
             return match (waits, count) {
                 (true, 1) => format!("Waiting for a background {noun}"),
                 (true, count) => format!("Waiting for {count} background {noun}s"),
@@ -131,12 +130,38 @@ impl Background {
         match (self.tasks.listed.as_slice(), self.tasks.len()) {
             (_, 0) => self.headline(state, now),
             ([task], 1) if !task.label.is_empty() => format!("Still running: {}", task.label),
-            (tasks, count) => {
-                let commands = tasks.iter().all(|task| task.command);
-                let noun = if commands { "command" } else { "task" };
-                let plural = if count == 1 { "" } else { "s" };
-                format!("{count} {noun}{plural} still running")
-            }
+            _ => self.heading(ActivityState::LeftRunning),
+        }
+    }
+
+    /// How many tasks go on for an agent in `state`, to stand over them where
+    /// each has a line of its own: "Waiting for 2 commands", or for one that
+    /// finished, "2 commands still running".
+    pub fn heading(&self, state: ActivityState) -> String {
+        let (noun, count) = (self.noun(), self.tasks.len());
+        let plural = if count == 1 { "" } else { "s" };
+        match (state == ActivityState::Background, count) {
+            (true, 1) => format!("Waiting for a {noun}"),
+            (true, count) => format!("Waiting for {count} {noun}s"),
+            (false, count) => format!("{count} {noun}{plural} still running"),
+        }
+    }
+
+    /// What stands before the name of the only task that goes on for an agent
+    /// in `state`: "Waiting for a command:" or "Still running:".
+    pub fn before_name(&self, state: ActivityState) -> String {
+        if state == ActivityState::Background {
+            format!("Waiting for a {}:", self.noun())
+        } else {
+            "Still running:".into()
+        }
+    }
+
+    fn noun(&self) -> &'static str {
+        if self.tasks.listed.iter().all(|task| task.command) {
+            "command"
+        } else {
+            "task"
         }
     }
 
@@ -246,6 +271,32 @@ mod tests {
         assert_eq!(
             Background::default().brief(ActivityState::Scheduled, 0),
             "Runs again by itself"
+        );
+    }
+
+    #[test]
+    fn a_heading_counts_what_is_listed_beneath_it() {
+        let heading = |state, tasks: &[Task]| {
+            let background = running(Tasks::new(tasks.iter().cloned()));
+            (background.heading(state), background.before_name(state))
+        };
+        let (make, watch) = (command("make"), Task::new(None, "watch the log", false));
+        let said = |heading: &str, before: &str| (heading.to_owned(), before.to_owned());
+        assert_eq!(
+            heading(ActivityState::Background, std::slice::from_ref(&make)),
+            said("Waiting for a command", "Waiting for a command:")
+        );
+        assert_eq!(
+            heading(ActivityState::LeftRunning, std::slice::from_ref(&watch)),
+            said("1 task still running", "Still running:")
+        );
+        assert_eq!(
+            heading(ActivityState::Background, &[make.clone(), make.clone()]).0,
+            "Waiting for 2 commands"
+        );
+        assert_eq!(
+            heading(ActivityState::LeftRunning, &[make, watch]).0,
+            "2 tasks still running"
         );
     }
 

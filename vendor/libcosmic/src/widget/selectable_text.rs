@@ -307,12 +307,20 @@ impl<'a, Message: Clone + 'static> Widget<Message, crate::Theme, Renderer> for S
             .downcast_ref::<TextState<<Renderer as iced_core::text::Renderer>::Paragraph>>();
         if state.is_keyboard_focused() {
             let cosmic = theme.cosmic();
-            let accent: Color = cosmic.accent.base.into();
+            let on: Color = theme.current_container().on.into();
+            let edge = if cosmic.is_high_contrast {
+                on
+            } else {
+                Color {
+                    a: on.a * 0.36,
+                    ..on
+                }
+            };
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: layout.bounds().expand(FOCUS_RING_GAP),
                     border: iced_core::Border {
-                        color: accent,
+                        color: edge,
                         width: 1.0,
                         radius: cosmic.corner_radii.radius_s.into(),
                     },

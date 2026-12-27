@@ -50,7 +50,7 @@ fn left_because(cause: Cause) -> Option<LeftBecause> {
         Cause::Usage => Some(LeftBecause::Usage),
         Cause::SignIn => Some(LeftBecause::SignIn),
         Cause::Capacity => Some(LeftBecause::Capacity),
-        Cause::Connection => None,
+        Cause::Connection | Cause::Start => None,
     }
 }
 
@@ -112,6 +112,7 @@ impl Stop<'_> {
             Cause::SignIn => {
                 format!("{} is signed out. Sign in to it under Accounts", account())
             }
+            Cause::Start => format!("{provider} could not start."),
             Cause::Capacity => format!("{provider} has no capacity for it now."),
             Cause::Connection => format!("{provider} lost its connection."),
         }
@@ -129,6 +130,9 @@ impl Stop<'_> {
             ),
             Cause::SignIn => {
                 format!("{AWAITING_SIGN_IN}: {says}, and the run {verb} by itself.")
+            }
+            Cause::Start => {
+                format!("{AWAITING_CAPACITY}: {says} The run {verb} by itself once it can start.")
             }
             Cause::Capacity => {
                 format!("{AWAITING_CAPACITY}: {says} The run {verb} by itself once it has.")
@@ -424,7 +428,7 @@ impl AutomationWait {
     /// What carries the run on where it is, after what stopped it.
     pub(super) fn prompt(self) -> &'static str {
         match self.cause {
-            Cause::Usage => chat::CONTINUE_PAST_LIMIT,
+            Cause::Usage | Cause::Start => chat::CONTINUE_PAST_LIMIT,
             Cause::SignIn => chat::CONTINUE_SIGNED_IN,
             Cause::Capacity => chat::CONTINUE_WITH_CAPACITY,
             Cause::Connection => chat::CONTINUE_CONNECTED,
@@ -436,7 +440,7 @@ impl AutomationWait {
     pub(super) fn due(self, waits: &WaitsFor, due: u64) -> u64 {
         match self.cause {
             Cause::SignIn => due.min(waits.seen_ms + account_selection::LOGIN_RECHECK),
-            Cause::Usage | Cause::Capacity | Cause::Connection => due,
+            Cause::Usage | Cause::Start | Cause::Capacity | Cause::Connection => due,
         }
     }
 }
@@ -523,6 +527,7 @@ impl LimitWait {
                             .is_none_or(|again| after(again, OFFLINE_RETRY) <= accounts.now())),
             ),
             Cause::Usage => stopped.then_some(false),
+            Cause::Start => Some(false),
         }
     }
 
@@ -571,7 +576,7 @@ impl Continuations {
         };
         if !runs && session.launch.session_id.is_none() {
             // Nothing says which conversation to open again.
-            give_up(host, held.run, None);
+            give_up(host, held.run, None, held.ended_turn);
             return Ok(None);
         }
         let accounts = AccountSelection::installation()?;
@@ -598,7 +603,13 @@ impl Continuations {
                 permission_mode: with_registry(host, |registry| {
                     registry.agent_chosen_mode(held.agent.id)
                 })?
-                .or_else(|| held.agent.spec.permission_mode.clone()),
+                // What its process runs in, which a launch spec can name
+                // otherwise.
+                .or_else(|| {
+                    let spec = &held.agent.spec;
+                    let mode = spec.permission_mode.as_deref()?;
+                    Some(crate::chat::permission_mode::process_mode(spec.provider, mode).to_owned())
+                }),
             },
         };
         let lineage = lineage_of(host, chat)?;

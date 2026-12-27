@@ -22,8 +22,6 @@ mod carrier;
 use carrier::{Carrier, Greeting, Link, LinkEnd, LinkLifecycle, StartFailure};
 mod identity;
 mod key;
-#[cfg(feature = "ui")]
-pub mod loopback;
 #[cfg(feature = "host")]
 #[doc(hidden)]
 pub use identity::load_or_create as load_or_create_id;
@@ -42,8 +40,6 @@ mod no_start_tests;
 pub mod placement;
 pub mod provision;
 mod reachability;
-#[cfg(feature = "ui")]
-pub mod remote_restart;
 mod shared_ssh;
 pub use shared_ssh::lead_shared_ssh_masters;
 mod ssh_carrier;
@@ -55,9 +51,9 @@ pub use reachability::{
 };
 #[cfg(feature = "ui")]
 pub use reachability::{may_be_asleep, may_be_waking};
-#[cfg(test)]
-use ssh_diagnostics::ssh_reason;
-use ssh_diagnostics::{network_failure, ssh_exit_diagnostics};
+use ssh_diagnostics::ssh_exit_diagnostics;
+#[doc(hidden)]
+pub use ssh_diagnostics::{network_failure, ssh_reason, ssh_remedy, telling_lines};
 #[cfg(all(feature = "test-support", feature = "ui"))]
 #[doc(hidden)]
 pub mod test_support;
@@ -1616,6 +1612,9 @@ fn known_from_path(path: &Path) -> io::Result<Vec<(DeviceId, Device)>> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Linked {
     pub device: Device,
+    /// The same device under the other names it is saved under. It may answer
+    /// under one of them where it doesn't under the first, as away from home.
+    pub also: Vec<Device>,
     /// Whether it is updated together with this computer. It is unless
     /// `devices.json` says `"update_together": false` for it.
     pub together: bool,
@@ -1630,7 +1629,7 @@ pub fn linked() -> io::Result<Vec<Linked>> {
 
 #[cfg(feature = "host")]
 fn linked_from_path(path: &Path) -> io::Result<Vec<Linked>> {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     let saved = read_devices(path)?;
     let is_apart = |saved: &SavedDevice| {
@@ -1644,17 +1643,24 @@ fn linked_from_path(path: &Path) -> io::Result<Vec<Linked>> {
         .filter(|saved| is_apart(saved))
         .filter_map(|saved| saved.device_id)
         .collect();
-    let mut known = BTreeSet::new();
-    let mut linked = Vec::new();
+    let mut known = BTreeMap::<DeviceId, usize>::new();
+    let mut linked = Vec::<Linked>::new();
     for saved in saved {
         let id = saved.device_id;
         let together = !is_apart(&saved) && id.is_none_or(|id| !apart.contains(&id));
         let Ok(device) = saved.into_connectable() else {
             continue;
         };
-        if id.is_none_or(|id| known.insert(id)) {
-            linked.push(Linked { device, together });
+        if let Some(at) = id.and_then(|id| known.get(&id)) {
+            linked[*at].also.push(device);
+            continue;
         }
+        known.extend(id.map(|id| (id, linked.len())));
+        linked.push(Linked {
+            device,
+            also: Vec::new(),
+            together,
+        });
     }
     Ok(linked)
 }
@@ -2144,7 +2150,8 @@ const FIND_REMOTE_CLI: &str = "find_cagents() { \
     fi; \
 }";
 
-fn remote_cli_command(executable: &str, arguments: &str) -> String {
+#[doc(hidden)]
+pub fn remote_cli_command(executable: &str, arguments: &str) -> String {
     if executable == DEFAULT_EXECUTABLE {
         // The remote user's shell may be fish or csh. Run the lookup in a
         // non-interactive POSIX shell and keep the remote PATH precedence.
@@ -2285,8 +2292,17 @@ fn plain_ssh() -> Command {
     ssh_options(&mut command, None);
     command
 }
+/// [`session_ssh`] joining any shared master for `host`, for UI port forwarding.
+#[cfg(feature = "ui")]
+#[doc(hidden)]
+pub fn joining_session_ssh(host: &str) -> Command {
+    let route = shared_ssh::joining(host);
+    session_ssh(&route, None)
+}
+
 /// [`plain_ssh`] for one command.
-fn lone_ssh() -> Command {
+#[doc(hidden)]
+pub fn lone_ssh() -> Command {
     let mut command = plain_ssh();
     never_master(&mut command);
     command
@@ -3278,7 +3294,12 @@ fn bridge_daemon_socket() -> io::Result<PathBuf> {
     // while a second look is under way, and streams that a daemon's end closed
     // all open again at once.
     static LOOKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = LOOKING.lock().unwrap_or_else(|p| p.into_inner());
+    // Whoever asked for this connection has given up by then. Looking for them
+    // all the same would only make those behind them wait longer.
+    let until = Instant::now() + crate::control::REMOTE_HANDSHAKE_TIMEOUT;
+    let Some(_one) = lock_until(&LOOKING, until) else {
+        return Err(io::Error::other(refused));
+    };
     let owner = crate::install_guard::staged_owner_bin(
         &crate::process::current_executable()?,
         true,
@@ -3289,6 +3310,22 @@ fn bridge_daemon_socket() -> io::Result<PathBuf> {
         return Err(io::Error::other(refused));
     }
     crate::terminal::ipc::daemon_socket_path()
+}
+
+/// Locks `mutex`, unless others hold it until then.
+fn lock_until(
+    mutex: &std::sync::Mutex<()>,
+    until: Instant,
+) -> Option<std::sync::MutexGuard<'_, ()>> {
+    use std::sync::TryLockError;
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() >= until => return None,
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
 }
 
 /// Runs on the selected host through SSH. stdout contains only framed protocol

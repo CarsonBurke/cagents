@@ -269,7 +269,7 @@ impl Cagents {
             }
             None => task,
         };
-        self.reconcile_chat_failure_presentations();
+        self.reconcile_shown_chats();
         // A refusal said in this update answers the draft as it left it.
         self.settle_composer_notes();
         if let Some(target) = closed_refresh {
@@ -325,7 +325,9 @@ impl Cagents {
         self.forget_answered_move_notes();
     }
 
-    pub(in crate::app) fn reconcile_chat_failure_presentations(&mut self) {
+    /// Has the chats in view show what no one of their updates is alone in
+    /// changing: their failures, and pictures of what waits to be sent.
+    pub(in crate::app) fn reconcile_shown_chats(&mut self) {
         for (card, visibility) in self.workspace.mounted_visibility() {
             if visibility != VisibilityClass::Visible {
                 continue;
@@ -334,6 +336,7 @@ impl Cagents {
                 && runtime.visible.load(Ordering::Relaxed)
             {
                 runtime.reconcile_failure_ui();
+                runtime.preview_queue();
             }
         }
     }
@@ -2676,19 +2679,13 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.close_footer_menus();
                 }
-                let scope = self.work_summary(target.card).scope;
-                let folder = self
-                    .pane_worktree_key(target.card, &scope)
-                    .map_or_else(|| self.active_folder_scope(), |key| self.folder_scope(&key));
-                if !folder {
-                    self.pane_inspectors.set_workspace_view(
-                        target.card,
-                        context_sections::WorkspaceView::SourceControl,
-                    );
-                }
-                self.context_sections.changes_shown = true;
-                return self
-                    .reveal_context_section(target.card, context_sections::Section::Workspace);
+                // The editor beside the chat lists every change the turn
+                // card has no room for.
+                // The same changes the bar's View changes opens.
+                return match self.changes_target(target.card) {
+                    Some((path, _)) => self.open_worktree_changes(target.card, path),
+                    None => Task::none(),
+                };
             }
             Action::ChangeSelect(target, key) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -2858,7 +2855,9 @@ impl Cagents {
                     runtime.composer_search_focused = true;
                     // The list may be scrolled to a row the arrows marked.
                     if let Some(row) = runtime.composer_menu_marked(transitioning, waiting) {
-                        return view::reveal_composer_row(target, row);
+                        let after_divider =
+                            runtime.composer_menu_row_after_divider(row, transitioning, waiting);
+                        return view::reveal_composer_row(target, row, after_divider);
                     }
                 }
             }
@@ -2875,7 +2874,9 @@ impl Cagents {
                 // The arrow says the search has the keyboard, as typing does.
                 runtime.composer_search_focused = true;
                 if let Some(row) = runtime.step_composer_menu(transitioning, waiting, backwards) {
-                    return view::reveal_composer_row(target, row);
+                    let after_divider =
+                        runtime.composer_menu_row_after_divider(row, transitioning, waiting);
+                    return view::reveal_composer_row(target, row, after_divider);
                 }
             }
             Action::ComposerActionsSubmit(target) => {
@@ -3709,6 +3710,11 @@ impl Cagents {
                     runtime.toggle_fold(&key);
                 }
             }
+            Action::TogglePlan(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.plan_collapsed = !runtime.plan_collapsed;
+                }
+            }
             Action::ToggleFailure(target, key) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && runtime
@@ -3803,51 +3809,18 @@ impl Cagents {
                 }
             }
             Action::OpenStartedAgent(target, agent) => {
-                if self.workspace_inputs_blocked() || self.navigation_completion_blocked() {
-                    return Task::none();
-                }
-                let Some(agent) = self
-                    .workspace_model
-                    .agents
-                    .iter()
-                    .find(|listed| listed.id == agent && !listed.closed)
-                    .cloned()
-                else {
-                    let closed = self.closed_pane(CardId::from_uuid(agent.as_uuid()));
-                    if let Some(closed) = closed.cloned() {
-                        // Uncovered first: it takes the focus as it goes.
-                        let uncovered = self.close_pane_inspector_overlay(target.card);
-                        let opened = self.reopen_closed_chat(&closed, "");
-                        return Task::batch([uncovered, opened.unwrap_or_else(Task::none)]);
-                    }
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "This agent is closed or not open on this computer.",
-                    ));
-                    return Task::none();
-                };
-                let started = agent.session.is_some() || agent.console.is_some();
-                let opened = if self.workspace_model.agent_view_scope(&agent).is_some() {
-                    let Some(opened) = self.open_agent_pane(&agent, "") else {
-                        return Task::none();
-                    };
-                    opened
-                } else if started {
-                    // Placed in no single view, a started agent is still
-                    // shown wherever its session is.
-                    self.open_agent_tab(&agent.id.to_string())
+                let never_ran = self.chat_runtime(target).is_some_and(|runtime| {
+                    runtime
+                        .activity
+                        .children
+                        .iter()
+                        .any(|child| child.agent == agent && agents::may_never_have_run(child))
+                });
+                return if never_ran {
+                    Self::read_unstarted_agent(target, agent)
                 } else {
-                    // Until it starts, only a pane the daemon already
-                    // placed for it can be shown.
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "This agent has not started yet; open it once it has.",
-                    ));
-                    return Task::none();
+                    self.open_started_agent(target, agent)
                 };
-                // An inspector covering a narrow pane gives it back, as
-                // choosing a subagent does.
-                return Task::batch([self.close_pane_inspector_overlay(target.card), opened]);
             }
             Action::OpenAutomation(_, id) => return self.open_automation(id),
             Action::AutomationsMore(target) => {
@@ -4008,6 +3981,13 @@ impl Cagents {
             }
             Action::OpenAgent(prefix) => {
                 return self.open_agent_tab(&prefix);
+            }
+            Action::UnstartedAgentRead {
+                target,
+                agent,
+                read,
+            } => {
+                return self.show_unstarted_agent(target, agent, read);
             }
             Action::SessionResolved(prefix, result) => {
                 return self.session_link_resolved(&prefix, result);

@@ -92,7 +92,7 @@ impl NextUp {
     pub(super) fn caption(&self, forecast: Option<&AccountForecast>) -> String {
         let percent = |basis_points: u16| format!("{:.0}%", f64::from(basis_points) / 100.0);
         let (period, window) = match self.window {
-            ScoredWindow::Session => ("session", forecast.and_then(|f| f.session.as_ref())),
+            ScoredWindow::Session => ("5-hour window", forecast.and_then(|f| f.session.as_ref())),
             ScoredWindow::Weekly | ScoredWindow::Other => {
                 ("week", forecast.and_then(|f| f.weekly.as_ref()))
             }
@@ -1147,7 +1147,7 @@ mod tests {
         };
         assert_eq!(
             session.caption(None),
-            "60% left with 43% of its session to go"
+            "60% left with 43% of its 5-hour window to go"
         );
         // Ahead of an even spend, but not of its recent pace: the caption
         // reconciles the advice with the account's own forecast.
@@ -1172,7 +1172,7 @@ mod tests {
         // The session's advice is not qualified by the weekly forecast.
         assert_eq!(
             session.caption(Some(&may)),
-            "60% left with 43% of its session to go"
+            "60% left with 43% of its 5-hour window to go"
         );
     }
 

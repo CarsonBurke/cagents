@@ -17,9 +17,14 @@ bench = false
 
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["ui"] }
+cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
 cagents-ui-kit = { path = "../cagents-ui-kit" }
 libcosmic.workspace = true
+tokio = { workspace = true, features = ["process", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
 
 [dev-dependencies]
 cagents = { path = "../..", default-features = false, features = ["test-support"] }
 cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

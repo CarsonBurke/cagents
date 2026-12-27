@@ -736,6 +736,39 @@ fn snapshot(windows: Vec<UsageWindow>, observed_at: Millis) -> UsageSnapshot {
     snapshot
 }
 
+/// A report that renews one limit leaves the other as old as it was, so the
+/// account's figures are dated by the older one.
+#[test]
+fn old_figures_are_dated_by_the_oldest_limit() {
+    let mut weekly = window(0.7, None);
+    weekly.key = "weekly".into();
+    weekly.kind = WindowKind::Weekly;
+    let mut usage = snapshot(vec![window(0.3, None), weekly], NOW);
+    assert_eq!(old_since(&usage, NOW), None);
+
+    let old = NOW - schedule::DISPLAY_STALE_AFTER - 1;
+    usage
+        .codex_partial_observations
+        .windows
+        .insert("weekly".into(), old);
+    assert_eq!(old_since(&usage, NOW), Some(old));
+
+    // Every limit renewed since the last full check is current.
+    let mut usage = snapshot(vec![window(0.3, None)], old);
+    usage
+        .codex_partial_observations
+        .windows
+        .insert("session".into(), NOW);
+    assert_eq!(old_since(&usage, NOW), None);
+
+    let usage = snapshot(vec![], old);
+    assert_eq!(
+        old_since(&usage, NOW),
+        Some(old),
+        "it has no limits to date"
+    );
+}
+
 #[test]
 fn usage_preview_rows_are_ticked_only_where_chosen_and_keep_identity() {
     let mut weekly = window(0.7, None);
@@ -767,7 +800,7 @@ fn usage_preview_rows_are_ticked_only_where_chosen_and_keep_identity() {
     );
     assert_eq!(chips.len(), 3);
     assert!(chips[0].text.starts_with("Weekly:"));
-    assert!(chips[1].text.starts_with("Session:"));
+    assert!(chips[1].text.starts_with("5-hour:"));
     assert!(chips[2].text.starts_with("Fable:"));
     let empty = Vec::new();
     assert!(
@@ -829,7 +862,7 @@ fn an_unreported_selection_falls_back_to_the_headline() {
         AccountUsageDisplay::Left,
     );
     assert_eq!(chips.len(), 1);
-    assert!(chips[0].text.starts_with("Session:"), "{}", chips[0].text);
+    assert!(chips[0].text.starts_with("5-hour:"), "{}", chips[0].text);
     assert!(
         chips[0]
             .tooltip
@@ -975,7 +1008,7 @@ fn account_rings_match_both_usage_modes_without_changing_tones() {
                 summary
                     .tooltip
                     .plain()
-                    .contains(&format!("Session: {percent}% {suffix}"))
+                    .contains(&format!("5-hour: {percent}% {suffix}"))
             );
             let previews = preview_chips(
                 &state,
@@ -988,7 +1021,7 @@ fn account_rings_match_both_usage_modes_without_changing_tones() {
                 mode,
             );
             assert_eq!(previews[0].usage_fraction, summary.usage_fraction);
-            assert_eq!(previews[0].text, format!("Session: {}", summary.text));
+            assert_eq!(previews[0].text, format!("5-hour: {}", summary.text));
         }
     }
 }
@@ -1160,6 +1193,85 @@ fn an_account_that_is_out_says_everywhere_when_it_is_back() {
             .find(|choice| choice.id == id)
             .unwrap();
         assert!(choice.detail.ends_with(&until), "{}", choice.detail);
+        // That stands in for the countdown its leading limit would have.
+        assert!(account.headline(NOW).unwrap().resets_at > Some(now));
+        assert_eq!(choice.resets_in, None);
+    }
+}
+
+/// The countdown is of whichever limit leads, which its tip names: a plan may
+/// have no week, only a shorter limit or a longer one.
+#[test]
+fn the_reset_countdown_names_the_limit_it_is_of() {
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.now_ms = NOW;
+    let id = app.account_ui.add_managed_fixture(Provider::Codex, 11_549);
+    let now = unix_seconds(NOW);
+    let session = window(0.2, Some(now + 2 * 3_600 + 14 * 60));
+    let monthly = UsageWindow {
+        key: "monthly".into(),
+        kind: WindowKind::Other,
+        label: "Monthly".into(),
+        span_secs: Some(30 * 86_400),
+        ..window(0.2, Some(now + 12 * 86_400))
+    };
+    for (windows, left, tip) in [
+        (vec![session.clone()], "2h 14m", "5-hour: resets in 2h 14m"),
+        (vec![monthly], "12d", "Monthly: resets in 12d"),
+    ] {
+        app.account_ui
+            .account_mut(&id)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(snapshot(windows, NOW));
+        let choices = app.account_ui.choices(AccountUsageDisplay::Left);
+        let choice = choices.0[&Provider::Codex]
+            .accounts
+            .iter()
+            .find(|choice| choice.id == id)
+            .unwrap();
+        let countdown = choice.resets_in.as_ref().unwrap();
+        assert_eq!(
+            (countdown.text.as_str(), countdown.tip.as_str()),
+            (left, tip)
+        );
+    }
+}
+
+/// Beside "updated yesterday", a bare `2h 14m` would read as part of it, so
+/// the countdown says there what it counts.
+#[test]
+fn a_countdown_after_an_old_figures_age_says_what_it_counts() {
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.now_ms = NOW;
+    let id = app.account_ui.add_managed_fixture(Provider::Codex, 11_550);
+    let resets_at = unix_seconds(NOW) + 2 * 3_600 + 14 * 60;
+    for (observed_at, old, expected) in [
+        (NOW, false, "2h 14m"),
+        (
+            NOW - schedule::DISPLAY_STALE_AFTER - 1,
+            true,
+            "resets in 2h 14m",
+        ),
+    ] {
+        app.account_ui
+            .account_mut(&id)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(snapshot(vec![window(0.43, Some(resets_at))], observed_at));
+        let choices = app.account_ui.choices(AccountUsageDisplay::Left);
+        let choice = choices.0[&Provider::Codex]
+            .accounts
+            .iter()
+            .find(|choice| choice.id == id)
+            .unwrap();
+        assert_eq!(
+            choice.detail.contains(" · updated "),
+            old,
+            "{}",
+            choice.detail
+        );
+        assert_eq!(choice.resets_in.as_ref().unwrap().text, expected);
     }
 }
 
@@ -1183,9 +1295,9 @@ fn an_account_to_choose_says_how_old_its_figure_is_once_it_is_old() {
             .clone()
     };
     let fresh = detail(&mut app, NOW);
-    assert!(fresh.ends_with("Session: 57% left"), "{fresh}");
+    assert!(fresh.ends_with("5-hour: 57% left"), "{fresh}");
     let old = detail(&mut app, NOW - schedule::DISPLAY_STALE_AFTER - 1);
-    assert!(old.contains("Session: 57% left · updated "), "{old}");
+    assert!(old.contains("5-hour: 57% left · updated "), "{old}");
 }
 
 #[test]
@@ -1275,7 +1387,7 @@ fn a_current_chip_states_what_is_left_and_when_it_resets() {
     assert_eq!(chip.words(), "62% left · resets in 2h 14m");
     assert_eq!(chip.usage_fraction, Some(0.62));
     assert_eq!(chip.tone, ChipTone::Current);
-    assert!(chip.tooltip.plain().contains("Session: 62% left"));
+    assert!(chip.tooltip.plain().contains("5-hour: 62% left"));
     assert_eq!(
         reset_countdown(&window(0.38, Some(reset)), NOW).as_deref(),
         Some("2h 14m")
@@ -1309,13 +1421,13 @@ fn the_account_gauge_leads_with_the_main_week_whatever_is_marked_binding() {
         // The week leads even while session is at 5% left and Fable is 0%.
         assert_eq!(
             gauge.label,
-            format!("Weekly usage: {figure}, Session: {shorter_figure} · 1h 00m")
+            format!("Weekly usage: {figure}, 5-hour: {shorter_figure} · 1h 00m")
         );
         assert_eq!(gauge.fraction, fraction);
         assert_eq!(gauge.tone, ChipTone::Current);
         assert_eq!(
             gauge.shorter_warning,
-            Some((format!("Session: {shorter_figure} · 1h 00m"), ChipTone::Low))
+            Some((format!("5-hour: {shorter_figure} · 1h 00m"), ChipTone::Low))
         );
         let text = gauge.text();
         let lines: Vec<&str> = text.lines().collect();
@@ -1323,7 +1435,7 @@ fn the_account_gauge_leads_with_the_main_week_whatever_is_marked_binding() {
             lines[0].starts_with(&format!("Weekly: {figure}, resets ")),
             "{lines:?}"
         );
-        assert!(lines[1].starts_with("Session: "), "{lines:?}");
+        assert!(lines[1].starts_with("5-hour: "), "{lines:?}");
         assert!(lines[2].starts_with("Fable: "), "{lines:?}");
     }
 }
@@ -1343,7 +1455,7 @@ fn the_account_gauge_does_not_present_a_refilled_window_as_current() {
         observed,
     )));
     let gauge = account_gauge(&state, NOW, AccountUsageDisplay::Left).unwrap();
-    assert_eq!(gauge.label, "Session usage: 70% left");
+    assert_eq!(gauge.label, "5-hour usage: 70% left");
     // The limit was the refilled week's, so it no longer colours the ring.
     assert_eq!(gauge.tone, ChipTone::Current);
     assert!(
@@ -1381,7 +1493,7 @@ fn the_account_gauge_says_when_it_is_limited_or_out_of_date() {
     assert_eq!(gauge.tone, ChipTone::Exhausted);
     assert!(gauge.label.starts_with("Out of usage"), "{}", gauge.label);
     assert!(
-        gauge.label.ends_with(", Session usage: 70% left"),
+        gauge.label.ends_with(", 5-hour usage: 70% left"),
         "{}",
         gauge.label
     );
@@ -1417,7 +1529,7 @@ fn the_account_gauge_says_when_it_is_limited_or_out_of_date() {
     let usage = snapshot(vec![window(0.3, Some(now + 3_600))], observed);
     let gauge = account_gauge(&state_with(Some(usage)), NOW, AccountUsageDisplay::Left).unwrap();
     assert_eq!(gauge.tone, ChipTone::Stale);
-    assert_eq!(gauge.label, "Session usage: 70% left, not current");
+    assert_eq!(gauge.label, "5-hour usage: 70% left, not current");
     assert!(gauge.text().contains("\nUpdated "), "{}", gauge.text());
 }
 
@@ -1579,9 +1691,25 @@ fn every_summary_of_an_account_leads_with_its_main_week() {
         );
         assert_eq!(choice.usage_fraction, fraction);
         assert_eq!(
+            choice.resets_in,
+            Some(&ResetCountdown {
+                text: reset.into(),
+                tip: format!("Weekly: resets in {reset}"),
+            })
+        );
+        assert_eq!(
             choice.shorter.is_some_and(|shorter| shorter.warns),
             expected_shorter_warns
         );
+        app.settings.show_reset_countdown = false;
+        let accounts = app.chat_accounts(Provider::Codex, &recipe).unwrap();
+        assert!(
+            accounts
+                .choices
+                .iter()
+                .all(|choice| choice.resets_in.is_none())
+        );
+        app.settings.show_reset_countdown = true;
     }
 }
 
@@ -1874,7 +2002,7 @@ fn an_expired_limiting_window_stops_coloring_current_usage_as_exhausted() {
     assert_eq!(
         before_shorter.text,
         format!(
-            "Session: out until {}",
+            "5-hour: out until {}",
             account::format_local_moment(now, unix_seconds(before))
         )
     );
@@ -1897,12 +2025,12 @@ fn an_expired_limiting_window_stops_coloring_current_usage_as_exhausted() {
         assert_eq!(summary.usage_fraction, Some(0.8));
         assert_eq!(summary.tone, ChipTone::Current);
         let tooltip = summary.tooltip.plain();
-        assert!(tooltip.contains("Session: Refilled"), "{tooltip}");
+        assert!(tooltip.contains("5-hour: Refilled"), "{tooltip}");
         assert!(!tooltip.contains("Limited until it resets"), "{tooltip}");
     }
     let selected = vec!["window:session".to_owned()];
     let preview = preview_chips(account, "Codex", NOW, Some(&selected), mode);
-    assert_eq!(preview[0].text, "Session: Refilled");
+    assert_eq!(preview[0].text, "5-hour: Refilled");
     assert_eq!(preview[0].tone, ChipTone::Stale);
     let choices = app
         .account_ui

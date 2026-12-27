@@ -51,7 +51,9 @@ impl Version {
         for program in [
             "versions/one/bin/cagents",
             "versions/one/bin/cagentsd",
+            "versions/one/bin/cagents-ui",
             "versions/two/bin/cagents",
+            "versions/two/bin/cagents-ui",
         ] {
             let program = root.join(program);
             fs::create_dir_all(program.parent().unwrap()).unwrap();
@@ -60,6 +62,7 @@ impl Version {
         }
         fs::set_permissions(root.join("versions"), fs::Permissions::from_mode(0o700)).unwrap();
         symlink("versions/one", root.join("current")).unwrap();
+        symlink("versions/two", root.join("next")).unwrap();
         let tree = root.join("versions/two");
         fill(&tree.join("bin/cagentsd"));
         Self { installation, tree }
@@ -184,11 +187,22 @@ impl Service {
     }
 
     fn data(&self) -> PathBuf {
-        self.fixture
-            .root
-            .path()
-            .join("data")
-            .join(cagents::instance::STORAGE_NAME)
+        #[cfg(target_os = "macos")]
+        {
+            self.fixture
+                .root
+                .path()
+                .join("home/Library/Application Support")
+                .join(format!("dev.cagents.{}", cagents::instance::STORAGE_NAME))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.fixture
+                .root
+                .path()
+                .join("data")
+                .join(cagents::instance::STORAGE_NAME)
+        }
     }
 
     /// Where the projects and chats are saved.

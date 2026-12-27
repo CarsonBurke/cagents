@@ -138,6 +138,48 @@ fn supervisors(lease: &Metadata, daemon: Option<u32>) -> io::Result<Vec<PinnedPr
     Ok(found)
 }
 
+#[cfg(any(target_os = "macos", test))]
+const ARGUMENT_EIO_ATTEMPTS: usize = 5;
+#[cfg(target_os = "macos")]
+const ARGUMENT_EIO_PAUSE: Duration = Duration::from_millis(2);
+
+#[cfg(any(target_os = "macos", test))]
+fn is_supervisor_from_arguments<F>(mut read_first_argument: F, pause: Duration) -> io::Result<bool>
+where
+    F: FnMut() -> io::Result<Option<Vec<u8>>>,
+{
+    for attempt in 1..=ARGUMENT_EIO_ATTEMPTS {
+        match read_first_argument() {
+            Ok(first) => return Ok(first.as_deref() == Some(SUPERVISOR_NAME.to_bytes())),
+            // Darwin's KERN_PROCARGS2 answers EIO while a process is mid-exec
+            // or tearing down its address space. Retry briefly so a starting
+            // supervisor is not missed, then skip exiting processes.
+            Err(error) if error.raw_os_error() == Some(libc::EIO) => {
+                if attempt == ARGUMENT_EIO_ATTEMPTS {
+                    return Ok(false);
+                }
+                if !pause.is_zero() {
+                    std::thread::sleep(pause);
+                }
+            }
+            // Darwin answers EINVAL for zombies, exiting, and protected processes.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::InvalidInput
+                        | io::ErrorKind::InvalidData
+                ) || error.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(target_os = "macos")]
 fn supervisor(
     pid: u32,
@@ -146,23 +188,14 @@ fn supervisor(
 ) -> io::Result<Option<PinnedProcess>> {
     // Darwin does not let a process rename itself; its first argument stays
     // SUPERVISOR_NAME from exec on.
-    let is_supervisor = |pid| match crate::process::inspect::arguments(pid) {
-        Ok(arguments) => {
-            Ok(arguments.arguments.first().map(Vec::as_slice) == Some(SUPERVISOR_NAME.to_bytes()))
-        }
-        // Darwin answers EINVAL for zombies, exiting, and protected processes.
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::PermissionDenied
-                    | io::ErrorKind::InvalidInput
-                    | io::ErrorKind::InvalidData
-            ) || error.raw_os_error() == Some(libc::ESRCH) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
+    let is_supervisor = |pid| {
+        is_supervisor_from_arguments(
+            || {
+                crate::process::inspect::arguments(pid)
+                    .map(|arguments| arguments.arguments.into_iter().next())
+            },
+            ARGUMENT_EIO_PAUSE,
+        )
     };
     if !is_supervisor(pid)? {
         return Ok(None);
@@ -187,4 +220,53 @@ fn supervisor(
         return Ok(None);
     }
     Ok(Some(pinned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_argument_eio_retries_and_still_detects_a_starting_supervisor() {
+        let mut attempts = 0;
+        let found = is_supervisor_from_arguments(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(io::Error::from_raw_os_error(libc::EIO))
+                } else {
+                    Ok(Some(SUPERVISOR_NAME.to_bytes().to_vec()))
+                }
+            },
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(found);
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn persistent_argument_eio_skips_exiting_process_without_failing() {
+        let mut attempts = 0;
+        let found = is_supervisor_from_arguments(
+            || {
+                attempts += 1;
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            },
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(!found);
+        assert_eq!(attempts, ARGUMENT_EIO_ATTEMPTS);
+    }
+
+    #[test]
+    fn unexpected_argument_error_still_propagates() {
+        let error = is_supervisor_from_arguments(
+            || Err(io::Error::from_raw_os_error(libc::ENOMEM)),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOMEM));
+    }
 }

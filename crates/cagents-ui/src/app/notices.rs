@@ -194,6 +194,8 @@ pub(super) enum NoticeKey {
     UpdateVerification(String),
     /// cagents was updated to this version.
     Updated(String),
+    /// The person went back to this earlier version by choice.
+    WentBackByChoice(String),
     /// This version didn't work here, so another one is back.
     WentBack(String),
     /// Updating couldn't begin. Trying again withdraws it.
@@ -1244,19 +1246,24 @@ fn notice_detail_text<'a>(text: impl Into<Cow<'a, str>> + 'a) -> widget::Selecta
 }
 
 /// A notice's underlying reason, kept to a few lines so one long error chain
-/// cannot crowd the rest of the notices out of the popup. Notices offers the
-/// rest of it: see [`notice_details`](super::notice_details).
+/// cannot crowd the rest of the notices out of the popup, the last fading
+/// where there is more. It selects and copies as [`notice_detail`] does, and
+/// Notices offers the rest of it: see [`notice_details`](super::notice_details).
 pub(super) fn notice_surface_details<'a>(
     text: impl Into<Cow<'a, str>> + 'a,
 ) -> Element<'a, Message> {
-    notice_detail_text(text).ellipsize(NOTICE_DETAIL_CUT).into()
+    crate::ui_controls::FadeText::caption(text)
+        // As `notice_detail_text` sets it, so neither moves a line.
+        .line_height(cosmic::iced::widget::text::LineHeight::default())
+        .font(cosmic::font::default())
+        .selectable()
+        .lines(NOTICE_DETAIL_LINES)
+        .width(Length::Fill)
+        .into()
 }
 
+/// How many lines [`notice_surface_details`] holds a reason to.
 pub(super) const NOTICE_DETAIL_LINES: usize = 4;
-
-/// How [`notice_surface_details`] cuts them.
-pub(super) const NOTICE_DETAIL_CUT: cosmic::iced::widget::text::Ellipsize =
-    cosmic::iced::widget::text::Ellipsize::End(EllipsizeHeightLimit::Lines(NOTICE_DETAIL_LINES));
 
 /// Button styling for a control inside a `notice_surface`.
 pub(super) fn notice_surface_button() -> cosmic::theme::Button {

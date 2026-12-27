@@ -36,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [cli, editor, ui, host]
+        lane: [cli, editor, ui, host, dictate, cef]
     steps:
       - name: Check out the tested revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -102,6 +102,21 @@ jobs:
           fi
           tar -xJf "$archive" -C "$RUNNER_TEMP"
           printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+
+      # Kept with the build output; scripts/sherpa-onnx-libs checks the pinned SHA-256.
+      - name: Prepare the pinned sherpa-onnx libraries
+        if: matrix.lane == 'dictate'
+        run: |
+          libs=$(scripts/sherpa-onnx-libs "$PWD/target/sherpa-onnx")
+          printf 'SHERPA_ONNX_LIB_DIR=%s\n' "$libs" >> "$GITHUB_ENV"
+
+      # Kept with the build output; scripts/cef-dist checks the pinned archive marker.
+      - name: Prepare the pinned CEF distribution
+        if: matrix.lane == 'cef'
+        run: |
+          cef=$PWD/target/cef
+          CEF_PATH="$cef" python3 -I -B scripts/cef-dist ensure > /dev/null
+          printf 'CEF_PATH=%s\n' "$cef" >> "$GITHUB_ENV"
 
       - name: Check and lint every target
         id: check

@@ -1861,6 +1861,10 @@ impl Cagents {
         if let Some(answer) = self.pane_image_key(&event, captured) {
             return answer;
         }
+        // Behind an image open over it, Find in a chat pane closes on Escape.
+        if let Some(answer) = self.pane_find_key(&event, captured) {
+            return answer;
+        }
         // Behind an image open over it, a subagent's transcript goes back to
         // the conversation's.
         if let Some(answer) = self.pane_subagent_key(&event, captured) {

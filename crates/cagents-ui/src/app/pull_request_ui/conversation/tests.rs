@@ -131,6 +131,25 @@ fn lists_follow_the_inspected_conversation_and_its_revisions() {
     assert!(!state.lists_work());
 }
 
+/// How far back a long chat was looked through is not the reader's concern;
+/// that it couldn't be read at all is.
+#[test]
+fn only_a_chat_that_cannot_be_read_says_so() {
+    for coverage in [
+        TranscriptCoverage::Partial,
+        TranscriptCoverage::Empty { partial: true },
+    ] {
+        assert_eq!(coverage_note(&coverage), None);
+    }
+    let reason = "This chat's transcript could not be found.".to_owned();
+    assert_eq!(
+        coverage_note(&TranscriptCoverage::Unavailable {
+            reason: reason.clone()
+        }),
+        Some(reason)
+    );
+}
+
 #[test]
 fn a_lost_watch_keeps_the_list_that_arrived() {
     let conversation = TerminalId::new();
@@ -1441,7 +1460,7 @@ fn a_rows_menu_offers_what_the_row_has() {
     ]
     .into_iter()
     .chain(COPIES)
-    .chain(["—", "Show changes", "Copy path", "Show in file manager"])
+    .chain(["—", "View changes", "Copy path", "Show in file manager"])
     .collect();
     assert_eq!(labels(&entries), expected, "its branch is copied with it");
     let action = |label: &str| {
@@ -1475,8 +1494,8 @@ fn a_rows_menu_offers_what_the_row_has() {
         Some(Action::OpenFolder(path)) if path == Path::new("/repo/fix-cache")
     ));
     assert!(matches!(
-        action("Show changes"),
-        Some(Action::ShowChanges { card: shown, path })
+        action("View changes"),
+        Some(Action::OpenChanges { card: shown, path })
             if shown == card && path == Path::new("/repo/fix-cache")
     ));
 
@@ -1523,7 +1542,7 @@ fn a_rows_menu_offers_what_the_row_has() {
     assert_eq!(
         labels(&entries),
         [
-            "Show changes",
+            "View changes",
             "Copy branch",
             "Copy path",
             "Show in file manager"
@@ -1546,7 +1565,7 @@ fn a_rows_menu_offers_what_the_row_has() {
             None,
             None
         )),
-        ["Show changes", "Copy path", "Show in file manager"]
+        ["View changes", "Copy path", "Show in file manager"]
     );
     // A candidate filed from the worktree is opened first.
     let candidate = uuid::Uuid::new_v4();
@@ -1564,7 +1583,7 @@ fn a_rows_menu_offers_what_the_row_has() {
         [
             "Open candidate",
             "—",
-            "Show changes",
+            "View changes",
             "Copy path",
             "Show in file manager"
         ]
@@ -1831,11 +1850,11 @@ fn a_runs_work_says_what_it_did_and_what_is_left() {
                 None,
                 "Edited files here · 1 uncommitted change there now · /switched",
             ),
-            ("#4", None, "Pushed to #4 · Not read from GitHub yet"),
+            ("#4", None, "Pushed to #4 · State not known yet"),
             (
                 "unscanned",
                 None,
-                "Edited files here · Changes not read yet · /unscanned",
+                "Edited files here · Changes not known yet · /unscanned",
             ),
             (
                 "clean",

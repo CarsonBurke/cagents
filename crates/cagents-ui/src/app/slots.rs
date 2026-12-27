@@ -428,206 +428,89 @@ const RECENT_PANES: usize = 64;
 
 pub(super) const CONTROL_ID: &str = "workspace-view.control";
 
-/// The mark of the slot what is opened next goes into.
-const OPENS_HERE: &str = "Opens here";
-
-/// The control in a slot's band that chooses another pane for it.
-const SWAP: &str = "Swap";
 /// The control that opens a pane in a new slot, beside the tab strip and on
 /// an empty workspace alike.
 const ADD_SLOT: &str = "Add slot";
 
 pub(super) const ADD_CONTROL_ID: &str = "workspace-view.add";
 
-/// The height of the accent indicator bar along the top of the marked slot.
-const SLOT_TARGET_BAR_HEIGHT: f32 = 2.0;
 /// Maximum number of quick-add open panes listed on an empty workspace page.
 const EMPTY_WORKSPACE_QUICK_PANES: usize = 5;
 
+/// Owned workspace-slot props for a pane's hover-revealed corner actions and
+/// picker-target fill.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct SlotFrameProps {
+pub(super) struct SlotCornerProps {
     pub(super) slot: usize,
-    pub(super) target: bool,
-    /// Agent provider running in the slot, if any.
-    pub(super) provider: Option<crate::agent::Provider>,
-    /// Pane title shown ahead of `origin` when distinct from the channel/folder
-    /// name, so two agents from the same channel tell apart in adjacent slots.
-    pub(super) pane_title: Option<String>,
-    /// Primary origin label (channel title, worktree branch, or folder name).
-    pub(super) origin: String,
-    /// Secondary project name, shown muted beside `origin` when distinct.
-    pub(super) project: Option<String>,
-    /// Full tooltip for the origin (e.g. "project · channel").
-    pub(super) place: String,
     /// Action label for jumping to this pane's home outside the workspace.
     pub(super) home_label: Option<&'static str>,
-    /// Whether another slot sits to the right, so the header aligns its
-    /// trailing rule with the pane splitter below.
-    pub(super) has_trailing_rule: bool,
+    /// True only while the slot picker is open to replace this exact slot.
+    pub(super) picker_target: bool,
 }
 
-fn slot_origin_label<'a>(props: &SlotFrameProps) -> Element<'a, Message> {
-    let text: Element<'a, Message> = if let Some(pane_title) = props.pane_title.as_deref() {
-        let mut combined = pane_title.to_owned();
-        let muted_start = combined.len();
-        if !props.origin.is_empty() {
-            combined.push_str(" \u{b7} ");
-            combined.push_str(&props.origin);
-        }
-        if let Some(project) = props.project.as_deref() {
-            combined.push_str(" \u{b7} ");
-            combined.push_str(project);
-        }
-        let end = combined.len();
-        let fade = crate::ui_controls::fade_text(combined)
-            .class(cosmic::theme::Text::Default)
-            .width(Length::Fill);
-        if end > muted_start {
-            fade.tint(
-                muted_start..end,
-                cosmic::theme::Text::Custom(design::secondary_text),
-            )
-            .into()
-        } else {
-            fade.into()
-        }
-    } else if props.origin.is_empty() {
-        iced::widget::Space::new().width(Length::Fill).into()
-    } else if let Some(project) = props.project.as_deref() {
-        let combined = format!("{} \u{b7} {project}", props.origin);
-        let project_start = props.origin.len();
-        let end = combined.len();
-        crate::ui_controls::fade_text(combined)
-            .class(cosmic::theme::Text::Default)
-            .tint(
-                project_start..end,
-                cosmic::theme::Text::Custom(design::secondary_text),
-            )
-            .width(Length::Fill)
-            .into()
-    } else {
-        crate::ui_controls::fade_text(props.origin.clone())
-            .class(cosmic::theme::Text::Default)
-            .width(Length::Fill)
-            .into()
-    };
-    if props.place.is_empty() {
-        text
-    } else {
-        crate::interaction::tooltip(text, props.place.clone())
-    }
-}
-
-pub(super) fn slot_frame_view<'a>(
+/// The three split-view actions shown in the pane's top-right hover/focus
+/// group, beside the pane's own inspector toggle when present.
+pub(super) fn slot_corner_buttons<'a>(
     card: CardId,
-    props: &SlotFrameProps,
+    props: &SlotCornerProps,
     modal_open: bool,
-    pane: Element<'a, Message>,
-) -> Element<'a, Message> {
-    let slot = props.slot;
-    let target = props.target;
+    fade: crate::ui_controls::Fade,
+    dense: bool,
+    tip_above: bool,
+) -> Vec<Element<'a, Message>> {
+    let slot = props.slot + 1;
     let enabled = !modal_open;
+    let finish = |mut button: crate::ui_controls::IconButton<'a, Message>| -> Element<'a, Message> {
+        button = button.fade(fade.clone());
+        if dense {
+            button = button.dense();
+        }
+        if tip_above {
+            button = button.tip_above();
+        }
+        button.into()
+    };
 
-    let mut trailing: Vec<Element<'a, Message>> = Vec::with_capacity(4);
-    if target {
-        trailing.push(crate::interaction::tooltip(
-            crate::ui_controls::badge(OPENS_HERE, design::Tone::Themed(design::accent_color)),
-            "What you open next replaces this slot",
-        ));
-    }
-    trailing.push(crate::interaction::tooltip(
-        crate::ui_controls::button::quiet(SWAP)
-            .icon(Icon::Repeat)
-            .compact()
-            .name(format!("Swap slot {}", slot + 1))
+    let mut buttons: Vec<Element<'a, Message>> = Vec::with_capacity(3);
+    buttons.push(finish(
+        crate::ui_controls::icon_button(Icon::Repeat, "Choose another pane for this slot")
+            .name(format!("Choose another pane for slot {slot}"))
             .on_press_maybe(enabled.then_some(Message::Slots(Action::Pick(Pick::Replace(card))))),
-        "Choose another pane for this slot",
     ));
     if let Some(home_label) = props.home_label {
-        trailing.push(
+        buttons.push(finish(
             crate::ui_controls::icon_button(Icon::Open, home_label)
-                .dense()
-                .name(format!("{home_label} (slot {})", slot + 1))
-                .on_press_maybe(enabled.then_some(Message::Slots(Action::OpenInChannel(card))))
-                .into(),
-        );
-    }
-    trailing.push(
-        crate::ui_controls::icon_button(Icon::Close, "Remove from workspace (keeps pane open)")
-            .dense()
-            .name(format!("Remove slot {} from workspace", slot + 1))
-            .on_press_maybe(enabled.then_some(Message::Slots(Action::Remove(card))))
-            .into(),
-    );
-
-    let mut band_children: Vec<Element<'a, Message>> = Vec::with_capacity(4);
-    band_children.push(slot_number(slot, target));
-    if let Some(provider) = props.provider {
-        band_children.push(crate::ui_controls::passive_icon(
-            crate::ui_controls::provider_icon(provider),
-            design::LEADING_ICON_SIZE,
+                .name(format!("{home_label} (slot {slot})"))
+                .on_press_maybe(enabled.then_some(Message::Slots(Action::OpenInChannel(card)))),
         ));
     }
-    band_children.push(slot_origin_label(props));
-    band_children.push(
-        widget::row::with_children(trailing)
-            .spacing(space::XXS)
-            .align_y(Alignment::Center)
-            .into(),
-    );
-    let band_row = widget::row::with_children(band_children)
-        .spacing(space::S)
-        .align_y(Alignment::Center)
-        .padding([space::XXS, space::S])
-        .width(Length::Fill);
+    buttons.push(finish(
+        crate::ui_controls::icon_button(Icon::Minus, "Remove from workspace (keeps pane open)")
+            .name(format!("Remove slot {slot} from workspace"))
+            .on_press_maybe(enabled.then_some(Message::Slots(Action::Remove(card)))),
+    ));
+    buttons
+}
 
-    // Every slot keeps the exact same 2px top indicator band so moving the
-    // target mark between slots never shifts pane content vertically.
-    let target_bar = widget::container(iced::widget::Space::new())
+/// Soft translucent target fill laid over a slot's pane ONLY while the slot
+/// picker is actively targeting it. Always keeps one layer node around `pane`
+/// so opening or closing the picker never remounts pane widget state.
+pub(super) fn slot_target_fill_view<'a>(
+    picker_target: bool,
+    pane: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let fill = widget::container(iced::widget::Space::new())
         .width(Length::Fill)
-        .height(Length::Fixed(SLOT_TARGET_BAR_HEIGHT))
+        .height(Length::Fill)
         .class(cosmic::theme::Container::custom(move |theme| {
             widget::container::Style {
-                background: Some(iced::Background::Color(if target {
-                    design::accent_color(theme)
-                } else {
-                    iced::Color::TRANSPARENT
-                })),
+                background: picker_target.then(|| {
+                    iced::Background::Color(design::accent_color(theme).scale_alpha(0.08))
+                }),
                 ..Default::default()
             }
         }));
-
-    let header_body = widget::container(widget::column::with_children(vec![
-        target_bar.into(),
-        band_row.into(),
-    ]))
-    .width(Length::Fill)
-    .class(cosmic::theme::Container::custom(move |theme| {
-        let base = design::raised(theme);
-        let fill = if target {
-            design::mix(base, design::accent_color(theme), 0.10)
-        } else {
-            base
-        };
-        widget::container::Style {
-            background: Some(iced::Background::Color(fill)),
-            ..Default::default()
-        }
-    }));
-
-    let header: Element<'a, Message> = if props.has_trailing_rule {
-        widget::row::with_children(vec![header_body.into(), design::vertical_rule()])
-            .height(Length::Shrink)
-            .width(Length::Fill)
-            .into()
-    } else {
-        header_body.into()
-    };
-
-    widget::column::with_children(vec![header, design::horizontal_rule(), pane])
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    crate::interaction::layer(pane, fill.into())
 }
 
 impl Cagents {
@@ -1700,13 +1583,13 @@ impl Cagents {
         Some(slot_number(slot, target))
     }
 
-    /// What a slot's tab tip adds: its number, and on the marked slot what
-    /// the mark means.
+    /// What a slot's tab tip adds: its number, and on the active slot what
+    /// happens when another pane is opened.
     pub(super) fn slots_tab_note(&self, card: CardId) -> Option<String> {
         let (slot, target) = self.slots_tab_slot(card)?;
         let slot = slot + 1;
         Some(if target {
-            format!("Slot {slot} \u{b7} {OPENS_HERE}: what you open next replaces this pane")
+            format!("Slot {slot} \u{b7} What you open next replaces this pane")
         } else {
             format!("Slot {slot}")
         })
@@ -1727,41 +1610,16 @@ impl Cagents {
         Some((slot, self.slots_target() == Some(card)))
     }
 
-    /// Owned props for [`slot_frame_view`].
-    pub(super) fn slot_frame_props(&self, card: CardId) -> SlotFrameProps {
-        let (slot, target) = self.slots_tab_slot(card).unwrap_or_default();
-        let (origin, project, mut place, home_label) = self.slot_frame_origin(card);
-        let provider = self.card_provider(card);
-        let pane_title = self
-            .card_state(card)
-            .map(|state| self.card_display_title(state).to_owned())
-            .filter(|title| !title.is_empty() && *title != origin);
-        if let Some(title) = &pane_title {
-            if place.is_empty() {
-                place = title.clone();
-            } else {
-                place = format!("{title} \u{b7} {place}");
-            }
-        }
-        if let Some(provider) = provider.map(crate::agent::Provider::label) {
-            if place.is_empty() {
-                place = provider.to_owned();
-            } else if !place.contains(provider) {
-                place.push_str(" \u{b7} ");
-                place.push_str(provider);
-            }
-        }
-        let has_trailing_rule = slot + 1 < self.slots_ui.slots.cards().len();
-        SlotFrameProps {
+    /// Owned props for a workspace slot's hover-revealed corner actions and
+    /// picker-target fill.
+    pub(super) fn slot_corner_props(&self, card: CardId) -> SlotCornerProps {
+        let (slot, _) = self.slots_tab_slot(card).unwrap_or_default();
+        let home_label = self.slot_home_label(card);
+        let picker_target = self.slot_picker_target() == Some(card);
+        SlotCornerProps {
             slot,
-            target,
-            provider,
-            pane_title,
-            origin,
-            project,
-            place,
             home_label,
-            has_trailing_rule,
+            picker_target,
         }
     }
 
@@ -1856,22 +1714,14 @@ impl Cagents {
         }
     }
 
-    /// Frames a slot's pane under a band naming its slot, outlined in the
-    /// accent with "Opens here" in the band on the slot what is opened next
-    /// goes into. Every slot has the same frame and band, so the mark moving
-    /// changes no pane's widgets, and the label shows at any slot width
-    /// without covering the pane.
+    /// Wraps a workspace slot's pane with the soft picker-target fill overlay
+    /// (transparent at rest, tinted only while the slot picker targets it).
     pub(super) fn slot_frame<'a>(
         &self,
         card: CardId,
         pane: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        slot_frame_view(
-            card,
-            &self.slot_frame_props(card),
-            self.modal_is_open(),
-            pane,
-        )
+        slot_target_fill_view(self.slot_picker_target() == Some(card), pane)
     }
 
     /// Where a slot's pane lives outside the workspace: the channel holding

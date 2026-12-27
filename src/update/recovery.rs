@@ -302,7 +302,8 @@ impl Census {
     }
     /// How conversation `id` was launched.
     #[cfg(feature = "host")]
-    pub(super) fn chat_launch(&self, id: crate::model::TerminalId) -> Option<&crate::chat::Launch> {
+    #[doc(hidden)]
+    pub fn chat_launch(&self, id: crate::model::TerminalId) -> Option<&crate::chat::Launch> {
         let chat = self.chats.iter().find(|chat| chat.id == id)?;
         Some(&chat.launch)
     }
@@ -2273,10 +2274,12 @@ impl Context {
 fn census_name(job: &str) -> String {
     format!("{job}.census.json")
 }
-pub(super) fn census_path(state: &Path, job: &str) -> PathBuf {
+#[doc(hidden)]
+pub fn census_path(state: &Path, job: &str) -> PathBuf {
     state.join(census_name(job))
 }
-pub(super) fn outcome_path(state: &Path, job: &str) -> PathBuf {
+#[doc(hidden)]
+pub fn outcome_path(state: &Path, job: &str) -> PathBuf {
     state.join(format!("{job}.recovery.json"))
 }
 

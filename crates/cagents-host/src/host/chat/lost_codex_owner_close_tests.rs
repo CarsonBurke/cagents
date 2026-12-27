@@ -423,6 +423,14 @@ fn a_provider_inherits_nothing_from_its_holder() {
         .collect::<Vec<_>>();
     #[cfg(target_os = "macos")]
     let descriptors = {
+        use std::os::unix::fs::MetadataExt;
+        // The child is the test binary itself; its `__mod_init_func`
+        // constructor runs `test_binary_setup!` -> `pin_own_image()`, which
+        // opens `current_exe()` read-only (`O_CLOEXEC`) on macOS. Allow only
+        // that exact read-only regular vnode and fail on any other FD > 2.
+        let own_image = std::fs::metadata(&executable).unwrap();
+        let open_vnodes =
+            crate::process::inspect::open_files(record.root.pid as u32, 64).unwrap_or_default();
         // SAFETY: the kernel record contains only integers.
         let mut entries: [libc::proc_fdinfo; 64] = unsafe { std::mem::zeroed() };
         let bytes = std::mem::size_of_val(&entries) as libc::c_int;
@@ -441,7 +449,16 @@ fn a_provider_inherits_nothing_from_its_holder() {
         entries[..written as usize / entry]
             .iter()
             .filter(|fd| fd.proc_fd > 2)
-            .map(|fd| fd.proc_fd)
+            .filter(|fd| {
+                !open_vnodes.iter().any(|file| {
+                    file.descriptor == fd.proc_fd
+                        && file.regular
+                        && !file.writable
+                        && file.device == own_image.dev()
+                        && file.inode == own_image.ino()
+                })
+            })
+            .map(|fd| (fd.proc_fd, fd.proc_fdtype))
             .collect::<Vec<_>>()
     };
     assert!(record.root.is_current());

@@ -40,7 +40,7 @@ pub enum Error {
     /// Its publisher took it back, or never offered it to this computer.
     #[error("cagents {version} is not offered at the moment")]
     Gone { version: String },
-    #[error("the next version needs {} MB more space on the disk", megabytes(*missing))]
+    #[error("the next version needs {} more free disk space", space_needed(*missing))]
     Space { missing: u64 },
     #[error(transparent)]
     Fetch(#[from] FetchError),
@@ -93,8 +93,18 @@ impl Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-fn megabytes(bytes: u64) -> u64 {
-    bytes.div_ceil(1_000_000)
+fn space_needed(bytes: u64) -> String {
+    let mb = bytes.div_ceil(1_000_000).max(1);
+    if mb < 1_000 {
+        return format!("{mb} MB");
+    }
+    let tenths = mb.div_ceil(100);
+    let (whole, frac) = (tenths / 10, tenths % 10);
+    if frac == 0 {
+        format!("{whole} GB")
+    } else {
+        format!("{whole}.{frac} GB")
+    }
 }
 
 fn failed(what: &Path, error: &io::Error) -> Error {
@@ -188,8 +198,8 @@ pub struct Stager<'a> {
     /// everybody yet. Nobody asked to run it, so one that did not work here
     /// stays refused.
     pub first: Option<&'a str>,
-    /// Whether this computer also takes versions that their publisher does not
-    /// offer to everybody yet.
+    /// Whether this computer also takes nightlies, which are not offered to
+    /// everybody.
     pub early: bool,
 }
 
@@ -308,6 +318,7 @@ impl Stager<'_> {
             return Ok(None);
         };
         let state = self.read_status(&mut patience)?;
+        let state = self.read_nightly(state, &mut patience);
         // Somebody pressed a button, here or on another computer, that named
         // the version offered then. Should it be taken back meanwhile, their
         // press does not bring it here all the same.
@@ -328,12 +339,14 @@ impl Stager<'_> {
             version: gone.version.clone(),
         });
         let ahead = |version: &String| newer(version, &latest).unwrap_or(false);
+        let candidate = state
+            .candidate
+            .clone()
+            .filter(|version| self.early && ahead(version) && self.nightly_up_to(&state, version));
         // What is ready because somebody asked for that very version stays,
         // until everybody is offered something newer.
         let ready = state.staged.filter(|staged| staged.asked);
         let ready = ready.map(|staged| staged.version).filter(ahead);
-        let candidate = state.candidate.filter(|_| self.early);
-        let candidate = candidate.filter(ahead);
         let first = wanted
             .map(|(version, named)| {
                 let asked = named || self.first == Some(version.as_str());
@@ -442,7 +455,20 @@ impl Stager<'_> {
             && (!newer(version, latest).unwrap_or(false)
                 || self.first == Some(version)
                 || asked()
-                || (self.early && state.candidate.as_deref() == Some(version)))
+                || (self.early && self.nightly_up_to(state, version)))
+    }
+
+    /// Whether `version` is not newer than the nightly that is offered, nor
+    /// withheld. As with the releases for everybody, a newer one takes nothing
+    /// back by itself.
+    fn nightly_up_to(&self, state: &State, version: &str) -> bool {
+        let named = state.candidate.as_deref();
+        // One from before the last that was withheld can be offered again.
+        let withheld = state.withheld.as_deref().is_some_and(|withheld| {
+            version == withheld
+                || (named != Some(version) && !newer(version, withheld).unwrap_or(false))
+        });
+        !withheld && named.is_some_and(|named| newer(version, named).is_ok_and(|newer| !newer))
     }
 
     /// Why `tree` is not offered any more, as far as one look can tell; `None`
@@ -487,6 +513,13 @@ impl Stager<'_> {
             return Ok(Some(reason));
         }
         let latest = patience.persist(|| self.feed.latest())?;
+        let ahead = |latest: &String| newer(version, latest).unwrap_or(false);
+        // Whoever asks does not wait long, and only a nightly needs this.
+        let state = if latest.as_ref().is_some_and(ahead) {
+            self.read_nightly(state, &mut patience)
+        } else {
+            state
+        };
         Ok(latest
             .filter(|latest| !self.offered(&state, version, latest))
             .map(|_| {
@@ -498,35 +531,53 @@ impl Stager<'_> {
     /// Everything known about the versions, with what the publisher says about
     /// them now. Without a word from them, what they said before stands.
     fn read_status(&self, patience: &mut Patience) -> Result<State> {
-        let status = self.feed.status(patience)?;
-        // Not before that, which can take minutes.
-        let mut state = self.install.state();
-        let Some(status) = status else {
-            return Ok(state);
+        let Some(status) = self.feed.status(patience)? else {
+            return Ok(self.install.state());
         };
-        let newer = |state: &State| status.age() > (state.status_turn, state.status_number);
-        if !newer(&state) {
-            return Ok(state);
-        }
-        let note = |state: &mut State| {
+        Ok(self.note(self.install.state(), |state| {
             // Somebody else may have read a newer one meanwhile.
-            if !newer(state) {
-                return;
+            if status.age() > (state.status_turn, state.status_number) {
+                (state.status_turn, state.status_number) = status.age();
+                state.withdrawn = status.withdrawn(self.feed.target);
             }
-            (state.status_turn, state.status_number) = status.age();
-            state.withdrawn = status.withdrawn(self.feed.target);
-            state.candidate.clone_from(&status.candidate);
-        };
+        }))
+    }
+
+    /// What is `known`, with the nightly that is offered now, if this computer
+    /// takes them. Unless that can be read, what was said before stands.
+    fn read_nightly(&self, known: State, patience: &mut Patience) -> State {
+        let nightly = self.early.then(|| self.feed.nightly(patience)).flatten();
+        self.note(known, |state| {
+            if let Some(nightly) = &nightly {
+                state.candidate = Some(nightly.version.clone());
+                state.withheld.clone_from(&nightly.withheld);
+            }
+        })
+    }
+
+    /// Remembers what the publisher says, and returns it with all that is `known`.
+    fn note(&self, known: State, note: impl Fn(&mut State)) -> State {
+        let mut state = known.clone();
         note(&mut state);
-        let noted = self
-            .install
-            .lock()
-            .and_then(|lock| self.install.update_state(&lock, note));
-        Ok(noted.unwrap_or_else(|error| {
+        if state == known {
+            return state;
+        }
+        let noted = self.install.lock().and_then(|lock| {
+            self.install.update_state(&lock, |state| {
+                // What was taken back may not have been written down before.
+                let age = (known.status_turn, known.status_number);
+                if age > (state.status_turn, state.status_number) {
+                    (state.status_turn, state.status_number) = age;
+                    state.withdrawn.clone_from(&known.withdrawn);
+                }
+                note(state);
+            })
+        });
+        noted.unwrap_or_else(|error| {
             // It counts now, also if the disk is full.
             tracing::warn!(%error, "could not remember what became of the releases");
             state
-        }))
+        })
     }
 }
 
@@ -589,4 +640,51 @@ fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn space_needed_formats_megabytes_and_gigabytes_cleanly() {
+        assert_eq!(space_needed(0), "1 MB");
+        assert_eq!(space_needed(1), "1 MB");
+        assert_eq!(space_needed(500_000), "1 MB");
+        assert_eq!(space_needed(1_000_000), "1 MB");
+        assert_eq!(space_needed(300_000_000), "300 MB");
+        assert_eq!(space_needed(999_000_000), "999 MB");
+        assert_eq!(space_needed(1_000_000_000), "1 GB");
+        assert_eq!(space_needed(1_000_000_001), "1.1 GB");
+        assert_eq!(space_needed(1_450_000_000), "1.5 GB");
+        assert_eq!(space_needed(1_500_000_000), "1.5 GB");
+        assert_eq!(space_needed(1_950_000_000), "2 GB");
+        assert_eq!(space_needed(2_000_000_000), "2 GB");
+        assert_eq!(space_needed(3_000_000_000), "3 GB");
+    }
+
+    #[test]
+    fn space_error_reads_plainly_in_mb_or_gb() {
+        assert_eq!(
+            Error::Space {
+                missing: 300_000_000
+            }
+            .to_string(),
+            "the next version needs 300 MB more free disk space"
+        );
+        assert_eq!(
+            Error::Space {
+                missing: 1_500_000_000
+            }
+            .to_string(),
+            "the next version needs 1.5 GB more free disk space"
+        );
+        assert_eq!(
+            Error::Space {
+                missing: 3_000_000_000
+            }
+            .to_string(),
+            "the next version needs 3 GB more free disk space"
+        );
+    }
 }

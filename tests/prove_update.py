@@ -1087,9 +1087,31 @@ class FreshEyesTrials(unittest.TestCase):
             self.assertEqual(watch.seen, ["versions/0.2.21-1c7fc09e3d79", "versions/0.2.20"])
 
     def test_window_button_and_false_error_detection(self):
-        seen = {"r1": "chat-1", "r2": "Update to 0.2.21"}
+        seen = {"r1": "chat-1", "r2": "- Update to 0.2.21"}
         self.assertEqual(proof.update_button_ref(seen, "0.2.21"), "r2")
+        self.assertEqual(proof.update_button_text(seen, "0.2.21"), "Update to 0.2.21")
         self.assertIsNone(proof.update_button_ref({"r1": "chat-1"}, "0.2.21"))
+        short = {"r1": "Updates", "r2": "Updated to 0.2.21", "r3": "Update failed", "r4": " Update "}
+        self.assertEqual(proof.update_button_ref(short, "0.2.21"), "r4")
+        self.assertEqual(proof.update_button_text(short, "0.2.21"), "Update")
+        self.assertIsNone(
+            proof.update_button_ref(
+                {"r1": "Updates", "r2": "Updated to 0.2.21", "r3": "Update failed"},
+                "0.2.21",
+            )
+        )
+        updating = {"r1": "Updating this chat…", "r3": "Updating to 0.2.21"}
+        self.assertIsNone(proof.update_button_ref(updating, "0.2.21"))
+        self.assertEqual(proof.update_button_text(updating, "0.2.21", include_updating=True), "Updating to 0.2.21")
+        short_updating = {"r1": "Updating this chat…", "r4": "Updating…"}
+        self.assertIsNone(proof.update_button_ref(short_updating, "0.2.21"))
+        self.assertEqual(proof.update_button_ref(short_updating, "0.2.21", include_updating=True), "r4")
+        self.assertEqual(proof.update_button_text(short_updating, "0.2.21", include_updating=True), "Updating…")
+        self.assertEqual(
+            proof.update_button_text({"r1": "Updating..."}, "0.2.21", include_updating=True),
+            "Updating...",
+        )
+        self.assertIsNone(proof.update_button_text({"r1": "Updating this chat…"}, "0.2.21", include_updating=True))
         self.assertIsNone(proof.window_update_error(seen))
         self.assertEqual(
             proof.window_update_error({"r1": "Couldn't update to 0.2.21"}),
@@ -1099,6 +1121,62 @@ class FreshEyesTrials(unittest.TestCase):
             proof.window_update_error({"r1": "This version has only just taken over. Try again in a minute"}),
             "Try again in a minute",
         )
+
+    def test_window_double_press_skips_stale_second_click_once_button_vanishes(self):
+        run = object.__new__(proof.InstalledProof)
+        run.at_desktop = threading.Lock()
+        run.extra_presses = []
+        run.extra_presses_lock = threading.Lock()
+        clicks, focuses = [], []
+        seen_frames = iter([
+            {"r1": "chat-1"},  # main window already followed to 0.2.21: button is gone
+            {"r2": "Updating to 0.2.21"},  # second window still shows Updating, then disappears during click
+        ])
+        run.seen = lambda: next(seen_frames)
+        run.focus_window_id = lambda wid: focuses.append(wid)
+
+        def fake_rehearse(*args):
+            clicks.append(args)
+            if args == ("drive", "click", "Updating to 0.2.21"):
+                raise RuntimeError("no visible text matching 'Updating to 0.2.21'")
+
+        run.rehearse = fake_rehearse
+        leg = {"leg": 1}
+        run.start_window_double_press(leg, "0.2.21", "t1", 10, 20)
+        for thread in run.extra_presses:
+            thread.join(timeout=5.0)
+        self.assertEqual(clicks, [
+            ("drive", "click", "--stale-ok", "t1"),
+            ("drive", "click", "Updating to 0.2.21"),
+        ])
+        self.assertEqual(focuses, [20, 10])
+        self.assertEqual(leg["window_presses"], [
+            {"window": "main_window", "click": 1, "clicked": "t1"},
+            {"window": "main_window", "click": 2, "clicked": None},
+            {
+                "window": "second_window",
+                "id": 20,
+                "clicked": None,
+                "gone": "no visible text matching 'Updating to 0.2.21'",
+            },
+        ])
+
+    def test_leg_hold_extra_scales_for_owners_size_reprepare(self):
+        run = object.__new__(proof.InstalledProof)
+        run.options = SimpleNamespace(back_in_trial=True, broken_current=False, chats=60, profile="full")
+        run.route = ["0.2.20", "0.2.21", "0.2.20", "0.2.21"]
+        run.next_ready_ms = {"0.2.21": 15000}
+        self.assertEqual(run.leg_hold_extra(1), 0)
+        self.assertEqual(run.leg_hold_extra(3), 62)
+        run.options.chats = 4
+        self.assertEqual(run.leg_hold_extra(3), 27)
+        run.options.chats = None
+        run.options.profile = "full"
+        self.assertEqual(run.leg_hold_extra(3), 27)
+        run.options.profile = "scale"
+        self.assertEqual(run.leg_hold_extra(3), 62)
+        run.options = SimpleNamespace(back_in_trial=True, broken_current=False)
+        self.assertEqual(run.leg_hold_extra(3), 27)
 
     def test_back_in_trial_checks_links_and_state_failed(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
@@ -1145,6 +1223,8 @@ class FreshEyesTrials(unittest.TestCase):
             run.prefix = prefix
             run.broken_name = "0.2.21-abc"
             run.broken_previous = "versions/0.2.20"
+            run.broken_tries_log = Path(folder) / "broken-tries.log"
+            run.broken_tries_log.write_text("cagents\ncagentsd\n", encoding="utf-8")
             run.serving_since = 0.0
             run.legs = [{"leg": 2}]
             failures = []
@@ -1154,18 +1234,38 @@ class FreshEyesTrials(unittest.TestCase):
             self.assertEqual(failures, [])
             self.assertEqual(run.legs[-1]["recovered_current"], "versions/0.2.20")
             self.assertEqual(run.legs[-1]["state_failed"], ["0.2.21"])
+            self.assertEqual(run.legs[-1]["broken_tries"], {"cagents": 1, "cagentsd": 1})
 
-            # Missing replacement and refusal are reported as switch failures on leg 2.
+            # Missing replacement, refusal, and exceeding the try cap are reported as switch failures on leg 2.
             (prefix / "current").unlink()
             (prefix / "current").symlink_to("versions/0.2.21-abc")
             (prefix / "previous").symlink_to("versions/0.2.20")
             (prefix / "state.json").write_text(json.dumps({"failed": []}))
+            run.broken_tries_log.write_text("cagents\n" + "cagentsd\n" * 4, encoding="utf-8")
             with patch.object(proof, "comes_true", lambda cond, seconds: cond()):
                 run.wait_for_broken_current_recovery("0.2.21", 3)
             self.assertEqual(
                 failures,
-                [("broken_current_not_replaced", 2), ("previous_not_cleared", 2), ("broken_current_not_refused", 2)],
+                [
+                    ("broken_current_not_replaced", 2),
+                    ("previous_not_cleared", 2),
+                    ("broken_current_not_refused", 2),
+                    ("broken_current_retried_too_many_times", 2),
+                ],
             )
+
+            # Zero invocations of the broken shim also reports a switch failure.
+            failures.clear()
+            (prefix / "current").unlink()
+            (prefix / "current").symlink_to("versions/0.2.20")
+            (prefix / "previous").unlink()
+            (prefix / "state.json").write_text(json.dumps({
+                "failed": [{"tree": "0.2.21-abc", "version": "0.2.21", "reason": "it could not start on this computer"}]
+            }))
+            run.broken_tries_log.write_text("", encoding="utf-8")
+            with patch.object(proof, "comes_true", lambda cond, seconds: cond()):
+                run.wait_for_broken_current_recovery("0.2.21", 3)
+            self.assertEqual(failures, [("broken_current_never_tried", 2)])
 
     def test_double_press_in_trial_records_presses_and_rejects_failures(self):
         run = object.__new__(proof.InstalledProof)
@@ -1251,8 +1351,9 @@ class FreshEyesTrials(unittest.TestCase):
                     patch.object(proof.torture, "close_process_pin"):
                 ended, _, pid = run.broken_current_fallback(leg, "0.2.20", 10, 11)
             self.assertEqual((ended, pid, failures), (1.0, 42, []))
-            self.assertEqual((cur_bin / "cagents").read_bytes(), b"")
-            self.assertEqual((cur_bin / "cagentsd").read_bytes(), b"#!/bin/sh\nexit 126\n")
+            self.assertEqual(run.broken_tries_log, root / "broken-tries.log")
+            self.assertIn(b"exit 126\n", (cur_bin / "cagents").read_bytes())
+            self.assertIn(b"exit 126\n", (cur_bin / "cagentsd").read_bytes())
             self.assertEqual((prev_bin / "cagents").read_bytes(), b"#!/bin/sh\necho intact\n")
             self.assertEqual((prev_bin / "cagentsd").read_bytes(), b"#!/bin/sh\necho intact\n")
             self.assertTrue(run.use_starter)

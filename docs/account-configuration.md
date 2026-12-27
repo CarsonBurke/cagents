@@ -151,8 +151,9 @@ daemon records the authenticated agent lineage and, when local, its session
 with the reset attempt. A provider can take a few minutes to show a refill it
 has confirmed; the result then says so, with the command that reads the account
 again. The reset you used is no longer listed until the provider reports one
-again. Account linking, default changes, and removal require
-your own system terminal.
+again. An agent with **Full approvals** can also link, restore, archive and
+remove accounts and change the default, as you can from a system terminal; one
+whose approvals are limited can't.
 
 Each attempt has an idempotency key. If the result is uncertain, cagents reads
 the account again and shows the reported state. It never automatically retries
@@ -292,7 +293,10 @@ Accounts pane and the status bar show which account they start on meanwhile. An
 automation goes by the same choice unless you name an account in it. Choose **Automatic** in Settings →
 Accounts to have cagents compare every account for each new chat; clear
 a project choice to inherit the provider's. Existing saved chats retain
-their previous account.
+their previous account. A new agent that still waits for a free slot starts on
+the account its project has by then, unless an account was named for it or
+cagents can't confirm that it keeps its permission mode there. An agent of your
+own that names no mode, with no default set, takes the new account's own.
 
 On **Automatic**, an account that may bill each use comes after every account on a plan
 with room. Before new work starts on such an account, cagents reads every plan whose
@@ -332,7 +336,8 @@ it; a chat whose own provider keeps a wakeup or job stays where it is, since
 the move would cancel it.
 
 Sending a message or closing the chat keeps it from being asked to finish, and
-once it works again Stop stops it as usual. The message goes to an account with
+once it works again Stop stops it as usual. Asking Codex for its goal with
+`/goal` alone doesn't. The message goes to an account with
 usage left, and takes the chat there. With none left it stays in the composer,
 and the chat waits for you to send it. A message you lined up before the account
 ran out comes instead of the stopped turn too, also if you closed its window
@@ -384,7 +389,7 @@ come.
   still out, the chat waits again. What you have lined up goes after the turn
   this finishes, as it does after **Continue on**.
 - **Don't continue** keeps it stopped, also after a restart, until you press
-  **Continue by itself again** or, once usage is back, **Start now**. Stop does
+  **Resume when back** or, once usage is back, **Start now**. Stop does
   the same. A message from you or another agent can still start it.
 - Sending a message or closing the chat ends the wait. So does closing every
   pane that shows it or deleting its channel, and a chat that has no process
@@ -855,7 +860,7 @@ under `~/.local/share/cagents/accounts/`. The account list in
 replaced configuration directory can lose the list while every home is intact.
 
 To restore a managed home, use its provider and the UUID from its directory
-name. Run the command from a system terminal.
+name. An agent needs Full approvals to run the command.
 
 ```sh
 cagents account restore claude ACCOUNT-UUID
@@ -935,7 +940,8 @@ account of the same provider. The account then appears under **Archived**, where
 interrupted. From a terminal:
 
 Use `account removal-plan` to count saved transcripts on the selected device.
-Then use one of the `account archive` commands from your own system terminal.
+Then use one of the `account archive` commands. An agent needs Full approvals
+to run them.
 Replace the example IDs with names or IDs from `account list`; `--move-to` is
 looked up among the archived account's provider. Use the same
 `--device` on each command when the accounts are on another device.

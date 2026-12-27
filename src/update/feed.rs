@@ -36,6 +36,9 @@ const GENERATIONS: [(&str, &str); GENERATION] = [
     ("release-metadata.json", "release-metadata.json.sig"),
     ("release-metadata-2.json", "release-metadata-2.json.sig"),
 ];
+/// The one address of the newest nightly's name.
+const NIGHTLY: &str = "download/nightly/cagents-nightly.json";
+const NIGHTLY_LIMIT: u64 = 4 << 10;
 const SCHEMA: u32 = 2;
 const PRODUCT: &str = "cagents";
 #[derive(Clone, Copy)]
@@ -192,6 +195,46 @@ impl Feed {
         // The tagged copy, so a release published between two requests
         // cannot pair one release's metadata with another's signature.
         self.release(&announced.version, cancellation).map(Some)
+    }
+
+    /// The version of the nightly offered to those who want them, if there is
+    /// one and it was not withheld. As with the latest release, nobody signs
+    /// which one it is, only the release itself.
+    pub(super) fn nightly(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, UpdateError> {
+        #[derive(Deserialize)]
+        struct Named {
+            version: String,
+            #[serde(default)]
+            withheld: Option<String>,
+        }
+        let named = match self.fetch(
+            NIGHTLY,
+            "checking for a nightly version",
+            NIGHTLY_LIMIT,
+            Duration::from_secs(60),
+            cancellation,
+        ) {
+            Ok(file) => read_all(file)?,
+            Err(UpdateError::ReleaseAssetMissing(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        match serde_json::from_slice(&named) {
+            Ok(Named { version, withheld })
+                if stable_version(&version).is_ok()
+                    && withheld
+                        .as_deref()
+                        .is_none_or(|it| stable_version(it).is_ok()) =>
+            {
+                Ok(Some(version).filter(|version| withheld.as_ref() != Some(version)))
+            }
+            _ => {
+                tracing::warn!("ignored a name of the newest nightly that is no version");
+                Ok(None)
+            }
+        }
     }
 
     /// The release tagged `v{version}`, verified.
@@ -1120,6 +1163,72 @@ mod tests {
         let found = feed.latest(newer("0.2.4"), &cancellation).unwrap().unwrap();
         assert_eq!(found.version, "0.2.5");
         assert_eq!(feed.latest(newer("0.2.5"), &cancellation).unwrap(), None);
+    }
+
+    /// A nightly is found only by those who want them, and only while it is
+    /// newer than what they have and than what everybody is offered.
+    #[test]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        ignore = "self-update runs only on Linux and macOS"
+    )]
+    fn a_window_finds_the_nightly_for_those_who_want_them() {
+        if !curl_available() {
+            eprintln!("skipping: curl is not installed");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[23; 32]);
+        let own = [GENERATIONS[GENERATION - 1]];
+        for version in ["0.2.21", "0.2.22"] {
+            publish(root.path(), version, &own, &[&key]);
+        }
+        let latest = root.path().join("latest/download");
+        fs::create_dir_all(&latest).unwrap();
+        for name in [METADATA, SIGNATURE] {
+            let tagged = root.path().join("download/v0.2.21").join(name);
+            fs::copy(tagged, latest.join(name)).unwrap();
+        }
+        let feed = file_feed(root.path(), &key);
+        let cancellation = CancellationToken::new();
+        let found = |nightlies: bool, installed: &str| {
+            super::super::newest(
+                &feed,
+                nightlies,
+                |version| is_newer(version, installed),
+                &cancellation,
+            )
+            .unwrap()
+            .map(|release| release.version)
+        };
+        assert_eq!(found(true, "0.2.20").as_deref(), Some("0.2.21"));
+        let name = |named: &str| {
+            let path = root.path().join(NIGHTLY);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, named).unwrap();
+        };
+        name(r#"{"version":"0.2.22"}"#);
+        assert_eq!(found(false, "0.2.20").as_deref(), Some("0.2.21"));
+        assert_eq!(found(true, "0.2.20").as_deref(), Some("0.2.22"));
+        // Also for somebody who has what everybody is offered already.
+        assert_eq!(found(true, "0.2.21").as_deref(), Some("0.2.22"));
+        assert_eq!(found(true, "0.2.22"), None);
+        // One before it that was withheld makes no difference to it.
+        name(r#"{"version":"0.2.22","withheld":"0.2.21"}"#);
+        assert_eq!(found(true, "0.2.20").as_deref(), Some("0.2.22"));
+        // An older, withheld, unpublished or unreadable one leaves what everybody
+        // gets.
+        for named in [
+            r#"{"version":"0.2.19"}"#,
+            r#"{"version":"0.2.22","withheld":"0.2.22"}"#,
+            r#"{"version":"0.2.22","withheld":22}"#,
+            r#"{"version":"0.2.22","withheld":"all"}"#,
+            r#"{"version":"0.2.23"}"#,
+            "{",
+        ] {
+            name(named);
+            assert_eq!(found(true, "0.2.20").as_deref(), Some("0.2.21"), "{named}");
+        }
     }
 
     /// A feed whose newest release predates `release-metadata-2.json` still

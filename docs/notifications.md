@@ -81,8 +81,8 @@ opening one can't lead to its chat and cagents can't take one down.
 
 ## Phone alerts through ntfy
 
-Pair your phone with the computer first. In a system terminal on that computer,
-choose the paired phone by its name or SSH fingerprint. Alerts start off.
+Pair your phone with the computer first. On that computer, you or an agent with
+Full approvals can choose the paired phone by its name or SSH fingerprint. Alerts start off.
 
 ```sh
 cagents mobile notify set --phone "Pixel 9"

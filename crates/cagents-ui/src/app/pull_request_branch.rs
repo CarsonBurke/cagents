@@ -127,8 +127,9 @@ impl PullRequestDialog {
                     .rsplit_once(':')
                     .is_some_and(|(_, branch)| branch == self.branch);
         }
-        self.read_of_head()
-            .is_some_and(|read| read.sends == Sends::Blocked && self.base.trim() == read.base)
+        self.read_of_head().is_some_and(|read| {
+            read.sends == Sends::Blocked && (read.base.is_empty() || self.base.trim() == read.base)
+        })
     }
 
     fn is_reading(&self) -> bool {
