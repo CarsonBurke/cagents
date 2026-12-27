@@ -28,6 +28,7 @@ cagents-build-meta = { path = "../cagents-build-meta" }
 
 [dependencies]
 cagents-mobile-api = { path = "../mobile-api" }
+cagents-project-trust = { path = "../cagents-project-trust" }
 cagents-terminal-client = { path = "../cagents-terminal-client" }
 cagents-work-client = { path = "../cagents-work-client" }
 cagents = { path = "../..", default-features = false }

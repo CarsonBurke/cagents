@@ -324,7 +324,11 @@ impl Host {
                             tracing::warn!(%why, "this window keeps its program");
                         }
                         Outcome::Back(why) => {
-                            tracing::warn!(%why, "this window goes back to its program");
+                            tracing::warn!(
+                                %why,
+                                stood_still = ?self.let_go.map(|at| at.elapsed()),
+                                "this window goes back to its program"
+                            );
                         }
                     }
                     self.new = None;

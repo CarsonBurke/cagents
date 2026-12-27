@@ -1,9 +1,12 @@
-//! What prose costs that a provider streams word by word.
+//! What a chat does, and what it costs, for each word a provider streams.
 
-use super::{LocalHandle, preflight};
+use super::{LocalHandle, STATE_LIMIT, preflight};
 use crate::{
     agent::Provider,
-    chat::{Launch, protocol::claude},
+    chat::{
+        Command, Event, Launch, PermissionDenial,
+        protocol::{Adapter, ProcessSpec, Step, TransportSpec, claude},
+    },
     model::LaunchRecipe,
 };
 use serde_json::{Value, json};
@@ -12,6 +15,89 @@ use std::{
     io::Write as _,
     time::{Duration, Instant},
 };
+
+/// The test changes the state behind the actor's back, and what the actor then
+/// trims or refuses says whether it counted the state again.
+#[test]
+fn a_repeat_of_the_conversations_name_is_counted_only_over_the_limit() {
+    struct Named;
+    fn named() -> Event {
+        Event::Session {
+            id: "conversation".into(),
+            title: None,
+        }
+    }
+    impl Adapter for Named {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true), named()],
+                ..Step::default()
+            })
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            match command {
+                Command::Refresh => Ok(Step {
+                    events: vec![named()],
+                    ..Step::default()
+                }),
+                // The actor reports the refusal in the state, which counts it
+                // without ending the chat when it is too large.
+                _ => Err("refused".into()),
+            }
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: Default::default(),
+    };
+    let mut adapter: Box<dyn Adapter> = Box::new(Named);
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    handle.command(Command::Refresh).unwrap();
+    let state = || handle.0.state.lock().unwrap();
+    let whole = || {
+        let state = state();
+        let mut denials = state.permission_denials.iter();
+        denials.all(|denial| denial.tool_input.is_some())
+    };
+
+    state().permission_denials = (0..PermissionDenial::LIMIT)
+        .map(|index| PermissionDenial {
+            tool_use_id: format!("call-{index}"),
+            tool_name: "Write".into(),
+            tool_input: Some("x".repeat(PermissionDenial::INPUT_LIMIT)),
+            reason: "Not allowed".into(),
+            reason_type: None,
+            agent_id: None,
+        })
+        .collect();
+    handle.command(Command::Refresh).unwrap();
+    assert!(whole(), "the repeated name was counted");
+    handle.command(Command::Compact).unwrap_err();
+    assert!(!whole(), "the refusal was not counted");
+
+    // Nothing can be trimmed from a title, so the last count stays over the
+    // limit, and the next step fails the chat unless it counts again.
+    state().title = Some("x".repeat(STATE_LIMIT));
+    handle.command(Command::Compact).unwrap_err();
+    state().title = None;
+    handle
+        .command(Command::Refresh)
+        .expect("a count over the limit was kept");
+    handle.close().unwrap();
+}
 
 /// What a word costs the helper of a chat no window shows, from the
 /// provider's pipe to the resident state, early in a conversation and late in

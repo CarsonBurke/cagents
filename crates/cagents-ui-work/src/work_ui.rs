@@ -813,8 +813,12 @@ impl State {
                 Some(Effect::Copy(text))
             }
             Action::Pin(card, column) => {
-                self.item(&card)?;
+                let item = self.item(&card)?;
+                let already = item.pinned && column == Some(item.column);
                 self.close_card_menu(&card);
+                if already {
+                    return None;
+                }
                 let effect = if let Some(pin) = self
                     .pins
                     .get_mut(&card)
@@ -2239,28 +2243,23 @@ impl State {
             if !items.is_empty() {
                 items.push(design::horizontal_rule());
             }
+            items.push(
+                widget::container(design::caption("Pin to"))
+                    .padding([space::XS, design::list::INSET])
+                    .into(),
+            );
             for column in Column::ALL {
                 let current = item.pinned && item.column == column;
-                let description = if current {
-                    "Pinned here"
-                } else if column == item.derived {
-                    "Where its state puts it"
-                } else {
-                    "Pin here"
-                };
                 items.push(owned(
                     MenuTarget::Pin(Some(column)),
-                    popover_item(
-                        if current {
-                            Icon::Check.handle()
-                        } else {
-                            Icon::Board.handle()
-                        },
+                    popover_choice(
+                        Icon::Board.handle(),
                         column.label(),
-                        description,
+                        "",
+                        current,
                         Action::Pin(card.clone(), Some(column)),
                     )
-                    .on_press_maybe((!current).then(|| Action::Pin(card.clone(), Some(column)))),
+                    .name(format!("Pin to {}", column.label())),
                 ));
             }
             if item.pinned {

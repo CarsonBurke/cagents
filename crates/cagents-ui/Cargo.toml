@@ -50,6 +50,7 @@ cagents-conversation-history = { path = "../cagents-conversation-history", featu
 cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
 cagents-fixture-workspace = { path = "../cagents-fixture-workspace" }
 cagents = { path = "../..", default-features = false, features = ["ui"] }
+cagents-project-trust = { path = "../cagents-project-trust" }
 cagents-window-store = { path = "../cagents-window-store", features = ["ui"] }
 cagents-dictate = { path = "../cagents-dictate" }
 cagents-git-watch = { path = "../cagents-git-watch" }
@@ -58,6 +59,7 @@ cagents-ui-automation = { path = "../cagents-ui-automation" }
 cagents-ui-composer = { path = "../cagents-ui-composer" }
 # The widgets and views the application composes; see crates/cagents-ui-kit.
 cagents-ui-kit = { path = "../cagents-ui-kit" }
+cagents-ui-review = { path = "../cagents-ui-review" }
 cagents-ui-settings = { path = "../cagents-ui-settings" }
 # The chat pane's rendering leaves; see crates/cagents-ui-transcript.
 cagents-ui-transcript = { path = "../cagents-ui-transcript" }
@@ -144,6 +146,7 @@ cagents-ui-accounts = { path = "../cagents-ui-accounts", features = ["test-suppo
 cagents-ui-automation = { path = "../cagents-ui-automation", features = ["test-support"] }
 cagents-ui-composer = { path = "../cagents-ui-composer", features = ["test-support"] }
 cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
+cagents-ui-review = { path = "../cagents-ui-review", features = ["test-support"] }
 cagents-ui-transcript = { path = "../cagents-ui-transcript", features = ["test-support"] }
 cagents-ui-work = { path = "../cagents-ui-work", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }

@@ -1131,7 +1131,7 @@ impl AccountSelection {
         }
         let mut recipe = crate::new_agents::policy_recipe(provider, directory);
         account.bind_home(&mut recipe).ok()?;
-        chat::draft_model::configured(&recipe, provider).or_else(|| {
+        crate::project_trust::draft_model_configured(&recipe, provider).or_else(|| {
             self.reading(account)?
                 .default_model(self.now)
                 .map(str::to_owned)

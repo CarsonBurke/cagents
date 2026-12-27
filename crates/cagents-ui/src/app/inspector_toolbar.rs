@@ -682,9 +682,7 @@ fn command_items<'a>(
 fn menu_list(menu: Menu, items: Vec<Element<'_, Message>>) -> Element<'_, Message> {
     widget::container(crate::ui_controls::pointer_moves_focus(
         crate::interaction::keyboard_list(
-            widget::column::with_children(items)
-                .spacing(space::XXS)
-                .width(Length::Fill),
+            widget::column::with_children(items).width(Length::Fill),
             true,
         ),
     ))

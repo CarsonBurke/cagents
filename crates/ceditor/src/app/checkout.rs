@@ -6,7 +6,7 @@ use cagents::{
         WorktreeOperationState,
     },
 };
-use cagents_ui_kit::pull_request_review::CheckoutTarget;
+use cagents_ui_review::pull_request_review::CheckoutTarget;
 use cagents_window_store::StateStore;
 
 #[derive(Clone)]
@@ -30,7 +30,7 @@ pub(crate) enum Action {
     Resolved(OperationId, Result<Box<CreateWorktreeRequest>, String>),
     Prepared(
         OperationId,
-        Result<Box<cagents_ui_kit::pull_request_review::checkout::PreparedCheckout>, String>,
+        Result<Box<cagents_ui_review::pull_request_review::checkout::PreparedCheckout>, String>,
     ),
     Create,
     Finished(OperationId, Result<Box<WorktreeOperationReport>, String>),
@@ -153,7 +153,7 @@ impl Editor {
 
     fn checkout_plan_is_current(
         &self,
-        prepared: &cagents_ui_kit::pull_request_review::checkout::PreparedCheckout,
+        prepared: &cagents_ui_review::pull_request_review::checkout::PreparedCheckout,
     ) -> bool {
         if !self.checkout_origin_is_current() {
             return false;
@@ -284,12 +284,12 @@ impl Editor {
                     let target = dialog.target.clone();
                     return cosmic::task::future(async move {
                         let result = tokio::task::spawn_blocking(move || {
-                            cagents_ui_kit::pull_request_review::checkout::release_interrupted(
+                            cagents_ui_review::pull_request_review::checkout::release_interrupted(
                                 store.as_ref(),
                                 &target,
                                 &cancellation,
                             )?;
-                            cagents_ui_kit::pull_request_review::checkout::prepare(
+                            cagents_ui_review::pull_request_review::checkout::prepare(
                                 &target,
                                 &cancellation,
                             )
@@ -318,7 +318,7 @@ impl Editor {
                     .and_then(|plan| plan.creation_consent.clone());
                 return cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        cagents_ui_kit::pull_request_review::checkout::resolve_request(
+                        cagents_ui_review::pull_request_review::checkout::resolve_request(
                             &input,
                             consent.as_ref(),
                             &cancellation,
@@ -361,7 +361,7 @@ impl Editor {
                         let require_pr_consent = dialog.target.pull_request.is_some();
                         match (*plan).into_plan(require_pr_consent) {
                             Ok(
-                                cagents_ui_kit::pull_request_review::checkout::PreparedPlan::ReconcileExisting {
+                                cagents_ui_review::pull_request_review::checkout::PreparedPlan::ReconcileExisting {
                                     reconciliation,
                                     notice,
                                 },
@@ -397,7 +397,7 @@ impl Editor {
                                 }
                             }
                             Ok(
-                                cagents_ui_kit::pull_request_review::checkout::PreparedPlan::CreateNew {
+                                cagents_ui_review::pull_request_review::checkout::PreparedPlan::CreateNew {
                                     repository: _,
                                     branch_input,
                                     base,
@@ -473,7 +473,7 @@ impl Editor {
                     let result = tokio::task::spawn_blocking(move || {
                         // The checkout may run a hook or a filter such as Git LFS.
                         cagents::account::probe::ask_shell();
-                        cagents_ui_kit::pull_request_review::checkout::create(
+                        cagents_ui_review::pull_request_review::checkout::create(
                             journal.0.as_ref(),
                             &request,
                             consent.as_ref(),
