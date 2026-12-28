@@ -139,9 +139,19 @@ os.execv("/usr/bin/tar", ("tar", *forward))
 size=${7%k}
 case $size in ''|*[!0-9]*) exit 1 ;; esac
 [ "$size" -ge $(( $(du -sk "$3" | cut -f1) + 65536 )) ]
+if [ -n "${FIXTURE_HDIUTIL_FAILURES:-}" ]; then
+    [ ! -e "${10}" ] || { echo 'hdiutil: create failed - File exists' >&2; exit 1; }
+    echo create >> "$FIXTURE_HDIUTIL_CALLS"
+    if [ "$(wc -l < "$FIXTURE_HDIUTIL_CALLS")" -le "$FIXTURE_HDIUTIL_FAILURES" ]; then
+        echo partial > "${10}"
+        echo "hdiutil: create failed - $FIXTURE_HDIUTIL_ERROR" >&2
+        exit 1
+    fi
+fi
 cp -R "$3" "$FIXTURE_IMAGE"
 /usr/bin/tar -cf "${10}" -C "$3" .
 ''')
+        executable(tools / "sleep", 'echo "sleep $1" >> "$FIXTURE_SLEEPS"')
         for name in ("cagents", "cagents-ui", "cagentsd", "cagents-dictate"):
             executable(root / "bin" / name, f'''case "$*" in
     --version) echo "{name} {VERSION}" ;;
@@ -255,6 +265,36 @@ exit {0 if window else 1}''')
     def reset_installation(self):
         shutil.rmtree(self.prefix)
         shutil.rmtree(self.home / "desktop")
+
+    def package_image(self, failures, error):
+        """Packages with an hdiutil that fails FAILURES times first; gives the result, tries and pauses."""
+        calls, sleeps = self.home / "hdiutil", self.home / "sleeps"
+        result = self.package(
+            self.home / "dist", "--prebuilt", str(self.dist.parent / "bin"), "--dmg",
+            FIXTURE_IMAGE=str(self.home / "image"), FIXTURE_HDIUTIL_FAILURES=str(failures),
+            FIXTURE_HDIUTIL_ERROR=error, FIXTURE_HDIUTIL_CALLS=str(calls), FIXTURE_SLEEPS=str(sleeps))
+        pauses = sleeps.read_text().splitlines() if sleeps.exists() else []
+        return result, len(calls.read_text().splitlines()), pauses
+
+    def test_a_busy_volume_is_asked_for_again(self):
+        result, tries, pauses = self.package_image(2, "Resource busy")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((tries, pauses), (3, ["sleep 10"] * 2))
+        self.assertEqual(result.stderr.count("Resource busy"), 2)
+        self.assertTrue((self.home / "dist" / IMAGE).is_file())
+
+    def test_a_volume_that_stays_busy_fails(self):
+        result, tries, pauses = self.package_image(9, "Resource busy")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((tries, len(pauses)), (5, 4))
+        self.assertIn("could not create the disk image", result.stderr)
+        self.assertFalse((self.home / "dist" / IMAGE).exists())
+
+    def test_another_disk_image_failure_is_not_repeated(self):
+        result, tries, pauses = self.package_image(1, "No space left on device")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((tries, pauses), (1, []))
+        self.assertIn("No space left on device", result.stderr)
 
     def test_equal_bundled_release_opens_without_a_notice(self):
         self.select_installed(f"{VERSION}+local.build")
