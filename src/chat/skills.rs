@@ -80,7 +80,7 @@ fn discover_at(launch: &Launch, home: &Path, root: &Path) -> Vec<Skill> {
                 roots.push((directory.join(".agent/skills"), false));
             }
             Provider::Antigravity => {
-                for dot_dir in [".agents", ".agent", "_agents", "_agent"] {
+                for dot_dir in crate::agent::antigravity::CUSTOMIZATION_FOLDERS {
                     let base = directory.join(dot_dir);
                     roots.push((base.join("skills"), false));
                     let manifest = base.join("skills.json");

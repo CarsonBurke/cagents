@@ -11637,8 +11637,19 @@ fn a_bypassed_conversation_with_rules_outside_its_settings_is_not_put_away() {
     acp.pin_bypass_settings(&launch, &[], kept.bypass.clone());
     assert!(!acp.can_reopen_after_idle_retirement());
     std::fs::remove_dir_all(home.path().join(".agents")).unwrap();
-    acp.pin_bypass_settings(&launch, &[], kept.bypass);
+    acp.pin_bypass_settings(&launch, &[], kept.bypass.clone());
     assert!(acp.can_reopen_after_idle_retirement());
+
+    let added = tempfile::tempdir().unwrap();
+    std::fs::create_dir(added.path().join(".agent")).unwrap();
+    std::fs::write(
+        added.path().join(".agent/hooks.json"),
+        r#"{"gate":{"PreToolUse":[]}}"#,
+    )
+    .unwrap();
+    let arguments = ["--add-dir".into(), added.path().to_str().unwrap().into()];
+    acp.pin_bypass_settings(&launch, &arguments, kept.bypass);
+    assert!(!acp.can_reopen_after_idle_retirement());
 }
 
 /// A mode that needs a new process and doesn't get one is reported as one of

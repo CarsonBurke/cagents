@@ -444,6 +444,9 @@ impl ToolPermission {
     }
 }
 
+/// The folders of a directory that Antigravity takes customizations from.
+pub const CUSTOMIZATION_FOLDERS: [&str; 4] = [".agents", ".agent", "_agents", "_agent"];
+
 /// Whether Antigravity may take `key` for the setting `name`. Go's decoder can
 /// ignore case, and dashes and underscores with it.
 #[cfg(any(feature = "ui", feature = "host", test))]
@@ -536,7 +539,9 @@ pub fn tool_permission(settings: &[u8]) -> Option<ToolPermission> {
 }
 
 #[cfg(any(feature = "ui", feature = "host", test))]
-fn parse_settings(bytes: &[u8]) -> serde_json::Result<serde_json::Map<String, serde_json::Value>> {
+pub fn parse_settings(
+    bytes: &[u8],
+) -> serde_json::Result<serde_json::Map<String, serde_json::Value>> {
     serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
 }
 
@@ -558,18 +563,36 @@ pub fn settings_permission(path: &Path) -> Option<ToolPermission> {
 pub fn read_settings(
     path: &Path,
 ) -> std::io::Result<Option<serde_json::Map<String, serde_json::Value>>> {
+    parsed(read_settings_bytes(path)?)
+}
+
+/// The bytes of what [`read_settings`] reads.
+#[cfg(any(feature = "ui", feature = "host", test))]
+pub fn read_settings_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     // SAFETY: geteuid has no preconditions.
-    read_settings_for_user(path, unsafe { libc::geteuid() })
+    read_settings_bytes_for_user(path, unsafe { libc::geteuid() })
+}
+
+#[cfg(any(feature = "ui", feature = "host", test))]
+fn parsed(
+    bytes: Option<Vec<u8>>,
+) -> std::io::Result<Option<serde_json::Map<String, serde_json::Value>>> {
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    parse_settings(&bytes).map(Some).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "settings must be a valid JSON object",
+        )
+    })
 }
 
 #[cfg(any(feature = "ui", feature = "host", test))]
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 
 #[cfg(any(feature = "ui", feature = "host", test))]
-fn read_settings_for_user(
-    path: &Path,
-    uid: libc::uid_t,
-) -> std::io::Result<Option<serde_json::Map<String, serde_json::Value>>> {
+fn read_settings_bytes_for_user(path: &Path, uid: libc::uid_t) -> std::io::Result<Option<Vec<u8>>> {
     use std::{
         fs::OpenOptions,
         io::{Error, ErrorKind, Read},
@@ -604,12 +627,7 @@ fn read_settings_for_user(
     if bytes.len() as u64 > MAX_SETTINGS_BYTES {
         return Err(oversized());
     }
-    parse_settings(&bytes).map(Some).map_err(|_| {
-        Error::new(
-            ErrorKind::InvalidData,
-            "settings must be a valid JSON object",
-        )
-    })
+    Ok(Some(bytes))
 }
 
 pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
@@ -986,7 +1004,7 @@ mod tests {
         assert!(settings_proceed_without_asking(&link));
         let uid = std::fs::metadata(&target).unwrap().uid();
         assert_eq!(
-            read_settings_for_user(&link, uid.wrapping_add(1))
+            read_settings_bytes_for_user(&link, uid.wrapping_add(1))
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::PermissionDenied,

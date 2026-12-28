@@ -7,7 +7,7 @@
 use super::{
     Profile, Settings, Startup,
     antigravity_records::Records,
-    antigravity_rules::{elsewhere, names_each_once},
+    antigravity_rules::{elsewhere, read_plain},
 };
 use crate::agent::Provider;
 use crate::agent::antigravity::{
@@ -387,7 +387,15 @@ pub(super) fn bypass_settings(
     previous: Option<Arc<SettingsDocument>>,
 ) -> Option<PermissionSettings> {
     let root = settings_root(launch)?;
-    let elsewhere = elsewhere(&root, Path::new(&launch.recipe.working_directory));
+    let working = Path::new(&launch.recipe.working_directory);
+    let mut arguments_left = arguments.iter();
+    let mut directories = vec![working.to_owned()];
+    while let Some(argument) = arguments_left.next() {
+        if argument == "--add-dir" {
+            directories.extend(arguments_left.next().map(|added| working.join(added)));
+        }
+    }
+    let elsewhere = elsewhere(&root, &directories);
     if let Some(file) = &elsewhere {
         tracing::info!(
             file = %file.display(),
@@ -397,18 +405,12 @@ pub(super) fn bypass_settings(
     let document = match previous {
         Some(previous) => previous,
         None if elsewhere.is_some() => return None,
-        None => match read_settings(&root.join(SETTINGS_FILE)).map(Option::unwrap_or_default) {
-            Ok(account) if names_each_once(&account) => Arc::new(account),
-            Ok(_) => {
-                tracing::warn!(
-                    "the account's settings name one setting twice, so an Antigravity conversation that bypasses permissions goes by the account's own file and is not paused"
-                );
-                return None;
-            }
+        None => match read_plain(&root.join(SETTINGS_FILE)).map(Option::unwrap_or_default) {
+            Ok(account) => Arc::new(account),
             Err(error) => {
                 tracing::warn!(
                     %error,
-                    "cannot read the account's settings for an Antigravity conversation that bypasses permissions; it goes by the account's own file and is not paused"
+                    "cannot copy the account's settings for an Antigravity conversation that bypasses permissions; it goes by the account's own file and is not paused"
                 );
                 return None;
             }
