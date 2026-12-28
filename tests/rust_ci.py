@@ -392,7 +392,10 @@ class Running(unittest.TestCase):
             self.assertEqual([ci.main([step, "cli"]) for step in ("build", "test")], [7, 7])
         (build_log, build), (test_log, test) = commands
         self.assertEqual((build_log, test_log), ("build.log", "test.log"))
-        # The tests, and not the build, run below the user's own systemd manager.
+        # Both run below the user's own systemd manager, and the build leaves memory to what else runs.
+        self.assertEqual(build[:len(ci.BUILD_SCOPE)], list(ci.BUILD_SCOPE))
+        self.assertRegex(ci.BUILD_SCOPE[-1], r"^--property=MemoryMax=[78][0-9]%$")
+        build = build[len(ci.BUILD_SCOPE):]
         self.assertEqual(test[:len(ci.USER_SCOPE)], list(ci.USER_SCOPE))
         test = test[len(ci.USER_SCOPE):]
         self.assertEqual(test[-2:], ["--", "--show-output"])
@@ -421,7 +424,7 @@ class Running(unittest.TestCase):
                     contextlib.redirect_stderr(io.StringIO()) as error:
                 self.assertEqual([ci.main([step, "host"]) for step in ("build", "test")], [0, 0])
                 tests = ci.lane_command(ROOT, "host")
-                self.assertEqual(runs[1], ([sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"),
+                self.assertEqual(runs[1], ([*ci.BUILD_SCOPE, sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"),
                                             *tests[tests.index("cargo"):]], "build.log", None))
                 self.assertEqual(runs[2], ([*ci.USER_SCOPE, *ci.lane_command(ROOT, "host", "--in-order"), "--", "--show-output"],
                                            "test.log", sys.executable))
@@ -1854,6 +1857,7 @@ class BuildMemoryWatch(unittest.TestCase):
             with mock.patch.dict(os.environ, {"RUST_CI_OUT": str(out)}), \
                     mock.patch.object(ci, "MEMINFO", meminfo), \
                     mock.patch.object(ci, "MEMORY_POLL_SECONDS", 0.05), \
+                    mock.patch.object(ci, "BUILD_SCOPE", ()), \
                     mock.patch.object(ci, "lane_environment", lambda lane: dict(os.environ)), \
                     mock.patch.object(ci, "lane_command", lambda root, lane, *opts, **kw: [
                         sys.executable, "-c",
@@ -1903,6 +1907,7 @@ class BuildMemoryWatch(unittest.TestCase):
                 f"ci = script_loader.load_repo_script(Path({str(ROOT)!r}), 'scripts/rust-ci', name='rust_ci', register=False)\n"
                 f"ci.MEMINFO = Path({str(meminfo)!r})\n"
                 "ci.lane_environment = lambda lane: dict(os.environ)\n"
+                "ci.BUILD_SCOPE = ()\n"
                 f"ci.lane_command = lambda root, lane, *opts, **kw: [sys.executable, '-c', {child_code!r}]\n"
                 "sys.exit(ci.main(['build', 'ui']))\n"
             )

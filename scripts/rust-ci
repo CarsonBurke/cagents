@@ -157,6 +157,10 @@ OTHER_PART = "rust-ci: runs in the other part of this lane"
 # runs them. One moves a process between cgroups, which its user may do only
 # below a cgroup it holds.
 USER_SCOPE = ("systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no")
+# The build runs in one too, so that at this limit only the build swaps and waits.
+# While it could take all of the machine's memory, GitHub kept losing contact with its
+# own agent there, which fails the lane without a log 50 minutes later.
+BUILD_SCOPE = (*USER_SCOPE, "--property=MemoryMax=87%")
 # At most this many failed tests in a lane are tried once more on the same machine.
 RETRY_LIMIT = 5
 # `rust-ci build` samples /proc/meminfo, logging each new low-memory watermark under
@@ -1019,7 +1023,7 @@ def main(arguments=None):
             return 0
         if options.command == "build":
             # Warnings show here and fail the test step, so the tests still run.
-            command = [*lane_command(ROOT, options.lane, "--allow-warnings"), "--no-run"]
+            command = [*BUILD_SCOPE, *lane_command(ROOT, options.lane, "--allow-warnings"), "--no-run"]
             environment = lane_environment(options.lane)
             open_files()
             with MemoryWatch() as watch:
@@ -1049,7 +1053,7 @@ def main(arguments=None):
                     status = run(command, out / "build.log", environment)
                     if status or options.lane != "host":
                         return status
-                    helper = [sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"),
+                    helper = [*BUILD_SCOPE, sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"),
                               *lane_command(ROOT, "host")[2:]]
                     return run(helper, out / "build.log", environment, answer=out / "host-helper")
                 finally:

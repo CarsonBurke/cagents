@@ -219,6 +219,10 @@ class RustFollowUpWorkflowTests(unittest.TestCase):
                 {"id": 2, "name": "Rust ui", "conclusion": "failure",
                  "steps": [{"name": "Build and lint", "conclusion": "failure"}]},
                 {"id": 3, "name": "Rust cef", "conclusion": "cancelled", "steps": []},
+                # GitHub lost contact with its machine, so nothing says how the step ended.
+                {"id": 4, "name": "Rust host", "conclusion": "failure",
+                 "steps": [{"name": "Set up job", "conclusion": "success"}, {"name": "Build and lint", "conclusion": None},
+                           {"name": "Test", "conclusion": None}]},
             ],
             "logs": {"2": shutdown_log},
             # Newer partly run does not supersede a full run.
@@ -265,6 +269,9 @@ class RustFollowUpWorkflowTests(unittest.TestCase):
              '{"sha": "a", "result": "passed", "skipped_tests": []}\n'
              "##[error]Process completed with exit code 1.\n"
              "##[error]The runner has received a shutdown signal.\n"),
+            ("failed step before contact was lost",
+             [{"name": "Test", "conclusion": "failure"}, {"name": "Record the verdict", "conclusion": None}],
+             "##[error]Process completed with exit code 101.\n"),
             ("quoted shutdown text in ordinary test failure",
              [{"name": "Test", "conclusion": "failure"}],
              "AssertionError: The runner has received a shutdown signal.\n"
