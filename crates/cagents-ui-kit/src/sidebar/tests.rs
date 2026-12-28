@@ -25760,8 +25760,8 @@ fn the_compact_rail_puts_the_checkouts_it_draws_before_those_it_counts() {
 }
 
 /// The Abort button passes `extra_changed_files` to the confirmation dialog,
-/// which says how many files they touch, and promises to save them only when
-/// there are any.
+/// which says how many files they touch, and promises to give them back only
+/// when there are any.
 #[test]
 fn abort_confirmation_reports_extra_changed_files_and_snapshot() {
     let mut snapshot = snapshot();
@@ -25803,9 +25803,8 @@ fn abort_confirmation_reports_extra_changed_files_and_snapshot() {
     };
 
     let none = dialog_text(0);
-    assert!(!none.contains("file"), "{none}");
-    assert!(!none.contains("saved first"), "{none}");
-    assert!(none.contains("There is no undo"), "{none}");
+    assert!(!none.contains("get them back"), "{none}");
+    assert!(none.contains("A Git snapshot"), "{none}");
 
     let one = dialog_text(1);
     assert!(

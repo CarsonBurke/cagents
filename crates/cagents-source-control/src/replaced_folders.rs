@@ -4,7 +4,7 @@
 //! beside files it tracks nor a submodule: they go with all that is in them,
 //! and Git reports success.
 
-use crate::stash::{LISTING_LIMIT, listed_submodules, repository_in_the_way};
+use crate::stash::{LISTING_LIMIT, PATHS, UNTRACKED_IN, listed_submodules, repository_in_the_way};
 use cagents::{
     process::{CommandSpec, DEFAULT_STDERR_LIMIT},
     repository::{
@@ -13,6 +13,7 @@ use cagents::{
     },
 };
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     fs, io,
     os::unix::ffi::OsStrExt as _,
@@ -147,6 +148,61 @@ pub(crate) fn refusal<E: ProcessExecutor>(
     Ok(None)
 }
 
+/// What Git doesn't track, ignored or not, that putting `files` in the worktree
+/// takes the place of: at their paths, where they need a folder, and in the
+/// folders they replace. Git asks about none that it ignores.
+pub(crate) fn untracked_in_the_way<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    files: &[Written],
+    cancellation: &CancellationToken,
+) -> Result<BTreeSet<RepoPath>, RepositoryError> {
+    let mut standing = BTreeSet::new();
+    let mut folders = BTreeSet::new();
+    for file in files {
+        let mut reached = PathBuf::new();
+        let mut parts = file.path.as_path().components();
+        let is_folder = parts.all(|part| {
+            reached.push(part);
+            worktree
+                .join(&reached)
+                .symlink_metadata()
+                .is_ok_and(|found| found.is_dir())
+        });
+        if is_folder {
+            // Git leaves a folder as it is when a submodule takes its place.
+            if !file.submodule {
+                folders.insert(file.path.clone());
+            }
+        } else if worktree.join(&reached).symlink_metadata().is_ok() {
+            standing.insert(RepoPath::parse(reached).map_err(ValidationError::from)?);
+        }
+    }
+    let list = |arguments: &[&str], paths: &BTreeSet<RepoPath>| {
+        let mut found = BTreeSet::new();
+        for some in paths.iter().collect::<Vec<_>>().chunks(PATHS) {
+            let listed = listing(
+                repository,
+                repository
+                    .git_literal_read(worktree, arguments)
+                    .args(["--"])
+                    .args(some.iter().map(|path| path.as_path())),
+                cancellation,
+            )?;
+            found.extend(
+                listed
+                    .split(|byte| *byte == 0)
+                    .filter_map(|path| RepoPath::from_bytes(path).ok()),
+            );
+        }
+        Ok::<_, RepositoryError>(found)
+    };
+    let tracked = list(&["ls-files", "-z"], &standing)?;
+    let mut in_the_way = list(&UNTRACKED_IN, &folders)?;
+    in_the_way.extend(standing.difference(&tracked).cloned());
+    Ok(in_the_way)
+}
+
 /// The outermost repository in `folder`, which may be `folder` itself.
 fn repository_within(folder: &Path) -> io::Result<Option<PathBuf>> {
     let mut folders = vec![folder.to_owned()];
@@ -218,13 +274,13 @@ fn commit_in(file: &Path) -> Option<Oid> {
     Oid::parse_object(fs::read_to_string(file).ok()?.trim()).ok()
 }
 
-/// What aborting `operation` puts back.
-pub(crate) fn put_back_by_abort<E: ProcessExecutor>(
+/// The commit that aborting `operation` goes back to.
+pub(crate) fn begun_at<E: ProcessExecutor>(
     repository: &RepositoryService<E>,
     worktree: &Path,
     operation: OperationKind,
     cancellation: &CancellationToken,
-) -> Result<Vec<Written>, RepositoryError> {
+) -> Result<Option<Oid>, RepositoryError> {
     let begun_at = match operation {
         OperationKind::Merge => None,
         OperationKind::Rebase => {
@@ -237,13 +293,20 @@ pub(crate) fn put_back_by_abort<E: ProcessExecutor>(
             commit_in(&state.sequencer.join("head"))
         }
     };
-    let begun_at = match begun_at {
-        Some(commit) => commit,
-        None => match repository.resolve_head(worktree, cancellation)? {
-            Some(head) => head,
-            None => return Ok(Vec::new()),
-        },
-    };
+    match begun_at {
+        Some(commit) => Ok(Some(commit)),
+        None => repository.resolve_head(worktree, cancellation),
+    }
+}
+
+/// What aborting `operation`, begun at `begun_at`, puts back.
+pub(crate) fn put_back_by_abort<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    operation: OperationKind,
+    begun_at: &Oid,
+    cancellation: &CancellationToken,
+) -> Result<Vec<Written>, RepositoryError> {
     let mut arguments = vec!["diff-index", "-R"];
     arguments.extend(RAW_WRITTEN);
     // Aborting a rebase also puts back tracked files that are only gone from

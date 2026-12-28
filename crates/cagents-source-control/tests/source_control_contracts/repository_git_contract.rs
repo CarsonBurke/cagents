@@ -6768,7 +6768,8 @@ fn abort_restores_the_pre_merge_state_and_continue_finishes_a_rebase() {
     // The operation the user saw must be the one aborted.
     let refused = HistoryMutations::new(&service)
         .abort_operation(&fixture.work(), OperationKind::Rebase, &cancel)
-        .expect("abort");
+        .expect("abort")
+        .outcome;
     assert!(
         matches!(refused, MutationOutcome::NotApplied { .. }),
         "{refused:?}"
@@ -6777,7 +6778,8 @@ fn abort_restores_the_pre_merge_state_and_continue_finishes_a_rebase() {
 
     let aborted = HistoryMutations::new(&service)
         .abort_operation(&fixture.work(), OperationKind::Merge, &cancel)
-        .expect("abort");
+        .expect("abort")
+        .outcome;
     assert!(
         matches!(aborted, MutationOutcome::Applied { .. }),
         "{aborted:?}"

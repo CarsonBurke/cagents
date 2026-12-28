@@ -15,6 +15,10 @@ use std::{ffi::OsString, fs, path::Path};
 #[cfg(test)]
 mod tests;
 
+fn it_or_them(count: usize) -> &'static str {
+    if count == 1 { "it" } else { "them" }
+}
+
 /// Writes local history using the checkout's configured Git executor.
 pub struct HistoryMutations<'a, E> {
     repository: &'a RepositoryService<E>,
@@ -52,26 +56,14 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
     /// Abandons the operation the worktree stopped in, restoring what it
     /// held before the operation began. Saves a `refs/cagents/snapshots/`
     /// snapshot first so the user's edits can be restored afterwards, deleted
-    /// only if it is shown to hold none; if the snapshot fails, nothing is
-    /// changed.
+    /// only if `HEAD` holds the same. If the snapshot fails, or Git would
+    /// delete something it can't hold, nothing is changed. Files inside
+    /// submodules are left as they are.
     ///
     /// `expected` is the operation the user saw; a worktree that has since
     /// moved on to a different one, or finished, is refused rather than
     /// having whatever it is in now abandoned.
     pub fn abort_operation(
-        &self,
-        worktree: &Path,
-        expected: OperationKind,
-        cancellation: &CancellationToken,
-    ) -> Result<MutationOutcome, RepositoryError> {
-        self.abort_operation_with_snapshot(worktree, expected, cancellation)
-            .map(|aborted| aborted.outcome)
-    }
-
-    /// [`Self::abort_operation`], returning the saved snapshot alongside the
-    /// abort outcome so the caller can offer to restore edits lost by Git's
-    /// `--abort`.
-    pub fn abort_operation_with_snapshot(
         &self,
         worktree: &Path,
         expected: OperationKind,
@@ -93,20 +85,26 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         if let Some(refusal) = self.operation_refusal(worktree, expected, cancellation)? {
             return Ok(unsaved(refusal));
         }
-        let files =
-            replaced_folders::put_back_by_abort(self.repository, worktree, expected, cancellation)?;
+        let Some(begun_at) =
+            replaced_folders::begun_at(self.repository, worktree, expected, cancellation)?
+        else {
+            return Ok(refused(
+                "There is no commit to go back to, so nothing was aborted.".to_owned(),
+            ));
+        };
+        let files = replaced_folders::put_back_by_abort(
+            self.repository,
+            worktree,
+            expected,
+            &begun_at,
+            cancellation,
+        )?;
         if let Some(refusal) =
             replaced_folders::refusal(self.repository, worktree, "Aborting", &files, cancellation)?
         {
             return Ok(unsaved(refusal));
         }
-        let saved = match abort_snapshot::save(
-            self.repository,
-            worktree,
-            expected,
-            &files,
-            cancellation,
-        ) {
+        let saved = match abort_snapshot::save(self.repository, worktree, expected, cancellation) {
             Ok(saved) => saved,
             Err(error) => {
                 return Ok(refused(format!(
@@ -115,26 +113,67 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
             }
         };
         let is_unchanged = |cancellation: &CancellationToken| {
-            abort_snapshot::is_unchanged(self.repository, worktree, &saved, &files, cancellation)
+            abort_snapshot::is_unchanged(self.repository, worktree, &saved, cancellation)
         };
-        // Whoever else writes here may have done so since.
-        let changed = match is_unchanged(cancellation) {
-            Ok(true) => None,
-            Ok(false) => Some(
-                "Files changed while they were being saved, so nothing was aborted. Try again."
-                    .to_owned(),
-            ),
-            Err(error) => Some(format!(
+        // Whoever else writes here may have done so since, so what the
+        // snapshot lacks is looked for last.
+        let refusal = || {
+            if !is_unchanged(cancellation)? {
+                return Ok(Some(
+                    "Files changed while they were being saved, so nothing was aborted. Try again."
+                        .to_owned(),
+                ));
+            }
+            let untracked = replaced_folders::untracked_in_the_way(
+                self.repository,
+                worktree,
+                &files,
+                cancellation,
+            )
+            .map_err(|error| error.to_string())?;
+            if !untracked.is_empty() {
+                let (them, untracked) = (it_or_them(untracked.len()), Vec::from_iter(untracked));
+                return Ok(Some(format!(
+                    "Aborting would delete {}, which Git doesn't track. Move {them} away first.",
+                    abort_snapshot::format_paths(&untracked)
+                )));
+            }
+            let filtered = abort_snapshot::kept_out_of_git(
+                self.repository,
+                worktree,
+                expected,
+                &begun_at,
+                &saved,
+                cancellation,
+            )?;
+            Ok::<_, String>((!filtered.is_empty()).then(|| {
+                format!(
+                    "Aborting would lose what a Git filter leaves out of {}. Move {} away first.",
+                    abort_snapshot::format_paths(&filtered),
+                    it_or_them(filtered.len())
+                )
+            }))
+        };
+        let refusal = refusal().unwrap_or_else(|error| {
+            Some(format!(
                 "Couldn't check the snapshot of the worktree before aborting, so nothing was changed: {error}"
-            )),
-        };
-        if let Some(reason) = changed {
+            ))
+        });
+        if let Some(reason) = refusal {
             abort_snapshot::forget(self.repository, worktree, &saved.snapshot);
             return Ok(refused(reason));
         }
-        let command = self
-            .repository
-            .git_mutation(worktree, [expected.command(), "--abort"]);
+        // The snapshot has only the commit a submodule is at, so Git must not
+        // reset the files in it, as this setting makes it do.
+        let command = self.repository.git_mutation(
+            worktree,
+            [
+                "-c",
+                "submodule.recurse=false",
+                expected.command(),
+                "--abort",
+            ],
+        );
         let outcome = match self.repository.run_mutation(
             &command,
             Vec::new(),
@@ -152,7 +191,7 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
             }
             outcome => outcome,
         };
-        if saved.holds_nothing() || matches!(outcome, MutationOutcome::NotApplied { .. }) {
+        if saved.holds_nothing || matches!(outcome, MutationOutcome::NotApplied { .. }) {
             abort_snapshot::forget(self.repository, worktree, &saved.snapshot);
             return Ok(unsaved(outcome));
         }

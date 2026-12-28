@@ -345,6 +345,23 @@ fn aborting_with_saved_changes_offers_restore_in_the_notice() {
     );
     assert_eq!(failed_actions, vec!["Restore".to_owned()]);
 
+    // One that ended without an answer may have written files, so the worktree
+    // is read again too.
+    drop(app.update(Message::RestoreAbortSnapshot(offer)));
+    let restore_op = app
+        .source_control_mutations
+        .get(&key.canonical_path)
+        .expect("another restore holds the worktree mutation slot")
+        .id;
+    let refresh = app.update(Message::AbortSnapshotRestored {
+        offer,
+        operation: restore_op,
+        data: Box::new(offered.clone()),
+        result: Err("the connection closed".into()),
+    });
+    assert!(refresh.units() > 0);
+    assert!(app.abort_restores.contains_key(&offer));
+
     // A clean restore releases the slot, settles the notice, and drops Restore.
     drop(app.update(Message::RestoreAbortSnapshot(offer)));
     let restore_op = app
@@ -461,10 +478,12 @@ fn an_abort_names_the_conflicted_files_it_saved() {
 }
 
 /// Aborting with no edits beyond the operation's own keeps the plain abort
-/// confirmation notice without an empty Restore button.
+/// confirmation notice without an empty Restore button. What was saved all the
+/// same is named in the details.
 #[test]
 fn aborting_without_extra_changes_omits_restore_action() {
     use crate::repository::{InProgressOperation, OperationKind};
+    use crate::worktree_content::Snapshot;
 
     let mut app = super::super::tests::context_inspector_test_app(false);
     app.sidebar_model = sidebar::test_support::panel_model();
@@ -488,13 +507,22 @@ fn aborting_without_extra_changes_omits_restore_action() {
         operation,
         kind: OperationKind::Merge,
         report: None,
-        snapshot: None,
+        snapshot: Some(Snapshot {
+            refname: "refs/cagents/snapshots/1004-abcdef123456".into(),
+            oid: "5".repeat(40),
+        }),
         restorable_files: 0,
         conflicted: Vec::new(),
     }));
 
     let (message, actions, _) = app.notice_row_says().expect("post-abort notice");
-    assert!(message.contains("Aborted the merge"), "{message}");
+    assert_eq!(message, "Aborted the merge");
     assert!(actions.is_empty(), "{actions:?}");
+    let entry = app.notices.recent().next().expect("logged abort notice");
+    let details = entry.notice.details.as_deref().unwrap_or_default();
+    assert!(
+        details.contains("refs/cagents/snapshots/1004-abcdef123456"),
+        "{details}"
+    );
     assert!(app.abort_restores.is_empty());
 }

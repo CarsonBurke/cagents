@@ -5591,7 +5591,7 @@ pub fn git_confirmation_dialog<'a>(
                         "The {noun} ends unfinished. Conflicts you resolved and changes \
                          you staged for it can be lost."
                     ),
-                    "There is no undo for this.",
+                    "A Git snapshot of the files as they are now is kept.",
                 ),
                 Some(files) => (
                     format!(

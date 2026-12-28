@@ -684,7 +684,9 @@ fn an_abort_does_not_delete_a_repository_in_a_folder_it_replaces() {
         let stopped = Stopped::new(&steps, kind, &[begin]);
         stopped.nest();
         stopped.refused_until_moved("lib/.git", |work| {
-            HistoryMutations::new(&service()).abort_operation(work, kind, &CancellationToken::new())
+            HistoryMutations::new(&service())
+                .abort_operation(work, kind, &CancellationToken::new())
+                .map(|aborted| aborted.outcome)
         });
     }
 }
@@ -703,7 +705,9 @@ fn a_rebase_abort_does_not_delete_a_repository_in_a_file_s_place() {
     fs::remove_file(stopped.work().join("lib")).unwrap();
     stopped.nest();
     stopped.refused_until_moved("lib", |work| {
-        HistoryMutations::new(&service()).abort_operation(work, kind, &CancellationToken::new())
+        HistoryMutations::new(&service())
+            .abort_operation(work, kind, &CancellationToken::new())
+            .map(|aborted| aborted.outcome)
     });
 }
 
@@ -823,7 +827,9 @@ fn an_abort_does_not_delete_a_submodule_in_conflict_with_a_file() {
         );
         stopped.nest();
         stopped.refused_until_moved("lib", |work| {
-            HistoryMutations::new(&service()).abort_operation(work, kind, &CancellationToken::new())
+            HistoryMutations::new(&service())
+                .abort_operation(work, kind, &CancellationToken::new())
+                .map(|aborted| aborted.outcome)
         });
     }
 }
@@ -842,7 +848,8 @@ fn an_abort_goes_through_where_both_sides_moved_a_submodule() {
         let work = stopped.work();
         let outcome = HistoryMutations::new(&service())
             .abort_operation(&work, kind, &CancellationToken::new())
-            .unwrap();
+            .unwrap()
+            .outcome;
         assert!(
             matches!(outcome, MutationOutcome::Applied { .. }),
             "{kind:?}: {outcome:?}"
@@ -970,9 +977,7 @@ fn aborting_rebase_merge_and_cherry_pick_restores_staged_and_unstaged_edits() {
         let svc = service();
         let history = HistoryMutations::new(&svc);
         let cancel = CancellationToken::new();
-        let aborted = history
-            .abort_operation_with_snapshot(work, kind, &cancel)
-            .unwrap();
+        let aborted = history.abort_operation(work, kind, &cancel).unwrap();
         assert!(
             matches!(aborted.outcome, MutationOutcome::Applied { .. }),
             "{kind:?}: {:?}",
@@ -1081,7 +1086,7 @@ fn aborting_changes_nothing_when_the_snapshot_fails() {
         let svc = service();
         let cancel = CancellationToken::new();
         let aborted = HistoryMutations::new(&svc)
-            .abort_operation_with_snapshot(work, kind, &cancel)
+            .abort_operation(work, kind, &cancel)
             .unwrap();
         let MutationOutcome::NotApplied {
             failure: MutationFailure::Rejected { reason },
@@ -1147,7 +1152,7 @@ fn restoring_an_abort_snapshot_does_not_overwrite_edits_made_since() {
     let history = HistoryMutations::new(&svc);
     let cancel = CancellationToken::new();
     let aborted = history
-        .abort_operation_with_snapshot(work, OperationKind::Rebase, &cancel)
+        .abort_operation(work, OperationKind::Rebase, &cancel)
         .unwrap();
     let snapshot = aborted.snapshot.expect("abort saves a snapshot");
 
@@ -1200,7 +1205,7 @@ fn aborting_without_auto_merge_saves_a_begun_resolution_and_names_it() {
     let operation = svc.in_progress_operation(work, &cancel).unwrap().unwrap();
     assert_eq!(operation.extra_changed_files, 4);
     let aborted = history
-        .abort_operation_with_snapshot(work, OperationKind::Merge, &cancel)
+        .abort_operation(work, OperationKind::Merge, &cancel)
         .unwrap();
     assert!(matches!(aborted.outcome, MutationOutcome::Applied { .. }));
     let snapshot = aborted.snapshot.expect("abort saves a snapshot");
@@ -1256,9 +1261,7 @@ fn edits_stashed_and_popped_while_stopped_are_restored_after_aborting() {
         let cancel = CancellationToken::new();
         let operation = svc.in_progress_operation(work, &cancel).unwrap().unwrap();
         assert!(operation.extra_changed_files >= 2, "{kind:?} {staged}");
-        let aborted = history
-            .abort_operation_with_snapshot(work, kind, &cancel)
-            .unwrap();
+        let aborted = history.abort_operation(work, kind, &cancel).unwrap();
         assert!(
             matches!(aborted.outcome, MutationOutcome::Applied { .. }),
             "{kind:?} {staged}: {:?}",
@@ -1314,7 +1317,7 @@ fn an_auto_merge_from_before_the_operation_is_not_taken_for_its_own() {
         .unwrap();
     assert!(!base.left_by_operation);
     let aborted = HistoryMutations::new(&svc)
-        .abort_operation_with_snapshot(work, OperationKind::CherryPick, &cancel)
+        .abort_operation(work, OperationKind::CherryPick, &cancel)
         .unwrap();
     let snapshot = aborted.snapshot.expect("the snapshot is kept");
     let saved = format!("{}:unstaged.txt", snapshot.refname);
@@ -1336,7 +1339,7 @@ fn an_abort_that_fails_halfway_keeps_the_snapshot() {
     let history = HistoryMutations::new(&svc);
     let cancel = CancellationToken::new();
     let aborted = history
-        .abort_operation_with_snapshot(work, OperationKind::Rebase, &cancel)
+        .abort_operation(work, OperationKind::Rebase, &cancel)
         .unwrap();
     assert!(
         matches!(aborted.outcome, MutationOutcome::OutcomeUnknown { .. }),
@@ -1379,7 +1382,7 @@ fn an_abort_is_refused_when_files_change_while_they_are_saved() {
     fs::write(work.join("unstaged.txt"), "mine\n").unwrap();
 
     let aborted = HistoryMutations::new(&service())
-        .abort_operation_with_snapshot(work, OperationKind::Rebase, &CancellationToken::new())
+        .abort_operation(work, OperationKind::Rebase, &CancellationToken::new())
         .unwrap();
     let MutationOutcome::NotApplied { failure } = aborted.outcome else {
         panic!("expected a refusal, got {:?}", aborted.outcome);
@@ -1405,7 +1408,7 @@ fn aborting_saves_line_endings_that_git_warns_about() {
     fs::write(work.join("unstaged.txt"), "mine\r\n").unwrap();
 
     let aborted = HistoryMutations::new(&service())
-        .abort_operation_with_snapshot(work, OperationKind::Merge, &CancellationToken::new())
+        .abort_operation(work, OperationKind::Merge, &CancellationToken::new())
         .unwrap();
     assert!(
         matches!(aborted.outcome, MutationOutcome::Applied { .. }),
@@ -1430,7 +1433,7 @@ fn restoring_an_abort_snapshot_handles_file_to_directory_replacement() {
     let history = HistoryMutations::new(&svc);
     let cancel = CancellationToken::new();
     let aborted = history
-        .abort_operation_with_snapshot(work, OperationKind::Rebase, &cancel)
+        .abort_operation(work, OperationKind::Rebase, &cancel)
         .unwrap();
     let snapshot = aborted.snapshot.expect("abort saves a snapshot");
     assert!(work.join("staged_del.txt").is_file());
@@ -1476,53 +1479,197 @@ fn rebase_with_a_file_where_abort_puts_one() -> tempfile::TempDir {
     directory
 }
 
-/// Git overwrites ignored files without asking. Only those in its way are
-/// saved: reading every untracked file could take longer than an abort may.
+/// Asserts that aborting `kind` changes nothing and says `reason`.
+fn assert_abort_refused(work: &Path, kind: OperationKind, reason: &str) {
+    let status = || git_output(work, &["status", "--porcelain", "--ignored", "-z"]);
+    let before = status();
+    let svc = service();
+    let cancel = CancellationToken::new();
+    let aborted = HistoryMutations::new(&svc)
+        .abort_operation(work, kind, &cancel)
+        .unwrap();
+    let MutationOutcome::NotApplied { failure } = aborted.outcome else {
+        panic!("{kind:?}: expected a refusal, got {:?}", aborted.outcome);
+    };
+    assert!(failure.to_string().contains(reason), "{kind:?}: {failure}");
+    assert_eq!(aborted.snapshot, None);
+    assert!(git_output(work, &["for-each-ref", "refs/cagents/"]).is_empty());
+    assert_eq!(svc.operation_kind(work, &cancel).unwrap(), Some(kind));
+    assert_eq!(status(), before, "{kind:?}");
+}
+
+/// Git overwrites ignored files without asking. Those that aren't in its way
+/// don't matter.
 #[test]
-fn aborting_saves_only_the_ignored_files_it_overwrites() {
+fn an_abort_that_would_overwrite_an_ignored_file_is_refused() {
     let directory = rebase_with_a_file_where_abort_puts_one();
     let work = directory.path();
     fs::write(work.join(".git/info/exclude"), "*.txt\n").unwrap();
     fs::write(work.join("other.txt"), "other\n").unwrap();
+    let reason = "would delete gone.txt, which Git doesn't track";
+    assert_abort_refused(work, OperationKind::Rebase, reason);
+    assert_eq!(fs::read_to_string(work.join("gone.txt")).unwrap(), "mine\n");
 
-    let svc = service();
-    let history = HistoryMutations::new(&svc);
-    let cancel = CancellationToken::new();
-    let aborted = history
-        .abort_operation_with_snapshot(work, OperationKind::Rebase, &cancel)
+    fs::remove_file(work.join("gone.txt")).unwrap();
+    let aborted = HistoryMutations::new(&service())
+        .abort_operation(work, OperationKind::Rebase, &CancellationToken::new())
         .unwrap();
-    assert_eq!(aborted.restorable_files, 1);
-    let snapshot = aborted.snapshot.expect("abort saves a snapshot").refname;
-    assert_eq!(
-        git_output(
-            work,
-            &["ls-tree", "-r", "--name-only", &format!("{snapshot}^3")]
-        ),
-        b"gone.txt\n"
-    );
-    let read = |name: &str| fs::read_to_string(work.join(name)).unwrap();
-    assert_eq!(read("gone.txt"), "tracked\n");
-    assert_eq!(read("other.txt"), "other\n");
-
-    let restored = history
-        .restore_abort_snapshot(work, &snapshot, &cancel)
-        .unwrap();
-    assert!(
-        matches!(restored, MutationOutcome::Applied { .. }),
-        "{restored:?}"
-    );
-    assert_eq!(read("gone.txt"), "mine\n");
-    assert_eq!(git_output(work, &["show", ":gone.txt"]), b"tracked\n");
+    assert!(matches!(aborted.outcome, MutationOutcome::Applied { .. }));
 }
 
-/// Git itself refuses to abort over an untracked file it doesn't ignore.
+/// To put a file back in the place of a folder, Git deletes the ignored files
+/// in the folder.
+#[test]
+fn an_abort_that_would_delete_ignored_files_in_a_folder_is_refused() {
+    let cases: [(OperationKind, &[&str]); 3] = [
+        (OperationKind::Rebase, &["rebase", "--merge", "main"]),
+        (OperationKind::Merge, &["merge", "--no-edit", "main"]),
+        (OperationKind::CherryPick, &["cherry-pick", "main"]),
+    ];
+    for (kind, begin) in cases {
+        let directory = tempfile::tempdir().unwrap();
+        let work = directory.path();
+        git(work, &["init", "--quiet", "-b", "main"]);
+        fs::write(work.join(".gitignore"), "*.local\n").unwrap();
+        fs::write(work.join("cfg"), "base\n").unwrap();
+        fs::write(work.join("conflict.txt"), "base\n").unwrap();
+        git(work, &["add", "--all"]);
+        git(work, &["commit", "--quiet", "-m", "base"]);
+        git(work, &["checkout", "--quiet", "-b", "topic"]);
+        fs::write(work.join("conflict.txt"), "topic\n").unwrap();
+        git(work, &["commit", "--quiet", "-am", "topic"]);
+        git(work, &["checkout", "--quiet", "main"]);
+        fs::remove_file(work.join("cfg")).unwrap();
+        fs::create_dir(work.join("cfg")).unwrap();
+        fs::write(work.join("cfg/a"), "a\n").unwrap();
+        fs::write(work.join("conflict.txt"), "main\n").unwrap();
+        git(work, &["add", "--all"]);
+        git(work, &["commit", "--quiet", "-m", "main"]);
+        git(work, &["checkout", "--quiet", "topic"]);
+        let svc = service();
+        let begin = svc.git_read(work, begin.iter().copied());
+        assert!(!svc.run(&begin, &CancellationToken::new()).unwrap().success);
+        let mine = work.join("cfg/my.local");
+        fs::write(&mine, "mine\n").unwrap();
+
+        let reason = "would delete cfg/my.local, which Git doesn't track. Move it away first.";
+        assert_abort_refused(work, kind, reason);
+        assert_eq!(fs::read(&mine).unwrap(), b"mine\n");
+    }
+}
+
+/// The snapshot has only what a filter lets into Git. Aborting a rebase also
+/// rewrites files that Git sees no change in.
+#[test]
+fn an_abort_that_would_lose_what_a_filter_leaves_out_is_refused() {
+    let cases: [(OperationKind, &[&str], &str); 3] = [
+        (
+            OperationKind::Rebase,
+            &["rebase", "--merge", "side"],
+            "unstaged.txt",
+        ),
+        (
+            OperationKind::Merge,
+            &["merge", "--no-edit", "side"],
+            "auto.txt",
+        ),
+        (
+            OperationKind::CherryPick,
+            &["cherry-pick", "side"],
+            "auto.txt",
+        ),
+    ];
+    for (kind, begin, name) in cases {
+        let directory = conflicted_checkout(kind, begin);
+        let work = directory.path();
+        git(work, &["config", "filter.strip.clean", "sed /^out/d"]);
+        fs::write(work.join(".git/info/attributes"), "*.txt filter=strip\n").unwrap();
+        let file = work.join(name);
+        let mine = fs::read_to_string(&file).unwrap() + "out mine\n";
+        fs::write(&file, &mine).unwrap();
+
+        let reason = format!("a Git filter leaves out of {name}. Move it away first.");
+        assert_abort_refused(work, kind, &reason);
+        assert_eq!(fs::read_to_string(&file).unwrap(), mine, "{kind:?}");
+    }
+}
+
+/// A checkout of `topic` stopped by `begin` at its conflict with `side`, both
+/// begun at a commit of `conflict.txt` and what `add` makes.
+fn stopped_after(begin: &[&str], add: impl FnOnce(&Path)) -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    let work = directory.path();
+    git(work, &["init", "--quiet", "-b", "main"]);
+    add(work);
+    fs::write(work.join("conflict.txt"), "base\n").unwrap();
+    git(work, &["add", "--all"]);
+    git(work, &["commit", "--quiet", "-m", "base"]);
+    for branch in ["side", "topic"] {
+        git(work, &["checkout", "--quiet", "-b", branch, "main"]);
+        fs::write(work.join("conflict.txt"), branch).unwrap();
+        git(work, &["commit", "--quiet", "-am", branch]);
+    }
+    let svc = service();
+    let begin = svc.git_read(work, begin.iter().copied());
+    assert!(!svc.run(&begin, &CancellationToken::new()).unwrap().success);
+    directory
+}
+
+/// With `submodule.recurse`, Git resets the files in submodules too, and the
+/// snapshot has none of those.
+#[test]
+fn aborting_leaves_the_files_in_submodules_alone() {
+    let cases: [(OperationKind, &[&str]); 3] = [
+        (OperationKind::Rebase, &["rebase", "--merge", "side"]),
+        (OperationKind::Merge, &["merge", "--no-edit", "side"]),
+        (OperationKind::CherryPick, &["cherry-pick", "side"]),
+    ];
+    for (kind, begin) in cases {
+        let source = tempfile::tempdir().unwrap();
+        git(source.path(), &["init", "--quiet"]);
+        fs::write(source.path().join("lib.txt"), "lib\n").unwrap();
+        git(source.path(), &["add", "--all"]);
+        git(source.path(), &["commit", "--quiet", "-m", "lib"]);
+
+        let url = source.path().to_str().unwrap();
+        let allow = "protocol.file.allow=always";
+        let directory = stopped_after(begin, |work| {
+            git(
+                work,
+                &["-c", allow, "submodule", "--quiet", "add", url, "sub"],
+            );
+        });
+        let work = directory.path();
+        let svc = service();
+        let cancel = CancellationToken::new();
+        git(work, &["config", "submodule.recurse", "true"]);
+        let mine = work.join("sub/lib.txt");
+        fs::write(&mine, "mine\n").unwrap();
+
+        // Aborting neither takes nor saves it.
+        let operation = svc.in_progress_operation(work, &cancel).unwrap().unwrap();
+        assert_eq!(operation.extra_changed_files, 0, "{kind:?}");
+        let aborted = HistoryMutations::new(&svc)
+            .abort_operation(work, kind, &cancel)
+            .unwrap();
+        assert!(
+            matches!(aborted.outcome, MutationOutcome::Applied { .. }),
+            "{kind:?}: {:?}",
+            aborted.outcome
+        );
+        assert_eq!(fs::read(&mine).unwrap(), b"mine\n", "{kind:?}");
+    }
+}
+
+/// Git itself refuses to abort over an untracked file it doesn't ignore, and
+/// would ask for it only after the snapshot is made.
 #[test]
 fn an_abort_git_refuses_changes_nothing_and_keeps_no_snapshot() {
     let directory = rebase_with_a_file_where_abort_puts_one();
     let work = directory.path();
     let svc = service();
     let aborted = HistoryMutations::new(&svc)
-        .abort_operation_with_snapshot(work, OperationKind::Rebase, &CancellationToken::new())
+        .abort_operation(work, OperationKind::Rebase, &CancellationToken::new())
         .unwrap();
     assert!(
         matches!(aborted.outcome, MutationOutcome::NotApplied { .. }),
@@ -1535,18 +1682,236 @@ fn an_abort_git_refuses_changes_nothing_and_keeps_no_snapshot() {
     assert!(work.join(".git/rebase-merge").is_dir());
 }
 
-/// An abort that takes nothing of the user's away leaves no snapshot behind.
+/// A snapshot is deleted only where `HEAD` has the same: a conflict resolved to
+/// what the base has can't be told from one that nobody touched.
 #[test]
-fn aborting_without_extra_changes_keeps_no_snapshot() {
+fn aborting_keeps_a_snapshot_of_all_that_head_lacks() {
     let directory = conflicted_checkout(OperationKind::Merge, &["merge", "--no-edit", "side"]);
     let work = directory.path();
     let svc = service();
-    let aborted = HistoryMutations::new(&svc)
-        .abort_operation_with_snapshot(work, OperationKind::Merge, &CancellationToken::new())
+    let history = HistoryMutations::new(&svc);
+    let cancel = CancellationToken::new();
+    let aborted = history
+        .abort_operation(work, OperationKind::Merge, &cancel)
+        .unwrap();
+    assert!(matches!(aborted.outcome, MutationOutcome::Applied { .. }));
+    assert_eq!(aborted.restorable_files, 0);
+    assert_eq!(aborted.conflicted, []);
+    let snapshot = aborted.snapshot.expect("the snapshot is kept").refname;
+    let saved = git_output(work, &["show", &format!("{snapshot}:auto.txt")]);
+    assert_eq!(saved, b"side auto\n");
+    git(work, &["update-ref", "-d", &snapshot]);
+
+    // Resolved to all that `HEAD` has.
+    let begin = svc.git_read(work, ["merge", "--no-edit", "side"]);
+    assert!(!svc.run(&begin, &cancel).unwrap().success);
+    git(work, &["checkout", "HEAD", "--", "."]);
+    let aborted = history
+        .abort_operation(work, OperationKind::Merge, &cancel)
         .unwrap();
     assert!(matches!(aborted.outcome, MutationOutcome::Applied { .. }));
     assert_eq!(aborted.snapshot, None);
     assert!(git_output(work, &["for-each-ref", "refs/cagents/"]).is_empty());
+}
+
+/// An `AUTO_MERGE` that `git stash pop` left is taken for the operation's own
+/// when it has only files that the commit changes too. A resolution to the
+/// popped text then doesn't differ from it.
+#[test]
+fn a_resolution_that_equals_an_old_auto_merge_is_kept() {
+    let directory = conflicted_checkout(OperationKind::CherryPick, &["cherry-pick", "side"]);
+    let work = directory.path();
+    git(work, &["cherry-pick", "--abort"]);
+    let file = work.join("conflict.txt");
+    fs::write(&file, "mine\n").unwrap();
+    git(work, &["stash", "--quiet"]);
+    git(work, &["stash", "pop", "--quiet"]);
+    git(work, &["checkout", "--quiet", "--", "conflict.txt"]);
+    let svc = service();
+    let cancel = CancellationToken::new();
+    let begin = svc.git_read(work, ["cherry-pick", "--strategy=resolve", "side"]);
+    assert!(!svc.run(&begin, &cancel).unwrap().success);
+    fs::write(&file, "mine\n").unwrap();
+    git(work, &["add", "conflict.txt"]);
+
+    let snapshot = HistoryMutations::new(&svc)
+        .abort_operation(work, OperationKind::CherryPick, &cancel)
+        .unwrap()
+        .snapshot
+        .expect("the snapshot is kept")
+        .refname;
+    let saved = git_output(work, &["show", &format!("{snapshot}:conflict.txt")]);
+    assert_eq!(saved, b"mine\n");
+}
+
+/// What a rebase that `edit` changed is aborted into, and its snapshot.
+fn aborted_rebase(edit: impl FnOnce(&Path)) -> (tempfile::TempDir, String) {
+    let directory = conflicted_checkout(OperationKind::Rebase, &["rebase", "--merge", "side"]);
+    let work = directory.path();
+    edit(work);
+    let aborted = HistoryMutations::new(&service())
+        .abort_operation(work, OperationKind::Rebase, &CancellationToken::new())
+        .unwrap();
+    assert!(
+        matches!(aborted.outcome, MutationOutcome::Applied { .. }),
+        "{:?}",
+        aborted.outcome
+    );
+    let snapshot = aborted.snapshot.expect("the snapshot is kept").refname;
+    (directory, snapshot)
+}
+
+fn restore(work: &Path, snapshot: &str) -> MutationOutcome {
+    HistoryMutations::new(&service())
+        .restore_abort_snapshot(work, snapshot, &CancellationToken::new())
+        .unwrap()
+}
+
+/// Git LFS files are easily larger than the most a command may print.
+#[test]
+fn restoring_brings_back_a_file_larger_than_a_command_may_print() {
+    let large = vec![b'x'; crate::stash::LISTING_LIMIT + 1];
+    let (directory, snapshot) = aborted_rebase(|work| {
+        fs::write(work.join("unstaged.txt"), &large).unwrap();
+        fs::write(work.join("staged.txt"), "user staged\n").unwrap();
+    });
+    let work = directory.path();
+    let restored = restore(work, &snapshot);
+    assert!(
+        matches!(restored, MutationOutcome::Applied { .. }),
+        "{restored:?}"
+    );
+    assert!(fs::read(work.join("unstaged.txt")).unwrap() == large);
+    assert_eq!(fs::read(work.join("staged.txt")).unwrap(), b"user staged\n");
+}
+
+/// As when Git LFS no longer has the contents of one file.
+#[test]
+fn a_file_git_cannot_check_out_does_not_stop_the_others_from_being_restored() {
+    let (directory, snapshot) = aborted_rebase(|work| {
+        fs::write(work.join("unstaged.txt"), "mine\n").unwrap();
+        fs::write(work.join("staged.txt"), "user staged\n").unwrap();
+    });
+    let work = directory.path();
+    git(work, &["config", "filter.lost.smudge", "false"]);
+    git(work, &["config", "filter.lost.required", "true"]);
+    fs::write(
+        work.join(".git/info/attributes"),
+        "unstaged.txt filter=lost\n",
+    )
+    .unwrap();
+
+    let restored = restore(work, &snapshot);
+    let MutationOutcome::PartiallyApplied { paths, failures } = restored else {
+        panic!("expected a partial restore, got {restored:?}");
+    };
+    assert_eq!(paths, [path("staged.txt")]);
+    let detail = failures[0].to_string();
+    assert!(
+        detail.contains("Couldn't restore unstaged.txt, which Git can't check out"),
+        "{detail}"
+    );
+    assert_eq!(fs::read(work.join("unstaged.txt")).unwrap(), b"base\n");
+    assert_eq!(fs::read(work.join("staged.txt")).unwrap(), b"user staged\n");
+}
+
+/// The files are written before Git's index, which another command may hold.
+#[test]
+fn restoring_while_the_index_is_locked_says_what_is_left_to_do() {
+    let (directory, snapshot) = aborted_rebase(|work| {
+        fs::write(work.join("staged.txt"), "user staged\n").unwrap();
+        git(work, &["add", "staged.txt"]);
+    });
+    let work = directory.path();
+    let lock = work.join(".git/index.lock");
+    fs::write(&lock, "").unwrap();
+
+    let restored = restore(work, &snapshot);
+    let MutationOutcome::PartiallyApplied { paths, failures } = restored else {
+        panic!("expected a partial restore, got {restored:?}");
+    };
+    assert_eq!(paths, [path("staged.txt")]);
+    let detail = failures[0].to_string();
+    assert!(detail.contains("not staged as they were"), "{detail}");
+    assert_eq!(fs::read(work.join("staged.txt")).unwrap(), b"user staged\n");
+
+    fs::remove_file(&lock).unwrap();
+    assert!(matches!(
+        restore(work, &snapshot),
+        MutationOutcome::Applied { .. }
+    ));
+    assert_eq!(git_output(work, &["show", ":staged.txt"]), b"user staged\n");
+}
+
+/// A tracked folder that the user replaced with a file or a link.
+#[test]
+fn a_folder_and_what_replaces_it_are_restored_together_or_not_at_all() {
+    for (clashes, link) in [(false, false), (false, true), (true, false), (true, true)] {
+        let directory = stopped_after(&["rebase", "--merge", "side"], |work| {
+            fs::create_dir(work.join("dir")).unwrap();
+            fs::write(work.join("dir/a"), "a\n").unwrap();
+            fs::write(work.join("dir/b"), "b\n").unwrap();
+        });
+        let work = directory.path();
+        git(work, &["rm", "--quiet", "-r", "dir"]);
+        if link {
+            std::os::unix::fs::symlink("auto.txt", work.join("dir")).unwrap();
+        } else {
+            fs::write(work.join("dir"), "mine\n").unwrap();
+        }
+        git(work, &["add", "dir"]);
+        let snapshot = HistoryMutations::new(&service())
+            .abort_operation(work, OperationKind::Rebase, &CancellationToken::new())
+            .unwrap()
+            .snapshot
+            .expect("the snapshot is kept")
+            .refname;
+        assert_eq!(fs::read(work.join("dir/a")).unwrap(), b"a\n");
+        if clashes {
+            fs::write(work.join("dir/new"), "since\n").unwrap();
+        }
+
+        let restored = restore(work, &snapshot);
+        let replaced = !work.join("dir").symlink_metadata().unwrap().is_dir();
+        assert_eq!(replaced, !clashes, "{restored:?}");
+        let staged = git_output(work, &["ls-files", "--", "dir"]);
+        if clashes {
+            let MutationOutcome::NotApplied { failure } = restored else {
+                panic!("expected nothing to be restored, got {restored:?}");
+            };
+            assert!(failure.to_string().contains("dir"), "{failure}");
+            assert_eq!(fs::read(work.join("dir/a")).unwrap(), b"a\n");
+            assert_eq!(fs::read(work.join("dir/b")).unwrap(), b"b\n");
+            assert_eq!(fs::read(work.join("dir/new")).unwrap(), b"since\n");
+            assert_eq!(staged, b"dir/a\ndir/b\n");
+        } else {
+            assert!(
+                matches!(restored, MutationOutcome::Applied { .. }),
+                "{restored:?}"
+            );
+            assert_eq!(staged, b"dir\n");
+        }
+    }
+}
+
+/// Some file systems show every file as executable, or none.
+#[test]
+fn restoring_heeds_that_git_ignores_file_modes() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (directory, snapshot) = aborted_rebase(|work| {
+        git(work, &["config", "core.fileMode", "false"]);
+        fs::write(work.join("unstaged.txt"), "mine\n").unwrap();
+    });
+    let work = directory.path();
+    let file = work.join("unstaged.txt");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    let restored = restore(work, &snapshot);
+    assert!(
+        matches!(restored, MutationOutcome::Applied { .. }),
+        "{restored:?}"
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"mine\n");
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o755);
 }
 
 /// Files come back as Git checks them out, not as the blobs it stores, and
@@ -1570,7 +1935,7 @@ fn restoring_an_abort_snapshot_heeds_line_endings_and_filters() {
     let history = HistoryMutations::new(&svc);
     let cancel = CancellationToken::new();
     let snapshot = history
-        .abort_operation_with_snapshot(work, OperationKind::Rebase, &cancel)
+        .abort_operation(work, OperationKind::Rebase, &cancel)
         .unwrap()
         .snapshot
         .expect("abort saves a snapshot");

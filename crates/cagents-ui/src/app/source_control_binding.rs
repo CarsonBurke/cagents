@@ -1474,8 +1474,9 @@ impl Cagents {
     /// Names the snapshot saved before aborting `kind` in place of the plain
     /// abort confirmation, and offers to restore what it can from it. Files
     /// that were still in conflict stay in the snapshot, so the details say how
-    /// to read them. An abort that isn't known to have `finished` may have
-    /// discarded changes too.
+    /// to read them. With neither, all is the operation's own as far as can be
+    /// told, so only the details name the snapshot. An abort that isn't known
+    /// to have `finished` may have discarded changes too.
     pub(super) fn offer_abort_restore(
         &mut self,
         key: ActiveWorktreeKey,
@@ -1490,7 +1491,16 @@ impl Cagents {
             _ => format!("{count} files"),
         };
         let saved = match (restorable_files, conflicted.len()) {
-            (0, 0) => return,
+            (0, 0) if finished => {
+                let notice =
+                    TransientNotice::success(Raised::Asked, format!("Aborted the {}", kind.noun()));
+                self.status = Some(notice.with_details(format!(
+                    "The files as they were before are saved in {}.",
+                    snapshot.refname
+                )));
+                return;
+            }
+            (0, 0) => "The files as they were before are saved.".to_owned(),
             (0, count) => format!("Your conflicted version of {} is saved.", files(count)),
             (count, _) => format!("Your changes in {} are saved.", files(count as usize)),
         };
@@ -1658,6 +1668,7 @@ impl Cagents {
                 }
             }
         }
+        // However it ended, files may have been written.
         match result {
             Ok(crate::repository::MutationOutcome::Applied { .. }) => {
                 self.status = Some(
@@ -1709,9 +1720,8 @@ impl Cagents {
                     format!("{error}\nSaved in {}.", data.snapshot.refname),
                 )
                 .with_key(NoticeKey::AbortRestore(offer));
-                self.abort_restores.insert(offer, data);
+                self.abort_restores.insert(offer, data.clone());
                 self.status = Some(notice);
-                return Task::none();
             }
         }
         let mut refreshes = Vec::new();

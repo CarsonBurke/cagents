@@ -8,51 +8,53 @@
 //! normalized to that base tree inside a temporary index copy so `git write-tree`
 //! succeeds without touching the worktree's real index.
 //!
-//! The snapshot holds every tracked file as it is on disk. It is deleted only
-//! when that is all the operation's own or in `HEAD`, or when the abort is seen
-//! to have changed nothing.
+//! The snapshot holds every tracked file as Git would add it. It is deleted only
+//! when `HEAD` holds the same, or when the abort is seen to have changed
+//! nothing. What Git would delete or overwrite and the snapshot can't hold is a
+//! reason to refuse: untracked and ignored files in the way
+//! ([`crate::replaced_folders::untracked_in_the_way`]) and what filters leave
+//! out ([`kept_out_of_git`]). Files inside submodules are left alone.
 
-use crate::{replaced_folders::Written, stash::LISTING_LIMIT};
+use crate::stash::LISTING_LIMIT;
 use cagents::{
     process::{CommandSpec, DEFAULT_STDERR_LIMIT},
     repository::{
-        CancellationToken, MutationFailure, MutationOutcome, OperationBase, OperationKind,
-        ProcessExecutor, RepoPath, RepositoryError, RepositoryService, ValidationError,
+        CancellationToken, Oid, OperationBase, OperationKind, ProcessExecutor, RepoPath,
+        RepositoryService,
     },
-    worktree_cleanup,
     worktree_content::{SNAPSHOT_ABORT_TRAILER, SNAPSHOT_REFS, Snapshot},
     worktree_snapshot::IDENTITY,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::{OsStr, OsString},
     fs,
-    io::{self, Write as _},
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    io::{self, BufRead as _, BufReader, Read as _},
+    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+mod restore;
+
+pub(crate) use restore::restore;
 
 /// A snapshot saved right before `git <operation> --abort`.
 pub(crate) struct SavedAbort {
     pub(crate) snapshot: Snapshot,
     /// How many files [`restore`] puts back: those with staged or unstaged
-    /// changes beyond the operation's base, and the untracked files that
-    /// aborting puts others in the place of.
+    /// changes beyond the operation's base.
     pub(crate) restorable_files: u32,
     /// Files still in conflict that hold something beyond the base. They may
     /// hold a half-made resolution or only Git's conflict markers, so
     /// [`restore`] leaves them in the snapshot.
     pub(crate) conflicted: Vec<RepoPath>,
+    /// Whether everything in it is in `HEAD` too. Nothing else shows that
+    /// deleting it loses nothing: what differs from `HEAD` may have been
+    /// resolved by hand to just what the base has.
+    pub(crate) holds_nothing: bool,
     base: OperationBase,
     captured: Captured,
-}
-
-impl SavedAbort {
-    /// Whether deleting the snapshot loses nothing of the user's.
-    pub(crate) fn holds_nothing(&self) -> bool {
-        self.restorable_files == 0 && self.conflicted.is_empty()
-    }
 }
 
 /// The state of a worktree that an abort can take away.
@@ -62,8 +64,6 @@ struct Captured {
     index_tree: String,
     work_tree: String,
     unmerged: BTreeSet<Vec<u8>>,
-    untracked: BTreeSet<Vec<u8>>,
-    untracked_tree: Option<String>,
 }
 
 /// Snapshot options that avoid mutating or consulting optional caches and
@@ -92,38 +92,8 @@ const ABORT_BASE_TRAILER: &str = "Cagents-Abort-Base";
 /// Trailer naming a commit whose tree lists [`SavedAbort::conflicted`].
 const ABORT_CONFLICTS_TRAILER: &str = "Cagents-Abort-Conflicts";
 
-/// The untracked files that putting back `put_back` overwrites: those at its
-/// paths, and those standing where it needs a folder. Git does so only to
-/// ignored files, and refuses to abort over any other.
-fn overwritten_untracked(
-    worktree: &Path,
-    put_back: &[Written],
-    tracked: &HashSet<Vec<u8>>,
-) -> BTreeSet<Vec<u8>> {
-    let mut overwritten = BTreeSet::new();
-    for file in put_back {
-        let mut reached = PathBuf::new();
-        for part in file.path.as_path().components() {
-            reached.push(part);
-            match worktree.join(&reached).symlink_metadata() {
-                Ok(found) if found.is_dir() => {}
-                Ok(found) if found.is_file() || found.is_symlink() => {
-                    let name = reached.as_os_str().as_bytes();
-                    if !tracked.contains(name) {
-                        overwritten.insert(name.to_vec());
-                    }
-                    break;
-                }
-                _ => break,
-            }
-        }
-    }
-    overwritten
-}
-
-/// Reads the worktree's staged and unstaged state, and the untracked files that
-/// putting back `put_back` overwrites, into trees. Other untracked files stay
-/// where they are, however many or large, so they aren't read.
+/// Reads the worktree's staged and unstaged state into trees. Untracked files
+/// stay where they are, however many or large, so they aren't read.
 ///
 /// Works on a temporary copy of the index so the worktree's real index,
 /// working files and in-progress operation state are untouched.
@@ -131,7 +101,6 @@ fn capture<E: ProcessExecutor>(
     repository: &RepositoryService<E>,
     worktree: &Path,
     base_tree: &str,
-    put_back: &[Written],
     cancellation: &CancellationToken,
 ) -> Result<Captured, String> {
     let helper = Git {
@@ -145,22 +114,9 @@ fn capture<E: ProcessExecutor>(
         .map(trim_line)
         .filter(|oid| !oid.is_empty())
         .ok_or_else(|| "HEAD has no commits, so the worktree can't be saved first".to_owned())?;
-    let admin = PathBuf::from(OsStr::from_bytes(
-        helper
-            .checked(&helper.command(["rev-parse", "--path-format=absolute", "--git-dir"]))?
-            .trim_ascii_end(),
-    ));
-    let common = PathBuf::from(OsStr::from_bytes(
-        helper
-            .checked(&helper.command(["rev-parse", "--path-format=absolute", "--git-common-dir"]))?
-            .trim_ascii_end(),
-    ));
-    let scratch = tempfile::Builder::new()
-        .prefix("cagents-abort-")
-        .tempdir_in(&common)
-        .map_err(|error| error.to_string())?;
+    let scratch = helper.scratch()?;
     let temp_index = scratch.path().join("index");
-    copy_index(&admin.join("index"), &temp_index).map_err(|error| error.to_string())?;
+    helper.copy_index(&temp_index)?;
 
     let indexed = Git {
         repository,
@@ -173,13 +129,11 @@ fn capture<E: ProcessExecutor>(
     let listed = indexed.read(["ls-files", "-z", "-v", "-s"])?;
     let mut assumed = Vec::new();
     let mut unmerged = BTreeSet::new();
-    let mut tracked = HashSet::new();
     for record in nul_records(&listed) {
         let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
             return Err("unexpected ls-files output".into());
         };
         let (meta, path) = (&record[..tab], &record[tab + 1..]);
-        tracked.insert(path.to_vec());
         let mut parts = meta.split(|byte| *byte == b' ');
         let (tag, _, _, stage) = (parts.next(), parts.next(), parts.next(), parts.next());
         if stage != Some(b"0".as_slice()) {
@@ -233,29 +187,11 @@ fn capture<E: ProcessExecutor>(
     }
     let work_tree = indexed.line(["write-tree"])?;
 
-    let untracked = overwritten_untracked(worktree, put_back, &tracked);
-    let untracked_tree = if untracked.is_empty() {
-        None
-    } else {
-        let untracked_index = scratch.path().join("untracked-index");
-        let only = Git {
-            repository,
-            worktree,
-            index: Some(&untracked_index),
-            cancellation,
-        };
-        only.read(["read-tree", "--empty"])?;
-        only.add_paths(&untracked)?;
-        Some(only.line(["write-tree"])?)
-    };
-
     Ok(Captured {
         head,
         index_tree,
         work_tree,
         unmerged,
-        untracked,
-        untracked_tree,
     })
 }
 
@@ -265,14 +201,13 @@ pub(crate) fn save<E: ProcessExecutor>(
     repository: &RepositoryService<E>,
     worktree: &Path,
     operation: OperationKind,
-    put_back: &[Written],
     cancellation: &CancellationToken,
 ) -> Result<SavedAbort, String> {
     let base = repository
         .operation_base(worktree, operation, cancellation)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "HEAD has no commits, so the worktree can't be saved first".to_owned())?;
-    let captured = capture(repository, worktree, &base.tree, put_back, cancellation)?;
+    let captured = capture(repository, worktree, &base.tree, cancellation)?;
     let helper = Git {
         repository,
         worktree,
@@ -300,8 +235,12 @@ pub(crate) fn save<E: ProcessExecutor>(
         .into_iter()
         .collect();
     restorable.extend(changed_on_disk);
-    restorable.extend(captured.untracked.iter().cloned());
     let restorable_files = u32::try_from(restorable.len()).unwrap_or(u32::MAX);
+
+    let head_tree = helper.line(["rev-parse", "--verify", &format!("{head}^{{tree}}")])?;
+    let holds_nothing = [&captured.index_tree, &captured.work_tree]
+        .into_iter()
+        .all(|tree| *tree == head_tree);
 
     let short = &head[..12.min(head.len())];
     let subject = format!("{}: {short}", branch.as_deref().unwrap_or("(no branch)"));
@@ -323,15 +262,7 @@ pub(crate) fn save<E: ProcessExecutor>(
         &index_parents,
         &format!("index on {subject}"),
     )?;
-    let untracked_commit = captured
-        .untracked_tree
-        .as_deref()
-        .map(|tree| helper.commit_tree(tree, &[], &format!("untracked files on {subject}")))
-        .transpose()?;
-    let mut parents = vec![head.as_str(), index_commit.as_str()];
-    if let Some(untracked) = untracked_commit.as_deref() {
-        parents.push(untracked);
-    }
+    let parents = [head.as_str(), index_commit.as_str()];
     // Names no `Cagents-Worktree`, from which `cagents work restore` would
     // make a removed worktree again.
     let mut message = format!(
@@ -368,6 +299,7 @@ pub(crate) fn save<E: ProcessExecutor>(
             .iter()
             .map(|path| RepoPath::from_bytes(path).map_err(|error| error.to_string()))
             .collect::<Result<_, _>>()?,
+        holds_nothing,
         base,
         captured,
     })
@@ -378,17 +310,130 @@ pub(crate) fn is_unchanged<E: ProcessExecutor>(
     repository: &RepositoryService<E>,
     worktree: &Path,
     saved: &SavedAbort,
-    put_back: &[Written],
     cancellation: &CancellationToken,
 ) -> Result<bool, String> {
-    capture(
+    capture(repository, worktree, &saved.base.tree, cancellation).map(|now| now == saved.captured)
+}
+
+/// The files that aborting `operation` rewrites while they hold something a
+/// filter keeps out of Git, and so out of `saved` too, such as the output that
+/// `nbstripout` leaves out of a notebook. Git may not even list them as
+/// changed. Line endings don't count.
+pub(crate) fn kept_out_of_git<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    operation: OperationKind,
+    begun_at: &Oid,
+    saved: &SavedAbort,
+    cancellation: &CancellationToken,
+) -> Result<Vec<RepoPath>, String> {
+    let helper = Git {
         repository,
         worktree,
-        &saved.base.tree,
-        put_back,
+        index: None,
         cancellation,
-    )
-    .map(|now| now == saved.captured)
+    };
+    let mut rewritten: BTreeSet<Vec<u8>> = nul_records(&helper.read([
+        "diff-index",
+        "--cached",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        begun_at.as_str(),
+        "--",
+    ])?)
+    .map(<[u8]>::to_vec)
+    .collect();
+    // Aborting a rebase also rewrites every file that isn't as Git wrote it,
+    // even one it finds no change in.
+    if operation == OperationKind::Rebase {
+        let written_since = helper.read(["diff-files", "--name-only", "-z"])?;
+        rewritten.extend(nul_records(&written_since).map(<[u8]>::to_vec));
+    }
+    if rewritten.is_empty() {
+        return Ok(Vec::new());
+    }
+    // "<path> NUL filter NUL <value> NUL"
+    let attributes = helper.checked(
+        &helper
+            .command(["check-attr", "-z", "--stdin", "filter"])
+            .stdin(nul_joined(&rewritten)),
+    )?;
+    let fields: Vec<&[u8]> = attributes.split(|byte| *byte == 0).collect();
+    let filtered: BTreeSet<RepoPath> = fields
+        .chunks_exact(3)
+        .filter(|field| !matches!(field[2], b"unspecified" | b"unset"))
+        .filter_map(|field| RepoPath::from_bytes(field[0]).ok())
+        .filter(|path| {
+            worktree
+                .join(path.as_path())
+                .symlink_metadata()
+                .is_ok_and(|found| found.is_file())
+        })
+        .collect();
+    if filtered.is_empty() {
+        return Ok(Vec::new());
+    }
+    let entries = parse_ls_tree(
+        &helper.read([
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            &saved.captured.work_tree,
+        ])?,
+        Some(&filtered),
+    )?;
+    let scratch = helper.scratch()?;
+    let files = helper.check_out(scratch.path(), "saved", &entries, None)?;
+    Ok(filtered
+        .into_iter()
+        .filter(|path| {
+            let (disk, saved) = (worktree.join(path.as_path()), files.join(path.as_path()));
+            !same_bytes(&disk, &saved).unwrap_or(false)
+                && !same_lines(&disk, &saved).unwrap_or(false)
+        })
+        .collect())
+}
+
+/// Whether two files hold the same bytes.
+fn same_bytes(one: &Path, other: &Path) -> io::Result<bool> {
+    let (one, other) = (fs::File::open(one)?, fs::File::open(other)?);
+    if one.metadata()?.len() != other.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut one, mut other) = (BufReader::new(one), BufReader::new(other));
+    loop {
+        let (left, right) = (one.fill_buf()?, other.fill_buf()?);
+        let read = left.len().min(right.len());
+        if left[..read] != right[..read] {
+            return Ok(false);
+        }
+        if read == 0 {
+            return Ok(left.len() == right.len());
+        }
+        one.consume(read);
+        other.consume(read);
+    }
+}
+
+/// Whether two files differ in no more than carriage returns.
+fn same_lines(one: &Path, other: &Path) -> io::Result<bool> {
+    let read = |file: &Path| {
+        Ok::<_, io::Error>(
+            BufReader::new(fs::File::open(file)?)
+                .bytes()
+                .filter(|byte| !matches!(byte, Ok(b'\r'))),
+        )
+    };
+    let (mut one, mut other) = (read(one)?, read(other)?);
+    loop {
+        match (one.next().transpose()?, other.next().transpose()?) {
+            (None, None) => return Ok(true),
+            (left, right) if left == right => {}
+            _ => return Ok(false),
+        }
+    }
 }
 
 /// Removes the ref of a snapshot that holds nothing of the user's, or nothing
@@ -405,401 +450,6 @@ pub(crate) fn forget<E: ProcessExecutor>(
         )
         .env("GIT_OPTIONAL_LOCKS", "0");
     let _ = repository.run(&command, &CancellationToken::new());
-}
-
-/// Restores staged, unstaged and untracked edits saved in `snapshot_ref`
-/// before an abort.
-///
-/// Paths that already match the saved state (such as unstaged edits kept by
-/// `git merge --abort` or `git cherry-pick --abort`) are left as-is. Paths
-/// modified differently since the abort are 3-way merged when possible, and
-/// left untouched with a clear message if they conflict.
-pub(crate) fn restore<E: ProcessExecutor>(
-    repository: &RepositoryService<E>,
-    worktree: &Path,
-    snapshot_ref: &str,
-    cancellation: &CancellationToken,
-) -> Result<MutationOutcome, RepositoryError> {
-    let _protection = worktree_cleanup::protect(worktree)
-        .map_err(|error| ValidationError::Io(error.to_string()))?;
-    if !is_valid_snapshot_ref(snapshot_ref) {
-        return Ok(rejected(format!("{snapshot_ref} is not a snapshot.")));
-    }
-    if let Some(kind) = repository.operation_kind(worktree, cancellation)? {
-        return Ok(rejected(format!(
-            "Finish or abort the {} before restoring the snapshot.",
-            kind.noun()
-        )));
-    }
-    let unmerged = repository.run_checked(
-        &repository.git_literal_read(worktree, ["ls-files", "--unmerged", "-z"]),
-        cancellation,
-    )?;
-    if !unmerged.stdout.is_empty() {
-        return Ok(rejected(
-            "Resolve the conflicts before restoring the snapshot.",
-        ));
-    }
-
-    let helper = Git {
-        repository,
-        worktree,
-        index: None,
-        cancellation,
-    };
-    let Some(work_tree) = helper
-        .answer([
-            "rev-parse",
-            "-q",
-            "--verify",
-            &format!("{snapshot_ref}^{{tree}}"),
-        ])
-        .map_err(snapshot_error)?
-        .map(trim_line)
-        .filter(|oid| !oid.is_empty())
-    else {
-        return Ok(rejected(format!(
-            "The snapshot {snapshot_ref} was not found."
-        )));
-    };
-    let Some(index_tree) = helper
-        .answer([
-            "rev-parse",
-            "-q",
-            "--verify",
-            &format!("{snapshot_ref}^2^{{tree}}"),
-        ])
-        .map_err(snapshot_error)?
-        .map(trim_line)
-        .filter(|oid| !oid.is_empty())
-    else {
-        return Ok(rejected(format!(
-            "The snapshot {snapshot_ref} doesn't hold an index tree."
-        )));
-    };
-    let trailer = |key: &str| {
-        let listed = helper
-            .read([
-                "log",
-                "--no-walk",
-                "--no-patch",
-                "--no-diff-merges",
-                "--no-show-signature",
-                &format!("--format=%(trailers:key={key},valueonly,separator=%x00)"),
-                snapshot_ref,
-                "--",
-            ])
-            .map_err(snapshot_error)?;
-        Ok::<_, RepositoryError>(
-            nul_records(&listed)
-                .next()
-                .map(|value| String::from_utf8_lossy(value).trim().to_owned())
-                .filter(|value| !value.is_empty()),
-        )
-    };
-    let base_commit = trailer(ABORT_BASE_TRAILER)?;
-    let conflicted: BTreeSet<RepoPath> = match trailer(ABORT_CONFLICTS_TRAILER)? {
-        Some(commit) => parse_ls_tree(
-            &helper
-                .read(["ls-tree", "-r", "-z", "--full-tree", &commit])
-                .map_err(snapshot_error)?,
-            None,
-        )
-        .map_err(snapshot_error)?
-        .into_keys()
-        .collect(),
-        None => BTreeSet::new(),
-    };
-    let base_spec = match base_commit {
-        Some(commit) => format!("{commit}^{{tree}}"),
-        None => format!("{snapshot_ref}^1^{{tree}}"),
-    };
-    let base_tree = helper
-        .line(["rev-parse", "--verify", &base_spec])
-        .map_err(snapshot_error)?;
-    let untracked_tree = helper
-        .answer([
-            "rev-parse",
-            "-q",
-            "--verify",
-            &format!("{snapshot_ref}^3^{{tree}}"),
-        ])
-        .map_err(snapshot_error)?
-        .map(trim_line)
-        .filter(|oid| !oid.is_empty());
-
-    let staged_paths = parse_repo_paths(
-        &helper
-            .diff_tree_names(&base_tree, &index_tree)
-            .map_err(snapshot_error)?,
-    );
-    let mut work_paths = parse_repo_paths(
-        &helper
-            .diff_tree_names(&base_tree, &work_tree)
-            .map_err(snapshot_error)?,
-    );
-    work_paths.retain(|path| !conflicted.contains(path));
-    let untracked_entries = match &untracked_tree {
-        Some(tree) => parse_ls_tree(
-            &helper
-                .read(["ls-tree", "-r", "-z", "--full-tree", tree])
-                .map_err(snapshot_error)?,
-            None,
-        )
-        .map_err(snapshot_error)?,
-        None => BTreeMap::new(),
-    };
-    let tracked_paths: BTreeSet<RepoPath> =
-        staged_paths.iter().chain(&work_paths).cloned().collect();
-    if tracked_paths.is_empty() && untracked_entries.is_empty() && conflicted.is_empty() {
-        return Ok(MutationOutcome::Applied { paths: Vec::new() });
-    }
-
-    let tree_map = |tree: &str| {
-        if tracked_paths.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        helper
-            .read(["ls-tree", "-r", "-z", "--full-tree", tree])
-            .and_then(|listed| parse_ls_tree(&listed, Some(&tracked_paths)))
-            .map_err(snapshot_error)
-    };
-    let base_map = tree_map(&base_tree)?;
-    let index_map = tree_map(&index_tree)?;
-    let work_map = tree_map(&work_tree)?;
-    let restored_paths = tracked_paths
-        .iter()
-        .chain(untracked_entries.keys())
-        .cloned()
-        .collect();
-    let cur_idx = helper
-        .read(["ls-files", "-s", "-z"])
-        .and_then(|listed| parse_ls_files_stage(&listed, &restored_paths))
-        .map_err(snapshot_error)?;
-
-    let mut blobs = HashMap::<String, Vec<u8>>::new();
-    let mut applied = Vec::<RepoPath>::new();
-    let mut conflicts = Vec::<RepoPath>::new();
-    let mut idx_updates = Vec::<(RepoPath, Option<TreeObj>)>::new();
-    let mut wt_writes = Vec::<(RepoPath, DiskEntry, WtWrite)>::new();
-    let mut deleted_wt_paths = BTreeSet::<PathBuf>::new();
-
-    for path in &tracked_paths {
-        let base = base_map.get(path);
-        let idx = index_map.get(path);
-        let work = work_map.get(path);
-        let current_idx = cur_idx.get(path);
-        let mut path_conflict = false;
-        let mut wt_changed = false;
-        let mut wt_action = None;
-
-        if work_paths.contains(path) && !is_submodule(work) && !is_submodule(base) {
-            match read_disk(worktree, path, &deleted_wt_paths) {
-                Ok(disk) => {
-                    let found = disk.object(&helper, path).map_err(snapshot_error)?;
-                    if disk.is(found.as_ref(), work) {
-                        // Already matches the saved working-tree state.
-                    } else if disk
-                        .is_checked_out(&helper, path, found.as_ref(), base)
-                        .map_err(snapshot_error)?
-                    {
-                        let write = match work {
-                            Some(obj) => WtWrite::Object(obj.clone()),
-                            None => WtWrite::Delete,
-                        };
-                        wt_action = Some((disk, write));
-                        wt_changed = true;
-                    } else if let (
-                        DiskEntry::File {
-                            bytes: cur_bytes,
-                            executable: cur_exec,
-                        },
-                        Some(base_obj),
-                        Some(work_obj),
-                    ) = (&disk, base, work)
-                        && base_obj.is_regular_file()
-                        && work_obj.is_regular_file()
-                    {
-                        let base_bytes =
-                            checked_out(&helper, path, base_obj).map_err(snapshot_error)?;
-                        let work_bytes =
-                            checked_out(&helper, path, work_obj).map_err(snapshot_error)?;
-                        match merge_file(&helper, cur_bytes, &base_bytes, &work_bytes)
-                            .map_err(snapshot_error)?
-                        {
-                            Some(merged) => {
-                                let executable = if work_obj.mode != base_obj.mode {
-                                    work_obj.is_executable()
-                                } else {
-                                    *cur_exec
-                                };
-                                let write = WtWrite::Merged {
-                                    bytes: merged,
-                                    executable,
-                                };
-                                wt_action = Some((disk, write));
-                                wt_changed = true;
-                            }
-                            None => path_conflict = true,
-                        }
-                    } else {
-                        path_conflict = true;
-                    }
-                }
-                Err(_) => path_conflict = true,
-            }
-        }
-
-        let mut idx_changed = false;
-        let mut idx_action = None;
-        if staged_paths.contains(path) {
-            if path_conflict && idx == work {
-                // Keep the index aligned with the conflicting disk path.
-            } else if current_idx == idx {
-                // Already staged identically.
-            } else if current_idx == base {
-                idx_action = Some(idx.cloned());
-                idx_changed = true;
-            } else if let (Some(cur_obj), Some(base_obj), Some(idx_obj)) = (current_idx, base, idx)
-                && cur_obj.is_regular_file()
-                && base_obj.is_regular_file()
-                && idx_obj.is_regular_file()
-            {
-                let cur_bytes =
-                    read_blob(&helper, &mut blobs, &cur_obj.oid).map_err(snapshot_error)?;
-                let base_bytes =
-                    read_blob(&helper, &mut blobs, &base_obj.oid).map_err(snapshot_error)?;
-                let idx_bytes =
-                    read_blob(&helper, &mut blobs, &idx_obj.oid).map_err(snapshot_error)?;
-                match merge_file(&helper, &cur_bytes, &base_bytes, &idx_bytes)
-                    .map_err(snapshot_error)?
-                {
-                    Some(merged) => {
-                        let merged_oid = hash_blob(&helper, &merged).map_err(snapshot_error)?;
-                        let mode = if idx_obj.mode != base_obj.mode {
-                            idx_obj.mode.clone()
-                        } else {
-                            cur_obj.mode.clone()
-                        };
-                        idx_action = Some(Some(TreeObj {
-                            mode,
-                            oid: merged_oid,
-                        }));
-                        idx_changed = true;
-                    }
-                    None => path_conflict = true,
-                }
-            } else {
-                path_conflict = true;
-            }
-        }
-
-        if path_conflict {
-            conflicts.push(path.clone());
-            continue;
-        }
-        if let Some((disk, write)) = wt_action {
-            if matches!(write, WtWrite::Delete) {
-                deleted_wt_paths.insert(path.as_path().to_path_buf());
-            }
-            wt_writes.push((path.clone(), disk, write));
-        }
-        if let Some(update) = idx_action {
-            idx_updates.push((path.clone(), update));
-        }
-        if wt_changed || idx_changed {
-            applied.push(path.clone());
-        }
-    }
-
-    for (path, obj) in &untracked_entries {
-        match read_disk(worktree, path, &deleted_wt_paths) {
-            Ok(disk) => {
-                let found = disk.object(&helper, path).map_err(snapshot_error)?;
-                if disk.is(found.as_ref(), Some(obj)) {
-                    continue;
-                }
-                // What aborting put in its place is still in the index.
-                let current = cur_idx.get(path);
-                if matches!(disk, DiskEntry::Absent)
-                    || current.is_some()
-                        && disk
-                            .is_checked_out(&helper, path, found.as_ref(), current)
-                            .map_err(snapshot_error)?
-                {
-                    wt_writes.push((path.clone(), disk, WtWrite::Object(obj.clone())));
-                    applied.push(path.clone());
-                } else {
-                    conflicts.push(path.clone());
-                }
-            }
-            Err(_) => conflicts.push(path.clone()),
-        }
-    }
-
-    // Remove deleted files first so file-to-directory replacements (e.g.
-    // deleting `foo` and creating `foo/bar`) clear the file before writing
-    // under the new directory.
-    let (deletes, creates): (Vec<_>, Vec<_>) = wt_writes
-        .into_iter()
-        .partition(|(_, _, write)| matches!(write, WtWrite::Delete));
-    let mut failures = Vec::new();
-    for (path, found, write) in deletes.into_iter().chain(creates) {
-        match apply_wt_write(&helper, worktree, &path, &found, write) {
-            Ok(true) => continue,
-            Ok(false) => conflicts.push(path.clone()),
-            Err(reason) => failures.push(MutationFailure::Path {
-                path: path.clone(),
-                reason,
-            }),
-        }
-        // What isn't on disk isn't staged either.
-        applied.retain(|restored| *restored != path);
-        idx_updates.retain(|(updated, _)| *updated != path);
-    }
-    if !idx_updates.is_empty() {
-        let mut input = Vec::new();
-        for (path, entry) in idx_updates {
-            let entry = entry.map(|obj| (obj.mode.into_bytes(), obj.oid.into_bytes()));
-            push_index_update(&mut input, path.as_bytes(), entry.as_ref(), base_tree.len());
-        }
-        helper.update_index(input).map_err(snapshot_error)?;
-    }
-
-    let conflicted: Vec<RepoPath> = conflicted.into_iter().collect();
-    let mut reasons = Vec::new();
-    if !conflicts.is_empty() {
-        reasons.push(format!(
-            "Couldn't restore {} without overwriting changes made since aborting.",
-            format_paths(&conflicts)
-        ));
-    }
-    if !conflicted.is_empty() {
-        reasons.push(format!(
-            "Left out {}, which had conflicts when aborting.",
-            format_paths(&conflicted)
-        ));
-    }
-    if !reasons.is_empty() {
-        failures.push(MutationFailure::Rejected {
-            reason: format!(
-                "{} The snapshot is still kept in {snapshot_ref}.",
-                reasons.join(" ")
-            ),
-        });
-    }
-    if failures.is_empty() {
-        Ok(MutationOutcome::Applied { paths: applied })
-    } else if applied.is_empty() && failures.len() == 1 {
-        Ok(MutationOutcome::NotApplied {
-            failure: failures.remove(0),
-        })
-    } else {
-        Ok(MutationOutcome::PartiallyApplied {
-            paths: applied,
-            failures,
-        })
-    }
 }
 
 struct Git<'a, E> {
@@ -888,6 +538,79 @@ impl<E: ProcessExecutor> Git<'_, E> {
             return Ok(Some(output.stdout));
         }
         Err(cagents::repository::git_failure(&command, output).to_string())
+    }
+
+    /// A folder for what one of these takes, deleted with it. It is beside the
+    /// repository's objects: what goes in may be large, and `/tmp` in memory.
+    fn scratch(&self) -> Result<tempfile::TempDir, String> {
+        let common = self.read(["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        tempfile::Builder::new()
+            .prefix("cagents-abort-")
+            .tempdir_in(OsStr::from_bytes(common.trim_ascii_end()))
+            .map_err(|error| error.to_string())
+    }
+
+    /// Copies the worktree's index to `copy`.
+    fn copy_index(&self, copy: &Path) -> Result<(), String> {
+        let admin = self.read(["rev-parse", "--path-format=absolute", "--git-dir"])?;
+        let index = Path::new(OsStr::from_bytes(admin.trim_ascii_end())).join("index");
+        copy_index(&index, copy).map_err(|error| error.to_string())
+    }
+
+    /// Checks `entries` out in a new folder `name` of `scratch`, with the line
+    /// endings and filters that `attributes`, a tree, gives them, or else the
+    /// worktree. A file that Git can't check out, as when Git LFS lacks it, is
+    /// missing there; the others aren't.
+    fn check_out<'e>(
+        &self,
+        scratch: &Path,
+        name: &str,
+        entries: impl IntoIterator<Item = (&'e RepoPath, &'e TreeObj)>,
+        attributes: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        let files = scratch.join(name);
+        fs::create_dir(&files).map_err(|error| error.to_string())?;
+        let mut updates = Vec::new();
+        let mut paths = Vec::new();
+        for (path, entry) in entries {
+            push_index_update(&mut updates, path.as_bytes(), Some(&entry.indexed()), 0);
+            paths.push(path);
+        }
+        if updates.is_empty() {
+            return Ok(files);
+        }
+        let index = scratch.join(format!("{name}-index"));
+        let only = Git {
+            index: Some(&index),
+            ..*self
+        };
+        only.update_index(updates)?;
+        let mut prefix = OsString::from("--prefix=");
+        prefix.push(&files);
+        prefix.push("/");
+        let check_out = |which: &[&OsStr]| {
+            let mut command = only
+                .command(["checkout-index", "--quiet"])
+                .args([&prefix])
+                .args(which)
+                .keep_output_ends();
+            if let Some(tree) = attributes {
+                command = command.env("GIT_ATTR_SOURCE", tree);
+            }
+            self.repository
+                .run(&command, self.cancellation)
+                .map(|output| output.success)
+                .map_err(|error| error.to_string())
+        };
+        if !check_out(&[OsStr::new("--all")])? {
+            // Git stops at the first file that a required filter fails for.
+            for path in paths {
+                if files.join(path.as_path()).symlink_metadata().is_err() {
+                    check_out(&[OsStr::new("--"), path.as_os_str()])?;
+                }
+            }
+        }
+        Ok(files)
     }
 
     fn diff_tree_names(&self, from: &str, to: &str) -> Result<Vec<Vec<u8>>, String> {
@@ -1008,6 +731,13 @@ struct TreeObj {
 }
 
 impl TreeObj {
+    fn indexed(&self) -> IndexEntry {
+        (
+            self.mode.clone().into_bytes(),
+            self.oid.clone().into_bytes(),
+        )
+    }
+
     fn is_regular_file(&self) -> bool {
         self.mode == "100644" || self.mode == "100755"
     }
@@ -1015,45 +745,10 @@ impl TreeObj {
     fn is_executable(&self) -> bool {
         self.mode == "100755"
     }
-
-    fn is_symlink(&self) -> bool {
-        self.mode == "120000"
-    }
 }
 
 fn is_submodule(entry: Option<&TreeObj>) -> bool {
     entry.is_some_and(|entry| entry.mode == "160000")
-}
-
-#[derive(PartialEq, Eq)]
-enum DiskEntry {
-    Absent,
-    Directory,
-    Symlink(Vec<u8>),
-    File { bytes: Vec<u8>, executable: bool },
-}
-
-enum WtWrite {
-    Object(TreeObj),
-    Merged { bytes: Vec<u8>, executable: bool },
-    Delete,
-}
-
-fn rejected(reason: impl Into<String>) -> MutationOutcome {
-    MutationOutcome::NotApplied {
-        failure: MutationFailure::Rejected {
-            reason: reason.into(),
-        },
-    }
-}
-
-fn snapshot_error(error: String) -> RepositoryError {
-    ValidationError::Io(error).into()
-}
-
-fn is_valid_snapshot_ref(name: &str) -> bool {
-    name.strip_prefix(SNAPSHOT_REFS)
-        .is_some_and(|rest| !rest.is_empty() && !name.chars().any(char::is_control))
 }
 
 fn nul_records(output: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -1140,10 +835,8 @@ fn parse_ls_tree(
     Ok(entries)
 }
 
-fn parse_ls_files_stage(
-    listed: &[u8],
-    filter: &BTreeSet<RepoPath>,
-) -> Result<BTreeMap<RepoPath, TreeObj>, String> {
+/// What the index holds, by path. `listed` is of `ls-files -s -z`.
+fn parse_ls_files_stage(listed: &[u8]) -> Result<BTreeMap<RepoPath, TreeObj>, String> {
     let mut entries = BTreeMap::new();
     for record in nul_records(listed) {
         let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
@@ -1153,9 +846,6 @@ fn parse_ls_files_stage(
         let Ok(path) = RepoPath::from_bytes(raw_path) else {
             continue;
         };
-        if !filter.contains(&path) {
-            continue;
-        }
         let mut parts = meta.split(|byte| *byte == b' ');
         let (Some(mode), Some(oid), Some(stage)) = (parts.next(), parts.next(), parts.next())
         else {
@@ -1181,301 +871,7 @@ fn parse_repo_paths(raw: &[Vec<u8>]) -> BTreeSet<RepoPath> {
         .collect()
 }
 
-/// Verifies no ancestor folder inside `worktree` is an unexpected symlink or
-/// non-directory. Returns `Ok(true)` if an ancestor is a non-directory that is
-/// scheduled for deletion in `deleted_paths` (meaning `path` cannot currently
-/// exist on disk and will become writable once that file is deleted).
-fn check_ancestors(
-    worktree: &Path,
-    path: &RepoPath,
-    deleted_paths: &BTreeSet<PathBuf>,
-) -> io::Result<bool> {
-    let mut cursor = worktree.to_path_buf();
-    let mut relative = PathBuf::new();
-    if let Some(parent) = path.as_path().parent() {
-        for component in parent.components() {
-            cursor.push(component);
-            relative.push(component);
-            match fs::symlink_metadata(&cursor) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    if deleted_paths.contains(&relative) {
-                        return Ok(true);
-                    }
-                    return Err(io::Error::other("a symlink stands in the path's folder"));
-                }
-                Ok(metadata) if !metadata.is_dir() => {
-                    if deleted_paths.contains(&relative) {
-                        return Ok(true);
-                    }
-                    return Err(io::Error::other("a file stands in the path's folder"));
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    Ok(false)
-}
-
-fn read_disk(
-    worktree: &Path,
-    path: &RepoPath,
-    deleted_paths: &BTreeSet<PathBuf>,
-) -> io::Result<DiskEntry> {
-    if check_ancestors(worktree, path, deleted_paths)? {
-        return Ok(DiskEntry::Absent);
-    }
-    let full = worktree.join(path.as_path());
-    let metadata = match fs::symlink_metadata(&full) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(DiskEntry::Absent),
-        Err(error) => return Err(error),
-    };
-    let kind = metadata.file_type();
-    if kind.is_symlink() {
-        let target = fs::read_link(&full)?;
-        return Ok(DiskEntry::Symlink(target.as_os_str().as_bytes().to_vec()));
-    }
-    if kind.is_dir() {
-        return Ok(DiskEntry::Directory);
-    }
-    if kind.is_file() {
-        let bytes = fs::read(&full)?;
-        let executable = metadata.permissions().mode() & 0o111 != 0;
-        return Ok(DiskEntry::File { bytes, executable });
-    }
-    Err(io::Error::other("unsupported file type"))
-}
-
-fn read_blob<E: ProcessExecutor>(
-    helper: &Git<'_, E>,
-    cache: &mut HashMap<String, Vec<u8>>,
-    oid: &str,
-) -> Result<Vec<u8>, String> {
-    if let Some(bytes) = cache.get(oid) {
-        return Ok(bytes.clone());
-    }
-    let bytes = helper.read(["cat-file", "blob", oid])?;
-    cache.insert(oid.to_owned(), bytes.clone());
-    Ok(bytes)
-}
-
-/// What checking `object` out at `path` writes, after line endings and filters
-/// such as LFS.
-fn checked_out<E: ProcessExecutor>(
-    helper: &Git<'_, E>,
-    path: &RepoPath,
-    object: &TreeObj,
-) -> Result<Vec<u8>, String> {
-    let mut named = OsString::from("--path=");
-    named.push(path.as_path());
-    helper.read([
-        OsStr::new("cat-file"),
-        OsStr::new("--filters"),
-        &named,
-        OsStr::new(&object.oid),
-    ])
-}
-
-impl DiskEntry {
-    /// What Git would add for this at `path`. A checked-out file needn't hold
-    /// the bytes of its blob, so the two are compared as Git does.
-    fn object<E: ProcessExecutor>(
-        &self,
-        helper: &Git<'_, E>,
-        path: &RepoPath,
-    ) -> Result<Option<TreeObj>, String> {
-        let (mode, bytes, named) = match self {
-            Self::Absent | Self::Directory => return Ok(None),
-            Self::Symlink(target) => ("120000", target, OsString::from("--no-filters")),
-            Self::File { bytes, executable } => {
-                let mut named = OsString::from("--path=");
-                named.push(path.as_path());
-                (if *executable { "100755" } else { "100644" }, bytes, named)
-            }
-        };
-        let oid = helper.checked(
-            &helper
-                .command([OsStr::new("hash-object"), OsStr::new("--stdin"), &named])
-                .stdin(bytes.clone()),
-        )?;
-        Ok(Some(TreeObj {
-            mode: mode.to_owned(),
-            oid: trim_line(oid),
-        }))
-    }
-
-    /// Whether this, of which Git makes `found`, is `expected`.
-    fn is(&self, found: Option<&TreeObj>, expected: Option<&TreeObj>) -> bool {
-        match expected {
-            None => matches!(self, Self::Absent),
-            Some(_) => found == expected,
-        }
-    }
-
-    /// Whether this is `expected` just as Git checks it out, so that replacing
-    /// it loses nothing. A filter may keep part of a file out of Git.
-    fn is_checked_out<E: ProcessExecutor>(
-        &self,
-        helper: &Git<'_, E>,
-        path: &RepoPath,
-        found: Option<&TreeObj>,
-        expected: Option<&TreeObj>,
-    ) -> Result<bool, String> {
-        if !self.is(found, expected) {
-            return Ok(false);
-        }
-        match (self, expected) {
-            (Self::File { bytes, .. }, Some(object)) => {
-                Ok(*bytes == checked_out(helper, path, object)?)
-            }
-            _ => Ok(true),
-        }
-    }
-}
-
-fn merge_file<E: ProcessExecutor>(
-    helper: &Git<'_, E>,
-    current: &[u8],
-    base: &[u8],
-    other: &[u8],
-) -> Result<Option<Vec<u8>>, String> {
-    let dir = tempfile::Builder::new()
-        .prefix("cagents-abort-merge-")
-        .tempdir()
-        .map_err(|error| error.to_string())?;
-    let current_path = dir.path().join("current");
-    let base_path = dir.path().join("base");
-    let other_path = dir.path().join("other");
-    fs::write(&current_path, current).map_err(|error| error.to_string())?;
-    fs::write(&base_path, base).map_err(|error| error.to_string())?;
-    fs::write(&other_path, other).map_err(|error| error.to_string())?;
-    let command = helper.command([
-        OsStr::new("merge-file"),
-        OsStr::new("-p"),
-        current_path.as_os_str(),
-        base_path.as_os_str(),
-        other_path.as_os_str(),
-    ]);
-    let output = helper
-        .repository
-        .run(&command, helper.cancellation)
-        .map_err(|error| error.to_string())?;
-    Ok((output.exit_code == Some(0)).then_some(output.stdout))
-}
-
-fn hash_blob<E: ProcessExecutor>(helper: &Git<'_, E>, bytes: &[u8]) -> Result<String, String> {
-    let output = helper.checked(
-        &helper
-            .command(["hash-object", "-w", "--stdin"])
-            .stdin(bytes.to_vec()),
-    )?;
-    Ok(trim_line(output))
-}
-
-/// Puts `write` at `path`, unless that no longer holds what was `found` there.
-///
-/// A file is written whole beside the old one and then takes its place, so a
-/// full disk or a crash leaves the old one.
-fn apply_wt_write<E: ProcessExecutor>(
-    helper: &Git<'_, E>,
-    worktree: &Path,
-    path: &RepoPath,
-    found: &DiskEntry,
-    write: WtWrite,
-) -> Result<bool, String> {
-    let still_found = || read_disk(worktree, path, &BTreeSet::new()).is_ok_and(|now| now == *found);
-    if !still_found() {
-        return Ok(false);
-    }
-    let full = worktree.join(path.as_path());
-    let file = match write {
-        WtWrite::Delete => {
-            fs::remove_file(&full).map_err(|error| error.to_string())?;
-            prune_empty_parents(worktree, &full);
-            return Ok(true);
-        }
-        WtWrite::Object(obj) if obj.is_symlink() => {
-            let target = helper.read(["cat-file", "blob", &obj.oid])?;
-            beside(&full, |temporary| {
-                std::os::unix::fs::symlink(OsStr::from_bytes(&target), temporary)
-            })
-        }
-        WtWrite::Object(obj) => {
-            let bytes = checked_out(helper, path, &obj)?;
-            regular_file_beside(&full, &bytes, obj.is_executable())
-        }
-        WtWrite::Merged { bytes, executable } => regular_file_beside(&full, &bytes, executable),
-    }
-    .map_err(|error| error.to_string())?;
-    if !still_found() {
-        return Ok(false);
-    }
-    file.persist(&full).map_err(|error| error.to_string())?;
-    Ok(true)
-}
-
-/// Makes something in the folder of `full` that is deleted unless it is
-/// renamed.
-fn beside(
-    full: &Path,
-    make: impl FnMut(&Path) -> io::Result<()>,
-) -> io::Result<tempfile::TempPath> {
-    let folder = full
-        .parent()
-        .ok_or_else(|| io::Error::other("the path has no folder"))?;
-    fs::create_dir_all(folder)?;
-    tempfile::Builder::new()
-        .prefix(".cagents-restore-")
-        .make_in(folder, make)
-        .map(tempfile::NamedTempFile::into_temp_path)
-}
-
-fn regular_file_beside(
-    full: &Path,
-    bytes: &[u8],
-    executable: bool,
-) -> io::Result<tempfile::TempPath> {
-    // One that isn't there yet gets what the umask leaves.
-    let replaced = full
-        .symlink_metadata()
-        .ok()
-        .filter(fs::Metadata::is_file)
-        .map(|metadata| metadata.permissions());
-    let temporary = beside(full, |temporary| {
-        let mut file = fs::File::create_new(temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()
-    })?;
-    let mut permissions = match replaced {
-        Some(permissions) => permissions,
-        None => fs::metadata(&temporary)?.permissions(),
-    };
-    let mode = permissions.mode();
-    permissions.set_mode(if executable {
-        mode | ((mode & 0o444) >> 2)
-    } else {
-        mode & !0o111
-    });
-    fs::set_permissions(&temporary, permissions)?;
-    Ok(temporary)
-}
-
-fn prune_empty_parents(worktree: &Path, file: &Path) {
-    let mut cursor = file.parent();
-    while let Some(dir) = cursor {
-        if dir == worktree || !dir.starts_with(worktree) {
-            break;
-        }
-        if fs::remove_dir(dir).is_err() {
-            break;
-        }
-        cursor = dir.parent();
-    }
-}
-
-fn format_paths(paths: &[RepoPath]) -> String {
+pub(crate) fn format_paths(paths: &[RepoPath]) -> String {
     match paths {
         [one] => one.display().into_owned(),
         [first, second] => format!("{} and {}", first.display(), second.display()),
@@ -1488,57 +884,5 @@ fn format_paths(paths: &[RepoPath]) -> String {
             )
         }
         [] => "some files".into(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use cagents::repository::test_fixture::git::{git, service};
-
-    /// A file changed again after it was read and merged keeps that change, and
-    /// one that is replaced is never truncated: whoever has it open or linked
-    /// still reads all of the old one.
-    #[test]
-    fn a_restored_file_takes_the_place_of_only_what_was_read() {
-        let directory = tempfile::tempdir().unwrap();
-        let work = directory.path();
-        git(work, &["init", "--quiet"]);
-        let file = work.join("a.sh");
-        let old = work.join("old");
-        fs::write(&file, "read\n").unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
-        fs::hard_link(&file, &old).unwrap();
-
-        let repository = service();
-        let cancellation = CancellationToken::new();
-        let helper = Git {
-            repository: &repository,
-            worktree: work,
-            index: None,
-            cancellation: &cancellation,
-        };
-        let path = RepoPath::parse("a.sh").unwrap();
-        let restore = |found: &str| {
-            let found = DiskEntry::File {
-                bytes: found.into(),
-                executable: false,
-            };
-            let write = WtWrite::Merged {
-                bytes: b"merged\n".to_vec(),
-                executable: true,
-            };
-            apply_wt_write(&helper, work, &path, &found, write)
-        };
-
-        assert_eq!(restore("read before that\n"), Ok(false));
-        assert_eq!(fs::read(&file).unwrap(), b"read\n");
-        assert_eq!(restore("read\n"), Ok(true));
-        assert_eq!(fs::read(&file).unwrap(), b"merged\n");
-        assert_eq!(fs::read(&old).unwrap(), b"read\n");
-        let mode = file.metadata().unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o750);
-        let left = fs::read_dir(work).unwrap().count();
-        assert_eq!(left, 3, "`.git`, `a.sh` and `old`");
     }
 }

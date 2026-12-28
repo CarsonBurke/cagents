@@ -187,12 +187,14 @@ fn run<E: ProcessExecutor>(
         RepositoryRequest::PushCommit { request, commit } => {
             RepositoryReply::Push(service.push_commit(&request, &commit, cancellation)?)
         }
-        RepositoryRequest::Abort { worktree, kind } => {
-            RepositoryReply::Mutation(history.abort_operation(&worktree, kind, cancellation)?)
-        }
-        RepositoryRequest::AbortWithSnapshot { worktree, kind } => RepositoryReply::Aborted(
-            history.abort_operation_with_snapshot(&worktree, kind, cancellation)?,
+        RepositoryRequest::Abort { worktree, kind } => RepositoryReply::Mutation(
+            history
+                .abort_operation(&worktree, kind, cancellation)?
+                .outcome,
         ),
+        RepositoryRequest::AbortWithSnapshot { worktree, kind } => {
+            RepositoryReply::Aborted(history.abort_operation(&worktree, kind, cancellation)?)
+        }
         RepositoryRequest::RestoreAbortSnapshot { worktree, snapshot } => {
             RepositoryReply::Mutation(history.restore_abort_snapshot(
                 &worktree,

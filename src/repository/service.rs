@@ -3176,7 +3176,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     "--no-textconv",
                     "--name-only",
                     "--no-renames",
-                    "--ignore-submodules=none",
+                    // Aborting leaves the files in submodules alone.
+                    "--ignore-submodules=dirty",
                     "--diff-filter=ACDMRT",
                     "-z",
                     &base.tree,
