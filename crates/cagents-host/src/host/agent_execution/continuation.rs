@@ -6019,8 +6019,9 @@ pub(in crate::host) fn copy_is_to_have(
 }
 
 /// The process a conversation arrived in as `chat` is ready with the settings
-/// `shown`, and about to be told those it had. A mode it changes to meanwhile, as
-/// in a terminal that shares it, is a choice. False where it did already.
+/// `shown`, and about to be told those it had. A narrower mode it changes to
+/// meanwhile, as in a terminal that shares it, is a choice. False where it has
+/// another already.
 fn opened_in(host: &SharedHost, chat: TerminalId, shown: &Kept) -> bool {
     let (Some(place), Some(mode)) = (place(host, chat), &shown.permission_mode) else {
         return true;
