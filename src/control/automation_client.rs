@@ -43,15 +43,9 @@ impl ControlClient {
         id: uuid::Uuid,
         found: String,
     ) -> Result<(), ControlError> {
-        use crate::terminal_ipc::{
-            ProtocolErrorCode, capabilities::Capability, named::AutomationDiscardFound,
-        };
+        use crate::terminal_ipc::{capabilities::Capability, named::AutomationDiscardFound};
 
-        let too_old = || ControlError::Remote {
-            code: ProtocolErrorCode::InvalidRequest,
-            message: "Update the daemon to discard what a trigger found".into(),
-            retryable: false,
-        };
+        let too_old = || service_too_old("discard what a trigger found");
         if !self.supports(Capability::AutomationDiscardFound) {
             return Err(too_old());
         }
@@ -96,7 +90,6 @@ impl ControlClient {
         deadline: Instant,
     ) -> Result<Response, ControlError> {
         use crate::terminal_ipc::{
-            ProtocolErrorCode,
             capabilities::Capability,
             named::{
                 AutomationJson, AutomationRunDetail, AutomationRunLookup, AutomationWithVisibility,
@@ -107,11 +100,7 @@ impl ControlClient {
             if !self.supports(Capability::BotAutomations)
                 && let Some(what) = bot_feature_lacks(&operation)
             {
-                return Err(ControlError::Remote {
-                    code: ProtocolErrorCode::InvalidRequest,
-                    message: format!("Update the daemon to use {what}"),
-                    retryable: false,
-                });
+                return Err(service_too_old(&format!("use {what}")));
             }
             let request = self.for_device_with(
                 ClientRequest::Automation {
@@ -143,11 +132,7 @@ impl ControlClient {
                 });
         }
         if let Some(feature) = baseline_lacks(&operation) {
-            return Err(ControlError::Remote {
-                code: ProtocolErrorCode::InvalidRequest,
-                message: format!("Update the daemon to use {feature}"),
-                retryable: false,
-            });
+            return Err(service_too_old(&format!("use {feature}")));
         }
         let visibility = operation
             .definition_mut()
@@ -197,11 +182,7 @@ impl ControlClient {
             });
         }
         if visibility == Some(Visibility::Headfull) {
-            return Err(ControlError::Remote {
-                code: ProtocolErrorCode::InvalidRequest,
-                message: "Update the daemon to save headfull automations".into(),
-                retryable: false,
-            });
+            return Err(service_too_old("save headfull automations"));
         }
         let resolved = match &operation {
             Request::ResolveProposal { id, approved, .. }
@@ -309,6 +290,15 @@ impl ControlClient {
             ServerResponse::Automation(response) => Ok(response),
             response => Err(unexpected_response("automation management", &response)),
         }
+    }
+}
+
+/// Refuses what the connected service was released before.
+fn service_too_old(to: &str) -> ControlError {
+    ControlError::Remote {
+        code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+        message: format!("The running background service is too old to {to}. Update it first."),
+        retryable: false,
     }
 }
 

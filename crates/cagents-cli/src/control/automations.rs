@@ -107,7 +107,7 @@ pub(super) fn execute_with_context(
         let Response::Automation(saved) = reply else {
             return Err(AppError::new(
                 "protocol",
-                "The daemon did not return the saved automation",
+                "The background service did not return the saved automation",
             ));
         };
         reply = client
