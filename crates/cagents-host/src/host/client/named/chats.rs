@@ -512,13 +512,16 @@ pub(super) fn branch_before(
     std::thread::Builder::new()
         .name(format!("cagentsd-branch-{client_id}"))
         .spawn(move || {
-            let outcome = match (continuation::mode_to_copy(&host, chat, &handle), place) {
-                (Err(reason), _) => BranchedBefore::Refused(reason),
-                (Ok(mode), None) => BranchedBefore::New(mode),
-                (Ok(_), Some(place)) => match handle.branch_before(place.item, place.name) {
-                    Ok(()) => copy_made(&host, chat, &handle),
-                    Err(Rejection::Refused(reason)) => BranchedBefore::Refused(reason),
-                    Err(Rejection::Unacknowledged(_)) => BranchedBefore::Unanswered,
+            let outcome = match place {
+                None => continuation::mode_to_begin_in(&host, chat, &handle)
+                    .map_or_else(BranchedBefore::Refused, BranchedBefore::New),
+                Some(place) => match continuation::mode_to_copy(&host, chat, &handle) {
+                    Err(reason) => BranchedBefore::Refused(reason),
+                    Ok(_) => match handle.branch_before(place.item, place.name) {
+                        Ok(()) => copy_made(&host, chat, &handle),
+                        Err(Rejection::Refused(reason)) => BranchedBefore::Refused(reason),
+                        Err(Rejection::Unacknowledged(_)) => BranchedBefore::Unanswered,
+                    },
                 },
             };
             answer(ChatBranchBeforeReply::Branched(outcome));
@@ -535,14 +538,18 @@ fn copy_made(
     chat: TerminalId,
     handle: &crate::chat::runtime::Handle,
 ) -> crate::chat::BranchedBefore {
-    use crate::chat::BranchedBefore;
+    use crate::{chat::BranchedBefore, host::agent_execution::continuation};
     let copy = handle
         .snapshot(None)
         .and_then(|snapshot| snapshot.forked.clone());
     let Some(copy) = copy else {
         return BranchedBefore::Unanswered;
     };
-    match crate::host::agent_execution::continuation::mode_to_copy(host, chat, handle) {
+    let settled = continuation::mode_to_copy(host, chat, handle).and_then(|mode| {
+        continuation::copy_is_to_have(host, chat, handle, &copy, &mode)?;
+        Ok(mode)
+    });
+    match settled {
         Ok(mode) => BranchedBefore::Made { chat: copy, mode },
         Err(reason) => BranchedBefore::Refused(format!(
             "{reason} The new chat was made meanwhile, and is under Resume chat."

@@ -1,4 +1,5 @@
 //! Provider JSON protocols used by daemon-owned pipe and Unix WebSocket transports.
+pub(crate) use super::{COMPACT_CONTEXT, HOOK_CONTEXT};
 use super::{Command, Event, Launch};
 use crate::agent_execution::ProviderEvent;
 use serde_json::Value;
@@ -110,11 +111,6 @@ fn refuses_for_good(error: &Value) -> bool {
 fn turns_stopped_by_updates() -> HashSet<String> {
     saved::root().map_or_else(HashSet::new, |root| crate::stopped_turns::load(&root))
 }
-
-/// The step that shows context a hook added for the model, whichever
-/// provider ran the hook.
-pub(crate) const HOOK_CONTEXT: &str = "Hook context";
-pub(crate) use crate::chat::COMPACT_CONTEXT;
 
 /// Why a follow-up doesn't stop a turn: the stop could reach the message
 /// instead, which starts by itself.
@@ -760,6 +756,9 @@ pub struct Step {
     /// The `session/prompt` in `writes` whose input the adapter keeps
     /// recoverable until [`Adapter::queued_turn_written`].
     pub held_prompt: Option<HeldPrompt>,
+    /// How [`Adapter::branch_before`] went, for the actor to tell its asker:
+    /// the ID of the conversation it started, or why it started none.
+    pub branched: Option<Result<String, String>>,
 }
 
 /// A prompt by its request ID, whose input the adapter holds until the actor
@@ -1212,6 +1211,12 @@ pub trait Adapter: Send {
         None
     }
 
+    /// Whether the permission mode is known to say all that the conversation
+    /// may not do, so that another one launched in it may do no more.
+    fn mode_tells_all(&self) -> bool {
+        true
+    }
+
     /// Whether the provider may begin work by itself as soon as the
     /// conversation is opened again, or could for all that is known.
     fn may_begin_by_itself(&self) -> bool {
@@ -1647,7 +1652,7 @@ pub trait Adapter: Send {
     /// Starts a conversation of its own, called `name`, that holds what came
     /// before the reader's message `item` and nothing from it on. This one
     /// stays as it is. The new one is either left for [`Self::take_branch`],
-    /// or told of by an [`Event::Forked`].
+    /// or told of in [`Step::branched`].
     fn branch_before(&mut self, _item: &str, _name: &str) -> Result<Step, String> {
         Err(crate::chat::BRANCHES_ELSEWHERE.into())
     }

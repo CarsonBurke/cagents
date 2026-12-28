@@ -2605,6 +2605,7 @@ impl Actor {
             execution_capture: None,
             prompt_acknowledgement: None,
             prompt_queued: false,
+            branched: None,
             // Its messages begin the turn it starts, as follow-ups would.
             follow_ups: _,
             held_prompt: Some(HeldPrompt::Turn(request)),
@@ -3344,6 +3345,10 @@ impl Actor {
                     .map_or(Ok(()), |error| Err(Rejection::Unacknowledged(error))),
             );
         }
+        // After the events, which tell what is known of that conversation.
+        if let Some(made) = step.branched {
+            self.branch_settled(made);
+        }
         match frame_error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -3808,6 +3813,9 @@ impl Actor {
             state.generation = state.generation.saturating_add(1);
             self.dirty = true;
         }
+        // Before the state is let go of, which says that the chat is at rest.
+        self.mode_tells_all
+            .store(self.adapter.mode_tells_all(), Ordering::Release);
         // No reader is shown these, so they publish nothing.
         state.unread_prompts = if state.exited {
             crate::chat::UnreadPrompts::Known(Vec::new())

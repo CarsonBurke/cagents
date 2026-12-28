@@ -2,15 +2,12 @@
 //! the message in its composer. The conversation it was sent in stays as it is.
 
 use super::*;
-use cagents_ui_composer::history::{self, Prompt};
+use cagents_ui_composer::history::{self, Prompt, message_key};
 use std::time::{Duration, Instant};
 
 const NOT_WHOLE: &str = "This chat no longer has all of that message, so it can't be edited. Copy it into a new chat instead.";
-const UNSETTLED: &str =
-    "Wait for Claude Code to finish and for queued messages to send, then edit this message.";
 const UNREADY: &str = "This chat isn't ready yet. Edit this message once it is.";
 const COPYING: &str = "Starting a new chat from before this message…";
-const STARTING: &str = "A new chat is already starting from this one.";
 const NO_CHAT: &str = "A new chat can't start from this one, so this message can't be edited.";
 /// What the copy's name ends with, once however often it is copied.
 const EDITED: &str = " (edited)";
@@ -21,7 +18,7 @@ const UNANSWERED: &str =
 const FIRST_UNANSWERED: &str =
     "cagents couldn't check this chat's permission mode, so no new chat was started. Try again.";
 /// Longer than the daemon is given to answer.
-const PATIENCE: Duration = Duration::from_secs(80);
+const PATIENCE: Duration = Duration::from_secs(90);
 
 /// The message that a new chat takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,13 +31,35 @@ pub(in crate::app) enum Edited {
     Before { item: String, name: String },
 }
 
+/// The last copy a conversation was asked for.
+#[derive(Debug)]
+pub(super) struct CopyAsked {
+    at: Instant,
+    /// Whether it takes an edited message.
+    edits: bool,
+    /// The error the conversation showed before, which isn't about this one.
+    error_before: Option<String>,
+}
+
 impl Runtime {
+    /// The provider is asked for a copy, which `edits` says takes an edited
+    /// message.
+    pub(super) fn copy_is_asked(&mut self, edits: bool) {
+        self.copy_asked = Some(CopyAsked {
+            at: Instant::now(),
+            edits,
+            error_before: self.snapshot.error.clone(),
+        });
+    }
+
     /// The provider is asked for a chat from before an edited message, which
     /// the composer says until the chat opens or fails.
     fn note_copy_asked(&mut self) {
         self.branch_picker = false;
         self.going_back = None;
-        self.copy_asked = Some(Instant::now());
+        // One asked for before has failed, or this wouldn't be asked for.
+        self.fork_requested = false;
+        self.copy_is_asked(true);
         self.note_while(composer_note::Cause::StartingEdited, COPYING);
     }
 
@@ -56,7 +75,7 @@ impl Runtime {
     /// Whether a chat was asked for that takes an edited message, and the
     /// answer has yet to be taken.
     pub(super) fn awaits_edited(&self) -> bool {
-        self.copy_asked.is_some()
+        self.copy_asked.as_ref().is_some_and(|asked| asked.edits)
     }
 
     /// Whether the conversation is waking to be asked for that chat.
@@ -65,11 +84,14 @@ impl Runtime {
     }
 
     /// What to wait for before a message can be edited in a new chat.
-    fn edit_waits_for(&self) -> &'static str {
+    fn edit_waits_for(&self) -> String {
         if self.turn_under_way() || !self.commands.is_idle() {
-            UNSETTLED
+            format!(
+                "Wait for {} to finish and for queued messages to send, then edit this message.",
+                self.session.launch.provider.label()
+            )
         } else {
-            UNREADY
+            UNREADY.into()
         }
     }
 
@@ -80,7 +102,30 @@ impl Runtime {
         self.connected()
             && self
                 .copy_asked
-                .is_some_and(|asked| asked.elapsed() < PATIENCE)
+                .as_ref()
+                .is_some_and(|asked| asked.edits && asked.at.elapsed() < PATIENCE)
+    }
+
+    /// Whether a chat started from this one, edited or not, is still to open.
+    /// The conversation names only the copy it made last, so another asked
+    /// for meanwhile could be taken for it.
+    pub(super) fn copy_under_way(&self) -> bool {
+        self.starting_edited()
+            || self.fork_requested
+                && self.connected()
+                && self.copy_asked.as_ref().is_some_and(|asked| {
+                    // The conversation's own error says that a fork failed.
+                    let failed =
+                        self.snapshot.error.is_some() && self.snapshot.error != asked.error_before;
+                    !failed && asked.at.elapsed() < PATIENCE
+                })
+    }
+
+    /// Whether the conversation names the fork that was asked for, and not the
+    /// one before it nor a copy that took an edited message.
+    pub(super) fn names_new_fork(&self) -> bool {
+        let named = &self.snapshot.forked;
+        self.fork_requested && *named != self.fork_seen && *named != self.edited_into
     }
 
     /// The chat that opens the conversation `id`, a copy of this one, as this
@@ -98,9 +143,14 @@ impl Runtime {
 
     /// The same for one that takes an edited message, on the model and effort
     /// chosen here since the launch and in the permission `mode` that the
-    /// daemon answered. `None` where it can't be launched in that.
+    /// daemon answered. `None` where it can't be launched in that. A Codex
+    /// thread has its own of these, and the daemon sees to its mode: one named
+    /// here would replace the person's own permission profile.
     fn edited_copy(&self, id: &str, mode: &str) -> Option<chat::Session> {
         let mut copy = self.copy_named(id)?;
+        if copy.launch.provider != Provider::Claude {
+            return Some(copy);
+        }
         let recipe = &mut copy.launch.recipe;
         if let Some(model) = &self.snapshot.selected_model {
             let effort = self.snapshot.reasoning.as_deref();
@@ -119,12 +169,59 @@ impl Runtime {
             // One that joined a turn already at work has no point before it
             // to go back to.
             && !item.steered()
+            && self
+                .snapshot
+                .items
+                .iter()
+                .rposition(|held| held.id == item.id)
+                .is_some_and(|index| self.opens_turn(index))
+    }
+
+    /// Whether nothing came ahead of the reader's message at `index` in its
+    /// turn. Codex copies a chat up to a whole turn, so whatever did, as an
+    /// earlier message or a delivery, would be missing from the copy without
+    /// a word. A message is no steer yet while the agent has said nothing.
+    pub(super) fn opens_turn(&self, index: usize) -> bool {
+        if self.session.launch.provider != Provider::Codex {
+            return true;
+        }
+        let items = &self.snapshot.items;
+        let message = codex_message(&items[index].id);
+        let Some((turn, _)) = message.and_then(|message| message.split_once('/')) else {
+            return false;
+        };
+        // Whether what is loaded reaches back to another turn.
+        let mut reaches = false;
+        for earlier in items[..index].iter().rev() {
+            let key = codex_message(&earlier.id);
+            // Another part of this message.
+            if key == message {
+                continue;
+            }
+            // A notice of cagents' own is in no turn.
+            let Some(other) = codex_turn(&earlier.id) else {
+                continue;
+            };
+            if other != turn {
+                // What an earlier turn left can come late, but its messages
+                // can't.
+                if key.is_some() {
+                    return true;
+                }
+                reaches = true;
+            } else if !earlier.prepares_context() {
+                return false;
+            }
+        }
+        reaches || !self.snapshot.has_earlier
     }
 
     /// Whether this conversation's messages offer that at all.
     pub(super) fn edits_messages(&self) -> bool {
-        self.session.launch.provider == Provider::Claude
-            && self.handle().is_some_and(|handle| handle.branches_before())
+        matches!(
+            self.session.launch.provider,
+            Provider::Claude | Provider::Codex
+        ) && self.handle().is_some_and(|handle| handle.branches_before())
             && self.selected_subagent.is_none()
             && self.snapshot.read_only_reason.is_none()
             && (!self.snapshot.exited || self.can_send_after_idle_resume())
@@ -161,11 +258,53 @@ impl Runtime {
             return None;
         }
         let began = !self.snapshot.has_earlier
-            && !items[..first]
-                .iter()
-                .any(|item| matches!(item.role, chat::Role::User | chat::Role::Assistant));
+            && !items[..first].iter().any(|item| {
+                matches!(item.role, chat::Role::User | chat::Role::Assistant)
+                    && !(provider == Provider::Codex
+                        && item.prepares_context()
+                        && codex_turn(&item.id) == codex_turn(&items[first].id))
+            });
         Some((items[first].id.clone(), prompt, began))
     }
+}
+
+/// Has the new chat `fresh` start in the permission `mode`, and says whether it
+/// does. One left with what it was launched with could do more.
+fn starts_in(fresh: &mut chat::Session, mode: &str) -> bool {
+    let provider = fresh.launch.provider;
+    let recipe = &mut fresh.launch.recipe;
+    if provider == Provider::Claude {
+        return chat::apply_claude_permission_mode(recipe, mode);
+    }
+    if chat::permission_mode::is_codex_pair(mode)
+        && let Some((approval, sandbox)) = mode.split_once('/')
+    {
+        crate::agent::codex::clear_permission_mode(&mut recipe.arguments);
+        recipe
+            .arguments
+            .extend(["--ask-for-approval", approval, "--sandbox", sandbox].map(String::from));
+        return true;
+    }
+    let named = matches!(mode, "yolo" | "readOnly" | "workspaceWrite");
+    if named {
+        set_draft_permission_mode(recipe, provider, mode);
+    }
+    named
+}
+
+/// The provider's ID of the item `id` shows, which a long one shows in parts.
+fn whole(id: &str) -> &str {
+    chat::TranscriptPart::parse(id).map_or(id, |part| part.item)
+}
+
+/// The Codex turn that the item `id` is part of.
+fn codex_turn(id: &str) -> Option<&str> {
+    whole(id).split_once('/').map(|(turn, _)| turn)
+}
+
+/// The message that `id` is part of, which begins with its turn.
+fn codex_message(id: &str) -> Option<&str> {
+    message_key(Provider::Codex, whole(id))
 }
 
 impl Cagents {
@@ -181,7 +320,7 @@ impl Cagents {
             self.say_in_chat(card, NOT_WHOLE);
             return Task::none();
         };
-        if self.edit_under_way(target) {
+        if self.another_copy_under_way(target) {
             return Task::none();
         }
         if self.chat_edit_target(card) != Some(target) {
@@ -199,21 +338,21 @@ impl Cagents {
         self.ask_edited(target, edited)
     }
 
-    /// Says so while a chat is being started for an edited message, or waits
-    /// for this one to wake: there is one at a time.
-    pub(super) fn edit_under_way(&mut self, target: Target) -> bool {
+    /// Says so while a chat is being started from this one, or this one wakes
+    /// to be asked for that: there is one at a time.
+    pub(super) fn another_copy_under_way(&mut self, target: Target) -> bool {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return false;
         };
-        if runtime.starting_edited() {
-            runtime.note_while(composer_note::Cause::StartingEdited, STARTING);
-            return true;
+        let under_way = runtime.wakes_to_edit() || runtime.copy_under_way();
+        if under_way {
+            runtime.close_footer_menus();
+            runtime.note_while(
+                composer_note::Cause::StartingAnother,
+                chat::BRANCH_UNDER_WAY,
+            );
         }
-        let wakes = runtime.wakes_to_edit();
-        if wakes {
-            self.say_in_chat(target.card, STARTING);
-        }
-        wakes
+        under_way
     }
 
     /// Asks for the chat that takes the `edited` message, waking this one first
@@ -270,12 +409,17 @@ impl Cagents {
             chat::BranchedBefore::Refused(reason) => Err(reason),
             chat::BranchedBefore::Unanswered => Err(UNANSWERED.into()),
         };
-        let Some(runtime) = self.chat_runtime_mut(target) else {
+        let Some(runtime) = self
+            .chat_runtime_mut(target)
+            .filter(|runtime| runtime.awaits_edited())
+        else {
             return Task::none();
         };
-        if runtime.copy_asked.take().is_none() {
-            return Task::none();
-        }
+        runtime.copy_asked = None;
+        // A copy that doesn't open is no fork asked for later either.
+        runtime.edited_into = runtime
+            .handle()
+            .and_then(|handle| handle.snapshot().forked.clone());
         // One chosen here since the daemon looked may yet be refused.
         let changing = runtime.commands.chosen_permission_mode();
         let answer = answer.and_then(|(copy, mode)| match changing {
@@ -289,7 +433,11 @@ impl Cagents {
                     self.edit_first_message(target, prompt, &mode)
                 });
             }
-            Ok((Some(copy), mode)) => runtime.edited_copy(&copy, &mode).ok_or(NO_CHAT.into()),
+            Ok((Some(copy), mode)) => {
+                let opens = runtime.edited_copy(&copy, &mode).ok_or(NO_CHAT.into());
+                runtime.edited_into = Some(copy);
+                opens
+            }
             Err(reason) => Err(reason),
         };
         match opens {
@@ -311,12 +459,14 @@ impl Cagents {
         let Some(handle) = runtime.handle().cloned() else {
             return Task::none();
         };
-        if runtime.session.launch.provider != Provider::Claude
-            || !runtime
-                .snapshot
-                .items
-                .iter()
-                .any(|item| item.reader_message())
+        if !matches!(
+            runtime.session.launch.provider,
+            Provider::Claude | Provider::Codex
+        ) || !runtime
+            .snapshot
+            .items
+            .iter()
+            .any(|item| item.reader_message())
             || !handle.should_ask_branches_before()
         {
             return Task::none();
@@ -367,10 +517,8 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime(target) else {
             return Task::none();
         };
-        // One left with what this chat was launched with could do more.
-        let fresh = runtime.session.fresh_start().and_then(|mut fresh| {
-            chat::apply_claude_permission_mode(&mut fresh.launch.recipe, mode).then_some(fresh)
-        });
+        let fresh = runtime.session.fresh_start();
+        let fresh = fresh.and_then(|mut fresh| starts_in(&mut fresh, mode).then_some(fresh));
         let Some(mut session) = fresh else {
             self.say_in_chat(target.card, NO_CHAT);
             return Task::none();

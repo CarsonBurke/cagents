@@ -186,6 +186,8 @@ const MODE_ARRIVES: Duration = Duration::from_secs(2 * 60);
 /// How long a new chat made from another waits for that one to have its
 /// permission mode. A window waits for the copy as well, so not for long.
 const MODE_TO_COPY: Duration = Duration::from_secs(4);
+/// And one that is to say whether that mode is all there is to its permissions.
+const PROFILE_TO_TELL: Duration = Duration::from_secs(1);
 /// Why a permission mode is refused that a later start wouldn't know of.
 const MODE_NOT_SAVED: &str =
     "The permission mode could not be saved, so it stays as it was. Choose it again.";
@@ -5931,6 +5933,56 @@ pub(in crate::host) fn mode_to_copy(
         }
         std::thread::sleep(POLL);
     }
+}
+
+/// The same for a new chat that begins where `chat` did. It is launched in that
+/// mode, which would replace a Codex permission profile of the person's own and
+/// so allow what that denies. Nothing puts it back there, as in a copy.
+pub(in crate::host) fn mode_to_begin_in(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &runtime::Handle,
+) -> Result<String, String> {
+    const MAY_LOSE: &str = "This chat may have a Codex permission profile of your own, which a new chat wouldn't keep. Copy this message into a new chat instead.";
+    let codex = place(host, chat).is_none_or(|place| place.provider == Provider::Codex);
+    // Codex may not have answered yet which profile its configuration selects.
+    let until = Instant::now() + PROFILE_TO_TELL;
+    while codex && !handle.mode_tells_all() && Instant::now() < until {
+        std::thread::sleep(POLL);
+    }
+    let mode = mode_to_copy(host, chat, handle)?;
+    if codex && !handle.mode_tells_all() {
+        return Err(MAY_LOSE.into());
+    }
+    Ok(mode)
+}
+
+/// Has the thread `copy`, which the process of `handle` just made of `chat`,
+/// open in `mode`: Codex gave it the one the chat had when it was made. An
+/// error says that it might open in another. The launch of a Claude copy names
+/// its mode.
+pub(in crate::host) fn copy_is_to_have(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &runtime::Handle,
+    copy: &str,
+    mode: &str,
+) -> Result<(), String> {
+    const UNSAVED: &str = "cagents couldn't save the new chat's permission mode.";
+    if place(host, chat).is_some_and(|place| place.provider == Provider::Claude) {
+        return Ok(());
+    }
+    let fork = handle.fork_made().filter(|fork| fork.id == copy);
+    let fork = fork.ok_or(UNSAVED)?;
+    // Noted first, or what it was given would count once it opens.
+    fork_made(host, &fork);
+    if fork.permission_mode.as_deref() == Some(mode) {
+        return Ok(());
+    }
+    owed_modes::owe(host, copy, Some(mode)).map_err(|error| {
+        tracing::warn!(%error, "cannot save the permission mode a copied chat is to have");
+        UNSAVED.to_owned()
+    })
 }
 
 /// Has `chat` go on at rest in the mode its process has, where that allows less

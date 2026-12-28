@@ -441,6 +441,9 @@ fn what_nobody_can_tell_of_is_said_once_and_not_repeated() {
             assert_eq!(chat.goes(&command), fate == Fate::NotTaken, "{command:?}");
             if fate == Fate::NotTaken {
                 chat.says_nothing();
+                // A fork is waited for from when it goes again.
+                let forks = matches!(command, Command::Branch { .. });
+                assert_eq!(chat.runtime().copy_under_way(), forks);
                 continue;
             }
             let runtime = chat.runtime();

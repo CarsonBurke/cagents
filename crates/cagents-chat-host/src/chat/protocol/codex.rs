@@ -28,6 +28,7 @@ use std::{
 
 mod adapter;
 mod auto_review;
+mod branch_before;
 mod confirmed;
 mod errors;
 mod events;
@@ -922,6 +923,7 @@ fn create_inner(
             child_lineage: BTreeMap::new(),
             child_names: BTreeMap::new(),
             branch_points: Vec::new(),
+            edit_deadline: None,
             is_child: false,
             began_here: false,
             child_failure: None,
@@ -1304,6 +1306,8 @@ enum Pending {
     /// Bringing back this thread, a fork left archived, before what Codex
     /// refused for that is asked again.
     Unarchive(Box<Pending>),
+    /// A step towards a thread that ends before one of the reader's messages.
+    BranchBefore(branch_before::BranchBefore),
 }
 
 /// How long an unanswered queue request holds update readiness. Local queue
@@ -2009,6 +2013,9 @@ struct Codex {
     /// readmit.
     child_names: BTreeMap<String, (ChildName, String)>,
     branch_points: Vec<chat::BranchPoint>,
+    /// When the thread being made for an edited message is given up on. It
+    /// counts only while a step towards that thread is pending.
+    edit_deadline: Option<std::time::Instant>,
     is_child: bool,
     /// This subagent was first heard of as it went on, not in a listing or the
     /// history, and was followed since.

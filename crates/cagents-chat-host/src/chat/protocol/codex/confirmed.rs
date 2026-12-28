@@ -276,6 +276,12 @@ impl ConfirmedPolicy {
         self.policy.as_ref().is_some_and(ThreadPolicy::custom)
     }
 
+    /// Whether the thread is known to have no profile of the person's own, now
+    /// or earlier, nor the config to select one.
+    pub(super) fn has_no_own_profile(&self) -> bool {
+        self.policy.is_some() && !self.custom && !self.owed && self.profile_to_name() == Some(None)
+    }
+
     /// Notes that what Codex last reported is only [on the way](Self::on_the_way)
     /// to the mode chosen, unless it is that. Returns whether it is.
     pub(super) fn passes_by(&mut self) -> bool {

@@ -2446,6 +2446,7 @@ impl Runtime {
             going_back: None,
             revealed_draft: None,
             copy_asked: None,
+            edited_into: None,
             file_suggestions: Default::default(),
             find: None,
             find_matches: Revised::default(),

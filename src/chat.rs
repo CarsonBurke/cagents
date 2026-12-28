@@ -3621,6 +3621,9 @@ pub fn is_retry_notice(item: &Item) -> bool {
 
 /// The name of the step that replaces a conversation's context with a summary.
 pub const COMPACT_CONTEXT: &str = "Compact context";
+/// The step that shows context a hook added for the model, whichever
+/// provider ran the hook.
+pub const HOOK_CONTEXT: &str = "Hook context";
 
 /// Whether `item` is such a step that didn't get to its end.
 pub fn is_unfinished_compaction(item: &Item) -> bool {
@@ -4314,6 +4317,14 @@ impl Item {
                     ..
                 } | ItemContent::Image { .. }
             )
+    }
+
+    /// Whether this is a step the harness takes for itself, and not the agent:
+    /// adding a hook's context, or making room by compacting. Codex can put
+    /// one ahead of the message that began its turn.
+    pub fn prepares_context(&self) -> bool {
+        matches!(&self.content, ItemContent::Tool { name, .. }
+            if name == HOOK_CONTEXT || name == COMPACT_CONTEXT)
     }
 
     /// Places a reader's message as a steer ([`Phase::Steer`]) or as one that

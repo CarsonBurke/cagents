@@ -3726,7 +3726,7 @@ pub(super) fn branches_before(
     let (handle, provider) = host
         .chat_presentation()
         .command_target(client, chat_id, false)?;
-    let able = provider == Provider::Claude && handle.branches_before();
+    let able = matches!(provider, Provider::Claude | Provider::Codex) && handle.branches_before();
     Ok(able.then_some(handle))
 }
 

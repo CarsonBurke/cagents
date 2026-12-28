@@ -1825,6 +1825,16 @@ impl Handle {
         }
     }
 
+    /// Whether the permission mode is known to say all that the conversation may
+    /// not do; see [`Adapter::mode_tells_all`](crate::chat::protocol::Adapter::mode_tells_all).
+    /// Only Codex can have more to it, which never runs in a helper.
+    pub fn mode_tells_all(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.mode_tells_all(),
+            Owner::Remote(_) => false,
+        }
+    }
+
     /// The permission mode the person chose last, where the provider stopped
     /// without having shown it.
     pub fn unanswered_permission_mode(&self) -> Option<String> {

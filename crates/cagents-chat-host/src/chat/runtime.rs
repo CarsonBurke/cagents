@@ -164,7 +164,7 @@ fn session_id_if_available<T>(
 const MAX_PROMPT_REPLIES: usize = 64;
 /// How long the asker waits for a conversation made from this one: longer than
 /// [`branching`] gives the provider, so that it hears how that went.
-const BRANCH_ACKNOWLEDGEMENT: Duration = Duration::from_secs(65);
+const BRANCH_ACKNOWLEDGEMENT: Duration = Duration::from_secs(75);
 /// How long a caller waits for the actor to acknowledge a command before its
 /// outcome is unknown.
 const COMMAND_ACKNOWLEDGEMENT: Duration = Duration::from_secs(10);
@@ -1018,6 +1018,9 @@ struct Inner {
     /// Whether a permission mode was refused because the chat was ending or had
     /// ended, so the one the provider had isn't the person's last choice.
     mode_refused: Arc<AtomicBool>,
+    /// [`super::protocol::Adapter::mode_tells_all`], as of the last thing the
+    /// provider said.
+    mode_tells_all: Arc<AtomicBool>,
     /// [`super::protocol::Adapter::unanswered_permission_mode`] as the provider
     /// stopped.
     unanswered_mode: Arc<Mutex<Option<String>>>,
@@ -1361,6 +1364,8 @@ impl super::protocol::LaunchCleanup for LocalHandle {
 struct Actor {
     /// See [`Inner::mode_refused`].
     mode_refused: Arc<AtomicBool>,
+    /// See [`Inner::mode_tells_all`].
+    mode_tells_all: Arc<AtomicBool>,
     /// A restart the adapter asked for, which ends [`Actor::run`] for the
     /// worker to carry out; see [`Adapter::take_restart`].
     restart: Option<super::protocol::ProviderRestart>,

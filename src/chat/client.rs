@@ -591,7 +591,7 @@ struct PendingCommand {
 const REPLY_WAIT: Duration = Duration::from_secs(40);
 /// How long it has to start a conversation from before a message: a little
 /// longer than it waits for the agent itself.
-const BRANCH_WAIT: Duration = Duration::from_secs(75);
+const BRANCH_WAIT: Duration = Duration::from_secs(85);
 
 /// What the daemon answered a request it carried out.
 #[derive(Debug, Clone, PartialEq)]

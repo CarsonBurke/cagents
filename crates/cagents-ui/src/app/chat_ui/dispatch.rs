@@ -2414,7 +2414,7 @@ impl Cagents {
                 if forks {
                     // The next copy the conversation tells of would be taken
                     // for either.
-                    if self.edit_under_way(target) {
+                    if self.another_copy_under_way(target) {
                         return Task::none();
                     }
                     self.chat_ui.editing.remove(&target.card);
@@ -2463,7 +2463,7 @@ impl Cagents {
                     runtime.branch_picker = false;
                     runtime.fork_requested = true;
                     runtime.fork_seen = runtime.snapshot.forked.clone();
-                    runtime.copy_asked = None;
+                    runtime.copy_is_asked(false);
                     runtime.going_back = match &command {
                         Command::Branch { id: Some(id) } => runtime.back_to_before(id),
                         _ => None,

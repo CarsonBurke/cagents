@@ -424,8 +424,7 @@ impl Cagents {
                 let goes_again = runtime.commands.awaits_chat()
                     && (takes_commands || (runtime.snapshot.exited && runtime.connected()));
                 let parked = runtime.silently_parked();
-                let fork = if runtime.fork_requested && runtime.snapshot.forked != runtime.fork_seen
-                {
+                let fork = if runtime.names_new_fork() {
                     runtime.fork_requested = false;
                     runtime.fork_seen = runtime.snapshot.forked.clone();
                     let forked = runtime.snapshot.forked.as_ref();
