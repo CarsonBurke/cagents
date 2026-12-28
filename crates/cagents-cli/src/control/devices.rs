@@ -69,16 +69,17 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
                 key,
                 agents_allowed: allow_agents,
             })?;
+            let prompts = super::automations::devices::linked(&mut local, &name);
             Ok(CommandOutput {
                 command: "device.link",
                 data: json!({ "device": name, "host": device.host, "agents_allowed": allow_agents }),
                 human: if allow_agents {
                     format!(
-                        "Linked {name}. Agents on this computer may use it and list the chats and terminals running there, whose titles can quote a first prompt."
+                        "Linked {name}. Agents on this computer may use it and list the chats and terminals running there, whose titles can quote a first prompt.{prompts}"
                     )
                 } else {
                     format!(
-                        "Linked {name}. No agent here may use it yet; allow it with `cagents device allow-agents {name}`."
+                        "Linked {name}. No agent here may use it yet; allow it with `cagents device allow-agents {name}`.{prompts}"
                     )
                 },
             })
