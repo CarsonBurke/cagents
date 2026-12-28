@@ -15,6 +15,8 @@ pub mod agent;
 pub mod blitter_state;
 #[cfg(any(feature = "engine", test))]
 pub mod certificates;
+#[cfg(any(feature = "engine", test))]
+pub mod clients;
 #[cfg(feature = "engine")]
 pub mod clipboard;
 pub mod cookies;

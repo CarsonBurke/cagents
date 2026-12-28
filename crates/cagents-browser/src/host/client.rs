@@ -7,6 +7,7 @@ use std::{
 
 use cagents_browser::{
     agent,
+    clients::ClientId,
     keyring::PasswordStore,
     protocol::{self as wire, Event, PaneId, Request},
 };
@@ -132,24 +133,27 @@ pub fn app() -> App {
     AppBuilder::new(Application)
 }
 
+/// Work for the message loop.
 #[derive(Clone)]
-struct HostTask {
-    request: Option<Request>,
-    quit: bool,
+enum HostTask {
+    /// A window's request, or `None` once it closed its end.
+    Request(ClientId, Option<Request>),
+    /// Stops the message loop.
+    Quit,
     /// Releases a pane's keys held for a paste, at the hold's generation.
-    release: Option<(PaneId, u64)>,
+    Release(PaneId, u64),
     /// Lets an agent profile's context go, at the release's generation.
-    forget: Option<(agent::Profile, u64)>,
+    Forget(agent::Profile, u64),
     /// Checks that a pane's GPU frames arrived, unless a later check waits.
-    frames: Option<(PaneId, u64)>,
+    Frames(PaneId, u64),
     /// Ends the check of GPU frames, if it is still waiting.
-    check: bool,
+    Check,
     /// Retries opening a fresh Vulkan blitter after `VK_ERROR_DEVICE_LOST`.
-    reopen_blitter: bool,
+    ReopenBlitter,
     /// Goes on with a pane's drop of files: see [`host::go_on_dropping`].
-    dropping: Option<PaneId>,
+    Dropping(PaneId),
     /// Closes a browser from the loop rather than within its own callbacks.
-    close: Option<Browser>,
+    Close(Browser),
 }
 
 wrap_task! {
@@ -159,167 +163,72 @@ wrap_task! {
 
     impl Task {
         fn execute(&self) {
-            if self.task.quit {
-                quit_message_loop();
-            } else if let Some((pane, generation)) = self.task.release {
-                host::release_held(pane, Some(generation));
-            } else if let Some((profile, generation)) = &self.task.forget {
-                host::forget_profile(profile, *generation);
-            } else if let Some((pane, check)) = self.task.frames {
-                host::check_frames(pane, check);
-            } else if self.task.check {
-                host::check_overdue();
-            } else if self.task.reopen_blitter {
-                host::try_reopen_blitter();
-            } else if let Some(pane) = self.task.dropping {
-                host::go_on_dropping(pane);
-            } else if let Some(browser) = &self.task.close {
-                if let Some(browser) = browser.host() {
-                    browser.close_browser(1);
+            match &self.task {
+                HostTask::Request(client, request) => host::received(*client, request.clone()),
+                HostTask::Quit => quit_message_loop(),
+                HostTask::Release(pane, generation) => host::release_held(*pane, Some(*generation)),
+                HostTask::Forget(profile, generation) => host::forget_profile(profile, *generation),
+                HostTask::Frames(pane, check) => host::check_frames(*pane, *check),
+                HostTask::Check => host::check_overdue(),
+                HostTask::ReopenBlitter => host::try_reopen_blitter(),
+                HostTask::Dropping(pane) => host::go_on_dropping(*pane),
+                HostTask::Close(browser) => {
+                    if let Some(browser) = browser.host() {
+                        browser.close_browser(1);
+                    }
                 }
-            } else {
-                host::handle(self.task.request.clone());
             }
         }
     }
 }
 
-/// A request for the message loop, or `None` for the UI closing its end.
-pub fn task(request: Option<Request>) -> Task {
-    TaskBuilder::new(HostTask {
-        request,
-        quit: false,
-        release: None,
-        forget: None,
-        frames: None,
-        check: false,
-        reopen_blitter: false,
-        dropping: None,
-        close: None,
-    })
+/// A request of `client`'s for the message loop, or `None` for `client`
+/// closing its end.
+pub fn task(client: ClientId, request: Option<Request>) -> Task {
+    TaskBuilder::new(HostTask::Request(client, request))
 }
 
 /// Closes `browser`, by force: see `host::close_browser`.
 pub fn close_task(browser: Browser) -> Task {
-    TaskBuilder::new(HostTask {
-        request: None,
-        quit: false,
-        release: None,
-        forget: None,
-        frames: None,
-        check: false,
-        reopen_blitter: false,
-        dropping: None,
-        close: Some(browser),
-    })
+    TaskBuilder::new(HostTask::Close(browser))
 }
 
 /// Releases a pane's keys held for a paste, unless the hold was extended.
 pub fn release_task(pane: PaneId, generation: u64) -> Task {
-    TaskBuilder::new(HostTask {
-        request: None,
-        quit: false,
-        release: Some((pane, generation)),
-        forget: None,
-        frames: None,
-        check: false,
-        reopen_blitter: false,
-        dropping: None,
-        close: None,
-    })
+    TaskBuilder::new(HostTask::Release(pane, generation))
 }
 
 /// Goes on with pane `pane`'s drop of files: see [`host::go_on_dropping`].
 pub fn drop_task(pane: PaneId) -> Task {
-    TaskBuilder::new(HostTask {
-        request: None,
-        quit: false,
-        release: None,
-        forget: None,
-        frames: None,
-        check: false,
-        reopen_blitter: false,
-        dropping: Some(pane),
-        close: None,
-    })
+    TaskBuilder::new(HostTask::Dropping(pane))
 }
 
 /// Lets agent profile `profile`'s context go, unless a pane opened in it
 /// since the release at `generation`.
 pub fn forget_task(profile: agent::Profile, generation: u64) -> Task {
-    TaskBuilder::new(HostTask {
-        request: None,
-        quit: false,
-        release: None,
-        forget: Some((profile, generation)),
-        frames: None,
-        check: false,
-        reopen_blitter: false,
-        dropping: None,
-        close: None,
-    })
+    TaskBuilder::new(HostTask::Forget(profile, generation))
 }
 
 /// Checks that pane `pane`'s GPU frames arrived: see [`host::check_frames`].
 pub fn frames_task(pane: PaneId, check: u64) -> Task {
-    TaskBuilder::new(HostTask {
-        request: None,
-        quit: false,
-        release: None,
-        forget: None,
-        frames: Some((pane, check)),
-        check: false,
-        reopen_blitter: false,
-        dropping: None,
-        close: None,
-    })
+    TaskBuilder::new(HostTask::Frames(pane, check))
 }
 
 /// Ends the check of GPU frames, if it is still waiting: see
 /// [`host::check_overdue`].
 pub fn check_task() -> Task {
-    TaskBuilder::new(HostTask {
-        request: None,
-        quit: false,
-        release: None,
-        forget: None,
-        frames: None,
-        check: true,
-        reopen_blitter: false,
-        dropping: None,
-        close: None,
-    })
+    TaskBuilder::new(HostTask::Check)
 }
 
 /// Retries opening a fresh Vulkan blitter after GPU loss: see
 /// [`host::try_reopen_blitter`].
 pub fn reopen_blitter_task() -> Task {
-    TaskBuilder::new(HostTask {
-        request: None,
-        quit: false,
-        release: None,
-        forget: None,
-        frames: None,
-        check: false,
-        reopen_blitter: true,
-        dropping: None,
-        close: None,
-    })
+    TaskBuilder::new(HostTask::ReopenBlitter)
 }
 
 /// Stops the message loop, closed browsers or not.
 pub fn quit_task() -> Task {
-    TaskBuilder::new(HostTask {
-        request: None,
-        quit: true,
-        release: None,
-        forget: None,
-        frames: None,
-        check: false,
-        reopen_blitter: false,
-        dropping: None,
-        close: None,
-    })
+    TaskBuilder::new(HostTask::Quit)
 }
 
 /// Which pane a handler serves, and whether it runs in an agent's profile.
