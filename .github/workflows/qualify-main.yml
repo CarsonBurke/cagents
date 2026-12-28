@@ -2,11 +2,14 @@ name: Qualify main
 
 # Starts a Linux + Apple Silicon qualification run in release.yml whenever a
 # commit of main compiles, beside its tests: a release needs both, and neither
-# needs the other. Runs no checked-out code and holds no secrets.
+# needs the other. None starts while a run that somebody started is going, so the
+# end of such a run starts one for the newest commit that compiles. Runs no
+# checked-out code and holds no secrets.
 on:
   workflow_run:
     workflows:
       - Rust compile
+      - Release
     types:
       - completed
     branches:
@@ -19,23 +22,39 @@ permissions:
 jobs:
   dispatch:
     name: Dispatch release qualification
+    # However a run that somebody started ended, it no longer needs its Macs. The end of
+    # one that this workflow started starts none, or a run without a Mac would repeat itself.
     if: >-
-      github.event.workflow_run.conclusion == 'success'
-      && github.event.workflow_run.head_branch == 'main'
+      github.event.workflow_run.head_branch == 'main'
       && github.event.workflow_run.head_repository.id == github.repository_id
+      && ((github.event.workflow.name == 'Rust compile'
       && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.conclusion == 'success')
+      || (github.event.workflow.name == 'Release'
+      && github.event.workflow_run.event == 'workflow_dispatch'
+      && github.event.workflow_run.triggering_actor.type == 'User'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Dispatch release.yml for the commit that compiles
         env:
           GH_TOKEN: ${{ github.token }}
-          # Of a run that a push started, this is the pushed commit.
-          COMMIT: ${{ github.event.workflow_run.head_sha }}
+          # Of a run that a push started, this is the pushed commit. A release run's is
+          # main's tip when it started, so the newest that compiles is looked up instead.
+          COMMIT: ${{ github.event.workflow.name == 'Rust compile' && github.event.workflow_run.head_sha || '' }}
+          ENDED: ${{ github.event.workflow_run.id }}
           REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           commit=$COMMIT
+          if [[ -z $commit ]]; then
+            commit=$(gh api "repos/$REPOSITORY/actions/workflows/rust-compile.yml/runs?branch=main&event=push&status=success&per_page=1" \
+              --jq '.workflow_runs[0].head_sha // empty')
+            if [[ -z $commit ]]; then
+              echo "No commit of main is known to compile; skipping."
+              exit 0
+            fi
+          fi
 
           status=$(gh api "repos/$REPOSITORY/compare/$commit...main" --jq '.status')
           if [[ $status != identical && $status != ahead ]]; then
@@ -76,9 +95,11 @@ jobs:
 
           runs_json=$(gh api "repos/$REPOSITORY/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&per_page=30")
 
-          # GitHub has only so many Macs to give, and somebody waits for the commit they
-          # chose. The next commit that compiles once that run ends starts one again.
-          chosen=$(jq -r '[.workflow_runs[] | select(.status != "completed" and .triggering_actor.type == "User") | .id]
+          # GitHub has only so many Macs to give, doesn't give them in the order they were
+          # asked for, and somebody waits for the commit they chose. The end of that run
+          # starts this again; the list may still show it as going then.
+          chosen=$(jq -r --argjson ended "$ENDED" '[.workflow_runs[]
+              | select(.status != "completed" and .triggering_actor.type == "User" and .id != $ended) | .id]
               | first // empty' <<< "$runs_json")
           if [[ -n $chosen ]]; then
             echo "Qualification run $chosen of a commit somebody chose is going; skipping dispatch."

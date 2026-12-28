@@ -92,6 +92,9 @@ if args[0] == "api":
             sys.exit("gh: Bad Gateway (HTTP 502)")
         answer = {"artifacts": [{"name": name.removeprefix("expired "), "expired": name.startswith("expired ")} for name in kept]}
         sys.exit(subprocess.run(["jq", "-r", args[args.index("--jq") + 1]], input=json.dumps(answer), text=True).returncode)
+    if "/actions/workflows/rust-compile.yml/runs?branch=main&event=push&status=success&" in endpoint:
+        answer = {"workflow_runs": [{"head_sha": sha} for sha in cfg["compiled"]]}
+        sys.exit(subprocess.run(["jq", "-r", args[args.index("--jq") + 1]], input=json.dumps(answer), text=True).returncode)
     if "/actions/workflows/release.yml/runs" in endpoint:
         print(json.dumps({"workflow_runs": cfg.get("runs", [])}))
         sys.exit(0)
@@ -112,7 +115,10 @@ class QualifyMainWorkflowTests(unittest.TestCase):
         kept=None,
         cargo_toml=None,
         tags=None,
+        ended=None,
+        compiled=(COMMIT,),
     ):
+        """Run the step for a commit that compiled or, with `ended`, for the end of that release run."""
         script = extract_run_block(WORKFLOW)
         with tempfile.TemporaryDirectory(prefix="qualify-main-") as tmp:
             tmp_path = Path(tmp)
@@ -125,6 +131,7 @@ class QualifyMainWorkflowTests(unittest.TestCase):
                 "runs": runs or [],
                 "kept": kept or {},
                 "tags": tags or {},
+                "compiled": compiled,
             }
             if cargo_toml is not None:
                 config["cargo_toml"] = cargo_toml
@@ -137,7 +144,8 @@ class QualifyMainWorkflowTests(unittest.TestCase):
                 "PATH": f"{tmp_path}:{os.environ['PATH']}",
                 "FAKE_GH_DIR": str(tmp_path),
                 "GH_TOKEN": "fixture-token",
-                "COMMIT": COMMIT,
+                "COMMIT": "" if ended else COMMIT,
+                "ENDED": str(ended or 1),
                 "REPOSITORY": "CarsonBurke/cagents",
             }
             res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
@@ -152,19 +160,52 @@ class QualifyMainWorkflowTests(unittest.TestCase):
     def test_security_and_trigger_invariants(self):
         text = WORKFLOW.read_text(encoding="utf-8")
         # It starts beside the tests, which a tag needs as well.
-        self.assertIn("workflows:\n      - Rust compile\n", text)
-        self.assertIn("\nname: Rust compile\n", "\n" + (ROOT / ".github/workflows/rust-compile.yml").read_text(encoding="utf-8"))
+        self.assertIn("workflows:\n      - Rust compile\n      - Release\n", text)
+        for file, name in (("rust-compile.yml", "Rust compile"), ("release.yml", "Release")):
+            self.assertIn(f"\nname: {name}\n", "\n" + (ROOT / ".github/workflows" / file).read_text(encoding="utf-8"))
         self.assertIn("branches:\n      - main", text)
-        self.assertIn("github.event.workflow_run.conclusion == 'success'", text)
-        self.assertIn("github.event.workflow_run.head_branch == 'main'", text)
-        self.assertIn("github.event.workflow_run.head_repository.id == github.repository_id", text)
-        # The head_sha of any other event is main's tip when the run started, not what it compiled.
-        self.assertIn("github.event.workflow_run.event == 'push'", text)
-        self.assertIn("COMMIT: ${{ github.event.workflow_run.head_sha }}\n", text)
         non_comment = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
         self.assertNotIn("actions/checkout", non_comment)
         self.assertNotIn("secrets.", non_comment)
         self.assertNotIn("contents: write", non_comment)
+
+    def test_starts_for_a_commit_that_compiles_and_the_end_of_a_run_somebody_started(self):
+        condition = re.search(r"(?m)^    if: >-\n((?:      .*\n)+)", WORKFLOW.read_text(encoding="utf-8")).group(1)
+        condition = " ".join(condition.split()).replace("&&", "and").replace("||", "or")
+        fields = {
+            "github.event.workflow_run.head_repository.id": "repository",
+            "github.event.workflow_run.triggering_actor.type": "actor",
+            "github.event.workflow_run.head_branch": "branch",
+            "github.event.workflow_run.conclusion": "conclusion",
+            "github.event.workflow_run.event": "event",
+            "github.event.workflow.name": "workflow",
+            "github.repository_id": "7",
+        }
+        for field, name in fields.items():
+            condition = condition.replace(field, name)
+        self.assertNotIn("github.", condition)
+        compiled = {"workflow": "Rust compile", "event": "push", "conclusion": "success", "actor": "User",
+                    "branch": "main", "repository": 7}
+        chosen = compiled | {"workflow": "Release", "event": "workflow_dispatch"}
+        for run, starts in (
+            (compiled, True),
+            (compiled | {"conclusion": "failure"}, False),
+            (compiled | {"event": "workflow_dispatch"}, False),
+            (compiled | {"branch": "other"}, False),
+            (compiled | {"repository": 8}, False),
+            (chosen, True),
+            (chosen | {"conclusion": "failure"}, True),
+            (chosen | {"conclusion": "cancelled"}, True),
+            (chosen | {"actor": "Bot"}, False),
+            (chosen | {"event": "push"}, False),
+            (chosen | {"branch": "other"}, False),
+            (chosen | {"repository": 8}, False),
+        ):
+            with self.subTest(run=run):
+                self.assertEqual(eval(condition, {"__builtins__": {}}, dict(run)), starts)
+        # A release run's head_sha is main's tip when it started, not what it qualified.
+        self.assertIn("COMMIT: ${{ github.event.workflow.name == 'Rust compile' && github.event.workflow_run.head_sha || '' }}\n",
+                      WORKFLOW.read_text(encoding="utf-8"))
 
     def test_dispatches_a_qualification_that_waits_its_turn(self):
         res, calls = self._run_step()
@@ -201,6 +242,27 @@ class QualifyMainWorkflowTests(unittest.TestCase):
                                             runs=[run | {"status": status, "triggering_actor": {"type": actor}}])
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(any(c[:2] == ["workflow", "run"] for c in calls), dispatched)
+
+    def test_the_end_of_a_run_somebody_started_makes_up_for_the_tip_it_held_back(self):
+        chosen = {"id": 16, "display_title": f"Qualify {OTHER_COMMIT}", "triggering_actor": {"type": "User"}}
+        ended = chosen | {"status": "completed", "conclusion": "success"}
+        still_listed = chosen | {"status": "in_progress", "conclusion": None}
+        another = still_listed | {"id": 17}
+        tip = {"id": 18, "display_title": f"Qualify {COMMIT}", "status": "completed", "conclusion": "success"}
+        for name, runs, compiled, dispatched in (
+            ("skipped", [ended], [COMMIT], True),
+            ("list lags", [still_listed], [COMMIT], True),
+            ("another is going", [another, ended], [COMMIT], False),
+            ("qualified already", [tip, ended], [COMMIT], False),
+            ("nothing compiles", [ended], [], False),
+        ):
+            with self.subTest(name):
+                res, calls = self._run_step(ended=16, runs=runs, compiled=compiled,
+                                            compares={f"{COMMIT}...{OTHER_COMMIT}": "behind"})
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual([c for c in calls if c[:2] == ["workflow", "run"]],
+                                 [["workflow", "run", "release.yml", "-R", "CarsonBurke/cagents", "--ref", "main",
+                                   "-f", f"commit={COMMIT}", "-f", "verify_macos=true", "-f", "automatic=true"]] if dispatched else [])
 
     def test_a_run_that_kept_no_bundle_is_no_qualification(self):
         for commit in (COMMIT, OTHER_COMMIT):

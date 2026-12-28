@@ -1092,9 +1092,10 @@ because the workflow only admits commits in main's history.
    for none of them:
    `gh workflow run release.yml --ref main -f commit=SHA -f verify_macos=true`.
    Without `commit` it qualifies the tip. While one that somebody started is
-   going, no automatic run starts, as they would compete for the same Macs; look
-   first whether an automatic run has your commit already, and if yours is urgent,
-   cancel that of another commit together with its Apple Silicon run. The run refuses
+   going, no automatic run starts, as they would compete for the same Macs; when
+   it ends, one starts for the newest commit that compiles. Look first whether an
+   automatic run has your commit already, and if yours is urgent, cancel that of
+   another commit together with its Apple Silicon run. The run refuses
    a commit that is not on `main`, that is older than the newest release tag's
    own, or whose `release.yml` or `release-macos.yml` differs from `main`'s.
 
