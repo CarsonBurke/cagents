@@ -63,8 +63,7 @@ print_passed_over() {
         repository_git merge-base --is-ancestor "$sha" "$MAIN" 2>/dev/null || continue
         if [[ -n $chosen ]] && repository_git merge-base --is-ancestor "$sha" "$chosen"; then continue; fi
         case $state in
-            unchecked) ;;
-            false) reason='it has no Apple Silicon bundle yet' ;;
+            false) ;;
             *)
                 case $(jq -r --arg sha "$sha" '.verdicts[$sha]' <<< "$verdicts") in
                     true)

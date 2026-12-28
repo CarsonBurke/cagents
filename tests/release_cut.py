@@ -2529,6 +2529,7 @@ printf '%s\n' '{pinned / "zig"}'
         result = self.release("cut", "--actions", "--commit", self.fix)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.fix)
+        self.complete(self.fix)
         metadata = self.repo / "scripts/release-metadata"
         original = metadata.read_bytes()
         metadata.write_bytes(original + b"# an unreviewed local change\n")
@@ -2604,6 +2605,7 @@ exec /usr/bin/git "$@"
 
     def test_publish_in_actions_pushes_the_tag_and_waits_for_the_draft(self):
         self.bundle(self.fix)
+        self.complete(self.fix)
         self.assertEqual(self.release("cut", "--actions").returncode, 0)
         self.git("push", "-q", "origin", "main")
         (self.root / "ssh.log").unlink(missing_ok=True)
@@ -2899,6 +2901,7 @@ exec /usr/bin/git "$@"
 
     def test_publish_in_actions_pushes_nothing_the_workflow_would_not_sign(self):
         self.bundle(self.fix)
+        self.complete(self.fix)
         self.assertEqual(self.release("cut", "--actions").returncode, 0)
         (self.root / "admit-sign").write_text("false\n")
         result = self.release("publish", "0.2.4", "--actions", "--yes")
@@ -2916,6 +2919,7 @@ exec /usr/bin/git "$@"
 
     def test_publish_in_actions_refuses_to_push_without_a_passing_github_rust_run(self):
         self.bundle(self.fix)
+        self.complete(self.fix)
         self.assertEqual(self.release("cut", "--actions").returncode, 0)
         (self.root / "rust-runs").unlink(missing_ok=True)
         self.github_rust_run(self.fix, passed=False)
@@ -2992,23 +2996,26 @@ exec /usr/bin/git "$@"
         self.assertIn(f"on origin at {self.feature} but not published", result.stderr)
         self.assertIn(f"scripts/release cut --commit {self.feature} --key KEY", result.stderr)
 
-    def qualification(self, run_id, sha, platforms):
-        """A Release run on main that succeeded at `sha` and keeps the bundles of `platforms`."""
-        artifacts = []
-        for idx, platform in enumerate(platforms, start=1):
-            artifacts.append({
-                "id": run_id * 10 + idx,
-                "name": f"qualified-{platform}-1",
-                "expired": False,
-                "workflow_run": {
-                    "id": run_id,
-                    "repository_id": 94,
-                    "head_repository_id": 94,
-                    "head_sha": sha,
-                    "head_branch": "main",
-                },
-            })
-        (self.root / f"qualified-artifacts-{run_id}").write_text(json.dumps({"artifacts": artifacts}))
+    def qualification(self, run_id, sha, platforms, files="success"):
+        """A Release run on main that built `sha` for `platforms`, whose files job ended `files`.
+        It keeps a complete bundle if it built both and that job passed."""
+        kept = [f"qualified-{platform}-1" for platform in platforms]
+        if len(platforms) == 2 and files == "success":
+            kept += ["qualified-release-1", "qualified-release-metadata-1"]
+        (self.root / f"qualified-artifacts-{run_id}").write_text(json.dumps({"artifacts": [{
+            "id": run_id * 10 + idx,
+            "name": name,
+            "expired": False,
+            "workflow_run": {
+                "id": run_id,
+                "repository_id": 94,
+                "head_repository_id": 94,
+                "head_sha": sha,
+                "head_branch": "main",
+            },
+        } for idx, name in enumerate(kept, start=1)]}))
+        (self.root / f"run-jobs-{run_id}").write_text(json.dumps({"jobs": [
+            {"name": "Compress the files updates fetch", "status": "completed", "conclusion": files, "head_sha": sha}]}))
         return {
             "id": run_id,
             "run_attempt": 1,
@@ -3016,35 +3023,32 @@ exec /usr/bin/git "$@"
             "head_branch": "main",
             "event": "workflow_dispatch",
             "status": "completed",
-            "conclusion": "success",
+            "conclusion": files,
             "head_sha": sha,
             "display_title": "Release",
             "repository": {"id": 94},
             "head_repository": {"id": 94},
         }
 
-    def test_from_0_2_20_on_a_commit_whose_files_failed_is_neither_picked_nor_pushed(self):
-        workflow = self.repo / ".github/workflows/release.yml"
-        workflow.parent.mkdir(parents=True)
-        shutil.copy2(ROOT / ".github/workflows/release.yml", workflow)
-        self.set_version("0.2.20")
+    def complete(self, *commits):
+        """GitHub keeps a complete bundle of each of `commits`, oldest first."""
+        (self.root / "qualified-runs").write_text(json.dumps({"workflow_runs": [
+            self.qualification(100 + idx, sha, ("linux", "macos")) for idx, sha in enumerate(commits)]}))
+
+    def test_a_commit_without_a_complete_bundle_is_neither_picked_nor_pushed(self):
         checked = self.commit("feat(update): fetch only what changed")
         failed = self.commit("fix(editor): a name release-files refuses")
         self.git("push", "-q", "origin", "main")
         for sha in (checked, failed):
             self.verdict(sha)
         page = "https://github.com/CarsonBurke/cagents/actions/runs/"
+        both = ("linux", "macos")
 
-        def files_job(run_id, sha, conclusion):
-            (self.root / f"run-jobs-{run_id}").write_text(json.dumps({"jobs": [
-                {"name": name, "status": "completed", "conclusion": ended, "head_sha": sha, "run_id": run_id, "run_attempt": 1,
-                 "started_at": "2026-12-25T01:00:00Z", "completed_at": "2026-12-25T02:00:00Z"}
-                for name, ended in (("Qualify the Linux bundle", "success"), ("Compress the files updates fetch", conclusion))]}))
+        def runs(*newest):
+            (self.root / "qualified-runs").write_text(json.dumps(
+                {"workflow_runs": [self.qualification(11, checked, both), self.qualification(12, failed, *newest)]}))
 
-        runs = [self.qualification(11, checked, ("linux",)), self.qualification(12, failed, ("linux",)) | {"conclusion": "failure"}]
-        (self.root / "qualified-runs").write_text(json.dumps({"workflow_runs": runs}))
-        files_job(11, checked, "success")
-        files_job(12, failed, "failure")
+        runs(both, "failure")
         why = f'the job "Compress the files updates fetch" of its qualification run ended failure ({page}12)'
         behind = self.release("cut", "--actions")
         self.assertIn(f"GitHub Actions has not qualified {failed[:12]}: {why}.\n", behind.stdout)
@@ -3053,20 +3057,27 @@ exec /usr/bin/git "$@"
         # Named all the same, the cut says that it will not be pushed, and publish does not push it.
         cut = self.release("cut", "--actions", "--commit", failed)
         self.assertEqual(cut.returncode, 0, cut.stderr)
-        self.assertIn(f"{failed} is not qualified: {why}", cut.stderr)
-        self.assertIn("scripts/release publish pushes v0.2.20 only after that.", cut.stderr)
-        refused = self.release("publish", "0.2.20", "--actions", "--yes")
-        self.assertEqual(refused.returncode, 1, refused.stdout)
-        self.assertIn(f"{failed} is not qualified: {why}", refused.stderr)
-        self.assertIn(f"gh workflow run release.yml -R CarsonBurke/cagents --ref main -f commit={failed}", refused.stderr)
-        self.assertIn("nothing is pushed", refused.stderr)
-        self.assertEqual(self.git("tag", "--list", "v0.2.20", cwd=self.origin), "")
+        self.assertIn(f"{failed} has no complete bundle: {why}", cut.stderr)
+        self.assertIn("scripts/release publish pushes v0.2.4 only after that.", cut.stderr)
 
-        # A rerun of the job that passes is all it lacked.
-        files_job(12, failed, "success")
-        pushed = self.release("publish", "0.2.20", "--actions", "--yes")
-        self.assertIn("Pushed v0.2.20", pushed.stdout, pushed.stderr)
-        self.assertEqual(self.git("rev-parse", "v0.2.20^{commit}", cwd=self.origin), failed)
+        def refused(why):
+            result = self.release("publish", "0.2.4", "--actions", "--yes")
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn(f"{failed} has no complete bundle: {why}", result.stderr)
+            self.assertIn(f"gh workflow run release.yml -R CarsonBurke/cagents --ref main -f commit={failed}", result.stderr)
+            self.assertIn("nothing is pushed", result.stderr)
+            self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
+
+        refused(why)
+        # Neither is one whose run got no Mac.
+        runs(("linux",))
+        refused(f"its qualification run made no Apple Silicon bundle ({page}12)")
+
+        # A run that makes it is all it lacked.
+        runs(both)
+        pushed = self.release("publish", "0.2.4", "--actions", "--yes")
+        self.assertIn("Pushed v0.2.4", pushed.stdout, pushed.stderr)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}", cwd=self.origin), failed)
 
     def test_cut_for_actions_prefers_qualified_actions_bundles_over_missing_local_prebuild(self):
         # Neither commit has a local fw16 prebuild bundle or fw16 verdict, only passing GitHub Rust runs.
@@ -3076,7 +3087,7 @@ exec /usr/bin/git "$@"
         # Tip (self.fix) has both Linux and macOS qualified on Actions, even with zero local fw16 prebuilds.
         (self.root / "qualified-runs").write_text(json.dumps({
             "workflow_runs": [
-                self.qualification(11, self.feature, ("linux",)),
+                self.qualification(11, self.feature, ("linux", "macos")),
                 self.qualification(12, self.fix, ("linux", "macos")),
             ]
         }))
@@ -3099,7 +3110,8 @@ exec /usr/bin/git "$@"
         self.assertNotIn("Selected GitHub Actions qualified commit", behind.stdout)
         self.assertEqual(self.log("ssh.log"), [])
 
-        # --wait skips querying qualified-commits and never prints a stale selection.
+        # --wait does not ask which commits have bundles, only at the end whether its own does, and never
+        # prints a stale selection.
         (self.root / "gh.log").unlink(missing_ok=True)
         self.verdict(self.fix, passed=True)
         self.bundle(self.fix, where=self.root / "waiting")
@@ -3107,148 +3119,51 @@ exec /usr/bin/git "$@"
         self.assertEqual(waited.returncode, 0, waited.stderr)
         self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.fix)
         self.assertNotIn("Selected GitHub Actions qualified commit", waited.stdout)
-        self.assertFalse(any("release.yml/runs" in line for line in self.log("gh.log")))
+        self.assertEqual(sum("release.yml/runs" in line for line in self.log("gh.log")), 1)
 
     def test_a_cut_that_cannot_ask_github_what_is_qualified_says_so(self):
         self.bundle(self.fix)
         result = self.release("cut", "--actions")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("release-actions: cannot list qualified release runs\n", result.stderr)
+        self.assertIn("release-actions: cannot list the qualification runs of main\n", result.stderr)
         self.assertIn("cannot tell what GitHub Actions has qualified; going on with the bundles on ", result.stderr)
         self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.fix)
 
-    def test_a_run_that_got_no_mac_runner_is_named_until_the_fallback_left_a_draft(self):
-        """GitHub ends the job as cancelled and the run as failed, with or without a fallback that worked."""
+    def test_a_release_run_that_did_not_succeed_left_no_draft_to_rely_on(self):
         self.drafted()
-        (self.root / "runs").write_text(json.dumps([{"databaseId": 77, "status": "completed", "conclusion": "failure",
-                                                     "url": "https://github.com/CarsonBurke/cagents/actions/runs/77"}]))
+        page = "https://github.com/CarsonBurke/cagents/actions/runs/77"
 
-        def jobs(fallback, draft):
-            (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
-                {"name": "Qualify the Linux bundle", "status": "completed", "conclusion": "success", "steps": [{}]},
-                {"name": "Qualify the Apple Silicon bundle", "status": "completed", "conclusion": "cancelled", "steps": []},
-                {"name": "Qualify the Apple Silicon bundle (fallback)", "status": "completed", "conclusion": fallback,
-                 "steps": []},
-                {"name": "Leave the release as a draft", "status": "completed", "conclusion": draft, "steps": []}]}))
+        def rehearse(conclusion, *jobs):
+            (self.root / "runs").write_text(json.dumps([
+                {"databaseId": 77, "status": "completed", "conclusion": conclusion, "url": page}]))
+            if jobs:
+                (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
+                    {"name": name, "status": "completed", "conclusion": ended} for name, ended in jobs]}))
+            return self.release("rehearse", "0.2.4", "--from-draft")
 
-        jobs("cancelled", "skipped")
-        said = ('the release workflow run of v0.2.4 ended failure ("Qualify the Apple Silicon bundle" got no runner, '
-                '"Qualify the Apple Silicon bundle (fallback)" got no runner), so its draft is missing')
-        self.assertIn(said, self.release("rehearse", "0.2.4", "--from-draft").stderr)
+        # It is refused when GitHub does not say which of its jobs ran.
+        self.assertIn(f"cannot read the jobs of the release workflow run of v0.2.4 ({page})", rehearse("cancelled").stderr)
+        said = 'the release workflow run of v0.2.4 ended failure ("Sign the metadata" ended failure), so its draft is missing'
+        self.assertIn(said, rehearse("failure", ("Admit the tag", "success"), ("Sign the metadata", "failure"),
+                                     ("Leave the release as a draft", "skipped")).stderr)
+        # Whatever job it was, and even if a draft was left.
+        for conclusion in ("failure", "cancelled"):
+            refused = rehearse(conclusion, ("Admit the tag", conclusion), ("Leave the release as a draft", "success"))
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn(f'ended {conclusion} ("Admit the tag" ended {conclusion})', refused.stderr)
+
         # Nothing was signed, so there is no draft either: publish says why, and what runs the jobs again.
+        rehearse("failure", ("Sign the metadata", "failure"))
         self.state("none")
-        sha = self.git("rev-parse", "v0.2.4^{commit}")
-        self.github_rust_run(sha, passed=True)
+        self.github_rust_run(self.git("rev-parse", "v0.2.4^{commit}"), passed=True)
         refused = self.release("publish", "0.2.4", "--actions", "--yes")
         self.assertEqual(refused.returncode, 1)
         self.assertIn(f"v0.2.4 is pushed and has no draft yet: {said}", refused.stderr)
         self.assertIn("gh run rerun 77 --failed -R CarsonBurke/cagents", refused.stderr)
 
         self.state("draft")
-        jobs("success", "success")
-        accepted = self.release("rehearse", "0.2.4", "--from-draft")
+        accepted = rehearse("success")
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
-
-    def test_draft_accepts_cancelled_run_when_fallback_and_publish_succeeded(self):
-        self.drafted()
-        run_url = "https://github.com/CarsonBurke/cagents/actions/runs/77"
-        (self.root / "runs").write_text(json.dumps([{
-            "databaseId": 77,
-            "status": "completed",
-            "conclusion": "cancelled",
-            "url": run_url,
-        }]))
-        # A cancelled run is refused when GitHub does not say which of its jobs ran.
-        refused = self.release("rehearse", "0.2.4", "--from-draft")
-        self.assertNotEqual(refused.returncode, 0)
-        self.assertIn(f"cannot read the jobs of the release workflow run of v0.2.4 ({run_url})", refused.stderr)
-
-        (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
-            {"name": "Qualify the Apple Silicon bundle", "status": "completed", "conclusion": "cancelled"},
-            {"name": "Leave the release as a draft", "status": "completed", "conclusion": "skipped"},
-        ]}))
-        refused_skipped = self.release("rehearse", "0.2.4", "--from-draft")
-        self.assertNotEqual(refused_skipped.returncode, 0)
-        self.assertIn("ended cancelled", refused_skipped.stderr)
-
-        # A cancelled run that also has a failed job is refused even if publish somehow ran.
-        (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
-            {"name": "Qualify the Apple Silicon bundle", "status": "completed", "conclusion": "failure"},
-            {"name": "Leave the release as a draft", "status": "completed", "conclusion": "success"},
-        ]}))
-        refused_failed = self.release("rehearse", "0.2.4", "--from-draft")
-        self.assertNotEqual(refused_failed.returncode, 0)
-        self.assertIn("ended cancelled", refused_failed.stderr)
-
-        # When macOS primary was cancelled by capacity and fallback + publish succeeded, draft is accepted.
-        (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
-            {"name": "Qualify the Apple Silicon bundle", "status": "completed", "conclusion": "cancelled"},
-            {"name": "Qualify the Apple Silicon bundle (fallback)", "status": "completed", "conclusion": "success"},
-            {"name": "Leave the release as a draft", "status": "completed", "conclusion": "success"},
-        ]}))
-        accepted = self.release("rehearse", "0.2.4", "--from-draft")
-        self.assertEqual(accepted.returncode, 0, accepted.stderr)
-
-    def test_draft_accepts_failed_mac_twin_when_sibling_produced_the_bundle(self):
-        self.drafted()
-        run_url = "https://github.com/CarsonBurke/cagents/actions/runs/77"
-        (self.root / "runs").write_text(json.dumps([{
-            "databaseId": 77,
-            "status": "completed",
-            "conclusion": "failure",
-            "url": run_url,
-        }]))
-
-        # Failed Mac bundle twin + successful sibling bundle twin + publish succeeded -> accepted.
-        (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
-            {"name": "Qualify the Linux bundle", "status": "completed", "conclusion": "success"},
-            {"name": "Qualify the Apple Silicon bundle (macos-15)", "status": "completed", "conclusion": "failure",
-             "steps": [{"name": "Check out the release source", "conclusion": "success"}]},
-            {"name": "Qualify the Apple Silicon bundle (macos-26)", "status": "completed", "conclusion": "success",
-             "steps": [
-                 {"name": "Check out the release source", "conclusion": "success"},
-                 {"name": "Keep the verified Apple Silicon assets", "conclusion": "success"},
-             ]},
-            {"name": "Leave the release as a draft", "status": "completed", "conclusion": "success"},
-        ]}))
-        accepted = self.release("rehearse", "0.2.4", "--from-draft")
-        self.assertEqual(accepted.returncode, 0, accepted.stderr)
-
-        # Failed Mac shard twin + successful sibling shard + bundle + publish -> accepted.
-        (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
-            {"name": "Build Apple Silicon shard (ui, macos-15)", "status": "completed", "conclusion": "failure"},
-            {"name": "Build Apple Silicon shard (ui, macos-26)", "status": "completed", "conclusion": "success",
-             "steps": [{"name": "Check out the release source", "conclusion": "success"}]},
-            {"name": "Qualify the Apple Silicon bundle (macos-26)", "status": "completed", "conclusion": "success",
-             "steps": [{"name": "Keep the verified Apple Silicon assets", "conclusion": "success"}]},
-            {"name": "Leave the release as a draft", "status": "completed", "conclusion": "success"},
-        ]}))
-        accepted_shard = self.release("rehearse", "0.2.4", "--from-draft")
-        self.assertEqual(accepted_shard.returncode, 0, accepted_shard.stderr)
-
-        # Failed Mac bundle twin where the sibling merely yielded (skipped upload) -> refused!
-        (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
-            {"name": "Qualify the Apple Silicon bundle (macos-15)", "status": "completed", "conclusion": "failure"},
-            {"name": "Qualify the Apple Silicon bundle (macos-26)", "status": "completed", "conclusion": "success",
-             "steps": [
-                 {"name": "Check out the release source", "conclusion": "skipped"},
-                 {"name": "Keep the verified Apple Silicon assets", "conclusion": "skipped"},
-             ]},
-            {"name": "Leave the release as a draft", "status": "completed", "conclusion": "success"},
-        ]}))
-        refused_yielded = self.release("rehearse", "0.2.4", "--from-draft")
-        self.assertNotEqual(refused_yielded.returncode, 0)
-        self.assertIn("ended failure", refused_yielded.stderr)
-
-        # Non-Mac job failure is still refused even if publish somehow succeeded.
-        (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
-            {"name": "Qualify the Linux bundle", "status": "completed", "conclusion": "failure"},
-            {"name": "Qualify the Apple Silicon bundle (macos-15)", "status": "completed", "conclusion": "success"},
-            {"name": "Leave the release as a draft", "status": "completed", "conclusion": "success"},
-        ]}))
-        refused_linux = self.release("rehearse", "0.2.4", "--from-draft")
-        self.assertNotEqual(refused_linux.returncode, 0)
-        self.assertIn("ended failure", refused_linux.stderr)
 
     def shippable(self, *, canaries=True):
         """Main has a commit GitHub has built for both platforms and whose tests
@@ -3302,7 +3217,7 @@ exec /usr/bin/git "$@"
         # One that lacks its Mac bundle or its tests is no candidate, by name either.
         self.qualified({self.fix: True}, platforms=("linux",))
         refused = self.release("ship", "--dry-run", "--commit", self.fix)
-        self.assertIn("it has no Apple Silicon bundle yet", refused.stdout)
+        self.assertIn("its qualification run made no Apple Silicon bundle", refused.stdout)
         self.assertIn(f"{self.fix} cannot be released yet", refused.stderr)
         self.assertIn("GitHub has built no bundles of", self.release("ship", "--commit", self.feature).stderr)
         self.qualified({self.feature: None})

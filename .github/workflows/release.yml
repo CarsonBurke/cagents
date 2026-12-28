@@ -1,17 +1,18 @@
 name: Release
 
-# A pushed release tag on a main commit is built and signed here, once the
-# release before it trusts the Actions signing key; until then (the 0.2.4
-# release), and for any change of trusted keys, admission says so and a
-# release is signed locally. The signed release is left as a verified draft,
-# published only once its update is rehearsed:
+# Run on main (by qualify-main.yml after a passing test pass, or by hand), it
+# qualifies one commit: it builds and smoke-tests the tip, or the one named by
+# `commit`, makes its file lists and pieces, and joins all of it into the
+# complete bundle that a release of the commit is.
+# A pushed release tag on a main commit is signed here, once the release before
+# it trusts the Actions signing key; until then (the 0.2.4 release), and for any
+# change of trusted keys, admission says so and a release is signed locally. A
+# tag's run builds nothing: it signs the complete bundle that a qualification
+# made of the commit, and fails without one, whatever is missing, before it has
+# signed anything. The signed release is left as a verified draft, published
+# only once its update is rehearsed:
 #   scripts/release rehearse VERSION --from-draft
 #   scripts/release publish VERSION --actions
-# Run on main (automatically by fw16's sentinel after a passing test pass, or
-# by hand), it builds and smoke-tests one commit of main for later reuse: the
-# tip, or the one named by `commit`. It also makes that commit's file lists and
-# pieces, and joins all of it into the complete bundle that a tag of the commit
-# signs and publishes.
 # See docs/releasing.md#signing-in-github-actions.
 
 # scripts/release-actions reads which commit a run qualified from this name: a
@@ -59,10 +60,7 @@ jobs:
       version: ${{ steps.admit.outputs.version }}
       commit: ${{ steps.admit.outputs.commit }}
       sign: ${{ steps.admit.outputs.sign }}
-      prepared_linux: ${{ steps.prepared-linux.outputs.artifact_id }}
-      prepared_macos: ${{ steps.prepared-macos.outputs.artifact_id }}
-      # Set only when a qualification run on main has made and checked this
-      # commit's complete bundle: the jobs up to sign are left out then.
+      # The complete bundle that a qualification run on main made of the commit.
       metadata: ${{ steps.metadata.outputs.artifact-id }}
       complete_run: ${{ steps.complete.outputs.run_id }}
       complete: ${{ steps.complete.outputs.artifact_id }}
@@ -90,34 +88,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ steps.admit.outputs.commit }}
         run: scripts/release-actions require-tests "$COMMIT"
-      - name: Check for a prepared Linux bundle
-        id: prepared-linux
-        if: steps.admit.outputs.sign == 'true'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          COMMIT: ${{ steps.admit.outputs.commit }}
-        run: scripts/release-actions prepared-bundle "$COMMIT"
-      - name: Check for a prepared Apple Silicon bundle
-        id: prepared-macos
-        if: steps.admit.outputs.sign == 'true'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          COMMIT: ${{ steps.admit.outputs.commit }}
-        run: scripts/release-actions prepared-bundle "$COMMIT" macos
-      - name: Check for a complete bundle of both
+      - name: Require the complete bundle its qualification made
         id: complete
         if: steps.admit.outputs.sign == 'true'
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ steps.admit.outputs.commit }}
-        run: scripts/release-actions prepared-bundle "$COMMIT" release
+        run: scripts/release-actions complete-bundle "$COMMIT"
       - name: Take the metadata of the complete bundle
-        id: take-metadata
-        if: steps.complete.outputs.metadata_artifact_id != ''
-        continue-on-error: true
+        if: steps.admit.outputs.sign == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           github-token: ${{ github.token }}
@@ -125,9 +104,7 @@ jobs:
           artifact-ids: ${{ steps.complete.outputs.metadata_artifact_id }}
           path: ${{ runner.temp }}/metadata
       - name: Refresh the release notes in the metadata
-        id: renote
-        if: steps.take-metadata.outcome == 'success'
-        continue-on-error: true
+        if: steps.admit.outputs.sign == 'true'
         env:
           VERSION: ${{ steps.admit.outputs.version }}
           COMMIT: ${{ steps.admit.outputs.commit }}
@@ -138,8 +115,7 @@ jobs:
             --version "$VERSION" --source-commit "$COMMIT" --notes "$RUNNER_TEMP/release-notes.md"
       - name: Keep the metadata for signing
         id: metadata
-        if: steps.renote.outcome == 'success'
-        continue-on-error: true
+        if: steps.admit.outputs.sign == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-metadata-${{ github.run_attempt }}
@@ -176,11 +152,7 @@ jobs:
 
   build-linux-shard:
     name: Build Linux shard (${{ matrix.shard }})
-    needs: [admit, qualify]
-    if: >-
-      !cancelled() && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true' && needs.admit.outputs.metadata == ''
-      && needs.admit.outputs.prepared_linux == '')
-      || (needs.qualify.result == 'success'))
+    needs: [qualify]
     strategy:
       fail-fast: true
       matrix:
@@ -191,16 +163,12 @@ jobs:
       actions: read
       contents: read
     steps:
-      - name: Check out the tagged commit with its history and tags
+      - name: Check out the commit with its history and tags
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          # Empty for a tag, which is checked out as itself.
           ref: ${{ needs.qualify.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Keep the tag annotated, as it is on origin
-        if: github.ref_type == 'tag'
-        run: git fetch --no-tags --force origin "+$GITHUB_REF:$GITHUB_REF"
       - name: Prepare the runner for rootless release builds
         run: .github/release-runner-setup
       - name: Restore the Linux release rootfs cache
@@ -290,9 +258,9 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          REF: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          REF: ${{ needs.qualify.outputs.commit }}
           SHARD: ${{ matrix.shard }}
-          RENEWS: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && '1' || '' }}
+          RENEWS: ${{ github.ref == 'refs/heads/main' && '1' || '' }}
         run: |
           builder=$(scripts/release-build-cache --print-cache-id)
           python3 -I -B scripts/release-warm start "linux-$SHARD" \
@@ -312,7 +280,7 @@ jobs:
           TMPDIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp
           DIST: ${{ env.CAGENTS_WORK_ROOT }}/shard-dist
           TIMINGS_DIR: ${{ env.CAGENTS_WORK_ROOT }}/cargo-timings
-          REF: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          REF: ${{ needs.qualify.outputs.commit }}
           SHARD: ${{ matrix.shard }}
         run: |
           source_times="$CAGENTS_WORK_ROOT/warm/warm.json"
@@ -325,7 +293,7 @@ jobs:
           CAGENTS_RELEASE_SOURCE_TIMES="$source_times" \
             scripts/build-release-linux --ref "$REF" --output "$DIST" --build-shard "$SHARD" --timings-dir "$TIMINGS_DIR"
       - name: Save the Linux release rootfs cache
-        if: steps.rootfs-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        if: steps.rootfs-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -335,7 +303,7 @@ jobs:
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/.cagents-release-cache
           key: release-linux-rootfs-v1-${{ hashFiles('scripts/release-build-cache', 'packaging/release-build', 'packaging/appimage/prepare-runtime') }}
       - name: Save the Linux Cargo registry cache
-        if: steps.cargo-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        if: steps.cargo-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -347,21 +315,21 @@ jobs:
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/git/checkouts
           key: release-linux-cargo-v1-${{ matrix.shard }}-${{ hashFiles('Cargo.lock') }}
       - name: Save the Linux Ghostty VT cache
-        if: matrix.shard == 'core' && steps.ghostty-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        if: matrix.shard == 'core' && steps.ghostty-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.CAGENTS_WORK_ROOT }}/ghostty-vt
           key: release-linux-ghostty-vt-v1-${{ hashFiles('crates/ghostty-vt-sys/upstream/SHA256SUMS', 'crates/ghostty-vt-sys/build.rs', 'packaging/release-build') }}
       - name: Save the Linux sherpa-onnx cache
-        if: matrix.shard == 'core' && steps.sherpa-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        if: matrix.shard == 'core' && steps.sherpa-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.CAGENTS_WORK_ROOT }}/sherpa-onnx
           key: release-linux-sherpa-onnx-v1-${{ hashFiles('scripts/sherpa-onnx-libs') }}
       - name: Save the prepared CEF distribution
-        if: matrix.shard == 'editor' && steps.cef-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        if: matrix.shard == 'editor' && steps.cef-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -378,7 +346,7 @@ jobs:
           retention-days: 1
       - name: Pack the build output for later runs
         id: warm-keep
-        if: always() && steps.build.outcome != 'skipped' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !cancelled()
+        if: always() && steps.build.outcome != 'skipped' && github.ref == 'refs/heads/main' && !cancelled()
         timeout-minutes: 5
         continue-on-error: true
         env:
@@ -420,12 +388,7 @@ jobs:
 
   build:
     name: Qualify the Linux bundle
-    needs: [admit, qualify, build-linux-shard]
-    # A rehearsal, run by hand, has no admission and is never signed.
-    if: >-
-      !cancelled() && (((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true' && needs.admit.outputs.metadata == '')
-      || (needs.qualify.result == 'success'))
-      && (needs.build-linux-shard.result == 'success' || needs.build-linux-shard.result == 'skipped'))
+    needs: [qualify, build-linux-shard]
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     permissions:
@@ -434,79 +397,31 @@ jobs:
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - name: Check out the tagged commit with its history and tags
+      - name: Check out the commit with its history and tags
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          # Empty for a tag, which is checked out as itself.
           ref: ${{ needs.qualify.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Keep the tag annotated, as it is on origin
-        # actions/checkout makes a tag lightweight (actions/checkout#290);
-        # publication compares the tag object with origin's.
-        if: github.ref_type == 'tag'
-        run: git fetch --no-tags --force origin "+$GITHUB_REF:$GITHUB_REF"
-      - name: Find the tagged commit's prepared bundle
-        id: prepared
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          COMMIT: ${{ needs.admit.outputs.commit }}
-        run: scripts/release-actions prepared-bundle "$COMMIT"
-      - name: Take the prepared artifact by ID
-        id: download-prepared
-        if: steps.prepared.outputs.artifact_id != ''
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ steps.prepared.outputs.run_id }}
-          artifact-ids: ${{ steps.prepared.outputs.artifact_id }}
-          path: ${{ runner.temp }}/prepared-dist
-      - name: Verify the prepared files and refresh their release notes
-        id: reuse
-        if: steps.download-prepared.outcome == 'success'
-        env:
-          VERSION: ${{ needs.admit.outputs.version }}
-          COMMIT: ${{ needs.admit.outputs.commit }}
-        run: |
-          dist="$RUNNER_TEMP/prepared-dist"
-          if ! scripts/release-metadata check --dir "$dist" --version "$VERSION" --source-commit "$COMMIT" \
-              --require-assets linux; then
-            echo '::warning::The prepared bundle failed verification. Building from source.'
-            exit 0
-          fi
-          protocol=$(jq -er .protocol "$dist/release-metadata.json")
-          scripts/release-metadata notes --repository "$GITHUB_WORKSPACE" --version "$VERSION" \
-            --to "$COMMIT" > "$RUNNER_TEMP/release-notes.md"
-          rm -- "$dist/release-metadata.json"
-          scripts/release-metadata write --dir "$dist" --version "$VERSION" --source-commit "$COMMIT" \
-            --protocol "$protocol" --notes "$RUNNER_TEMP/release-notes.md"
-          echo 'valid=true' >> "$GITHUB_OUTPUT"
       - name: Prepare the runner for rootless release builds
-        if: steps.reuse.outputs.valid != 'true'
         run: .github/release-runner-setup
       - name: Take the Linux full-ui shard
-        if: steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: linux-shard-full-ui
           path: ${{ runner.temp }}/linux-shards
       - name: Take the Linux core shard
-        if: steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: linux-shard-core
           path: ${{ runner.temp }}/linux-shards
       - name: Take the Linux editor shard
-        if: steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: linux-shard-editor
           path: ${{ runner.temp }}/linux-shards
       - name: Restore the smoke runtime cache
         id: smoke-cache
-        if: steps.reuse.outputs.valid != 'true'
         continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -514,7 +429,6 @@ jobs:
           key: release-smoke-rootfs-v1-${{ hashFiles('scripts/prepare-release-smoke-rootfs', 'packaging/smoke-release-artifact') }}
       - name: Restore the Linux release rootfs cache
         id: rootfs-cache
-        if: steps.reuse.outputs.valid != 'true'
         continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -525,37 +439,17 @@ jobs:
           key: release-linux-rootfs-v1-${{ hashFiles('scripts/release-build-cache', 'packaging/release-build', 'packaging/appimage/prepare-runtime') }}
       - name: Restore the prepared CEF distribution
         id: cef-cache
-        if: steps.reuse.outputs.valid != 'true'
         continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.CAGENTS_WORK_ROOT }}/cef
           key: release-linux-cef-v1-${{ hashFiles('scripts/cef-dist') }}
-      - name: Restore the Linux Cargo registry cache
-        id: cargo-cache
-        if: steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result != 'success'
-        continue-on-error: true
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/cache
-            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/index
-            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/src
-            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/git/db
-            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/git/checkouts
-          key: release-linux-cargo-v1-monolithic-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            release-linux-cargo-v1-monolithic-
-            release-linux-cargo-v1-
       - name: Prepare cached release directories
-        if: steps.reuse.outputs.valid != 'true'
         env:
           SMOKE_CACHE_OUTCOME: ${{ steps.smoke-cache.outcome }}
           SMOKE_CACHE_HIT: ${{ steps.smoke-cache.outputs.cache-hit }}
           ROOTFS_CACHE_OUTCOME: ${{ steps.rootfs-cache.outcome }}
           ROOTFS_CACHE_HIT: ${{ steps.rootfs-cache.outputs.cache-hit }}
-          CARGO_CACHE_OUTCOME: ${{ steps.cargo-cache.outcome }}
-          SHARDS_BUILT: ${{ needs.build-linux-shard.result == 'success' && 'true' || 'false' }}
           CEF_CACHE_OUTCOME: ${{ steps.cef-cache.outcome }}
         run: |
           work="$CAGENTS_WORK_ROOT"
@@ -571,9 +465,6 @@ jobs:
               || ! -f $work/release-cache/rootfs/opt/.cagents-release-provisioned-v8 ]]; then
             rm -rf -- "$work/release-cache"
           fi
-          if [[ $SHARDS_BUILT != true && $CARGO_CACHE_OUTCOME != success ]]; then
-            rm -rf -- "$work/release-cache/cargo"
-          fi
           # scripts/cef-dist prepares again a copy that lost or changed a
           # file, and the packager verifies every file it ships.
           if [[ $CEF_CACHE_OUTCOME != success ]]; then
@@ -583,72 +474,28 @@ jobs:
           mkdir -p "$work/cef"
           chmod 700 "$work/cef"
           if [[ -d $work/smoke-cache ]]; then chmod 700 "$work/smoke-cache"; fi
-      - name: Start from main's build output
-        if: steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result != 'success'
-        timeout-minutes: 7
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REF: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
-          RENEWS: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && '1' || '' }}
-        run: |
-          builder=$(scripts/release-build-cache --print-cache-id)
-          python3 -I -B scripts/release-warm start linux-monolithic \
-            --target "$CAGENTS_WORK_ROOT/warm-target" \
-            --state "$CAGENTS_WORK_ROOT/warm/warm.json" \
-            --commit "$REF" \
-            --builder "$builder" \
-            --fallback linux-full-ui \
-            ${RENEWS:+--renews}
       - name: Build, package and smoke-test the release source
-        id: build
-        if: steps.reuse.outputs.valid != 'true'
         env:
           CAGENTS_RELEASE_CACHE: ${{ env.CAGENTS_WORK_ROOT }}/release-cache
-          CAGENTS_RELEASE_TARGET_DIR: ${{ needs.build-linux-shard.result != 'success' && format('{0}/warm-target', env.CAGENTS_WORK_ROOT) || '' }}
           CAGENTS_RELEASE_CEF_CACHE_DIR: ${{ env.CAGENTS_WORK_ROOT }}/cef
           CAGENTS_RELEASE_SMOKE_CACHE: ${{ env.CAGENTS_WORK_ROOT }}/smoke-cache
           CAGENTS_SMOKE_WORK_DIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp
           TMPDIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp
           DIST: ${{ env.CAGENTS_WORK_ROOT }}/dist
-          TIMINGS_DIR: ${{ needs.build-linux-shard.result != 'success' && format('{0}/cargo-timings', env.CAGENTS_WORK_ROOT) || '' }}
-          REF: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
-          VERSION: ${{ needs.admit.outputs.version }}
-          SHARDS_DIR: ${{ needs.build-linux-shard.result == 'success' && format('{0}/linux-shards', runner.temp) || '' }}
+          REF: ${{ needs.qualify.outputs.commit }}
+          SHARDS_DIR: ${{ runner.temp }}/linux-shards
         run: |
-          source_times="$CAGENTS_WORK_ROOT/warm/warm.json"
-          if [[ -n $SHARDS_DIR ]]; then
-            scripts/build-release-linux --ref "$REF" --output "$DIST" --assemble-shards "$SHARDS_DIR"
-          else
-            if [[ ! -f $source_times ]]; then
-              source_times=
-              if [[ -n ${CAGENTS_RELEASE_TARGET_DIR:-} ]]; then
-                rm -rf -- "$CAGENTS_RELEASE_TARGET_DIR"
-              fi
-            fi
-            if [[ -n ${CAGENTS_RELEASE_TARGET_DIR:-} ]]; then
-              mkdir -p "$CAGENTS_RELEASE_TARGET_DIR"
-              chmod 700 "$CAGENTS_RELEASE_TARGET_DIR"
-            fi
-            if [[ -n ${TIMINGS_DIR:-} ]]; then
-              CAGENTS_RELEASE_SOURCE_TIMES="$source_times" \
-                scripts/build-release-linux --ref "$REF" --output "$DIST" --timings-dir "$TIMINGS_DIR"
-            else
-              CAGENTS_RELEASE_SOURCE_TIMES="$source_times" \
-                scripts/build-release-linux --ref "$REF" --output "$DIST"
-            fi
-          fi
-          scripts/release-metadata check --dir "$DIST" ${VERSION:+--version "$VERSION"} \
-            --source-commit "$REF" --require-assets linux
+          scripts/build-release-linux --ref "$REF" --output "$DIST" --assemble-shards "$SHARDS_DIR"
+          scripts/release-metadata check --dir "$DIST" --source-commit "$REF" --require-assets linux
       - name: Save the smoke runtime cache
-        if: steps.reuse.outputs.valid != 'true' && steps.smoke-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        if: steps.smoke-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.CAGENTS_WORK_ROOT }}/smoke-cache
           key: release-smoke-rootfs-v1-${{ hashFiles('scripts/prepare-release-smoke-rootfs', 'packaging/smoke-release-artifact') }}
       - name: Save the Linux release rootfs cache
-        if: steps.reuse.outputs.valid != 'true' && steps.rootfs-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        if: steps.rootfs-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -658,81 +505,26 @@ jobs:
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/.cagents-release-cache
           key: release-linux-rootfs-v1-${{ hashFiles('scripts/release-build-cache', 'packaging/release-build', 'packaging/appimage/prepare-runtime') }}
       - name: Save the prepared CEF distribution
-        if: steps.reuse.outputs.valid != 'true' && steps.cef-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        if: steps.cef-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.CAGENTS_WORK_ROOT }}/cef
           key: release-linux-cef-v1-${{ hashFiles('scripts/cef-dist') }}
-      - name: Save the Linux Cargo registry cache
-        if: steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result != 'success' && steps.cargo-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/cache
-            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/index
-            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/src
-            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/git/db
-            ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/git/checkouts
-          key: release-linux-cargo-v1-monolithic-${{ hashFiles('Cargo.lock') }}
       - name: Keep the verified Linux bundle
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && format('qualified-linux-{0}', github.run_attempt) || format('linux-{0}', github.run_attempt) }}
-          path: ${{ steps.reuse.outputs.valid == 'true' && format('{0}/prepared-dist', runner.temp) || format('{0}/dist/', env.CAGENTS_WORK_ROOT) }}
+          name: ${{ github.ref == 'refs/heads/main' && format('qualified-linux-{0}', github.run_attempt) || format('linux-{0}', github.run_attempt) }}
+          path: ${{ env.CAGENTS_WORK_ROOT }}/dist/
           if-no-files-found: error
           compression-level: 0
-          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 3 || 1 }}
-      - name: Pack the build output for later runs
-        id: warm-keep
-        if: always() && steps.build.outcome != 'skipped' && steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result != 'success' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !cancelled()
-        timeout-minutes: 5
-        continue-on-error: true
-        env:
-          REF: ${{ needs.qualify.outputs.commit }}
-        run: |
-          test "$(git rev-parse HEAD)" = "$REF"
-          git diff --exit-code
-          git diff --cached --exit-code
-          test -f "$CAGENTS_WORK_ROOT/warm/warm.json"
-          test -d "$CAGENTS_WORK_ROOT/warm-target"
-          test -n "$(ls -A "$CAGENTS_WORK_ROOT/warm-target")"
-          python3 -I -B scripts/release-warm keep linux-monolithic \
-            --target "$CAGENTS_WORK_ROOT/warm-target" \
-            --state "$CAGENTS_WORK_ROOT/warm/warm.json" \
-            --out "$CAGENTS_WORK_ROOT/warm-out" \
-            --commit "$REF"
-      - name: Keep the build output
-        if: always() && steps.warm-keep.outcome == 'success' && !cancelled()
-        timeout-minutes: 5
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-warm-linux-monolithic
-          path: ${{ env.CAGENTS_WORK_ROOT }}/warm-out/
-          compression-level: 0
-          overwrite: true
-          retention-days: 1
-      - name: Keep Linux Cargo build timings
-        if: always() && !cancelled() && steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result != 'success' && env.CAGENTS_WORK_ROOT != ''
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: linux-cargo-timings-monolithic
-          path: ${{ env.CAGENTS_WORK_ROOT }}/cargo-timings
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: 7
+          retention-days: ${{ github.ref == 'refs/heads/main' && 3 || 1 }}
 
   build-macos-ui-15:
     name: Build Apple Silicon shard (ui, macos-15)
-    needs: [admit, qualify]
-    if: >-
-      !cancelled() && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true' && needs.admit.outputs.metadata == ''
-      && needs.admit.outputs.prepared_macos == '')
-      || (needs.qualify.result == 'success' && inputs.verify_macos))
+    needs: [qualify]
+    if: inputs.verify_macos
     runs-on: macos-15
     timeout-minutes: 240
     permissions:
@@ -745,7 +537,7 @@ jobs:
       - name: Fetch release helper scripts
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           path: .release-claim
           sparse-checkout: scripts/release-macos-claim
           sparse-checkout-cone-mode: false
@@ -764,7 +556,7 @@ jobs:
         if: steps.claim.outputs.claimed == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           persist-credentials: false
       - name: Build Apple Silicon release shard
         id: shard
@@ -774,9 +566,7 @@ jobs:
           shard: ui
           runner: macos-15
           retry: 'false'
-          commit: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
-          admitted_version: ${{ needs.admit.outputs.version }}
-          qualify_commit: ${{ needs.qualify.outputs.commit }}
+          commit: ${{ needs.qualify.outputs.commit }}
           github_token: ${{ github.token }}
       - name: Tell a failure from having had no runner
         id: failed
@@ -786,11 +576,8 @@ jobs:
 
   build-macos-ui-26:
     name: Build Apple Silicon shard (ui, macos-26)
-    needs: [admit, qualify]
-    if: >-
-      !cancelled() && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true' && needs.admit.outputs.metadata == ''
-      && needs.admit.outputs.prepared_macos == '')
-      || (needs.qualify.result == 'success' && inputs.verify_macos))
+    needs: [qualify]
+    if: inputs.verify_macos
     runs-on: macos-26
     timeout-minutes: 240
     permissions:
@@ -803,7 +590,7 @@ jobs:
       - name: Fetch release helper scripts
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           path: .release-claim
           sparse-checkout: scripts/release-macos-claim
           sparse-checkout-cone-mode: false
@@ -822,7 +609,7 @@ jobs:
         if: steps.claim.outputs.claimed == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           persist-credentials: false
       - name: Build Apple Silicon release shard
         id: shard
@@ -832,9 +619,7 @@ jobs:
           shard: ui
           runner: macos-26
           retry: 'false'
-          commit: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
-          admitted_version: ${{ needs.admit.outputs.version }}
-          qualify_commit: ${{ needs.qualify.outputs.commit }}
+          commit: ${{ needs.qualify.outputs.commit }}
           github_token: ${{ github.token }}
       - name: Tell a failure from having had no runner
         id: failed
@@ -844,11 +629,9 @@ jobs:
 
   build-macos-ui-retry-15:
     name: Build Apple Silicon shard (ui retry, macos-15)
-    needs: [admit, qualify, build-macos-ui-15, build-macos-ui-26]
+    needs: [qualify, build-macos-ui-15, build-macos-ui-26]
     if: >-
-      !cancelled() && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true' && needs.admit.outputs.metadata == ''
-      && needs.admit.outputs.prepared_macos == '')
-      || (needs.qualify.result == 'success' && inputs.verify_macos))
+      !cancelled() && needs.qualify.result == 'success' && inputs.verify_macos
       && needs.build-macos-ui-15.outputs.artifact_id == '' && needs.build-macos-ui-26.outputs.artifact_id == ''
       && needs.build-macos-ui-15.outputs.failed != 'true' && needs.build-macos-ui-26.outputs.failed != 'true'
     runs-on: macos-15
@@ -863,7 +646,7 @@ jobs:
       - name: Fetch release helper scripts
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           path: .release-claim
           sparse-checkout: scripts/release-macos-claim
           sparse-checkout-cone-mode: false
@@ -882,7 +665,7 @@ jobs:
         if: steps.claim.outputs.claimed == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           persist-credentials: false
       - name: Build Apple Silicon release shard
         id: shard
@@ -892,9 +675,7 @@ jobs:
           shard: ui
           runner: macos-15
           retry: 'true'
-          commit: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
-          admitted_version: ${{ needs.admit.outputs.version }}
-          qualify_commit: ${{ needs.qualify.outputs.commit }}
+          commit: ${{ needs.qualify.outputs.commit }}
           github_token: ${{ github.token }}
       - name: Tell a failure from having had no runner
         id: failed
@@ -904,11 +685,9 @@ jobs:
 
   build-macos-ui-retry-26:
     name: Build Apple Silicon shard (ui retry, macos-26)
-    needs: [admit, qualify, build-macos-ui-15, build-macos-ui-26]
+    needs: [qualify, build-macos-ui-15, build-macos-ui-26]
     if: >-
-      !cancelled() && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true' && needs.admit.outputs.metadata == ''
-      && needs.admit.outputs.prepared_macos == '')
-      || (needs.qualify.result == 'success' && inputs.verify_macos))
+      !cancelled() && needs.qualify.result == 'success' && inputs.verify_macos
       && needs.build-macos-ui-15.outputs.artifact_id == '' && needs.build-macos-ui-26.outputs.artifact_id == ''
       && needs.build-macos-ui-15.outputs.failed != 'true' && needs.build-macos-ui-26.outputs.failed != 'true'
     runs-on: macos-26
@@ -923,7 +702,7 @@ jobs:
       - name: Fetch release helper scripts
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           path: .release-claim
           sparse-checkout: scripts/release-macos-claim
           sparse-checkout-cone-mode: false
@@ -942,7 +721,7 @@ jobs:
         if: steps.claim.outputs.claimed == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           persist-credentials: false
       - name: Build Apple Silicon release shard
         id: shard
@@ -952,9 +731,7 @@ jobs:
           shard: ui
           runner: macos-26
           retry: 'true'
-          commit: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
-          admitted_version: ${{ needs.admit.outputs.version }}
-          qualify_commit: ${{ needs.qualify.outputs.commit }}
+          commit: ${{ needs.qualify.outputs.commit }}
           github_token: ${{ github.token }}
       - name: Tell a failure from having had no runner
         id: failed
@@ -964,11 +741,8 @@ jobs:
 
   build-macos-core-15:
     name: Build Apple Silicon shard (core, macos-15)
-    needs: [admit, qualify]
-    if: >-
-      !cancelled() && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true' && needs.admit.outputs.metadata == ''
-      && needs.admit.outputs.prepared_macos == '')
-      || (needs.qualify.result == 'success' && inputs.verify_macos))
+    needs: [qualify]
+    if: inputs.verify_macos
     runs-on: macos-15
     timeout-minutes: 240
     permissions:
@@ -981,7 +755,7 @@ jobs:
       - name: Fetch release helper scripts
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           path: .release-claim
           sparse-checkout: scripts/release-macos-claim
           sparse-checkout-cone-mode: false
@@ -1000,7 +774,7 @@ jobs:
         if: steps.claim.outputs.claimed == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           persist-credentials: false
       - name: Build Apple Silicon release shard
         id: shard
@@ -1010,9 +784,7 @@ jobs:
           shard: core
           runner: macos-15
           retry: 'false'
-          commit: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
-          admitted_version: ${{ needs.admit.outputs.version }}
-          qualify_commit: ${{ needs.qualify.outputs.commit }}
+          commit: ${{ needs.qualify.outputs.commit }}
           github_token: ${{ github.token }}
       - name: Tell a failure from having had no runner
         id: failed
@@ -1022,11 +794,8 @@ jobs:
 
   build-macos-core-26:
     name: Build Apple Silicon shard (core, macos-26)
-    needs: [admit, qualify]
-    if: >-
-      !cancelled() && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true' && needs.admit.outputs.metadata == ''
-      && needs.admit.outputs.prepared_macos == '')
-      || (needs.qualify.result == 'success' && inputs.verify_macos))
+    needs: [qualify]
+    if: inputs.verify_macos
     runs-on: macos-26
     timeout-minutes: 240
     permissions:
@@ -1039,7 +808,7 @@ jobs:
       - name: Fetch release helper scripts
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           path: .release-claim
           sparse-checkout: scripts/release-macos-claim
           sparse-checkout-cone-mode: false
@@ -1058,7 +827,7 @@ jobs:
         if: steps.claim.outputs.claimed == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           persist-credentials: false
       - name: Build Apple Silicon release shard
         id: shard
@@ -1068,9 +837,7 @@ jobs:
           shard: core
           runner: macos-26
           retry: 'false'
-          commit: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
-          admitted_version: ${{ needs.admit.outputs.version }}
-          qualify_commit: ${{ needs.qualify.outputs.commit }}
+          commit: ${{ needs.qualify.outputs.commit }}
           github_token: ${{ github.token }}
       - name: Tell a failure from having had no runner
         id: failed
@@ -1080,11 +847,9 @@ jobs:
 
   build-macos-core-retry-15:
     name: Build Apple Silicon shard (core retry, macos-15)
-    needs: [admit, qualify, build-macos-core-15, build-macos-core-26]
+    needs: [qualify, build-macos-core-15, build-macos-core-26]
     if: >-
-      !cancelled() && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true' && needs.admit.outputs.metadata == ''
-      && needs.admit.outputs.prepared_macos == '')
-      || (needs.qualify.result == 'success' && inputs.verify_macos))
+      !cancelled() && needs.qualify.result == 'success' && inputs.verify_macos
       && needs.build-macos-core-15.outputs.artifact_id == '' && needs.build-macos-core-26.outputs.artifact_id == ''
       && needs.build-macos-core-15.outputs.failed != 'true' && needs.build-macos-core-26.outputs.failed != 'true'
     runs-on: macos-15
@@ -1099,7 +864,7 @@ jobs:
       - name: Fetch release helper scripts
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           path: .release-claim
           sparse-checkout: scripts/release-macos-claim
           sparse-checkout-cone-mode: false
@@ -1118,7 +883,7 @@ jobs:
         if: steps.claim.outputs.claimed == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           persist-credentials: false
       - name: Build Apple Silicon release shard
         id: shard
@@ -1128,9 +893,7 @@ jobs:
           shard: core
           runner: macos-15
           retry: 'true'
-          commit: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
-          admitted_version: ${{ needs.admit.outputs.version }}
-          qualify_commit: ${{ needs.qualify.outputs.commit }}
+          commit: ${{ needs.qualify.outputs.commit }}
           github_token: ${{ github.token }}
       - name: Tell a failure from having had no runner
         id: failed
@@ -1140,11 +903,9 @@ jobs:
 
   build-macos-core-retry-26:
     name: Build Apple Silicon shard (core retry, macos-26)
-    needs: [admit, qualify, build-macos-core-15, build-macos-core-26]
+    needs: [qualify, build-macos-core-15, build-macos-core-26]
     if: >-
-      !cancelled() && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true' && needs.admit.outputs.metadata == ''
-      && needs.admit.outputs.prepared_macos == '')
-      || (needs.qualify.result == 'success' && inputs.verify_macos))
+      !cancelled() && needs.qualify.result == 'success' && inputs.verify_macos
       && needs.build-macos-core-15.outputs.artifact_id == '' && needs.build-macos-core-26.outputs.artifact_id == ''
       && needs.build-macos-core-15.outputs.failed != 'true' && needs.build-macos-core-26.outputs.failed != 'true'
     runs-on: macos-26
@@ -1159,7 +920,7 @@ jobs:
       - name: Fetch release helper scripts
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           path: .release-claim
           sparse-checkout: scripts/release-macos-claim
           sparse-checkout-cone-mode: false
@@ -1178,7 +939,7 @@ jobs:
         if: steps.claim.outputs.claimed == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           persist-credentials: false
       - name: Build Apple Silicon release shard
         id: shard
@@ -1188,9 +949,7 @@ jobs:
           shard: core
           runner: macos-26
           retry: 'true'
-          commit: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
-          admitted_version: ${{ needs.admit.outputs.version }}
-          qualify_commit: ${{ needs.qualify.outputs.commit }}
+          commit: ${{ needs.qualify.outputs.commit }}
           github_token: ${{ github.token }}
       - name: Tell a failure from having had no runner
         id: failed
@@ -1200,11 +959,11 @@ jobs:
 
   build-macos:
     name: Qualify the Apple Silicon bundle (macos-15)
-    needs: [admit, qualify, build-macos-ui-15, build-macos-ui-26, build-macos-ui-retry-15, build-macos-ui-retry-26, build-macos-core-15, build-macos-core-26, build-macos-core-retry-15, build-macos-core-retry-26]
+    needs: [qualify, build-macos-ui-15, build-macos-ui-26, build-macos-ui-retry-15, build-macos-ui-retry-26, build-macos-core-15, build-macos-core-26, build-macos-core-retry-15, build-macos-core-retry-26]
     if: >-
-      !cancelled() && (((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true' && needs.admit.outputs.metadata == '')
-      && (needs.admit.outputs.prepared_macos != '' || ((needs.build-macos-ui-15.outputs.artifact_id != '' || needs.build-macos-ui-26.outputs.artifact_id != '' || needs.build-macos-ui-retry-15.outputs.artifact_id != '' || needs.build-macos-ui-retry-26.outputs.artifact_id != '') && (needs.build-macos-core-15.outputs.artifact_id != '' || needs.build-macos-core-26.outputs.artifact_id != '' || needs.build-macos-core-retry-15.outputs.artifact_id != '' || needs.build-macos-core-retry-26.outputs.artifact_id != ''))))
-      || (needs.qualify.result == 'success' && inputs.verify_macos && (needs.build-macos-ui-15.outputs.artifact_id != '' || needs.build-macos-ui-26.outputs.artifact_id != '' || needs.build-macos-ui-retry-15.outputs.artifact_id != '' || needs.build-macos-ui-retry-26.outputs.artifact_id != '') && (needs.build-macos-core-15.outputs.artifact_id != '' || needs.build-macos-core-26.outputs.artifact_id != '' || needs.build-macos-core-retry-15.outputs.artifact_id != '' || needs.build-macos-core-retry-26.outputs.artifact_id != '')))
+      !cancelled() && needs.qualify.result == 'success' && inputs.verify_macos
+      && (needs.build-macos-ui-15.outputs.artifact_id != '' || needs.build-macos-ui-26.outputs.artifact_id != '' || needs.build-macos-ui-retry-15.outputs.artifact_id != '' || needs.build-macos-ui-retry-26.outputs.artifact_id != '')
+      && (needs.build-macos-core-15.outputs.artifact_id != '' || needs.build-macos-core-26.outputs.artifact_id != '' || needs.build-macos-core-retry-15.outputs.artifact_id != '' || needs.build-macos-core-retry-26.outputs.artifact_id != '')
     runs-on: macos-15
     timeout-minutes: 60
     permissions:
@@ -1217,7 +976,7 @@ jobs:
       - name: Fetch release helper scripts
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           path: .release-claim
           sparse-checkout: scripts/release-macos-claim
           sparse-checkout-cone-mode: false
@@ -1236,16 +995,14 @@ jobs:
         if: steps.claim.outputs.claimed == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           persist-credentials: false
       - name: Assemble and verify the Apple Silicon bundle
         id: bundle
         if: steps.claim.outputs.claimed == 'true'
         uses: ./.github/actions/release-macos-bundle
         with:
-          commit: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
-          admitted_commit: ${{ needs.admit.outputs.commit }}
-          admitted_version: ${{ needs.admit.outputs.version }}
+          commit: ${{ needs.qualify.outputs.commit }}
           ui_artifact_id: ${{ needs.build-macos-ui-15.outputs.artifact_id || needs.build-macos-ui-26.outputs.artifact_id || needs.build-macos-ui-retry-15.outputs.artifact_id || needs.build-macos-ui-retry-26.outputs.artifact_id }}
           core_artifact_id: ${{ needs.build-macos-core-15.outputs.artifact_id || needs.build-macos-core-26.outputs.artifact_id || needs.build-macos-core-retry-15.outputs.artifact_id || needs.build-macos-core-retry-26.outputs.artifact_id }}
           check_primary_upload: 'false'
@@ -1255,12 +1012,12 @@ jobs:
         if: steps.claim.outputs.claimed == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && format('qualified-macos-{0}', github.run_attempt) || format('macos-15-{0}', github.run_attempt) }}
-          path: ${{ steps.bundle.outputs.reuse_valid == 'true' && format('{0}/prepared-macos-dist', runner.temp) || format('{0}/macos-dist', runner.temp) }}
+          name: ${{ github.ref == 'refs/heads/main' && format('qualified-macos-{0}', github.run_attempt) || format('macos-15-{0}', github.run_attempt) }}
+          path: ${{ runner.temp }}/macos-dist
           if-no-files-found: error
           compression-level: 0
           overwrite: true
-          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 3 || 1 }}
+          retention-days: ${{ github.ref == 'refs/heads/main' && 3 || 1 }}
       - name: Tell a failure from having had no runner
         id: failed
         if: failure()
@@ -1269,11 +1026,11 @@ jobs:
 
   build-macos-fallback:
     name: Qualify the Apple Silicon bundle (macos-26)
-    needs: [admit, qualify, build-macos-ui-15, build-macos-ui-26, build-macos-ui-retry-15, build-macos-ui-retry-26, build-macos-core-15, build-macos-core-26, build-macos-core-retry-15, build-macos-core-retry-26]
+    needs: [qualify, build-macos-ui-15, build-macos-ui-26, build-macos-ui-retry-15, build-macos-ui-retry-26, build-macos-core-15, build-macos-core-26, build-macos-core-retry-15, build-macos-core-retry-26]
     if: >-
-      !cancelled() && (((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true' && needs.admit.outputs.metadata == '')
-      && (needs.admit.outputs.prepared_macos != '' || ((needs.build-macos-ui-15.outputs.artifact_id != '' || needs.build-macos-ui-26.outputs.artifact_id != '' || needs.build-macos-ui-retry-15.outputs.artifact_id != '' || needs.build-macos-ui-retry-26.outputs.artifact_id != '') && (needs.build-macos-core-15.outputs.artifact_id != '' || needs.build-macos-core-26.outputs.artifact_id != '' || needs.build-macos-core-retry-15.outputs.artifact_id != '' || needs.build-macos-core-retry-26.outputs.artifact_id != ''))))
-      || (needs.qualify.result == 'success' && inputs.verify_macos && (needs.build-macos-ui-15.outputs.artifact_id != '' || needs.build-macos-ui-26.outputs.artifact_id != '' || needs.build-macos-ui-retry-15.outputs.artifact_id != '' || needs.build-macos-ui-retry-26.outputs.artifact_id != '') && (needs.build-macos-core-15.outputs.artifact_id != '' || needs.build-macos-core-26.outputs.artifact_id != '' || needs.build-macos-core-retry-15.outputs.artifact_id != '' || needs.build-macos-core-retry-26.outputs.artifact_id != '')))
+      !cancelled() && needs.qualify.result == 'success' && inputs.verify_macos
+      && (needs.build-macos-ui-15.outputs.artifact_id != '' || needs.build-macos-ui-26.outputs.artifact_id != '' || needs.build-macos-ui-retry-15.outputs.artifact_id != '' || needs.build-macos-ui-retry-26.outputs.artifact_id != '')
+      && (needs.build-macos-core-15.outputs.artifact_id != '' || needs.build-macos-core-26.outputs.artifact_id != '' || needs.build-macos-core-retry-15.outputs.artifact_id != '' || needs.build-macos-core-retry-26.outputs.artifact_id != '')
     runs-on: macos-26
     timeout-minutes: 60
     permissions:
@@ -1286,7 +1043,7 @@ jobs:
       - name: Fetch release helper scripts
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           path: .release-claim
           sparse-checkout: scripts/release-macos-claim
           sparse-checkout-cone-mode: false
@@ -1305,16 +1062,14 @@ jobs:
         if: steps.claim.outputs.claimed == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           persist-credentials: false
       - name: Assemble and verify the Apple Silicon bundle
         id: bundle
         if: steps.claim.outputs.claimed == 'true'
         uses: ./.github/actions/release-macos-bundle
         with:
-          commit: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
-          admitted_commit: ${{ needs.admit.outputs.commit }}
-          admitted_version: ${{ needs.admit.outputs.version }}
+          commit: ${{ needs.qualify.outputs.commit }}
           ui_artifact_id: ${{ needs.build-macos-ui-15.outputs.artifact_id || needs.build-macos-ui-26.outputs.artifact_id || needs.build-macos-ui-retry-15.outputs.artifact_id || needs.build-macos-ui-retry-26.outputs.artifact_id }}
           core_artifact_id: ${{ needs.build-macos-core-15.outputs.artifact_id || needs.build-macos-core-26.outputs.artifact_id || needs.build-macos-core-retry-15.outputs.artifact_id || needs.build-macos-core-retry-26.outputs.artifact_id }}
           check_primary_upload: 'true'
@@ -1324,39 +1079,32 @@ jobs:
         if: steps.claim.outputs.claimed == 'true' && steps.bundle.outputs.skip_upload != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && format('qualified-macos-{0}', github.run_attempt) || format('macos-26-{0}', github.run_attempt) }}
-          path: ${{ steps.bundle.outputs.reuse_valid == 'true' && format('{0}/prepared-macos-dist', runner.temp) || format('{0}/macos-dist', runner.temp) }}
+          name: ${{ github.ref == 'refs/heads/main' && format('qualified-macos-{0}', github.run_attempt) || format('macos-26-{0}', github.run_attempt) }}
+          path: ${{ runner.temp }}/macos-dist
           if-no-files-found: error
           compression-level: 0
           overwrite: true
-          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 3 || 1 }}
+          retention-days: ${{ github.ref == 'refs/heads/main' && 3 || 1 }}
       - name: Tell a failure from having had no runner
         id: failed
         if: failure()
         shell: bash
         run: echo 'failed=true' >> "$GITHUB_OUTPUT"
 
-  # What installed builds update from, made of both finished archives. This
-  # reads archives and takes minutes, so it is apart from the job with the key.
-  # A qualification run makes them too, of the Linux archive alone when it has
-  # no Apple Silicon one: often GitHub has no Mac runner to give.
+  # What installed builds update from, made of both finished archives, or of the
+  # Linux archive alone when there is no Apple Silicon one: often GitHub has no
+  # Mac runner to give. Without both there is no complete bundle to release.
   files:
     name: Compress the files updates fetch
-    needs: [admit, qualify, build, build-macos, build-macos-fallback]
-    if: >-
-      !cancelled() && needs.build.result == 'success'
-      && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true' && needs.admit.outputs.metadata == ''
-      && (needs.build-macos.outputs.artifact_id != '' || needs.build-macos-fallback.outputs.artifact_id != ''))
-      || (needs.qualify.result == 'success'))
+    needs: [qualify, build, build-macos, build-macos-fallback]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    outputs:
-      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - name: Check out the release source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          ref: ${{ needs.qualify.outputs.commit }}
           persist-credentials: false
       - name: Take the verified Linux bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1372,13 +1120,11 @@ jobs:
           path: ${{ runner.temp }}/macos-dist
       - name: Make and check the file lists and pieces
         env:
-          ADMITTED_VERSION: ${{ needs.admit.outputs.version }}
-          COMMIT: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
+          COMMIT: ${{ needs.qualify.outputs.commit }}
           MACOS: ${{ steps.macos.outcome }}
         run: |
           mkdir "$RUNNER_TEMP/files"
-          # A qualification run admits no tag; the bundle says its version.
-          version=${ADMITTED_VERSION:-$(jq -er .version "$RUNNER_TEMP/linux-dist/release-metadata.json")}
+          version=$(jq -er .version "$RUNNER_TEMP/linux-dist/release-metadata.json")
           protocol=$(jq -er .protocol "$RUNNER_TEMP/linux-dist/release-metadata.json")
           archives=("$RUNNER_TEMP/linux-dist/cagents-$version-x86_64-unknown-linux-gnu.tar.gz")
           if [[ $MACOS == success ]]; then
@@ -1393,7 +1139,7 @@ jobs:
       - name: Join both platforms' files into the complete bundle
         # What a tag of this commit signs and publishes, without its final notes.
         id: complete
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.macos.outcome == 'success'
+        if: github.ref == 'refs/heads/main' && steps.macos.outcome == 'success'
         env:
           COMMIT: ${{ needs.qualify.outputs.commit }}
         run: |
@@ -1401,9 +1147,7 @@ jobs:
           scripts/release-metadata assemble --linux "$RUNNER_TEMP/linux-dist" --macos "$RUNNER_TEMP/macos-dist" \
             --files "$RUNNER_TEMP/files" --output "$RUNNER_TEMP/complete" --version "$version" --source-commit "$COMMIT"
       - name: Keep the complete bundle for the commit's release
-        # The files are good either way: without this a tag joins them itself.
         if: steps.complete.outcome == 'success'
-        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qualified-release-${{ github.run_attempt }}
@@ -1413,34 +1157,17 @@ jobs:
           retention-days: 3
       - name: Keep its metadata by itself
         if: steps.complete.outcome == 'success'
-        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qualified-release-metadata-${{ github.run_attempt }}
           path: ${{ runner.temp }}/complete/release-metadata.json
           if-no-files-found: error
           retention-days: 3
-      - name: Keep the file lists and pieces for signing
-        id: upload
-        # A tag's run makes its own, of the archives it signs.
-        if: github.event_name == 'push'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: update-files-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/files
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
 
   sign:
     name: Sign the metadata
-    needs: [admit, build, build-macos, build-macos-fallback, files]
-    if: >-
-      !cancelled() && github.event_name == 'push'
-      && needs.admit.result == 'success' && needs.admit.outputs.sign == 'true'
-      && (needs.admit.outputs.metadata != ''
-      || (needs.build.result == 'success' && needs.files.result == 'success'
-      && (needs.build-macos.outputs.artifact_id != '' || needs.build-macos-fallback.outputs.artifact_id != '')))
+    needs: [admit]
+    if: needs.admit.outputs.sign == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     # Only this job can read the signing key, and only for a tag that the
@@ -1458,47 +1185,19 @@ jobs:
       - name: Take the complete bundle's metadata
         # Its files stay where they are: the draft's publisher compares each
         # with the digest signed here.
-        if: needs.admit.outputs.metadata != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.admit.outputs.metadata }}
           path: ${{ runner.temp }}/dist
-      - name: Take the verified Linux bundle
-        if: needs.admit.outputs.metadata == ''
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.build.outputs.artifact_id }}
-          path: ${{ runner.temp }}/linux-dist
-      - name: Take the verified Apple Silicon assets
-        if: needs.admit.outputs.metadata == ''
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.build-macos.outputs.artifact_id || needs.build-macos-fallback.outputs.artifact_id }}
-          path: ${{ runner.temp }}/macos-dist
-      - name: Take the file lists and pieces
-        if: needs.admit.outputs.metadata == ''
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.files.outputs.artifact_id }}
-          path: ${{ runner.temp }}/files
-      - name: Assemble the release inventory
-        if: needs.admit.outputs.metadata == ''
-        env:
-          VERSION: ${{ needs.admit.outputs.version }}
-          COMMIT: ${{ needs.admit.outputs.commit }}
-        run: |
-          scripts/release-metadata assemble --linux "$RUNNER_TEMP/linux-dist" --macos "$RUNNER_TEMP/macos-dist" \
-            --files "$RUNNER_TEMP/files" --output "$RUNNER_TEMP/dist" --version "$VERSION" --source-commit "$COMMIT"
-      - name: Check the bundle and sign its metadata
+      - name: Check that the metadata lists a complete bundle, and sign it
         id: sign
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           RELEASE_SIGNING_PUBLIC_KEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
           VERSION: ${{ needs.admit.outputs.version }}
           COMMIT: ${{ needs.admit.outputs.commit }}
-          LISTED: ${{ needs.admit.outputs.metadata != '' && 'listed' || '' }}
-        run: scripts/release-actions sign "$RUNNER_TEMP/dist" "$VERSION" "$COMMIT" ${LISTED:+"$LISTED"}
-      - name: Keep the signed bundle for the draft publisher
+        run: scripts/release-actions sign "$RUNNER_TEMP/dist" "$VERSION" "$COMMIT"
+      - name: Keep the signed metadata for the draft publisher
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1511,11 +1210,6 @@ jobs:
   publish:
     name: Leave the release as a draft
     needs: [admit, sign]
-    # Without an explicit if:, GitHub Actions' implicit success() skips publish
-    # when an upstream branch of sign (such as build-macos-fallback) was skipped
-    # or cancelled in an earlier attempt even though both admit and sign succeeded.
-    if: >-
-      !cancelled() && needs.admit.result == 'success' && needs.sign.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -1533,19 +1227,7 @@ jobs:
         # publication compares the tag object with origin's.
         if: github.ref_type == 'tag'
         run: git fetch --no-tags --force origin "+$GITHUB_REF:$GITHUB_REF"
-      - name: Prepare the runner for the offline smoke install
-        if: needs.admit.outputs.metadata == ''
-        run: .github/release-runner-setup --smoke-only
-      - name: Restore the smoke runtime cache
-        id: smoke-cache
-        if: needs.admit.outputs.metadata == ''
-        continue-on-error: true
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.CAGENTS_WORK_ROOT }}/smoke-cache
-          key: release-smoke-rootfs-v1-${{ hashFiles('scripts/prepare-release-smoke-rootfs', 'packaging/smoke-release-artifact') }}
       - name: Take the complete bundle, which the qualification installed and ran
-        if: needs.admit.outputs.metadata != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           github-token: ${{ github.token }}
@@ -1553,13 +1235,11 @@ jobs:
           artifact-ids: ${{ needs.admit.outputs.complete }}
           path: ${{ runner.temp }}/complete
       - name: Take the signed metadata of the complete bundle
-        if: needs.admit.outputs.metadata != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.sign.outputs.artifact_id }}
           path: ${{ runner.temp }}/signed
       - name: Verify the complete bundle against what was signed, then upload it as a draft
-        if: needs.admit.outputs.metadata != ''
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.admit.outputs.version }}
@@ -1568,30 +1248,3 @@ jobs:
           mv -f -- "$RUNNER_TEMP/signed/"* "$RUNNER_TEMP/complete/"
           scripts/publish-release --version "$VERSION" --dist "$RUNNER_TEMP/complete" --draft --smoke-tested \
             --expect-metadata "$METADATA_SHA256"
-      - name: Take the signed release bundle
-        if: needs.admit.outputs.metadata == ''
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.sign.outputs.artifact_id }}
-          path: ${{ env.CAGENTS_WORK_ROOT }}/dist
-      - name: Verify everything again, then upload it as a draft
-        if: needs.admit.outputs.metadata == ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CAGENTS_RELEASE_SMOKE_CACHE: ${{ env.CAGENTS_WORK_ROOT }}/smoke-cache
-          CAGENTS_SMOKE_WORK_DIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp
-          SMOKE_CACHE_OUTCOME: ${{ steps.smoke-cache.outcome }}
-          SMOKE_CACHE_HIT: ${{ steps.smoke-cache.outputs.cache-hit }}
-          TMPDIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp
-          DIST: ${{ env.CAGENTS_WORK_ROOT }}/dist
-          VERSION: ${{ needs.admit.outputs.version }}
-          METADATA_SHA256: ${{ needs.sign.outputs.metadata_sha256 }}
-        run: |
-          if [[ $SMOKE_CACHE_OUTCOME != success || $SMOKE_CACHE_HIT != true \
-              || ! -s $CAGENTS_RELEASE_SMOKE_CACHE/.cagents-release-smoke-cache \
-              || ! -f $CAGENTS_RELEASE_SMOKE_CACHE/rootfs/opt/.cagents-release-smoke-provisioned-v6 ]]; then
-            rm -rf -- "$CAGENTS_RELEASE_SMOKE_CACHE"
-          fi
-          if [[ -d $CAGENTS_RELEASE_SMOKE_CACHE ]]; then chmod 700 "$CAGENTS_RELEASE_SMOKE_CACHE"; fi
-          scripts/prepare-release-smoke-rootfs >/dev/null
-          scripts/publish-release --version "$VERSION" --dist "$DIST" --draft --expect-metadata "$METADATA_SHA256"
