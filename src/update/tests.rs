@@ -753,12 +753,14 @@ sys.exit(7)
         pid,
         reaped: false,
     };
-    let mut poll = libc::pollfd {
-        fd: cleanup.identity.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    assert_eq!(unsafe { libc::poll(&mut poll, 1, 2000) }, 1);
+    assert!(
+        crate::descriptor::wait_for_activity(
+            std::os::fd::AsFd::as_fd(&cleanup.identity),
+            libc::POLLIN,
+            Some(std::time::Instant::now() + Duration::from_secs(2)),
+        )
+        .unwrap()
+    );
     let mut status = 0;
     assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
     cleanup.reaped = true;

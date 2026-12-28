@@ -469,14 +469,13 @@ fn control_socket_retry_connects_and_handshakes_when_the_backlog_drains() {
     let server = thread::spawn(move || {
         thread::sleep(Duration::from_millis(40));
         let accept = || {
-            let mut poll = libc::pollfd {
-                fd: listener.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            assert_eq!(
-                unsafe { libc::poll(&mut poll, 1, 2000) },
-                1,
+            assert!(
+                crate::descriptor::wait_for_activity(
+                    std::os::fd::AsFd::as_fd(&listener),
+                    libc::POLLIN,
+                    Some(Instant::now() + Duration::from_secs(2)),
+                )
+                .unwrap(),
                 "owned fixture connection must arrive"
             );
             crate::descriptor::accept(&listener).unwrap()
