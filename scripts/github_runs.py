@@ -19,7 +19,8 @@ asks for the newest finished runs, at most once an INTERVAL, and keeps in
   recovery         what to say of the run that passed
   idle             the newest run of a daily workflow that no machine took
 
-A cancelled run, or one GitHub replaced with a newer one, says nothing. Each run
+A cancelled run, or one GitHub replaced with a newer one, says nothing but what
+failed in it before (`under_way`). Each run
 is of the whole workflow, so one pass clears all that failed. Some workflows run
 only for a push that touches what they cover: no other push has a run, and what
 the last one said stands, also once GitHub's list no longer reaches it.
@@ -38,7 +39,8 @@ has said nothing new for too long, from `answered`, when all of it was last read
 
 A Rust run's lanes end up to half an hour apart, so `under_way` has, by ID, those
 that go on, with what their failed jobs `said` so far. That stands beside what
-WORKFLOWS last said until the run or a later one is judged, and clears nothing.
+WORKFLOWS last said until the run or a later one is judged, and clears nothing. One
+that is cancelled is read once more, as a lane can fail just before that.
 
 GitHub starts some workflows by itself each day, or leaves one out without a word.
 `read` starts one that is an hour late. One that GitHub gave up on, as it had no
@@ -689,20 +691,22 @@ def update(checkout, repository, runs, known, noted, keep):
 
 def note_under_way(repository, runs, known, noted):
     """NOTED, the Rust runs that go on by ID, brought up to date with RUNS. One that
-    ended without being judged, as when cancelled, keeps what it said until a later one is."""
+    ended without being judged, as when cancelled, is read once more, for a lane that
+    failed just before, and keeps what it said until a later one is."""
     for run in [run for path in LANE_JOBS for run in on_main(repository, runs, path)]:
         before = noted.get(key := str(run["id"]), {})
         if run["status"] == "in_progress" and before.get("run", {}).get("run_attempt") != run["run_attempt"]:
             noted[key] = {"run": {name: run[name] for name in UNDER_WAY}} | ({"said": before["said"]} if "said" in before else {})
         elif run["status"] == "completed" and before:
-            before["ended"] = True
+            before["run"]["status"] = "completed"
+            before.setdefault("ended", False)
     return {key: entry for key, entry in noted.items()
             if later(entry["run"], known.get(entry["run"]["path"], {})) and ("said" in entry or not entry.get("ended"))}
 
 
 def read_under_way(checkout, repository, known, noted, keep):
-    """Has each run of NOTED that goes on say what has failed in it so far, calling
-    KEEP after each change. A run nobody answers for is asked again next time."""
+    """Has each run of NOTED that goes on, or ended since, say what has failed in it so far,
+    calling KEEP after each change. A run nobody answers for is asked again next time."""
     for entry in noted.values():
         if entry.get("ended"):
             continue
@@ -712,6 +716,8 @@ def read_under_way(checkout, repository, known, noted, keep):
         still = entry.get("since") == since
         try:
             status, headers, body = ask(jobs_of(repository, run), *unless_still(entry.get("etag") if still else None))
+            if status == 304 and "ended" in entry:
+                entry["ended"] = True
             if status != 200:
                 continue
             jobs = json.loads(body).get("jobs", [])
@@ -725,7 +731,7 @@ def read_under_way(checkout, repository, known, noted, keep):
             if error.retry_at:
                 raise
             continue
-        entry.update(etag=headers.get("etag"), failed=failed, since=since)
+        entry.update(etag=headers.get("etag"), failed=failed, since=since, **({"ended": True} if "ended" in entry else {}))
         keep()
 
 

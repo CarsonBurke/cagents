@@ -1246,7 +1246,8 @@ Rust and Rust compile, whose lanes end up to half an hour apart, it does so once
 the first job fails, says that the run hasn't finished, and updates the issue as
 more jobs fail and when the run ends. What a run says before its end clears no
 lane and closes no issue. A later
-run that passes closes it; a cancelled or replaced run changes nothing, and
+run that passes closes it; a cancelled run adds only what failed in it before, a
+replaced one changes nothing, and
 neither does a push that a workflow doesn't run for, such as one that leaves the
 website alone. It reads at the start of a tick and while a lane or a
 release's tests run, at most once

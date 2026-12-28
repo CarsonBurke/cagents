@@ -1,0 +1,164 @@
+{
+ "3829": {
+  "run": {"id": 52253106017, "run_number": 3829, "run_attempt": 1, "event": "push", "status": "completed", "conclusion": "failure", "head_branch": "main", "head_sha": "76c06b6ec19c41984a80cc8efabc42ca0901ec7e", "path": ".github/workflows/rust.yml", "display_title": "Rust at 76c06b6ec19c41984a80cc8efabc42ca0901ec7e", "html_url": "https://github.com/CarsonBurke/cagents/actions/runs/52253106017", "run_started_at": "2026-12-28T08:03:47Z"},
+  "jobs": [
+   {
+    "id": 161589354083,
+    "name": "Rust cli",
+    "status": "completed",
+    "conclusion": "failure",
+    "started_at": "2026-12-28T08:06:15Z",
+    "completed_at": "2026-12-28T08:10:58Z",
+    "steps": [
+     {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-12-28T08:06:16Z"},
+     {"name": "Test", "status": "completed", "conclusion": "failure", "started_at": "2026-12-28T08:07:39Z"}
+    ]
+   },
+   {
+    "id": 161589354483,
+    "name": "Rust host",
+    "status": "completed",
+    "conclusion": "failure",
+    "started_at": "2026-12-28T08:06:22Z",
+    "completed_at": "2026-12-28T08:19:32Z",
+    "steps": [
+     {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-12-28T08:06:23Z"},
+     {"name": "Test", "status": "completed", "conclusion": "failure", "started_at": "2026-12-28T08:11:26Z"}
+    ]
+   },
+   {
+    "id": 161589354487,
+    "name": "Rust ui",
+    "status": "completed",
+    "conclusion": "failure",
+    "started_at": "2026-12-28T08:06:27Z",
+    "completed_at": "2026-12-28T08:59:29Z",
+    "steps": [
+     {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-12-28T08:06:28Z"},
+     {"name": "Build and lint", "status": "in_progress", "conclusion": null, "started_at": "2026-12-28T08:10:37Z"},
+     {"name": "Test", "status": "pending", "conclusion": null, "started_at": null},
+     {"name": "Record the verdict", "status": "pending", "conclusion": null, "started_at": null},
+     {"name": "Keep the verdict and logs", "status": "pending", "conclusion": null, "started_at": null},
+     {"name": "Keep the retried tests", "status": "pending", "conclusion": null, "started_at": null},
+     {"name": "Verify the source remains unchanged", "status": "pending", "conclusion": null, "started_at": null},
+     {"name": "Pack the build output for later runs", "status": "pending", "conclusion": null, "started_at": null},
+     {"name": "Keep the build output", "status": "pending", "conclusion": null, "started_at": null},
+     {"name": "Post Check out the tested revision", "status": "pending", "conclusion": null, "started_at": null}
+    ]
+   },
+   {
+    "id": 161589354620,
+    "name": "Rust editor",
+    "status": "completed",
+    "conclusion": "success",
+    "started_at": "2026-12-28T08:07:11Z",
+    "completed_at": "2026-12-28T08:10:13Z",
+    "steps": [
+     {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-12-28T08:07:12Z"}
+    ]
+   },
+   {
+    "id": 161589354628,
+    "name": "Rust dictate",
+    "status": "completed",
+    "conclusion": "success",
+    "started_at": "2026-12-28T08:06:37Z",
+    "completed_at": "2026-12-28T08:07:41Z",
+    "steps": [
+     {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-12-28T08:06:37Z"}
+    ]
+   },
+   {
+    "id": 161589354981,
+    "name": "Rust cef",
+    "status": "completed",
+    "conclusion": "success",
+    "started_at": "2026-12-28T08:07:09Z",
+    "completed_at": "2026-12-28T08:09:51Z",
+    "steps": [
+     {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-12-28T08:07:10Z"}
+    ]
+   }
+  ]
+ },
+ "3789": {
+  "run": {"id": 52237901376, "run_number": 3789, "run_attempt": 1, "event": "workflow_run", "status": "completed", "conclusion": "cancelled", "head_branch": "main", "head_sha": "11fd0145081fc2f738cb9b54ee36cc58ffded712", "path": ".github/workflows/rust.yml", "display_title": "Rust at 11fd0145081fc2f738cb9b54ee36cc58ffded712", "html_url": "https://github.com/CarsonBurke/cagents/actions/runs/52237901376", "run_started_at": "2026-12-28T06:15:25Z"},
+  "jobs": [
+   {
+    "id": 161542187058,
+    "name": "Rust host",
+    "status": "completed",
+    "conclusion": "success",
+    "started_at": "2026-12-28T06:19:42Z",
+    "completed_at": "2026-12-28T06:42:48Z",
+    "steps": [
+     {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-12-28T06:19:43Z"}
+    ]
+   },
+   {
+    "id": 161542187343,
+    "name": "Rust ui",
+    "status": "completed",
+    "conclusion": "cancelled",
+    "started_at": "2026-12-28T06:19:43Z",
+    "completed_at": "2026-12-28T07:14:43Z",
+    "steps": [
+     {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-12-28T06:19:43Z"},
+     {"name": "Build and lint", "status": "in_progress", "conclusion": null, "started_at": "2026-12-28T06:22:42Z"},
+     {"name": "Test", "status": "pending", "conclusion": null, "started_at": null},
+     {"name": "Record the verdict", "status": "pending", "conclusion": null, "started_at": null},
+     {"name": "Keep the verdict and logs", "status": "pending", "conclusion": null, "started_at": null},
+     {"name": "Keep the retried tests", "status": "pending", "conclusion": null, "started_at": null},
+     {"name": "Verify the source remains unchanged", "status": "pending", "conclusion": null, "started_at": null},
+     {"name": "Pack the build output for later runs", "status": "pending", "conclusion": null, "started_at": null},
+     {"name": "Keep the build output", "status": "pending", "conclusion": null, "started_at": null},
+     {"name": "Post Check out the tested revision", "status": "pending", "conclusion": null, "started_at": null}
+    ]
+   },
+   {
+    "id": 161542187433,
+    "name": "Rust editor",
+    "status": "completed",
+    "conclusion": "success",
+    "started_at": "2026-12-28T06:19:43Z",
+    "completed_at": "2026-12-28T06:23:38Z",
+    "steps": [
+     {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-12-28T06:19:44Z"}
+    ]
+   },
+   {
+    "id": 161542187475,
+    "name": "Rust dictate",
+    "status": "completed",
+    "conclusion": "success",
+    "started_at": "2026-12-28T06:19:42Z",
+    "completed_at": "2026-12-28T06:20:54Z",
+    "steps": [
+     {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-12-28T06:19:43Z"}
+    ]
+   },
+   {
+    "id": 161542187489,
+    "name": "Rust cli",
+    "status": "completed",
+    "conclusion": "success",
+    "started_at": "2026-12-28T06:19:42Z",
+    "completed_at": "2026-12-28T06:26:46Z",
+    "steps": [
+     {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-12-28T06:19:43Z"}
+    ]
+   },
+   {
+    "id": 161542187551,
+    "name": "Rust cef",
+    "status": "completed",
+    "conclusion": "success",
+    "started_at": "2026-12-28T06:19:42Z",
+    "completed_at": "2026-12-28T06:22:23Z",
+    "steps": [
+     {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-12-28T06:19:43Z"}
+    ]
+   }
+  ]
+ }
+}
