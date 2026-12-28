@@ -20,6 +20,9 @@ pub enum CapacityRouteOutcome {
     /// blocked after refreshing stale alternates, or daemon shutdown
     /// committed).
     Refused { refusal: SendRefusal, note: String },
+    /// The daemon selected another account, whose own configuration would
+    /// start the draft with other permissions than it shows.
+    OtherPermissions,
 }
 
 /// Provenance captured when drawing request answer controls so submission can
@@ -790,7 +793,13 @@ pub enum Action {
     AttachmentOpened(Target, uuid::Uuid, images::Loaded),
     Model(Target, String),
     Reasoning(Target, String, Option<String>),
-    PermissionMode(Target, String),
+    /// Changes the permission mode. New chats of the agent start in it too,
+    /// unless a default was made, where the last field is `true`: the person
+    /// chose it in the mode menu, not for this chat only, as plan mode is.
+    PermissionMode(Target, String, bool),
+    /// Lets this read-only Codex chat, and no other, edit files, if that still
+    /// changes nothing else about its permissions.
+    AllowEdits(Target),
     PermissionRetry(Target, String),
     PermissionDismiss(Target, String),
     PermissionPage(Target, permissions::Page),
@@ -1373,6 +1382,7 @@ impl Action {
             Self::Model(..) => "Model",
             Self::Reasoning(..) => "Reasoning",
             Self::PermissionMode(..) => "PermissionMode",
+            Self::AllowEdits(..) => "AllowEdits",
             Self::PermissionRetry(..) => "PermissionRetry",
             Self::PermissionDismiss(..) => "PermissionDismiss",
             Self::PermissionPage(..) => "PermissionPage",
@@ -1624,6 +1634,7 @@ impl Action {
             | Self::Model(..)
             | Self::Reasoning(..)
             | Self::PermissionMode(..)
+            | Self::AllowEdits(..)
             | Self::PermissionRetry(..)
             | Self::PermissionDismiss(..)
             | Self::PermissionPage(..)
@@ -1956,7 +1967,8 @@ impl Action {
             | Self::SendQueueByKey(target, _)
             | Self::Model(target, _)
             | Self::Reasoning(target, _, _)
-            | Self::PermissionMode(target, _)
+            | Self::PermissionMode(target, ..)
+            | Self::AllowEdits(target)
             | Self::PermissionRetry(target, _)
             | Self::PermissionDismiss(target, _)
             | Self::PermissionPage(target, _)
@@ -2124,7 +2136,8 @@ impl Action {
             | Self::ChooseAccount(target, _)
             | Self::Model(target, _)
             | Self::Reasoning(target, ..)
-            | Self::PermissionMode(target, _) => Some(*target),
+            | Self::PermissionMode(target, ..)
+            | Self::AllowEdits(target) => Some(*target),
             _ => None,
         }
     }

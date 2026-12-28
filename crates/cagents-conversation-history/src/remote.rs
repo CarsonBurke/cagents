@@ -287,7 +287,7 @@ fn read_advanced_batches(
 
 /// The permission mode a draft of the device's `launch` starts in, read from
 /// the device's provider configuration as
-/// [`crate::chat::draft_permission::draft`] reads this computer's. To
+/// [`cagents_project_trust::draft_permission::draft`] reads this computer's. To
 /// `refresh` is to ask even while the same is being asked.
 pub fn draft_permission(
     launch: crate::chat::Launch,

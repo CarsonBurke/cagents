@@ -69,7 +69,7 @@ pub enum Request {
     },
     /// The permission mode a draft of `launch` starts in, as the device's
     /// provider configuration chooses it
-    /// ([`crate::chat::draft_permission::draft`]).
+    /// ([`cagents_project_trust::draft_permission::draft`]).
     DraftPermission {
         launch: chat::Launch,
         /// Older daemons report the mode of `launch` without this preference.

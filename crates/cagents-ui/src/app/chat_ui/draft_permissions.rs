@@ -180,6 +180,28 @@ impl Runtime {
                             && preview.device_allows_preference == Some(false)
                 })
     }
+
+    /// Whether this chat runs, or will start, in permissions of the
+    /// provider's own that no mode names. For Codex only once its settings
+    /// were read, or it reported, and neither told one: until then an unset
+    /// draft may still turn out to be read-only, and a last-used mode that
+    /// couldn't be checked isn't replaced by Codex's own.
+    pub(super) fn keeps_own_permissions(&self) -> bool {
+        let launch = &self.session.launch;
+        if self.chosen_permission_mode().is_some() {
+            return false;
+        }
+        launch.provider != Provider::Codex
+            || if self.is_draft() {
+                let preview = &self.draft_permission;
+                preview.matches(launch.provider, &launch.recipe)
+                    && preview.pending.is_none()
+                    && preview.checking_start.is_none()
+                    && !self.inherits_remembered_draft_permission()
+            } else {
+                self.snapshot.ready
+            }
+    }
 }
 
 #[cfg(test)]
@@ -234,6 +256,34 @@ pub(super) fn draft_permission_preserves_authority(
                 (provider, preview),
                 (Provider::Claude, Some("bypassPermissions")) | (Provider::Codex, Some("yolo"))
             ))
+}
+
+/// Whether an account whose own configuration starts a Codex draft in
+/// `configured` can start it in `shown`. A start can name a read-only sandbox,
+/// and leaves the approval policy as it is.
+pub(super) fn codex_keeps_shown_mode(shown: &str, configured: Option<&str>) -> bool {
+    use crate::agent_execution::permission::codex_launch;
+    use chat::permission_mode::{codex_reads_only, spec_mode};
+    let approval = |mode| codex_launch(spec_mode(Provider::Codex, mode)).0;
+    draft_permission_preserves_authority(Provider::Codex, Some(shown), configured)
+        || codex_reads_only(shown)
+            && configured.is_some_and(|mode| approval(mode) == approval(shown))
+}
+
+/// The mode a Claude or Codex draft launched as `launch` starts in, by the
+/// configuration of the machine that runs it. `None` where a device can't say.
+/// To `refresh` is to ask a device even while the same is being asked. It
+/// blocks.
+pub(super) fn launch_permission_mode(launch: chat::Launch, refresh: bool) -> Option<String> {
+    if !crate::device::is_remote() {
+        return draft_permission_mode(&launch.recipe, launch.provider);
+    }
+    cagents_conversation_history::remote::draft_permission(launch, refresh).unwrap_or_else(
+        |error| {
+            tracing::warn!(%error, "the device's draft permissions could not be read");
+            None
+        },
+    )
 }
 
 /// The recipe last considered for a preview, including a resolved absence.
@@ -316,7 +366,7 @@ pub(super) fn draft_permission_mode(recipe: &LaunchRecipe, provider: Provider) -
         PermissionPreview::ReadConfig => {
             #[cfg(test)]
             record_draft_permission_config_read();
-            chat::draft_permission::configured(recipe, provider)
+            cagents_project_trust::draft_permission::configured(recipe, provider)
         }
     }
 }
@@ -346,25 +396,54 @@ pub(super) fn set_draft_permission_mode(recipe: &mut LaunchRecipe, provider: Pro
     if provider != Provider::Codex || !matches!(mode, "yolo" | "readOnly" | "workspaceWrite") {
         return;
     }
-    crate::agent::codex::clear_permission_mode(&mut recipe.arguments);
     match mode {
-        // Never by its other name, which no version resumes a thread with.
-        "yolo" => recipe
-            .arguments
-            .push(crate::agent::codex::BYPASS_SWITCH.into()),
-        "readOnly" | "workspaceWrite" => recipe.arguments.extend([
-            "--ask-for-approval".into(),
-            "on-request".into(),
-            "--sandbox".into(),
-            if mode == "readOnly" {
-                "read-only"
-            } else {
-                "workspace-write"
-            }
-            .into(),
-        ]),
-        _ => {}
+        "readOnly" => set_codex_policy(recipe, "on-request", "read-only"),
+        "workspaceWrite" => set_codex_policy(recipe, "on-request", "workspace-write"),
+        _ => {
+            crate::agent::codex::clear_permission_mode(&mut recipe.arguments);
+            // Never by its other name, which no version resumes a thread with.
+            recipe
+                .arguments
+                .push(crate::agent::codex::BYPASS_SWITCH.into());
+        }
     }
+}
+
+fn set_codex_policy(recipe: &mut LaunchRecipe, approval: &str, sandbox: &str) {
+    crate::agent::codex::clear_permission_mode(&mut recipe.arguments);
+    recipe.arguments.extend([
+        "--ask-for-approval".into(),
+        approval.into(),
+        "--sandbox".into(),
+        sandbox.into(),
+    ]);
+}
+
+/// Names the read-only sandbox of `shown`, the mode a Codex draft shows, in a
+/// launch that leaves it to Codex's configuration, which may allow more by the
+/// time Codex reads it. The approval policy stays unnamed, as nobody chose one
+/// and the configuration's or the project's may be stricter by then. Returns
+/// the arguments the launch had, or `None` where it stays as it was.
+pub(super) fn name_shown_read_only(
+    recipe: &mut LaunchRecipe,
+    provider: Provider,
+    shown: Option<&str>,
+) -> Option<Vec<String>> {
+    use chat::draft_permission::{CodexRecipePolicy, codex_recipe_policy};
+    shown.filter(|mode| chat::permission_mode::codex_reads_only(mode))?;
+    if provider != Provider::Codex
+        || !matches!(
+            codex_recipe_policy(recipe),
+            CodexRecipePolicy::Config { sandbox: None, .. }
+        )
+    {
+        return None;
+    }
+    let unnamed = recipe.arguments.clone();
+    recipe
+        .arguments
+        .extend(["--sandbox".into(), "read-only".into()]);
+    Some(unnamed)
 }
 
 /// What a draft says when it was sent with no permission mode as strict as

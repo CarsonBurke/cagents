@@ -345,7 +345,7 @@ fn choosing_a_project_keeps_the_permission_mode_picked_before() {
         ..
     } = new_chat();
     for mode in ["acceptEdits", PLAN_MODE] {
-        drop(app.handle_chat_ui(Action::PermissionMode(target, mode.into())));
+        drop(app.handle_chat_ui(Action::PermissionMode(target, mode.into(), true)));
     }
     assert_eq!(chat_runtime(&app, card).plan_toggle(), Some("acceptEdits"));
 
@@ -945,7 +945,7 @@ fn a_handed_over_chat_brings_only_permissions_chosen_for_it() {
 
         let target = chat_runtime(&app, card).target;
         drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
-        drop(app.handle_chat_ui(Action::PermissionMode(target, strict.into())));
+        drop(app.handle_chat_ui(Action::PermissionMode(target, strict.into(), true)));
         assert_eq!(carried(&app).as_deref(), Some(strict), "{provider:?}");
     }
 }

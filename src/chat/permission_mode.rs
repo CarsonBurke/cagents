@@ -2,7 +2,7 @@
 //! every client says it: the desktop's pickers and the phone's.
 
 use crate::agent::Provider;
-use crate::agent_execution::permission::allows_no_more;
+use crate::agent_execution::permission::{allows_no_more, codex_launch};
 
 /// The mode that has the agent explore and plan before it changes anything.
 pub const PLAN: &str = "plan";
@@ -343,6 +343,20 @@ pub fn is_codex_pair(mode: &str) -> bool {
     codex_pair(mode).is_some()
 }
 
+/// Whether a Codex chat in `mode`, whenever it asks, can only read files
+/// unless a change is approved.
+pub fn codex_reads_only(mode: &str) -> bool {
+    mode == "readOnly" || mode.ends_with("/read-only")
+}
+
+/// Whether a Codex chat that goes from `mode` to `editing` may change files in
+/// its folder and nothing else is different: Codex asks when it did before.
+pub fn codex_only_adds_edits(mode: &str, editing: &str) -> bool {
+    let parts = |mode| codex_launch(spec_mode(Provider::Codex, mode));
+    let (approval, sandbox) = parts(mode);
+    sandbox == Some("read-only") && parts(editing) == (approval, Some("workspace-write"))
+}
+
 /// The name and description of a Codex approval and sandbox pair, such as
 /// `never/workspace-write`, which a thread or an agent's launch can run in
 /// beside the draft's named modes: the sandbox, then when Codex asks.
@@ -450,6 +464,26 @@ mod tests {
             );
         }
         assert_eq!(label(Provider::Claude, "dontAsk"), "Allowed actions only");
+    }
+
+    #[test]
+    fn only_what_codex_asks_about_as_before_merely_adds_edits() {
+        for mode in ["readOnly", "on-request/read-only"] {
+            assert!(codex_only_adds_edits(mode, "workspaceWrite"), "{mode}");
+        }
+        for mode in [
+            "untrusted/read-only",
+            "on-failure/read-only",
+            "never/read-only",
+            "a-policy-to-come/read-only",
+            "on-request",
+            "read-only",
+            "workspaceWrite",
+            "yolo",
+        ] {
+            assert!(!codex_only_adds_edits(mode, "workspaceWrite"), "{mode}");
+        }
+        assert!(!codex_only_adds_edits("readOnly", "yolo"));
     }
 
     /// Every approval and sandbox pair a Codex thread or launch runs in has

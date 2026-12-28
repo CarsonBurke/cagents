@@ -111,7 +111,8 @@ pub fn execute<Admitted>(
             Reply::Advanced(advanced(&checks, CHECKING))
         }
         Request::DraftPermission { launch, remembered } => {
-            use crate::chat::draft_permission::{chosen_or_stricter, draft};
+            use crate::chat::draft_permission::chosen_or_stricter;
+            use cagents_project_trust::draft_permission::draft;
             match remembered {
                 Some(mode) => {
                     let mode = chosen_or_stricter(&launch.recipe, launch.provider, &mode);

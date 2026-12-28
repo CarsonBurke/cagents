@@ -2014,7 +2014,7 @@ impl Kept {
             provider == Provider::Codex
                 && !modes.chose(&conversation, |chosen| same_mode(provider, chosen, mode))
                 && acts_unasked(provider, mode) != Some(false)
-                && !chat::draft_permission::draft(&session.launch.recipe, provider)
+                && !cagents_project_trust::draft_permission::draft(&session.launch.recipe, provider)
                     .is_some_and(|starts| allows_no_more(provider, &starts, mode))
         });
         kept
