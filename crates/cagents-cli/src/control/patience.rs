@@ -88,6 +88,47 @@ pub(super) fn repeating<T>(
     )
 }
 
+/// Asks for a stop, or for what confirms one, and asks again for up to
+/// `patience` while the daemon refuses only because it is still taking up the
+/// sessions an earlier one left. Then that refusal is the answer.
+///
+/// The daemon gives it before it does anything, so nothing was stopped. After
+/// any other answer, or none, the stop may be under way or was turned down for
+/// good, and `ask` isn't called again.
+pub(super) fn until_taken_up<T>(
+    patience: Duration,
+    mut ask: impl FnMut() -> Result<T, ControlError>,
+) -> Result<T, ControlError> {
+    let mut search = None;
+    loop {
+        let refused = match ask() {
+            Err(error) if error.is_taking_over() => error,
+            answered => return answered,
+        };
+        let (pauses, until) = search.get_or_insert_with(|| {
+            if let Some(notice) = taking_up_notice(human_output(), patience) {
+                eprintln!("{notice}");
+            }
+            (Pauses::begin(), Instant::now() + patience)
+        });
+        pauses.pause(*until);
+        if Instant::now() >= *until {
+            return Err(refused);
+        }
+    }
+}
+
+/// What a person reads while [`until_taken_up`] waits. Under `--json` the
+/// answer is all there is to read, on either stream.
+fn taking_up_notice(human: bool, patience: Duration) -> Option<String> {
+    (human && !patience.is_zero()).then(|| {
+        format!(
+            "The background service is still reconnecting chats and terminals; asking again for up to {} seconds…",
+            patience.as_secs()
+        )
+    })
+}
+
 fn outlast<T>(
     client: &mut ControlClient,
     deadline: Option<Instant>,
@@ -656,6 +697,151 @@ mod tests {
             assert_eq!(app.kind, "connection");
             assert_eq!(error_exit_code(&app), ExitCode::FAILURE);
         }
+    }
+
+    /// A daemon that answers one stop after another on the same connection,
+    /// and goes away after the last. Its thread returns how many it read.
+    fn stopping(answers: Vec<ServerMessage>) -> (ControlClient, thread::JoinHandle<usize>) {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let daemon = thread::spawn(move || {
+            respond(
+                &mut server,
+                ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof(),
+                        resumed: Vec::new(),
+                    },
+                },
+            );
+            let mut answers = answers.into_iter();
+            let mut read = 0;
+            while let Ok(Some(request)) = read_frame::<ClientEnvelope>(&mut server) {
+                assert!(matches!(request.request, ClientRequest::ShutdownV1 { .. }));
+                read += 1;
+                let Some(message) = answers.next() else { break };
+                let answer = ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(request.request_id),
+                    proof: proof(),
+                    message,
+                };
+                write_frame(&mut server, &answer).unwrap();
+            }
+            read
+        });
+        (ControlClient::from_stream(client).unwrap(), daemon)
+    }
+
+    fn refusal(code: ProtocolErrorCode, message: &str, retryable: bool) -> ServerMessage {
+        ServerMessage::Error(ProtocolError::new(code, message, retryable))
+    }
+
+    fn taking_up() -> ServerMessage {
+        refusal(
+            ProtocolErrorCode::TerminalUnavailable,
+            cagents::terminal::ipc::DAEMON_TAKING_OVER,
+            true,
+        )
+    }
+
+    #[test]
+    fn a_stop_is_asked_for_again_until_the_daemon_has_taken_up_its_sessions() {
+        let accepted = ShutdownOutcome::Accepted {
+            live_terminals_before: 0,
+            termination_requested: true,
+        };
+        let (mut client, daemon) = stopping(vec![
+            taking_up(),
+            taking_up(),
+            ServerMessage::Response {
+                response: ServerResponse::ShutdownOutcome(accepted.clone()),
+            },
+        ]);
+        let outcome = until_taken_up(Duration::from_secs(30), || {
+            client.shutdown_with_policy(true, None)
+        });
+        assert_eq!(outcome.unwrap(), accepted);
+        drop(client);
+        assert_eq!(daemon.join().unwrap(), 3);
+    }
+
+    #[test]
+    fn a_stop_that_stays_refused_ends_with_the_daemon_s_refusal() {
+        let (mut client, daemon) = stopping(vec![taking_up(); 100]);
+        let patience = Duration::from_millis(500);
+        let started = Instant::now();
+        let refused =
+            until_taken_up(patience, || client.shutdown_with_policy(true, None)).unwrap_err();
+        assert!(started.elapsed() >= patience);
+        let error = protocol_error(refused);
+        assert_eq!(error.kind, "protocol");
+        assert_eq!(error.message, cagents::terminal::ipc::DAEMON_TAKING_OVER);
+        assert_eq!(error.details.unwrap()["retryable"], true);
+        drop(client);
+        assert!(daemon.join().unwrap() > 1);
+    }
+
+    /// Without an answer the stop may have been accepted. Every other refusal,
+    /// retryable or not, is the answer, as is one in an older daemon's words.
+    #[test]
+    fn a_stop_is_sent_once_whatever_else_becomes_of_it() {
+        use ProtocolErrorCode::{DaemonBusy, TerminalUnavailable};
+        use cagents::terminal::ipc::{DAEMON_BUSY, DAEMON_DRAINING, DAEMON_TAKING_OVER};
+        for answer in [
+            None,
+            Some(ServerMessage::HostShuttingDown),
+            Some(refusal(DaemonBusy, DAEMON_BUSY, true)),
+            Some(refusal(TerminalUnavailable, DAEMON_DRAINING, false)),
+            Some(refusal(TerminalUnavailable, DAEMON_TAKING_OVER, false)),
+            Some(refusal(
+                TerminalUnavailable,
+                "The application update is still restoring its terminals",
+                true,
+            )),
+        ] {
+            let said = format!("{answer:?}");
+            let (mut client, daemon) = stopping(answer.into_iter().collect());
+            let mut asked = 0;
+            let refused = until_taken_up(Duration::from_secs(30), || {
+                asked += 1;
+                client.shutdown_with_policy(true, None)
+            });
+            assert!(refused.is_err(), "{said}");
+            // The daemon hangs up after its last answer, so only this counts
+            // an attempt that didn't reach it.
+            assert_eq!(asked, 1, "{said}");
+            drop(client);
+            assert_eq!(daemon.join().unwrap(), 1, "{said}");
+        }
+    }
+
+    /// A session's own command can be refused as it connects, which answers
+    /// its request. An error that answers none says nothing of a stop.
+    #[test]
+    fn only_a_refusal_that_answers_the_request_is_asked_again() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let daemon = thread::spawn(move || respond(&mut server, taking_up()));
+        let refused = ControlClient::from_stream(client).err().unwrap();
+        daemon.join().unwrap();
+        assert!(refused.is_taking_over(), "{refused:?}");
+
+        let unasked = ControlError::ConnectionRejected {
+            code: ProtocolErrorCode::TerminalUnavailable,
+            message: cagents::terminal::ipc::DAEMON_TAKING_OVER.into(),
+            retryable: true,
+        };
+        assert!(!unasked.is_taking_over());
+    }
+
+    #[test]
+    fn a_wait_for_sessions_is_told_to_a_person_and_never_under_json() {
+        let patience = Duration::from_secs(30);
+        assert_eq!(taking_up_notice(false, patience), None);
+        assert!(
+            taking_up_notice(true, patience)
+                .unwrap()
+                .contains("30 seconds")
+        );
     }
 
     #[test]

@@ -250,6 +250,10 @@ cagents daemon stop --confirm
   `--check` reports without changing anything, and names the service's `daemon`
   for a script to pass to `--confirm`; if another has started since, nothing is
   stopped.
+- A daemon that is still reconnecting the chats and terminals an earlier one
+  left refuses to stop. `daemon stop` and `daemon preflight` then ask again for
+  up to 30 seconds and say so on stderr, except under `--json`. If it still
+  isn't done, they fail with its refusal and nothing was stopped.
 - After shutdown is accepted, `daemon stop` waits up to 30 seconds for that
   daemon process to exit, so `cagents daemon stop && cagents daemon start` can
   restart it after its listener and inventory lease drain. A timeout fails
