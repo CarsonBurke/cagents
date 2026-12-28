@@ -2893,9 +2893,10 @@ must not count processes or files that they did not make.
 
 ##### Which suites a change runs
 
-`plan --base REF` lists the suites a branch's change can affect, for running
-before it lands: those whose own file it changes, and those that declare a
-changed file. `main` chooses alike, by what changed since the commit that last
+`run --base origin/main` runs the suites a branch's commits can affect, before it
+lands: those whose own file it changes, and those that declare a changed file. It
+adds the source checks' own suites that load one. `plan --base REF` lists the
+same choice, and `scripts/land-pr`'s dry run names it with the time it takes. `main` chooses alike, by what changed since the commit that last
 passed; the plan step's log names it. A suite declares the files it
 tests or reads as `sources`, or as `reads` globs when there are too many to
 list. A check that only looks through the whole tree, such as the credential
@@ -2925,10 +2926,17 @@ import inside a function that loading doesn't call may never happen. Such an
 import, a path worked out as the suite runs and a file opened as data are found
 only by running the suite.
 
+`verify` also refuses Python in `scripts/`, `tests/` or `packaging/` that uses a
+name nothing in its file defines or imports, which otherwise fails only when that
+line runs. Two changes that are each right alone can leave one so: one removes an
+import that the other's new test uses. Where code run by `exec` defines it, mark the line `# noqa: F821`.
+`scripts/land-pr` runs `verify` on the merged tree before each landing.
+
 Run the same steps locally:
 
 ```sh
 mise run test:scripts                       # verify, then every group of suites
+mise run test:scripts --base origin/main    # what this branch's commits affect
 mise run test:scripts tooling               # one group
 mise run test:scripts --units '[["native evidence", "2/6"]]' # what one CI job ran
 mise run ci                                 # with formatting and the protocol checks
@@ -3576,7 +3584,7 @@ name. If it is wrong, pass `--allow-same-name`.
 Three more checks run on the whole merged tree, unpacked below `/var/tmp` for a
 few seconds, since a change to one file can make another's list wrong:
 
-- `scripts/script-contracts verify`: every suite is listed, and every file it declares exists
+- `scripts/script-contracts verify`: every suite is listed, and every file it declares exists, and no script uses a name that nothing defines
 - `tests/fixture_home_guard.py Inventory`: every fixture is classified
 - `scripts/check-credential-guard`: no source names provider credentials or services
 

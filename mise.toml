@@ -314,15 +314,16 @@ exec scripts/cargo-gate test --locked --no-default-features -p cagents-ui --feat
 """
 
 [tasks."test:scripts"]
-description = "Verify and run the script contract suites CI runs (optionally one GROUP, or a CI job's --units)"
+description = "Verify and run the script contract suites CI runs (optionally one GROUP, what a branch changes with --base, or a CI job's --units)"
 usage = '''
 flag "--verbose" help="Print every test and each tested file's digest, as CI's log does"
 flag "--units <units>" help="A CI job's JSON list of [SUITE, \"I/N\"] units, as its log shows"
+flag "--base <base>" help="Run what the branch's commits since BASE, such as origin/main, affect"
 arg "[group]" help="One group of suites, such as tooling; default: every group, then the source job's suites"
 '''
 run = [
   "/usr/bin/python3 -I -B scripts/script-contracts verify",
-  '/usr/bin/python3 -I -B scripts/script-contracts run ${usage_verbose:+--verbose} ${usage_units:+--units "$usage_units"} ${usage_group:+"$usage_group"}',
+  '/usr/bin/python3 -I -B scripts/script-contracts run ${usage_verbose:+--verbose} ${usage_units:+--units "$usage_units"} ${usage_base:+--base "$usage_base"} ${usage_group:+"$usage_group"}',
 ]
 
 # Formatting -----------------------------------------------------------------

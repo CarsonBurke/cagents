@@ -511,9 +511,11 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.mise_run("test:scripts").returncode, 0)
         self.assertEqual(self.mise_run("test:scripts", "native evidence").returncode, 0)
         self.assertEqual(self.mise_run("test:scripts", "--units", units).returncode, 0)
+        self.assertEqual(self.mise_run("test:scripts", "--base", "origin/main").returncode, 0)
         recorded = [call[1:] for call in self.calls()]
         self.assertEqual(recorded, [["verify"], ["run"], ["verify"], ["run", "native evidence"],
-                                    ["verify"], ["run", "--units", units]])
+                                    ["verify"], ["run", "--units", units],
+                                    ["verify"], ["run", "--base", "origin/main"]])
 
     def test_aggregates_refuse_arguments_instead_of_running_every_lane_whole(self):
         for task in ("check", "test", "ci"):
