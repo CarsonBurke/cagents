@@ -19,6 +19,43 @@ pub(super) struct State {
     /// The worktrees a confirmed dismissal keeps because another candidate
     /// in them stays open, and which one, by the candidate dismissed.
     kept: HashMap<CandidateId, (WorktreeId, String)>,
+    /// The [ways](LeavingBy::mark) of leaving the person chose although the
+    /// worktrees `confirmed` holds aren't deleted then.
+    given_up: u8,
+}
+
+impl State {
+    /// Whether a confirmed dismissal still has worktrees to delete once the
+    /// daemon has answered it.
+    pub(super) fn deletions_wait(&self) -> bool {
+        !self.confirmed.is_empty()
+    }
+
+    /// Whether `leaving` keeps those from being deleted, and the person
+    /// hasn't given them up.
+    pub(super) fn deletion_lost_by(&self, leaving: LeavingBy) -> bool {
+        self.deletions_wait() && self.given_up & leaving.mark() == 0
+    }
+
+    pub(super) fn give_up_deletions(&mut self, leaving: LeavingBy) {
+        if self.deletions_wait() {
+            self.given_up |= leaving.mark();
+        }
+    }
+
+    pub(super) fn keep_deletions(&mut self, leaving: LeavingBy) {
+        self.given_up &= !leaving.mark();
+    }
+
+    /// Forgets what was confirmed of `answered`: the daemon has dismissed
+    /// them, and their worktrees' deletions have begun, or it refused to, and
+    /// their worktrees stay.
+    pub(super) fn settle(&mut self, answered: &[CandidateId]) {
+        for id in answered {
+            self.confirmed.remove(id);
+            self.kept.remove(id);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -301,6 +338,8 @@ impl Cagents {
                         None => all.remove(&member.id),
                     };
                 }
+                // Leaving was answered for an earlier dismissal, not this one.
+                self.candidates_selection_ui.given_up = 0;
                 let ids = dialog.members.iter().map(|member| member.id).collect();
                 let dismissal =
                     self.update_candidates_ui(crate::candidates_ui::Action::DismissConfirmed {
@@ -337,6 +376,7 @@ impl Cagents {
             .filter_map(|id| confirmed.remove(id))
             .filter(|((_, worktree, _), _)| seen.insert(*worktree))
             .collect();
+        let given_up = self.candidates_selection_ui.given_up;
         let before = self.active_workspace.clone();
         let mut tasks = Vec::new();
         for ((project, worktree, path), consent) in targets {
@@ -349,12 +389,15 @@ impl Cagents {
             };
             match blocker {
                 Some(blocker) => kept.push(blocker),
-                None => tasks.push(self.delete_selected_worktree(
-                    project,
-                    worktree,
-                    consent,
-                    worktree_deletion::Cause::Dismissal(Vec::new()),
-                )),
+                None => {
+                    tasks.push(self.delete_selected_worktree(
+                        project,
+                        worktree,
+                        consent,
+                        worktree_deletion::Cause::Dismissal(Vec::new()),
+                    ));
+                    self.project_ui.deletion_given_up(worktree, given_up);
+                }
             }
         }
         // The dismissal's summary leads, with any worktree kept after it.

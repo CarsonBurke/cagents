@@ -3242,6 +3242,87 @@ fn leaving_asks_about_worktrees_still_being_deleted() {
     assert_eq!(asks(&app), [true, true]);
 }
 
+/// A dismissal's worktrees are deleted only once the daemon has dismissed their
+/// candidates. A window left before that deletes none of them, so it asks as it
+/// does during the deletions, until every dismissal is answered.
+#[test]
+fn leaving_asks_about_worktrees_whose_candidates_are_still_being_dismissed() {
+    use candidates_selection_ui::Action as Group;
+    let leaves = [LeavingBy::Close, LeavingBy::SwitchDevice];
+    let asks = |app: &Cagents| leaves.map(|leaving| app.unsent_changes_lost_by(leaving).is_some());
+    let dismissing = |delete_worktrees| {
+        let (mut app, directory, _, worktrees) = two_worktrees();
+        let candidates = candidates_in(&worktrees);
+        drop(app.ask_candidates_dismissal(candidates.clone().into()));
+        if delete_worktrees {
+            drop(app.update_candidates_selection(Group::DeleteWorktrees(true)));
+            for worktree in &worktrees {
+                app.project_ui
+                    .answer_deletion_check(worktree.id, clean_review_of(worktree));
+            }
+        }
+        assert_eq!(asks(&app), [false; 2], "nothing is confirmed");
+        drop(app.update_candidates_selection(Group::Confirm));
+        assert!(app.candidates_selection_ui.dialog.is_none());
+        (app, directory, worktrees, candidates)
+    };
+    let answer = |app: &mut Cagents, results: crate::candidates_ui::Dismissals| {
+        drop(app.update(Message::CandidatesUi(
+            crate::candidates_ui::Action::Dismissed {
+                delete_worktrees: true,
+                results,
+            },
+        )));
+    };
+    let holds_updates = |app: &Cagents| {
+        (app.window_update_blocker())
+            .is_some_and(|reason| reason.starts_with("Finish pending operations"))
+    };
+    let (app, ..) = dismissing(false);
+    assert_eq!(asks(&app), [false; 2], "no worktree goes with them");
+    assert!(!holds_updates(&app));
+
+    let (mut app, _directory, worktrees, [first, second]) = dismissing(true);
+    assert!(!app.project_ui.deletion_running());
+    assert_eq!(asks(&app), [true; 2]);
+    assert!(app.has_unsent_changes_at_close());
+    assert!(holds_updates(&app));
+    let window = window::Id::unique();
+    app.core.set_main_window_id(Some(window));
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
+    let dialog = app.transient_work_close_dialog_view().unwrap();
+    let said =
+        super::super::chat_ui::tests::texts(dialog, iced::Size::new(1200.0, 800.0)).join("\n");
+    assert!(
+        said.contains("Close before everything is deleted?"),
+        "{said}"
+    );
+
+    // Given up while it waited, a deletion that begins after all isn't asked
+    // about again. One refused leaves nothing to wait for.
+    app.give_up_unsent_changes(LeavingBy::Close);
+    assert_eq!(asks(&app), [false, true]);
+    let refused = (second.id, Err("It was changed elsewhere.".into()));
+    answer(
+        &mut app,
+        vec![(first.id, Ok(Box::new(first.clone()))), refused],
+    );
+    let running = worktrees.each_ref();
+    let running = running.map(|worktree| app.project_ui.is_deleting(worktree.id));
+    assert_eq!(running, [true, false]);
+    assert!(app.candidates_selection_ui.confirmed.is_empty());
+    assert_eq!(asks(&app), [false, true]);
+    app.keep_unsent_changes(LeavingBy::Close);
+    assert_eq!(asks(&app), [true; 2]);
+
+    let (mut app, _directory, _, candidates) = dismissing(true);
+    let refused = |id| (id, Err("The background service is restarting.".into()));
+    let results = candidates.each_ref().map(|candidate| refused(candidate.id));
+    answer(&mut app, results.into());
+    assert_eq!(asks(&app), [false; 2], "every dismissal was refused");
+}
+
 /// A deletion that waits for the workspace to come back can wait forever, so
 /// closing asks about it, as it would be lost, but goes on when told to.
 #[test]

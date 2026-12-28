@@ -243,7 +243,9 @@ impl Cagents {
     /// Says that the window is still deleting, which it asks for step by step.
     /// An update isn't let begin meanwhile, so it cuts none short.
     fn deletions_cut_short_by(&self, leaving: LeavingBy) -> Option<&'static str> {
-        let worktrees = self.project_ui.deletion_lost_by(leaving);
+        // A dismissal's worktrees go once the daemon has answered it.
+        let worktrees = self.project_ui.deletion_lost_by(leaving)
+            || self.candidates_selection_ui.deletion_lost_by(leaving);
         let channels = self.channel_ui.deletion_lost_by(leaving);
         match (leaving, worktrees, channels) {
             (LeavingBy::Update, _, _) | (_, false, false) => None,
@@ -320,6 +322,7 @@ impl Cagents {
     /// after this asks again.
     pub(in crate::app) fn give_up_unsent_changes(&mut self, leaving: LeavingBy) {
         self.project_ui.give_up_deletions(leaving);
+        self.candidates_selection_ui.give_up_deletions(leaving);
         self.channel_ui.give_up_deletions(leaving);
         for change in self.workspace_model_tx.unsent.lost_by(leaving) {
             change.given_up.fetch_or(leaving.mark(), Ordering::Relaxed);
@@ -330,6 +333,7 @@ impl Cagents {
     /// asks about these again.
     pub(in crate::app) fn keep_unsent_changes(&mut self, leaving: LeavingBy) {
         self.project_ui.keep_deletions(leaving);
+        self.candidates_selection_ui.keep_deletions(leaving);
         self.channel_ui.keep_deletions(leaving);
         for change in self.workspace_model_tx.unsent.held() {
             change
