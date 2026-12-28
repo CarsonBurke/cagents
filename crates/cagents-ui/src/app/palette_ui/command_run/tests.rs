@@ -1393,6 +1393,47 @@ fn an_unconfirmed_run_is_sent_again_as_the_same_request_after_a_restart() {
     assert_eq!(flow(&app).last, sent);
 }
 
+/// Sent again unchanged, a request whose run can't be read finds that run
+/// again. Only someone who was told so, and goes back, sends a new one: a
+/// notice may go unseen.
+#[test]
+fn a_request_whose_run_cannot_be_read_is_let_go_only_once_the_person_read_so() {
+    use super::super::Action as Palette;
+    let ask = summary("Ask", Accepts::Nothing, Some("Question"));
+    let mut app = app_with(vec![ask.clone()]);
+    let unreadable = || Response::Refused(RunError::RunUnreadable("missing field".into()));
+    let _ = app.update_palette(Palette::OpenCommands);
+    let _ = app.update_command_run(Action::Choose(ask.id));
+    let _ = app.update_command_run(Action::Input("why is CI red".into()));
+    let _ = app.update_command_run(Action::Submit);
+    let key = flow(&app).last.as_ref().unwrap().idempotency_key;
+    let _ = app.update_command_run(Action::Finished {
+        key,
+        result: Arc::new(Err("the service is away".into())),
+    });
+    let _ = app.update_command_run(Action::Back);
+    let _ = app.update_command_run(Action::Submit);
+    assert_eq!(flow(&app).last.as_ref().unwrap().idempotency_key, key);
+
+    // The answer comes to a closed palette.
+    let _ = app.update_palette(Palette::Close);
+    let _ = app.update_command_run(Action::Finished {
+        key,
+        result: Arc::new(Ok(unreadable())),
+    });
+    let notice = &app.status.as_ref().unwrap().message;
+    assert!(notice.contains("already sent"), "{notice}");
+    let _ = app.update_palette(Palette::OpenCommands);
+    let _ = app.update_command_run(Action::Choose(ask.id));
+    let _ = app.update_command_run(Action::Submit);
+    assert_eq!(flow(&app).last.as_ref().unwrap().idempotency_key, key);
+
+    finish(&mut app, unreadable());
+    let _ = app.update_command_run(Action::Back);
+    let _ = app.update_command_run(Action::Submit);
+    assert_ne!(flow(&app).last.as_ref().unwrap().idempotency_key, key);
+}
+
 /// What was typed for a run comes back until the run starts: after a refusal,
 /// after leaving to settle it, and when the answer comes to a closed palette.
 #[test]
@@ -1837,15 +1878,20 @@ fn a_run_that_waited_for_a_slot_stops_saying_so_once_it_starts() {
 
     // One that can't be read, now or later, is not asked about again, and is
     // no longer said to wait. Its agent is offered only while there is one.
-    for refused in [
-        RunError::PermissionDenied("not yours".into()),
-        RunError::RunUnreadable("no record".into()),
+    for (refused, why) in [
+        (RunError::PermissionDenied("not yours".into()), "not yours"),
+        (
+            RunError::RunUnreadable("missing field `project` at line 1 column 2".into()),
+            DAMAGED,
+        ),
     ] {
         let mut app = start();
-        let why = refused.to_string();
+        let _ = app.update_command_run(Action::OpenAgent(waiting.agent));
+        assert!(flow(&app).awaited.is_some());
         assert_eq!(answer(&mut app, Ok(Response::Refused(refused))), 0);
         assert!(flow(&app).wait_read.is_none());
-        assert_eq!(flow(&app).lost.as_ref(), Some(&why));
+        assert_eq!(flow(&app).lost.as_deref(), Some(why));
+        assert!(flow(&app).awaited.is_none(), "no tab of it will open");
         assert_eq!(app.update_command_run(Action::WaitDue(run)).units(), 0);
         assert!(!flow(&app).typed(), "it was sent, so nothing is kept of it");
         assert!(app.command_run_primary().is_none());

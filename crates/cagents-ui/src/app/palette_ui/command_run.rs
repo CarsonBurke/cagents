@@ -26,6 +26,8 @@ const PRIMARY: &str = "palette.command.primary";
 const WAIT_READ_DELAY: Duration = Duration::from_secs(2);
 /// Said of a run that waited to start when the service lost track of it.
 const LOST: &str = "This run can't be read anymore, so whether it started is unknown.";
+/// Why, where its record is at fault. The service's own words are for the log.
+const DAMAGED: &str = "Its record is missing or damaged.";
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -787,9 +789,9 @@ fn refusal(
             // The same request: it may have been recorded before it failed.
             vec![("Try again".into(), Action::Retry), back()],
         ),
-        RunError::RunUnreadable(reason) => (
+        RunError::RunUnreadable(_) => (
             "It was already sent, but its run can't be read.".into(),
-            Some(reason.clone()),
+            Some(DAMAGED.into()),
             vec![back()],
         ),
         RunError::InvalidRequest(reason) | RunError::PermissionDenied(reason) => {
@@ -1396,6 +1398,12 @@ impl Cagents {
                     && matches!(flow.stage, Stage::Refused(_) | Stage::Failed(_))
                     && flow.typed()
                 {
+                    // Its key would only find the same unreadable run. The
+                    // person has just read that it was sent, so what they
+                    // send next is meant as another run.
+                    if matches!(flow.stage, Stage::Refused(RunError::RunUnreadable(_))) {
+                        flow.unconfirmed = None;
+                    }
                     flow.ask_again();
                     let field = widget::Id::new(flow.field());
                     return iced::widget::operation::focus(field).map(cosmic::Action::App);
@@ -1482,7 +1490,14 @@ impl Cagents {
                     Err(_) | Ok(Response::Refused(RunError::Unavailable(_))) => {}
                     // It can't be told about this run, now or later.
                     Ok(answer) => {
+                        // Its agent would have opened by now if this window
+                        // had heard of it.
+                        flow.awaited = None;
                         flow.lost = Some(match answer {
+                            Response::Refused(RunError::RunUnreadable(reason)) => {
+                                tracing::warn!(%run, reason, "a waiting command's run can't be read");
+                                DAMAGED.into()
+                            }
                             Response::Refused(error) => error.to_string(),
                             _ => "The background service sent an unexpected answer".into(),
                         });
@@ -1553,6 +1568,9 @@ impl Cagents {
         key: Uuid,
         result: &Result<Response, Failure>,
     ) -> Task<Message> {
+        if let Ok(Response::Refused(RunError::RunUnreadable(reason))) = result {
+            tracing::warn!(request = %key, reason, "a command was already sent, but its run can't be read");
+        }
         let accounts = &self.automation_account_choices();
         let current = self
             .palette
@@ -1583,6 +1601,11 @@ impl Cagents {
             }
             self.status = Some(match result {
                 Ok(Response::Run(outcome)) => closed_palette_notice(outcome),
+                Ok(Response::Refused(RunError::RunUnreadable(_))) => TransientNotice::warning(
+                    Raised::Asked,
+                    "The command was already sent, but its run can't be read.",
+                )
+                .with_details(DAMAGED),
                 Ok(Response::Refused(error)) => TransientNotice::warning(
                     Raised::Asked,
                     format!("The command didn't start. {error}"),
