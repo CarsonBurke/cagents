@@ -1,5 +1,5 @@
 use super::*;
-use crate::automation_ui::{Action, Effect, TargetChoice, openable_run_agent};
+use crate::automation_ui::{Action, BotAction, Effect, TargetChoice, openable_run_agent};
 use cosmic::iced::futures::SinkExt;
 
 mod kept;
@@ -866,9 +866,10 @@ impl Cagents {
         receipt_source: Option<(CardId, HostSessionProof)>,
         open_from: Option<(CardId, u64)>,
     ) -> Task<Message> {
-        let starts_work = matches!(action, Action::RunNow | Action::CancelRun { .. })
-            || matches!(action, Action::Confirm(token)
-                if self.automation_ui.question() == Some((token, crate::question::Question::RunAutomationNow)));
+        let starts_work = matches!(
+            action,
+            Action::RunNow(_) | Action::CancelRun { .. } | Action::Bot(_, BotAction::Run)
+        );
         if starts_work && self.refuse_workspace_write() {
             return Task::none();
         }
@@ -884,8 +885,9 @@ impl Cagents {
                 Action::Tick
                     | Action::Refresh
                     | Action::Select(_)
-                    | Action::Enable
-                    | Action::RunNow
+                    | Action::Bot(..)
+                    | Action::Enable(_)
+                    | Action::RunNow(_)
             )
         {
             self.refresh_automation_labels();
@@ -934,6 +936,14 @@ impl Cagents {
         if !listed.is_empty() {
             self.acknowledge_listed_failures(&listed);
         }
+        // A press elsewhere opened the page, whose button agrees to it.
+        let next_focus = self
+            .automation_ui
+            .take_focus()
+            .filter(|_| !self.modal_is_open())
+            .map_or_else(Task::none, |control| {
+                iced::widget::operation::focus(control).map(cosmic::Action::App)
+            });
         let restores_draft_dialog_focus = was_draft_dialog
             && !self.automation_ui.draft_dialog_open()
             && !self.modal_covers(ModalLayer::AutomationDraft)
@@ -955,10 +965,8 @@ impl Cagents {
             // asked it, not nowhere.
             None if cancels_question && self.automation_ui.question().is_none() => match was_asking
             {
-                Some((_, question)) => iced::widget::operation::focus(
-                    crate::automation_ui::question_opener_id(question),
-                )
-                .map(cosmic::Action::App),
+                Some(_) => iced::widget::operation::focus(crate::automation_ui::remove_opener_id())
+                    .map(cosmic::Action::App),
                 None => Task::none(),
             },
             None if !was_draft_dialog
@@ -1088,7 +1096,7 @@ impl Cagents {
             };
             Task::batch([focus, task, refresh_inspector])
         } else {
-            Task::batch([task, refresh_inspector])
+            Task::batch([task, next_focus, refresh_inspector])
         }
     }
 

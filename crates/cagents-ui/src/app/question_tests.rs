@@ -638,8 +638,6 @@ fn open(question: Question) -> Opened {
         Question::DiscardAutomationDraft => discard_automation_draft(),
         Question::PasteMultipleLines => paste_multiple_lines(),
         Question::RemoveAutomation => automation_question(crate::automation_ui::Action::Remove),
-        Question::EnableAutomation => automation_question(crate::automation_ui::Action::Enable),
-        Question::RunAutomationNow => automation_question(crate::automation_ui::Action::RunNow),
         Question::ForgetHome => forget_home(),
         Question::EndCloseHolders => end_close_holders(),
         // Asked from the open review, where its Discard pending review…
@@ -780,9 +778,7 @@ fn every_question_opens_on_what_was_asked_for_or_its_safe_answer_and_escape_dism
         }
         let expected = match question.consequence() {
             Consequence::Routine(_) | Consequence::Requested => confirm.clone(),
-            Consequence::Unexpected | Consequence::Authorization | Consequence::Report => {
-                dismiss.clone()
-            }
+            Consequence::Unexpected | Consequence::Report => dismiss.clone(),
         };
         assert_eq!(
             tests::focused_element(view(&app).unwrap(), opening),
@@ -837,12 +833,10 @@ fn escape_on_an_inline_question_returns_focus_to_what_asked_it() {
         let Opened { mut app, _keep, .. } = open(question);
         let task = app.update(escape());
         let returned_to = match question {
-            Question::RemoveAutomation
-            | Question::EnableAutomation
-            | Question::RunAutomationNow => focused_in(
+            Question::RemoveAutomation => focused_in(
                 automation_pane(&app),
                 task,
-                crate::automation_ui::question_opener_id(question),
+                crate::automation_ui::remove_opener_id(),
             ),
             Question::ForgetHome => {
                 let account =
