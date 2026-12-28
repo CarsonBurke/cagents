@@ -5837,6 +5837,25 @@ pub mod test_support {
         }
     }
 
+    /// The reply that nothing is there to the read of the bots or their runs
+    /// in flight, if there is one.
+    pub fn nothing(state: &State) -> Option<(u64, Response)> {
+        let (sequence, pending) = state.pending?;
+        let response = match pending {
+            Pending::List { .. } | Pending::RefreshList | Pending::RefreshLoadedList(_) => {
+                Response::Listed(Vec::new())
+            }
+            Pending::History { .. } | Pending::RefreshHistory { .. } => {
+                Response::History(crate::automations::HistoryPage {
+                    firings: Vec::new(),
+                    next: None,
+                })
+            }
+            _ => panic!("the bots or their runs are being read"),
+        };
+        Some((sequence, response))
+    }
+
     /// A finished run of `automation`.
     pub fn firing(automation: &Automation) -> Firing {
         Firing {
