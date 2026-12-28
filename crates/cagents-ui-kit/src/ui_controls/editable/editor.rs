@@ -146,6 +146,10 @@ impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
         self.inner = self.inner.height(height);
         self
     }
+    pub fn min_height(mut self, height: impl Into<Pixels>) -> Self {
+        self.inner = self.inner.min_height(height);
+        self
+    }
     pub fn max_height(mut self, height: impl Into<Pixels>) -> Self {
         self.inner = self.inner.max_height(height);
         self

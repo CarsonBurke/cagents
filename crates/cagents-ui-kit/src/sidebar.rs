@@ -59,7 +59,7 @@ mod attention_inputs;
 mod bots;
 #[cfg(test)]
 use bots::bot_initials;
-pub use bots::{bot_search_focus_id, bots_heading_focus_id, bots_more_focus_id};
+pub use bots::{bot_chip, bot_search_focus_id, bots_heading_focus_id, bots_more_focus_id};
 
 mod members;
 pub use members::{

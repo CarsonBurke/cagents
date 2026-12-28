@@ -272,6 +272,31 @@ pub fn editor<'a, Message: Clone + 'static>(
         .fade_into_padding()
 }
 
+/// An [`editor`] that is a page's whole section rather than a field in one:
+/// it stands on the page as a card of settings does, with the card's surface,
+/// corners and insets, and shows its edge as any field does under the pointer
+/// and the keyboard.
+pub fn editor_card<'a, Message: Clone + 'static>(
+    name: impl Into<Cow<'a, str>>,
+    content: &'a cosmic::iced::widget::text_editor::Content<cosmic::Renderer>,
+) -> TextEditor<'a, Message> {
+    TextEditor::new(name, content)
+        .padding([
+            space::S + design::BORDER_WIDTH,
+            space::M + design::BORDER_WIDTH,
+        ])
+        .style(|theme, status| {
+            let mut style = editor_style(theme, status);
+            style.background = iced::Background::Color(design::raised(theme));
+            style.border.radius = design::RADIUS_M.into();
+            if matches!(status, iced::widget::text_editor::Status::Active) {
+                style.border.color = design::hairline(theme);
+            }
+            style
+        })
+        .fade_into_padding()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
