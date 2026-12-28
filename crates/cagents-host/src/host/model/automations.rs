@@ -4608,7 +4608,8 @@ fn accept_firing(
         .optional()
         .map_err(|error| error.to_string())?
         .flatten();
-    let has_input = input.is_some();
+    let sent_from_outside =
+        input.is_some() && matches!(firing.trigger, crate::automations::Trigger::Manual { .. });
     let prompt = match input {
         // The prompt is all the person's own, naming what it wants of the item.
         _ if work.is_some() => work
@@ -4626,9 +4627,10 @@ fn accept_firing(
     // One that no later try could change, a prompt too long with what its
     // event said for one, isn't tried again.
     if let Err(why) = request.validate() {
-        // Nor does a transient trigger payload or one item of the steward
-        // queue keep the next run from starting.
-        let pause = (!definition.when.answers_prompts() && work.is_none() && !has_input)
+        // Nor does what one item of the steward queue adds, or what came with
+        // one trigger from outside, keep the next from its run. A merge has
+        // input too, and is kept for once the person has seen to the prompt.
+        let pause = (!definition.when.answers_prompts() && work.is_none() && !sent_from_outside)
             .then_some(StartProblem::Request);
         refuse_start(tx, automation, firing, why, pause, now_ms)?;
         return Ok(None);
