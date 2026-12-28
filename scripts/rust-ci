@@ -289,8 +289,8 @@ class Requests:
             branch = pull["head"]["ref"]
         return branch, self.read(f"git/ref/heads/{quote(branch)}")["object"]["sha"]
 
-    def runs(self, **query):
-        return self.read(f"actions/workflows/{self.workflow}/runs?per_page=100&{urlencode(query)}")["workflow_runs"]
+    def runs(self, per_page=100, **query):
+        return self.read(f"actions/workflows/{self.workflow}/runs?per_page={per_page}&{urlencode(query)}")["workflow_runs"]
 
     def jobs(self, run):
         """RUN's latest jobs, by lane."""
@@ -369,6 +369,27 @@ class MacosRequests(Requests):
         place = min(random.sample(MACOS_PLACES, len(MACOS_PLACES)),
                     key=lambda place: sum(title.endswith(f" {place}") for title in titles))
         self.github("workflow", "run", self.workflow, "-R", self.repository, "--ref", branch, "-f", f"place={place}")
+
+
+class ScriptRequests(Requests):
+    """The same of the script suites' runs of main, one for each landing or a few."""
+
+    WORKFLOW = ".github/workflows/script-contracts.yml"
+
+
+class NamedScriptRequests(Requests):
+    """The same of the runs of every script suite, or of those a branch's run names."""
+
+    WORKFLOW = ".github/workflows/script-contracts-daily.yml"
+    TITLE = "Script suites: "
+
+    def of(self, branch, head, suites):
+        """The newest run of all SUITES at BRANCH's HEAD that wasn't cancelled, or None."""
+        for run in self.runs(per_page=20, event="workflow_dispatch", branch=branch, head_sha=head):
+            title = run["display_title"]
+            ran = [name.strip() for name in title.removeprefix(self.TITLE).split(",")] if title.startswith(self.TITLE) else suites
+            if set(suites) <= set(ran) and run["conclusion"] not in ("cancelled", "skipped"):
+                return run
 
 
 def request(root, target, names):

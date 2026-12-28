@@ -3006,6 +3006,22 @@ instead: every test by name, the slowest five with their times, and the
 SHA-256 of each file the suite tests.
 GitHub Actions runs verbose by default.
 
+Some tests can't run in an agent's session, whose authority they may neither use
+nor remove. They skip themselves there and give "genuine user shell" in the
+reason, which `verify` asks of every skip that turns on that authority. A suite
+that skipped one ends its line with `NOT ALL RUN` rather than `ok`, and the run
+names it last. The run still exits 0, as nobody there could do better. The
+landing's dry run names such suites and whether GitHub has run them at the PR's
+head, and gives the command that has it do so. Only the suites named run, on the
+pushed branch:
+
+```sh
+gh workflow run script-contracts-daily.yml --ref BRANCH -f suites='update rehearsal'
+```
+
+Never strip the authority to run them, and don't take a pass on `fw16` for one: it
+has a user service manager and a session bus, which GitHub's machines don't.
+
 A new `tests/` file that imports `unittest` must be added to a group, or to
 `UNSCHEDULED` when CI deliberately does not run it; `verify` refuses it
 otherwise. A suite without a recorded duration plans as a short one. When
@@ -3711,6 +3727,16 @@ the fix. `--allow-red-main` lands a change that cannot make those failures
 worse. A sentinel that cannot be read, a report last read more than a day ago,
 or no merge base with `main` does not block the landing; the script says so. A
 snapshot kept from an earlier read still applies while a refresh fails.
+
+The landing also asks GitHub how `main`'s newest finished run of the [script
+contracts](#script-contracts) ended. If it failed, the last lines of the landing
+and of its dry run say so, whatever the PR changes: the suites and tests, the
+commit they have failed since and the sentinel's issue. A PR that changes what a
+failing suite tests is refused until that is repaired, as with a lane: `Repairs
+#N`, here or already on `main`, or `--allow-red-main` lets it through. A PR that
+runs every suite, such as one that adds a file no suite declares, is only told.
+GitHub is asked because the issue is written minutes after a run ends, and a
+landing can fall in between.
 
 It then looks at the runs `scripts/rust-ci request` started for the branch, and
 names the tests or errors that failed in each lane the PR touches. The newest verdict

@@ -10,7 +10,7 @@ older-head applicability case to tolerate.
                     script that they don't declare, and Python that uses a name
                     it defines nowhere, unless `# noqa: F821` marks the line;
                     every problem is reported at once
-  plan [--base REV | --since-passed] [--outputs | --names]
+  plan [--base REV | --since-passed | --suites NAMES] [--outputs | --names]
                     print what each CI job runs: the selected suites, a long
                     one split into shards, packed into at most MAX_JOBS jobs
                     that each run WORKERS units at once, by the durations
@@ -22,8 +22,10 @@ older-head applicability case to tolerate.
                     edit here to suites' entries alone gets those suites.
                     --since-passed takes the commit of main that last passed on
                     GitHub for REV, and plans every suite when it learns none.
-                    --outputs prints the plan as the workflow's step outputs,
-                    and --names only the suites and how long they take in all
+                    --suites plans those it names. --outputs prints the plan as
+                    the workflow's step outputs, and --names only the suites,
+                    which of them have tests that no agent's session can run,
+                    and how long they take in all
   protocol-base     print the commit the protocol contract compares with
   run [--verbose] [--workers N] [--units JSON | --base REV | GROUP]
                     run one group's suites, or the [SUITE, "I/N"] units a
@@ -611,9 +613,13 @@ SHELL_SYNTAX = (("sh", "scripts/run-development"), ("sh", "scripts/refuse-compil
                 ("sh", "packaging/macos/smoke"),
                 ("bash", "packaging/macos/make-icns"))
 
+# What a test's reason for skipping says where it can't run in a session that an
+# agent works in. GitHub runs it, so there it can fail that no agent saw it.
+PERSONS_SHELL = "genuine user shell"
+
 # Run as `python3 -I -B -c SUITE FIXTURE INDEX COUNT VERBOSITY READS`: execute
 # the fixture as __main__ and write to READS the paths it opened, or named to a
-# process it started. With a COUNT above one, let its unittest.main() run only
+# process it started, and why it skipped each test it did. With a COUNT above one, let its unittest.main() run only
 # every COUNT-th test, in id order, starting at INDEX. unittest's own loader
 # enumerates the tests, so inherited and generated tests are included and the
 # shards partition the suite.
@@ -627,7 +633,8 @@ from pathlib import Path
 
 fixture, index, count, verbosity, reads = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
 called = False
-opened = set()
+opened, skipped = set(), []
+add_skip = unittest.TestResult.addSkip
 process = os.getpid()
 
 
@@ -664,6 +671,11 @@ def audit(event, arguments):
                 note(word, directory)
 
 
+def skip(result, test, reason):
+    skipped.append(str(reason))
+    add_skip(result, test, reason)
+
+
 def flatten(suite):
     for test in suite:
         if isinstance(test, unittest.TestSuite):
@@ -697,6 +709,7 @@ if not sys.flags.isolated:
 # A module's source is read even where an earlier run left it compiled.
 sys.pycache_prefix = os.devnull
 sys.addaudithook(audit)
+unittest.TestResult.addSkip = skip
 try:
     runpy.run_path(script, run_name="__main__")
 except SystemExit as exit:
@@ -707,7 +720,7 @@ finally:
     # Not in a child it forked, which has only its own reads.
     if os.getpid() == process:
         with open(reads, "w") as record:
-            json.dump(sorted(opened), record)
+            json.dump({"opened": sorted(opened), "skipped": skipped}, record)
 if count > 1 and not called:
     print(f"{fixture} never called unittest.main(), so it cannot be sharded", file=sys.stderr)
     raise SystemExit(2)
@@ -914,6 +927,45 @@ def name_problems(root):
     return problems
 
 
+SKIPS = {"skipIf", "skipUnless", "skipTest", "SkipTest"}
+
+
+def skips(text):
+    """Each call in TEXT that skips a test: its line, and the names and the strings in its arguments."""
+    for call in ast.walk(ast.parse(text)):
+        if isinstance(call, ast.Call) and getattr(call.func, "attr", getattr(call.func, "id", None)) in SKIPS:
+            inside = [node for argument in call.args for node in ast.walk(argument)]
+            yield (call.lineno, [node.id for node in inside if isinstance(node, ast.Name)],
+                   [node.value for node in inside if isinstance(node, ast.Constant) and isinstance(node.value, str)])
+
+
+def for_persons(said):
+    return any(PERSONS_SHELL in text for text in said)
+
+
+def unmarked_skips(text):
+    """The lines of TEXT with a skip that turns on an agent's authority and whose reason
+    doesn't say PERSONS_SHELL, so that nothing would tell it from any other."""
+    if "AUTHORITY" not in text:
+        return []
+    return sorted(line for line, names, said in skips(text)
+                  if any("AUTHORITY" in name for name in (*names, *said)) and not for_persons(said))
+
+
+def persons_suites(root, suites, head):
+    """The names of those SUITES that have, at HEAD, tests no agent's session can run."""
+    def shown(path):
+        return subprocess.run(["git", "-C", str(root), "show", f"{head}:{path}"], capture_output=True, text=True).stdout
+
+    fixtures = {suite.fixture: suite.name for suite in suites if suite.fixture.endswith(".py")}
+    if not fixtures:
+        return []
+    found = subprocess.run(["git", "-C", str(root), "grep", "-lzF", PERSONS_SHELL, head, "--", *fixtures],
+                           capture_output=True, text=True).stdout.split("\0")
+    paths = [path.removeprefix(f"{head}:") for path in found if path]
+    return [fixtures[path] for path in paths if any(for_persons(said) for *_, said in skips(shown(path)))]
+
+
 def files_and_syntax(root, suites, extra_paths=(), extra_syntax=()):
     """Problems with the suites' files and shell syntax; nothing is executed."""
     paths = sorted({path for suite in suites
@@ -950,6 +1002,9 @@ def verify(root, jobs=JOBS, unscheduled=UNSCHEDULED, source_fixtures=SOURCE_FIXT
                  for glob in (*suite.reads, *suite.scans, *suite.unaffected_by) if not any(glob_matches(root, glob))]
     problems += undeclared_imports(root, suites)
     problems += name_problems(root)
+    problems += [f"{suite.fixture}:{line}: skips for an agent's authority without saying \"{PERSONS_SHELL}\" in its reason"
+                 for suite in suites if (root / suite.fixture).suffix == ".py" and (root / suite.fixture).is_file()
+                 for line in unmarked_skips((root / suite.fixture).read_text())]
     return problems + files_and_syntax(root, suites, source_fixtures, shell_syntax)
 
 
@@ -1209,7 +1264,7 @@ def default_verbose():
 
 
 def outcome(log, seconds):
-    """What unittest's closing lines say about a run that passed, such as '12 tests, 1 skipped, 0.4s'."""
+    """What unittest's closing lines say about a run in which none failed, such as '12 tests, 1 skipped, 0.4s'."""
     ran = re.findall(r"^Ran (\d+) tests? in ", log, re.MULTILINE)
     skipped = re.findall(r"^OK \(.*?skipped=(\d+)", log, re.MULTILINE)
     counted = f"{ran[-1]} tests" + (f", {skipped[-1]} skipped" if skipped else "") if ran else "passed"
@@ -1255,6 +1310,8 @@ class RunningUnit:
         # hold the run open after the suite itself has exited.
         self.captured = None if live and verbose else tempfile.TemporaryFile()
         self.reads = tempfile.NamedTemporaryFile(prefix="script-contracts-reads-")
+        # How many of its tests can't run in an agent's session, which this is.
+        self.kept_out = 0
         self.started = time.monotonic()
         try:
             self.process = subprocess.Popen(
@@ -1295,10 +1352,9 @@ class RunningUnit:
             print("::endgroup::")
         sys.stdout.flush()
 
-    def undeclared(self):
-        """The checked-out files that the unit read and its suite does not declare."""
-        recorded = self.reads.read()
-        opened = {os.path.relpath(path, self.root) for path in json.loads(recorded or "[]")
+    def undeclared(self, opened):
+        """The checked-out files among those the unit OPENED that its suite does not declare."""
+        opened = {os.path.relpath(path, self.root) for path in opened
                   if path.startswith(f"{self.root}/")}
         return sorted(path for path in opened & self.tracked
                       if not may_read(self.suite, path))
@@ -1307,7 +1363,9 @@ class RunningUnit:
         """Report the unit, which exited with RETURNCODE after SECONDS, and
         return its status: one that passed still fails when it read a file
         that its suite does not declare."""
-        undeclared = [] if returncode else self.undeclared()
+        recorded = json.loads(self.reads.read() or '{"opened": [], "skipped": []}')
+        self.kept_out = sum(PERSONS_SHELL in reason for reason in recorded["skipped"])
+        undeclared = [] if returncode else self.undeclared(recorded["opened"])
         status = UNDECLARED if undeclared else returncode
         self.report(status, seconds)
         if undeclared:
@@ -1332,7 +1390,7 @@ class RunningUnit:
         else:
             if not self.live:
                 self.begin()
-            print(f"ok ({outcome(self.log(), seconds)})", flush=True)
+            print(f"{'NOT ALL RUN' if self.kept_out else 'ok'} ({outcome(self.log(), seconds)})", flush=True)
         self.close()
 
     def interrupted(self):
@@ -1354,8 +1412,9 @@ def stop(units):
             unit.process.wait()
 
 
-def run_units(root, selected, verbose, workers):
-    """Run the (suite, shard) pairs, WORKERS at once, starting them in order.
+def run_units(root, selected, verbose, workers, kept_out):
+    """Run the (suite, shard) pairs, WORKERS at once, starting them in order, and
+    count in KEPT_OUT, by suite, the tests that can't run in an agent's session.
     Returns each one's exit status, in the same order."""
     waiting = collections.deque(enumerate(selected))
     statuses = [None] * len(selected)
@@ -1373,7 +1432,10 @@ def run_units(root, selected, verbose, workers):
                 running[index] = unit = RunningUnit(root, suite, shard, verbose, live=workers == 1, tracked=tracked)
                 threading.Thread(target=watch, args=(index, unit), name="watch", daemon=True).start()
             index, returncode, seconds = ended.get()
-            statuses[index] = running.pop(index).finished(returncode, seconds)
+            unit = running.pop(index)
+            statuses[index] = unit.finished(returncode, seconds)
+            if unit.kept_out:
+                kept_out[unit.suite.name] += unit.kept_out
     except BaseException:
         # Interrupted, terminated or unable to report: stop what still runs
         # before anything else, then give the units that had already ended
@@ -1411,8 +1473,17 @@ def planned(units, jobs, durations):
     return resolved
 
 
-def run(root, job_name=None, jobs=JOBS, verbose=None, units=None, durations=None, workers=1):
-    """Run group JOB_NAME's suites whole, or the units of a planned job, WORKERS at once."""
+def tell_kept_out(kept_out):
+    """Say last which tests did not run, as the status can't: nobody here could make them run."""
+    if kept_out:
+        tests = ", ".join(f"{count} of {name}" for name, count in kept_out.items())
+        print(f"Not run, so not passed: {tests}. These tests can't run in an agent's session. "
+              "`scripts/land-pr PR --dry-run` gives the command that has GitHub run them", file=sys.stderr)
+
+
+def run(root, job_name=None, jobs=JOBS, verbose=None, units=None, durations=None, workers=1, kept_out=None):
+    """Run group JOB_NAME's suites whole, or the units of a planned job, WORKERS at once.
+    Tests that can't run in an agent's session are counted in KEPT_OUT, or told without it."""
     if units is not None:
         selected = planned(units, jobs, recorded_durations() if durations is None else durations)
     else:
@@ -1425,7 +1496,8 @@ def run(root, job_name=None, jobs=JOBS, verbose=None, units=None, durations=None
         raise ContractError("; ".join(problems))
     verbose = default_verbose() if verbose is None else verbose
     started = time.monotonic()
-    statuses = run_units(root, selected, verbose, workers)
+    counted = collections.Counter() if kept_out is None else kept_out
+    statuses = run_units(root, selected, verbose, workers, counted)
     if verbose and workers > 1:
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
         print(f"Ran {len(selected)} units, {workers} at once, in {time.monotonic() - started:.0f}s "
@@ -1433,6 +1505,8 @@ def run(root, job_name=None, jobs=JOBS, verbose=None, units=None, durations=None
     failures = [(unit_name(*unit), status) for unit, status in zip(selected, statuses) if status]
     for name, returncode in failures:
         print(f"Failed: {name} (exit {returncode})", file=sys.stderr)
+    if kept_out is None:
+        tell_kept_out(counted)
     return failures[0][1] if failures else 0
 
 
@@ -1451,20 +1525,21 @@ def run_since(root, base, verbose=None, workers=1):
 
 def run_all(root, jobs=JOBS, source_fixtures=SOURCE_FIXTURES, verbose=None, workers=1):
     """Run every suite CI runs, continuing past failures; the first failure's status."""
-    failures = []
+    failures, kept_out = [], collections.Counter()
     for job in jobs:
-        returncode = run(root, job.name, jobs=jobs, verbose=verbose, workers=workers)
+        returncode = run(root, job.name, jobs=jobs, verbose=verbose, workers=workers, kept_out=kept_out)
         if returncode:
             failures.append((job.name, returncode))
     if source_fixtures:
         # Every CI run makes these, whatever they read.
         source = Job("source", tuple(Suite(Path(fixture).stem, fixture, unaffected_by=("**",))
                                      for fixture in source_fixtures))
-        returncode = run(root, source.name, jobs=(source,), verbose=verbose, workers=workers)
+        returncode = run(root, source.name, jobs=(source,), verbose=verbose, workers=workers, kept_out=kept_out)
         if returncode:
             failures.append((source.name, returncode))
     for name, returncode in failures:
         print(f"Failed job: {name} (exit {returncode})", file=sys.stderr)
+    tell_kept_out(kept_out)
     return failures[0][1] if failures else 0
 
 
@@ -1543,6 +1618,20 @@ def record_durations(lines, jobs=JOBS, path=DURATIONS):
     return logged
 
 
+def outputs(planned_jobs):
+    """PLANNED_JOBS as a GitHub step's outputs."""
+    first, *others = (compact(job["units"]) for job in planned_jobs)
+    return f"units={first}\nmore={compact([{'job': number, 'units': units} for number, units in enumerate(others, 2)])}"
+
+
+def named(names, jobs=JOBS):
+    """A job of the suites called NAMES."""
+    suites = {suite.name: suite for job in jobs for suite in job.suites}
+    if unknown := [name for name in names if name not in suites]:
+        raise ContractError(f"No suite is named {unknown[0]!r}")
+    return (Job("named", tuple(suites[name] for name in dict.fromkeys(names))),)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=ROOT, help=argparse.SUPPRESS)
@@ -1553,12 +1642,14 @@ def main():
     since.add_argument("--base", help="plan only what HEAD's committed changes since its merge base with BASE affect")
     since.add_argument("--since-passed", action="store_true",
                        help="plan only what changed since the commit of main that last passed on GitHub")
+    since.add_argument("--suites", metavar="NAMES", help="plan these suites, with commas between their names")
     plan_parser.add_argument("--head", default="HEAD", help="with --base, the commit whose changes to plan for")
     shape = plan_parser.add_mutually_exclusive_group()
     shape.add_argument("--outputs", action="store_true",
                        help="print the first job's units and a matrix of the other jobs, as a GitHub step's outputs")
     shape.add_argument("--names", action="store_true",
-                       help="print as JSON the names of the suites, and the seconds they take one after another")
+                       help="print as JSON the names of the suites, whether that is every one, those with tests that no "
+                            "agent's session can run, and the seconds they take one after another")
     base_parser = commands.add_parser("protocol-base")
     base_parser.add_argument("--event", required=True)
     base_parser.add_argument("--before")
@@ -1589,6 +1680,10 @@ def main():
             print(protocol_base(root, args.event, args.before))
             return 0
         if args.command == "plan":
+            if args.suites is not None:
+                jobs = named([name.strip() for name in args.suites.split(",")])
+                print(compact(plan(jobs)) if not args.outputs else outputs(plan(jobs)))
+                return 0
             base = last_passed(root) if args.since_passed \
                 else merge_base(root, args.base, args.head) if args.base is not None else None
             jobs, reason, _ = select_since(root, base, args.head)
@@ -1597,14 +1692,12 @@ def main():
             if args.names:
                 durations, suites = recorded_durations(), [suite for job in jobs for suite in job.suites]
                 print(compact({"suites": [suite.name for suite in suites],
+                               "every": len(suites) == sum(len(job.suites) for job in JOBS),
+                               "persons": persons_suites(root, suites, args.head),
                                "seconds": round(sum(total_seconds(suite, durations) for suite in suites))}))
                 return 0
             planned_jobs = plan(jobs)
-            if args.outputs:
-                first, *others = (compact(job["units"]) for job in planned_jobs)
-                print(f"units={first}\nmore={compact([{'job': number, 'units': units} for number, units in enumerate(others, 2)])}")
-            else:
-                print(compact(planned_jobs))
+            print(outputs(planned_jobs) if args.outputs else compact(planned_jobs))
             return 0
         if args.command == "durations":
             lines = [line for log in args.logs for line in log.read_text(errors="replace").splitlines()] \

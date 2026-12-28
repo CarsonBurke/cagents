@@ -3,6 +3,7 @@
 import contextlib
 import io
 import itertools
+import functools
 import json
 import os
 from pathlib import Path
@@ -76,6 +77,16 @@ elif "/actions/" in args[-1]:
         event = "push" if "event=push" in args[-1] else "workflow_dispatch"
         print(json.dumps({"workflow_runs": [run for run in macos if run["event"] == event]}))
         sys.exit()
+    scripts = json.loads((root / "script-runs.json").read_text()) if (root / "script-runs.json").exists() else []
+    if "/script-contracts" in args[-1]:
+        if scripts == "refused":
+            print("gh: Server Error (HTTP 502)", file=sys.stderr)
+            sys.exit(1)
+        event = "push" if "/script-contracts.yml/" in args[-1] else "workflow_dispatch"
+        assert f"event={event}" in args[-1], args
+        print(json.dumps({"workflow_runs": [run for run in scripts if run["event"] == event]}))
+        sys.exit()
+    macos += [] if scripts == "refused" else scripts
     runs = json.loads((root / "runs.json").read_text()) if (root / "runs.json").exists() else []
     if "refused" in (runs, macos):
         print("gh: Server Error (HTTP 502)", file=sys.stderr)
@@ -132,10 +143,11 @@ LISTED = """
 one
 """
 SUITES = []
+EVERY, PERSONS = False, []
 if "plan" in sys.argv:
     assert "GH_TOKEN" not in os.environ
     assert [part for part in sys.argv if part.startswith("--")] == ["--root", "--base", "--head", "--names"], sys.argv
-    print(json.dumps({"suites": SUITES, "seconds": 45 * len(SUITES)}))
+    print(json.dumps({"suites": SUITES, "every": EVERY, "persons": PERSONS, "seconds": 45 * len(SUITES)}))
     sys.exit()
 root = Path(__file__).resolve().parent.parent
 listed, found = set(LISTED.split()), {path.name for path in (root / "parts").iterdir()}
@@ -759,6 +771,7 @@ class LandTests(unittest.TestCase):
     def push_feature(self, message="feat: another part", **files):
         for path, text in files.items():
             target = self.repo / path.replace("__", "/")
+            target.parent.mkdir(parents=True, exist_ok=True)
             target.unlink() if text is None else target.write_text(text)
         self.commit(message)
         self.git(self.repo, "push", "-q", "origin", "feature")
@@ -1447,6 +1460,135 @@ unittest.main()
                                              ("Co-authored-by: Claude <noreply@anthropic.com>", 1)])
         self.assertEqual(refused.exception.status, land.REFUSED)
 
+    # ---- Main's script contracts ---------------------------------------------
+
+    def script_run(self, number, sha, conclusion, log="", event="push", title=""):
+        jobs = [{"id": number * 10, "name": "Script contracts 1", "status": "completed", "conclusion": conclusion, "steps": [],
+                 "log": "##[group]Run suites\n" + log + "\n##[error]Process completed with exit code 1."}]
+        return {"id": number, "event": event, "head_sha": sha, "status": "completed" if conclusion else "in_progress",
+                "conclusion": conclusion, "display_title": title, "html_url": f"https://runs/{number}", "jobs": jobs}
+
+    def red_scripts(self, *newer):
+        """Main's script contracts pass once, then fail at its next two commits."""
+        self.tree_checks()
+        self.git(self.repo, "switch", "-q", "main")
+        shas = [self.git(self.repo, "rev-parse", "HEAD"),
+                *(self.commit(subject) for subject in ("feat: break the rehearsal (#5)", "docs: say more (#6)"))]
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "feature")
+        log = "FAIL: test_launch (__main__.T.test_launch)\nupdate rehearsal 2/3: FAIL (exit 1)"
+        self.runs_of_scripts(*newer, self.script_run(3, shas[2], "failure", log), self.script_run(9, shas[2], "cancelled"),
+                             self.script_run(2, shas[1], "failure", log), self.script_run(1, shas[0], "success"))
+        self.sentinel(issue=9099)
+        reader = self.repo / "scripts/gh-test-sentinel"
+        reader.write_text(FAKE_SENTINEL)
+        reader.chmod(0o755)
+        (self.repo / ".git/info/exclude").write_text("/scripts/gh-test-sentinel\n")
+        return shas
+
+    def runs_of_scripts(self, *runs):
+        (self.root / "script-runs.json").write_text(json.dumps(runs))
+
+    def selects(self, *suites, every=False, persons=()):
+        self.push_feature(**{"scripts__script-contracts": FAKE_CONTRACTS.replace("SUITES = []", f"SUITES = {list(suites)}").replace(
+            "EVERY, PERSONS = False, []", f"EVERY, PERSONS = {every}, {list(persons)}")})
+
+    def test_a_landing_says_last_that_mains_script_contracts_fail(self):
+        shas = self.red_scripts(self.script_run(4, "d" * 40, None))
+        self.selects("build host")
+        for arguments in (["--dry-run"], []):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self.run_land(*arguments), 0, self.output)
+                # Git abbreviates as it likes.
+                last = self.output[self.output.index("land-pr: main's script contracts fail since "):]
+                self.assertRegex(last, rf"^land-pr: main's script contracts fail since {shas[1][:7]}\w* feat: break the rehearsal "
+                                       rf"\(#5\) \(#9099\), last at {shas[2][:12]}, https://runs/3:\n"
+                                       r"  update rehearsal 2/3: FAIL \(exit 1\)\n    FAIL: test_launch \(__main__.T.test_launch\)\n"
+                                       r"GitHub is running them again at dddddddddddd\n$")
+        self.assertIsNotNone(self.merged())
+
+    def test_it_says_so_too_when_something_else_stops_the_landing(self):
+        self.red_scripts()
+        self.push_feature(parts__stray="")
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("refused: stray: unlisted", self.output)
+        self.assertIn("main's script contracts fail since", self.output)
+
+    def test_scripts_that_pass_or_cannot_be_read_stop_nothing(self):
+        self.red_scripts()
+        self.selects("update rehearsal")
+        failed = json.loads((self.root / "script-runs.json").read_text())
+        self.runs_of_scripts(self.script_run(5, "e" * 40, "cancelled"), self.script_run(4, "d" * 40, "success"), *failed)
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertNotIn("script contracts", self.output)
+        (self.root / "script-runs.json").write_text('"refused"')
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("whether main's script contracts pass could not be read: gh: Server Error (HTTP 502)", self.output)
+
+    def test_a_change_to_what_a_failing_suite_tests_waits_for_its_repair(self):
+        self.red_scripts()
+        self.selects("build host", "update rehearsal")
+        for arguments in (["--dry-run"], []):
+            self.assertEqual(self.run_land(*arguments), land.REFUSED, self.output)
+            self.assertIn("#7 changes what update rehearsal tests, where nobody would see what else it breaks. Land the fix first; "
+                          'if this PR is the fix, add "Repairs #9099" to its description; ', self.output)
+        self.assertIsNone(self.merged())
+        self.assertEqual(self.run_land("--dry-run", "--allow-red-main"), 0, self.output)
+        self.assertIn("main's script contracts fail since", self.output)
+        # Without the issue's number there is still a way on.
+        self.sentinel(issue=None, snapshot=None)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("Land the fix first; if this PR is the fix, or if it cannot make that failure worse, pass --allow-red-main", self.output)
+        # Every suite runs for a file that none declares, which says nothing of this one.
+        self.selects("build host", "update rehearsal", every=True)
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_the_repair_of_a_failing_suite_lands_and_lets_others_follow(self):
+        self.red_scripts()
+        self.selects("update rehearsal")
+        self.pr(body="Repairs #9099")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("#7 says it repairs that", self.output)
+        self.assertIn("\n\nRepairs #9099", self.merged()["commit_message"])
+        # The next one finds it on main, whose run of it hasn't ended.
+        self.pr()
+        self.git(self.repo, "switch", "-q", "main")
+        self.commit("fix: mend the rehearsal\n\nRepairs #9099")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "feature")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("on main says it repairs that, and awaits a run", self.output)
+
+    def test_a_dry_run_says_which_suites_an_agents_session_does_not_run_whole(self):
+        self.tree_checks()
+        daily = land.rust_ci.NamedScriptRequests.WORKFLOW
+        self.assertIn(f"format('{land.rust_ci.NamedScriptRequests.TITLE}{{0}}', inputs.suites)", (land.ROOT / daily).read_text())
+        self.selects("doctor", "update rehearsal", persons=["update rehearsal"])
+        # Before the workflow took names, it had a job called `suites`.
+        for workflow in (None, "on:\n  workflow_dispatch:\njobs:\n  suites:\n    name: Every suite\n"):
+            if workflow:
+                self.push_feature(**{daily.replace("/", "__"): workflow})
+            self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+            self.assertIn("GitHub can run them on the branch once main is merged into it", self.output)
+        self.push_feature(**{daily.replace("/", "__"): (land.ROOT / daily).read_text()})
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        asks = "\n  gh workflow run script-contracts-daily.yml -R o/r --ref feature -f suites='update rehearsal'\n"
+        title = "Script suites: update rehearsal"
+        ran = functools.partial(self.script_run, 5, head, event="workflow_dispatch", title=title)
+        for runs, said in (([], asks), ([ran("cancelled")], asks), ([ran("success") | {"display_title": "Script suites: doctor"}], asks),
+                           ([ran(None)], f"GitHub is running them at {head[:12]}: https://runs/5"),
+                           ([ran("success")], "with the tests an agent's session skips, and they pass: https://runs/5"),
+                           ([ran("success") | {"display_title": "Daily script contracts"}], "and they pass"),
+                           ([ran("failure", "FAIL: test_launch (x)\nupdate rehearsal: FAIL (exit 1)")],
+                            f"on GitHub they fail at {head[:12]}, https://runs/5:\n  update rehearsal: FAIL (exit 1)\n    FAIL: test_launch"),
+                           ("refused", "GitHub could not be asked about them")):
+            with self.subTest(said=said):
+                (self.root / "script-runs.json").write_text(json.dumps(runs))
+                self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+                self.assertIn(said, self.output)
+                self.assertEqual(asks in self.output, said is asks)
+        self.assertEqual(self.gh_calls("workflow run"), [])
+
     # ---- Main's test sentinel ------------------------------------------------
 
     def sentinel(self, state="open", red=("host",), sha="c" * 40, **report):
@@ -1604,7 +1746,8 @@ unittest.main()
     def test_a_change_to_no_lane_asks_nothing_of_githubs_runs(self):
         self.cargo_feature("docs/guide.md", "scripts/unused.py")
         self.assertEqual(self.run_land(), 0, self.output)
-        self.assertEqual(self.gh_calls("/actions/"), [])
+        # Only how main's own script suites did.
+        self.assertEqual([call for call in self.gh_calls("/actions/") if "/script-contracts.yml/" not in call[-1]], [])
 
     def test_a_run_counts_for_as_long_as_the_change_to_its_lane_stays_the_same(self):
         tested = self.large_feature()

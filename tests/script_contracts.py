@@ -206,13 +206,13 @@ class RepositoryManifest(unittest.TestCase):
     def test_the_workflow_tests_the_revision_it_was_defined_in(self):
         text = (ROOT / contracts.WORKFLOW).read_text()
         self.assertFalse(re.search(r"^\s*ref:", text, re.MULTILINE), "every job must check out the event's own revision")
-        self.assertIn("on:\n  push:\n    branches:\n      - main\n  workflow_call:\n\n", text, "only main runs it")
+        self.assertIn("on:\n  push:\n    branches:\n      - main\n  workflow_call:\n    inputs:\n      suites:\n", text, "only main runs it")
 
     def test_the_workflow_runs_every_planned_job(self):
         first, more = self.workflow()
         self.assertIn("    name: Script contracts 1\n", first[0])
         self.assertIn("    outputs:\n      more: ${{ steps.plan.outputs.more }}\n", first[0])
-        self.assertIn('scripts/script-contracts plan --outputs ${SINCE:+"$SINCE"} >> "$GITHUB_OUTPUT"\n', first[1]["Plan the suites"])
+        self.assertIn('scripts/script-contracts plan --outputs ${SINCE:+"$SINCE"} ${SUITES:+--suites "$SUITES"} >> "$GITHUB_OUTPUT"\n', first[1]["Plan the suites"])
         self.assertIn("    name: Script contracts ${{ matrix.job }}\n    needs: contracts\n", more[0])
         self.assertIn("        include: ${{ fromJSON(needs.contracts.outputs.more) }}\n", more[0])
         for (_, steps), units in ((first, "steps.plan.outputs.units"), (more, "matrix.units")):
@@ -228,8 +228,19 @@ class RepositoryManifest(unittest.TestCase):
         self.assertIn("GH_TOKEN: ${{ github.token }}\n", first["Plan the suites"])
         daily = (ROOT / ".github/workflows/script-contracts-daily.yml").read_text()
         self.assertIn(f"    uses: ./{contracts.WORKFLOW}\n", daily)
+        # A branch's run can name suites. One on main can't, as its pass would read as main's daily one.
+        self.assertIn("          SUITES: ${{ inputs.suites }}\n", first["Plan the suites"])
+        self.assertIn("    if: github.ref != 'refs/heads/main' || !inputs.suites\n", daily)
+        self.assertIn("    with:\n      suites: ${{ inputs.suites || '' }}\n", daily)
         for text in ((ROOT / contracts.WORKFLOW).read_text(), daily):
             self.assertRegex(text, r"(?m)^permissions:\n  contents: read\n(?:  #.*\n)?  actions: read\n$")
+
+    def test_no_workflow_has_a_colon_that_ends_its_value_early(self):
+        # GitHub refuses the whole file for one, and says so only in a run of it.
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for line in re.findall(r"^ *(?:- )?(?:run-name|name|if|description|group): .*$", path.read_text(), re.MULTILINE):
+                value = line.partition(": ")[2]
+                self.assertFalse(": " in value and value[0] not in "\"'|>", f"{path.name}: quote {line.strip()}")
 
     def conditions(self, steps):
         found = {name: re.search(r"^        if: (.*)$", step, re.MULTILINE) for name, step in steps.items()}
@@ -1368,6 +1379,51 @@ def run(): return WORKERS
         durations = contracts.recorded_durations()
         self.assertEqual(named["seconds"], round(sum(contracts.total_seconds(suite, durations) for job in contracts.JOBS
                                                      for suite in job.suites if suite.name in named["suites"])))
+
+    def test_the_plan_names_the_suites_with_tests_that_no_agents_session_can_run(self):
+        repository = self.repository("persons")
+        self.change(repository, "root", {"tests/one.py": "", "tests/two.py": "", "scripts/a": ""})
+        self.git(repository, "checkout", "-q", "-b", "topic")
+        self.change(repository, "skip", {
+            "tests/one.py": f"self.assertIn('{contracts.PERSONS_SHELL}', refusal)\n",
+            "tests/two.py": f"self.skipTest('needs a {contracts.PERSONS_SHELL}')\n"})
+        self.git(repository, "checkout", "-q", "main")
+        suites = [Suite("one", "tests/one.py"), Suite("two", "tests/two.py")]
+        self.assertEqual(contracts.persons_suites(repository, suites, "topic"), ["two"])
+        self.assertEqual(contracts.persons_suites(repository, suites, "main"), [])
+        self.assertEqual(contracts.persons_suites(repository, [], "topic"), [])
+        result = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "plan", "--suites", "update rehearsal,doctor", "--outputs"],
+                                capture_output=True, text=True, check=True)
+        units = json.loads(result.stdout.splitlines()[0].removeprefix("units="))
+        self.assertEqual({name for name, _ in units}, {"update rehearsal", "doctor"})
+        with self.assertRaisesRegex(contracts.ContractError, "No suite is named 'nobody'"):
+            contracts.named(["doctor", "nobody"])
+
+    def test_a_skip_for_an_agents_authority_has_to_say_so(self):
+        marked = f'@unittest.skipIf(any(n in os.environ for n in AUTHORITY), "needs a {contracts.PERSONS_SHELL}")\ndef test(): pass\n'
+        for text, lines in ((marked, []), (marked.replace(contracts.PERSONS_SHELL, "terminal"), [1]),
+                            ('\nself.skipTest("no CAGENTS_AGENT_AUTHORITY here")\n', [2]),
+                            ('AUTHORITY = 1\nself.skipTest("no compiler")\n', []),
+                            ('raise unittest.SkipTest("CAGENTS_AGENT_AUTHORITY")\n', [1])):
+            with self.subTest(text=text):
+                self.assertEqual(contracts.unmarked_skips(text), lines)
+
+    def test_tests_kept_out_of_an_agents_session_do_not_look_passed(self):
+        repository = self.repository("kept-out")
+        skip = "    @unittest.skip({!r})\n    def test_{}(self): pass\n"
+        self.change(repository, "root", {
+            "tests/some.py": "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n"
+                             + skip.format(f"in a {contracts.PERSONS_SHELL}", "b") + skip.format("no compiler", "c") + "unittest.main()\n",
+            "tests/all.py": "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n" + skip.format("no compiler", "c")
+                            + "unittest.main()\n"})
+        jobs = (Job("group", (Suite("some", "tests/some.py"), Suite("all", "tests/all.py"))),)
+        for call in (lambda: contracts.run(repository, "group", jobs=jobs, verbose=False),
+                     lambda: contracts.run_all(repository, jobs, (), verbose=False)):
+            printed, errors = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(errors):
+                self.assertEqual(call(), 0)
+            self.assertRegex(printed.getvalue(), r"some \.\.\. NOT ALL RUN \(3 tests, 2 skipped, .*\)\nall \.\.\. ok \(2 tests, 1 skipped, ")
+            self.assertEqual(errors.getvalue().count("Not run, so not passed: 1 of some. "), 1)
 
     def test_a_branchs_run_has_the_suites_it_affects_and_the_source_checks_that_load_its_change(self):
         repository = self.repository("branch")

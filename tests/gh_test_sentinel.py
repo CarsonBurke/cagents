@@ -181,6 +181,17 @@ class ReadTests(unittest.TestCase):
         self.assertEqual((report["github"]["issue"], report["github"]["snapshot"]["red_lanes"]), (9098, ["host"]))
         self.assertEqual((report["github_compile"]["issue"], report["github_compile"]["snapshot"]["red_lanes"]), (9099, ["ui"]))
 
+    def test_reads_only_the_script_suites_issue_when_asked_for_it(self):
+        self.answers = {
+            "github-scripts-sentinel-search-v1": {"body": {"items": [
+                {"number": 9099, "title": "Main GitHub sentinel: Script contracts failed", "author_association": "OWNER"}]}},
+            "github-scripts-sentinel-v1": {"body": {"number": 9099, "title": reader.SCRIPTS_TITLE, "state": "open",
+                                                    "body": f"GitHub's run of main failed at `{'a' * 40}`.\n\nLikely: {'b' * 12} x"}}}
+        with patch("builtins.print") as printed:
+            self.assertEqual(reader.main(["-R", "o/r", "--script-contracts"]), 0)
+        report = json.loads(printed.call_args.args[0])
+        self.assertEqual((report["issue"], report["snapshot"]["sha"], report["snapshot"]["likely"]), (9099, "a" * 40, ["b" * 12]))
+
 
 if __name__ == "__main__":
     unittest.main()
