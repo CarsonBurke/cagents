@@ -3922,6 +3922,19 @@ else:sys.exit(2)
                                          timeout=HANG_GUARD)
                 self.assertEqual(refused.returncode, 7, refused.stderr)
 
+    def test_a_proxy_and_its_certificates_last_until_another_feed_is_named(self):
+        self.assertEqual(self.call("init").returncode, 0)
+        feed, _ = self.feed()
+        web = self.root / "web"
+        self.assertEqual(self.call("feed", str(feed), "http://127.0.0.1:9").returncode, 2)
+        self.assertFalse(web.exists())
+        for *other, name in ((str(feed), "a directory alone"), ("--github", "GitHub itself")):
+            with self.subTest(then=name):
+                self.assertEqual(self.call("feed", str(feed), "http://127.0.0.1:9", "/certificates.pem").returncode, 0)
+                self.assertEqual(web.read_text(), "http://127.0.0.1:9\n/certificates.pem\n")
+                self.assertEqual(self.call("feed", *other).returncode, 0)
+                self.assertFalse(web.exists())
+
     def test_in_app_update_runs_the_installed_builds_upgrade_to_the_feeds_release(self):
         self.assertEqual(self.call("init").returncode, 0)
         prefix = self.root / "home/.local/share/cagents-install"
