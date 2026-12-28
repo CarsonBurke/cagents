@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Squash-merge a reviewed pull request.
 
+  scripts/land-pr PR --dry-run    # says everything that would stop the landing, before asking for a review
   scripts/land-pr PR [-R OWNER/REPO] [--expect-head SHA | --update] [--dry-run] [--allow-restore]
                   [--allow-red-main] [--allow-same-name] [--during-hold NAME] [--own-version]
 
@@ -93,6 +94,24 @@ import landing_checks
 import rust_items
 import script_loader
 import script_reads
+
+
+class Refusals(list):
+    """Why a PR can't land yet, gathered so that its author hears it all at once."""
+
+    @contextlib.contextmanager
+    def gather(self):
+        try:
+            yield
+        except Stop as stop:
+            if stop.status != REFUSED:
+                raise
+            if str(stop) not in self:
+                self.append(str(stop))
+
+    def stop(self):
+        if self:
+            raise Stop(REFUSED, "\n\n".join(self))
 
 
 def script_module(name, file):
@@ -310,15 +329,18 @@ def read_pr(repository, number):
         raise Stop(REFUSED, f"#{number} is already merged")
     if pr.get("state") != "open":
         raise Stop(REFUSED, f"#{number} is {pr.get('state')}")
-    if pr.get("draft"):
-        raise Stop(REFUSED, f"#{number} is a draft. Unless you made it one, read its newest "
-                   "comments before marking it ready: they can say what it waits for")
     head_repo = (pr["head"].get("repo") or {}).get("full_name", "")
     if head_repo.lower() != pr["base"]["repo"]["full_name"].lower():
         raise Stop(REFUSED, f"#{number} comes from another repository ({head_repo or 'deleted'})")
     if pr["base"]["ref"] != BASE:
         raise Stop(REFUSED, f"#{number} targets {pr['base']['ref']}, not {BASE}")
     return pr
+
+
+def check_draft(pr):
+    if pr.get("draft"):
+        raise Stop(REFUSED, f"#{pr['number']} is a draft. Unless you made it one, read its newest "
+                   "comments before marking it ready: they can say what it waits for")
 
 
 def fetch(root, branch, head):
@@ -1394,25 +1416,22 @@ def check_merged_tree(root, number, target, allow_same_name=False):
     tree, _ = merged_tree(root, target, base)
     if tree is None:
         return "conflict"
-    problems = older_clients.problems_in_tree(root, tree)
-    if problems:
-        raise Stop(REFUSED, f"#{number} merged with the current {BASE} fails the older-client check: "
-                   f"{'; '.join(problems)}. Merge {BASE} in with --update, "
-                   "re-prove the older clients and push")
-    problem = contract_problem(root, tree, base)
-    if problem:
-        raise Stop(REFUSED, f"#{number} merged with the current {BASE} fails the protocol contract: {problem}")
-    problems = docs_problems(root, tree, base)
-    if problems:
-        raise Stop(REFUSED, f"#{number} merged with the current {BASE} breaks a link or section of the guides, "
-                   "which stops the website deploying: "
-                   f"{'; '.join(problems)}")
-    twice = [] if allow_same_name else defined_twice(root, tree, base)
-    if twice:
-        raise Stop(REFUSED, f"#{number} merged with the current {BASE} defines the same name twice, which doesn't "
-                   f"compile: {'; '.join(twice)}. Merge {BASE} into the branch and rename or reuse one. If they can't "
-                   "meet, as for two systems, pass --allow-same-name")
-    check_whole_tree(root, number, tree, base)
+    merged, refusals = f"#{number} merged with the current {BASE}", Refusals()
+    if problems := older_clients.problems_in_tree(root, tree):
+        refusals.append(f"{merged} fails the older-client check: {'; '.join(problems)}. Merge {BASE} in with --update, "
+                        "re-prove the older clients and push")
+    if problem := contract_problem(root, tree, base):
+        refusals.append(f"{merged} fails the protocol contract: {problem}")
+    if problems := docs_problems(root, tree, base):
+        refusals.append(f"{merged} breaks a link or section of the guides, which stops the website deploying: "
+                        f"{'; '.join(problems)}")
+    if twice := [] if allow_same_name else defined_twice(root, tree, base):
+        refusals.append(f"{merged} defines the same name twice, which doesn't compile: {'; '.join(twice)}. Merge {BASE} "
+                        "into the branch and rename or reuse one. If they can't meet, as for two systems, pass "
+                        "--allow-same-name")
+    with refusals.gather():
+        check_whole_tree(root, number, tree, base)
+    refusals.stop()
     return None
 
 
@@ -1562,6 +1581,7 @@ def merge_after_base_moved(root, repository, number, head, title, body, error, d
     pr = read_pr(repository, number)
     if pr["head"]["sha"] != head:
         raise Stop(HEAD_MOVED, f"#{number} moved to {pr['head']['sha'][:12]}; review it and run again")
+    check_draft(pr)
     if pr.get("mergeable_state") == "dirty":
         say(f"#{number} now conflicts with {BASE}")
         return None
@@ -1583,7 +1603,13 @@ def merge_after_base_moved(root, repository, number, head, title, body, error, d
 
 def land(root, repository, number, update=False, dry_run=False, allow_restore=False,
          expect_head=None, allow_red_main=False, during_hold=None, allow_same_name=False):
-    check_hold(root, during_hold)
+    # A landing stops before it pushes or merges anything. A dry run goes on to
+    # the end, so an author learns everything in the way before asking for a review.
+    refusals = Refusals()
+    with refusals.gather():
+        check_hold(root, during_hold)
+    if not dry_run:
+        refusals.stop()
     superseded = set()
     fixes = []
     with landing_lock(root, repository, number):
@@ -1593,34 +1619,53 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
             if expect_head is not None and head != expect_head:
                 raise Stop(HEAD_MOVED, f"#{number} is at {head[:12]}, expected reviewed head "
                            f"{expect_head[:12]}; review the current head before landing")
+            if dry_run and pr.get("draft"):
+                say(f"#{number} is a draft, which can't land until it is marked ready")
+            else:
+                check_draft(pr)
             main = fetch(root, branch, head)
-            check_local(root, branch, head)
-            # Before sync can push anything for a branch that would be refused.
+            with refusals.gather():
+                check_local(root, branch, head)
             if not allow_restore:
-                check_restorations(root, number, head, main)
+                with refusals.gather():
+                    check_restorations(root, number, head, main)
             if attempt == 0 and not allow_red_main:
-                fixes = check_test_sentinel(root, repository, number, pr.get("body"), head, main)
+                with refusals.gather():
+                    fixes = check_test_sentinel(root, repository, number, pr.get("body"), head, main)
             if attempt == 0:
                 closing = closing_issues(root, repository, pr, head, main)
                 kept = sentinel_issues(closing)
-                check_accounts(repository, number, pr.get("body") or "", {
-                    issue: read for issue, read in closing.items() if issue not in kept})
+                with refusals.gather():
+                    check_accounts(repository, number, pr.get("body") or "", {
+                        issue: read for issue, read in closing.items() if issue not in kept})
             dirty = pr.get("mergeable_state") == "dirty"
-            check_hold(root, during_hold)  # Before anything is pushed.
-            target = sync(root, branch, head, main, expect_head is None and (update or dirty), dry_run)
+            with refusals.gather():
+                check_hold(root, during_hold)
+            # Before sync can push anything for a branch that would be refused.
+            if not dry_run:
+                refusals.stop()
+            try:
+                target = sync(root, branch, head, main, expect_head is None and (update or dirty), dry_run)
+            except Stop as stop:
+                raise Stop(stop.status, "\n\n".join([str(stop), *refusals])) from None
             if dirty and expect_head is not None:
                 raise Stop(CONFLICT, f"GitHub reports #{number} at {head[:12]} conflicting with {BASE}, though Git "
                            "merges it cleanly; run without --expect-head to have it merged in")
-            title, body = squash_message(number, pr["title"], pr_commits(root, main, target))
-            # Main's history then says a fix landed, for landings before the retest.
-            body += "".join(f"\n\nRepairs #{issue}" for issue in fixes)
-            title, body = (landing_checks.reword_closing(text, repository, kept, code=False)
-                           for text in (title, body))
-            if not dry_run and target != head:
-                superseded.add(head)
-                settled(repository, number, target, superseded)
-            if check_merged_tree(root, number, target, allow_same_name) == "conflict":
-                continue
+            with refusals.gather():
+                title, body = squash_message(number, pr["title"], pr_commits(root, main, target))
+                # Main's history then says a fix landed, for landings before the retest.
+                body += "".join(f"\n\nRepairs #{issue}" for issue in fixes)
+                title, body = (landing_checks.reword_closing(text, repository, kept, code=False)
+                               for text in (title, body))
+            if not dry_run:
+                refusals.stop()
+                if target != head:
+                    superseded.add(head)
+                    settled(repository, number, target, superseded)
+            with refusals.gather():
+                if check_merged_tree(root, number, target, allow_same_name) == "conflict":
+                    continue
+            refusals.stop()
             if dry_run:
                 say(f"dry run: would merge {target[:12]} as:")
                 print(f"\n{title}\n\n{body}\n", flush=True)
@@ -1654,7 +1699,8 @@ def main(argv=None, root=ROOT):
                               help=f"merge {BASE} in even without a conflict")
     head_options.add_argument("--expect-head", metavar="SHA", type=str.lower,
                               help="land only this full reviewed commit SHA, without updating the branch")
-    parser.add_argument("--dry-run", action="store_true", help="check and report; push and merge nothing")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="report everything that would stop the landing; push and merge nothing")
     parser.add_argument("--allow-restore", action="store_true",
                         help="land even though it puts back content main replaced or deletes what main added")
     parser.add_argument("--allow-red-main", action="store_true",

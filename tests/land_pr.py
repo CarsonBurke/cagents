@@ -1098,6 +1098,43 @@ unittest.main()
                 self.assertIn(message, self.output)
         self.assertIsNone(self.merged())
 
+    def test_a_dry_run_reports_everything_in_the_way(self):
+        self.squash_onto_moved_main()
+        (self.repo / "feature.txt").write_text("edited\n")
+        self.hold("ui-build: only the repair lands")
+        found = ("only the repair lands", "uncommitted", "would undo work already on main", "defines the same name twice",
+                 "breaks a link")
+        with patch.object(land, "defined_twice", return_value=["a.rs: run"]), \
+                patch.object(land, "docs_problems", return_value=["docs/a.md: gone"]):
+            self.assertEqual(self.run_land("--dry-run"), land.REFUSED, self.output)
+            for message in found:
+                self.assertEqual(self.output.count(message), 1, self.output)
+            self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertNotIn("would undo", self.output)
+        self.assertIsNone(self.merged())
+
+    def test_a_dry_run_reports_a_conflict_with_the_rest(self):
+        self.advance_main("feature.txt", "main's own\n")
+        (self.repo / "feature.txt").write_text("edited\n")
+        self.assertEqual(self.run_land("--dry-run"), land.CONFLICT, self.output)
+        self.assertIn("uncommitted", self.output)
+
+    def test_a_refused_landing_pushes_nothing(self):
+        head = self.remote_head()
+        self.advance_main("unrelated.txt", "x\n")
+        self.hold("ui-build: only the repair lands")
+        self.assertEqual(self.run_land("--update"), land.REFUSED, self.output)
+        (self.repo / "feature.txt").write_text("edited\n")
+        self.assertEqual(self.run_land("--update", "--during-hold", "ui-build"), land.REFUSED, self.output)
+        self.assertEqual(self.remote_head(), head)
+
+    def test_a_draft_can_be_checked_but_not_landed(self):
+        self.pr(draft=True)
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("is a draft", self.output)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIsNone(self.merged())
+
     def test_refuses_dirty_or_unpushed_local_branch(self):
         (self.repo / "feature.txt").write_text("edited\n")
         self.assertEqual(self.run_land(), land.REFUSED)
