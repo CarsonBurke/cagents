@@ -87,6 +87,9 @@ Environment:
                        extras off until the host has been calm for 3 minutes
   CAGENTS_BUILD_PROC   Where meminfo, vmstat and pressure/memory are read,
                        for tests (default /proc)
+  CAGENTS_BUILD_PASS_SECONDS
+                       How long a build at the head of the line leaves a lone
+                       free share to those behind it, for tests (default 300)
   CAGENTS_BUILD_SETTLE_SECONDS
                        How long memory must stay calm before extras resume,
                        for tests (default 180)
@@ -164,6 +167,12 @@ PEAK_MAX_AGE = 24 * 60 * 60
 # highest value becomes its peak. Compiler and linker memory rises over
 # seconds, and the estimate's 25% margin covers what falls between samples.
 PEAK_SAMPLE_SECONDS = 0.25
+# A build that needs two shares leaves a lone free one alone for its first
+# PASS_SECONDS at the head of the line, and a build behind it that needs only
+# one may start on it. One that stays free from one look to the next, LOOK
+# seconds later, is one the head can't use: the head looks twice as often.
+PASS_SECONDS = 300
+LOOK = 0.5
 # Builds go in systemd's background.slice, whose CPUWeight of 30 is below the
 # 100 of app.slice, where agent sessions, the desktop's applications and tests
 # run.
@@ -525,6 +534,32 @@ def flock_until(file, deadline):
         signal.signal(signal.SIGALRM, previous)
 
 
+def in_line(queue):
+    """An event set once the open file `queue` is locked. A thread of its own
+    blocks for it, so that this one can look about without losing its place in
+    the kernel's queue of waiters. Closing `queue` gives the place up: the
+    thread's descriptor is the last one then, and closes as it gets the lock."""
+    reached = threading.Event()
+    place = os.fdopen(os.dup(queue.fileno()))
+
+    def line_up():
+        with place:
+            fcntl.flock(place, fcntl.LOCK_EX)
+            reached.set()
+    # A signal would send a blocked flock to the back of the line.
+    masked = signal.pthread_sigmask(signal.SIG_BLOCK, {*SIGNALS, signal.SIGALRM, signal.SIGCHLD})
+    try:
+        threading.Thread(target=line_up, daemon=True).start()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, masked)
+    return reached
+
+
+def pass_seconds():
+    configured = os.environ.get("CAGENTS_BUILD_PASS_SECONDS", "")
+    return float(configured) if configured.isdecimal() else PASS_SECONDS
+
+
 def lock_path():
     return os.environ.get("CAGENTS_BUILD_LOCK") or "/var/tmp/cagents-cargo.lock"
 
@@ -601,8 +636,10 @@ def log_extra_admission(entry):
 @contextlib.contextmanager
 def shares(needed, deadline, queue_up=True, peak=None, observation=None):
     """Holds `needed` of the host's shares until the block ends. Waiters line
-    up on a queue lock, and the one at its head takes shares as they free, so
-    a build needing two is not passed over by builds needing one. A command
+    up on a queue lock, and the one at its head takes shares as they free. While
+    only one is free and the head needs more, a build behind it that needs one
+    may take it, until the head has waited PASS_SECONDS there: then it keeps
+    what it gets, so builds needing one can't hold it off for good. A command
     run under `flock /var/tmp/cagents-cargo.lock` holds the first. Once the
     host's shares are taken, it may take extra ones while memory allows.
     Unless it may `queue_up`, this takes them only if they are free at once,
@@ -620,7 +657,7 @@ def shares(needed, deadline, queue_up=True, peak=None, observation=None):
     reservation = Reservation(Path(f"{lock}.admissions"), peak)
     held = []
     with open_lock(f"{lock}.queue") as queue:
-        announced = False
+        announced = behind = False
         blockers = set()
         def wait(take):
             nonlocal announced
@@ -644,7 +681,7 @@ def shares(needed, deadline, queue_up=True, peak=None, observation=None):
             say(f"waiting for {needed} of the {total} build memory shares on "
                 f"{os.uname().nodename}; the others are in use")
             announced = True
-            flock_until(queue, deadline)
+            behind = True
         # Shares whose lock file this caller can neither open nor create,
         # as in a sandbox, which it passes over: no build holds them.
         missing = set()
@@ -673,6 +710,23 @@ def shares(needed, deadline, queue_up=True, peak=None, observation=None):
                     continue
                 taken.append((path, share))
             return taken
+        def pass_the_head():
+            """Wait in line, or start on a lone share the head has no use for."""
+            reached, lone = in_line(queue), None
+            while not reached.is_set():
+                left = LOOK if deadline is None else min(LOOK, (deadline - time.monotonic_ns()) / 1e9)
+                if left <= 0:
+                    raise Expired
+                if reached.wait(left):
+                    return
+                taken = free(paths[:total])
+                last, lone = lone, taken[0][0] if len(taken) == 1 else None
+                if lone is not None and lone == last:
+                    held.extend(taken)
+                    return
+                for _, share in taken:
+                    share.close()
+
         def take():
             nonlocal blockers
             blockers = set()
@@ -708,8 +762,16 @@ def shares(needed, deadline, queue_up=True, peak=None, observation=None):
                 # Ordinary shares have their own budget. A read-only caller
                 # can still use them when it cannot write a reservation.
                 reservation.register()
+            if len(held) == 1 < needed and time.monotonic() < keep_from:
+                held.pop()[1].close()
             return len(held) == needed
         try:
+            if behind:
+                if needed == 1 < total:
+                    pass_the_head()
+                else:
+                    flock_until(queue, deadline)
+            keep_from = time.monotonic() + pass_seconds()
             if queue_up:
                 wait(take)
             elif not take():
