@@ -232,6 +232,13 @@ fn the_format_stays_as_it_is() {
     let shared = Shared::new(&definition, Some(web()));
     assert_eq!(serde_json::to_value(&shared).unwrap(), file);
     assert_eq!(serde_json::from_value::<Shared>(file).unwrap(), shared);
+
+    let providers = Provider::ALL.map(|provider| {
+        definition.agent.provider = provider;
+        let file = serde_json::to_value(Shared::new(&definition, None)).unwrap();
+        file["provider"].as_str().unwrap().to_owned()
+    });
+    assert_eq!(providers, ["omp", "claude", "codex", "agy", "muse"]);
 }
 
 #[test]

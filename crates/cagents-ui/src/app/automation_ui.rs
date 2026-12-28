@@ -744,7 +744,9 @@ impl Cagents {
 
     /// The projects a new automation can run in. Automations run on the
     /// primary; another device's checkouts aren't there.
-    fn automation_projects(&self) -> impl Iterator<Item = &crate::sidebar::SidebarProject> {
+    pub(super) fn automation_projects(
+        &self,
+    ) -> impl Iterator<Item = &crate::sidebar::SidebarProject> {
         self.sidebar_model
             .projects
             .iter()

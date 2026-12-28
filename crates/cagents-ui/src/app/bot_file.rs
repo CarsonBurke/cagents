@@ -76,7 +76,12 @@ async fn away<T: Send + 'static>(
 }
 
 fn json_files() -> FileFilter {
-    FileFilter::new("Exported bots").extension("json")
+    let files = FileFilter::new("Exported bots");
+    #[cfg(target_os = "macos")]
+    let files = files.extension("json");
+    #[cfg(not(target_os = "macos"))]
+    let files = files.glob("*.json");
+    files
 }
 
 /// What to call the file of the bot named `name`, which may hold anything.
@@ -517,7 +522,8 @@ mod tests {
     #[test]
     fn a_command_that_cant_be_looked_up_stops_the_import() {
         let file = r#"{"format":"cagents-automations","version":1,"automations":[{
-            "name":"Review","triggers":[{"external":{}}],"instructions":"Look.",
+            "name":"Review","triggers":[{"schedule":{
+            "pattern":{"hourly":{"minute":5}},"timezone":"UTC"}}],"instructions":"Look.",
             "provider":"claude","command":{"name":"Look into"}}]}"#;
         let shared = share::read(file.as_bytes()).unwrap().remove(0);
         let none = commands::RunError::CommandUnavailable {
