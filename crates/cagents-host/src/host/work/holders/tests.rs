@@ -402,6 +402,8 @@ pub(in crate::host::work) fn git(directory: &Path, arguments: &[&str]) {
         .args(["-c", "user.name=Test"])
         .args(["-c", "user.email=test@example.invalid"])
         .args(["-c", "commit.gpgsign=false"])
+        // Which a commit starts, and which prunes and locks here on its own.
+        .args(["-c", "maintenance.auto=false"])
         .args(arguments)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")

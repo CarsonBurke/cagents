@@ -1191,6 +1191,77 @@ fn a_chat_reopens_when_it_gains_its_identity_meanwhile() {
     }
 }
 
+fn stored_owner(database: &rusqlite::Connection, actor: uuid::Uuid) -> Option<String> {
+    use rusqlite::OptionalExtension;
+    database
+        .query_row(
+            "SELECT ownership FROM native_actor_ownerships WHERE actor=?1",
+            [actor.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap()
+}
+
+/// Gives the chat of `actor` another process, account or conversation, or takes
+/// its owner away.
+fn change_owner(database: &rusqlite::Connection, actor: uuid::Uuid, change: &str) {
+    if change == "missing" {
+        database
+            .execute(
+                "DELETE FROM native_actor_ownerships WHERE actor=?1",
+                [actor.to_string()],
+            )
+            .unwrap();
+        return;
+    }
+    let stored = stored_owner(database, actor).unwrap();
+    let mut ownership: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    let changed = match change {
+        "process" => &mut ownership["owner"]["holder"]["start"],
+        "account" => &mut ownership["scope"]["Ok"]["inode"],
+        _ => &mut ownership["source"]["launch"]["session_id"],
+    };
+    *changed = match changed.as_u64() {
+        Some(number) => (number + 1).into(),
+        None => uuid::Uuid::new_v4().to_string().into(),
+    };
+    assert_eq!(
+        database
+            .execute(
+                "UPDATE native_actor_ownerships SET ownership=?1 WHERE actor=?2",
+                rusqlite::params![ownership.to_string(), actor.to_string()],
+            )
+            .unwrap(),
+        1
+    );
+}
+
+/// The chat it takes over can have gone to another owner by then, who keeps it.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_chat_that_changes_its_owner_meanwhile_does_not_reopen() {
+    for change in ["process", "account", "missing"] {
+        let fixture = ScriptedActors::new(1);
+        let actor = &fixture.actors[0];
+        let instance = actor.identity.instance;
+        owner_check_fence::arm(0, {
+            let database = fixture.fault();
+            move || change_owner(&database, instance, change)
+        });
+        let database = fixture.fault();
+        let before = stored_owner(&database, instance);
+        let reopened = publish_reopened_authority(&actor.handle, &actor.source, &fixture.registry);
+        assert!(!owner_check_fence::disarm(), "{change}");
+        let error = reopened.unwrap_err();
+        assert!(error.contains("ownership changed"), "{change}: {error}");
+        // What replaced it stays as it was.
+        let after = stored_owner(&database, instance);
+        assert_ne!(after, before, "{change}");
+        assert_eq!(after.is_none(), change == "missing", "{change}");
+    }
+}
+
 /// The same moment gives no other process, account or conversation a pass,
 /// even one that arrives together with the confirmed conversation.
 #[test]
@@ -1205,39 +1276,7 @@ fn an_answer_is_refused_when_its_owner_changes_right_before_an_owner_check() {
             let answered = answer_with(&fixture, skipped, move |host, target, script| {
                 let conversation = uuid::Uuid::new_v4().to_string();
                 confirm_and_publish(host, &registry, target, script, &conversation);
-                let id = target.identity.instance.to_string();
-                if change == "missing" {
-                    database
-                        .execute("DELETE FROM native_actor_ownerships WHERE actor=?1", [&id])
-                        .unwrap();
-                    return;
-                }
-                let stored: String = database
-                    .query_row(
-                        "SELECT ownership FROM native_actor_ownerships WHERE actor=?1",
-                        [&id],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                let mut ownership: serde_json::Value = serde_json::from_str(&stored).unwrap();
-                let changed = match change {
-                    "process" => &mut ownership["owner"]["holder"]["start"],
-                    "account" => &mut ownership["scope"]["Ok"]["inode"],
-                    _ => &mut ownership["source"]["launch"]["session_id"],
-                };
-                *changed = match changed.as_u64() {
-                    Some(number) => (number + 1).into(),
-                    None => uuid::Uuid::new_v4().to_string().into(),
-                };
-                assert_eq!(
-                    database
-                        .execute(
-                            "UPDATE native_actor_ownerships SET ownership=?1 WHERE actor=?2",
-                            rusqlite::params![ownership.to_string(), id],
-                        )
-                        .unwrap(),
-                    1
-                );
+                change_owner(&database, target.identity.instance, change);
             });
             let error = answered.expect("the check was reached").unwrap_err();
             let expected = if change == "missing" {
