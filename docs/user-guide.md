@@ -1762,6 +1762,9 @@ page says why. If another folder is now where it works, the form says so before 
 saves a change to what it runs. If one that is on follows a saved command whose text
 couldn't be read, the form says that saving will pause it.
 
+**Model** lists what the agent offers on its account, as a chat does. To use one that
+isn't listed, choose **Another model…** and type its ID.
+
 A paused automation's page shows what it will do and with which settings, and
 **Enable** or **Run now** there starts it at once. **Duplicate** and **Remove…** are in
 the **⋯** menu beside them. **Duplicate** opens the new bot form filled in from this

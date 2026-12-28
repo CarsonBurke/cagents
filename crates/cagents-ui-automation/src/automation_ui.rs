@@ -177,7 +177,7 @@ pub struct AccountChoice {
     pub id: AccountId,
 }
 
-pub use crate::launch_form::{ModelChoice, Models};
+pub use crate::launch_form::{ModelChoice, ModelSource, Models};
 use crate::launch_form::{ModelSelection, PROVIDERS as AUTOMATION_PROVIDERS};
 
 #[derive(Debug, Clone, Copy)]
@@ -772,6 +772,8 @@ pub struct Draft {
     folder_doubt: Option<StartProblem>,
     /// What the saved command its runs follow says, once read.
     command_read: Option<CommandRead>,
+    /// Whose models were last asked for; see [`State::models_to_read`].
+    models_asked: Option<ModelSource>,
     /// What was sent to be saved since then, whose replies may have been lost.
     sent: Vec<Definition>,
     /// Why its last save was refused, while the automation is read again.
@@ -878,6 +880,7 @@ impl Draft {
             folder_look: None,
             folder_doubt: None,
             command_read: None,
+            models_asked: None,
             sent: Vec::new(),
             refusal: None,
             replaces: false,
@@ -1685,7 +1688,12 @@ impl Draft {
     /// The models its runs can choose from: those of the account it names, or
     /// of its target's own under Auto.
     fn models<'a>(&self, models: &'a Models) -> &'a [crate::chat::Model] {
-        let account = match self.account {
+        models.of(provider(self.provider), self.models_account())
+    }
+
+    /// The account whose models those are, where that is known.
+    fn models_account(&self) -> Option<&AccountId> {
+        match self.account {
             DraftAccount::Listed(index) => self.accounts.get(index).map(|account| &account.id),
             DraftAccount::Auto => self.default_account(),
             DraftAccount::Gone => None,
@@ -1772,11 +1780,6 @@ impl Draft {
             interval_seconds,
             timeout_seconds,
         })
-    }
-
-    #[cfg(test)]
-    fn custom(&self, models: &Models) -> bool {
-        self.launch.is_custom(self.models(models))
     }
 
     #[cfg(test)]
@@ -3030,6 +3033,24 @@ impl State {
             },
             request,
         )
+    }
+
+    /// What can be chosen in the open form, as it is known now.
+    pub fn set_models(&mut self, models: Models) {
+        self.models = models;
+    }
+
+    /// Whose models the open form offers, if they weren't asked for since it
+    /// opened or changed to them. No account means the one its provider's
+    /// work would start on.
+    pub fn models_to_read(&mut self) -> Option<ModelSource> {
+        let draft = self.draft.as_mut()?;
+        let source = (provider(draft.provider), draft.models_account().cloned());
+        if draft.models_asked.as_ref() == Some(&source) {
+            return None;
+        }
+        draft.models_asked = Some(source.clone());
+        Some(source)
     }
 
     /// The saved command whose text the open form is to show and hasn't
@@ -6585,6 +6606,11 @@ impl State {
     /// What a draft opened now could run in.
     pub fn targets_for_test(&self) -> &[TargetChoice] {
         &self.targets
+    }
+
+    /// What an open draft can choose its model from.
+    pub fn models_for_test(&self) -> &Models {
+        &self.models
     }
 
     /// The sequence of the request the daemon has yet to answer.

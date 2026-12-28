@@ -3720,7 +3720,7 @@ fn the_models_offered_are_the_accounts_own() {
     let offered = |state: &State| {
         let draft = state.draft.as_ref().unwrap();
         let models = draft.models(&state.models);
-        (models.len(), draft.custom(&state.models))
+        (models.len(), draft.launch.listed(models).is_none())
     };
     assert_eq!(offered(&state), (3, false), "its own list isn't known");
 
@@ -4199,7 +4199,7 @@ fn efforts_follow_the_models_the_composer_lists() {
     assert_eq!(saved_effort(&state), Ok(Some("high".into())));
     // Its field stays while the ID is cleared for another.
     state.update(Action::Field(Field::Model, String::new()));
-    assert!(state.draft.as_ref().unwrap().custom(&state.models));
+    assert!(state.draft.as_ref().unwrap().launch.custom);
     // Model IDs and efforts belong to the provider they were chosen for.
     state.update(Action::Agent(
         provider_index(Provider::Claude).unwrap(),
@@ -4219,8 +4219,102 @@ fn an_effort_the_listed_model_does_not_offer_is_refused_by_name() {
     assert!(error.contains("SOL does not offer the low"), "{error}");
     // A model the provider has not listed cannot be checked here.
     let (state, _) = editing(Some("unlisted"), Some("low"));
-    assert!(state.draft.as_ref().unwrap().custom(&state.models));
     assert_eq!(saved_effort(&state), Ok(Some("low".into())));
+}
+
+/// What the Model select offers and has, and whether a field for another
+/// shows.
+fn model_row(state: &State) -> (Vec<String>, String, bool) {
+    let draft = state.draft.as_ref().unwrap();
+    let (labels, choices, selected) = draft
+        .launch
+        .model_options(draft.models(&state.models), |id| {
+            state.models.label(provider(draft.provider), id)
+        });
+    assert_eq!(labels.len(), choices.len());
+    let chosen = labels[selected].clone();
+    let typed = Outline::of(state, 900.0, 2400.0).says("Model ID");
+    (labels, chosen, typed)
+}
+
+/// Without a list, the model and effort it has are still chosen in a select,
+/// and stay as they are when the list arrives.
+#[test]
+fn the_model_is_a_select_before_its_list_is_known() {
+    let (mut state, existing) = editing(Some("luna"), Some("high"));
+    state.set_models(Models::default());
+    let (offered, chosen, typed) = model_row(&state);
+    assert_eq!(offered, ["Default", "luna", "Another model…"]);
+    assert_eq!((chosen.as_str(), typed), ("luna", false));
+    let effort = Outline::of(&state, 900.0, 2400.0);
+    assert!(effort.says("Reasoning effort"));
+    // Choosing the one it has again loses nothing.
+    state.update(Action::Model(ModelChoice::Listed("luna".into())));
+    assert_eq!(saved_effort(&state), Ok(Some("high".into())));
+
+    state.set_models(models());
+    let (offered, chosen, typed) = model_row(&state);
+    assert_eq!(
+        offered,
+        ["Default", "LUNA", "SOL", "PLAIN", "Another model…"]
+    );
+    assert_eq!((chosen.as_str(), typed), ("LUNA", false));
+    let draft = state.draft.as_ref().unwrap();
+    let kept = draft.definition(&state.models, &[]).unwrap();
+    assert!(kept.saved_as(&existing.definition));
+
+    state.update(Action::Model(ModelChoice::Custom));
+    let (_, chosen, typed) = model_row(&state);
+    assert_eq!((chosen.as_str(), typed), ("Another model…", true));
+
+    // One on the default has only that and a typed one until then.
+    let (mut state, _) = editing(None, None);
+    state.set_models(Models::default());
+    let (offered, chosen, typed) = model_row(&state);
+    assert_eq!(offered, ["Default", "Another model…"]);
+    assert_eq!((chosen.as_str(), typed), ("Default", false));
+}
+
+/// One its account doesn't list goes by the name another list has for it,
+/// and is typed only once that is asked for.
+#[test]
+fn a_model_that_is_not_listed_stays_chosen_by_name() {
+    let (mut state, _) = editing(Some("gpt-old"), Some("high"));
+    let (_, chosen, typed) = model_row(&state);
+    assert_eq!((chosen.as_str(), typed), ("gpt-old", false));
+    let mut known = models();
+    known.accounts.insert(
+        "codex/6f0a5e54-6b0c-4a5c-9a7e-0f8f2f1f7a11"
+            .parse()
+            .unwrap(),
+        vec![Model {
+            id: "gpt-old".into(),
+            label: "GPT Old".into(),
+            reasoning: Vec::new(),
+        }],
+    );
+    state.set_models(known);
+    assert_eq!(model_row(&state).1, "GPT Old");
+    assert_eq!(saved_effort(&state), Ok(Some("high".into())));
+}
+
+/// A form asks for its models once as it opens, and again for each other
+/// agent or account chosen in it.
+#[test]
+fn a_form_asks_for_the_models_it_offers() {
+    let (mut state, existing) = editing(None, None);
+    let account = existing.definition.agent.account.clone();
+    assert_eq!(state.models_to_read(), Some((Provider::Codex, account)));
+    assert_eq!(state.models_to_read(), None);
+    state.update(Action::Agent(
+        provider_index(Provider::Claude).unwrap(),
+        DraftAccount::Auto,
+    ));
+    assert_eq!(state.models_to_read(), Some((Provider::Claude, None)));
+    state.draft = None;
+    assert_eq!(state.models_to_read(), None);
+    state.update(Action::Edit);
+    assert!(state.models_to_read().is_some(), "opened again");
 }
 
 fn account(label: &str, provider: Provider) -> AccountChoice {

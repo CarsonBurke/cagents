@@ -659,17 +659,29 @@ impl Draft {
         models: &'a Models,
         turned_off: &BTreeSet<Provider>,
     ) -> Vec<Setting<'a, Action>> {
-        let models = self.models(models);
         let provider = provider(self.provider);
-        let mut rows = vec![self.account_row(turned_off)];
-        match self.launch.model_select(models, Action::Model) {
-            Some(select) => {
-                rows.push(field("Model", "", select.quiet().into()));
-                if self.launch.is_custom(models) {
-                    rows.push(self.model_id("Model ID", ""));
-                }
-            }
-            None => rows.push(self.model_id("Model", DEFAULT)),
+        let known = models;
+        let models = self.models(known);
+        let mut rows = vec![
+            self.account_row(turned_off),
+            field(
+                "Model",
+                "",
+                self.launch
+                    .model_select(models, |id| known.label(provider, id), Action::Model)
+                    .quiet()
+                    .into(),
+            ),
+        ];
+        if self.launch.custom {
+            rows.push(typed_row(
+                "Model ID",
+                "",
+                "",
+                &self.launch.model,
+                Field::Model,
+                TEXT_INPUT_WIDTH,
+            ));
         }
         if let Some(select) = self.launch.effort_select(models, Action::Effort) {
             rows.push(field("Reasoning effort", "", select.quiet().into()));
@@ -780,17 +792,6 @@ impl Draft {
             Action::Agent(provider, account)
         })
         .error(error)
-    }
-
-    fn model_id(&self, label: &'static str, example: &'static str) -> Setting<'_, Action> {
-        typed_row(
-            label,
-            "",
-            example,
-            &self.launch.model,
-            Field::Model,
-            TEXT_INPUT_WIDTH,
-        )
     }
 
     /// The timezone is typed to search the system's zones; a match fills it.
