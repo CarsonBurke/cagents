@@ -1089,10 +1089,15 @@ class Drafts(unittest.TestCase):
         runs = [{"ref": "a", "text": "Message everyone", "x": 40, "y": 900},
                 {"ref": "b", "text": "a message in the chat", "x": 500, "y": 200},
                 {"ref": "c", "text": "Steer this turn", "x": 500, "y": 800}]
-        self.assertEqual(proof.composer_ref(runs), "c")
-        self.assertIsNone(proof.composer_ref(runs[:1]))
+        self.assertEqual(proof.composer_in(runs), "c")
+        self.assertIsNone(proof.composer_in(runs[:1]))
         for says in ("Send while it works", "Send when it’s done", "Send once it has stopped"):
-            self.assertEqual(proof.composer_ref([*runs[:1], {"ref": "d", "text": says, "x": 400, "y": 900}]), "d")
+            self.assertEqual(proof.composer_in([*runs[:1], {"ref": "d", "text": says, "x": 400, "y": 900}]), "d")
+
+    def test_a_composer_whose_words_are_not_read_is_beside_its_plus(self):
+        runs = [{"ref": "a", "text": "+", "x": 238, "y": 780}, {"ref": "b", "text": "+", "x": 714, "y": 22}]
+        self.assertIsNone(proof.composer_in(runs))
+        self.assertEqual(proof.composer_in([*runs, {"ref": "c", "text": "+", "x": 291.6, "y": 714}]), "372,714")
 
     def test_a_draft_is_read_across_lines_and_without_its_first_word(self):
         self.assertTrue(proof.shows_draft(["x", "|arbour lanterns", "before midnight"]))

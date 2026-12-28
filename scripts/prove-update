@@ -817,13 +817,22 @@ DRAFT = "Harbour lanterns before midnight"
 COMPOSER = re.compile(r"\b(?:message|steer this turn|send (?:while it works|when it.s done|once it has stopped))\b",
                       re.IGNORECASE)
 SIDEBAR_WIDTH = 260
+TABS_HEIGHT = 60
 
 
-def composer_ref(runs):
-    """The empty composer among the texts of a window, if it shows one: the lowest, as a conversation above may use
-    the same words."""
-    found = [run for run in runs if run.get("x", 0) > SIDEBAR_WIDTH and COMPOSER.search(run["text"])]
-    return max(found, key=lambda run: run.get("y", 0))["ref"] if found else None
+def composer_in(runs):
+    """What to click for the empty composer among the texts of a window, if it shows one: the lowest that fits, as a
+    conversation above may use the same words. Once the composer has the text cursor its pale words are often not
+    read, but the + in front of them is."""
+    beside = [run for run in runs if run.get("x", 0) > SIDEBAR_WIDTH]
+
+    def lowest(found):
+        return max(found, key=lambda run: run.get("y", 0), default=None)
+    if said := lowest(run for run in beside if COMPOSER.search(run["text"])):
+        return said["ref"]
+    # The one of the tabs is at the top.
+    plus = lowest(run for run in beside if run["text"].strip() == "+" and run.get("y", 0) > TABS_HEIGHT)
+    return plus and f"{round(plus['x']) + 80},{round(plus['y'])}"
 
 
 def shows_draft(texts):
@@ -1955,7 +1964,7 @@ class InstalledProof(Proof):
 
         def composer():
             runs[:] = self.look()
-            return composer_ref(runs)
+            return composer_in(runs)
         # A turn that begins or ends changes what it says, and one picture may be read wrongly.
         if not (reference := comes_true(composer, 20.0)):
             self.picture("no-composer", None)
