@@ -3840,6 +3840,42 @@ pub(super) mod tests {
         }
     }
 
+    /// A chat whose helper ended with its daemon is resumed by Reopen chat. To
+    /// repeat its start is refused for such a chat, so it never opened, and the
+    /// line that was there before stayed as if the agent still ran (#11793).
+    #[test]
+    fn reopening_a_chat_whose_helper_ended_resumes_it() {
+        let mut app = test_app();
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some(THREAD));
+        let kept = chat::NativeContinuity::RetainedClaudeActor {
+            protocol: chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .session
+            .native_continuity = kept;
+        let session = chat_runtime(&app, card).session.clone();
+        app.card_state_mut(card).unwrap().kind = crate::model::CardKind::Chat(session.clone());
+        lose_quietly(&mut app, card, Instant::now());
+        make_attempt(&mut app, card);
+        end_the_silence(&mut app);
+        refuse(&mut app, card, chat::Recovery::DaemonLost);
+        type_on(&mut app, card, "One");
+
+        drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
+        let reopened = app.chat_ui.attempt(card).expect("the reader's reopen");
+        assert_eq!(reopened.intent, chat::Intent::Resume);
+        assert_eq!(reopened.session, session);
+        assert!(app.chat_opens_to_page(card), "it connects to its page");
+        type_on(&mut app, card, " two");
+        reconnect(&mut app, card);
+        type_on(&mut app, card, " three");
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim_end(), "One two three");
+        assert!(runtime.connected() && runtime.start_blocked.is_none());
+    }
+
     /// Reopening a chat whose agent ended with its daemon says that it
     /// connects, no longer that the connection was lost, nor that the message
     /// is to wait for the reopen it now has (#11793).

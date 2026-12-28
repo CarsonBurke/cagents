@@ -374,13 +374,13 @@ impl Cagents {
     /// and takes the draft over as it stands by then. Typing goes on through
     /// a restart of the daemon that way, however many attempts it takes. Not
     /// where a message of theirs waits for that start, which stays as it was
-    /// sent, nor where it opens the chat with another agent run.
+    /// sent, nor where the chat's page is what its agent is resumed from.
     pub(in crate::app) fn start_keeps_draft(&self, card: CardId) -> bool {
         self.chat_rejoins_quietly(card)
             || (self
                 .page_under_start(card)
                 .is_some_and(|(attempt, runtime)| {
-                    attempt.intent != chat::Intent::Resume
+                    !(attempt.intent == chat::Intent::Resume && runtime.resumes_in_place())
                         && !runtime.is_draft()
                         && runtime.queued.is_none()
                         && runtime.idle_resume.is_none()
