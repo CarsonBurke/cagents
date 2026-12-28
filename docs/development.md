@@ -64,7 +64,7 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `test:contracts` | Test only the focused vendored-crate contract packages, which `test:ui` also tests |
 | `test` | The three lane test suites, one after another |
 | `budget:ui` | Fail when opening, switching, typing or streaming takes the window's thread more work than its [budget](performance.md#the-windows-budget) |
-| `test:lib` | Build one lane's library tests once and run the named ones; `--clippy` also lints the lane ([`scripts/test-lib`](#testing)) |
+| `test:lib` | Build one lane's library tests once and run the named ones; `--clippy` also lints them and the lane ([`scripts/test-lib`](#testing)) |
 | `test:scripts` | Verify and run every script contract suite CI runs, one `GROUP`, or a CI job's `--units` |
 | `fmt`, `fmt:check` | Format, or check the formatting of, the Rust files changed since `origin/main`; `-- --all` takes the whole workspace |
 | `ci` | What GitHub CI runs: `fmt:check -- --all`, `check:protocol`, `check:bundled` and `test:scripts`, but not its [Rust lanes](#rust-lanes-in-ci) |
@@ -446,8 +446,12 @@ When you check a lane yourself, check what ships too. A library built
 only under `cfg(test)` can hide warnings in production code (#3006, fixed by
 #3035). A narrowed lane task such as `mise run test:ui -- --lib` follows a
 passing test run with Clippy on the lane's libraries and executables. Add
-`--clippy` to `test:lib` for the same follow-up. It uses one build slot for the
-tests and lint on a build host, with separate memory admission for each compile.
+`--clippy` to `test:lib` for the same follow-up. It first lints the library with
+its tests, all of them and not only those that ran, since main's check fails on a
+warning in test code too. That took 51 s for the daemon's library when only its
+tests had changed, and minutes when the shared library beneath it had. The command uses one
+build slot for the tests and lint on a build host, with separate memory admission
+for each compile.
 The regular all-target check still covers test targets outside that focused
 run. The default `check:host` checks the opt-in `qualification` targets, and
 `check:ui` checks `measurements`. Ordinary test builds leave those targets out.
@@ -1114,7 +1118,7 @@ targets too, but with debug assertions. The `daemon` lane therefore checks `--li
 `mise run check:host -- --lib --bins` runs the same check locally. The `ui` lane
 checks the shared library with that feature alone, and the `transcript` lane checks the chat pane's rendering leaves with
 `-p cagents-ui-transcript --lib`. `scripts/test-lib ui-transcript --clippy`
-uses that same narrow check after running the selected tests.
+uses that same narrow check after running the selected tests and linting them.
 
 The sentinel also runs the
 `check:macos:cli`, `check:macos:host` and `check:macos:ui` mise tasks twice.
@@ -2640,7 +2644,7 @@ mise run test:ui -- --test ui_contracts session_restore_contract::
 
 For focused library tests, `scripts/test-lib` builds one lane's library test
 harness and runs exactly the tests you name, through one `scripts/cargo-gate test`
-command; `--clippy` also lints the lane once they pass
+command; `--clippy` also lints the library with its tests, and the lane, once they pass
 ([lane checks](#feature-boundaries)). The `cli` lane runs the execution tests (`-p cagents-cli`) and
 `shared-cli` runs the shared library's tests without host or UI features;
 `os`, `os-host` and `os-ui` run the operating-system layer's (`-p cagents-os`)
@@ -2718,8 +2722,9 @@ switch builds that second set, and alternating rebuilds the shared library
 both ways. The same holds between `test:ui` and `scripts/test-lib shared-ui`,
 which builds the shared library's harness without `test-support`. Keep to one
 while iterating.
-`test-lib`'s test build does not deny warnings, and it lints only with
-`--clippy`, so finish with the lane task.
+`test-lib`'s test build does not deny warnings, so finish with `--clippy`. It
+leaves out integration tests, the executables' own tests and the tests of the
+lane's other packages. After changing any of those, finish with the lane task.
 
 Use actual full test names, or repeat `--prefix MODULE::` for literal module
 groups. Prefixes expand to ordinary full names and overlapping selections run

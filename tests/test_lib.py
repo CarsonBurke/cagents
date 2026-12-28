@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import subprocess
@@ -18,6 +19,9 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import rust_modules
+import script_loader
+
+TEST_LIB = script_loader.load_script("test_lib_tool", ROOT / "scripts/test-lib", register=False)
 
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 PROTECTED = ("HOME", "CODEX_HOME", "CAGENTS_AGENT_AUTHORITY")
@@ -678,7 +682,7 @@ class TestLib(unittest.TestCase):
         log = self.root / "checked.jsonl"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
-    def test_only_clippy_follows_passing_tests_with_their_lanes_check(self):
+    def test_only_clippy_follows_passing_tests_with_a_check_of_them_and_their_lane(self):
         # The lane tasks check every target before review, so an iteration
         # runs only its tests unless asked.
         result = self.invoke("cli", "module::one")
@@ -717,7 +721,16 @@ class TestLib(unittest.TestCase):
                 (self.root / "checked.jsonl").unlink(missing_ok=True)
                 result = self.invoke(lane, "module::one", "--profile", "dev-runtime", "--clippy")
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.checks(), [["clippy", *selection, "--lib", "--bins"]])
+                # The library with the tests just run, whose warnings main's check
+                # fails on too, then the lane as it ships.
+                package, _, features = TEST_LIB.LANES[lane]
+                [check] = self.checks()
+                self.assertEqual(check[:3], ["--gate", str(self.root / "scripts/cargo-gate"), "--then"])
+                self.assertEqual(shlex.split(check[3]), ["clippy", *selection, "--lib", "--bins"])
+                self.assertEqual(check[4:], ["clippy", "--locked", "--no-default-features", "--package", package,
+                                             "--lib", "--profile", "test", *features,
+                                             # Test code main's check covers and the tests' own build leaves out.
+                                             *(["--features", "cagents-ui/measurements"] if lane == "ui" else [])])
         # Its status is the task's.
         (self.root / "checked.jsonl").unlink()
         self.configure(check_exit=1)
@@ -750,7 +763,7 @@ class TestLib(unittest.TestCase):
             "#!/usr/bin/python3\nimport json, os, sys\nfrom pathlib import Path\n"
             "root = Path(os.environ['TEST_ROOT'])\n"
             "with open(root / 'checked.jsonl', 'a') as log:\n"
-            "    log.write(json.dumps([os.environ.get('CAGENTS_BUILD_OFFLOAD_HELD'), *sys.argv[1:2]]) + '\\n')\n"
+            "    log.write(json.dumps([os.environ.get('CAGENTS_BUILD_OFFLOAD_HELD'), 'clippy' in sys.argv]) + '\\n')\n"
             "sys.exit(json.loads((root / 'control.json').read_text()).get('check_exit', 0))\n")
         env = dict(self.env)
         del env["CAGENTS_BUILD_REMOTE"]
@@ -783,7 +796,7 @@ class TestLib(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         offloaded = [json.loads(line) for line in (self.root / "offloaded.jsonl").read_text().splitlines()]
         self.assertEqual(offloaded, [["--hold", None], ["test", "fixture-hold"]])
-        self.assertEqual(self.checks(), [["fixture-hold", "clippy"]])
+        self.assertEqual(self.checks(), [["fixture-hold", True]])
         self.assertEqual({tuple(event["arguments"]) for event in self.events("test")},
                          {("--exact", "module::one")})
         # The hold ends with the command, whose status is the task's.
