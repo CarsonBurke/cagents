@@ -16,7 +16,7 @@ use crate::{
     hidden_text::{self, reveal, reveal_line, shown_line},
     moment::Calendar,
     settings_widgets::{Setting, field, group},
-    ui_controls::{self, button, checkbox::CheckState},
+    ui_controls::{self, CheckState, button},
 };
 use cosmic::{Element, iced::Length, widget};
 use std::borrow::Cow;
