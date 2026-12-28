@@ -45,6 +45,9 @@ SETTINGS = ("clippy.toml", ".clippy.toml")
 CONNECTIONS = 4
 # How often a part is asked for, and how many seconds storage may go silent.
 TRIES, SILENCE = 3, 30
+# How many seconds a download may take in all. The steps that start warm have 420,
+# and one that is stopped leaves no record, so that its run can keep no output.
+DEADLINE = 300
 
 
 class Cold(Exception):
@@ -162,24 +165,32 @@ class GitHub:
 
     def download(self, artifact, path):
         """Writes ARTIFACT to PATH, in parts that arrive at once."""
+        ends = time.monotonic() + DEADLINE
         size, url = artifact["size_in_bytes"], self.stored(artifact)
+
+        def in_time():
+            if time.monotonic() >= ends:
+                raise Cold(f"the download took over {DEADLINE} seconds")
 
         def fetch(file, start, end):
             """Writes the bytes from START up to END, going on where a connection broke."""
             for left in reversed(range(TRIES)):
+                in_time()
                 try:
                     asked = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end - 1}"})
                     with urllib.request.urlopen(asked, timeout=SILENCE) as answer:
                         if answer.status != 206:
                             raise Cold(f"storage answered {answer.status} to a request for a part")
-                        while start < end and (chunk := answer.read(min(1024 * 1024, end - start))):
+                        # `read` would wait for all it asks for, however slowly that comes.
+                        while start < end and (chunk := answer.read1(min(1024 * 1024, end - start))):
                             start += os.pwrite(file, chunk, start)
+                            in_time()
                     if start == end:
                         return
                     raise OSError(f"storage stopped {end - start} bytes short")
-                except (OSError, http.client.HTTPException):
+                except (OSError, http.client.HTTPException) as error:
                     if not left:
-                        raise
+                        raise Cold(f"storage did not send a part of the output: {error!r}") from error
                     time.sleep(1)
 
         with open(path, "wb") as file, ThreadPoolExecutor(CONNECTIONS) as parts:

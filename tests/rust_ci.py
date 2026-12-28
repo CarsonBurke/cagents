@@ -10,10 +10,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 import unittest
 from unittest import mock
@@ -1730,6 +1732,7 @@ class WarmDownload(unittest.TestCase):
 
     def setUp(self):
         test, self.asked, self.breaks, self.whole = self, [], set(), False
+        self.trickles, self.garbles = False, False
 
         class Answers(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
@@ -1740,6 +1743,9 @@ class WarmDownload(unittest.TestCase):
                     self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/stored?signed")
                     self.end_headers()
                     return
+                if test.garbles:
+                    self.wfile.write(b"no answer\r\n")
+                    return
                 start, end = map(int, asked.removeprefix("bytes=").split("-"))
                 body = test.CONTENT[start:end + 1]
                 self.send_response(200 if test.whole else 206)
@@ -1748,14 +1754,24 @@ class WarmDownload(unittest.TestCase):
                 if start in test.breaks:
                     test.breaks.remove(start)
                     body = body[:1000]
+                while test.trickles and body:
+                    try:
+                        # The client hangs up, and a signal would end the tests.
+                        self.connection.send(body[:1], socket.MSG_NOSIGNAL)
+                    except OSError:
+                        return
+                    body = body[1:]
+                    test.pause.wait(0.02)
                 self.wfile.write(body)
 
             def log_message(self, *_):
                 pass
 
+        self.pause = threading.Event()
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Answers)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
+        self.addCleanup(self.pause.set)
         threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         scratch = self.enterContext(tempfile.TemporaryDirectory(prefix="rust-ci-"))
         self.path = Path(scratch, "warm.zip")
@@ -1790,6 +1806,22 @@ class WarmDownload(unittest.TestCase):
         self.whole = True
         with self.assertRaisesRegex(warm.Cold, "storage answered 200"):
             self.download()
+
+    def test_storage_that_only_trickles_ends_at_the_deadline(self):
+        # No single read is silent for long.
+        self.trickles = True
+        began = time.monotonic()
+        with mock.patch.object(warm, "DEADLINE", 0.3), self.assertRaisesRegex(warm.Cold, "took over 0.3 seconds"):
+            self.download()
+        self.assertLess(time.monotonic() - began, 10)
+        self.assertEqual(len(self.asked), 1 + warm.CONNECTIONS)
+
+    def test_a_part_that_never_comes_leaves_nothing_to_start_from(self):
+        # An answer that isn't HTTP is no OSError, which would end `rust-ci plan` in a traceback.
+        self.garbles = True
+        with self.assertRaisesRegex(warm.Cold, "did not send a part of the output: BadStatusLine"):
+            self.download()
+        self.assertEqual(len(self.asked), 1 + warm.CONNECTIONS * warm.TRIES)
 
 
 class BuildMemoryWatch(unittest.TestCase):
