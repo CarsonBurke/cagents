@@ -133,6 +133,8 @@ mod damaged_database;
 #[cfg(all(test, feature = "ui"))]
 #[path = "persistence_fixture.rs"]
 mod persistence;
+#[doc(hidden)]
+pub use cagents_os::hosted_peer;
 #[cfg(feature = "host")]
 pub use cagents_os::peer_confinement;
 pub use cagents_os::pinned_process;

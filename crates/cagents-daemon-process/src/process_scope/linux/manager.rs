@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cagents::hosted_peer::is_session_scope;
 use serde_json::Value;
 
 use super::{
@@ -24,10 +25,6 @@ use super::{
 /// Bounds each per-unit call of a collection, and settling a request given
 /// up on.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
-
-pub(super) fn is_session_scope(unit: &str) -> bool {
-    unit.starts_with("cagents-session-") && unit.ends_with(".scope")
-}
 
 /// One `busctl --user` call through the bus broker, the route a scope
 /// request takes, ended at `deadline`. A systemd error reply is [`Refused`].

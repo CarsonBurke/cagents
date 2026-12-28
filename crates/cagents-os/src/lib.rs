@@ -5,6 +5,7 @@
 //! It names nothing above it, so editing the application never recompiles
 //! it. The shared library re-exports each module under its old path.
 
+pub mod browser_devtools;
 pub mod companion;
 pub mod credentials;
 #[doc(hidden)]
@@ -23,6 +24,7 @@ pub mod fs_safety;
 pub mod fs_watch;
 pub mod git_marker;
 pub mod heap;
+pub mod hosted_peer;
 pub mod instance_identity;
 pub mod loopback;
 #[cfg(feature = "host")]
