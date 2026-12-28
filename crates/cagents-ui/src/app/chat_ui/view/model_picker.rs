@@ -44,20 +44,6 @@ pub(in crate::app::chat_ui) fn advertised_default<'a>(
         .find(|model| model.id == id)
 }
 
-/// Provider identifiers stay in the protocol; people see these names everywhere.
-pub(in crate::app) fn effort_label(effort: &str) -> Cow<'_, str> {
-    match effort {
-        "low" => "Low".into(),
-        "medium" => "Medium".into(),
-        "high" => "High".into(),
-        "xhigh" => "Extra high".into(),
-        "max" => "Max".into(),
-        "minimal" => "Minimal".into(),
-        "none" => "None".into(),
-        _ => effort.into(),
-    }
-}
-
 /// Reasoning effort suffixes an ACP combined model identifier may carry when a
 /// cached catalog entry does not list its levels yet.
 const KNOWN_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", "minimal", "none"];

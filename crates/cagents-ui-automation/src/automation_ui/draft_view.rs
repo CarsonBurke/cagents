@@ -373,7 +373,7 @@ impl Draft {
                 .into(),
             None => crate::design::description("Reading what it says…").into(),
         };
-        rows.push(field("What it says", "", says).label_in_control());
+        rows.push(field("What it says", "", says).label_in_control().stacked());
         rows
     }
 

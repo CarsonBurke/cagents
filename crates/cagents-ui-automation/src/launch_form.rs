@@ -10,7 +10,7 @@ use crate::{
     ui_controls::select::Select,
 };
 use cosmic::{Element, iced::Length, widget};
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 /// The models a saved launch can choose from: the catalogs the chat composer
 /// offers.
@@ -32,6 +32,20 @@ impl Models {
             .or_else(|| self.latest.get(&provider))
             .map(Vec::as_slice)
             .unwrap_or_default()
+    }
+}
+
+/// Provider identifiers stay in the protocol; people see these names everywhere.
+pub fn effort_label(effort: &str) -> Cow<'_, str> {
+    match effort {
+        "low" => "Low".into(),
+        "medium" => "Medium".into(),
+        "high" => "High".into(),
+        "xhigh" => "Extra high".into(),
+        "max" => "Max".into(),
+        "minimal" => "Minimal".into(),
+        "none" => "None".into(),
+        _ => effort.into(),
     }
 }
 
@@ -270,7 +284,11 @@ impl ModelSelection {
             .and_then(|effort| efforts.iter().position(|entry| entry == effort))
             .map_or(0, |index| index + 1);
         let labels = std::iter::once(DEFAULT.to_owned())
-            .chain(efforts.iter().cloned())
+            .chain(
+                efforts
+                    .iter()
+                    .map(|effort| effort_label(effort).into_owned()),
+            )
             .collect::<Vec<_>>();
         Some(
             crate::ui_controls::field::select(labels, Some(selected), move |index| {
