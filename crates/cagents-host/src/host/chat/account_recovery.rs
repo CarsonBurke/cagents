@@ -29,6 +29,7 @@ pub(in crate::host) struct CarriedLimitQueue {
     preserved_earlier: Vec<chat::QueuedMessage>,
     messages: Vec<chat::QueuedMessage>,
     retired_source_cleared: bool,
+    hold: queue_transfer::MoveHold,
 }
 
 impl std::fmt::Debug for CarriedLimitQueue {
@@ -120,8 +121,7 @@ impl CarriedLimitQueue {
                 ),
             }
         }
-        host.exited_queue_archive()
-            .release_from_move(self.execution);
+        drop(self.hold);
         super::announce_archived_queue(host, announce_on, self.execution);
     }
 }
@@ -315,6 +315,28 @@ impl MovingChat {
             Some(snapshot) if snapshot.generation == generation => Ok(()),
             Some(_) => Err(outdated()),
             None => Err(original_changed()),
+        }
+    }
+
+    /// Lets go of the messages the original held, where the move ends once it
+    /// may have closed, and has the windows on it take them back.
+    fn give_back_queue(&self, host: &SharedHost, source: &Session, hold: queue_transfer::MoveHold) {
+        drop(hold);
+        if let Err(error) = commands::archive_completed_queue(
+            host,
+            &self.original.source,
+            source.clone(),
+            self.original.instance,
+            &self.original.handle,
+        ) {
+            tracing::warn!(
+                error = %error.message,
+                chat = %source.id,
+                "messages held for an account move that ended are only in memory"
+            );
+        }
+        if self.original.handle.is_completed() {
+            super::announce_archived_queue(host, source, self.original.instance);
         }
     }
 
@@ -718,27 +740,16 @@ pub(in crate::host) fn recover_account(
         .transpose()?;
     let carry_limit_queue =
         switch.carried_queue.is_some() && moving.original.handle.limit_held_queue();
-    if carry_limit_queue {
+    let hold = carry_limit_queue.then(|| {
         host.exited_queue_archive()
-            .hold_for_move(moving.original.instance);
-    }
+            .hold_for_move(moving.original.instance)
+    });
     if let Err(failure) = moving.close(host, &source, switch.generation, history, carry_limit_queue)
     {
-        if carry_limit_queue {
-            host.exited_queue_archive()
-                .release_from_move(moving.original.instance);
-            if failure.code != ProtocolErrorCode::NotAdmitted {
-                let _ = commands::archive_completed_queue(
-                    host,
-                    &moving.original.source,
-                    source.clone(),
-                    moving.original.instance,
-                    &moving.original.handle,
-                );
-                if moving.original.handle.is_completed() {
-                    super::announce_archived_queue(host, &source, moving.original.instance);
-                }
-            }
+        if let Some(hold) = hold
+            && failure.code != ProtocolErrorCode::NotAdmitted
+        {
+            moving.give_back_queue(host, &source, hold);
         }
         // After any other failure the original may have closed, and what
         // opens the conversation next owes it the mode.
@@ -749,14 +760,13 @@ pub(in crate::host) fn recover_account(
         }
         return Err(failure);
     }
-    let taken_queue = if carry_limit_queue {
+    let taken_queue = if let Some(hold) = hold {
         #[cfg(test)]
         before_carried_queue_read(&moving.original.handle);
         let messages = match moving.original.handle.read_carried_limit_queue() {
             Ok(messages) => messages,
             Err(read_error) => {
-                host.exited_queue_archive()
-                    .release_from_move(moving.original.instance);
+                moving.give_back_queue(host, &source, hold);
                 return Err(ProtocolError::new(
                     ProtocolErrorCode::AccountSwitchSourceClosed,
                     format!(
@@ -786,11 +796,7 @@ pub(in crate::host) fn recover_account(
         ) {
             Ok(preserved_earlier) => preserved_earlier,
             Err(archive_error) => {
-                host.exited_queue_archive()
-                    .release_from_move(moving.original.instance);
-                if moving.original.handle.is_completed() {
-                    super::announce_archived_queue(host, &source, moving.original.instance);
-                }
+                moving.give_back_queue(host, &source, hold);
                 return Err(ProtocolError::new(
                     ProtocolErrorCode::AccountSwitchSourceClosed,
                     format!(
@@ -825,6 +831,7 @@ pub(in crate::host) fn recover_account(
             preserved_earlier,
             messages,
             retired_source_cleared,
+            hold,
         })
     } else {
         None
@@ -846,9 +853,6 @@ pub(in crate::host) fn recover_account(
         Err(failure) => {
             if let Some(taken) = taken_queue {
                 taken.release_for_person(host, &source);
-            } else if carry_limit_queue {
-                host.exited_queue_archive()
-                    .release_from_move(moving.original.instance);
             }
             return Err(failure);
         }

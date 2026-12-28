@@ -17025,7 +17025,8 @@ fn a_reopened_chat_gets_its_helpers_queue_beside_an_untaken_receipt() {
 
 /// Deleting or corrupting a retained helper's `.final-queue` makes
 /// `recover_account` return `Err(AccountSwitchSourceClosed)`, starts zero
-/// successors, sends zero `CONTINUE_ON_ACCOUNT`, and leaves `.final` untouched.
+/// successors, sends zero `CONTINUE_ON_ACCOUNT`, leaves `.final` untouched, and
+/// lets go of the queue, which the windows on the original are told of.
 #[test]
 fn corrupt_retained_final_queue_stops_account_move_without_starting_successor() {
     if isolated_retained() {
@@ -17056,6 +17057,14 @@ fn corrupt_retained_final_queue_stops_account_move_without_starting_successor() 
     );
     chat.settled();
 
+    let subscriber = 9_301;
+    let announcements = chat.watch_queue_ended(subscriber);
+    let execution = {
+        let state = chat.host.lock().unwrap();
+        let record = &state.chats[&chat.chat.id];
+        record.stream().subscribers.insert(subscriber, true);
+        record.execution_instance()
+    };
     let source = chat.session(chat.chat.id);
     let generation = original.snapshot(None).unwrap().generation;
     let mut replacement = source.account_successor();
@@ -17094,6 +17103,10 @@ fn corrupt_retained_final_queue_stops_account_move_without_starting_successor() 
     let error = result.expect_err("corrupt .final-queue must stop the account move");
     assert_eq!(error.code, ProtocolErrorCode::AccountSwitchSourceClosed);
     assert!(carried_queue.is_none());
+    let (announced, ended, _) = announcements
+        .recv_timeout(Duration::from_secs(5))
+        .expect("windows on the original are told that its queue is theirs again");
+    assert_eq!((announced.id, ended), (chat.chat.id, execution));
     assert_eq!(
         chat.starts(&chat.accounts.other),
         0,
