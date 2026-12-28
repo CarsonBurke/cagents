@@ -705,11 +705,13 @@ test_verdicts() {
 # STATE URL`, with - for no URL: passed, failed, broken (it does not compile, or has
 # a lint error), testing, compiling, waiting for its turn, or none, for one GitHub
 # has no run of or left out, as a newer commit takes the place of one that waits.
+# A run cancelled after a lane began, as when GitHub lost its machine, is failed:
+# only running it again can still make it pass.
 # A failure counts as soon as its step ends, and URL is then that job. A compile
 # check that failed at anything else, such as a download, is failed. It looks at
 # the newest runs only: test-verdicts has the last word on one that passed.
 test_progress() {
-    local commit tested tests compiles rows row state url run jobs job
+    local commit tested tests compiles rows row state url run jobs job began
     (($# >= 1)) || fail 'test-progress needs one or more full commit SHAs'
     tests=$(rust_workflow_runs) || exit 1
     compiles=$(gh api --method GET "repos/$REPOSITORY/actions/workflows/rust-compile.yml/runs" \
@@ -728,6 +730,7 @@ test_progress() {
             ($tests[] | select(going and .status != "pending") | {state: "testing", url: .html_url, run: .id}),
             ($tests[] | select(going) | {state: "waiting", url: .html_url}),
             ($compiles[] | select(going) | {state: (if .status == "pending" then "waiting" else "compiling" end), url: .html_url, run: .id}),
+            ($tests[] | select(.conclusion == "cancelled") | {state: "cancelled", url: .html_url, run: .id}),
             {state: "none"})
         | [$runs[0].commit, .state, .url // "-", .run // "-"] | @tsv' <<< "$tests$compiles") \
         || fail "cannot inspect main's Rust runs from GitHub"
@@ -738,17 +741,22 @@ test_progress() {
             row=$(grep -m1 "^$tested"$'\t' <<< "$rows") || row=$commit$'\tnone\t-\t-'
         }
         IFS=$'\t' read -r _ state url run <<< "$row"
-        if [[ $state == testing || $state == compiling || $state == broken ]]; then
+        if [[ $state == testing || $state == compiling || $state == broken || $state == cancelled ]]; then
             # The other lanes go on after one failed, and only then does the run end.
             jobs=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/jobs" -F per_page=100) \
-                || [[ $state != broken ]] || fail "cannot list the jobs of run $run from GitHub"
+                || [[ $state != broken && $state != cancelled ]] || fail "cannot list the jobs of run $run from GitHub"
             job=$(jq -r 'first(.jobs[] | select(any(.steps[]?; .conclusion == "failure"
                     and (.name | IN("Check and lint every target", "Check the executable as it ships", "Build and lint", "Test")))) | .html_url)' <<< "$jobs" 2>/dev/null) || job=''
             if [[ -n $job ]]; then
-                [[ $state == testing ]] && state=failed || state=broken
+                [[ $state == testing || $state == cancelled ]] && state=failed || state=broken
                 url=$job
             elif [[ $state == broken ]]; then
                 state=failed
+            elif [[ $state == cancelled ]]; then
+                # One that a newer commit replaced while it waited has no jobs.
+                began=$(jq -r 'any(.jobs[]; (.steps // []) != [])' <<< "$jobs") \
+                    || fail "cannot inspect the jobs of run $run from GitHub"
+                if [[ $began == true ]]; then state=failed; else state=none url=-; fi
             fi
         fi
         printf '%s\t%s\t%s\n' "$commit" "$state" "$url"

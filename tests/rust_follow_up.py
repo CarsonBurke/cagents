@@ -512,7 +512,7 @@ class RustFollowUpWorkflowTests(unittest.TestCase):
         self.assertEqual(self.outputs, "reran=true\n" if reran else "")
         return reran
 
-    def test_a_lost_lane_is_rerun_once_and_what_a_person_cancelled_never(self):
+    def test_a_lost_lane_is_rerun_once_and_only_for_a_run_cancelled_here(self):
         self.assertTrue(self._after("3789"))
         self.assertFalse(self._after("3789", attempt=2))
         self.assertFalse(self._after("3789", by_hand=True))

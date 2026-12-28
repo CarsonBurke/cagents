@@ -16,8 +16,10 @@ name: Rust lane follow-up
 #    own limit, which only that machine would have kept. GitHub gives such a lane up
 #    after 50 minutes or so, and it holds one of main's two places meanwhile. It looks
 #    whenever a run of main is asked for or ends. It does 2 and 3 for the run itself, as
-#    GitHub may start no workflow for what a workflow's token did, and that a person
-#    cancelled a run reads the same to one that did start.
+#    GitHub may start no workflow for what a workflow's token did, and one that did
+#    start could not tell it from a run that a person cancelled.
+# A run that a person cancelled is not rerun, unless a machine of it was lost as well:
+# that one never answers, so 4 can find the run still going and rerun its lane once.
 # Runs no checked-out code and holds no secrets.
 on:
   workflow_run:
