@@ -13,17 +13,30 @@ struct Kept {
     path: std::path::PathBuf,
     automation: crate::automations::Automation,
     agent: AgentId,
+    first: Accepted,
     _lease: crate::daemon::HostLease,
     _notifications: crate::host::notifications::Broker,
 }
 
 impl Kept {
     fn new() -> Self {
+        let kept = Self::started("Read the owned fixture", Some("plan"));
+        let done = settled(&kept.host, kept.first.run.id);
+        assert_eq!(done.state, State::Succeeded, "{done:?}");
+        release_fixture(&kept.host, &done);
+        kept.save_history();
+        kept.attach();
+        kept
+    }
+
+    /// One whose first run was sent `prompt`, defined to run in `mode`.
+    fn started(prompt: &str, mode: Option<&str>) -> Self {
         let (host, mut request, path) = fixture();
+        request.prompt = prompt.into();
         let Destination::New(spec) = &mut request.destination else {
             unreachable!()
         };
-        spec.permission_mode = Some("plan".into());
+        spec.permission_mode = mode.map(str::to_owned);
         let proof = host.lock().unwrap().proof().clone();
         let paths = crate::daemon::RuntimePaths::discover().unwrap();
         let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
@@ -38,21 +51,84 @@ impl Kept {
         let automation = automation_fixture(&host, &request);
         let first = claim_fixture(&host, &automation);
         dispatch_accepted(&host, first.clone()).unwrap();
-        let done = settled(&host, first.run.id);
-        assert_eq!(done.state, State::Succeeded, "{done:?}");
-        let kept = Self {
+        eventually(
+            || {
+                let store = registry(&host).unwrap();
+                let agent = store.lock().unwrap().agent(first.agent.id).unwrap();
+                agent
+                    .session
+                    .is_some_and(|session| host.lock().unwrap().chats.contains_key(&session.id()))
+            },
+            "the first run never opened its chat",
+        );
+        Self {
             root: path.parent().unwrap().to_owned(),
             host,
             path,
             automation,
             agent: first.agent.id,
+            first,
             _lease: lease,
             _notifications: notifications,
-        };
-        release_fixture(&kept.host, &done);
-        save_confirmed_claude_history(&kept.path, &kept.conversation(), "The first run");
-        kept.attach();
-        kept
+        }
+    }
+
+    fn save_history(&self) {
+        save_confirmed_claude_history(&self.path, &self.conversation(), "The first run");
+    }
+
+    /// Has the chat's process be one that this daemon found as it started, and
+    /// whose agent isn't recorded as running there yet.
+    #[cfg(target_os = "linux")]
+    fn found_after_a_restart(&self) {
+        let session = self.session();
+        let mut state = self.host.lock().unwrap();
+        let instance = state.chats[&session.id].execution_instance();
+        state.workspace_deferred_native.insert(session.id, instance);
+        state.chat_presentation.set_has_deferred_native(true);
+        state.upgrade_chats.insert(
+            session.id,
+            vec![crate::upgrade::handoff::ChatSource {
+                launch: session.launch.clone(),
+                source: session,
+            }],
+        );
+    }
+
+    /// The ID of the request the run waits on.
+    fn asked(&self) -> String {
+        let handle = self.handle();
+        eventually(
+            || {
+                refresh_retained_requests(&handle);
+                !handle.requests().is_empty()
+            },
+            "the run never asked",
+        );
+        handle.requests().remove(0).id
+    }
+
+    /// Starts the next run once the first is let go of, and waits until its
+    /// provider was started for it.
+    fn opens_again(&self) {
+        let done = settled(&self.host, self.first.run.id);
+        assert_eq!(done.state, State::Succeeded, "{done:?}");
+        release_fixture(&self.host, &done);
+        self.save_history();
+        let before = self.handle();
+        let next = claim_fixture(&self.host, &self.automation);
+        assert_eq!(next.agent.id, self.agent);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while matches!(start(&self.host, &next).unwrap(), Start::Queued { .. }) {
+            assert!(Instant::now() < deadline, "the run never went on");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(before.is_completed(), "it goes on in the same process");
+        eventually(
+            || self.lines("prompts").len() == 2,
+            "the next run was not sent",
+        );
+        assert_eq!(self.lines("spawns").len(), 2);
     }
 
     fn session(&self) -> chat::Session {
@@ -313,4 +389,88 @@ fn a_run_is_refused_in_a_chat_that_has_more_permissions_than_it() {
     );
     assert_eq!(kept.lines("prompts").len(), 2, "the run was sent");
     assert!(!kept.handle().is_completed());
+}
+
+/// An answer that lasts for the session holds for the run that asked. One the
+/// person gives before a daemon that just started has recorded the chat's agent
+/// counts as well.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_lasting_answer_right_after_a_restart_ends_with_its_process() {
+    if isolated_retained() {
+        return;
+    }
+    let kept = Kept::started("ASK_LASTING", Some("plan"));
+    let request_id = kept.asked();
+    kept.attach();
+    kept.found_after_a_restart();
+    kept.person(Command::Answer {
+        request_id,
+        action: "allow_session".into(),
+        answers: Vec::new(),
+    });
+    crate::host::chat::reconcile_reopened_authority(&kept.host).unwrap();
+    kept.opens_again();
+}
+
+/// So does one given with `cagents agent answer`.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_lasting_answer_from_the_command_line_ends_with_its_process() {
+    if isolated_retained() {
+        return;
+    }
+    let kept = Kept::started("ASK_LASTING", Some("plan"));
+    let request_id = kept.asked();
+    process(
+        &kept.host,
+        Authority::default(),
+        Operation::Control {
+            agent: kept.agent,
+            command: Control::Answer {
+                request_id,
+                action: "allow_session".into(),
+                answers: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    kept.opens_again();
+}
+
+/// Where the automation names no permission mode, its runs have the one its
+/// chat had before the person changed it, also right after a restart.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_mode_chosen_right_after_a_restart_is_not_for_runs() {
+    if isolated_retained() {
+        return;
+    }
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    std::fs::write(root.join("starts-in-mode"), "acceptEdits").unwrap();
+    let kept = Kept::started("Read the owned fixture", None);
+    settled(&kept.host, kept.first.run.id);
+    let handle = kept.handle();
+    eventually(
+        || handle.permission_mode().as_deref() == Some("acceptEdits"),
+        "the first mode was never confirmed",
+    );
+    kept.attach();
+    kept.found_after_a_restart();
+    kept.person(Command::SetPermissionMode {
+        mode: "bypassPermissions".into(),
+    });
+    eventually(
+        || handle.permission_mode().as_deref() == Some("bypassPermissions"),
+        "the person's mode was never confirmed",
+    );
+    crate::host::chat::reconcile_reopened_authority(&kept.host).unwrap();
+    kept.opens_again();
+    assert_eq!(
+        kept.handle().permission_mode().as_deref(),
+        Some("acceptEdits")
+    );
 }

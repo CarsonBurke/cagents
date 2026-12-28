@@ -327,7 +327,7 @@ pub(in crate::host) fn change(
             return Err(invalid(TAKEN_OVER));
         }
         // An automation's next run has its own again.
-        super::kept_chat::note_use(host, &registry, &agent).map_err(store_error)?;
+        super::kept_chat::note_use(host, &registry, &agent, None).map_err(store_error)?;
         let mut error = None;
         for command in &commands {
             match handle.try_command(command.clone()) {

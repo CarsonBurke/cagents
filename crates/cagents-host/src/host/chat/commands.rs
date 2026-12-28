@@ -536,6 +536,11 @@ pub(in crate::host) fn answer_pending(
         answer,
         expires_at_ms,
     };
+    if widens {
+        super::super::agent_execution::note_answer(host, chat_id).map_err(|error| {
+            ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, error, true)
+        })?;
+    }
     super::super::agent_execution::submit_answer(host, chat_id, &handle, widens, || {
         handle.answer_pending(pending)
     })

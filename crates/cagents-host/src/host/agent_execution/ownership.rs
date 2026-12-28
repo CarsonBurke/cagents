@@ -323,7 +323,7 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
             // provider saved is how it ends.
             keep_cut_turn_of(host, &registry, agent.id);
         }
-        if claim_from_owner(host, &registry, &agent).map_err(unavailable)? {
+        if claim_from_owner(host, &registry, &agent, None).map_err(unavailable)? {
             announce(host, &registry);
         }
         // Stopping a run whose provider is still starting withdraws its prompt;
@@ -352,7 +352,7 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
         }
     } else if answers {
         // What they allow is for this run, and noted before they do.
-        kept_chat::note_use(host, &registry, &agent).map_err(unavailable)?;
+        kept_chat::note_use(host, &registry, &agent, None).map_err(unavailable)?;
     }
     apply(request)
 }
@@ -392,7 +392,7 @@ pub(in crate::host) fn take_over(
     let Some(agent) = agent()?.filter(|agent| agent.id == bound.id) else {
         return Err(unavailable(delivery::UNFOLLOWED_RESTART.into()));
     };
-    if claim_from_owner(host, &registry, &agent).map_err(unavailable)? {
+    if claim_from_owner(host, &registry, &agent, None).map_err(unavailable)? {
         announce(host, &registry);
     }
     Ok(())
@@ -401,7 +401,8 @@ pub(in crate::host) fn take_over(
 /// Lets the person who operates the conversation of `agent` direct it, and says
 /// whether that changed whose it is or where it shows. One that an automation
 /// goes on in from run to run stays with it all the same. Requires the agent's
-/// gate, and neither the host's nor the registry's lock.
+/// gate, and neither the host's nor the registry's lock. `before` is what it ran
+/// with before they first did, where that was read already.
 ///
 /// A run that waits to go on after it was cut off won't any more. What its
 /// turn did is read now, before what the person does: Claude's transcript
@@ -412,6 +413,7 @@ pub(in crate::host) fn claim_from_owner(
     host: &SharedHost,
     registry: &SharedRegistry,
     agent: &Agent,
+    before: Option<crate::host::model::RanWith>,
 ) -> Result<bool, String> {
     let cut = registry
         .lock()
@@ -432,7 +434,10 @@ pub(in crate::host) fn claim_from_owner(
             tracing::warn!(agent = %agent.id, %error, "cannot find a run that was cut off");
         }
     }
-    let before = kept_chat::before_use(host, registry, agent)?;
+    let before = match before {
+        Some(before) => before,
+        None => kept_chat::before_use(host, registry, agent)?,
+    };
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -480,6 +485,20 @@ pub(super) fn deferred_interactive_record(
         record.session().proof.as_ref() == Some(state.proof())
             && state.workspace_deferred_interaction.get(&id) == Some(&record.execution_instance())
     })
+}
+
+/// Whether a person used the attached process of conversation `id`, if only to
+/// answer it, which its agent doesn't record yet.
+#[cfg(target_os = "linux")]
+pub(super) fn deferred_use(state: &HostState, id: TerminalId) -> bool {
+    deferred_interactive_record(state, id).is_some()
+        || state.chats.get(&id).is_some_and(|record| {
+            record.session().proof.as_ref() == Some(state.proof())
+                && state
+                    .workspace_deferred_use
+                    .get(&id)
+                    .is_some_and(|(used, _)| *used == record.execution_instance())
+        })
 }
 
 /// Whether `command` stops a background subagent while a confirmed update
@@ -659,7 +678,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             // was reopening. Do not recycle the firing before that claim can
             // be committed under this same gate.
             #[cfg(target_os = "linux")]
-            if deferred_interactive_record(&state, source.id).is_some() {
+            if deferred_use(&state, source.id) {
                 return Ok(Reconciliation::Busy);
             }
             // Settled before, by an earlier try or as this daemon started.

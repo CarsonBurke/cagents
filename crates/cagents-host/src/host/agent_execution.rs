@@ -52,7 +52,9 @@ pub(super) mod observations;
 pub(super) mod owed_modes;
 mod ownership;
 pub(super) mod presenter;
-pub(super) use kept_chat::is_at_work;
+pub(super) use kept_chat::{is_at_work, note_answer};
+#[cfg(target_os = "linux")]
+pub(super) use kept_chat::{note_use, runs_with_now};
 pub(super) use observations::{flush_observations, note_provider_ended, observed};
 pub(super) mod prompt_cache;
 mod resume;
@@ -2824,9 +2826,11 @@ fn automatic_dispatch_is_authorized(
     #[cfg(target_os = "linux")]
     if let Some(HostedSession::Chat(source)) = &accepted.agent.session {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if ownership::deferred_interactive_record(&state, source.id).is_some_and(|record| {
-            crate::agent_execution::same_chat_process(&record.session(), source)
-        }) {
+        if ownership::deferred_use(&state, source.id)
+            && state.chats.get(&source.id).is_some_and(|record| {
+                crate::agent_execution::same_chat_process(&record.session(), source)
+            })
+        {
             return Ok(false);
         }
     }
@@ -6875,6 +6879,7 @@ fn control(
                 return Err(why);
             }
             let widens = answer_widens(request, &action);
+            let answered_with = action.clone();
             // An owner gives no more than it may, so only another agent's
             // answer can.
             let given = stranger
@@ -6894,6 +6899,14 @@ fn control(
                 })?;
             } else {
                 let chat = target.session().ok_or(NO_LIVE_PROVIDER)?;
+                // What is allowed in an automation's chat isn't for its next
+                // run.
+                if let Target::Agent(agent, _) = &target
+                    && matches!(agent.origin, Origin::Automation { .. })
+                    && !chat::declines(&answered_with)
+                {
+                    kept_chat::note_use(host, &registry(host)?, agent, None)?;
+                }
                 let answer = || {
                     submit_answer(host, chat, handle, widens, || {
                         if widens {

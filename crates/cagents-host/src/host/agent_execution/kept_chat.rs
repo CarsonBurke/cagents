@@ -26,12 +26,9 @@ pub(super) enum Ended {
     GivenAway(String),
 }
 
-/// What the process of `agent` runs with, or is still to be given. The caller
+/// What the process of `session` runs with, or is still to be given. The caller
 /// holds neither the host nor the registry.
-fn ran_with(host: &SharedHost, registry: &SharedRegistry, agent: &Agent) -> RanWith {
-    let Some(session) = hosted_chat(agent) else {
-        return RanWith::default();
-    };
+pub(in crate::host) fn runs_with_now(host: &SharedHost, session: &chat::Session) -> RanWith {
     let handle = live_chat(host, session);
     let owed = handle
         .as_ref()
@@ -39,15 +36,7 @@ fn ran_with(host: &SharedHost, registry: &SharedRegistry, agent: &Agent) -> RanW
         .or_else(|| session.launch.session_id.clone())
         .and_then(|conversation| host.services().owed_modes().kept(&conversation));
     let shown = || handle.as_ref()?.permission_mode_ahead();
-    let saved = || {
-        registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .agent_chosen_mode(agent.id)
-            .ok()
-            .flatten()
-    };
-    let permission_mode = owed.or_else(shown).or_else(saved);
+    let permission_mode = owed.or_else(shown);
     let snapshot = handle.and_then(|handle| handle.snapshot(None));
     RanWith {
         permission_mode,
@@ -63,6 +52,23 @@ fn ran_with(host: &SharedHost, registry: &SharedRegistry, agent: &Agent) -> RanW
         // Opening it again has the agent name this one.
         account: account_selection::running_account(host, session).map(|account| account.id()),
     }
+}
+
+/// As [`runs_with_now`], for the chat of `agent`.
+fn ran_with(host: &SharedHost, registry: &SharedRegistry, agent: &Agent) -> RanWith {
+    let Some(session) = hosted_chat(agent) else {
+        return RanWith::default();
+    };
+    let mut with = runs_with_now(host, session);
+    if with.permission_mode.is_none() {
+        with.permission_mode = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_chosen_mode(agent.id)
+            .ok()
+            .flatten();
+    }
+    with
 }
 
 /// What the chat of `agent` runs with before a person first uses it, where its
@@ -84,18 +90,47 @@ pub(super) fn before_use(
 }
 
 /// A person is about to allow or set something in the chat of `agent`, which
-/// stays with its automation. The caller holds the agent's gate, and neither
-/// the host nor the registry.
-pub(super) fn note_use(
+/// stays with its automation. `before` is what it ran with before they first
+/// did, where that was read already. The caller holds the agent's gate, and
+/// neither the host nor the registry.
+pub(in crate::host) fn note_use(
     host: &SharedHost,
     registry: &SharedRegistry,
     agent: &Agent,
+    before: Option<RanWith>,
 ) -> Result<(), String> {
-    let before = before_use(host, registry, agent)?;
+    let before = match before {
+        Some(before) => before,
+        None => before_use(host, registry, agent)?,
+    };
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .note_person_use(agent.id, &before, now())
+}
+
+/// As [`note_use`], for an answer given from outside the conversation `chat`.
+pub(in crate::host) fn note_answer(host: &SharedHost, chat: TerminalId) -> Result<(), String> {
+    let Some(registry) = host.services().execution_registry() else {
+        return Ok(());
+    };
+    let agent = || {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_for_session(chat)
+    };
+    let Some(bound) = agent()?.filter(|bound| matches!(bound.origin, Origin::Automation { .. }))
+    else {
+        return Ok(());
+    };
+    let gate = agent_gate(host, bound.id);
+    let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    // Read under the gate: an adoption may have moved the agent since.
+    match agent()? {
+        Some(agent) if agent.id == bound.id => note_use(host, &registry, &agent, None),
+        _ => Ok(()),
+    }
 }
 
 fn give_away(host: &SharedHost, registry: &SharedRegistry, agent: AgentId) -> Result<(), String> {
@@ -171,26 +206,13 @@ pub(super) fn reopen(
     let conversation = source.launch.session_id.clone();
     let conversation = conversation.unwrap_or_else(|| source.id.to_string());
     owed_modes::owe(host, &conversation, with.permission_mode.as_deref())?;
-    let session = {
-        let _defined = host.execution().open_as_defined(conversation);
-        resume(host, registry, &agent, source)?
-    };
-    // Claude takes its model as it starts. A thread keeps its own.
-    if agent.spec.provider == crate::agent::Provider::Codex
-        && let Err(error) = settings::put_back(host, &session, with)
-    {
-        tracing::warn!(agent = %agent.id, error = %error.message, "cannot put an automation's chat back to its model");
-        if !error.retryable {
-            give_away(host, registry, agent.id)?;
-            return Err(NOT_PUT_BACK.into());
-        }
-        return Err(error.message);
-    }
-    Ok(())
+    let _defined = host.execution().open_as_defined(conversation);
+    resume(host, registry, &agent, source).map(drop)
 }
 
 /// Refuses a run its turn in `session` unless the chat has the permissions of
-/// `with`, or less, which its process says once it has started. The caller holds the agent's gate, so nobody changes them
+/// `with`, or less, which its process says once it has started. A Codex thread
+/// keeps its model, so that is given back first, each time it is tried. The caller holds the agent's gate, so nobody changes them
 /// before the run is sent.
 pub(super) fn confirm(
     host: &SharedHost,
@@ -211,6 +233,18 @@ pub(super) fn confirm(
                 return Err(STILL_STARTING.into());
             }
             std::thread::sleep(Duration::from_millis(20));
+        }
+        if let PutBack::To(with) = with
+            // Claude takes its model as it starts.
+            && agent.spec.provider == crate::agent::Provider::Codex
+            && let Err(error) = settings::put_back(host, session, with)
+        {
+            tracing::warn!(agent = %agent.id, error = %error.message, "cannot put an automation's chat back to its model");
+            if error.retryable {
+                return Err(error.message);
+            }
+            give_away(host, registry, agent.id)?;
+            return Err(NOT_PUT_BACK.into());
         }
         continuation::restored(host, session.id, handle, until, until, false).map_err(
             |rejection| match rejection {

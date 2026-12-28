@@ -3777,7 +3777,7 @@ fn defer_interactive_claim(
     if !host.chat_presentation().has_deferred_native() {
         return false;
     }
-    let (instance, handle, provider) = {
+    let (instance, handle, session) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if !input_has_deferred_authority(&state, client, chat) {
             return false;
@@ -3786,12 +3786,17 @@ fn defer_interactive_claim(
         (
             record.execution_instance(),
             record.handle(),
-            record.session().launch.provider,
+            record.session(),
         )
     };
-    if !super::agent_execution::claims_deferred_interaction(host, &handle, provider, command) {
+    let provider = session.launch.provider;
+    let claims =
+        super::agent_execution::claims_deferred_interaction(host, &handle, provider, command);
+    if !claims && command.answered_request().is_none() {
         return true;
     }
+    // Read before the command is applied, which can change it.
+    let before = super::agent_execution::runs_with_now(host, &session);
     // The normal path claims before sending. This one records that same
     // intention against the exact attachment, without queueing the command.
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -3800,7 +3805,18 @@ fn defer_interactive_claim(
     {
         return false;
     }
-    state.workspace_deferred_interaction.insert(chat, instance);
+    if claims {
+        state.workspace_deferred_interaction.insert(chat, instance);
+    }
+    if state
+        .workspace_deferred_use
+        .get(&chat)
+        .is_none_or(|(noted, _)| *noted != instance)
+    {
+        state
+            .workspace_deferred_use
+            .insert(chat, (instance, before));
+    }
     true
 }
 
