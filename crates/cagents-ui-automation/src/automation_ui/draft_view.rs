@@ -124,30 +124,11 @@ impl Draft {
         .spacing(space::S)
         .width(Length::Fill);
         if self.runs_on_merges() {
-            schedule = schedule
-                .push(form_row(
-                    "Which merges",
-                    crate::ui_controls::field::select(
-                        SCOPES.iter().map(|scope| scope.label()).collect::<Vec<_>>(),
-                        SCOPES.iter().position(|scope| *scope == self.scope),
-                        Action::Scope,
-                    )
-                    .name("Which merges"),
-                ))
-                .push(crate::design::caption(
-                    "Runs once for each merged pull request that came from a worktree, unless its branch has moved since. The agent is told which pull request and worktree. With no window open, a run can start up to ten minutes after the merge.",
-                ));
+            schedule = schedule.push(crate::design::caption(
+                "Only pull requests from one of your worktrees count. The agent is told which one merged.",
+            ));
         } else if self.stewards() {
             schedule = schedule
-                .push(form_row(
-                    "Which items",
-                    crate::ui_controls::field::select(
-                        SCOPES.iter().map(|scope| scope.label()).collect::<Vec<_>>(),
-                        SCOPES.iter().position(|scope| *scope == self.scope),
-                        Action::Scope,
-                    )
-                    .name("Which items"),
-                ))
                 .push(form_row(
                     "At once",
                     crate::ui_controls::field::select(
@@ -160,47 +141,26 @@ impl Draft {
                     .name("At once"),
                 ))
                 .push(self.placeholders());
-            if !self.extra_triggers.is_empty() {
-                schedule = schedule.push(crate::design::caption(
-                    "Saving with this trigger will remove the existing additional triggers.",
-                ));
-            }
-        } else if self.answers_prompts() {
-            schedule = schedule
-                .push(form_row(
-                    "Which requests",
-                    crate::ui_controls::field::select(
-                        SCOPES.iter().map(|scope| scope.label()).collect::<Vec<_>>(),
-                        SCOPES.iter().position(|scope| *scope == self.scope),
-                        Action::Scope,
-                    )
-                    .name("Which requests"),
-                ))
-                .push(crate::design::caption(
-                    "Each run is given the permission requests that are waiting. It answers each as you would, or leaves it for you, and you can always answer first. An automation for one project goes before one for every project.",
-                ));
-            if !self.extra_triggers.is_empty() {
-                schedule = schedule.push(crate::design::caption(
-                    "Saving with this trigger will remove the existing additional triggers.",
-                ));
-            }
         } else if self.is_external() {
             schedule = schedule
                 .push(row_input(
                     "Trigger label",
-                    "e.g. wacli-ai, cron-bridge, script",
+                    "Optional, e.g. deploy script",
                     &self.trigger_label,
                     Field::TriggerLabel,
                     ROW_FIELD_WIDTH,
                 ))
-                .push(crate::design::caption(
-                    "Starts whenever an external tool runs `cagents bot trigger <id>` (with optional `--input` or `--stdin`).",
-                ));
+                .push(crate::design::caption(match self.base {
+                    Some((id, _)) => format!(
+                        "Start it with `cagents bot trigger {id}`. Add `--input` or `--stdin` to give the agent text."
+                    ),
+                    None => "Start it with `cagents bot trigger ID`. Add `--input` or `--stdin` to give the agent text.".to_owned(),
+                }));
         } else if self.is_shell_command() {
             schedule = schedule
                 .push(row_input(
                     "Trigger command",
-                    "e.g. wacli-ai poll --unread",
+                    "e.g. ./check-inbox --unread",
                     &self.trigger_command,
                     Field::TriggerCommand,
                     ROW_FIELD_WIDTH,
@@ -220,7 +180,7 @@ impl Draft {
                     SHORT_FIELD_WIDTH,
                 ))
                 .push(crate::design::caption(
-                    "Runs the command on this interval. When it exits with 0, a run starts and is given its output. Output that hasn't changed since the last run starts another only after 5 minutes or more.",
+                    "The command runs as you, outside the agent's permissions. When it exits with 0, a run starts and is given its output. The same output again starts another only after 5 minutes.",
                 ));
         } else {
             schedule = schedule.push(form_row(
@@ -262,16 +222,14 @@ impl Draft {
             });
             schedule = schedule.push(self.timezone_picker()).push(self.next_run());
         }
-        let place = self.place();
+        if !self.extra_triggers.is_empty() && (self.answers_prompts() || self.stewards()) {
+            schedule = schedule.push(crate::design::caption(
+                "This trigger can't be combined with others. Saving removes them.",
+            ));
+        }
         let mut fields = widget::column::with_capacity(12)
             .spacing(space::M)
             .width(Length::Fill);
-        if let Some(reference) = &self.builtin {
-            fields = fields.push(crate::design::caption(format!(
-                "Built-in: {}. Your edits are kept when cagents updates its default.",
-                builtin::name(&reference.key).unwrap_or(&reference.key)
-            )));
-        }
         // A saved automation is often edited to rename it; a new one is
         // named from its instructions.
         if self.base.is_some() {
@@ -286,41 +244,27 @@ impl Draft {
             .into(),
             schedule.into(),
             crate::design::horizontal_rule(),
-            place,
-            self.permissions(),
+            self.place_fields(),
+        ]);
+        fields = fields.push_maybe(self.permissions()).push(
             crate::ui_controls::button::disclosure(
                 "Show more settings",
                 "Hide more settings",
                 self.advanced,
             )
-            .on_press(Action::ToggleAdvanced)
-            .into(),
-        ]);
+            .on_press(Action::ToggleAdvanced),
+        );
         if self.advanced {
             fields = fields
                 .push(self.agent_settings(models, turned_off))
                 .push(crate::design::horizontal_rule())
                 .push(self.run_settings());
         }
-        let saving = if self.base.is_some() {
-            "Changing its instructions, what starts it or how it runs pauses it until you enable it again."
-        } else {
-            "It's saved paused. Enable it to start its runs."
-        };
-        let overlap = if self.answers_prompts() {
-            "Requests made during a run wait for the next."
-        } else if self.runs_on_merges() {
-            "A merge during a run waits for it to finish."
-        } else if self.stewards() {
-            "Items wait in the queue until it has room for them."
-        } else if self.is_external() {
-            "A trigger that arrives during a run is skipped, and `cagents bot trigger` says so."
-        } else if self.is_shell_command() {
-            "The command isn't run during a run."
-        } else {
-            "A run is skipped if the one before is still going, or if it's missed by more than 15 minutes."
-        };
-        fields = fields.push(crate::design::caption(format!("{saving} {overlap}")));
+        if self.pauses(models, commands) {
+            fields = fields.push(crate::design::caption(
+                "Saving pauses it. Enable it again to go on.",
+            ));
+        }
         widget::container(fields)
             .max_width(FORM_WIDTH)
             .width(Length::Fill)
@@ -361,7 +305,7 @@ impl Draft {
             ));
         }
         part.push(crate::design::caption(
-            "Each run follows the command's instructions as they are when it starts. Its agent, account and permissions are the ones chosen here, not the command's.",
+            "Later changes to the command count here too. Its agent, account and permissions don't: those are set here.",
         ))
         .into()
     }
@@ -460,7 +404,7 @@ pub(super) fn steward_lack(prompt: &str) -> Option<&'static str> {
         .any(has)
     {
         Some(
-            "So far it names no item, so for one without a worktree, the agent can’t tell which is meant.",
+            "Without {pull_request}, {branch} or {worktree}, the agent can’t always tell which item it’s for.",
         )
     } else if !has("{mode}") {
         Some("Without {mode}, the agent can’t tell which items you marked to be merged.")
@@ -486,10 +430,8 @@ impl Draft {
             })
             .collect::<Vec<_>>();
         let mut column = widget::column::with_children(vec![
-            crate::design::caption(
-                "Each run works on one item you marked, in its worktree if it has one. Your instructions are sent as written, with these filled in for the item. The names of its folder and branch follow them, marked as data:",
-            )
-            .into(),
+            crate::design::caption("In the instructions, these stand for the item a run works on:")
+                .into(),
             widget::row::with_children(names)
                 .spacing(space::XS)
                 .wrap()
@@ -502,62 +444,34 @@ impl Draft {
         column.into()
     }
 
-    /// The project it runs in (or a project-agnostic bot workspace), then which
-    /// of the project's checkouts.
-    fn place(&self) -> Element<'_, Action> {
-        let mut column = widget::column::with_children(vec![
-            crate::ui_controls::field::checkbox(self.project_agnostic)
-                .label("Project-agnostic bot (runs without an open project)")
-                .on_toggle(Action::ProjectAgnostic)
-                .into(),
-        ])
+    /// Whose events start it and where it runs, then which of the project's
+    /// checkouts.
+    fn place_fields(&self) -> Element<'_, Action> {
+        let label = if self.watches() {
+            "Projects"
+        } else {
+            "Project"
+        };
+        let place = self.place();
+        let (names, places): (Vec<_>, Vec<_>) = self.places().into_iter().unzip();
+        let chosen = places.iter().position(|offered| Some(*offered) == place);
+        let mut column = widget::column::with_children(vec![form_row(
+            label,
+            crate::ui_controls::field::select(names, chosen, move |choice| {
+                Action::Place(places[choice])
+            })
+            .name(label),
+        )])
         .spacing(space::S)
         .width(Length::Fill);
-        if self.project_agnostic {
-            column = column.push(crate::design::caption(
-                "Runs in its own persistent bot workspace and keeps running even when no project folders are open.",
-            ));
-            return column.into();
-        }
-        if self.targets.is_empty() {
-            column = column.push(crate::design::caption(
-                "No project folders are open. Open a project folder to run this bot in a project, or keep “Project-agnostic bot” checked.",
-            ));
-            return column.into();
-        }
-        let projects = self.projects();
         let checkouts = self.project_targets();
-        let names = projects
-            .iter()
-            .map(|index| {
-                let name = &self.targets[*index].project;
-                let same = projects
-                    .iter()
-                    .filter(|other| self.targets[**other].project == *name)
-                    .count();
-                if same > 1 {
-                    format!(
-                        "{name} ({})",
-                        crate::ui_controls::display_path(crate::workspace_model::primary_checkout(
-                            &self.targets[*index].target.repository
-                        ))
-                    )
-                } else {
-                    name.clone()
-                }
-            })
-            .collect::<Vec<_>>();
-        let chosen = projects
-            .iter()
-            .position(|index| checkouts.first() == Some(index));
-        column = column.push(form_row(
-            "Project",
-            crate::ui_controls::field::select(names, chosen, move |choice| {
-                Action::Project(projects[choice])
-            })
-            .name("Project"),
-        ));
-        if checkouts.len() > 1 {
+        // Which checkout is nothing to choose for an agent that only reads,
+        // unless the one it has is gone.
+        if matches!(place, Some(Place::Project(_)))
+            && checkouts.len() > 1
+            && (!self.answers_prompts()
+                || self.gone_checkout.is_some() && self.gone_checkout == self.target)
+        {
             let labels = checkouts
                 .iter()
                 .map(|index| self.targets[*index].label.clone())
@@ -573,32 +487,45 @@ impl Draft {
                 .name("Worktree"),
             ));
         }
-        // Runs from the steward queue have their item's worktree where there
-        // is one, and those that answer requests only read.
-        if !self.stewards() && !self.answers_prompts() {
-            column = column.push(crate::design::caption(
-                "Runs work in this checkout itself, uncommitted changes included.",
-            ));
-        }
-        column.into()
+        column
+            .push_maybe(self.place_effect().map(crate::design::caption))
+            .into()
+    }
+
+    /// What the choice of place doesn't say of it.
+    fn place_effect(&self) -> Option<&'static str> {
+        let place = self.place()?;
+        Some(if self.answers_prompts() {
+            "Leaves anything it's unsure of to you. You can always answer first."
+        } else {
+            match (place, self.stewards()) {
+                (Place::OwnFolder | Place::KeptCheckout, true) => {
+                    "An item without a worktree is worked on in its project's main checkout, uncommitted changes included."
+                }
+                (Place::Project(_), true) => {
+                    "An item without a worktree is worked on in this checkout, uncommitted changes included."
+                }
+                (Place::OwnFolder, false) => "Runs share a folder of their own.",
+                (_, false) => "Runs work in this checkout itself, uncommitted changes included.",
+            }
+        })
     }
 
     /// What its agent may do, and what becomes of a run that has to ask.
-    fn permissions(&self) -> Element<'_, Action> {
+    fn permissions(&self) -> Option<Element<'_, Action>> {
         let provider = provider(self.provider);
         if self.answers_prompts() {
             // Its agent reads conversation anyone could have put words in, so
-            // it never writes or stops to ask.
-            return crate::design::caption(
-                match crate::automations::prompts::read_only_mode(provider) {
-                    Some(_) => "It reads what other agents wrote, so it runs read-only: it can't change files or ask for more.".to_owned(),
-                    None => format!(
-                        "{} can't answer permission requests, because it has no mode that only reads.",
+            // it never writes or stops to ask, which turning it on says.
+            return crate::automations::prompts::read_only_mode(provider)
+                .is_none()
+                .then(|| {
+                    crate::design::caption(format!(
+                        "{} can't answer permission requests, because it has no read-only mode.",
                         provider.label()
-                    ),
-                },
-            )
-            .into();
+                    ))
+                    .into()
+                });
         }
         let choices = self.permission_choices();
         let mut column = widget::column::with_children(Vec::new())
@@ -621,13 +548,15 @@ impl Draft {
                 .name("Permissions"),
             ));
         }
-        column
-            .push(crate::design::caption(permission_effect(
-                provider,
-                optional(&self.permission).as_deref(),
-                while_asking(self.stewards(), self.runs_on_merges()),
-            )))
-            .into()
+        Some(
+            column
+                .push(crate::design::caption(permission_effect(
+                    provider,
+                    optional(&self.permission).as_deref(),
+                    while_asking(self.stewards(), self.runs_on_merges()),
+                )))
+                .into(),
+        )
     }
 
     /// Which agent runs it, and as whom.
@@ -644,9 +573,11 @@ impl Draft {
                 "Runs may move to another account when this one is out of usage. Choose it again to keep them on it.",
             ),
             DraftAccount::Listed(_) => {
-                Some("Every run stays on this account, and waits while it is out or signed out.")
+                Some("Runs wait while this account is out of usage or signed out.")
             }
-            DraftAccount::Gone => Some("The account it was saved with is no longer listed."),
+            DraftAccount::Gone => {
+                Some("The account it was saved with is no longer listed. Choose another.")
+            }
         };
         widget::column::with_children(vec![
             form_row(
@@ -694,24 +625,15 @@ impl Draft {
         if self.base.is_none() {
             runs = runs.push(self.name_field());
         }
-        let (same, taken_over) = match self.surface {
-            Surface::Chat => (
-                "Continue in the same chat",
-                "If you take over the chat, the next run starts a new one.",
-            ),
-            Surface::Terminal => (
-                "Continue in the same terminal",
-                "If you take over the terminal, the next run starts a new one.",
-            ),
-        };
         if !self.stewards() {
-            runs = runs
-                .push(
-                    crate::ui_controls::field::checkbox(self.reuse)
-                        .label(same)
-                        .on_toggle(Action::Reuse),
-                )
-                .push_maybe(self.reuse.then(|| crate::design::caption(taken_over)));
+            runs = runs.push(
+                crate::ui_controls::field::checkbox(self.reuse)
+                    .label(match self.surface {
+                        Surface::Chat => "Continue in the same chat",
+                        Surface::Terminal => "Continue in the same terminal",
+                    })
+                    .on_toggle(Action::Reuse),
+            );
         }
         if self.reuses() {
             let times = self.reuse_times();
@@ -740,7 +662,7 @@ impl Draft {
             if self.precheck {
                 runs = runs
                     .push(crate::design::caption(
-                        "If the command fails, the agent isn't started. It runs in the project or worktree.",
+                        "If it fails, the agent isn't started. It runs as you, outside the agent's permissions.",
                     ))
                     .push(
                         crate::ui_controls::field::editor("Command to run first", &self.shell)
@@ -774,12 +696,8 @@ impl Draft {
         )])
         .spacing(space::XS);
         if let Some(matches) = &self.timezone_matches {
-            if matches.is_empty() {
-                column = column.push(crate::design::caption(if self.timezone.trim().is_empty() {
-                    "Type a city or region to find its timezone."
-                } else {
-                    "No timezone matches this search."
-                }));
+            if matches.is_empty() && !self.timezone.trim().is_empty() {
+                column = column.push(crate::design::caption("No timezone matches this search."));
             }
             for name in matches.iter().copied() {
                 column = column.push(

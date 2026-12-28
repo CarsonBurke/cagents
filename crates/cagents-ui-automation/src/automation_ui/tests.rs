@@ -2,6 +2,12 @@ use super::test_support::*;
 use super::*;
 use crate::chat::Model;
 
+/// The places offered in a window with one project, and whose events each is.
+const WATCHED: [(Place, PromptScope); 2] = [
+    (Place::OwnFolder, PromptScope::Everywhere),
+    (Place::Project(0), PromptScope::Project),
+];
+
 #[test]
 fn a_row_answering_in_every_project_names_no_single_project() {
     let label = |when| {
@@ -30,10 +36,10 @@ fn a_row_answering_in_every_project_names_no_single_project() {
 
 #[test]
 fn an_automation_a_merge_starts_edits_and_saves_as_one() {
-    for (index, scope) in SCOPES.into_iter().enumerate() {
+    for (place, scope) in WATCHED {
         let (mut state, _) = editing(None, None);
         state.update(Action::Trigger(PULL_REQUEST_MERGED));
-        state.update(Action::Scope(index));
+        state.update(Action::Place(place));
         let draft = state.draft.as_ref().unwrap();
         assert!(draft.runs_on_merges());
         assert!(!draft.answers_prompts());
@@ -52,13 +58,13 @@ fn an_automation_a_merge_starts_edits_and_saves_as_one() {
 
 #[test]
 fn an_automation_on_the_steward_queue_edits_and_saves_as_one() {
-    for (index, scope) in SCOPES.into_iter().enumerate() {
+    for (place, scope) in WATCHED {
         let (mut state, _) = editing(None, None);
         // Neither has a place in a run about one item in its own worktree.
         state.update(Action::Reuse(true));
         state.update(Action::Precheck(true));
         state.update(Action::Trigger(STEWARD_QUEUE));
-        state.update(Action::Scope(index));
+        state.update(Action::Place(place));
         let draft = state.draft.as_ref().unwrap();
         let first = draft.definition(&state.models, &[]).unwrap();
         assert_eq!(first.when, When::StewardQueue { scope, at_once: 1 });
@@ -2840,7 +2846,7 @@ fn an_empty_list_is_not_claimed_while_reading_or_after_a_failed_read() {
         ..Default::default()
     };
     assert!(says(&loaded, "No automations yet"));
-    // Project-agnostic bots are supported even with no open project.
+    // One without a project can be made with none open.
     loaded.has_targets = false;
     assert!(says(&loaded, "No automations yet"));
     assert!(!says(&loaded, "Open a project to use automations"));
@@ -4458,7 +4464,7 @@ fn an_older_automation_may_leave_its_account_until_one_is_picked() {
         draft.definition(&state.models, &[]).unwrap().account_chosen
     };
     const MOVES: &str = "Runs may move to another account";
-    const STAYS: &str = "Every run stays on this account";
+    const STAYS: &str = "Runs wait while this account is out of usage or signed out.";
     assert!(says(&open(&[]), STAYS));
 
     let mut state = open(std::slice::from_ref(&saved));
@@ -8744,10 +8750,14 @@ fn permissions_are_chosen_from_those_the_agent_has() {
     assert!(!state.draft.as_ref().unwrap().dirty());
 }
 
-/// A project is chosen before one of its checkouts, and starts at its first.
-#[test]
-fn a_place_is_a_project_then_one_of_its_checkouts() {
-    let target = |project: &str, label: &str, directory: &str| TargetChoice {
+/// Two projects, the first with two checkouts.
+fn atlas_and_notes() -> Vec<TargetChoice> {
+    [
+        ("atlas", "Main checkout", "/atlas"),
+        ("atlas", "feat/export", "/worktrees/export"),
+        ("notes", "Main checkout", "/notes"),
+    ]
+    .map(|(project, label, directory)| TargetChoice {
         project: project.into(),
         label: label.into(),
         target: Target {
@@ -8757,17 +8767,263 @@ fn a_place_is_a_project_then_one_of_its_checkouts() {
         },
         defaults: BTreeMap::new(),
         may_leave: Arc::default(),
+    })
+    .into()
+}
+
+/// A saved automation started by `when`, in `target` or a folder of its own.
+fn placed(when: When, target: Option<Target>) -> Automation {
+    let mut saved = automation();
+    saved.enabled = true;
+    let definition = &mut saved.definition;
+    definition.bot.project_agnostic = target.is_none();
+    definition.agent.target = target.unwrap_or_else(|| Target {
+        repository: "/data/bots/own".into(),
+        directory: "/data/bots/own".into(),
+        placement: None,
+    });
+    definition.agent.account = None;
+    if when.answers_prompts() {
+        definition.agent.provider = Provider::Codex;
+        definition.agent.permission_mode =
+            crate::automations::prompts::read_only_mode(Provider::Codex).map(Into::into);
+    }
+    definition.when = when;
+    definition.validate().unwrap();
+    saved
+}
+
+fn editing_placed(saved: &Automation) -> State {
+    let mut state = State {
+        selected: Some(saved.clone()),
+        ..State::default()
     };
-    let mut state = State::default();
-    state.set_choices(
-        vec![
-            target("atlas", "Main checkout", "/atlas"),
-            target("atlas", "feat/export", "/worktrees/export"),
-            target("notes", "Main checkout", "/notes"),
-        ],
-        Vec::new(),
-        Models::default(),
+    state.set_choices(atlas_and_notes(), Vec::new(), Models::default());
+    state.update(Action::Edit);
+    state
+}
+
+fn watching(scope: PromptScope) -> [When; 3] {
+    [
+        When::PermissionPrompt { scope },
+        When::PullRequestMerged { scope },
+        When::StewardQueue { scope, at_once: 2 },
+    ]
+}
+
+/// Every combination of trigger, scope and folder a store can hold, also in a
+/// checkout that is gone or a project that isn't open, is saved as it was, and
+/// so is it once another place was chosen and this one again.
+#[test]
+fn an_automation_opened_and_saved_unchanged_stays_as_it_was() {
+    let target = |repository: &str, directory: &str| Target {
+        repository: repository.into(),
+        directory: directory.into(),
+        placement: None,
+    };
+    let checkouts = [
+        target("/atlas", "/atlas"),
+        target("/atlas", "/worktrees/export"),
+        target("/atlas", "/worktrees/removed"),
+        target("/closed", "/closed"),
+    ];
+    let others = [
+        automation().definition.when,
+        When::External { label: None },
+        When::ShellCommand {
+            command: "true".into(),
+            interval_seconds: 60,
+            timeout_seconds: 30,
+        },
+    ];
+    let mut saved = Vec::new();
+    for target in checkouts.into_iter().map(Some).chain([None]) {
+        for when in others
+            .clone()
+            .into_iter()
+            .chain(watching(PromptScope::Everywhere))
+        {
+            saved.push(placed(when, target.clone()));
+        }
+        if target.is_some() {
+            for when in watching(PromptScope::Project) {
+                saved.push(placed(when, target.clone()));
+            }
+        }
+    }
+    for saved in saved {
+        let mut state = editing_placed(&saved);
+        let unchanged = |state: &State, how: &str| {
+            let draft = state.draft.as_ref().unwrap();
+            let what = (how, &saved.definition.when, &saved.definition.agent.target);
+            assert!(!draft.dirty(), "{what:?}");
+            let sent = draft.definition(&state.models, &[]).unwrap();
+            assert!(sent.saved_as(&saved.definition), "{what:?}: {sent:?}");
+            assert!(!sent.needs_consent_again(&saved.definition, false));
+        };
+        unchanged(&state, "opened");
+
+        // Kept through a restart of the window with something else written.
+        state.update(Action::Field(Field::Name, "Renamed".into()));
+        let left = state.unsent();
+        let mut back = editing_placed(&saved);
+        back.update(Action::CancelEdit);
+        back.restore_unsent(left);
+        back.update(Action::Edit);
+        back.update(Action::Field(Field::Name, saved.definition.name.clone()));
+        unchanged(&back, "restored");
+        state.update(Action::Field(Field::Name, saved.definition.name.clone()));
+
+        let draft = state.draft.as_ref().unwrap();
+        let place = draft.place().expect("what it has is among the choices");
+        let checkout = draft.target;
+        let places = draft.places();
+        assert!(places.iter().any(|(_, offered)| *offered == place));
+        for (_, other) in places {
+            state.update(Action::Place(other));
+            state.update(Action::Place(place));
+            if let (Place::Project(_), Some(checkout)) = (place, checkout) {
+                state.update(Action::Target(checkout));
+            }
+            unchanged(&state, "chosen again");
+        }
+    }
+}
+
+/// One choice sets whose events count, the project, and whether the runs have
+/// a folder of their own.
+#[test]
+fn the_place_chosen_sets_scope_project_and_folder_together() {
+    let place_of = |state: &State| {
+        let sent = state
+            .draft
+            .as_ref()
+            .unwrap()
+            .definition(&state.models, &[])
+            .unwrap();
+        (
+            sent.when.scope(),
+            sent.bot.project_agnostic,
+            sent.agent.target.directory.display().to_string(),
+        )
+    };
+    let names = |state: &State| {
+        let places = state.draft.as_ref().unwrap().places();
+        places.into_iter().map(|(name, _)| name).collect::<Vec<_>>()
+    };
+    let atlas = atlas_and_notes()[0].target.clone();
+
+    let mut state = editing_placed(&placed(automation().definition.when, Some(atlas.clone())));
+    assert_eq!(names(&state), ["None", "atlas", "notes"]);
+    state.update(Action::Place(Place::Project(2)));
+    assert_eq!(place_of(&state), (None, false, "/notes".into()));
+    state.update(Action::Place(Place::OwnFolder));
+    assert_eq!(place_of(&state), (None, true, String::new()));
+
+    for (index, when) in [PERMISSION_PROMPT, PULL_REQUEST_MERGED, STEWARD_QUEUE]
+        .into_iter()
+        .zip(watching(PromptScope::Everywhere))
+    {
+        // Begun on a schedule in a project, it watches every project from a
+        // folder of its own, not from that one.
+        let scheduled = placed(automation().definition.when, Some(atlas.clone()));
+        let mut state = editing_placed(&scheduled);
+        state.update(Action::Trigger(index));
+        assert_eq!(names(&state), ["Every project", "atlas", "notes"]);
+        let every = Some(PromptScope::Everywhere);
+        assert_eq!(place_of(&state), (every, true, String::new()));
+        state.update(Action::Place(Place::Project(2)));
+        let one = Some(PromptScope::Project);
+        assert_eq!(place_of(&state), (one, false, "/notes".into()));
+
+        // One saved in a checkout keeps it, and says so where its agent can
+        // change files there.
+        let state = editing_placed(&placed(when, Some(atlas.clone())));
+        assert_eq!(place_of(&state), (every, false, "/atlas".into()));
+        assert_eq!(
+            names(&state)[1] == "Every project, working in atlas",
+            index != PERMISSION_PROMPT,
+            "{:?}",
+            names(&state)
+        );
+    }
+}
+
+/// An agent that only reads is asked for no worktree, but one whose worktree
+/// was removed can be given another.
+#[test]
+fn a_permission_reviewer_chooses_a_worktree_only_when_its_own_is_gone() {
+    let shown = |directory: &str, when: When| {
+        let mut target = atlas_and_notes()[0].target.clone();
+        target.directory = directory.into();
+        Outline::of(&editing_placed(&placed(when, Some(target))), 900.0, 2400.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text == "Worktree")
+    };
+    let [prompts, merges, queue] = watching(PromptScope::Project);
+    assert!(!shown("/worktrees/export", prompts.clone()));
+    assert!(shown("/worktrees/removed", prompts));
+    assert!(shown("/atlas", merges));
+    assert!(shown("/atlas", queue));
+}
+
+/// The form says that saving pauses the automation only when it will.
+#[test]
+fn the_form_says_that_saving_pauses_only_when_it_does() {
+    let says = |state: &State| Outline::of(state, 900.0, 2400.0).says("Saving pauses it");
+    let mut saved = placed(
+        When::PermissionPrompt {
+            scope: PromptScope::Everywhere,
+        },
+        Some(atlas_and_notes()[0].target.clone()),
     );
+    let mut state = editing_placed(&saved);
+    assert!(!says(&state), "nothing changed");
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    assert!(!says(&state), "a name changes nothing that runs");
+    state.update(Action::Place(Place::Project(2)));
+    assert!(says(&state));
+
+    saved.enabled = false;
+    let mut state = editing_placed(&saved);
+    state.update(Action::Place(Place::Project(2)));
+    assert!(!says(&state), "it is off already");
+}
+
+/// Restoring the default keeps the folder of its own, and the pin.
+#[test]
+fn restoring_a_built_in_keeps_a_folder_of_its_own() {
+    let mut saved = placed(
+        When::PermissionPrompt {
+            scope: PromptScope::Everywhere,
+        },
+        None,
+    );
+    saved.definition.builtin = Some(builtin::Reference {
+        key: builtin::PERMISSION_REVIEWER.into(),
+        version: 2,
+    });
+    saved.definition.bot.pinned = true;
+    let mut state = editing_placed(&saved);
+    state.update(Action::CancelEdit);
+    state.update(Action::RestoreDefault);
+    let restored = state
+        .draft
+        .as_ref()
+        .unwrap()
+        .definition(&state.models, &[])
+        .unwrap();
+    assert_eq!(restored.name, "Permission reviewer");
+    assert_eq!(restored.bot, saved.definition.bot);
+    assert_eq!(restored.agent.target, saved.definition.agent.target);
+}
+
+/// A project is chosen before one of its checkouts, and starts at its first.
+#[test]
+fn a_place_is_a_project_then_one_of_its_checkouts() {
+    let mut state = State::default();
+    state.set_choices(atlas_and_notes(), Vec::new(), Models::default());
     state.update(Action::New);
     let directory = |state: &State| {
         let draft = state.draft.as_ref().unwrap();
@@ -8779,13 +9035,13 @@ fn a_place_is_a_project_then_one_of_its_checkouts() {
     assert_eq!(state.draft.as_ref().unwrap().projects(), [0, 2]);
     assert_eq!(state.draft.as_ref().unwrap().project_targets(), [0, 1]);
     state.update(Action::Target(1));
-    state.update(Action::Project(0));
+    state.update(Action::Place(Place::Project(0)));
     assert_eq!(
         directory(&state),
         std::path::Path::new("/worktrees/export"),
         "choosing the same project again changes nothing"
     );
-    state.update(Action::Project(2));
+    state.update(Action::Place(Place::Project(2)));
     assert_eq!(directory(&state), std::path::Path::new("/notes"));
     assert_eq!(state.draft.as_ref().unwrap().project_targets(), [2]);
 }
@@ -8802,7 +9058,11 @@ fn a_placeholder_is_written_into_the_prompt_by_a_press() {
     )));
     let lack =
         |state: &State| draft_view::steward_lack(&state.draft.as_ref().unwrap().prompt.text());
-    assert!(lack(&state).unwrap().starts_with("So far it names no item"));
+    assert!(
+        lack(&state)
+            .unwrap()
+            .starts_with("Without {pull_request}, {branch} or {worktree}")
+    );
     state.update(Action::Placeholder(2));
     assert_eq!(
         state.draft.as_ref().unwrap().prompt.text().trim_end(),
@@ -9859,7 +10119,7 @@ fn switching_bot_with_extra_triggers_to_prompt_or_steward_clears_extra_triggers(
         let drawn = Outline::of(&state, 900.0, 2000.0);
         assert!(
             drawn.texts.iter().any(|(text, _)| {
-                text == "Saving with this trigger will remove the existing additional triggers."
+                text == "This trigger can't be combined with others. Saving removes them."
             }),
             "trigger {trigger_index}: expected warning caption about removing extra triggers"
         );
@@ -10001,15 +10261,6 @@ fn enabling_asks_about_what_starts_it() {
         enabling_effect(&definition),
         "A trigger that arrives during a run is skipped."
     );
-}
-
-/// The form says what the daemon does with a trigger during a run.
-#[test]
-fn the_form_says_a_trigger_during_a_run_is_skipped() {
-    let (mut state, _) = editing(None, None);
-    state.update(Action::Trigger(EXTERNAL_TRIGGER));
-    let outline = Outline::of(&state, 900.0, 1600.0);
-    assert!(outline.says("A trigger that arrives during a run is skipped"));
 }
 
 /// Resume in a bot's inspector asks what Enable… here asks, and nothing of a

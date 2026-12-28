@@ -990,13 +990,6 @@ impl Cagents {
 
         // Concise identity & status line (no redundant pill clutter).
         let mut meta = Vec::new();
-        let project_agnostic = cached
-            .map(|a| a.definition.is_project_agnostic())
-            .or_else(|| summary.map(|s| s.project_agnostic))
-            .unwrap_or(false);
-        if project_agnostic {
-            meta.push("Project-agnostic");
-        }
         if let Some(automation) = cached
             && automation.definition.session_mode == crate::automations::SessionMode::Reuse
         {

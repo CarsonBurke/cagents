@@ -22,9 +22,7 @@ pub(super) fn standing(
             if let Some(next) = &automation.next {
                 facts.push(format!("Next: {}", next_moment(calendar, next, zone)).into());
             }
-            if definition.bot.project_agnostic {
-                facts.push("Project-agnostic".into());
-            } else {
+            if !definition.bot.project_agnostic {
                 facts.push(crate::ui_controls::display_path(directory));
             }
         }
@@ -46,9 +44,7 @@ pub(super) fn standing(
         }
         When::External { .. } | When::ShellCommand { .. } => {
             facts.push(definition.when.trigger_summary().into());
-            if definition.bot.project_agnostic {
-                facts.push("Project-agnostic".into());
-            } else if !directory.as_os_str().is_empty() {
+            if !definition.bot.project_agnostic && !directory.as_os_str().is_empty() {
                 facts.push(crate::ui_controls::display_path(directory));
             }
         }
@@ -630,11 +626,9 @@ pub(super) fn input<'a>(
 /// Which project a list row's automation belongs to. One an event in every
 /// project starts belongs to none: its agent runs in whichever is open.
 pub(super) fn scope_label(row: &Summary) -> std::borrow::Cow<'_, str> {
-    if row.project_agnostic {
-        return "Project-agnostic".into();
-    }
     match row.event.as_ref().and_then(When::scope) {
         Some(PromptScope::Everywhere) => "Every project".into(),
+        _ if row.project_agnostic => "No project".into(),
         _ => crate::ui_controls::display_path(&row.directory),
     }
 }

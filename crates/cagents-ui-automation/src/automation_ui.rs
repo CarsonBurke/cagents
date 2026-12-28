@@ -109,7 +109,20 @@ const SHELL_COMMAND_TRIGGER: usize = 4;
 /// The editor's index of a run started by an item of the steward queue: the
 /// last one, which only a daemon that has the queue is offered.
 const STEWARD_QUEUE: usize = 5;
-const SCOPES: [PromptScope; 2] = [PromptScope::Everywhere, PromptScope::Project];
+/// Whose events start an automation's runs and where those work, as the one
+/// choice the editor makes of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// Every project's events, or no project where nothing is watched: runs
+    /// work in a folder of the automation's own.
+    OwnFolder,
+    /// Every project's events, with runs in the project's checkout it was
+    /// saved with: how built-ins are added, and automations were before they
+    /// could have a folder of their own.
+    KeptCheckout,
+    /// One project, by the first target listed for it.
+    Project(usize),
+}
 /// The reuse times the editor offers, in minutes; `None` keeps the agent for
 /// as long as it stays open. A saved time not among them is offered too.
 const REUSE_TIMES: [Option<u32>; 7] = [
@@ -204,8 +217,10 @@ pub enum Action {
     Account(usize),
     Model(ModelChoice),
     Effort(Option<String>),
-    /// Chooses the project it runs in, by the first target listed for it.
-    Project(usize),
+    /// Chooses whose events start it and where it runs, from
+    /// [`Draft::places`].
+    Place(Place),
+    /// Chooses which of the project's checkouts it runs in.
     Target(usize),
     /// Chooses what its agent may do, from [`Draft::permission_choices`].
     Permission(usize),
@@ -214,15 +229,12 @@ pub enum Action {
     Placeholder(usize),
     /// Chooses what starts its runs, from [`TRIGGERS`].
     Trigger(usize),
-    /// Chooses whose prompts it answers, from [`SCOPES`].
-    Scope(usize),
     /// Chooses how many items of the steward queue it works on at once: one
     /// more than this.
     AtOnce(usize),
     Schedule(usize),
     Weekday(usize),
     Reuse(bool),
-    ProjectAgnostic(bool),
     Pinned(bool),
     /// Chooses how long its agent stays for the next run, from
     /// [`Draft::reuse_times`].
@@ -662,10 +674,11 @@ struct DraftValues {
     account: DraftAccount,
     account_chosen: bool,
     target: Option<usize>,
-    project_agnostic: bool,
+    own_folder: bool,
     pinned: bool,
     trigger: usize,
-    scope: PromptScope,
+    /// Only while something is watched.
+    scope: Option<PromptScope>,
     at_once: u32,
     schedule: usize,
     weekday: usize,
@@ -687,6 +700,8 @@ pub struct Draft {
     base: Option<(Uuid, u64)>,
     /// The saved definition this edits, as it was at that revision.
     saved: Option<Box<Definition>>,
+    /// Whether that is on, so that an edit may pause it.
+    enabled: bool,
     /// What was sent to be saved since then, whose replies may have been lost.
     sent: Vec<Definition>,
     /// Why its last save was refused, while the automation is read again.
@@ -721,8 +736,18 @@ pub struct Draft {
     /// Whether that was picked for it here or before, rather than only saved
     /// with it; see [`Definition::account_chosen`].
     account_chosen: bool,
+    /// The checkout of the project chosen, which stays while none is; see
+    /// [`Draft::working_target`].
     target: Option<usize>,
+    /// Whether it has no project, unless it watches something: then `scope`
+    /// says.
     project_agnostic: bool,
+    /// The checkout it was saved with where every project's events start it.
+    kept_checkout: Option<usize>,
+    /// Whether its runs work there while every project's events start it.
+    in_kept_checkout: bool,
+    /// The checkout it was saved with, where that is no longer listed.
+    gone_checkout: Option<usize>,
     pinned: bool,
     extra_triggers: Vec<When>,
     /// What starts its runs: an index into [`TRIGGERS`].
@@ -774,6 +799,7 @@ impl Draft {
             new_id: Uuid::new_v4(),
             base: None,
             saved: None,
+            enabled: false,
             sent: Vec::new(),
             refusal: None,
             replaces: false,
@@ -798,6 +824,9 @@ impl Draft {
             account_chosen: false,
             target: (!targets.is_empty()).then_some(0),
             project_agnostic: targets.is_empty(),
+            kept_checkout: None,
+            in_kept_checkout: false,
+            gone_checkout: None,
             pinned: false,
             extra_triggers: Vec::new(),
             trigger: 0,
@@ -824,6 +853,7 @@ impl Draft {
         if let Some(automation) = existing {
             value.base = Some((automation.id, automation.revision));
             value.saved = Some(Box::new(automation.definition.clone()));
+            value.enabled = automation.enabled;
             value.fill(&automation.definition);
         }
         value.reveal_hidden_settings();
@@ -888,30 +918,33 @@ impl Draft {
                         )
                     },
                 );
-            let label = self
+            let checkout = self
                 .targets
                 .iter()
-                .find(|entry| entry.target.directory == definition.agent.target.directory)
-                .map_or_else(
-                    || {
-                        format!(
-                            "{} (no longer listed)",
-                            folder_name(&definition.agent.target.directory)
-                        )
-                    },
-                    // The checkout is there; what differs is where its runs show.
-                    |entry| {
-                        format!(
-                            "{}, {}",
-                            entry.label,
-                            if definition.agent.target.channel().is_some() {
-                                "in a chosen channel"
-                            } else {
-                                "shown with its worktree"
-                            }
-                        )
-                    },
-                );
+                .find(|entry| entry.target.directory == definition.agent.target.directory);
+            if checkout.is_none() {
+                self.gone_checkout = self.target;
+            }
+            let label = checkout.map_or_else(
+                || {
+                    format!(
+                        "{} (no longer listed)",
+                        folder_name(&definition.agent.target.directory)
+                    )
+                },
+                // The checkout is there; what differs is where its runs show.
+                |entry| {
+                    format!(
+                        "{}, {}",
+                        entry.label,
+                        if definition.agent.target.channel().is_some() {
+                            "in a chosen channel"
+                        } else {
+                            "shown with its worktree"
+                        }
+                    )
+                },
+            );
             self.targets.push(TargetChoice {
                 project,
                 label,
@@ -920,6 +953,9 @@ impl Draft {
                 may_leave,
             });
         }
+        self.in_kept_checkout = definition.when.scope() == Some(PromptScope::Everywhere)
+            && !definition.bot.project_agnostic;
+        self.kept_checkout = self.target.filter(|_| self.in_kept_checkout);
         self.reuse = definition.session_mode == SessionMode::Reuse;
         self.reuse_minutes = definition.reuse_minutes;
         self.prompt = text_editor::Content::with_text(&definition.prompt);
@@ -1062,11 +1098,11 @@ impl Draft {
             provider: self.provider,
             account: self.account,
             account_chosen: self.account_chosen,
-            target: self.target,
-            project_agnostic: self.project_agnostic,
+            target: self.working_target(),
+            own_folder: self.has_own_folder(),
             pinned: self.pinned,
             trigger: self.trigger,
-            scope: self.scope,
+            scope: self.watches().then_some(self.scope),
             at_once: self.at_once,
             schedule: self.schedule,
             weekday: self.weekday,
@@ -1114,6 +1150,144 @@ impl Draft {
         (0..self.targets.len())
             .filter(|index| self.targets[*index].target.repository == chosen.target.repository)
             .collect()
+    }
+
+    /// Whether events of projects start it, so that whose do is to be chosen.
+    fn watches(&self) -> bool {
+        self.answers_prompts() || self.runs_on_merges() || self.stewards()
+    }
+
+    fn watches_every_project(&self) -> bool {
+        self.watches() && self.scope == PromptScope::Everywhere
+    }
+
+    /// Whether its runs work in a folder of the automation's own, rather than
+    /// in a project.
+    fn has_own_folder(&self) -> bool {
+        if self.watches() {
+            self.watches_every_project() && !self.in_kept_checkout
+        } else {
+            self.project_agnostic
+        }
+    }
+
+    /// The target its runs work in; none in a folder of its own, or while no
+    /// project is chosen.
+    fn working_target(&self) -> Option<usize> {
+        if self.has_own_folder() {
+            None
+        } else if self.watches_every_project() {
+            self.kept_checkout
+        } else {
+            self.target
+        }
+        .filter(|index| *index < self.targets.len())
+    }
+
+    /// The places the editor offers, with what each is called.
+    fn places(&self) -> Vec<(String, Place)> {
+        let own = if self.watches() {
+            "Every project"
+        } else {
+            "None"
+        };
+        let mut places = Vec::new();
+        match self.kept_checkout.filter(|_| self.watches()) {
+            // Its agent only reads, so where it does is no choice to make
+            // while it can start there.
+            Some(kept) if self.answers_prompts() && self.gone_checkout != Some(kept) => {
+                places.push((own.to_owned(), Place::KeptCheckout));
+            }
+            kept => {
+                places.push((own.to_owned(), Place::OwnFolder));
+                if let Some(kept) = kept {
+                    let kept = &self.targets[kept];
+                    let main = crate::workspace_model::primary_checkout(&kept.target.repository);
+                    places.push((
+                        if kept.target.directory == main {
+                            format!("{own}, working in {}", kept.project)
+                        } else {
+                            format!("{own}, working in {}, {}", kept.project, kept.label)
+                        },
+                        Place::KeptCheckout,
+                    ));
+                }
+            }
+        }
+        let projects = self.projects();
+        places.extend(projects.iter().map(|index| {
+            let choice = &self.targets[*index];
+            let same = projects
+                .iter()
+                .filter(|other| self.targets[**other].project == choice.project)
+                .count();
+            let name = if same > 1 {
+                format!(
+                    "{} ({})",
+                    choice.project,
+                    crate::ui_controls::display_path(crate::workspace_model::primary_checkout(
+                        &choice.target.repository
+                    ))
+                )
+            } else {
+                choice.project.clone()
+            };
+            (name, Place::Project(*index))
+        }));
+        places
+    }
+
+    /// The one of [`Self::places`] it has; none while its project has to be
+    /// chosen again.
+    fn place(&self) -> Option<Place> {
+        if self.has_own_folder() {
+            Some(Place::OwnFolder)
+        } else if self.watches_every_project() {
+            self.working_target().map(|_| Place::KeptCheckout)
+        } else {
+            self.project_targets().first().copied().map(Place::Project)
+        }
+    }
+
+    fn choose_place(&mut self, place: Place) {
+        let watches = self.watches();
+        match place {
+            Place::OwnFolder | Place::KeptCheckout if watches => {
+                self.scope = PromptScope::Everywhere;
+                self.in_kept_checkout = place == Place::KeptCheckout;
+            }
+            Place::OwnFolder => self.project_agnostic = true,
+            // Offered only where something is watched.
+            Place::KeptCheckout => {}
+            Place::Project(index) => {
+                // The project it is already in keeps the worktree chosen.
+                if !self.project_targets().contains(&index) {
+                    self.target = Some(index);
+                }
+                if watches {
+                    self.scope = PromptScope::Project;
+                } else {
+                    self.project_agnostic = false;
+                }
+            }
+        }
+    }
+
+    /// Whether saving it as it stands pauses an automation that is on, as the
+    /// daemon will decide it. What can't be saved yet needs a change that does.
+    fn pauses(&self, models: &Models, commands: &[commands::Summary]) -> bool {
+        let Some(saved) = self
+            .saved
+            .as_deref()
+            .filter(|_| self.enabled && self.dirty())
+        else {
+            return false;
+        };
+        self.definition(models, commands)
+            .map_or(true, |mut definition| {
+                definition.settle_account(Some(saved));
+                definition.needs_consent_again(saved, false)
+            })
     }
 
     /// The permissions its agent can start with, as a definition names them.
@@ -1252,14 +1426,17 @@ impl Draft {
         let Some(reference) = self.builtin.clone() else {
             return false;
         };
-        let Some(target) = self
-            .target
-            .and_then(|index| self.targets.get(index))
-            .map(|target| target.target.clone())
-        else {
+        let own_folder = self.has_own_folder();
+        let target = if own_folder {
+            self.saved.as_ref().map(|saved| saved.agent.target.clone())
+        } else {
+            self.working_target()
+                .map(|index| self.targets[index].target.clone())
+        };
+        let Some(target) = target else {
             return false;
         };
-        let Some(default) = builtin::default(&reference.key, target.clone()) else {
+        let Some(mut default) = builtin::default(&reference.key, target.clone()) else {
             return false;
         };
         let reuse_minutes =
@@ -1267,6 +1444,8 @@ impl Draft {
                 .then_some(self.reuse_minutes);
         let (account, chosen) = (self.account, self.account_chosen);
         let provider = self.provider;
+        default.bot.pinned = self.pinned;
+        default.bot.project_agnostic = own_folder;
         self.fill(&default);
         // An account belongs to one provider.
         if self.provider == provider {
@@ -1332,8 +1511,8 @@ impl Draft {
         };
         !self.account_chosen
             && self
-                .target
-                .and_then(|index| self.targets.get(index))
+                .working_target()
+                .map(|index| &self.targets[index])
                 .zip(self.accounts.get(account))
                 .is_some_and(|(target, account)| target.may_leave.contains(&account.id))
     }
@@ -1351,8 +1530,7 @@ impl Draft {
 
     /// The account its target starts the chosen provider's work on.
     fn default_account(&self) -> Option<&AccountId> {
-        self.targets
-            .get(self.target?)?
+        self.targets[self.working_target()?]
             .defaults
             .get(&provider(self.provider))
     }
@@ -1402,12 +1580,12 @@ impl Draft {
     /// Validates the shell-command trigger fields as entered.
     fn shell_command_when(&self) -> Result<When, String> {
         let command = self.trigger_command.clone();
-        if command.trim().is_empty()
-            || command.len() > crate::automations::MAX_PRECHECK_BYTES
-            || command.contains('\0')
-        {
+        if command.trim().is_empty() {
+            return Err("Enter the trigger command".into());
+        }
+        if command.len() > crate::automations::MAX_PRECHECK_BYTES || command.contains('\0') {
             return Err(format!(
-                "A command trigger must contain 1–{} bytes without NUL characters",
+                "The trigger command must fit in {} bytes, without NUL characters",
                 crate::automations::MAX_PRECHECK_BYTES
             ));
         }
@@ -1423,7 +1601,7 @@ impl Draft {
             })
             .ok_or_else(|| {
                 format!(
-                    "Command trigger interval must be between {} and {} seconds",
+                    "Enter how often to run the command, from {} to {} seconds",
                     crate::automations::MIN_COMMAND_TRIGGER_INTERVAL_SECONDS,
                     crate::automations::MAX_COMMAND_TRIGGER_INTERVAL_SECONDS
                 )
@@ -1436,7 +1614,7 @@ impl Draft {
             .filter(|s| (1..=crate::automations::MAX_PRECHECK_SECONDS).contains(s))
             .ok_or_else(|| {
                 format!(
-                    "Command trigger timeout must be between 1 and {} seconds",
+                    "Enter how long the command may take, from 1 to {} seconds",
                     crate::automations::MAX_PRECHECK_SECONDS
                 )
             })?;
@@ -1458,7 +1636,7 @@ impl Draft {
         };
         self.launch.check(self.models(models)).is_err()
             || ((self.runs_command().is_some() || !self.prompt.text().trim().is_empty())
-                && (self.project_agnostic || self.target.is_some())
+                && (self.has_own_folder() || self.working_target().is_some())
                 && visible_trigger_valid)
     }
 
@@ -1557,7 +1735,7 @@ impl Draft {
                 );
             }
         };
-        let target = if self.project_agnostic {
+        let target = if self.has_own_folder() {
             if let Some(saved) = self.saved.as_ref().filter(|saved| {
                 saved.bot.project_agnostic && !saved.agent.target.directory.as_os_str().is_empty()
             }) {
@@ -1570,10 +1748,9 @@ impl Draft {
                 }
             }
         } else {
-            self.target
-                .and_then(|index| self.targets.get(index))
-                .map(|choice| choice.target.clone())
-                .ok_or("Choose the project it works in")?
+            self.working_target()
+                .map(|index| self.targets[index].target.clone())
+                .ok_or("Choose a project")?
         };
         let command = self
             .runs_command()
@@ -1629,7 +1806,7 @@ impl Draft {
             builtin: self.builtin.clone(),
             bot: crate::automations::BotOptions {
                 pinned: self.pinned,
-                project_agnostic: self.project_agnostic,
+                project_agnostic: self.has_own_folder(),
                 extra_triggers: if self.answers_prompts() || self.stewards() {
                     Vec::new()
                 } else {
@@ -2231,7 +2408,7 @@ impl State {
         self.notice = None;
         true
     }
-    /// Opens a draft preconfigured as a persistent, pinned, project-agnostic bot.
+    /// Opens a draft preconfigured as a persistent, pinned bot without a project.
     pub fn start_new_bot_draft(&mut self) {
         self.notice = None;
         let mut draft = Draft::new(&self.targets, &self.accounts, None);
@@ -2512,7 +2689,7 @@ impl State {
             Action::Pause(id) => self.selected.as_ref().is_some_and(|it| it.id == *id),
             Action::AddBuiltin(_) => true,
             Action::Trigger(index) => self.draft.is_some() && *index < TRIGGERS.len(),
-            Action::Scope(index) => self.draft.is_some() && *index < SCOPES.len(),
+            Action::Place(_) => self.draft.is_some(),
             Action::AtOnce(index) => self.draft.is_some() && *index < MAX_AT_ONCE as usize,
             Action::CloseRun => self.run.is_some(),
             Action::CancelRun { automation, firing } => {
@@ -2536,7 +2713,7 @@ impl State {
             Action::Provider(index) => self.draft.as_ref().is_some_and(|draft| {
                 *index < AUTOMATION_PROVIDERS.len() && *index != draft.provider
             }),
-            Action::Target(index) | Action::Project(index) => self
+            Action::Target(index) => self
                 .draft
                 .as_ref()
                 .is_some_and(|draft| *index < draft.targets.len()),
@@ -2677,6 +2854,7 @@ impl State {
                         .iter()
                         .any(|sent| sent.saved_as(&current.definition));
                 draft.saved = Some(Box::new(current.definition.clone()));
+                draft.enabled = current.enabled;
                 self.selected = Some(*current);
                 changed.then_some(edited)
             }
@@ -4589,9 +4767,11 @@ impl State {
                     draft.advanced |= draft.needs_hidden_choice();
                 }
             }
-            Action::Scope(index) => {
-                if let (Some(draft), Some(scope)) = (&mut self.draft, SCOPES.get(index)) {
-                    draft.scope = *scope;
+            Action::Place(place) => {
+                if let Some(draft) = &mut self.draft
+                    && draft.places().iter().any(|(_, offered)| *offered == place)
+                {
+                    draft.choose_place(place);
                 }
             }
             Action::AtOnce(index) if index < MAX_AT_ONCE as usize => {
@@ -4690,15 +4870,6 @@ impl State {
                     draft.choose_account(*choice);
                 }
             }
-            Action::Project(index) => {
-                // The project it is already in keeps the worktree chosen.
-                if let Some(draft) = &mut self.draft
-                    && index < draft.targets.len()
-                    && !draft.project_targets().contains(&index)
-                {
-                    draft.target = Some(index);
-                }
-            }
             Action::Target(index) => {
                 if let Some(draft) = &mut self.draft
                     && index < draft.targets.len()
@@ -4767,14 +4938,6 @@ impl State {
             Action::Reuse(value) => {
                 if let Some(draft) = &mut self.draft {
                     draft.reuse = value;
-                }
-            }
-            Action::ProjectAgnostic(value) => {
-                if let Some(draft) = &mut self.draft {
-                    draft.project_agnostic = value;
-                    if !value && draft.target.is_none() && !draft.targets.is_empty() {
-                        draft.target = Some(0);
-                    }
                 }
             }
             Action::Pinned(value) => {
@@ -5626,15 +5789,11 @@ impl State {
                                 .icon(crate::ui_controls::Icon::Alarm.handle()),
                         )
                     } else {
-                        // Project-agnostic bots work without an open project,
-                        // while built-ins and project-scoped automations need one.
+                        // One without a project can be made while none is
+                        // open; built-ins need one.
                         let placeholder = crate::ui_controls::placeholder("No automations yet")
                             .icon(crate::ui_controls::Icon::Alarm.handle())
-                            .detail(if self.has_targets {
-                                "Run an agent on a schedule, or when an agent asks for permission, in an open project. Automations keep running while this window is closed."
-                            } else {
-                                "Create a project-agnostic bot now, or open a project folder to run project-scoped automations and built-ins. Bots keep running while this window is closed."
-                            });
+                            .detail("Run an agent on a schedule, or when something happens, such as a pull request merging. It runs with this window closed too.");
                         Some(if self.has_targets {
                             match removed_builtins.first() {
                                 Some(key) => placeholder.action(
