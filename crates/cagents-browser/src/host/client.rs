@@ -543,7 +543,7 @@ wrap_load_handler! {
             _can_go_forward: ::std::os::raw::c_int,
         ) {
             let pane = self.pane.0;
-            host::send(Event::Loading { pane, loading: is_loading == 1 }, Vec::new());
+            host::loading(pane, is_loading == 1);
             if is_loading == 0 {
                 host::certificate_gone(pane);
                 host::tell_cut_off();
@@ -689,7 +689,7 @@ wrap_display_handler! {
             }
             let written = written.take().title;
             let title = text(title).filter(|title| !title.is_empty() && *title == written);
-            host::send(Event::Title { pane: self.pane.0, title }, Vec::new());
+            host::titled(self.pane.0, title);
         }
 
         fn on_cursor_change(
@@ -917,14 +917,14 @@ wrap_request_handler! {
                 })
             });
             if let Some((url, content_type, ua)) = pdf {
-                host::send(
+                host::found_pdf(
+                    self.pane.0,
                     Event::Pdf {
                         pane: self.pane.0,
                         url,
                         content_type,
                         user_agent: ua,
                     },
-                    Vec::new(),
                 );
             } else if user_gesture != 0 && is_redirect == 0 {
                 host::send(
@@ -1031,7 +1031,7 @@ wrap_request_handler! {
             host::forget_sign_in(self.pane.0);
             let detail = text(error_string).unwrap_or_default();
             let reason = format!("the page's process ended ({:?}, code {error_code}) {detail}", status.as_ref());
-            host::send(Event::Terminated { pane: self.pane.0, reason: reason.trim_end().to_owned() }, Vec::new());
+            host::crashed(self.pane.0, reason.trim_end().to_owned());
         }
     }
 }
@@ -1089,7 +1089,7 @@ wrap_navigation_entry_visitor! {
 
 /// Sends the pane's session history, once its main frame has committed a
 /// document.
-fn send_history(pane: PaneId, browser: &BrowserHost) {
+pub fn send_history(pane: PaneId, browser: &BrowserHost) {
     if !host::has_committed(pane) {
         return;
     }

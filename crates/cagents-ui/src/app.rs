@@ -2976,6 +2976,7 @@ fn spawn_browser(
             unverified: false,
             cut_off: false,
             waiting: false,
+            elsewhere: false,
             cursor: None,
             handle,
             ime: None,

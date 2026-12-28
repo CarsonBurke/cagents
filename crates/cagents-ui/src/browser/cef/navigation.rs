@@ -101,6 +101,14 @@ impl PaneHistory {
         self.live = self.live.take().map(|_| there);
     }
 
+    /// Starts over for a page that comes from another window, whose browser
+    /// says what it went through there.
+    pub(super) fn arrived(&mut self, restore: &mut BrowserRestoreState) {
+        self.live = Some(NavigationState::running(&restore.url));
+        self.keep_scroll = false;
+        self.departed = None;
+    }
+
     /// Keeps where the pane's browser was, now that it closes.
     pub(super) fn close(&mut self, restore: &mut BrowserRestoreState) {
         store(self.live.take().as_ref(), restore);
@@ -329,6 +337,56 @@ mod tests {
             restore.history_index,
             restore.url.clone(),
         )
+    }
+
+    /// It goes back through the browser's own history, so to the page as it was
+    /// left there, and none of what this window saved is in the way.
+    #[test]
+    fn a_page_from_another_window_goes_back_where_it_went_there() {
+        let mut restore = fresh("saved");
+        let mut history = PaneHistory::default();
+        history.arrived(&mut restore);
+        report(&mut history, &mut restore, &["a", "b", "c"], 1);
+        assert_eq!(shown(&restore), (urls(&["a", "b", "c"]), 1, url("b")));
+        assert_eq!(history.traverse(&mut restore, 1), Some(Some(Step::Forward)));
+        report(&mut history, &mut restore, &["a", "b", "c"], 2);
+        assert_eq!(history.traverse(&mut restore, -1), Some(Some(Step::Back)));
+        assert_eq!(history.traverse(&mut restore, -1), Some(Some(Step::Back)));
+        assert_eq!(shown(&restore), (urls(&["a", "b", "c"]), 0, url("a")));
+        assert_eq!(history.traverse(&mut restore, -1), None);
+    }
+
+    /// The person goes on before the browser has said what the page went
+    /// through: whether it had committed the page by then or not, its list is
+    /// the history.
+    #[test]
+    fn going_on_in_a_page_that_just_arrived_keeps_its_history_right() {
+        let arrive = || {
+            let mut restore = fresh("b");
+            let mut history = PaneHistory::default();
+            history.arrived(&mut restore);
+            assert!(history.navigate(&mut restore, url("x")));
+            assert_eq!(shown(&restore), (urls(&["b", "x"]), 1, url("x")));
+            (restore, history)
+        };
+        // It gave up the page it was still loading, and "x" redirected.
+        let (mut restore, mut history) = arrive();
+        report(&mut history, &mut restore, &["y"], 0);
+        assert_eq!(shown(&restore), (urls(&["y"]), 0, url("y")));
+        // It says what it had before it takes up the load.
+        let (mut restore, mut history) = arrive();
+        report(&mut history, &mut restore, &["a", "b"], 1);
+        report(&mut history, &mut restore, &["a", "b", "x"], 2);
+        assert_eq!(shown(&restore), (urls(&["a", "b", "x"]), 2, url("x")));
+        assert_eq!(history.traverse(&mut restore, -1), Some(Some(Step::Back)));
+        // Back before either page is there loads the first one again.
+        let (mut restore, mut history) = arrive();
+        assert_eq!(
+            history.traverse(&mut restore, -1),
+            Some(Some(Step::Load(url("b"))))
+        );
+        report(&mut history, &mut restore, &["b"], 0);
+        assert_eq!(shown(&restore), (urls(&["b"]), 0, url("b")));
     }
 
     #[test]

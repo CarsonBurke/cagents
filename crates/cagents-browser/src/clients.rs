@@ -203,6 +203,15 @@ impl<L> Clients<L> {
         self.panes.insert(place, pane);
     }
 
+    /// Puts the host's panes `one` and `other` each in the other's window, under
+    /// the number that window knows the other by.
+    pub fn exchange(&mut self, one: PaneId, other: PaneId) {
+        if let (Some(&at), Some(&to)) = (self.places.get(&one), self.places.get(&other)) {
+            self.place(one, to);
+            self.place(other, at);
+        }
+    }
+
     /// The host's `pane` is gone, and its window has been told.
     pub fn closed(&mut self, pane: PaneId) {
         if let Some(place) = self.places.remove(&pane) {
@@ -332,6 +341,22 @@ mod tests {
                 Some((&link, Event::Closed { pane: PaneId(1) }))
             );
         }
+    }
+
+    #[test]
+    fn exchanged_panes_are_each_the_other_windows() {
+        let mut clients = Clients::default();
+        let (one, two) = (served(&mut clients, "one"), served(&mut clients, "two"));
+        let page = pane(clients.received(one, open(4)));
+        let waits = pane(clients.received(two, open(9)));
+        clients.exchange(page, waits);
+        assert_eq!(pane(clients.received(two, close(PaneId(9)))), page);
+        assert_eq!(pane(clients.received(one, close(PaneId(4)))), waits);
+        assert_eq!(clients.client_of(page), Some(two));
+        assert_eq!(
+            clients.addressed(Event::Closed { pane: page }),
+            Some((&"two", Event::Closed { pane: PaneId(9) }))
+        );
     }
 
     #[test]

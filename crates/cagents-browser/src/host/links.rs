@@ -232,7 +232,18 @@ pub fn tell(client: ClientId, event: Event, fds: Vec<OwnedFd>) {
 /// of `client`'s.
 pub fn received(client: ClientId, request: Request) -> Option<Request> {
     // What waits for an answer gets one, even for a pane already gone.
-    let refusal = match request {
+    let refusal = refusal(&request, "The page is closed.");
+    let known = clients().received(client, request);
+    if let (None, Some(refusal)) = (&known, refusal) {
+        tell(client, refusal, Vec::new());
+    }
+    known
+}
+
+/// The answer to `request`, which names a pane as its window does or as the host
+/// does, if it isn't to be done because of `why` and something waits for one.
+fn refusal(request: &Request, why: &str) -> Option<Event> {
+    match *request {
         Request::StartDownload { pane, retry, .. } => Some(Event::DownloadRetry {
             pane,
             retry,
@@ -242,16 +253,24 @@ pub fn received(client: ClientId, request: Request) -> Option<Request> {
             pane,
             job,
             state: PdfFetchState::Failed {
-                reason: "The page is closed.".to_owned(),
+                reason: why.to_owned(),
             },
         }),
         _ => None,
-    };
-    let known = clients().received(client, request);
-    if let (None, Some(refusal)) = (&known, refusal) {
-        tell(client, refusal, Vec::new());
     }
-    known
+}
+
+/// Answers `request`, about a pane the host knows, if it isn't to be done
+/// because of `why`.
+pub fn refuse_request(request: &Request, why: &str) {
+    if let Some(refusal) = refusal(request, why) {
+        send(refusal, Vec::new());
+    }
+}
+
+/// See [`Clients::exchange`].
+pub fn exchange(one: PaneId, other: PaneId) {
+    clients().exchange(one, other);
 }
 
 /// Forgets `client`, which closed its end or whose socket failed. Its threads

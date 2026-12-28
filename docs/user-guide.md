@@ -1692,6 +1692,9 @@ windows is separate in each: going somewhere in one leaves the other where it is
 Right after an update, a window of the old version may still be using the browser.
 Web pages in the new version's windows say so, and open once you close it.
 
+A page an agent is at work in is open in one window at a time. The others say so,
+and **Show it here** moves it as it is.
+
 ## Scheduled automations
 
 Open **Automations** from the clock button at the top of the sidebar. Choose

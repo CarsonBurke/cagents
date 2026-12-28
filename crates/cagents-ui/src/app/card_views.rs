@@ -568,6 +568,10 @@ impl Cagents {
                 toolbar.push(browser_view::waiting_notice());
                 toolbar.push(crate::design::horizontal_rule());
             }
+            if browser_runtime.is_some_and(|browser| browser.elsewhere) {
+                toolbar.push(browser_view::elsewhere_notice(id));
+                toolbar.push(crate::design::horizontal_rule());
+            }
             // What the page waits on comes first.
             if browser_runtime.is_some_and(|browser| browser.cut_off && browser.dialog.is_none()) {
                 toolbar.push(browser_view::cut_off_notice(id));
@@ -701,7 +705,12 @@ impl Cagents {
                     (self.card_browser_agent(id).is_none() && browser.dialog.is_none())
                         .then_some(("browser", id)),
                 )
-                .on_direct_input(self.browser_take_over_on_input(id))
+                // A press where a page would be that is in another window
+                // isn't one in it.
+                .on_direct_input(
+                    self.browser_take_over_on_input(id)
+                        .filter(|_| !browser.elsewhere),
+                )
                 .holds_input(self.browser_holds_input(id))
                 .scale_factor(effective_surface_scale(
                     self.window_geometry.scale_factor,

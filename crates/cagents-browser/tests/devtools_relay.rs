@@ -144,6 +144,25 @@ fn an_agent_goes_on_in_a_page_whose_neighbour_left() {
     let Notice::Target { target, .. } = daemon.notice() else {
         panic!("the host didn't say which page opened");
     };
+    // It goes on as the page moves to and fro.
+    first.open_known(
+        "data:text/html,unused".into(),
+        Profile::new("agent").unwrap(),
+        page,
+    );
+    first.send(Request::Take { pane: PANE });
+    first.until(|event| {
+        matches!(
+            event,
+            Event::Elsewhere {
+                elsewhere: false,
+                ..
+            }
+        )
+        .then_some(())
+    });
+    assert_eq!(daemon.evaluate(&target, "6 * 7"), json!(42));
+
     first.leave();
     assert!(first.is_let_go(Duration::from_secs(10)));
     assert_eq!(daemon.evaluate(&target, "6 * 7"), json!(42));

@@ -324,12 +324,23 @@ impl Host {
 
     /// Opens the page the daemon knows as `browser`, driven by its agent.
     pub fn open_known(&self, url: String, profile: agent::Profile, browser: BrowserId) {
+        self.open_agents(url, profile, browser, true);
+    }
+
+    /// As [`Host::open_known`], in a window that shows the page or doesn't.
+    pub fn open_agents(
+        &self,
+        url: String,
+        profile: agent::Profile,
+        browser: BrowserId,
+        shown: bool,
+    ) {
         self.send(Request::Open {
             pane: PANE,
             url,
             size: Size::new(400, 300),
             scale: 1.0,
-            hidden: false,
+            hidden: !shown,
             focused: false,
             profile: Some(profile),
             browser: Some(browser),

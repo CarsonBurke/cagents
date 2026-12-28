@@ -247,7 +247,7 @@ impl Cagents {
 
     /// Puts `card`'s document away and shows its page, stopping a fetch under
     /// way.
-    fn put_browser_document_away(&mut self, card: CardId) {
+    pub(super) fn put_browser_document_away(&mut self, card: CardId) {
         let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) else {
             return;
         };
@@ -942,6 +942,7 @@ mod tests {
                 unverified: false,
                 cut_off: false,
                 waiting: false,
+                elsewhere: false,
                 cursor: None,
                 load_state: None,
                 title: None,
@@ -1093,6 +1094,7 @@ mod tests {
                 unverified: false,
                 cut_off: false,
                 waiting: false,
+                elsewhere: false,
                 cursor: None,
                 load_state: None,
                 title: None,

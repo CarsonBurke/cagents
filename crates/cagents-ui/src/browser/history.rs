@@ -58,6 +58,9 @@ pub(super) struct NavigationState {
     /// A page this card asked the engine to load, shown at its place in the
     /// history until the engine reports the entry it committed for it.
     pending: Option<PendingLoad>,
+    /// The page was running before this card had it, and the engine has yet to
+    /// report what it went through.
+    unreported: bool,
 }
 
 #[derive(Debug)]
@@ -99,7 +102,24 @@ impl NavigationState {
                 from: 0,
                 replaced: Vec::new(),
             }),
+            unreported: false,
             url,
+        }
+    }
+
+    /// The history of a card that takes over a page already running, at `url`.
+    /// All of the engine's list is the card's, once the engine reports it.
+    pub(super) fn running(url: &Url) -> Self {
+        Self {
+            url: url.clone(),
+            back: Vec::new(),
+            forward: Vec::new(),
+            engine: Vec::new(),
+            engine_index: 0,
+            reported_index: 0,
+            window_start: 0,
+            pending: None,
+            unreported: true,
         }
     }
 
@@ -130,6 +150,7 @@ impl NavigationState {
     fn all_entries(&self) -> (Vec<Url>, usize) {
         let window: &[Url] = match &self.pending {
             Some(pending) => std::slice::from_ref(&pending.url),
+            None if self.engine.is_empty() => std::slice::from_ref(&self.url),
             None => &self.engine[self.window_start..],
         };
         let current = self.back.len()
@@ -215,8 +236,8 @@ impl NavigationState {
     /// replacing any page that has not committed yet.
     pub(super) fn navigate(&mut self, url: Url) {
         self.forward.clear();
-        self.url = url.clone();
         if let Some(pending) = &mut self.pending {
+            self.url = url.clone();
             let replaced = std::mem::replace(&mut pending.url, url);
             // It leaves from where the replaced load did.
             pending.replaced.push(replaced);
@@ -225,6 +246,7 @@ impl NavigationState {
         let (mut entries, current) = self.all_entries();
         entries.truncate(current + 1);
         self.back = entries;
+        self.url = url.clone();
         self.pending = Some(PendingLoad {
             url,
             window_start: (self.engine_index == self.reported_index).then_some(self.window_start),
@@ -239,6 +261,19 @@ impl NavigationState {
             return;
         };
         let current = current.min(last);
+        if std::mem::take(&mut self.unreported) {
+            // The engine's list is the whole history. It may not tell whether a
+            // load asked for since is in it; if not, the next report adds it.
+            self.back.clear();
+            self.forward.clear();
+            self.pending = None;
+            self.window_start = 0;
+            self.url = entries[current].clone();
+            self.engine = entries;
+            self.engine_index = current;
+            self.reported_index = current;
+            return;
+        }
         // A traversal leaves the engine's list as it was, and a redirect or
         // `history.replaceState` rewrites only the current entry.
         let same_list = entries.len() == self.engine.len()

@@ -129,6 +129,8 @@ pub(super) struct BrowserRuntime {
     pub(super) cut_off: bool,
     /// Its page opens once another version of cagents lets go of the browser.
     pub(super) waiting: bool,
+    /// Its page, an agent's, is in another window.
+    pub(super) elsewhere: bool,
     /// The pointer's shape over the page, from engines that report it.
     pub(super) cursor: Option<cosmic::iced::mouse::Interaction>,
     pub(super) load_state: Option<String>,
