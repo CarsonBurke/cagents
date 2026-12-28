@@ -3573,19 +3573,15 @@ fn an_owning_sessions_follow_up_arrives_as_its_message() {
     let parent_short = short(parent_session);
     // The task the session started the agent with is its message too.
     assert!(
-        sent[1].contains(&format!("[cagents message from session {parent_short}"))
-            && sent[1].contains(
-                "; it started you as its agent]\\nMeasure the gate\\n[Your final answer this turn is the result they read]"
-            ),
+        sent[1].contains(&format!("[cagents task from session {parent_short}"))
+            && sent[1].contains("]\\nMeasure the gate\\n[Your final answer goes to them]"),
         "{}",
         sent[1]
     );
     // Named by the session's title where it has one, after its ID.
     assert!(
-        sent[2].contains(&format!("[cagents message from session {parent_short}"))
-            && sent[2].contains(
-                "; it started you as its agent]\\nBuild on the review\\n[Your final answer this turn is the result they read]"
-            ),
+        sent[2].contains(&format!("[cagents task from session {parent_short}"))
+            && sent[2].contains("]\\nBuild on the review\\n[Your final answer goes to them]"),
         "{}",
         sent[2]
     );
@@ -3755,7 +3751,14 @@ fn a_linked_sessions_follow_up_names_its_computer() {
     );
     under_origin(follow_up("Waited", &owner_run_key(linked.0, "waited")));
     // An earlier version put back here reads the same key as a session's.
-    let earlier = mailbox::owner_run_prompt(&host, linked.0, Some(linked), "Waited").unwrap();
+    let earlier = mailbox::owner_run_prompt(
+        &host,
+        linked.0,
+        Some(linked),
+        "Waited",
+        crate::agent_execution::mailbox::TaskFrame::Earlier,
+    )
+    .unwrap();
     assert!(
         earlier.contains(&format!(
             "[cagents message from session {}; it started you as its agent]\nWaited\n",
@@ -3770,14 +3773,14 @@ fn a_linked_sessions_follow_up_names_its_computer() {
     let id = short(linked.0);
     assert!(
         sent[1].contains(&format!(
-            "[cagents message from session {id}; sent from laptop; it started you as its agent]\\nMeasure the gate\\n"
+            "[cagents task from session {id}; sent from laptop]\\nMeasure the gate\\n"
         )),
         "{}",
         sent[1]
     );
     assert!(
         sent[2].contains(&format!(
-            "[cagents message from session {id}; sent from laptop; it started you as its agent]\\nBuild on it\\n"
+            "[cagents task from session {id}; sent from laptop]\\nBuild on it\\n"
         )),
         "{}",
         sent[2]
@@ -3789,7 +3792,7 @@ fn a_linked_sessions_follow_up_names_its_computer() {
     );
     assert!(
         sent[4].contains(&format!(
-            "[cagents message from session {id}; sent from another computer; it started you as its agent]\\nWaited\\n"
+            "[cagents task from session {id}; sent from another computer]\\nWaited\\n"
         )),
         "{}",
         sent[4]

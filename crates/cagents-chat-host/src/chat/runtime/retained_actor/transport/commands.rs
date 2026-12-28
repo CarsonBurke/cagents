@@ -1291,6 +1291,16 @@ impl RemoteActor {
             )
     }
 
+    /// As [`Self::accepts_owner_frames`], for a helper that also opens the
+    /// short wording of that frame.
+    pub(in crate::chat::runtime) fn accepts_task_frames(&self) -> bool {
+        self.accepts_owner_frames()
+            && has_frame_capability(
+                &self.0.identity.record,
+                crate::agent_execution::mailbox::TASK_FRAMES_CAPABILITY,
+            )
+    }
+
     /// As [`Self::accepts_mailbox_evidence`], for a helper that also opens
     /// the frame of what cagents itself sends.
     pub(in crate::chat::runtime) fn accepts_cagents_frames(&self) -> bool {

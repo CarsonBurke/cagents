@@ -53,7 +53,7 @@ use crate::{
         directory::{Member, Scope, UsageLimit},
         mailbox::{
             Delivery, FramedPrompt, HELD_AT_LIMIT, Handed, Handoff, Inbox, Message, Outgoing,
-            Party, Reach, Receipt, Recognizer, Seal, Sent, State, Taken, To,
+            Party, Reach, Receipt, Recognizer, Seal, Sent, State, Taken, TaskFrame, To,
         },
     },
     chat::{self, runtime::Rejection},
@@ -1426,6 +1426,7 @@ pub(super) fn owner_run_prompt(
     session: TerminalId,
     lineage: Option<Lineage>,
     body: &str,
+    frame: TaskFrame,
 ) -> Option<String> {
     host.services().delivered_frames()?;
     let seal = host.services().mailbox_seal()?;
@@ -1440,12 +1441,17 @@ pub(super) fn owner_run_prompt(
         title,
         device: None,
     };
-    Some(seal.seal_owner_run(&from, body))
+    Some(seal.seal_owner_run(&from, body, frame))
 }
 
 /// [`owner_run_prompt`] for a linked computer's session, of the peer lineage
 /// `linked`, named with its computer.
-pub(super) fn linked_run_prompt(host: &SharedHost, linked: Lineage, body: &str) -> Option<String> {
+pub(super) fn linked_run_prompt(
+    host: &SharedHost,
+    linked: Lineage,
+    body: &str,
+    frame: TaskFrame,
+) -> Option<String> {
     host.services().delivered_frames()?;
     let seal = host.services().mailbox_seal()?;
     let from = Party {
@@ -1454,7 +1460,7 @@ pub(super) fn linked_run_prompt(host: &SharedHost, linked: Lineage, body: &str) 
         title: None,
         device: Some(crate::host::device_trust::computer_of(host, linked)),
     };
-    Some(seal.seal_owner_run(&from, body))
+    Some(seal.seal_owner_run(&from, body, frame))
 }
 
 /// Who leaves a message: the caller `authority` was issued to, or a linked

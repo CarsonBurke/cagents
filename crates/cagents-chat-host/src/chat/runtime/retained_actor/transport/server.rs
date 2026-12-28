@@ -223,6 +223,9 @@ impl Server {
                     .push(crate::agent_execution::mailbox::OWNER_FRAMES_CAPABILITY.into());
                 build
                     .capabilities
+                    .push(crate::agent_execution::mailbox::TASK_FRAMES_CAPABILITY.into());
+                build
+                    .capabilities
                     .push(crate::agent_execution::mailbox::CAGENTS_FRAMES_CAPABILITY.into());
             }
             let identity = ActorIdentity {

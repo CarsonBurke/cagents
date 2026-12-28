@@ -2663,7 +2663,7 @@ fn first_prompt_follows_the_sign_in(
         Some((session, _)) => {
             let from = crate::agent_execution::mailbox::short(session);
             assert!(
-                text.starts_with(&format!("[cagents message from session {from}"))
+                text.starts_with(&format!("[cagents task from session {from}"))
                     && text.contains(&format!("]\n{}\n[", request.prompt)),
                 "{text}"
             );

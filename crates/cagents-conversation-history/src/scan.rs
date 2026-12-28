@@ -1330,7 +1330,7 @@ mod tests {
     #[test]
     fn a_message_from_another_session_is_not_the_users() {
         let report = "[cagents message from Builder (1a2b3c4d)]\nThe release is blocked\n[Reply in a shell: cagents reply 5e6f7a8b \"…\"]";
-        let owner = "[cagents message from Builder (1a2b3c4d); it started you as its agent]\nCheck the release\n[Your final answer this turn is the result they read]";
+        let owner = "[cagents task from Builder (1a2b3c4d)]\nCheck the release\n[Your final answer goes to them]";
         let long = report.replace("release", &"release ".repeat(8 * 1024));
         let mut quoted = report.to_owned();
         quoted.push_str("\nWhat does this mean?");
@@ -1361,7 +1361,9 @@ mod tests {
         );
     }
 
-    const TASK: &str = "[cagents message from session 1a2b3c4d \"coordinator\"; it started you as its agent]\nPort the config parser\n\nKeep the old names.\n[Your final answer this turn is the result they read]";
+    const TASK: &str = "[cagents task from session 1a2b3c4d \"coordinator\"]\nPort the config parser\n\nKeep the old names.\n[Your final answer goes to them]";
+    /// As earlier versions worded it, which saved conversations keep.
+    const EARLIER_TASK: &str = "[cagents message from session 1a2b3c4d \"coordinator\"; it started you as its agent]\nPort the config parser\n\nKeep the old names.\n[Your final answer this turn is the result they read]";
 
     /// An agent's task comes from the session that started it, whichever
     /// provider keeps it. It names the conversation and is never the reader's.
@@ -1370,12 +1372,13 @@ mod tests {
         let meta =
             json!({"type":"session_meta","payload":{"id":ID,"cwd":"/work/api","source":"cli"}});
         let sealed = TASK.replace(
-            "they read]",
-            "they read · seal 0123456789abcdef0123456789abcdef]",
+            "to them]",
+            "to them · seal 0123456789abcdef0123456789abcdef]",
         );
         for (provider, records) in [
             (Provider::Claude, vec![claude_user(json!(TASK))]),
             (Provider::Claude, vec![claude_user(json!(sealed))]),
+            (Provider::Claude, vec![claude_user(json!(EARLIER_TASK))]),
             (
                 Provider::Claude,
                 vec![claude_user(json!([
