@@ -242,6 +242,25 @@ fn style() -> cosmic::theme::TextInput {
     }
 }
 
+/// The look of a field that is the head of a surface of its own, such as the
+/// search a popover opens on: the surface frames it, and its caret says that
+/// it has the keyboard.
+pub(super) fn frameless() -> cosmic::theme::TextInput {
+    let look = |theme: &cosmic::Theme| cosmic::widget::text_input::Appearance {
+        background: iced::Background::Color(iced::Color::TRANSPARENT),
+        border_width: 0.0,
+        border_color: iced::Color::TRANSPARENT,
+        ..appearance(Status::Active, theme)
+    };
+    cosmic::theme::TextInput::Custom {
+        active: Box::new(look),
+        error: Box::new(look),
+        hovered: Box::new(look),
+        focused: Box::new(look),
+        disabled: Box::new(look),
+    }
+}
+
 /// A multiline field in the same shape as a single-line [`text`] field.
 fn editor_style(
     theme: &cosmic::Theme,
