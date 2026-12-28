@@ -48,6 +48,12 @@ use std::{
     sync::OnceLock,
 };
 
+thread_local! {
+    /// Runs once an agent's mode was read and before it is saved.
+    pub(super) static BEFORE_AGENT_MODE_IS_SAVED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 const WINDOW: u64 = 1;
 /// The connection of a window that was closed and is open again.
 const REOPENED: u64 = 2;
@@ -10767,6 +10773,35 @@ fn a_narrower_mode_chosen_is_there_again_each_time_a_chat_is_opened() {
     assert_eq!(chat.prompts().len(), 1);
 }
 
+/// What an agent has is saved after its turn and during it. The person can
+/// choose another mode in between, which counts for its next process.
+#[test]
+fn a_mode_chosen_while_the_one_before_is_being_saved_stays_saved() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_chosen_while_the_one_before_is_being_saved_stays_saved").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, request| {
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some("acceptEdits".into());
+    });
+    // Nothing else saves it here.
+    agent.chat.courier = None;
+    let id = agent.chat.chat.id;
+    let agent = Arc::new(agent);
+    let forgotten = |registry: &mut Registry| registry.choose_agent_mode(agent.agent, None);
+    with_registry(&agent.chat.host, forgotten).unwrap();
+    BEFORE_AGENT_MODE_IS_SAVED.set(Some(Box::new({
+        let agent = Arc::clone(&agent);
+        move || agent.chat.choose_mode_unadmitted("plan")
+    })));
+    keep_agent_mode(&agent.chat.host, id, &agent.chat.handle(id));
+    assert!(BEFORE_AGENT_MODE_IS_SAVED.take().is_none());
+    let saved = agent.registry(|registry| registry.agent_chosen_mode(agent.agent).unwrap());
+    assert_eq!(saved.as_deref(), Some("plan"));
+}
+
 /// A wider mode that no process ever had doesn't count for the next one.
 #[test]
 fn a_wider_mode_that_was_refused_does_not_outlive_its_process() {
@@ -11220,7 +11255,11 @@ fn a_mode_found_where_the_launch_names_none_is_kept_if_it_asks() {
     assert_eq!(chat.mode_kept(&conversation), None);
 
     chat.takes_mode_unseen("plan");
-    Continuations::default().keep_modes(&chat.host, now());
+    // Nothing is noted while the one chosen before is still being followed.
+    eventually("the mode being kept", || {
+        Continuations::default().keep_modes(&chat.host, now());
+        chat.mode_kept(&conversation).is_some()
+    });
     assert_eq!(chat.mode_kept(&conversation).as_deref(), Some("plan"));
 }
 
