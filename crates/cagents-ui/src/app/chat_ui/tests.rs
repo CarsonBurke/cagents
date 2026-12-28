@@ -26783,6 +26783,7 @@ fn a_queue_the_daemon_lost_comes_back_to_the_draft_unsent() {
         runtime.restored_waiting,
         Some(RestoredWaiting {
             count: 2,
+            others: 0,
             whole: true,
             delivery: RecoveredDelivery::Uncertain,
         })
@@ -26810,6 +26811,71 @@ fn a_queue_the_daemon_lost_comes_back_to_the_draft_unsent() {
     assert_eq!(
         runtime.composer.text().trim(),
         "Then run the tests\nAnd summarize\ntyped after"
+    );
+}
+
+/// An agent's prompt, as an earlier helper saved it among the person's queued
+/// messages.
+fn prompt_of_its_owner(id: &str) -> chat::QueuedMessage {
+    let owner = crate::agent_execution::mailbox::Party {
+        lineage: None,
+        session: Some(TerminalId::new()),
+        title: Some("Land the open changes".into()),
+        device: None,
+    };
+    let framed = crate::agent_execution::mailbox::owner_frame(&owner, "Go on with the next one");
+    provider_message(id, &format!("{framed}]"))
+}
+
+/// What another agent sent never lands in the person's draft, where Send would
+/// pass it off as theirs. The composer says only that it was there.
+#[test]
+fn a_message_another_agent_sent_stays_out_of_the_draft() {
+    let mut queue = saved_queue();
+    queue.insert(1, prompt_of_its_owner("queued-3"));
+    let (app, card) = reopen_with_saved_queue("old", queue, vec![]);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer.text().trim(),
+        "Then run the tests\nAnd summarize\ntyped after"
+    );
+    let notice = runtime.restored_waiting.unwrap();
+    assert_eq!((notice.count, notice.others), (2, 1));
+    assert!(notice.caption().ends_with(
+        "A message that you didn’t write was still queued when this chat stopped. It isn’t in your draft."
+    ));
+    assert!(!app.chat_ui.waiting.contains_key(&card));
+
+    let (mut app, card) =
+        reopen_with_saved_queue("old", vec![prompt_of_its_owner("queued-1")], vec![]);
+    let target = chat_runtime(&app, card).target;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.composer.text().trim(), "typed after");
+    assert_eq!(
+        runtime.restored_waiting.unwrap().caption(),
+        "A message that you didn’t write was still queued when this chat stopped. It isn’t in your draft."
+    );
+    // It says nothing of the draft, so it stays when that is cleared.
+    runtime.composer_action(text_editor::Action::SelectAll);
+    runtime.composer_action(text_editor::Action::Edit(text_editor::Edit::Backspace));
+    assert!(runtime.restored_waiting.is_some());
+}
+
+/// The person's own words beside a sender's come back: a message counts as
+/// another's only when nothing else is in it.
+#[test]
+fn words_written_beside_another_agents_message_come_back() {
+    let sent = prompt_of_its_owner("queued-1");
+    let quoted = provider_message("queued-1", &format!("{}\nDo this too", sent.text));
+    let (app, card) = reopen_with_saved_queue("old", vec![quoted.clone()], vec![]);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer.text().trim(),
+        format!("{}\ntyped after", quoted.text)
+    );
+    assert_eq!(
+        runtime.restored_waiting.map(|notice| notice.others),
+        Some(0)
     );
 }
 
@@ -26847,6 +26913,7 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
     assert_eq!(
         RestoredWaiting {
             count: 1,
+            others: 0,
             whole: true,
             delivery: RecoveredDelivery::Undelivered,
         }
@@ -26856,6 +26923,7 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
     assert_eq!(
         RestoredWaiting {
             count: 1,
+            others: 0,
             whole: true,
             delivery: RecoveredDelivery::Uncertain,
         }
@@ -26865,6 +26933,7 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
     assert_eq!(
         RestoredWaiting {
             count: 3,
+            others: 0,
             whole: false,
             delivery: RecoveredDelivery::Uncertain,
         }
@@ -26884,6 +26953,7 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
         runtime.restored_waiting,
         Some(RestoredWaiting {
             count: 1,
+            others: 0,
             whole: false,
             delivery: RecoveredDelivery::Uncertain,
         })
@@ -26917,6 +26987,7 @@ fn a_queue_the_new_provider_still_lists_stays_with_the_provider() {
             runtime.restored_waiting,
             Some(RestoredWaiting {
                 count: 1,
+                others: 0,
                 whole: false,
                 delivery: RecoveredDelivery::Uncertain,
             })

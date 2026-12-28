@@ -4429,7 +4429,12 @@ impl RecoveredDelivery {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RestoredWaiting {
+    /// How many of the person's messages came back.
     count: usize,
+    /// How many another agent or cagents sent. Their words never go in the
+    /// draft, from where they would be sent as the person's: the run or message
+    /// they came as says to its sender how it ended.
+    others: usize,
     /// Whether every message came back whole; a provider lists only a
     /// preview of a long message or of input the composer cannot hold, and
     /// may list an attachment without a file it can name.
@@ -4446,10 +4451,15 @@ impl RestoredWaiting {
         let mut attachments = Vec::new();
         let mut notice = Self {
             count: 0,
+            others: 0,
             whole: true,
             delivery,
         };
         for message in messages {
+            if message.sent_by_others() {
+                notice.others += 1;
+                continue;
+            }
             notice.count += 1;
             notice.whole &= message.editable;
             if !message.editable {
@@ -4471,24 +4481,51 @@ impl RestoredWaiting {
                 }
             }
         }
-        (notice.count != 0).then_some((text, attachments, notice))
+        (notice.count + notice.others != 0).then_some((text, attachments, notice))
     }
 
     fn including(self, previous: Option<Self>) -> Self {
+        let Some(previous) = previous else {
+            return self;
+        };
+        let uncertain = [self, previous]
+            .iter()
+            .any(|notice| notice.count != 0 && notice.delivery == RecoveredDelivery::Uncertain);
         Self {
-            count: self.count + previous.map_or(0, |notice| notice.count),
-            whole: self.whole && previous.is_none_or(|notice| notice.whole),
-            delivery: if previous
-                .is_some_and(|notice| notice.delivery == RecoveredDelivery::Uncertain)
-            {
+            count: self.count + previous.count,
+            others: self.others + previous.others,
+            whole: self.whole && previous.whole,
+            delivery: if uncertain {
                 RecoveredDelivery::Uncertain
             } else {
-                self.delivery
+                RecoveredDelivery::Undelivered
             },
         }
     }
 
+    /// What is left to say once the draft it describes is cleared away.
+    fn without_draft(self) -> Option<Self> {
+        (self.others != 0).then_some(Self {
+            count: 0,
+            whole: true,
+            ..self
+        })
+    }
+
     fn caption(self) -> String {
+        let others = match self.others {
+            0 => None,
+            1 => Some(
+                "A message that you didn’t write was still queued when this chat stopped. It isn’t in your draft."
+                    .to_owned(),
+            ),
+            count => Some(format!(
+                "{count} messages that you didn’t write were still queued when this chat stopped. They aren’t in your draft."
+            )),
+        };
+        if self.count == 0 {
+            return others.unwrap_or_default();
+        }
         let mut text = match (self.delivery, self.count) {
             (RecoveredDelivery::Undelivered, 1) =>
                 "The agent didn’t receive a queued message. It’s back in your draft.".to_owned(),
@@ -4503,6 +4540,10 @@ impl RestoredWaiting {
             text.push_str(
                 " Only part of what was queued could be restored; check it before sending.",
             );
+        }
+        if let Some(others) = others {
+            text.push(' ');
+            text.push_str(&others);
         }
         text
     }

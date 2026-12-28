@@ -1898,6 +1898,20 @@ impl QueuedMessage {
         }
     }
 
+    /// Whether another agent or cagents itself sent this, by what its text says
+    /// of its sender. A helper from before v0.2.23 lists an agent's prompt with
+    /// the person's messages, and saved queues still hold such ones. Words that
+    /// may be the person's own beside a sender's are never taken for theirs.
+    pub fn sent_by_others(&self) -> bool {
+        match self.cut_text() {
+            // Its end is gone, and with it what would tell whether more follows.
+            Some(beginning) => {
+                crate::agent_execution::mailbox::opens_as_frame(beginning.trim_start())
+            }
+            None => asked::sent_by_others(&self.text),
+        }
+    }
+
     /// The beginning of the message, when that is all its text holds of it.
     pub fn cut_text(&self) -> Option<&str> {
         self.text.strip_suffix(Self::CUT).filter(|_| !self.editable)

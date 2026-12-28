@@ -2172,6 +2172,7 @@ pub(in crate::app) mod tests {
             runtime.restored_waiting,
             Some(RestoredWaiting {
                 count: 1,
+                others: 0,
                 whole: true,
                 delivery: RecoveredDelivery::Uncertain,
             }),

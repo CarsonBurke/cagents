@@ -1737,15 +1737,21 @@ impl Runtime {
             if caps.queue_remove && !with_agent {
                 // An entry the composer cannot hold whole keeps the control,
                 // so its absence is not left to be wondered at.
+                let from_others = queued.sent_by_others();
                 controls.push(QueueControl {
-                    disabled_reason: (!queued.editable)
-                        .then_some("Too large or too rich to edit here; it can still be removed"),
+                    disabled_reason: if from_others {
+                        Some("You didn't write this, so you can't edit it; you can still remove it")
+                    } else {
+                        (!queued.editable).then_some(
+                            "Too large or too rich to edit here; it can still be removed",
+                        )
+                    },
                     ..control(
                         Icon::Edit,
                         "Take back to edit",
                         "Take back to edit",
                         Action::TakeBackQueued(target, Some(entry.clone())),
-                        available && queued.editable,
+                        available && queued.editable && !from_others,
                     )
                 });
                 controls.push(control(

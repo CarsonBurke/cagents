@@ -36,11 +36,20 @@ pub(super) struct Unsent {
     kept_until_unix_ms: i64,
 }
 
+/// The person's messages that were still queued as `draft` was kept, unless
+/// they already went back to them. What another agent sent isn't theirs.
+fn waiting(draft: &KeptChatDraft, returned: bool) -> impl Iterator<Item = &chat::QueuedMessage> {
+    draft
+        .waiting
+        .iter()
+        .filter(move |message| !returned && !message.sent_by_others())
+}
+
 /// The messages of `draft`, oldest first. `returned` is whether its queue
 /// already went back to the reader.
 fn messages(draft: &KeptChatDraft, returned: bool) -> impl Iterator<Item = &str> {
     let sent = draft.unconfirmed.iter().map(|sent| sent.text.as_str());
-    let waiting = draft.waiting.iter().filter(move |_| !returned);
+    let waiting = waiting(draft, returned);
     sent.chain(waiting.map(|message| message.text.as_str()))
         .chain(std::iter::once(draft.text.as_str()))
         .map(str::trim)
@@ -49,7 +58,7 @@ fn messages(draft: &KeptChatDraft, returned: bool) -> impl Iterator<Item = &str>
 
 fn files(draft: &KeptChatDraft, returned: bool) -> impl Iterator<Item = &chat::Attachment> {
     let sent = draft.unconfirmed.iter().flat_map(|sent| &sent.attachments);
-    let waiting = draft.waiting.iter().filter(move |_| !returned);
+    let waiting = waiting(draft, returned);
     sent.chain(waiting.flat_map(|message| &message.attachments))
         .chain(&draft.attachments)
 }
@@ -57,7 +66,7 @@ fn files(draft: &KeptChatDraft, returned: bool) -> impl Iterator<Item = &chat::A
 /// Whether the conversation may have received some of `draft` as it closed.
 fn in_doubt(draft: &KeptChatDraft, returned: bool) -> bool {
     // A queue nobody saw the end of may have been sent.
-    let queue = !returned && draft.confirmed_waiting.is_none() && !draft.waiting.is_empty();
+    let queue = draft.confirmed_waiting.is_none() && waiting(draft, returned).next().is_some();
     draft.sending || !draft.unconfirmed.is_empty() || queue
 }
 
