@@ -303,6 +303,11 @@ impl LocalHandle {
             .ok()
             .filter(|scope| scope.provider == crate::agent::Provider::Antigravity)
             .and_then(|scope| login_probe::Probe::new(&spec, scope, &wake).ok());
+        // Only Claude's conversations are copied by a process of their own.
+        let branching = (crate::agent::Provider::from_program(&spec.program)
+            == Some(crate::agent::Provider::Claude))
+        .then(|| branching::Branching::new(&spec, &wake).ok())
+        .flatten();
         let (commands, incoming) = crossbeam_channel::bounded(64);
         let state = Arc::new(Mutex::new(Snapshot {
             session_id,
@@ -321,6 +326,7 @@ impl LocalHandle {
         ));
         let stopped_mode_settled = Arc::new(AtomicBool::new(false));
         let mode_refused = Arc::new(AtomicBool::new(false));
+        let mode_tells_all = Arc::new(AtomicBool::new(false));
         let unanswered_mode = Arc::new(Mutex::new(None));
         let may_begin = Arc::new(AtomicBool::new(false));
         let server_gone = Arc::new(AtomicBool::new(false));
@@ -395,6 +401,7 @@ impl LocalHandle {
             stopped_continuity: stopped_continuity.clone(),
             stopped_mode_settled: stopped_mode_settled.clone(),
             mode_refused: mode_refused.clone(),
+            mode_tells_all: mode_tells_all.clone(),
             unanswered_mode: unanswered_mode.clone(),
             may_begin: may_begin.clone(),
             server_gone: server_gone.clone(),
@@ -447,6 +454,7 @@ impl LocalHandle {
                 let _owned_socket = owned_socket;
                 let mut actor = Actor {
                     mode_refused,
+                    mode_tells_all,
                     restart: None,
                     launch_context: spec.execution.clone(),
                     launch_account_scope,
@@ -516,6 +524,8 @@ impl LocalHandle {
                     change_files: Default::default(),
                     request_ids: request_ids::RequestIds::new(),
                     login_probe,
+                    branching,
+                    branch_asked: None,
                     dirty: false,
                     activity: ActivityState::Idle,
                     background: None,
@@ -1678,6 +1688,12 @@ impl LocalHandle {
         self.submit_actor_command(ActorCommand::StopTask(item))
     }
 
+    pub(super) fn branch_before(&self, item: String, name: String) -> Result<(), Rejection> {
+        self.enqueue_actor_command(ActorCommand::BranchBefore { item, name })?
+            .recv_timeout(BRANCH_ACKNOWLEDGEMENT)
+            .map_err(|_| unacknowledged_command())?
+    }
+
     pub(super) fn wake(&self) {
         let _ = self
             .0
@@ -2556,6 +2572,10 @@ impl LocalHandle {
         self.is_completed()
             && self.0.stopped_mode_settled.load(Ordering::Acquire)
             && !self.0.mode_refused.load(Ordering::Acquire)
+    }
+
+    pub(super) fn mode_tells_all(&self) -> bool {
+        self.0.mode_tells_all.load(Ordering::Acquire)
     }
 
     pub(super) fn unanswered_permission_mode(&self) -> Option<String> {

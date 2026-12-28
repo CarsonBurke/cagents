@@ -2874,6 +2874,21 @@ For OMP the same menu also changes when it reads messages you send while it work
 **Read at next step** or **Wait until turn ends**. Press
 it to change that.
 
+In a Claude or Codex chat, point at a message you sent and press **Edit in new
+chat** beside **Copy**. A new chat opens with everything that came before that
+message, and with the message, its images and files in its message box, to change
+and send. (Codex's **Fork chat…** instead goes on after a turn, with an empty
+message box.) The chat you were in stays as it is, and files the agent changed
+since are not changed back. The new chat has the model and permission mode this
+chat has now, but not the permission rules you added for this chat only. Wait
+until the agent has finished. If the chat's permission mode is still being set,
+or isn't known, no new chat starts and cagents says so. A message you added while
+the agent was working, one of only images, or one too long for cagents to keep
+whole can't be edited this way. In a Codex chat neither can a message that joined
+a turn something else had begun, such as another agent's message, nor the first
+message of a chat that may have a Codex permission profile of your own: the new
+chat wouldn't have it.
+
 Subagents have tabs with their own transcript and status. When a Codex subagent
 asks for permission, the request says that it is a subagent's. OMP's subagents can
 only be watched: you can't write to one, stop it or start it again from the chat.

@@ -3707,6 +3707,29 @@ pub(super) fn stops_tasks(
     Ok(able.then_some(handle))
 }
 
+/// The conversation, if `client` can start another from before one of its
+/// messages. It goes on as it was, but only the person does this: the new
+/// one is theirs, with the permissions this one has.
+pub(super) fn branches_before(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: TerminalId,
+) -> Result<Option<Handle>, ProtocolError> {
+    use super::agent_execution::terminals;
+    if terminals::acting_for(host, client).is_some() {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::PermissionDenied,
+            terminals::Guardrail::AgentTakeover.refusal(),
+            false,
+        ));
+    }
+    let (handle, provider) = host
+        .chat_presentation()
+        .command_target(client, chat_id, false)?;
+    let able = matches!(provider, Provider::Claude | Provider::Codex) && handle.branches_before();
+    Ok(able.then_some(handle))
+}
+
 /// Runs `apply` once `request` holds what a person's request to an agent
 /// takes, unless `came_late`; see
 /// [`interactive_unless`](super::agent_execution::interactive_unless).

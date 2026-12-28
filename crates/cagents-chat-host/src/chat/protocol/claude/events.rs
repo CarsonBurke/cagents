@@ -386,6 +386,7 @@ impl Claude {
                 begins_anew,
                 restart_notice,
                 pending,
+                branch,
                 retired,
                 permissions,
                 send_now,

@@ -2175,6 +2175,8 @@ struct Claude {
     /// The running main turn produced something the transcript can show.
     turn_visible_content: bool,
     login: login::Login,
+    /// A copy of the conversation asked for and not begun.
+    branch: Option<branch::Branch>,
 }
 
 impl Claude {
@@ -4408,6 +4410,7 @@ use notifications::*;
 use tools::*;
 mod adapter;
 mod blocked_calls;
+pub(in crate::chat) mod branch;
 mod events;
 mod history;
 mod history_branches;

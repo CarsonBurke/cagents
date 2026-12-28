@@ -137,6 +137,7 @@ pub enum Capability {
     ModelCatalog,
     CommandJson,
     AgentSlots,
+    ChatBranchBefore,
     ChatResumesAfterStop,
     /// Reads bot options, `When::External`, `When::ShellCommand`, and
     /// `Request::RunNow { external }` over `AutomationJson`. No request of its
@@ -249,6 +250,7 @@ impl Capability {
         Self::ModelCatalog,
         Self::CommandJson,
         Self::AgentSlots,
+        Self::ChatBranchBefore,
         Self::ChatResumesAfterStop,
         Self::BotAutomations,
     ];
@@ -362,6 +364,7 @@ impl Capability {
             Self::ModelCatalog => "models.catalog.v1",
             Self::CommandJson => "command.json.v1",
             Self::AgentSlots => "agent.slots.v1",
+            Self::ChatBranchBefore => "chat.branch_before.v1",
             Self::ChatResumesAfterStop => "chat.resumes_after_stop.v1",
             Self::BotAutomations => "automation.bots.v1",
         }

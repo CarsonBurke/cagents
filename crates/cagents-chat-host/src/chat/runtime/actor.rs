@@ -560,6 +560,14 @@ impl Actor {
                 #[cfg(test)]
                 (self.notify)(Update::LoginVerificationFinished { recovered });
             }
+            if closing.is_none()
+                && let Some(made) = self
+                    .branching
+                    .as_mut()
+                    .and_then(branching::Branching::completed)
+            {
+                self.branch_settled(made);
+            }
             // A command or provider frame from the same poll can start a
             // turn or carry the very record a metadata check would find.
             if !frames_ready {
@@ -987,6 +995,17 @@ impl Actor {
             .extract_if(.., |(_, until, _)| *until <= now)
         {
             let _ = reply.send(Err(unacknowledged_command()));
+        }
+    }
+
+    /// The conversation asked for with [`ActorCommand::BranchBefore`] was
+    /// made, under this ID, or wasn't, for this reason.
+    fn branch_settled(&mut self, made: Result<String, String>) {
+        let answer = made.map_err(Rejection::Refused).map(|id| {
+            self.apply(Event::Forked(id));
+        });
+        if let Some(asked) = self.branch_asked.take() {
+            let _ = asked.send(answer);
         }
     }
 
@@ -1621,6 +1640,33 @@ impl Actor {
                             }
                             self.step(step)?;
                         }
+                        Err(error) => {
+                            let _ = refuse(error);
+                        }
+                    }
+                    continue;
+                }
+                ActorCommand::BranchBefore { item, name } => {
+                    if self.branch_asked.is_some() {
+                        let _ = refuse(crate::chat::BRANCH_UNDER_WAY.into());
+                        continue;
+                    }
+                    let asked = self.adapter.branch_before(&item, &name).and_then(|step| {
+                        if let Some(branch) = self.adapter.take_branch() {
+                            self.branching
+                                .as_mut()
+                                .ok_or_else(|| crate::chat::protocol::BRANCH_FAILED.to_owned())?
+                                .start(branch)?;
+                        }
+                        Ok(step)
+                    });
+                    match asked {
+                        Ok(step) => {
+                            self.branch_asked = Some(reply);
+                            self.step(step)?;
+                        }
+                        // Its asker's to be told, and no failure of this
+                        // conversation.
                         Err(error) => {
                             let _ = refuse(error);
                         }
@@ -2559,6 +2605,7 @@ impl Actor {
             execution_capture: None,
             prompt_acknowledgement: None,
             prompt_queued: false,
+            branched: None,
             // Its messages begin the turn it starts, as follow-ups would.
             follow_ups: _,
             held_prompt: Some(HeldPrompt::Turn(request)),
@@ -3298,6 +3345,10 @@ impl Actor {
                     .map_or(Ok(()), |error| Err(Rejection::Unacknowledged(error))),
             );
         }
+        // After the events, which tell what is known of that conversation.
+        if let Some(made) = step.branched {
+            self.branch_settled(made);
+        }
         match frame_error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -3762,6 +3813,9 @@ impl Actor {
             state.generation = state.generation.saturating_add(1);
             self.dirty = true;
         }
+        // Before the state is let go of, which says that the chat is at rest.
+        self.mode_tells_all
+            .store(self.adapter.mode_tells_all(), Ordering::Release);
         // No reader is shown these, so they publish nothing.
         state.unread_prompts = if state.exited {
             crate::chat::UnreadPrompts::Known(Vec::new())

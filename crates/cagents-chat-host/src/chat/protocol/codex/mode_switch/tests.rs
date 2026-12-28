@@ -526,6 +526,53 @@ fn the_last_of_two_choices_counts() {
     assert_eq!(named.writes[0]["params"]["permissions"], PROFILE);
 }
 
+/// Another thread launched in the mode shown would allow what such a profile
+/// denies, so it has to be known that there is none, nor was.
+#[test]
+fn the_mode_tells_all_only_where_no_profile_is_known_to_be_the_persons_own() {
+    let none = || json!({"config":{}});
+    let opened = |config: Option<Value>, profile: Value| {
+        let mut codex = adapter();
+        assert!(!codex.mode_tells_all(), "it isn't opened yet");
+        if let Some(config) = config {
+            codex.confirmed_policy.config_read(&config, false);
+        }
+        codex.confirmed_policy.attached(&json!({
+            "approvalPolicy":"on-request","sandbox":{"type":"workspaceWrite"},
+            "activePermissionProfile":profile}));
+        codex
+    };
+    assert!(opened(Some(none()), Value::Null).mode_tells_all());
+    assert!(opened(Some(none()), json!({"id":":workspace"})).mode_tells_all());
+    let selected = json!({"config":{"default_permissions":PROFILE}});
+    assert!(!opened(Some(selected), Value::Null).mode_tells_all());
+    let built_in = json!({"config":{"default_permissions":":workspace"}});
+    assert!(opened(Some(built_in), Value::Null).mode_tells_all());
+
+    // The configuration isn't read, then can't be, then has no profiles.
+    let mut unread = opened(None, Value::Null);
+    assert!(!unread.mode_tells_all());
+    unread
+        .confirmed_policy
+        .config_unread(&json!({"code":-32603}));
+    assert!(!unread.mode_tells_all());
+    unread
+        .confirmed_policy
+        .config_unread(&json!({"code":-32601}));
+    assert!(unread.mode_tells_all());
+
+    // It has one now, and still denies what that did after a change of mode.
+    let mut own = opened(Some(none()), json!({"id":PROFILE}));
+    assert!(!own.mode_tells_all());
+    report(&mut own, "on-request", "readOnly", None);
+    assert!(!own.mode_tells_all());
+
+    // The process before left one for this one to put back.
+    let mut owed = opened(Some(none()), Value::Null);
+    owed.confirmed_policy.owe_profile(None);
+    assert!(!owed.mode_tells_all());
+}
+
 fn goal(codex: &mut Codex, status: &str) -> Step {
     codex
         .receive(
@@ -1457,6 +1504,48 @@ fn freed_up_to(asks: &str) -> (Codex, Step) {
         step = answer(&mut codex, &step.writes[0]);
     }
     (codex, step)
+}
+
+/// A chat for an edited message has what a fork gets, but for its goal: that
+/// would go on there before the message is sent.
+#[test]
+fn an_edited_copy_gets_the_mode_of_the_chat_and_its_goal_rests() {
+    let mut codex = read_only();
+    goal(&mut codex, "active");
+    let reply = |codex: &mut Codex, asked: &Step, turns: Value| {
+        let id = &asked.writes[0]["id"];
+        let listed = json!({"id":id,"result":{"data":turns,"nextCursor":null}});
+        codex.receive(listed).unwrap()
+    };
+    let find = codex
+        .branch_before("two/message/input/0", "Edited")
+        .unwrap();
+    let forking = reply(&mut codex, &find, json!([{"id":"two"},{"id":"one"}]));
+    assert_eq!(sent(&forking), ["thread/fork"]);
+    assert_eq!(forking.writes[0]["params"]["deferGoalContinuation"], true);
+    let made = fork_made(&mut codex, &forking, json!({"type":"dangerFullAccess"}));
+    let naming = reply(&mut codex, &made, json!([{"id":"one"}]));
+    assert_eq!(sent(&naming), ["thread/name/set"]);
+    let named = answer(&mut codex, &naming.writes[0]);
+    assert_eq!(sent(&named), ["thread/goal/set", "thread/settings/update"]);
+    assert_eq!(
+        named.writes[1]["params"]["sandboxPolicy"],
+        json!({"type":"readOnly"})
+    );
+    codex
+        .receive(json!({"id":named.writes[0]["id"],"result":{"goal":{
+            "threadId":FORK,"objective":"Fix the build","status":"paused","createdAt":7}}}))
+        .unwrap();
+    let mut step = answer(&mut codex, &named.writes[1]);
+    while !step.writes.is_empty() {
+        assert!(step.branched.is_none());
+        step = answer(&mut codex, &step.writes[0]);
+    }
+    assert_eq!(step.branched, Some(Ok(FORK.into())));
+    let copy = told_fork(&step).unwrap();
+    assert_eq!(copy.permission_mode.as_deref(), Some("readOnly"));
+    assert!(copy.confirmed);
+    assert_eq!(copy.left_to_do, "");
 }
 
 /// Codex tells this chat of what it did to the fork, which isn't this chat.

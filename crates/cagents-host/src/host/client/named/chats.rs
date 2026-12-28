@@ -442,6 +442,121 @@ pub(super) fn resumes_after_stop(
         .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), true))
 }
 
+/// Starts a conversation from before one of the reader's messages, or says
+/// whether that can be done. Whichever message it is, `mode_to_copy` first
+/// settles which permission mode the new one has. That and making it can take
+/// a minute, so it is waited for on a thread of its own, as in [`stop_task`].
+pub(super) fn branch_before(
+    host: &SharedHost,
+    client_id: ClientId,
+    delivery: &Arc<DeliveryQueue>,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(), ProtocolError> {
+    use crate::{
+        chat::{BranchedBefore, runtime::Rejection},
+        host::agent_execution::continuation,
+    };
+    let ChatBranchBefore { chat, ask } = payload::<ChatBranchBefore>(frame)?;
+    let handle = {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        admit_shared_request(
+            host,
+            client_id,
+            &ClientRequest::ChatCommand {
+                chat_id: chat,
+                command: match &ask {
+                    BranchAsk::Able => crate::chat::Command::ListBranches,
+                    BranchAsk::Before(place) => crate::chat::Command::Branch {
+                        id: Some(place.item.clone()),
+                    },
+                    BranchAsk::First => crate::chat::Command::Branch { id: None },
+                },
+            },
+        )?;
+        crate::host::chat::branches_before(host, client_id, chat)?
+    };
+    let answer = {
+        let (delivery, proof) = (Arc::clone(delivery), proof.clone());
+        let (version, request_id) = (frame.version, frame.request_id);
+        move |answer| match NamedEnvelope::new(
+            version,
+            request_id,
+            proof.clone(),
+            ChatBranchBefore::CAPABILITY,
+            answer,
+        ) {
+            // A connection that closed meanwhile hears nothing.
+            Ok(reply) => {
+                let _ = delivery.push(crate::host::delivery::Outbound::named(reply));
+            }
+            Err(error) => tracing::warn!(%error, "cannot say how starting a chat went"),
+        }
+    };
+    let place = match ask {
+        BranchAsk::Able => {
+            answer(ChatBranchBeforeReply::Able(handle.is_some()));
+            return Ok(());
+        }
+        BranchAsk::Before(place) => Some(place),
+        BranchAsk::First => None,
+    };
+    let Some(handle) = handle else {
+        answer(ChatBranchBeforeReply::Branched(BranchedBefore::Refused(
+            crate::chat::BRANCHES_ELSEWHERE.into(),
+        )));
+        return Ok(());
+    };
+    let host = Arc::clone(host);
+    std::thread::Builder::new()
+        .name(format!("cagentsd-branch-{client_id}"))
+        .spawn(move || {
+            let outcome = match place {
+                None => continuation::mode_to_begin_in(&host, chat, &handle)
+                    .map_or_else(BranchedBefore::Refused, BranchedBefore::New),
+                Some(place) => match continuation::mode_to_copy(&host, chat, &handle) {
+                    Err(reason) => BranchedBefore::Refused(reason),
+                    Ok(_) => match handle.branch_before(place.item, place.name) {
+                        Ok(()) => copy_made(&host, chat, &handle),
+                        Err(Rejection::Refused(reason)) => BranchedBefore::Refused(reason),
+                        Err(Rejection::Unacknowledged(_)) => BranchedBefore::Unanswered,
+                    },
+                },
+            };
+            answer(ChatBranchBeforeReply::Branched(outcome));
+        })
+        .map(|_| ())
+        .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), true))
+}
+
+/// What is said of the copy `handle` just made of `chat`. Any window can have
+/// changed the chat's permission mode meanwhile, so that is settled again, and
+/// the copy opens only in the one that has.
+fn copy_made(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &crate::chat::runtime::Handle,
+) -> crate::chat::BranchedBefore {
+    use crate::{chat::BranchedBefore, host::agent_execution::continuation};
+    let copy = handle
+        .snapshot(None)
+        .and_then(|snapshot| snapshot.forked.clone());
+    let Some(copy) = copy else {
+        return BranchedBefore::Unanswered;
+    };
+    let settled = continuation::mode_to_copy(host, chat, handle).and_then(|mode| {
+        continuation::copy_is_to_have(host, chat, handle, &copy, &mode)?;
+        Ok(mode)
+    });
+    match settled {
+        Ok(mode) => BranchedBefore::Made { chat: copy, mode },
+        Err(reason) => BranchedBefore::Refused(format!(
+            "{reason} The new chat was made meanwhile, and is under Resume chat."
+        )),
+    }
+}
+
 /// How long a conversation may take to finish pausing, or to be resumed by
 /// something else, before a request to resume it is refused.
 const CHANGING_HANDS: Duration = Duration::from_secs(6);

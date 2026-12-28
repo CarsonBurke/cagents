@@ -115,6 +115,7 @@ struct GlobalKey {
     failure_expanded_hash: u64,
     working_dir_hash: u64,
     provider_compacting: bool,
+    edits_messages: bool,
     has_incidents: bool,
     reset_controls_hash: Option<u64>,
     notice_context_hash: u64,
@@ -1260,6 +1261,7 @@ impl Runtime {
             failure_expanded_hash,
             working_dir_hash: hash_value(&self.session.launch.recipe.working_directory),
             provider_compacting: self.provider_compacting(),
+            edits_messages: self.edits_messages(),
             has_incidents,
             reset_controls_hash,
             notice_context_hash,
@@ -2227,25 +2229,39 @@ mod tests {
         );
     }
 
+    /// Draws `runtime`, and says how many turns were built and how many draws
+    /// took what was there, both so far.
+    fn draw(runtime: &Runtime) -> (usize, usize) {
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let renderer = crate::app::tests::headless_renderer();
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(720.0, 600.0));
+        let mut element = super::super::tests::view_with(runtime, &shortcuts, 720.0);
+        let mut tree = Tree::new(&element);
+        let _ = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let memo = runtime.transcript_memo.borrow();
+        (memo.turn_rebuilds, memo.fast_hits)
+    }
+
     #[test]
     fn a_pass_that_changes_nothing_keeps_the_fast_path() {
-        fn draw(runtime: &Runtime) -> (usize, usize) {
-            let shortcuts = crate::settings::KeyboardShortcuts::default();
-            let renderer = crate::app::tests::headless_renderer();
-            let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(720.0, 600.0));
-            let mut element = super::super::tests::view_with(runtime, &shortcuts, 720.0);
-            let mut tree = Tree::new(&element);
-            let _ = element
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-            let memo = runtime.transcript_memo.borrow();
-            (memo.turn_rebuilds, memo.fast_hits)
-        }
         let (mut runtime, _handle) = frame_cost::live_runtime(&seeded_turns(8));
         let (rebuilds, hits) = draw(&runtime);
         let snapshot = runtime.snapshot.clone();
         drop(runtime.prepare_transcript_cache(&snapshot));
         assert_eq!(draw(&runtime), (rebuilds, hits + 1));
+    }
+
+    #[test]
+    fn hearing_whether_messages_can_be_edited_draws_them_again() {
+        let (runtime, handle) = frame_cost::live_runtime(&seeded_turns(8));
+        assert!(!runtime.edits_messages());
+        let (rebuilds, hits) = draw(&runtime);
+        handle.fixture_branches_before();
+        assert!(runtime.edits_messages());
+        assert_eq!(draw(&runtime), (rebuilds + 8, hits));
+        assert_eq!(draw(&runtime), (rebuilds + 8, hits + 1));
     }
 
     #[test]

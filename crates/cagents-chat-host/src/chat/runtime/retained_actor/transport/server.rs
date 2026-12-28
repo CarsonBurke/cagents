@@ -581,6 +581,7 @@ impl Server {
             parent_turn: Some(parent_turn),
             stops_one_turn: true,
             stops_one_task: true,
+            branches_before: true,
             takes_once: true,
             ended_turn,
             // Read after the mode, which a restart changes only once the new
@@ -1220,6 +1221,11 @@ impl Server {
                     ),
                     InputPayload::StopTask(item) => (
                         super::super::super::ActorCommand::StopTask(item),
+                        None,
+                        None,
+                    ),
+                    InputPayload::BranchBefore { item, name } => (
+                        super::super::super::ActorCommand::BranchBefore { item, name },
                         None,
                         None,
                     ),

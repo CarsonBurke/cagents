@@ -1011,6 +1011,25 @@ impl Handle {
             Owner::Remote(remote) => remote.stop_task(item),
         }
     }
+    /// Whether the conversation's owner knows [`Self::branch_before`].
+    pub fn branches_before(&self) -> bool {
+        match &self.0 {
+            Owner::Local(_) => true,
+            Owner::Remote(remote) => remote.state().branches_before,
+        }
+    }
+    /// Starts a conversation called `name` that holds what came before the
+    /// reader's message `item`, and waits for it: the snapshot's `forked`
+    /// then names it. Making it can take a minute.
+    pub fn branch_before(&self, item: String, name: String) -> Result<(), Rejection> {
+        if !self.branches_before() {
+            return Err(Rejection::Refused(crate::chat::BRANCHES_ELSEWHERE.into()));
+        }
+        match &self.0 {
+            Owner::Local(local) => local.branch_before(item, name),
+            Owner::Remote(remote) => remote.branch_before(item, name),
+        }
+    }
     pub fn update_native_source(
         &self,
         source: chat::Session,
@@ -1803,6 +1822,16 @@ impl Handle {
                 }
                 seen.as_ref().and_then(|(_, mode)| mode.clone())
             }
+        }
+    }
+
+    /// Whether the permission mode is known to say all that the conversation may
+    /// not do; see [`Adapter::mode_tells_all`](crate::chat::protocol::Adapter::mode_tells_all).
+    /// Only Codex can have more to it, which never runs in a helper.
+    pub fn mode_tells_all(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.mode_tells_all(),
+            Owner::Remote(_) => false,
         }
     }
 

@@ -2240,6 +2240,7 @@ impl Runtime {
     /// retire old insert ownership before those callbacks become unreachable.
     pub(in crate::app) fn retarget(&mut self, target: Target) {
         if self.target != target {
+            self.lose_edit();
             self.opening_attachment = None;
             self.reopening_queue_source = None;
             self.deferred_hold = false;
@@ -2444,6 +2445,8 @@ impl Runtime {
             fork_seen: None,
             going_back: None,
             revealed_draft: None,
+            copy_asked: None,
+            edited_into: None,
             file_suggestions: Default::default(),
             find: None,
             find_matches: Revised::default(),
@@ -3276,6 +3279,12 @@ impl Runtime {
         transitioning: bool,
         waiting_for_workspace: bool,
     ) -> bool {
+        self.snapshot.capabilities.branch && self.is_settled(transitioning, waiting_for_workspace)
+    }
+
+    /// Whether another conversation can be started from this one now, however
+    /// that is done; see [`Self::can_fork`].
+    pub(super) fn is_settled(&self, transitioning: bool, waiting_for_workspace: bool) -> bool {
         let snapshot = &self.snapshot;
         let parked = self.can_send_after_idle_resume();
         !waiting_for_workspace
@@ -3283,7 +3292,6 @@ impl Runtime {
             && (snapshot.ready || parked)
             && (!snapshot.exited || parked)
             && snapshot.read_only_reason.is_none()
-            && snapshot.capabilities.branch
             && self.commands.is_idle()
             && !self.turn_under_way()
     }

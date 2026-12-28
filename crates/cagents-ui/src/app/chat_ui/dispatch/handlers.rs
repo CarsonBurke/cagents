@@ -424,20 +424,11 @@ impl Cagents {
                 let goes_again = runtime.commands.awaits_chat()
                     && (takes_commands || (runtime.snapshot.exited && runtime.connected()));
                 let parked = runtime.silently_parked();
-                let fork = if runtime.fork_requested && runtime.snapshot.forked != runtime.fork_seen
-                {
+                let fork = if runtime.names_new_fork() {
                     runtime.fork_requested = false;
                     runtime.fork_seen = runtime.snapshot.forked.clone();
-                    runtime.snapshot.forked.as_ref().and_then(|id| {
-                        let mut fork = runtime.session.clone();
-                        fork.reset_owned_codex_listener();
-                        fork.id = TerminalId::new();
-                        fork.proof = None;
-                        fork.terminal = None;
-                        fork.launch.session_id = Some(id.clone());
-                        fork.launch.recipe = fork.launch.terminal_recipe()?;
-                        Some(fork)
-                    })
+                    let forked = runtime.snapshot.forked.as_ref();
+                    forked.and_then(|id| runtime.copy_named(id))
                 } else {
                     None
                 };
@@ -518,6 +509,7 @@ impl Cagents {
                     self.list_chat_models(target.card),
                     self.ask_stops_left_running(target),
                     self.ask_after_stop(target, false),
+                    self.ask_edits(target),
                     self.resume_current_find(target, true),
                     // A command waiting for the turn a message
                     // starts goes once the conversation shows it.

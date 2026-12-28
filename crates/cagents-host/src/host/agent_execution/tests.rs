@@ -7,6 +7,7 @@ mod file_opens;
 mod full_access;
 mod kept_chat;
 mod late_stop;
+pub(super) use late_stop::ask_by_name;
 mod lead_mode;
 mod lost_helper;
 mod missing_cli;
@@ -220,6 +221,25 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
 pub(in crate::host) fn install_claude(path: &Path) {
     std::fs::write(path, r#"#!/bin/sh
 set -eu
+# Copies a conversation up to a message, once the test lets it.
+case " $* " in
+  *" --fork-session "*)
+    for argument in "$@"; do
+      case "$argument" in
+        --resume=*) from=${argument#*=} ;;
+        --session-id=*) new=${argument#*=} ;;
+        --resume-session-at=*) at=${argument#*=} ;;
+      esac
+    done
+    : > "$HOME/../copy-asked"
+    while [ ! -e "$HOME/../copy-release" ]; do sleep 0.01; done
+    rm "$HOME/../copy-release" "$HOME/../copy-asked"
+    source=$(echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$from.jsonl")
+    sed "/\"uuid\":\"$at\"/q" "$source" > "$(dirname "$source")/$new.jsonl"
+    printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}\n' "$new"
+    exit
+    ;;
+esac
 printf 'spawn\n' >> "$HOME/../spawns"
 # The account of each, where it isn't the one of the CLI's own home.
 printf '%s\n' "${CLAUDE_CONFIG_DIR:-}" >> "$HOME/../spawn-accounts"

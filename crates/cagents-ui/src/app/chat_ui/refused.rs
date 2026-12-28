@@ -48,6 +48,7 @@ pub(super) const ACCOUNT_STAYS: &str =
 /// Said of Stop pressed for scheduled work that has run or been stopped since.
 pub(super) const NO_LONGER_SCHEDULED: &str = "That is no longer scheduled.";
 const NOT_SENT: &str = "nothing was sent";
+const NO_NEW_CHAT: &str = "no new chat was started";
 const NOT_STARTED: &str = "it wasn't started";
 
 impl Action {
@@ -82,6 +83,7 @@ impl Action {
             Self::StartFresh(_) => "no new chat was started",
             Self::Switch(_) => "it didn't move to a terminal",
             Self::BranchPicker(_, true) => "nothing was forked",
+            Self::EditInNewChat(..) => NO_NEW_CHAT,
             Self::SignIn(..) => "the sign-in didn't start",
             Self::Command(_, command) => return command_undone(command),
             Self::NewChatOnAvailableAccount(_)
@@ -206,6 +208,7 @@ impl IdleResumeAction {
             Self::Command(Command::RefreshPermissions) => {
                 Some("the permission settings weren't loaded")
             }
+            Self::Edit(_) => Some(NO_NEW_CHAT),
             Self::Command(command) => command_undone(command),
         }
     }

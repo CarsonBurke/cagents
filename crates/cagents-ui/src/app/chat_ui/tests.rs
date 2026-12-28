@@ -25242,6 +25242,18 @@ fn finish_parked_resume(app: &mut Cagents, card: CardId, ready: bool) -> Arc<Cli
     handle
 }
 
+/// [`finish_parked_resume`] for a chat in sight: one out of sight keeps none
+/// of its messages.
+fn wake_in_sight(app: &mut Cagents, card: CardId, ready: bool) -> Arc<ClientHandle> {
+    let items = chat_runtime(app, card).snapshot.items.clone();
+    let handle = finish_parked_resume(app, card, ready);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.items = items;
+    show_chat_snapshot_for_test(app, card, snapshot);
+    handle
+}
+
 /// The start that wakes a parked chat, and the connection that answers it.
 fn parked_resume(app: &Cagents, card: CardId, ready: bool) -> (Target, Arc<ClientHandle>) {
     let attempt = app.chat_ui.attempt(card).expect("parked chat wakes");
@@ -25255,10 +25267,712 @@ fn parked_resume(app: &Cagents, card: CardId, ready: bool) -> (Target, Arc<Clien
     snapshot.provider_parked = false;
     snapshot.ready = ready;
     snapshot.session_id = Some(KNOWN_THREAD.into());
-    (
-        attempt.target,
-        Arc::new(ClientHandle::fixture(session, snapshot)),
-    )
+    let handle = ClientHandle::fixture(session, snapshot);
+    if chat_runtime(app, card).edits_messages() {
+        handle.fixture_branches_before();
+    }
+    (attempt.target, Arc::new(handle))
+}
+
+const EDITED_MESSAGE: &str = "aaaaaaaa-0000-4000-8000-000000000003:0";
+
+/// A parked Claude chat with two exchanges, whose messages can be edited in a
+/// new chat.
+fn editable_claude_chat() -> (Cagents, CardId, Target) {
+    let (mut app, card, target) = parked_claude_chat();
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(!runtime.edits_messages(), "its daemon can't");
+    runtime.handle().unwrap().fixture_branches_before();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.has_earlier = false;
+    snapshot.items = vec![
+        item(
+            "aaaaaaaa-0000-4000-8000-000000000001:0",
+            chat::Role::User,
+            text("First"),
+        ),
+        item(
+            "aaaaaaaa-0000-4000-8000-000000000002:0",
+            chat::Role::Assistant,
+            text("Done."),
+        ),
+        item(EDITED_MESSAGE, chat::Role::User, text("Make it blue")),
+        item(
+            "aaaaaaaa-0000-4000-8000-000000000004:0",
+            chat::Role::Assistant,
+            text("It is blue."),
+        ),
+    ];
+    (app, card, target)
+}
+
+/// The conversation that a copy for an edited message becomes.
+const COPIED: &str = "22222222-2222-4222-8222-222222222222";
+
+/// What the daemon answers once it made that copy of a chat that has `mode`.
+fn copy_made(mode: &str) -> chat::BranchedBefore {
+    chat::BranchedBefore::Made {
+        chat: COPIED.into(),
+        mode: mode.into(),
+    }
+}
+
+/// The chats opened with that copy.
+fn opened_copies(app: &Cagents) -> Vec<(CardId, &chat::Session)> {
+    app.durable
+        .cards
+        .iter()
+        .filter_map(|state| match &state.kind {
+            CardKind::Chat(session) if session.launch.session_id.as_deref() == Some(COPIED) => {
+                Some((state.id, session))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A chat launched to skip permissions, which shows that it does, woken and
+/// asked for the copy that takes an edited message.
+fn copying_for_an_edit() -> (Cagents, CardId, Target, Arc<ClientHandle>) {
+    let (mut app, card, target) = editable_claude_chat();
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    let Some(Phase::Starting(attempt)) = app.chat_ui.phases.get_mut(&card) else {
+        panic!("the parked chat wakes");
+    };
+    let launched = &mut attempt.session.launch.recipe.arguments;
+    launched.extend(["--dangerously-skip-permissions", "--model", "opus"].map(String::from));
+    let live = wake_in_sight(&mut app, card, true);
+    let mut snapshot = (*live.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.permission_mode = Some("bypassPermissions".into());
+    snapshot.selected_model = Some("claude-sonnet".into());
+    snapshot.reasoning = Some("high".into());
+    show_chat_snapshot_for_test(&mut app, card, snapshot);
+    let target = chat_runtime(&app, card).target;
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    assert!(
+        chat_runtime(&app, card).starting_edited(),
+        "the woken chat asks for the copy"
+    );
+    (app, card, target, live)
+}
+
+/// The conversation of `target` names the copy, as every window with it hears.
+fn name_copy(app: &mut Cagents, target: Target, live: &ClientHandle) {
+    let mut snapshot = (*live.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.forked = Some(COPIED.into());
+    live.publish_snapshot_for_test(snapshot);
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+}
+
+#[test]
+fn an_earlier_message_is_edited_in_a_chat_from_before_it() {
+    let (mut app, card, target, _live) = copying_for_an_edit();
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("Starting a new chat from before this message…")
+    );
+
+    // Pressed again before the copy is there, it is still the one copy.
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some(chat::BRANCH_UNDER_WAY)
+    );
+
+    drop(app.handle_chat_ui(Action::EditedAnswered(target, copy_made("plan"))));
+    let [(copy, _)] = opened_copies(&app)[..] else {
+        panic!("the copy opens beside the chat");
+    };
+    let saved = app.persistent_workspace();
+    assert_eq!(saved.chat_drafts[&copy].trim(), "Make it blue");
+    assert!(!app.chat_ui.editing.contains_key(&card));
+    assert_eq!(chat_runtime(&app, card).composer.text().trim(), "");
+}
+
+/// The daemon's answer alone says in which mode, and it can come before or
+/// after the conversation names the copy. What this window shows then can be
+/// the wider mode that another one just changed.
+#[test]
+fn an_edited_copy_opens_once_in_the_mode_that_was_answered() {
+    for named_first in [true, false] {
+        let (mut app, card, target, live) = copying_for_an_edit();
+        if named_first {
+            name_copy(&mut app, target, &live);
+            assert!(opened_copies(&app).is_empty(), "its mode isn't known");
+            assert!(chat_runtime(&app, card).starting_edited());
+        }
+        drop(app.handle_chat_ui(Action::EditedAnswered(target, copy_made("plan"))));
+        if !named_first {
+            name_copy(&mut app, target, &live);
+        }
+        drop(app.handle_chat_ui(Action::EditedAnswered(target, copy_made("default"))));
+        let copies = opened_copies(&app);
+        let [(_, copy)] = copies[..] else {
+            panic!("one chat opens: {}", copies.len());
+        };
+        let arguments = &copy.launch.recipe.arguments;
+        for chosen in [
+            ["--permission-mode", "plan"],
+            ["--model", "claude-sonnet"],
+            ["--effort", "high"],
+        ] {
+            assert!(
+                arguments.windows(2).any(|pair| pair == chosen),
+                "{chosen:?}"
+            );
+        }
+        for launched in ["skip-permissions", "opus", "bypassPermissions"] {
+            assert!(!arguments.iter().any(|argument| argument.contains(launched)));
+        }
+    }
+}
+
+#[test]
+fn an_edited_copy_whose_mode_is_not_settled_opens_nothing() {
+    let refused = || chat::BranchedBefore::Refused("Its mode should be Plan.".into());
+    for outcome in [
+        refused(),
+        chat::BranchedBefore::Unanswered,
+        copy_made("a-later-mode"),
+    ] {
+        for named_first in [true, false] {
+            let (mut app, card, target, live) = copying_for_an_edit();
+            if named_first {
+                name_copy(&mut app, target, &live);
+            }
+            drop(app.handle_chat_ui(Action::EditedAnswered(target, outcome.clone())));
+            if !named_first {
+                name_copy(&mut app, target, &live);
+            }
+            assert!(opened_copies(&app).is_empty(), "{outcome:?}");
+            assert!(!app.chat_ui.editing.contains_key(&card));
+            assert!(!chat_runtime(&app, card).starting_edited());
+        }
+    }
+}
+
+/// The answer is addressed to the connection it was asked over.
+#[test]
+fn an_edit_whose_answer_a_reconnection_loses_says_so() {
+    let (mut app, card, asked, live) = copying_for_an_edit();
+    let session = chat_runtime(&app, card).session.clone();
+    let snapshot = (*live.snapshot()).clone();
+    app.chat_runtime_mut(asked).unwrap().disconnected = true;
+    drop(app.handle_chat_ui(Action::Reconnect(asked)));
+    let back = app.chat_ui.attempt(card).expect("it reconnects").target;
+    answer_start(
+        &mut app,
+        back,
+        Ok(Arc::new(ClientHandle::fixture(session, snapshot))),
+    );
+    drop(app.handle_chat_ui(Action::EditedAnswered(asked, copy_made("plan"))));
+
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.target, back);
+    assert!(!runtime.starting_edited());
+    let note = runtime.composer_note().unwrap();
+    assert!(note.contains("under Resume chat"), "{note}");
+    assert!(!app.chat_ui.editing.contains_key(&card));
+    assert!(opened_copies(&app).is_empty());
+}
+
+/// Another window shows the same chat and hears of the copy too.
+#[test]
+fn a_window_that_asked_for_no_copy_opens_none() {
+    let (mut app, _card, target, live) = copying_for_an_edit();
+    app.chat_runtime_mut(target).unwrap().copy_asked = None;
+    name_copy(&mut app, target, &live);
+    drop(app.handle_chat_ui(Action::EditedAnswered(target, copy_made("plan"))));
+    assert!(opened_copies(&app).is_empty());
+}
+
+#[test]
+fn a_copy_that_fails_again_for_the_same_reason_says_so_again() {
+    let (mut app, card, target) = editable_claude_chat();
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    let _live = wake_in_sight(&mut app, card, true);
+    let refused = || chat::BranchedBefore::Refused("It couldn't be copied.".into());
+    for (outcome, said) in [
+        (refused(), "It couldn't be copied."),
+        (refused(), "It couldn't be copied."),
+        (chat::BranchedBefore::Unanswered, "under Resume chat"),
+    ] {
+        let target = chat_runtime(&app, card).target;
+        assert!(chat_runtime(&app, card).starting_edited());
+        drop(app.handle_chat_ui(Action::EditedAnswered(target, outcome)));
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.starting_edited());
+        assert!(runtime.composer_note().unwrap().contains(said));
+        assert!(runtime.error.is_none());
+        assert!(!app.chat_ui.editing.contains_key(&card));
+        drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    }
+}
+
+const FIRST_MESSAGE: &str = "aaaaaaaa-0000-4000-8000-000000000001:0";
+
+/// The one chat opened since `before` was taken.
+fn opened_since(app: &Cagents, before: &HashSet<CardId>) -> Option<CardId> {
+    let mut cards = app.durable.cards.iter().map(|state| state.id);
+    cards.find(|id| !before.contains(id))
+}
+
+/// Nothing came before the first message, so nothing is copied. The daemon
+/// still says which mode this chat has, since what it shows can be the wider
+/// one it was launched with.
+#[test]
+fn the_first_message_is_edited_in_a_chat_not_yet_started() {
+    let (mut app, card, target) = editable_claude_chat();
+    let before: HashSet<_> = app.durable.cards.iter().map(|state| state.id).collect();
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, FIRST_MESSAGE.into())));
+    let _live = wake_in_sight(&mut app, card, true);
+    let target = chat_runtime(&app, card).target;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(
+        runtime.starting_edited(),
+        "the woken chat's daemon is asked"
+    );
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("bypassPermissions".into());
+    assert_eq!(opened_since(&app, &before), None);
+
+    let new = chat::BranchedBefore::New("plan".into());
+    drop(app.handle_chat_ui(Action::EditedAnswered(target, new)));
+    let draft = opened_since(&app, &before).expect("a new chat opens");
+    let runtime = chat_runtime(&app, draft);
+    assert!(runtime.is_draft());
+    assert_eq!(runtime.composer.text().trim(), "First");
+    assert_eq!(
+        runtime.snapshot.selected_model.as_deref(),
+        Some("claude-sonnet")
+    );
+    assert_ne!(runtime.session.id, chat_runtime(&app, card).session.id);
+    let arguments = &runtime.session.launch.recipe.arguments;
+    assert!(arguments.ends_with(&["--permission-mode".into(), "plan".into()]));
+    assert!(!chat_runtime(&app, card).starting_edited());
+    assert!(!app.chat_ui.editing.contains_key(&card));
+}
+
+/// A mode still owed, one Claude refused and one nobody knows are all the
+/// daemon's to refuse, and a mode this window can't launch a chat in counts as
+/// one of those.
+#[test]
+fn the_first_message_opens_no_chat_without_the_mode_it_is_to_have() {
+    let refused =
+        || chat::BranchedBefore::Refused("This chat's permission mode isn't known.".into());
+    for (outcome, said) in [
+        (refused(), "This chat's permission mode isn't known."),
+        (
+            chat::BranchedBefore::New("a-later-mode".into()),
+            "A new chat can't start from this one",
+        ),
+    ] {
+        let (mut app, card, target) = editable_claude_chat();
+        let before: HashSet<_> = app.durable.cards.iter().map(|state| state.id).collect();
+        drop(app.handle_chat_ui(Action::EditInNewChat(target, FIRST_MESSAGE.into())));
+        let _live = wake_in_sight(&mut app, card, true);
+        let target = chat_runtime(&app, card).target;
+        drop(app.handle_chat_ui(Action::EditedAnswered(target, outcome)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.composer_note().unwrap().contains(said));
+        assert!(!runtime.starting_edited());
+        assert!(!app.chat_ui.editing.contains_key(&card));
+        assert_eq!(opened_since(&app, &before), None);
+    }
+}
+
+/// The chat wakes to take a stricter mode, so what it may do isn't settled.
+#[test]
+fn the_first_message_waits_for_a_mode_the_chat_still_wakes_to_take() {
+    let (mut app, card, target) = editable_claude_chat();
+    let before: HashSet<_> = app.durable.cards.iter().map(|state| state.id).collect();
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "plan".into(), false)));
+    // It has started, but Claude is not ready to take the mode.
+    let _live = wake_in_sight(&mut app, card, false);
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.idle_resume.is_some());
+    let target = runtime.target;
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, FIRST_MESSAGE.into())));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer_note(),
+        Some("This chat isn't ready yet. Edit this message once it is.")
+    );
+    assert!(runtime.idle_resume.is_some(), "it still takes the mode");
+    assert_eq!(opened_since(&app, &before), None);
+}
+
+/// A second press while the chat wakes for the first leaves that one's words
+/// for the new chat.
+#[test]
+fn a_second_press_while_the_chat_wakes_keeps_the_edited_message() {
+    let (mut app, card, target) = editable_claude_chat();
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    let _live = wake_in_sight(&mut app, card, false);
+    assert!(!app.chat_start_pending(card));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.wakes_to_edit());
+    let target = runtime.target;
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    assert_eq!(app.chat_ui.editing[&card].text, "Make it blue");
+    assert!(chat_runtime(&app, card).wakes_to_edit());
+}
+
+/// The chat woken for the copy has work of its own first, and says so.
+#[test]
+fn a_chat_that_wakes_to_work_says_what_the_edit_waits_for() {
+    let (mut app, card, target) = editable_claude_chat();
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    let live = finish_parked_resume(&mut app, card, false);
+    let mut snapshot = (*live.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.ready = true;
+    snapshot.busy = true;
+    live.publish_snapshot_for_test(snapshot);
+    let target = chat_runtime(&app, card).target;
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.starting_edited());
+    assert!(
+        runtime
+            .composer_note()
+            .is_some_and(|note| note.contains("Wait for Claude Code to finish"))
+    );
+    assert!(!app.chat_ui.editing.contains_key(&card));
+}
+
+#[test]
+fn a_message_is_not_edited_while_the_chat_works_or_without_all_of_it() {
+    let (mut app, card, target) = editable_claude_chat();
+    {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        for item in &runtime.snapshot.items {
+            assert_eq!(runtime.offers_edit(item), item.role == chat::Role::User);
+        }
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.items.insert(
+            3,
+            item(
+                "aaaaaaaa-0000-4000-8000-000000000003:1",
+                chat::Role::User,
+                ItemContent::Image {
+                    path: String::new(),
+                    description: "notes.pdf".into(),
+                    reference: None,
+                    steered: false,
+                },
+            ),
+        );
+    }
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    assert!(
+        chat_runtime(&app, card)
+            .composer_note()
+            .is_some_and(|note| note.contains("no longer has all of that message"))
+    );
+    assert!(app.chat_ui.attempt(card).is_none());
+
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.items.remove(3);
+    snapshot.exited = false;
+    snapshot.provider_parked = false;
+    snapshot.ready = true;
+    snapshot.busy = true;
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    let runtime = chat_runtime(&app, card);
+    assert!(
+        runtime
+            .composer_note()
+            .is_some_and(|note| note.contains("Wait for Claude Code to finish"))
+    );
+    assert!(runtime.commands.is_idle());
+    assert!(!app.chat_ui.editing.contains_key(&card));
+}
+
+/// Fork pressed while the copy for an edited message is made would take that
+/// copy for its own, without the message.
+#[test]
+fn a_fork_waits_for_the_copy_that_takes_an_edited_message() {
+    let (mut app, card, target) = editable_claude_chat();
+    Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot)
+        .capabilities
+        .branch = true;
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    let _live = wake_in_sight(&mut app, card, true);
+    let target = chat_runtime(&app, card).target;
+    drop(app.handle_chat_ui(Action::Command(target, Command::Branch { id: None })));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle());
+    assert!(runtime.starting_edited());
+    assert_eq!(app.chat_ui.editing[&card].text, "Make it blue");
+}
+
+/// A Codex chat showing `items`, whose messages can be edited in a new chat.
+fn editable_codex_chat(items: Vec<Arc<chat::Item>>) -> (Cagents, CardId, Target) {
+    let (mut app, card, target) = live_app_for(Provider::Codex, Some(KNOWN_THREAD));
+    let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+    snapshot.generation += 1;
+    snapshot.capabilities.branch = true;
+    snapshot.has_earlier = false;
+    snapshot.items = items;
+    show_chat_snapshot_for_test(&mut app, card, snapshot);
+    let handle = chat_runtime(&app, card).handle().unwrap();
+    handle.fixture_branches_before();
+    (app, card, target)
+}
+
+fn codex_context(id: &str, name: &str) -> Arc<chat::Item> {
+    let content = ItemContent::Tool {
+        name: name.into(),
+        input: String::new(),
+        output: String::new(),
+        status: chat::ToolStatus::Succeeded,
+    };
+    item(id, chat::Role::Assistant, content)
+}
+
+/// Codex copies whole turns: before any message but the one that opened its
+/// turn, the copy would lose what the turn began with and not say so.
+#[test]
+fn a_codex_message_is_edited_only_where_it_opened_its_turn() {
+    let said = |id: &str| item(id, chat::Role::User, text(id));
+    let delivered = item(
+        "three/report/input/0",
+        chat::Role::User,
+        ItemContent::Delivery {
+            kind: chat::DeliveryKind::Report,
+            from: "reviewer".into(),
+            sender: "task-review".into(),
+            summary: String::new(),
+            body: "Found two bugs.".into(),
+        },
+    );
+    let (mut app, card, target) = editable_codex_chat(vec![
+        said("one/a/input/0"),
+        presentation_text("one/b", "Done."),
+        codex_context("two/hook", chat::HOOK_CONTEXT),
+        codex_context("two/room", chat::COMPACT_CONTEXT),
+        said("two/a/input/0"),
+        // Another part of that message, then a second one sent before the
+        // agent had said anything, so that it is not marked as a steer.
+        said("two/a/input/1"),
+        said("two/b/input/0"),
+        presentation_text("two/c", "Done."),
+        delivered,
+        item("codex-notice:1", chat::Role::System, text("Reconnected")),
+        said("three/a/input/0"),
+        // The agent went on with its goal by itself.
+        presentation_text("four/a", "Going on."),
+        said("four/b/input/0"),
+        said("five/a/input/0"),
+    ]);
+    let offered = |app: &Cagents| {
+        let runtime = chat_runtime(app, card);
+        let items = runtime.snapshot.items.iter();
+        items
+            .filter(|item| runtime.offers_edit(item))
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>()
+    };
+    let opened = [
+        "one/a/input/0",
+        "two/a/input/0",
+        "two/a/input/1",
+        "five/a/input/0",
+    ];
+    assert_eq!(offered(&app), opened);
+
+    // What came before the first message shown isn't known, and may be of its
+    // own turn.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).has_earlier = true;
+    assert_eq!(offered(&app), opened[1..]);
+    // The end of another turn ahead of it says where its own began.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot)
+        .items
+        .insert(0, presentation_text("zero/b", "Done."));
+    assert_eq!(offered(&app), opened);
+}
+
+#[test]
+fn a_codex_message_asks_for_a_copy_or_says_to_wait_for_codex() {
+    let (mut app, card, target) = editable_codex_chat(vec![
+        item("one/a/input/0", chat::Role::User, text("First")),
+        presentation_text("one/b", "Done."),
+        item("two/a/input/0", chat::Role::User, text("Make it blue")),
+        presentation_text("two/b", "It is blue."),
+    ]);
+    let busy = |app: &mut Cagents, busy| {
+        Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).busy = busy;
+    };
+    busy(&mut app, true);
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, "two/a/input/0".into())));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("Wait for Codex to finish and for queued messages to send, then edit this message.")
+    );
+    assert!(!app.chat_ui.editing.contains_key(&card));
+
+    busy(&mut app, false);
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, "two/a/input/0".into())));
+    assert!(chat_runtime(&app, card).starting_edited());
+    assert_eq!(app.chat_ui.editing[&card].text, "Make it blue");
+}
+
+/// The daemon has the copy take the mode it answered. A sandbox named in the
+/// launch would replace a permission profile of the person's own. The chat can
+/// name the copy only after that, when a fork is already asked for.
+#[test]
+fn an_edited_codex_copy_opens_once_and_is_not_taken_for_a_later_fork() {
+    const FORKED: &str = "33333333-3333-4333-8333-333333333333";
+    let (mut app, card, target) = editable_codex_chat(vec![
+        item("one/a/input/0", chat::Role::User, text("First")),
+        presentation_text("one/b", "Done."),
+        item("two/a/input/0", chat::Role::User, text("Make it blue")),
+        presentation_text("two/b", "It is blue."),
+    ]);
+    let names = |app: &mut Cagents, id: &str| {
+        let runtime = chat_runtime(app, card);
+        let live = runtime.handle().unwrap().clone();
+        let mut snapshot = (*runtime.snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.forked = Some(id.into());
+        live.publish_snapshot_for_test(snapshot);
+        drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    };
+    let forks = |app: &Cagents| {
+        let kinds = app.durable.cards.iter().map(|state| &state.kind);
+        kinds
+            .filter(|kind| {
+                matches!(kind, CardKind::Chat(session)
+                    if session.launch.session_id.as_deref() == Some(FORKED))
+            })
+            .count()
+    };
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, "two/a/input/0".into())));
+    drop(app.handle_chat_ui(Action::EditedAnswered(target, copy_made("readOnly"))));
+    let [(copy, session)] = opened_copies(&app)[..] else {
+        panic!("the copy opens beside the chat");
+    };
+    let arguments = &session.launch.recipe.arguments;
+    assert!(!arguments.iter().any(|argument| argument == "--sandbox"));
+    let saved = app.persistent_workspace();
+    assert_eq!(saved.chat_drafts[&copy].trim(), "Make it blue");
+
+    drop(app.handle_chat_ui(Action::Command(target, Command::Branch { id: None })));
+    settle(&mut app, card, Ok(()));
+    names(&mut app, COPIED);
+    assert_eq!(opened_copies(&app).len(), 1);
+    assert!(
+        chat_runtime(&app, card).fork_requested,
+        "it is still to come"
+    );
+    names(&mut app, FORKED);
+    assert_eq!((opened_copies(&app).len(), forks(&app)), (1, 1));
+}
+
+/// The chat names only the copy it made last, so while one is on its way
+/// another would be taken for it: an edited message in a whole copy.
+#[test]
+fn a_fork_and_an_edited_codex_message_wait_for_each_other() {
+    let (mut app, card, target) = editable_codex_chat(vec![
+        item("one/a/input/0", chat::Role::User, text("First")),
+        presentation_text("one/b", "Done."),
+        item("two/a/input/0", chat::Role::User, text("Make it blue")),
+        presentation_text("two/b", "It is blue."),
+    ]);
+    let whole = Command::Branch { id: None };
+    drop(app.handle_chat_ui(Action::Command(target, whole.clone())));
+    settle(&mut app, card, Ok(()));
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, "two/a/input/0".into())));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer_note(), Some(chat::BRANCH_UNDER_WAY));
+    assert!(runtime.fork_requested && runtime.commands.is_idle());
+    assert!(!app.chat_ui.editing.contains_key(&card));
+    // The fork fails, which its error says, and the message can be edited.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).error = Some("It couldn't be copied.".into());
+    assert_eq!(runtime.composer_note(), None);
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, "two/a/input/0".into())));
+    assert_eq!(app.chat_ui.editing[&card].text, "Make it blue");
+
+    // The other way round, the edited message keeps its place.
+    drop(app.handle_chat_ui(Action::Command(target, whole)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer_note(), Some(chat::BRANCH_UNDER_WAY));
+    assert!(runtime.starting_edited() && runtime.commands.is_idle());
+    assert_eq!(app.chat_ui.editing[&card].text, "Make it blue");
+}
+
+/// A Codex chat launched with full access, of which only the first message was
+/// sent, after a hook's context.
+fn first_codex_message_after_yolo() -> (Cagents, CardId, Target) {
+    let (mut app, card, target) = editable_codex_chat(vec![
+        codex_context("one/hook", chat::HOOK_CONTEXT),
+        item("one/a/input/0", chat::Role::User, text("First")),
+        presentation_text("one/b", "Done."),
+    ]);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let launched = &mut runtime.session.launch.recipe.arguments;
+    launched.push("--yolo".into());
+    // What the window shows doesn't count, only what the daemon says.
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("yolo".into());
+    (app, card, target)
+}
+
+/// The new chat may do what the daemon says this one may, not what it was
+/// started with, and a hook's context ahead of the first message is nothing
+/// before it.
+#[test]
+fn the_first_codex_message_is_edited_with_the_permissions_chosen_since() {
+    for mode in ["readOnly", "workspaceWrite", "never/workspace-write"] {
+        let (mut app, card, target) = first_codex_message_after_yolo();
+        let before: HashSet<_> = app.durable.cards.iter().map(|state| state.id).collect();
+        drop(app.handle_chat_ui(Action::EditInNewChat(target, "one/a/input/0".into())));
+        assert!(chat_runtime(&app, card).starting_edited());
+        assert_eq!(
+            opened_since(&app, &before),
+            None,
+            "the daemon is asked first"
+        );
+
+        let new = chat::BranchedBefore::New(mode.into());
+        drop(app.handle_chat_ui(Action::EditedAnswered(target, new)));
+        let draft = opened_since(&app, &before).expect("a new chat opens");
+        let runtime = chat_runtime(&app, draft);
+        assert!(runtime.is_draft());
+        assert_eq!(runtime.composer.text().trim(), "First");
+        assert_eq!(
+            draft_permission_mode(&runtime.session.launch.recipe, Provider::Codex).as_deref(),
+            Some(mode)
+        );
+    }
+}
+
+/// Without a mode to start in, the new chat would have the full access that
+/// this one was launched with, so none opens.
+#[test]
+fn the_first_codex_message_opens_no_chat_without_the_mode_it_is_to_have() {
+    let refused =
+        || chat::BranchedBefore::Refused("This chat's permission mode isn't known.".into());
+    for (outcome, said) in [
+        (refused(), "This chat's permission mode isn't known."),
+        (
+            chat::BranchedBefore::New("a-later-mode".into()),
+            "A new chat can't start from this one",
+        ),
+    ] {
+        let (mut app, card, target) = first_codex_message_after_yolo();
+        let before: HashSet<_> = app.durable.cards.iter().map(|state| state.id).collect();
+        drop(app.handle_chat_ui(Action::EditInNewChat(target, "one/a/input/0".into())));
+        drop(app.handle_chat_ui(Action::EditedAnswered(target, outcome)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.composer_note().unwrap().contains(said));
+        assert!(!app.chat_ui.editing.contains_key(&card));
+        assert_eq!(opened_since(&app, &before), None);
+    }
 }
 
 /// A chat that was resumed and then asks something is one that needs the
