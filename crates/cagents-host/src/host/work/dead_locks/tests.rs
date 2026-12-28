@@ -449,6 +449,164 @@ fn a_repository_that_could_not_be_packed_is_left_alone_for_a_day() {
     assert!(!lock.exists());
 }
 
+/// Until something calls for a new look, no later scan would make one.
+#[test]
+fn a_repository_that_could_not_be_packed_is_looked_at_again() {
+    let fixture = Fixture::new();
+    let lock = fixture.empty_lock(fixture.common.join(MAINTENANCE_LOCK));
+    let alternates = fixture.common.join("objects/info/alternates");
+    fs::create_dir_all(alternates.parent().unwrap()).unwrap();
+    fs::write(&alternates, "/another/repository/objects\n").unwrap();
+    let started = SystemTime::now() + Duration::from_secs(3600);
+    let held = Held::default();
+    let scan = || {
+        held.clear_older(&fixture.root, started, &fixture.processes);
+        held.stop();
+        assert!(!held.is_due(&fixture.root), "not again so soon");
+    };
+    let come_back = || {
+        let mut kept = held.kept.lock().unwrap();
+        let due = kept.get_mut(&fixture.root).expect("it is remembered");
+        // A look before that would find the lock and leave it.
+        let left = due.saturating_sub(since_boot());
+        assert!(left > PACKED_FOR - AGAIN && left <= PACKED_FOR, "{left:?}");
+        *due = since_boot();
+        drop(kept);
+        assert!(held.is_due(&fixture.root));
+    };
+    scan();
+    come_back();
+
+    // It would work now, but was tried within the day.
+    fs::remove_file(&alternates).unwrap();
+    scan();
+    assert!(lock.exists());
+    come_back();
+
+    let long_ago = SystemTime::now() - PACKED_FOR;
+    for attempt in held.packed.entries().values_mut() {
+        attempt.at = long_ago;
+    }
+    scan();
+    assert!(!lock.exists());
+    assert!(held.kept.lock().unwrap().is_empty());
+}
+
+/// Each of these can be over a moment later, and the lock would stay for good.
+#[test]
+fn a_maintenance_lock_that_is_kept_is_looked_at_again() {
+    let fixture = Fixture::new();
+    let lock = fixture.empty_lock(fixture.common.join(MAINTENANCE_LOCK));
+    let started = SystemTime::now() + Duration::from_secs(3600);
+    let held = Held::default();
+    let scan = |processes: &Path| {
+        held.kept.lock().unwrap().clear();
+        held.clear_older(&fixture.root, started, processes);
+        held.stop();
+        let kept = held.kept.lock().unwrap();
+        kept.get(&fixture.root)
+            .map(|due| due.saturating_sub(since_boot()) <= AGAIN)
+    };
+
+    assert_eq!(scan(&fixture.directory.path().join("no-proc")), Some(true));
+
+    let other = fs::File::open(&lock).unwrap();
+    // SAFETY: the descriptor is open for the whole call.
+    let flock = |how| unsafe { libc::flock(other.as_raw_fd(), how) };
+    assert_eq!(flock(libc::LOCK_EX | libc::LOCK_NB), 0);
+    assert_eq!(scan(&fixture.processes), Some(true));
+    assert_eq!(flock(libc::LOCK_UN), 0);
+
+    let packs = fixture.common.canonicalize().unwrap();
+    held.repacking.lock().unwrap().insert(packs.clone());
+    assert_eq!(scan(&fixture.processes), Some(true));
+    held.repacking.lock().unwrap().remove(&packs);
+    assert!(lock.exists());
+
+    assert_eq!(scan(&fixture.processes), None);
+    assert!(!lock.exists());
+}
+
+/// Git may hold a lock with nothing open and work from another directory, so
+/// that only its time tells that it is in use.
+#[test]
+fn a_clock_set_ahead_between_two_looks_makes_no_lock_older() {
+    let fixture = Fixture::new();
+    let started = SystemTime::now() - Duration::from_secs(3600);
+    let held = Held::default();
+    held.clear_older(&fixture.root, started, &fixture.processes);
+
+    let locks = [
+        fixture.lock(fixture.common.join("index.lock")),
+        fixture.empty_lock(fixture.common.join(MAINTENANCE_LOCK)),
+    ];
+    let later = SystemTime::now() + Duration::from_secs(3600);
+    held.clear_older(&fixture.root, later, &fixture.processes);
+    held.stop();
+    assert!(locks.iter().all(|lock| lock.exists()));
+
+    // Whoever looks for the first time has only the clock to go by.
+    let fresh = Held::default();
+    fresh.clear_older(&fixture.root, later, &fixture.processes);
+    fresh.stop();
+    assert!(!locks.iter().any(|lock| lock.exists()));
+}
+
+/// The clock may be set back and right again before the next look for locks.
+#[test]
+fn a_scan_that_looks_for_nothing_still_reckons_the_start() {
+    let fixture = Fixture::new();
+    let held = Held::default();
+    let later = SystemTime::now() + Duration::from_secs(3600);
+    *held.started.lock().unwrap() = Some(later);
+    held.clear(&fixture.root, false);
+    let reckoned = held.started.lock().unwrap().unwrap();
+    assert!(reckoned < SystemTime::now(), "{reckoned:?}");
+}
+
+/// Network time corrects the clock of a computer that started without knowing
+/// the time, and what was packed until then looks weeks old.
+#[test]
+fn a_clock_set_while_packing_keeps_the_lock() {
+    const HOUR: Duration = Duration::from_secs(3_600);
+    let fixture = Fixture::new();
+    let lock = fixture.empty_lock(fixture.common.join(MAINTENANCE_LOCK));
+    let clocks = std::cell::Cell::new(Clocks {
+        wall: SystemTime::now(),
+        since_boot: HOUR,
+    });
+    let read = || Ok(clocks.get());
+    let computer = Computer {
+        clocks: &read,
+        ..fixture.computer(SystemTime::now() + HOUR)
+    };
+    let pending = pending(&computer, &fixture);
+    let finish = |change: fn(&mut Clocks)| {
+        finish_maintenance(&computer, &Packed::default(), &pending, |_| {
+            let mut now = clocks.get();
+            change(&mut now);
+            clocks.set(now);
+            Ok(())
+        })
+    };
+    let ahead = finish(|now| {
+        now.wall += 25 * HOUR;
+        now.since_boot += HOUR / 2;
+    });
+    assert_eq!(ahead, MaintenanceOutcome::Kept);
+    let back = finish(|now| now.wall -= 25 * HOUR);
+    assert_eq!(back, MaintenanceOutcome::Kept);
+    assert!(lock.exists());
+
+    // Packing may take days, and the clock be a little off.
+    let slow = finish(|now| {
+        now.wall += 73 * HOUR;
+        now.since_boot += 72 * HOUR;
+    });
+    assert_eq!(slow, MaintenanceOutcome::Removed);
+    assert!(!lock.exists());
+}
+
 /// Packing one deletes its own copy of what the other has too, which the other
 /// may prune.
 #[test]
@@ -691,6 +849,7 @@ fn non_local_filesystem_keeps_all_locks_and_skips_pack() {
     let step = clear_step(&computer, &fixture.root);
     assert_eq!(step.outcome, NOTHING);
     assert!(step.maintenance.is_none());
+    assert!(!step.maintenance_kept, "no later look can remove it");
     assert!(config.exists());
     assert!(maintenance.exists());
 
@@ -699,6 +858,7 @@ fn non_local_filesystem_keeps_all_locks_and_skips_pack() {
     let step = clear_step(&computer, &fixture.root);
     assert_eq!(step.outcome, NOTHING);
     assert!(step.maintenance.is_none());
+    assert!(step.maintenance_kept, "the next look may tell");
     assert!(config.exists());
     assert!(maintenance.exists());
 }
@@ -803,17 +963,16 @@ fn a_repository_whose_locks_were_kept_is_looked_at_again() {
     let known = |held: &Held| held.kept.lock().unwrap().contains_key(&fixture.root);
     held.clear(&fixture.root, false);
     assert!(!known(&held), "only a first look finds locks to keep");
-    let long_ago = Instant::now().checked_sub(AGAIN).unwrap();
     held.kept
         .lock()
         .unwrap()
-        .insert(fixture.root.clone(), long_ago);
+        .insert(fixture.root.clone(), since_boot());
     held.clear(&fixture.root, false);
     assert!(!known(&held), "nothing is left to come back for");
     held.kept
         .lock()
         .unwrap()
-        .insert(fixture.root.clone(), Instant::now());
+        .insert(fixture.root.clone(), since_boot() + AGAIN);
     held.clear(&fixture.root, false);
     assert!(known(&held), "not again so soon");
 }
