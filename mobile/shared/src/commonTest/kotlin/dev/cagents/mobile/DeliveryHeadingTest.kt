@@ -5,10 +5,10 @@ import dev.cagents.mobile.protocol.ItemBody
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
-/** The same headings as `delivery_heading` in src/chat.rs, so phone and desktop agree. */
+/** The headings the desktop's rows give (`Runtime::delivery_heading`), so phone and desktop agree. */
 class DeliveryHeadingTest {
-    private fun heading(kind: DeliveryKind, from: String = "", sender: String = "", summary: String = "") =
-        ItemBody.Delivery(delivery = kind, from = from, sender = sender, summary = summary).heading
+    private fun heading(kind: DeliveryKind, from: String = "", sender: String = "", summary: String = "", body: String = "") =
+        ItemBody.Delivery(delivery = kind, from = from, sender = sender, summary = summary, body = body).heading()
 
     @Test
     fun namesWhoSentItFirst() {
@@ -18,10 +18,38 @@ class DeliveryHeadingTest {
     }
 
     @Test
-    fun anUnnamedSenderIsDescribedByItsSummaryOrShortIdentifier() {
+    fun anUnnamedSenderIsDescribedByItsSummary() {
         assertEquals("Agent \"Review\" finished", heading(DeliveryKind.Report, summary = "Agent \"Review\" finished"))
-        assertEquals("Message from agent a3d7ff73", heading(DeliveryKind.Message, sender = "a3d7ff73-35a8-4f99"))
+        assertEquals("Message from another agent", heading(DeliveryKind.Message, sender = "a3d7ff73-35a8-4f99"))
         assertEquals("Report from another agent", heading(DeliveryKind.Report))
+    }
+
+    /** Oh My Pi addresses an agent by its name, and so does Claude one that gives no other. */
+    @Test
+    fun aNameThatIsAlsoTheAddressIsKept() {
+        assertEquals("Message from Researcher", heading(DeliveryKind.Message, "Researcher", "Researcher"))
+        assertEquals("Message from a3d7ff73", heading(DeliveryKind.Message, "a3d7ff73", "a3d7ff73"))
+        val unnamed = ItemBody.Delivery(DeliveryKind.Message, from = "Researcher", sender = "Researcher", body = "Done.")
+        assertEquals("Message from Researcher", unnamed.heading(mapOf("Researcher" to "")))
+    }
+
+    @Test
+    fun anUnnamedSenderTheConversationListsIsNamed() {
+        val agents = mapOf("t1" to "Check the links", "t2" to "")
+        fun report(sender: String, from: String = "", summary: String = "") =
+            ItemBody.Delivery(DeliveryKind.Report, from = from, sender = sender, summary = summary, body = "Done.").heading(agents)
+        assertEquals("Report from Check the links", report("t1"))
+        assertEquals("Report from Check the links", report("t1", from = "t1"))
+        assertEquals("Report from tester", report("t1", from = "tester"))
+        assertEquals("Links checked", report("t1", summary = "Links checked"))
+        assertEquals("Report from another agent", report("t2"))
+        assertEquals("Report from another agent", report("t3"))
+    }
+
+    @Test
+    fun aSummaryThatRepeatsTheBodyIsLeftOut() {
+        assertEquals("Message from tester", heading(DeliveryKind.Message, "tester", summary = "Suite passes", body = "Suite passes\n"))
+        assertEquals("Message from tester: Suite passes", heading(DeliveryKind.Message, "tester", summary = "Suite passes", body = "All 12."))
     }
 
     @Test

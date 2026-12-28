@@ -2,6 +2,7 @@ package dev.cagents.mobile.android.ui
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
@@ -43,6 +44,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.atWork
@@ -61,7 +63,8 @@ import dev.cagents.mobile.protocol.ToolStatus
 /**
  * What the bar says of the session showing: its name once, and beneath it,
  * in one line, what it is doing, its subagents, its model and, when its
- * provider has no mark to lead the name, the provider.
+ * provider has no mark to lead the name, the provider. The line keeps to the
+ * parts that fit and counts the rest, which a tap on the name shows.
  */
 @Immutable
 internal data class SessionHeading(
@@ -73,7 +76,8 @@ internal data class SessionHeading(
     val exited: Boolean,
     /** It waits for the person's permission, which the desktop marks with its shield. */
     val asksPermission: Boolean,
-    val status: String,
+    /** What the status line says, the most telling first: what doesn't fit is left out from the end. */
+    val status: List<String>,
     /** Where it works, when that isn't where its channel does. */
     val worktree: String? = null,
     /** Its last turn failed and the person hasn't dismissed that, which the desktop marks with its error. */
@@ -154,7 +158,7 @@ internal data class SessionHeading(
                     said ?: session.savedRequest?.takeUnless { session.exited } ?: stateText(session),
                     name.besideIt(session.providerLabel).takeUnless { hasProviderMark(session.provider) },
                     kind,
-                ).joinToString(" · "),
+                ),
                 worktree = worktree,
                 failed = stopped && failed,
                 limited = stopped && limit != null,
@@ -171,13 +175,26 @@ internal data class SessionHeading(
 }
 
 /**
- * A heading's status line, in the desktop's words: what it is doing, then
+ * The parts of a heading's status line, in the desktop's words: what it is doing, then
  * its subagents, "3 subagents working · 1 waiting", then its [model], and
  * the [provider] when the name has no mark to say it.
  */
-internal fun headingStatus(status: String, subagents: List<Subagent>, model: String?, provider: String?): String =
+internal fun headingStatus(status: String, subagents: List<Subagent>, model: String?, provider: String?): List<String> =
     listOfNotNull(status, subagentsLabel(subagents), model?.takeIf { it.isNotBlank() }, provider?.takeIf { it.isNotBlank() })
-        .joinToString(" · ")
+
+/**
+ * How many of a status line's [parts] show in [room], whole, with the count
+ * of those left out after them; [width] measures a line. The first always
+ * does, as what the session is doing matters most, cut short if it must be.
+ */
+internal fun partsShown(parts: List<String>, room: Int, width: (String) -> Int): Int =
+    (parts.size downTo 2).firstOrNull { width(statusLine(parts.take(it))) + (if (it < parts.size) width(leftOut(parts.size - it)) else 0) <= room }
+        ?: minOf(parts.size, 1)
+
+private fun statusLine(parts: List<String>): String = parts.joinToString(" · ")
+
+/** Says that [count] more parts follow. */
+private fun leftOut(count: Int): String = "  +$count"
 
 /** What a conversation's subagents are doing, as the desktop's status says it; null when none is. */
 internal fun subagentsLabel(subagents: List<Subagent>): String? {
@@ -225,8 +242,8 @@ internal fun SessionBar(
     tabs: TabsBadge? = null,
     onTabs: (() -> Unit)? = null,
     short: Boolean = false,
-    /** The computer, when there are several, and the channel it is in, named at the end of the status line, where it gives way first. */
-    place: String? = null,
+    /** The computer, when there are several, and the channel it is in, named at the end of the status line, where they give way first. */
+    place: List<String> = emptyList(),
 ) {
     val oneLine = short || WindowInsets.isImeVisible
     TopAppBar(
@@ -247,15 +264,20 @@ internal fun SessionBar(
 }
 
 @Composable
-private fun HeadingTitle(heading: SessionHeading?, fallbackTitle: String, oneLine: Boolean, tabs: TabsBadge?, onTabs: (() -> Unit)?, place: String?) {
+private fun HeadingTitle(heading: SessionHeading?, fallbackTitle: String, oneLine: Boolean, tabs: TabsBadge?, onTabs: (() -> Unit)?, place: List<String>) {
     val title = heading?.title ?: fallbackTitle
-    val where = place?.takeIf { it.isNotBlank() && !it.equals(title, ignoreCase = true) }
+    val parts = heading?.status.orEmpty() + place.filter { it.isNotBlank() && !it.equals(title, ignoreCase = true) }
+    // With no tabs to show, the title opens what the line leaves out.
+    var cut by remember { mutableStateOf(false) }
+    var showingStatus by remember { mutableStateOf(false) }
     val tabsLabel = tabs?.takeIf { it.count > 1 }?.let { "${it.count} tabs" + if (it.othersNeedYou) ", another needs you" else "" }
     Column(
         Modifier
             .then(
                 if (onTabs != null) {
                     Modifier.clickable(onClickLabel = listOfNotNull("Show tabs", tabsLabel).joinToString(", "), role = Role.Button, onClick = onTabs)
+                } else if (heading != null && (cut || oneLine)) {
+                    Modifier.clickable(onClickLabel = "Show status", role = Role.Button) { showingStatus = true }
                 } else {
                     Modifier
                 },
@@ -292,18 +314,46 @@ private fun HeadingTitle(heading: SessionHeading?, fallbackTitle: String, oneLin
             Row(verticalAlignment = Alignment.CenterVertically) {
                 StatusMark(heading)
                 Spacer(Modifier.width(4.dp))
-                Text(
-                    listOfNotNull(heading.status, where).joinToString(" · "),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
+                StatusParts(parts, Modifier.weight(1f, fill = false)) { cut = it }
                 heading.worktree?.let {
                     Spacer(Modifier.width(6.dp))
                     WorktreeChip(it)
                 }
+            }
+        }
+        DropdownMenu(expanded = showingStatus, onDismissRequest = { showingStatus = false }) {
+            Column(Modifier.widthIn(max = 320.dp).padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(title, style = MaterialTheme.typography.titleSmall)
+                parts.forEach { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                heading?.worktree?.let { WorktreeChip(it) }
+            }
+        }
+    }
+}
+
+/** The status on one line: the [parts] that fit, whole, and how many more there are. [onCut] hears whether any of it is left out. */
+@Composable
+private fun StatusParts(parts: List<String>, modifier: Modifier, onCut: (Boolean) -> Unit) {
+    val style = MaterialTheme.typography.labelMedium
+    val measurer = rememberTextMeasurer()
+    BoxWithConstraints(modifier) {
+        val room = constraints.maxWidth
+        val shown = remember(parts, room, style, measurer) {
+            partsShown(parts, room) { measurer.measure(it, style, softWrap = false, maxLines = 1).size.width }
+        }
+        // Heard whole: nothing is short of room there.
+        Row(Modifier.clearAndSetSemantics { contentDescription = parts.joinToString(", ") }) {
+            Text(
+                statusLine(parts.take(shown)),
+                style = style,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { onCut(shown < parts.size || it.hasVisualOverflow) },
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (shown < parts.size) {
+                Text(leftOut(parts.size - shown), style = style, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
             }
         }
     }

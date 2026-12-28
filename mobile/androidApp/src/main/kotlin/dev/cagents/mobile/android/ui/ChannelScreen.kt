@@ -364,9 +364,24 @@ private fun Tabs(
     val changes = remember(work, showing.id) { work.work?.items?.firstOrNull { showing.id in it.sessions }?.id }
     // The sheet has something to offer beyond the tab showing.
     val switchable = tabs.size > 1 || onNewTab != null || pending != null || place.channel != null
+    // Read where they are drawn, as they change with every word of an answer.
+    val heading: @Composable () -> SessionHeading = {
+        val note = worktreeNote(showing, place)
+        val conversation = showingView.conversation?.takeIf { showsConversation(showing) && it.loaded }
+        val state = RowMark.stateOf(showing, dismissed)
+        val failed = state == RowState.Failed
+        val limit = if (state == RowState.Limited) limitHeadline(showing, rememberLocalClock()) ?: stateText(showing) else null
+        if (conversation != null) {
+            SessionHeading.of(showingView, conversation.state, note, failed, limit, conversation.catalog, showing.standing)
+        } else {
+            SessionHeading.of(showing, note, kind = "Terminal".takeIf { showsTerminal(showing) }, failed = failed, limit = limit)
+        }
+    }
+    val computer: @Composable () -> String? = { whereItRuns(vm, showingView)?.let { "on $it" } }
     if (showingTabs) {
         TabsSheet(
             place = place,
+            status = { heading().status + listOfNotNull(computer()) },
             among = frame.among,
             selected = showing.id,
             dismissed = dismissed,
@@ -384,17 +399,9 @@ private fun Tabs(
         chat = settled?.let(::showsConversation) == true,
         bannerHasData = if (settled != null && showsTerminal(settled)) terminal?.session == settled.id && terminal.screen != null else frame.link.loaded,
         bar = {
-            val note = worktreeNote(showing, place)
             val conversation = showingView.conversation?.takeIf { showsConversation(showing) && it.loaded }
-            val state = RowMark.stateOf(showing, dismissed)
-            val failed = state == RowState.Failed
-            val limit = if (state == RowState.Limited) limitHeadline(showing, rememberLocalClock()) ?: stateText(showing) else null
             SessionBar(
-                heading = if (conversation != null) {
-                    SessionHeading.of(showingView, conversation.state, note, failed, limit, conversation.catalog, showing.standing)
-                } else {
-                    SessionHeading.of(showing, note, kind = "Terminal".takeIf { showsTerminal(showing) }, failed = failed, limit = limit)
-                },
+                heading = heading(),
                 fallbackTitle = sessionTitle(showing),
                 onBack = frame.onBack,
                 live = if (conversation != null) showingView.live && !conversation.stale else frame.link.live,
@@ -407,7 +414,7 @@ private fun Tabs(
                 ),
                 onTabs = { showingTabs = true }.takeIf { switchable },
                 short = frame.short,
-                place = listOfNotNull(whereItRuns(vm, showingView)?.let { "on $it" }, place.channel?.let { placeTitle(place) }?.takeIf { it != sessionTitle(showing) }).joinToString(" · ").ifEmpty { null },
+                place = listOfNotNull(computer(), place.channel?.let { placeTitle(place) }?.takeIf { it != sessionTitle(showing) }),
             )
         },
     ) { chrome ->
@@ -575,6 +582,8 @@ private fun PlaceTitle(place: ChannelPlace?, key: String, among: String?, short:
 @Composable
 private fun TabsSheet(
     place: ChannelPlace,
+    /** All that the status of the tab showing says, which the bar has no room for. */
+    status: @Composable () -> List<String>,
     among: String?,
     selected: String,
     dismissed: Set<String>,
@@ -610,12 +619,17 @@ private fun TabsSheet(
                         headlineContent = { Text(sessionTitle(session), maxLines = 2, overflow = TextOverflow.Ellipsis) },
                         supportingContent = {
                             Text(
-                                listOfNotNull(
-                                    limit ?: stateText(session),
-                                    "Terminal".takeIf { session.surface == SessionSurface.Terminal },
-                                    worktreeNote(session, place),
-                                ).joinToString(" · "),
-                                maxLines = 1,
+                                if (current) {
+                                    (status() + listOfNotNull(worktreeNote(session, place))).joinToString(" · ")
+                                } else {
+                                    listOfNotNull(
+                                        limit ?: stateText(session),
+                                        "Terminal".takeIf { session.surface == SessionSurface.Terminal },
+                                        worktreeNote(session, place),
+                                    ).joinToString(" · ")
+                                },
+                                // The one showing says all that the bar cut.
+                                maxLines = if (current) Int.MAX_VALUE else 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         },

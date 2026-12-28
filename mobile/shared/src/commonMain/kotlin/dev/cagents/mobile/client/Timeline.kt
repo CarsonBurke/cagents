@@ -11,6 +11,7 @@ import dev.cagents.mobile.protocol.ItemBody
 import dev.cagents.mobile.protocol.NEWER_ITEMS
 import dev.cagents.mobile.protocol.Role
 import dev.cagents.mobile.protocol.StepTally
+import dev.cagents.mobile.protocol.Subagent
 import dev.cagents.mobile.protocol.ToolStatus
 import dev.cagents.mobile.protocol.TurnOutcome
 
@@ -61,8 +62,25 @@ sealed interface TimelineRow {
     }
 
     /** The files a group's edits changed, a card each. */
-    data class Edits(val files: List<EditedFile>, val first: String) : TimelineRow {
-        override val key: String get() = "edits/$first"
+    data class Edits(val files: List<EditedFile>, val edits: List<Item>) : TimelineRow {
+        override val key: String get() = "edits/${edits.first().id}"
+    }
+
+    /**
+     * The work between one of the person's messages, [prompt], and the
+     * agent's answer to it, under the one line that counts it. While [open],
+     * the rows it stands for follow it.
+     */
+    data class Worked(
+        val prompt: String,
+        /** What was done, as a group's line tells it; empty when no step was taken. */
+        val summary: String,
+        val glyph: StepGlyph,
+        /** From the message to the answer, in milliseconds. */
+        val tookMs: Long?,
+        val open: Boolean,
+    ) : TimelineRow {
+        override val key: String get() = workedKey(prompt)
     }
 
     /** A request this phone answered, beneath the item it was answered after. */
@@ -96,8 +114,13 @@ sealed interface TimelineRow {
  * left out, closed as the desktop closes a conversation:
  * while it works, what it is doing, unless a working row already says so;
  * an error that stands; and once at rest, how and when its turn ended.
+ * What led to an earlier answer goes under one line, as [folds] has it.
  */
-fun conversationTimeline(rows: List<TranscriptRow>, state: ConversationState): List<TimelineRow> {
+fun conversationTimeline(
+    rows: List<TranscriptRow>,
+    state: ConversationState,
+    folds: Folds = Folds.Closed,
+): List<TimelineRow> {
     val out = timeline(rows, planShown = state.plan.isNotEmpty()).toMutableList()
     if (state.hasLater) {
         val left = out.indexOfLast { it is TimelineRow.Prose && it.item.id == NEWER_ITEMS }
@@ -133,8 +156,158 @@ fun conversationTimeline(rows: List<TranscriptRow>, state: ConversationState): L
     // message that wasn't sent, in the outcome; an error standing beside it
     // doesn't change how the turn ended.
     if (!state.busy && finished?.at != null) out += TimelineRow.Ended(finished.outcome, finished.at, stop)
+    return foldWork(out, working = state.busy, helpers = state.subagents.associateBy { it.id }, folds = folds)
+}
+
+private fun workedKey(prompt: String) = "worked/$prompt"
+
+/** How the [TimelineRow.Worked] lines of a conversation stand, each by its key. */
+interface Folds {
+    /** Whether the line shows the work it stands for, whose rows it would otherwise [hide]. */
+    fun open(key: String, hide: List<TimelineRow>): Boolean
+
+    /** Whether the line was already there, so its work is known to have ended. */
+    fun settled(key: String): Boolean
+
+    data object Closed : Folds {
+        override fun open(key: String, hide: List<TimelineRow>) = false
+        override fun settled(key: String) = false
+    }
+}
+
+/**
+ * [rows] with each exchange a later message follows folded, as the desktop's
+ * `fold_exchanges` does: the work between the person's message and the
+ * agent's answer goes under one [TimelineRow.Worked].
+ *
+ * The answer is the agent's last words, and what came after them stays in
+ * view. So does what it had answered before another agent's message or
+ * report set it to work again, as its last words may only say that nothing
+ * changed since. Work still going on doesn't fold, one of the [helpers] it
+ * launched included, which are listed by the step that did; nor a single
+ * row, whose own line says as much; nor, while the agent is [working], the exchange
+ * before its work when that has no answer: the messages after it may have
+ * joined the same work, unless it had stopped or failed, or had folded
+ * before.
+ */
+internal fun foldWork(rows: List<TimelineRow>, working: Boolean, helpers: Map<String, Subagent>, folds: Folds): List<TimelineRow> {
+    val heads = rows.indices.filter { rows[it].opensExchange }
+    if (heads.size < 2) return rows
+    val out = ArrayList<TimelineRow>(rows.size)
+    out += rows.subList(0, heads.first())
+    for ((at, head) in heads.withIndex()) {
+        val next = heads.getOrNull(at + 1)
+        val prompt = rows[head] as TimelineRow.Prompt
+        val exchange = rows.subList(head + 1, next ?: rows.size)
+        out += prompt
+        // Only the person's own messages, sent one after another, may stand between it and the newest.
+        val mayGoOn = working && next != null && rows.subList(next, heads.last()).all { it.opensExchange }
+        val fold = if (next == null) null else fold(prompt.item, exchange, mayGoOn, helpers, folds)
+        out += fold ?: exchange
+    }
     return out
 }
+
+/** [exchange], the rows after [prompt], folded; null where it stays as it is. */
+private fun fold(prompt: Item, exchange: List<TimelineRow>, mayGoOn: Boolean, helpers: Map<String, Subagent>, folds: Folds): List<TimelineRow>? {
+    if (exchange.any { row -> row.steps.any { stepStatus(it.body).isAtWork || helpers[it.id]?.status.isAtWork } }) return null
+    val last = exchange.indexOfLast { it.isAnswer }
+    val key = workedKey(prompt.id)
+    if (last < 0 && mayGoOn && !exchange.ended && !folds.settled(key)) return null
+    val answer = if (last >= 0) wordsFrom(exchange, last) else exchange.indexOfLast { !it.isNotice } + 1
+    val folded = exchange.subList(0, answer)
+    // What it answered before something else set it to work again.
+    val resumed = folded.indexOfFirst { it.isDelivery }
+    val first = if (resumed > 0 && folded[resumed - 1].isAnswer) wordsFrom(folded, resumed - 1) until resumed else IntRange.EMPTY
+    val work = folded.filterIndexed { at, _ -> at !in first }
+    // A group's edit cards are part of the group.
+    val lines = work.withIndex().count { (at, row) -> row !is TimelineRow.Edits || work.getOrNull(at - 1).let { it !is TimelineRow.Steps && it !is TimelineRow.Step } }
+    if (lines < 2) return null
+    val steps = work.flatMap { it.steps }.filter { isStep(it.body) }.map { if (helpers[it.id]?.status == ToolStatus.Failed) it.failed() else it }
+    val glyph = glyph(steps)
+    val began = prompt.at ?: prompt.startedAt
+    val ended = (exchange.getOrNull(answer) as? TimelineRow.Prose)?.takeIf { last >= 0 }?.item?.let { it.startedAt ?: it.at }
+        ?: work.maxOfOrNull { it.endedAt ?: Long.MIN_VALUE }?.takeIf { it != Long.MIN_VALUE }
+    val shown = folds.open(key, hide = work)
+    val line = TimelineRow.Worked(
+        prompt = prompt.id,
+        summary = if (steps.isEmpty()) "" else summary(steps, glyph),
+        glyph = glyph,
+        tookMs = if (began != null && ended != null) (ended - began).coerceAtLeast(0) else null,
+        open = shown,
+    )
+    return listOf(line) + (if (shown) folded else folded.slice(first)) + exchange.subList(answer, exchange.size)
+}
+
+/** Where the words of the group that ends with the answer at [last] start. */
+private fun wordsFrom(rows: List<TimelineRow>, last: Int): Int {
+    var from = last
+    for (at in last downTo 0) {
+        val row = rows[at]
+        if (row !is TimelineRow.Prose || row.isDelivery) break
+        if (row.isAnswer) from = at
+    }
+    return from
+}
+
+private val ToolStatus?.isAtWork: Boolean get() = this == ToolStatus.Running || this == ToolStatus.Waiting
+
+/** This step as one that failed, as the helper it launched did, unless it was refused. */
+private fun Item.failed(): Item {
+    val tool = body as? ItemBody.Tool ?: return this
+    return if (tool.status == ToolStatus.Denied) this else copy(body = tool.copy(status = ToolStatus.Failed))
+}
+
+/** The person's own message, rather than what an agent or a background task sent. */
+private val TimelineRow.opensExchange: Boolean get() = this is TimelineRow.Prompt && item.body !is ItemBody.Delivery
+
+/** What something other than the person sent the agent, which sets it to work. */
+private val TimelineRow.isDelivery: Boolean
+    get() = when (this) {
+        is TimelineRow.Prompt -> item.body is ItemBody.Delivery
+        is TimelineRow.Prose -> (item.body as? ItemBody.Delivery)?.let { it.delivery == DeliveryKind.Message || it.delivery == DeliveryKind.Report } == true
+        else -> false
+    }
+
+/** What the agent says or shows the person. */
+private val TimelineRow.isAnswer: Boolean
+    get() = this is TimelineRow.Prose && item.role == Role.Assistant && when (val body = item.body) {
+        is ItemBody.Text -> !body.thinking
+        is ItemBody.Image -> true
+        else -> false
+    }
+
+/** What the computer or the provider says, such as that the turn was stopped. */
+private val TimelineRow.isNotice: Boolean get() = this is TimelineRow.Prose && item.role == Role.System
+
+/** Whether an exchange's closing notices say that its work stopped or failed. */
+private val List<TimelineRow>.ended: Boolean
+    get() = takeLastWhile { it.isNotice }.any { row -> (row as TimelineRow.Prose).item.let { it.stopNotice != null || it.failure != null } }
+
+/** The items a row of work stands for. */
+private val TimelineRow.steps: List<Item>
+    get() = when (this) {
+        is TimelineRow.Step -> listOf(item)
+        is TimelineRow.Steps -> steps
+        is TimelineRow.Edits -> edits
+        else -> emptyList()
+    }
+
+/** The items a row draws. */
+private val TimelineRow.items: List<Item>
+    get() = when (this) {
+        is TimelineRow.Prompt -> listOf(item)
+        is TimelineRow.Prose -> listOf(item)
+        else -> steps
+    }
+
+/** When a row was last heard of. */
+private val TimelineRow.endedAt: Long?
+    get() = when (this) {
+        is TimelineRow.Prose -> item.at ?: item.startedAt
+        is TimelineRow.Prompt -> item.at ?: item.startedAt
+        else -> steps.mapNotNull { it.at ?: it.startedAt }.maxOrNull()
+    }
 
 /**
  * Whether to go on to the newest messages for someone [following] the end:
@@ -152,7 +325,7 @@ val Item.stopNotice: String?
     get() = (body as? ItemBody.Delivery)?.takeIf { it.delivery == DeliveryKind.Notice && it.body.isBlank() }?.summary?.takeIf { it in STOP_NOTICES }
 
 /** What [this] says of a request that failed, when the provider itself reported it: `mark_provider_error` in src/chat/failure.rs. */
-private val Item.failure: String?
+val Item.failure: String?
     get() = (body as? ItemBody.Delivery)
         ?.takeIf { role == Role.System && it.delivery == DeliveryKind.Notice && it.from.startsWith("provider-error:") }
         ?.body?.trim()?.ifEmpty { null }
@@ -293,7 +466,7 @@ private class GroupBuilder(private val out: MutableList<TimelineRow>) {
                 )
             }
         }
-        if (edits.isNotEmpty()) out += TimelineRow.Edits(editedFiles(edits), edits.first().id)
+        if (edits.isNotEmpty()) out += TimelineRow.Edits(editedFiles(edits), edits.toList())
         out += prose
         steps.clear()
         edits.clear()
@@ -676,13 +849,14 @@ fun readableTool(name: String): String =
 private fun firstLine(text: String): String = text.trim().lineSequence().firstOrNull()?.trimEnd().orEmpty()
 
 /**
- * How long something took, as the desktop's rows say it: "12s" or "1m 20s";
- * nothing under a second.
+ * How long something took, as the desktop's rows say it: "12s", "1m 20s" or
+ * "1h 5m"; nothing under a second.
  */
 fun elapsed(ms: Long): String? = when {
     ms < 1000 -> null
     ms < 60_000 -> "${ms / 1000}s"
-    else -> "${ms / 60_000}m ${(ms % 60_000) / 1000}s"
+    ms < 3_600_000 -> "${ms / 60_000}m ${(ms % 60_000) / 1000}s"
+    else -> "${ms / 3_600_000}h ${(ms % 3_600_000) / 60_000}m"
 }
 
 /**
@@ -697,6 +871,40 @@ fun ago(at: Long, now: Long, clock: (Long) -> String): String {
         seconds < 2 * 3600 -> "1 hour ago"
         seconds < 12 * 3600 -> "${seconds / 3600} hours ago"
         else -> clock(at)
+    }
+}
+
+/**
+ * Which exchanges show their work: those the person opened or closed as they
+ * chose. The rest are closed, but for one whose rows were in the conversation
+ * when it folded while the person read further up, which stays open rather
+ * than taking away what they read. [opened] are the keys kept open so before.
+ */
+class WorkShown(opened: Collection<String> = emptyList()) {
+    /** Each line of the last timeline, and whether it is kept open. */
+    private var kept: Map<String, Boolean> = opened.associateWith { true }
+    private var shown: Set<String> = emptySet()
+
+    /** The keys of the lines kept open, to make another of these from. */
+    val opened: List<String> get() = kept.filterValues { it }.keys.toList()
+
+    /** [conversationTimeline]'s rows, with the person's own choices in [chosen]; [reading] says they left the end. */
+    fun timeline(rows: List<TranscriptRow>, state: ConversationState, chosen: Map<String, Boolean>, reading: Boolean): List<TimelineRow> {
+        // Nothing is loaded yet, so what was kept still holds.
+        if (rows.isEmpty()) return conversationTimeline(rows, state)
+        val keeps = HashMap<String, Boolean>()
+        val timeline = conversationTimeline(rows, state, object : Folds {
+            override fun open(key: String, hide: List<TimelineRow>): Boolean {
+                val keep = kept[key] ?: (reading && hide.any { row -> row.items.any { it.id in shown } })
+                keeps[key] = keep
+                return chosen[key] ?: keep
+            }
+
+            override fun settled(key: String) = key in kept
+        })
+        kept = keeps
+        shown = timeline.flatMapTo(HashSet()) { row -> row.items.map { it.id } }
+        return timeline
     }
 }
 

@@ -16,6 +16,7 @@
 #   tests/fixtures/mobile-scene.sh timeline     # optional: longer finished and failed turns
 #   tests/fixtures/mobile-scene.sh math         # optional: answers with formulas
 #   tests/fixtures/mobile-scene.sh history      # optional: conversations nothing has open
+#   tests/fixtures/mobile-scene.sh agents       # optional: agents that message one at work
 #
 # Then pair the phone with scripts/mobile-pair-fixture start ...
 # --evidence-task "$CAGENTS_EVIDENCE_TASK", which runs its bridge in this
@@ -385,6 +386,48 @@ JSON
     rm -f -- "$frames"
 }
 
+# An agent that other agents write to while it works, and which the person
+# then asks for more: the first exchange is behind the person, the second at
+# work with three helpers, so its status has more to say than a phone's bar
+# has room for.
+cmd_agents() {
+    local prompt="Get the 4.12 release ready to tag" agent
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-rel-@TURN@-a","message":{"id":"m-rel-@TURN@-a","role":"assistant","content":[{"type":"text","text":"I'll check what is merged since 4.11 and whether the suites pass."}]}}
+{"type":"assistant","uuid":"m-rel-@TURN@-log","message":{"id":"m-rel-@TURN@-log","role":"assistant","content":[{"type":"tool_use","id":"m-rel-@TURN@-log-t","name":"Bash","input":{"command":"git log --oneline v4.11.0..main","description":"List what is merged since 4.11"}}]}}
+{"type":"user","uuid":"m-rel-@TURN@-log-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-rel-@TURN@-log-t","is_error":false,"content":"a1c9e02 Search covers attachments\n7be4410 Fix the crash on resume\n0d2f3b8 Round invoices once"}]}}
+{"type":"assistant","uuid":"m-rel-@TURN@-read","message":{"id":"m-rel-@TURN@-read","role":"assistant","content":[{"type":"tool_use","id":"m-rel-@TURN@-read-t","name":"Read","input":{"file_path":"RELEASE_NOTES.md"}}]}}
+{"type":"user","uuid":"m-rel-@TURN@-read-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-rel-@TURN@-read-t","is_error":false,"content":"     1\t# 4.12"}]}}
+{"type":"assistant","uuid":"m-rel-@TURN@-b","message":{"id":"m-rel-@TURN@-b","role":"assistant","content":[{"type":"text","text":"Three changes are in. The iOS suite is still running, so I'll write the notes meanwhile."}]}}
+{"type":"user","uuid":"m-rel-@TURN@-m1","message":{"role":"user","content":"Another Claude session sent a message while you were working:\n<cross-session-message from=\"uds:/tmp/fixture-m1.sock\" from-name=\"iOS suite\">\nThe iOS suite **passes**: 412 tests in 9 minutes.\n\n- `ResumeTests` failed once and passed on the second run.\n- The crash on resume no longer happens on iOS 18.\n\nI kept the logs in `build/ios-412`.\n</cross-session-message>"}}
+{"type":"assistant","uuid":"m-rel-@TURN@-edit","message":{"id":"m-rel-@TURN@-edit","role":"assistant","content":[{"type":"tool_use","id":"m-rel-@TURN@-edit-t","name":"Edit","input":{"file_path":"RELEASE_NOTES.md","old_string":"# 4.12","new_string":"# 4.12\n\n- Search covers attachments\n- The app no longer crashes when it resumes"}}]}}
+{"type":"user","uuid":"m-rel-@TURN@-edit-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-rel-@TURN@-edit-t","is_error":false,"content":"The file RELEASE_NOTES.md has been updated successfully."}]}}
+{"type":"assistant","uuid":"m-rel-@TURN@-test","message":{"id":"m-rel-@TURN@-test","role":"assistant","content":[{"type":"tool_use","id":"m-rel-@TURN@-test-t","name":"Bash","input":{"command":"./scripts/check-notes RELEASE_NOTES.md","description":"Check the release notes"}}]}}
+{"type":"user","uuid":"m-rel-@TURN@-test-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-rel-@TURN@-test-t","is_error":false,"content":"All 2 entries link to a merged change."}]}}
+{"type":"user","uuid":"m-rel-@TURN@-m2","message":{"role":"user","content":"Another Claude session sent a message while you were working:\n<cross-session-message from=\"uds:/tmp/fixture-m2.sock\" from-name=\"Android suite\">\nOne of 388 Android tests fails: `SearchTest.findsAttachment`. It waits for the index two seconds, and the emulator took three. I raised the wait and it passes.\n</cross-session-message>"}}
+{"type":"assistant","uuid":"m-rel-@TURN@-c","message":{"id":"m-rel-@TURN@-c","role":"assistant","content":[{"type":"text","text":"4.12 is ready to tag: both suites pass and the notes cover all three changes."}]}}
+{"type":"result","uuid":"m-rel-@TURN@-end","subtype":"success","is_error":false,"result":"4.12 is ready to tag."}
+{"_end":true}
+JSON
+    chat atlas "Release notes" "$prompt"
+    agent=$(awk -F '\t' -v prompt="$prompt" '$1 == prompt { id = $2 } END { print id }' "$spawned")
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-rel-@TURN@-d","message":{"id":"m-rel-@TURN@-d","role":"assistant","content":[{"type":"text","text":"I'll have the three store listings checked side by side while I tag the build."}]}}
+{"type":"assistant","uuid":"m-rel-@TURN@-h1","message":{"id":"m-rel-@TURN@-h1","role":"assistant","content":[{"type":"tool_use","id":"m-rel-@TURN@-h1-t","name":"Agent","input":{"description":"Check the App Store listing","prompt":"Check the App Store listing.","subagent_type":"general-purpose","run_in_background":true}}]}}
+{"type":"system","subtype":"task_started","uuid":"m-rel-@TURN@-h1-s","task_id":"m-rel-@TURN@-h1-task","tool_use_id":"m-rel-@TURN@-h1-t","task_type":"local_agent","description":"Check the App Store listing"}
+{"type":"assistant","uuid":"m-rel-@TURN@-h2","message":{"id":"m-rel-@TURN@-h2","role":"assistant","content":[{"type":"tool_use","id":"m-rel-@TURN@-h2-t","name":"Agent","input":{"description":"Check the Play Store listing","prompt":"Check the Play Store listing.","subagent_type":"general-purpose","run_in_background":true}}]}}
+{"type":"system","subtype":"task_started","uuid":"m-rel-@TURN@-h2-s","task_id":"m-rel-@TURN@-h2-task","tool_use_id":"m-rel-@TURN@-h2-t","task_type":"local_agent","description":"Check the Play Store listing"}
+{"type":"assistant","uuid":"m-rel-@TURN@-h3","message":{"id":"m-rel-@TURN@-h3","role":"assistant","content":[{"type":"tool_use","id":"m-rel-@TURN@-h3-t","name":"Agent","input":{"description":"Check the website","prompt":"Check the website.","subagent_type":"general-purpose","run_in_background":true}}]}}
+{"type":"system","subtype":"task_started","uuid":"m-rel-@TURN@-h3-s","task_id":"m-rel-@TURN@-h3-task","tool_use_id":"m-rel-@TURN@-h3-t","task_type":"local_agent","description":"Check the website"}
+{"type":"user","uuid":"m-rel-@TURN@-m3","message":{"role":"user","content":"Another Claude session sent a message while you were working:\n<cross-session-message from=\"uds:/tmp/fixture-m3.sock\" from-name=\"iOS suite\">\nThe build is uploaded to TestFlight. Apple takes about ten minutes to process it, and I'll say when testers can install it.\n</cross-session-message>"}}
+{"type":"assistant","uuid":"m-rel-@TURN@-tag","message":{"id":"m-rel-@TURN@-tag","role":"assistant","content":[{"type":"tool_use","id":"m-rel-@TURN@-tag-t","name":"Bash","input":{"command":"git tag -s v4.12.0 -m 'Atlas 4.12' && git push origin v4.12.0","description":"Tag 4.12 and push the tag"}}]}}
+{"_sleep":3600}
+JSON
+    evidence cli agent send "$agent" "Tag it, and check the store listings" >/dev/null
+    sleep 4
+    rm -f -- "$frames"
+}
+
 # saved ID AGE DIRECTORY TITLE [PROMPT REPLY]...: a conversation Claude Code
 # keeps of DIRECTORY, last changed AGE ago, which no agent or pane has open.
 saved() {
@@ -435,6 +478,7 @@ case ${1:-} in
     timeline) cmd_timeline ;;
     math) cmd_math ;;
     history) cmd_history ;;
+    agents) cmd_agents ;;
     stream) touch "$config/fixture-release.mobile-stream" ;;
-    *) sed -n '2,28p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,30p' "$0" >&2; exit 2 ;;
 esac

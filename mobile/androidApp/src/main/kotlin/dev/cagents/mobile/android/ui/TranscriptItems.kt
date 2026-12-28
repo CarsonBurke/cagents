@@ -35,13 +35,11 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Image
-import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -126,7 +124,7 @@ internal fun TranscriptItem(item: Item, context: TimelineContext) {
                 ImageRow(item.id, body, onDetail, hint)
             }
         }
-        is ItemBody.Delivery -> item.stopNotice?.let { StopRow(it) } ?: Delivery(item.id, body)
+        is ItemBody.Delivery -> item.stopNotice?.let { StopRow(it) } ?: DeliveryRow(item, body, context.agents)
         is ItemBody.Unknown -> SystemLine("Something this app can't show yet (${body.kind.ifBlank { "unknown" }})")
     }
 }
@@ -682,37 +680,6 @@ private fun SystemLine(text: String) {
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 6.dp),
     )
-}
-
-@Composable
-private fun Delivery(id: String, body: ItemBody.Delivery) {
-    var open by rememberSaveable(id) { mutableStateOf(false) }
-    OutlinedCard(
-        onClick = { open = !open },
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-    ) {
-        Column(Modifier.padding(12.dp).animateContentSize()) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Outlined.Inbox, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.secondary)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    body.heading,
-                    style = MaterialTheme.typography.labelLarge,
-                    maxLines = if (open) Int.MAX_VALUE else 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (body.body.isNotBlank()) {
-                Spacer(Modifier.size(6.dp))
-                Text(
-                    body.body + if (open && body.clipped) "\n…" else "",
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = if (open) Int.MAX_VALUE else 3,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
 }
 
 /**
