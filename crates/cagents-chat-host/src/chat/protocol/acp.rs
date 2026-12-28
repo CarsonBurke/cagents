@@ -52,6 +52,7 @@ mod config;
 mod events;
 use super::elicitation;
 mod antigravity_records;
+mod antigravity_rules;
 pub use antigravity_records::AntigravityTranscriptHome;
 mod history;
 pub mod muse;

@@ -448,15 +448,18 @@ impl ToolPermission {
 /// ignore case, and dashes and underscores with it.
 #[cfg(any(feature = "ui", feature = "host", test))]
 pub fn same_name(key: &str, name: &str) -> bool {
-    let folded = |name: &str| -> String {
-        name.chars()
-            .filter(|c| !matches!(c, '-' | '_'))
-            // Through capitals, as those of some letters are ASCII.
-            .flat_map(char::to_uppercase)
-            .flat_map(char::to_lowercase)
-            .collect()
-    };
-    folded(key) == folded(name)
+    folded_name(key) == folded_name(name)
+}
+
+/// What the names that [`same_name`] takes for one have in common.
+#[cfg(any(feature = "ui", feature = "host", test))]
+pub fn folded_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !matches!(c, '-' | '_'))
+        // Through capitals, as those of some letters are ASCII.
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// The values `settings` has for `name`, however it is spelled.

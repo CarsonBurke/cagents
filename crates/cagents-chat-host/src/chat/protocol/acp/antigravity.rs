@@ -4,7 +4,11 @@
 //! its own options; this turns it into `agy acp` with the options that
 //! command also takes, and the session settings `agy` would have started in.
 //! Telemetry is disabled for the ACP server.
-use super::{Profile, Settings, Startup, antigravity_records::Records};
+use super::{
+    Profile, Settings, Startup,
+    antigravity_records::Records,
+    antigravity_rules::{elsewhere, names_each_once},
+};
 use crate::agent::Provider;
 use crate::agent::antigravity::{
     ACP_HOME_ALIAS, BYPASS_SWITCH, HOME_OPTION, TERMINAL_STRICT_SETTINGS, ToolPermission,
@@ -294,6 +298,9 @@ pub(super) struct PermissionSettings {
     root: PathBuf,
     /// Where `document` is written, for as long as the process may read it.
     directory: Option<PrivateDirectory>,
+    /// Whether `document` holds every rule the process starts under, as far as
+    /// can be told, so that it can be started again under the same ones.
+    pub(super) complete: bool,
 }
 
 const PRIVATE_DIRECTORY: &str = "cagents-agy-chat-settings-";
@@ -372,18 +379,32 @@ pub(super) fn bypass_restrictions(launch: &Launch, arguments: &[String]) -> Vec<
 /// The settings of a conversation started with the bypass switch: the
 /// `previous` ones, or the account's as they are now, unchanged. Its process
 /// reads a copy, so that it can be started again under the sandbox and
-/// permission rules it had. None where the account's can't be read: the
-/// process then makes of them what it can, as it did before it had a copy.
+/// permission rules it had. None where the account's can't be read or a copy
+/// might not mean the same: the process then goes by the account's own.
 pub(super) fn bypass_settings(
     launch: &Launch,
     arguments: &[String],
     previous: Option<Arc<SettingsDocument>>,
 ) -> Option<PermissionSettings> {
     let root = settings_root(launch)?;
+    let elsewhere = elsewhere(&root, Path::new(&launch.recipe.working_directory));
+    if let Some(file) = &elsewhere {
+        tracing::info!(
+            file = %file.display(),
+            "an Antigravity conversation that bypasses permissions may have rules outside its settings; it is not paused"
+        );
+    }
     let document = match previous {
         Some(previous) => previous,
-        None => match read_settings(&root.join(SETTINGS_FILE)) {
-            Ok(account) => Arc::new(account.unwrap_or_default()),
+        None if elsewhere.is_some() => return None,
+        None => match read_settings(&root.join(SETTINGS_FILE)).map(Option::unwrap_or_default) {
+            Ok(account) if names_each_once(&account) => Arc::new(account),
+            Ok(_) => {
+                tracing::warn!(
+                    "the account's settings name one setting twice, so an Antigravity conversation that bypasses permissions goes by the account's own file and is not paused"
+                );
+                return None;
+            }
             Err(error) => {
                 tracing::warn!(
                     %error,
@@ -400,6 +421,7 @@ pub(super) fn bypass_settings(
         document,
         root,
         directory: None,
+        complete: elsewhere.is_none(),
     })
 }
 
@@ -560,6 +582,7 @@ pub(super) fn permission_settings(
         document: Arc::new(settings),
         root,
         directory: None,
+        complete: true,
     })
 }
 

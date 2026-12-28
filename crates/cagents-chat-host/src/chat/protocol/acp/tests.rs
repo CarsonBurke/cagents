@@ -11582,6 +11582,8 @@ fn a_job_set_in_the_running_process_is_pending() {
 fn a_bypassed_conversation_in_another_mode_is_not_put_away() {
     let home = tempfile::tempdir().unwrap();
     let (mut acp, session) = bypassed_at_rest(home.path(), &[]);
+    let launch = acp.antigravity_launch.clone().unwrap();
+    acp.pin_bypass_settings(&launch, &[], None);
     acp.antigravity_startup_policy = Some(acp.permission_policy(BYPASS.into()));
     let own = crate::agent::antigravity::BYPASS_SESSION_MODE;
     assert!(acp.can_reopen_after_idle_retirement());
@@ -11594,6 +11596,49 @@ fn a_bypassed_conversation_in_another_mode_is_not_put_away() {
         assert_eq!(acp.config.current_mode(), Some(mode));
         assert_eq!(acp.can_reopen_after_idle_retirement(), can, "{mode}");
     }
+}
+
+/// A copy of the account's settings has none of the rules kept elsewhere, so a
+/// conversation that may have some goes by the account's own files and stays.
+/// One that was put away before there were any keeps its copy, and stays too.
+#[test]
+fn a_bypassed_conversation_with_rules_outside_its_settings_is_not_put_away() {
+    use crate::chat::protocol::{self, create_for_start};
+
+    let home = tempfile::tempdir().unwrap();
+    save_antigravity_settings(home.path(), r#"{"permissions":{"deny":["command(a)"]}}"#);
+    let mut launch = antigravity_launch(home.path(), &[crate::agent::antigravity::BYPASS_SWITCH]);
+    launch.recipe.working_directory = home.path().to_str().unwrap().into();
+    let policy = |adapter: &dyn Adapter| {
+        let metadata = adapter.provider_metadata();
+        metadata.antigravity_startup_policy().unwrap()
+    };
+    let (_, first) = create_for_start(&launch).unwrap();
+    let kept = policy(first.as_ref());
+    assert!(kept.preserves_tool_rules());
+
+    let hooks = home.path().join(".agents/hooks.json");
+    std::fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+    std::fs::write(hooks, r#"{"gate":{"PreToolUse":[]}}"#).unwrap();
+    let (mut spec, mut started) = create_for_start(&launch).unwrap();
+    started.place_private_files(&mut spec.arguments).unwrap();
+    assert!(
+        !spec
+            .arguments
+            .iter()
+            .any(|argument| argument == "--cli_dir_name")
+    );
+    assert!(!policy(started.as_ref()).preserves_tool_rules());
+
+    let (_, resumed) = protocol::create_for_antigravity_policy_resume(&launch, &kept).unwrap();
+    assert_eq!(policy(resumed.as_ref()).bypass, kept.bypass);
+    let (mut acp, _) = bypassed_at_rest(home.path(), &[]);
+    acp.antigravity_startup_policy = Some(kept.clone());
+    acp.pin_bypass_settings(&launch, &[], kept.bypass.clone());
+    assert!(!acp.can_reopen_after_idle_retirement());
+    std::fs::remove_dir_all(home.path().join(".agents")).unwrap();
+    acp.pin_bypass_settings(&launch, &[], kept.bypass);
+    assert!(acp.can_reopen_after_idle_retirement());
 }
 
 /// A mode that needs a new process and doesn't get one is reported as one of

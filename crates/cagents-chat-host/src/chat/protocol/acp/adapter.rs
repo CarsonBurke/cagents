@@ -711,7 +711,12 @@ impl Adapter for Acp {
                 .config
                 .current_mode()
                 .is_some_and(|mode| mode == crate::agent::antigravity::BYPASS_SESSION_MODE);
-        self.load_session && keeps_mode && self.stopped_policy().is_some()
+        let keeps_rules = !self.bypass
+            || self
+                .permission_settings
+                .as_ref()
+                .is_some_and(|settings| settings.complete);
+        self.load_session && keeps_mode && keeps_rules && self.stopped_policy().is_some()
     }
 
     fn control_pending(&self) -> bool {
