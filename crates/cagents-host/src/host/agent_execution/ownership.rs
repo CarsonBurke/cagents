@@ -350,8 +350,17 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
             person_chose_mode(&registry, agent.id);
             return Ok(applied);
         }
-    } else if answers {
-        // What they allow is for this run, and noted before they do.
+    } else if answers
+        && let ClientRequest::ChatCommand { command, .. }
+        | ClientRequest::ChatDeliver { command, .. } = &request
+        && host
+            .chat_presentation()
+            .stream(id)
+            .map(|stream| stream.lock().handle.clone())
+            .is_none_or(|handle| allows_more(&handle, command))
+    {
+        // What they allow past this request is for this run, and noted before
+        // they do.
         kept_chat::note_use(host, &registry, &agent, None).map_err(unavailable)?;
     }
     apply(request)
@@ -463,6 +472,27 @@ fn answers_sandbox_request(command: &Command) -> bool {
     )
 }
 
+/// Whether `command` answers a request of the chat of `handle` with more than
+/// it asks, for which the process then keeps it. One that isn't found counts.
+pub(in crate::host) fn allows_more(handle: &chat::runtime::Handle, command: &Command) -> bool {
+    // Revising a plan refuses it, and a sandbox request allows one command.
+    let Command::Answer {
+        request_id, action, ..
+    } = command
+    else {
+        return false;
+    };
+    if answers_sandbox_request(command) {
+        return false;
+    }
+    refresh_retained_requests(handle);
+    handle
+        .requests()
+        .iter()
+        .find(|request| request.id == *request_id)
+        .is_none_or(|request| answer_widens(request, action))
+}
+
 #[cfg(target_os = "linux")]
 pub(in crate::host) fn claims_deferred_interaction(
     host: &SharedHost,
@@ -488,7 +518,7 @@ pub(super) fn deferred_interactive_record(
 }
 
 /// Whether a person used the attached process of conversation `id`, if only to
-/// answer it, which its agent doesn't record yet.
+/// allow it something that lasts, which its agent doesn't record yet.
 #[cfg(target_os = "linux")]
 pub(super) fn deferred_use(state: &HostState, id: TerminalId) -> bool {
     deferred_interactive_record(state, id).is_some()

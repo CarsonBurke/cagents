@@ -76,10 +76,10 @@ pub(super) use ownership::{
     AutomationRelease, Reconciliation, cancel_agent_run_under_control, interactive_unless,
     reconcile_agent_run_under_control, refuse_widened, take_over,
 };
+#[cfg(target_os = "linux")]
+pub(in crate::host) use ownership::{allows_more, claim_from_owner, claims_deferred_interaction};
 #[cfg(test)]
 pub(super) use ownership::{cancel_agent_run, interactive, reconcile_agent_run};
-#[cfg(target_os = "linux")]
-pub(in crate::host) use ownership::{claim_from_owner, claims_deferred_interaction};
 
 // Client IDs allocated to external sockets begin at one. This subscriber owns
 // only accepted execution sessions and never requests presentation delivery.
@@ -6879,7 +6879,6 @@ fn control(
                 return Err(why);
             }
             let widens = answer_widens(request, &action);
-            let answered_with = action.clone();
             // An owner gives no more than it may, so only another agent's
             // answer can.
             let given = stranger
@@ -6899,11 +6898,11 @@ fn control(
                 })?;
             } else {
                 let chat = target.session().ok_or(NO_LIVE_PROVIDER)?;
-                // What is allowed in an automation's chat isn't for its next
-                // run.
+                // What is allowed for longer in an automation's chat isn't for
+                // its next run.
                 if let Target::Agent(agent, _) = &target
                     && matches!(agent.origin, Origin::Automation { .. })
-                    && !chat::declines(&answered_with)
+                    && widens
                 {
                     kept_chat::note_use(host, &registry(host)?, agent, None)?;
                 }

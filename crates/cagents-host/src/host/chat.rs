@@ -3792,7 +3792,7 @@ fn defer_interactive_claim(
     let provider = session.launch.provider;
     let claims =
         super::agent_execution::claims_deferred_interaction(host, &handle, provider, command);
-    if !claims && command.answered_request().is_none() {
+    if !claims && !super::agent_execution::allows_more(&handle, command) {
         return true;
     }
     // Read before the command is applied, which can change it.

@@ -31,11 +31,16 @@ impl Kept {
 
     /// One whose first run was sent `prompt`, defined to run in `mode`.
     fn started(prompt: &str, mode: Option<&str>) -> Self {
+        Self::started_by(Provider::Claude, prompt, mode)
+    }
+
+    fn started_by(provider: Provider, prompt: &str, mode: Option<&str>) -> Self {
         let (host, mut request, path) = fixture();
         request.prompt = prompt.into();
         let Destination::New(spec) = &mut request.destination else {
             unreachable!()
         };
+        spec.provider = provider;
         spec.permission_mode = mode.map(str::to_owned);
         let proof = host.lock().unwrap().proof().clone();
         let paths = crate::daemon::RuntimePaths::discover().unwrap();
@@ -129,6 +134,49 @@ impl Kept {
             "the next run was not sent",
         );
         assert_eq!(self.lines("spawns").len(), 2);
+    }
+
+    /// Starts the next run once the first is let go of, and waits until it asks
+    /// in the same process, whose chat stays with the automation.
+    fn asks_again(&self) -> Run {
+        let done = settled(&self.host, self.first.run.id);
+        assert_eq!(done.state, State::Succeeded, "{done:?}");
+        release_fixture(&self.host, &done);
+        let before = self.handle();
+        let next = claim_fixture(&self.host, &self.automation);
+        assert_eq!(next.agent.id, self.agent, "the automation lost its chat");
+        {
+            let store = registry(&self.host).unwrap();
+            let store = store.lock().unwrap();
+            let agent = store.agent(self.agent).unwrap();
+            assert!(store.automation_keeps_chat(&agent).unwrap());
+            assert!(!store.person_uses_kept_chat(&agent).unwrap());
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while matches!(start(&self.host, &next).unwrap(), Start::Queued { .. }) {
+            assert!(Instant::now() < deadline, "the run never went on");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        self.asked();
+        assert!(!before.is_completed(), "its process was ended");
+        next.run
+    }
+
+    /// Answers `request_id` as `cagents agent answer` does.
+    fn answers(&self, request_id: String, action: &str) {
+        process(
+            &self.host,
+            Authority::default(),
+            Operation::Control {
+                agent: self.agent,
+                command: Control::Answer {
+                    request_id,
+                    action: action.into(),
+                    answers: Vec::new(),
+                },
+            },
+        )
+        .unwrap();
     }
 
     fn session(&self) -> chat::Session {
@@ -425,20 +473,66 @@ fn a_lasting_answer_from_the_command_line_ends_with_its_process() {
     }
     let kept = Kept::started("ASK_LASTING", Some("plan"));
     let request_id = kept.asked();
-    process(
-        &kept.host,
-        Authority::default(),
-        Operation::Control {
-            agent: kept.agent,
-            command: Control::Answer {
-                request_id,
-                action: "allow_session".into(),
-                answers: Vec::new(),
-            },
-        },
-    )
-    .unwrap();
+    kept.answers(request_id, "allow_session");
     kept.opens_again();
+}
+
+/// Allowing only what a run asks leaves nothing to end, so the next one goes on
+/// in the same process.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn the_next_run_has_the_same_process_after_a_one_time_answer() {
+    if isolated_retained() {
+        return;
+    }
+    let kept = Kept::started("ASK_PERMISSION", Some("plan"));
+    let request_id = kept.asked();
+    kept.attach();
+    let allow = |request_id| {
+        kept.person(Command::Answer {
+            request_id,
+            action: "allow".into(),
+            answers: Vec::new(),
+        });
+    };
+    allow(request_id);
+    let next = kept.asks_again();
+    assert_eq!(kept.lines("spawns").len(), 1);
+    allow(kept.asked());
+    assert_eq!(settled(&kept.host, next.id).state, State::Succeeded);
+}
+
+/// Nor does it cost an automation its chat where the provider can't be opened
+/// again as defined, also when it is given right after a restart.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_one_time_answer_leaves_an_acp_automation_its_chat() {
+    if isolated_retained() {
+        return;
+    }
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    acp_mode::install_fixture_scripts(&root);
+    acp_mode::install_fixture_provider(&root, "muse", "muse");
+    let kept = Kept::started_by(Provider::Muse, "Ask for permission", Some("manual"));
+    let request_id = kept.asked();
+    kept.attach();
+    kept.found_after_a_restart();
+    kept.person(Command::Answer {
+        request_id,
+        action: "proceed_once".into(),
+        answers: Vec::new(),
+    });
+    crate::host::chat::reconcile_reopened_authority(&kept.host).unwrap();
+    let next = kept.asks_again();
+    kept.answers(kept.asked(), "proceed_once");
+    assert_eq!(settled(&kept.host, next.id).state, State::Succeeded);
+    let store = registry(&kept.host).unwrap();
+    let store = store.lock().unwrap();
+    let agent = store.agent(kept.agent).unwrap();
+    assert!(!store.person_uses_kept_chat(&agent).unwrap());
 }
 
 /// Where the automation names no permission mode, its runs have the one its
