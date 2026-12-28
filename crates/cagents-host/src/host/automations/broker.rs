@@ -1853,7 +1853,7 @@ impl Handle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .is_some_and(|file| file.unread);
+            .is_some_and(|file| file.unread.is_some());
         if unread {
             self.save_triggers();
         }
@@ -1876,15 +1876,27 @@ impl Handle {
             let _lock = crate::instance::owned_file_lock(lock, libc::LOCK_EX)?;
             let now = service::now().map_err(std::io::Error::other)?;
             // What it has is taken up before it is written over.
-            if file.unread {
-                let read = trigger_file::read_or_set_aside(path, Instant::now(), now)?;
+            if let Some(give_up) = file.unread {
+                let read = match trigger_file::read_or_set_aside(path, Instant::now(), now) {
+                    Ok(read) => read,
+                    // Said once, when it was opened.
+                    Err(_) if Instant::now() < give_up => return Ok(()),
+                    Err(error) => {
+                        // Moving it may fail as well, which is said as rarely.
+                        file.unread = Some(Instant::now() + trigger_file::KEEP_TRYING);
+                        let aside = trigger_file::set_aside(path, now);
+                        std::fs::rename(path, &aside)?;
+                        tracing::warn!(%error, aside = %aside.display(), "set aside what bots' trigger commands found, which can't be read");
+                        CommandTriggers::new()
+                    }
+                };
                 let mut timers = self
                     .0
                     .command_triggers
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
                 trigger_file::join(&mut timers, read);
-                file.unread = false;
+                file.unread = None;
             }
             let bytes = {
                 let timers = self

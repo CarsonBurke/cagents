@@ -8138,8 +8138,12 @@ fn the_window_keeps_its_width_while_an_update_is_prepared() {
     assert_eq!(app.workspace.viewport_width(), 777.0);
 }
 
-/// Where `task` asks the tab strip to scroll to, if it asks at all.
-fn tab_strip_scroll(task: Task<Message>) -> Option<f32> {
+/// Where `operation` scrolls the scrollable `id` across to, if it does at all.
+/// Nothing but a scrollable is shown to it.
+pub(super) fn scrolls_across(
+    operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    id: &widget::Id,
+) -> Option<f32> {
     use cosmic::iced::advanced::widget::operation::scrollable::{
         AbsoluteOffset, RelativeOffset, Scrollable,
     };
@@ -8160,6 +8164,20 @@ fn tab_strip_scroll(task: Task<Message>) -> Option<f32> {
     }
 
     let mut strip = Strip(None);
+    let bounds = cosmic::iced::Rectangle::default();
+    operation.scrollable(
+        Some(id),
+        bounds,
+        bounds,
+        cosmic::iced::Vector::ZERO,
+        &mut strip,
+    );
+    strip.0
+}
+
+/// Where `task` asks the tab strip to scroll to, if it asks at all.
+fn tab_strip_scroll(task: Task<Message>) -> Option<f32> {
+    let mut scrolled = None;
     let tabs = widget::Id::new("workspace.tabs");
     let runtime = current_thread_runtime();
     runtime.block_on(async {
@@ -8172,19 +8190,12 @@ fn tab_strip_scroll(task: Task<Message>) -> Option<f32> {
             tokio::time::timeout(Duration::from_millis(250), stream.next()).await
         {
             if let iced::runtime::Action::Widget(mut operation) = action {
-                let bounds = cosmic::iced::Rectangle::default();
-                operation.scrollable(
-                    Some(&tabs),
-                    bounds,
-                    bounds,
-                    cosmic::iced::Vector::ZERO,
-                    &mut strip,
-                );
+                scrolled = scrolls_across(operation.as_mut(), &tabs).or(scrolled);
             }
         }
     });
     runtime.shutdown_background();
-    strip.0
+    scrolled
 }
 
 /// Reordering does not change which pane is focused, and the tab strip

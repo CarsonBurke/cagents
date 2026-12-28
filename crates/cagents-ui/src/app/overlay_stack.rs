@@ -484,11 +484,23 @@ impl Cagents {
         self.modal_focus_target(top)
     }
 
+    /// Gives the keyboard back once a dialog has closed, and brings the pane
+    /// chosen into view: no scroll reaches the panes beneath a dialog, so one
+    /// opened with the dialog is still out of view. Call it after the
+    /// dialog's state is gone.
+    pub(super) fn focus_after_dialog(&mut self) -> Task<Message> {
+        let keyboard = self.keyboard_after_dialog();
+        if self.top_modal().is_some() {
+            return keyboard;
+        }
+        Task::batch([keyboard, self.synchronize_workspace_scroll()])
+    }
+
     /// Gives the keyboard back once a dialog has closed: to the dialog it
     /// covered, or else to where it was as the dialog opened, or, where that
     /// has gone, to the focused pane's own control, or to the toolbar with no
-    /// pane open. Call it after the dialog's state is gone.
-    pub(super) fn focus_after_dialog(&mut self) -> Task<Message> {
+    /// pane open.
+    fn keyboard_after_dialog(&mut self) -> Task<Message> {
         let target = match self.top_modal() {
             Some(ModalLayer::DaemonHealth) => return self.focus_daemon_health_after_cover(),
             Some(covered) => self.modal_focus_target(covered),

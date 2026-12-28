@@ -10074,6 +10074,72 @@ fn running_from_elsewhere_asks_first_about_the_automation_as_read() {
     assert!(state.confirmation.is_none());
 }
 
+/// Resume and Run now from a bot's inspector, pressed over unsaved changes.
+#[test]
+fn what_was_asked_over_unsaved_changes_is_asked_once_they_are_discarded() {
+    let mut bot = automation();
+    bot.id = Uuid::new_v4();
+    bot.enabled = false;
+    type Ask = fn(&mut State, Uuid);
+    let asks: [(Ask, Question); 2] = [
+        (State::ask_to_enable, Question::EnableAutomation),
+        (State::ask_to_run, Question::RunAutomationNow),
+    ];
+    for (ask, question) in asks {
+        for discards in [true, false] {
+            let (mut state, _) = editing(None, None);
+            state.update(Action::Field(Field::Name, "Unsaved".into()));
+            assert!(state.draft_dirty());
+            state.update(Action::Select(bot.id));
+            ask(&mut state, bot.id);
+            let generation = state.discard_draft.as_ref().unwrap().generation;
+            if !discards {
+                state.update(Action::KeepDraft(generation));
+                assert!(state.draft_dirty() && state.asks.is_none());
+                continue;
+            }
+            let read = state.update(Action::DiscardDraft(generation));
+            let Some(Effect::Request { sequence, .. }) = read else {
+                panic!("the bot is read");
+            };
+            state.update(Action::Received {
+                sequence,
+                result: Arc::new(Ok(Response::Automation(Box::new(bot.clone())))),
+            });
+            let asked = state.confirmation.as_ref().map(|asked| asked.question);
+            assert_eq!(asked, Some(question));
+        }
+    }
+}
+
+/// What is shown was read, so it says nothing of the list beneath it.
+#[test]
+fn a_list_that_cannot_be_read_is_not_said_on_what_covers_it() {
+    let owner = automation();
+    for covering in ["run", "history", "nothing"] {
+        let mut state = State {
+            rows: vec![owner.summary(None)].into(),
+            list_status: ListStatus::Loaded,
+            history_status: HistoryStatus::Loaded,
+            ..Default::default()
+        };
+        match covering {
+            "run" => state.run = Some(run_of(&owner)),
+            "history" => state.set_section(Section::RunHistory),
+            _ => {}
+        }
+        let Some(Effect::Request { sequence, .. }) = state.read_list() else {
+            panic!("the list is read");
+        };
+        state.update(Action::Received {
+            sequence,
+            result: Arc::new(Err("The daemon is busy".into())),
+        });
+        assert!(matches!(state.list_status, ListStatus::Failed(_)));
+        assert_eq!(state.error.is_some(), covering == "nothing", "{covering}");
+    }
+}
+
 #[test]
 fn removing_a_bot_with_its_own_folder_says_that_the_files_stay() {
     let mut state = reviewing(Vec::new());

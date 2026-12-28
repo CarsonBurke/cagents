@@ -75,6 +75,9 @@ impl NoticeSeverity {
 pub(super) enum NoticeKey {
     /// Opening the conversation in this card, or switching its terminal to one.
     ChatAttach(CardId),
+    /// Editing a bot, which waits for the draft that is open. That being saved
+    /// or discarded withdraws this.
+    AutomationDraft,
     /// Saving the account that one sign-in produced.
     SignIn(uuid::Uuid),
     /// This account is listed, but needs signing in again before it can be

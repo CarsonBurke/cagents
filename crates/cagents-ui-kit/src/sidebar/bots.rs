@@ -82,9 +82,15 @@ fn bot_matches(bot: &SidebarBot, query: &str) -> bool {
 
 /// What a bot row shows in its trailing status slot: quiet when idle.
 fn bot_status(bot: &SidebarBot) -> Option<Element<'static, SidebarAction>> {
-    if bot.warning.is_some() {
-        // The row's outer tooltip already carries the warning reason, so keep
-        // the icon itself free of nested tooltips.
+    // The row's outer tooltip already carries the warning reason, so keep the
+    // icon itself free of nested tooltips.
+    if let Some(warning) = &bot.warning {
+        if warning.failed {
+            return Some(attention_mark(
+                AttentionState::Failed,
+                design::ROW_ICON_SIZE,
+            ));
+        }
         return Some(
             widget::icon(Icon::Warning.handle())
                 .size(design::ROW_ICON_SIZE)
@@ -113,9 +119,13 @@ fn bot_status(bot: &SidebarBot) -> Option<Element<'static, SidebarAction>> {
     None
 }
 
-fn bot_rail_badges(bot: &SidebarBot) -> rail::Badges {
-    let news = if bot.warning.is_some() {
-        Some(rail::News::Warning)
+pub(super) fn bot_rail_badges(bot: &SidebarBot) -> rail::Badges {
+    let news = if let Some(warning) = &bot.warning {
+        Some(if warning.failed {
+            rail::News::Agent(AttentionState::Failed)
+        } else {
+            rail::News::Warning
+        })
     } else if bot.unread > 0 || bot.attention {
         Some(rail::News::Unread)
     } else {
@@ -128,7 +138,7 @@ fn bot_rail_badges(bot: &SidebarBot) -> rail::Badges {
 fn bot_tooltip(bot: &SidebarBot) -> String {
     let mut parts = vec![bot.name.clone()];
     if let Some(warning) = &bot.warning {
-        parts.push(warning.clone());
+        parts.push(warning.reason.clone());
     } else if !bot.enabled {
         parts.push("Paused".to_owned());
     } else if !bot.trigger_summary.is_empty() {

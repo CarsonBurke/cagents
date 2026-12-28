@@ -591,10 +591,13 @@ impl Cagents {
                     self.refresh_automation_labels();
                     self.refresh_automation_choices();
                     if !self.automation_ui.edit_automation(cached) {
-                        self.status = Some(TransientNotice::warning(
-                            Raised::Asked,
-                            "Finish or discard the open bot draft before editing another bot.",
-                        ));
+                        self.status = Some(
+                            TransientNotice::warning(
+                                Raised::Asked,
+                                "Finish or discard the open bot draft before editing another bot.",
+                            )
+                            .with_key(NoticeKey::AutomationDraft),
+                        );
                     }
                     let focus = if !self.modal_is_open() {
                         iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
@@ -1750,6 +1753,30 @@ mod tests {
             .expect("the review opens once the bot is read");
         let (_, question) = app.automation_ui.question().unwrap();
         assert_eq!(question, crate::question::Question::EnableAutomation);
+    }
+
+    /// That another bot's draft is in the way is said until it isn't.
+    #[test]
+    fn what_was_said_of_an_open_draft_goes_with_the_draft() {
+        use crate::automation_ui::{Action as Pane, Field};
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let bot = crate::automation_ui::test_support::automation();
+        app.bot_inspector.cache.insert(bot.id, bot.clone());
+        drop(app.update_automation_ui(Pane::New));
+        drop(app.update_automation_ui(Pane::Field(Field::Name, "Unsaved".into())));
+        drop(app.handle_bot_inspector(Action::OpenEditor { id: bot.id }));
+        let key = Some(NoticeKey::AutomationDraft);
+        let said = |app: &Cagents| app.status.as_ref().is_some_and(|said| said.key == key);
+        assert!(said(&app));
+
+        drop(app.update_automation_ui(Pane::Field(Field::Name, "Still unsaved".into())));
+        assert!(said(&app), "it is still open");
+        drop(app.update_automation_ui(Pane::CancelEdit));
+        let Some(Pane::KeepDraft(generation)) = app.automation_ui.keep_draft_action() else {
+            panic!("it asks whether to discard the changes");
+        };
+        drop(app.update_automation_ui(Pane::DiscardDraft(generation)));
+        assert!(!app.automation_ui.has_draft() && !said(&app));
     }
 
     /// What the daemon says of a bot arrives above its "Add trigger" form at

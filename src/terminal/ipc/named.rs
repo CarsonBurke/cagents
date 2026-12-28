@@ -4095,8 +4095,6 @@ mod tests {
         }
     }
 
-    /// The command revision a person was shown travels with what they agreed
-    /// to, and only there.
     /// Releases 0.2.22 and 0.2.23 read and write a trigger's note without what
     /// it holds, which a window then offers nothing for.
     #[test]
@@ -4123,6 +4121,8 @@ mod tests {
         assert_eq!((read.index, read.said.as_str()), (1, "It waits"));
     }
 
+    /// The command revision a person was shown travels with what they agreed
+    /// to, and only there.
     #[test]
     fn a_shown_command_travels_in_the_json_request_alone() {
         use crate::automations::Request;

@@ -17,34 +17,43 @@ pub(super) const WORKTREE_NOT_LOADED: &str =
 
 /// Why a bot needs a look, for its row in the sidebar to be marked with and
 /// to say.
-fn bot_warning(row: &crate::automations::Summary) -> Option<String> {
+fn bot_warning(row: &crate::automations::Summary) -> Option<crate::sidebar::BotWarning> {
+    let held_up = row
+        .paused_because
+        .as_ref()
+        .or(row.blocked.as_ref())
+        .or(row.waiting.as_ref());
+    let failed = held_up.is_none();
+    // One the person paused reads as paused, however its last run went.
+    let reason = held_up
+        .cloned()
+        .or_else(|| last_failure(row).filter(|_| row.enabled))?;
+    Some(crate::sidebar::BotWarning { reason, failed })
+}
+
+/// That the bot's last run failed, with why.
+fn last_failure(row: &crate::automations::Summary) -> Option<String> {
     const LONGEST: usize = 200;
-    row.paused_because
-        .clone()
-        .or_else(|| row.blocked.clone())
-        .or_else(|| row.waiting.clone())
-        .or_else(|| {
-            if row.last_state != Some(crate::automations::FiringState::Failed) {
-                return None;
-            }
-            let why = row
-                .failed_because
-                .as_deref()
-                .and_then(|why| why.lines().map(str::trim).find(|line| !line.is_empty()));
-            Some(match why {
-                Some(why) => {
-                    let why = crate::hidden_text::shown_line(why);
-                    let cut = if why.chars().nth(LONGEST).is_some() {
-                        "…"
-                    } else {
-                        ""
-                    };
-                    let why: String = why.chars().take(LONGEST).collect();
-                    format!("Last run failed: {why}{cut}")
-                }
-                None => "Last run failed".into(),
-            })
-        })
+    if row.last_state != Some(crate::automations::FiringState::Failed) {
+        return None;
+    }
+    let why = row
+        .failed_because
+        .as_deref()
+        .and_then(|why| why.lines().map(str::trim).find(|line| !line.is_empty()));
+    Some(match why {
+        Some(why) => {
+            let why = crate::hidden_text::shown_line(why);
+            let cut = if why.chars().nth(LONGEST).is_some() {
+                "…"
+            } else {
+                ""
+            };
+            let why: String = why.chars().take(LONGEST).collect();
+            format!("Last run failed: {why}{cut}")
+        }
+        None => "Last run failed".into(),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -843,6 +852,14 @@ impl Cagents {
         }
     }
 
+    /// Withdraws what was said of an open draft once it was saved or
+    /// discarded.
+    pub(super) fn resolve_draft_notice(&mut self) {
+        if !self.automation_ui.has_draft() {
+            self.resolve_notice(NoticeKey::AutomationDraft);
+        }
+    }
+
     pub(super) fn apply_automation_ui(
         &mut self,
         action: Action,
@@ -903,6 +920,7 @@ impl Cagents {
                 .cache
                 .insert(selected.id, selected.clone());
         }
+        self.resolve_draft_notice();
         self.sync_sidebar_bots();
         let refresh_inspector = if received_automation {
             self.refresh_bot_inspectors_after_receive(received_selected_id)
@@ -1060,8 +1078,13 @@ impl Cagents {
             let focus = if self.modal_is_open() || !self.automation_ui.has_draft() {
                 self.focus_after_dialog()
             } else {
-                iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
-                    .map(cosmic::Action::App)
+                // Automations may have been opened along with the question,
+                // whose dialog kept every scroll from the panes.
+                Task::batch([
+                    iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
+                        .map(cosmic::Action::App),
+                    self.synchronize_workspace_scroll(),
+                ])
             };
             Task::batch([focus, task, refresh_inspector])
         } else {
