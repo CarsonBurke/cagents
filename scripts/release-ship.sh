@@ -413,7 +413,7 @@ await_draft_rehearsal() {
     local digest
     [[ -e $REHEARSAL ]] || return 0
     digest=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '
-        .assets[] | select(.name == "cagents-'"$VERSION"'-x86_64-unknown-linux-gnu.tar.gz").digest // "" | ltrimstr("sha256:")') || digest=
+        .assets[] | select(.name == "cagents-'"$VERSION"'-x86_64-unknown-linux-gnu.tar.gz") | .digest // "" | ltrimstr("sha256:")') || digest=
     [[ $digest =~ ^[0-9a-f]{64}$ ]] || fail "cannot read the digest of the Linux archive in the draft of $TAG; run $AGAIN again to go on"
     require_rehearsal "$1" "$digest" "Give $TAG up, and ship releases the next version: scripts/release abandon $VERSION --reason TEXT"
 }
