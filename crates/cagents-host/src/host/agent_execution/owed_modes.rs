@@ -461,6 +461,26 @@ impl Held {
         state.leaves.insert(self.conversation.clone(), instance);
     }
 
+    /// The record of the conversation names what allows less than the mode kept,
+    /// which was chosen before that. So that counts as chosen, and the one kept
+    /// is only [offered](OwedModes::offered), and what it
+    /// [falls back](OwedModes::falls_back) to. Where no mode stands for what the
+    /// record names, the one kept is the most the next process may have.
+    pub(super) fn offer(&self, offer: Offer) {
+        let mut state = self.modes.state();
+        state.chosen.remove(&self.conversation);
+        state.confirmed.remove(&self.conversation);
+        let owed = Owed {
+            mode: offer.instead.as_ref().unwrap_or(&offer.mode).clone(),
+            recorded: false,
+            most: offer.instead.is_none(),
+            kept_by: KeptBy::Choice,
+            process: None,
+        };
+        state.owed.insert(self.conversation.clone(), owed);
+        state.offered.insert(self.conversation.clone(), offer);
+    }
+
     /// Notes that the conversation is owed `mode`, or nothing.
     pub(super) fn owe(&self, mode: Option<&str>) {
         self.modes.note(&self.conversation, mode);
@@ -927,31 +947,6 @@ impl OwedModes {
     pub(super) fn known(&self, conversation: &str) -> u64 {
         let state = self.state();
         state.known.get(conversation).copied().unwrap_or_default()
-    }
-
-    /// The record of `conversation` names what allows less than the mode kept,
-    /// which was chosen before that. So that counts as chosen, and the one kept
-    /// is only [offered](Self::offered), and what it [falls back](Self::falls_back)
-    /// to. Where no mode stands for what the record names, the one kept is the
-    /// most the next process may have. False while someone holds the mode, who
-    /// knows better.
-    pub(super) fn offer(&self, conversation: &str, offer: Offer) -> bool {
-        let mut state = self.state();
-        if state.held.contains(conversation) {
-            return false;
-        }
-        state.chosen.remove(conversation);
-        state.confirmed.remove(conversation);
-        let owed = Owed {
-            mode: offer.instead.as_ref().unwrap_or(&offer.mode).clone(),
-            recorded: false,
-            most: offer.instead.is_none(),
-            kept_by: KeptBy::Choice,
-            process: None,
-        };
-        state.owed.insert(conversation.to_owned(), owed);
-        state.offered.insert(conversation.to_owned(), offer);
-        true
     }
 
     /// The mode that `conversation` lost to one its record names.
@@ -2276,10 +2271,7 @@ mod tests {
             instead: Some("plan".into()),
             mode: "acceptEdits".into(),
         };
-        let held = modes.hold(CHAT, Duration::ZERO).unwrap();
-        assert!(!modes.offer(CHAT, offer.clone()), "someone gives it one");
-        drop(held);
-        assert!(modes.offer(CHAT, offer.clone()));
+        hold(&modes).offer(offer.clone());
         assert_eq!(modes.offered(CHAT), Some(offer));
         // The process that opens in it has it, and nothing asks for another.
         assert_eq!(sends(&modes, instance, Some("plan"), None, false), None);
@@ -2304,7 +2296,7 @@ mod tests {
                     instead: Some("plan".into()),
                     mode: kept.into(),
                 };
-                assert!(modes.offer(CHAT, offer));
+                hold(&modes).offer(offer);
                 assert!(!modes.is_recorded(CHAT) && !modes.waits_no_longer(CHAT));
                 assert!(begins(&modes, instance, "acceptEdits").is_some());
                 asks(&modes, instance);
@@ -2327,7 +2319,7 @@ mod tests {
             instead: Some("plan".into()),
             mode: "manual".into(),
         };
-        assert!(modes.offer(CHAT, offer));
+        hold(&modes).offer(offer);
         assert_eq!(begins(&modes, instance, "plan"), None);
         assert!(!modes.falls_back(CHAT));
         assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"));
@@ -2342,7 +2334,7 @@ mod tests {
             mode: "manual".into(),
         };
         let instance = Uuid::new_v4();
-        assert!(modes.offer(CHAT, offer()));
+        hold(&modes).offer(offer());
         assert_eq!(begins(&modes, instance, "plan"), None);
         assert_eq!(modes.get(CHAT), None, "it has no more");
         assert_eq!(modes.kept(CHAT).as_deref(), Some("manual"));
@@ -2350,7 +2342,7 @@ mod tests {
 
         for opened in [Some("bypass"), None] {
             let instance = Uuid::new_v4();
-            assert!(modes.offer(CHAT, offer()));
+            hold(&modes).offer(offer());
             let owed = sends(&modes, instance, opened, None, false);
             assert_eq!(owed.as_deref(), Some("manual"));
             asks(&modes, instance);
@@ -2373,7 +2365,7 @@ mod tests {
             instead: None,
             mode: "bypass".into(),
         };
-        assert!(modes.offer(CHAT, offer));
+        hold(&modes).offer(offer);
         assert_eq!(begins(&modes, process, "plan"), None);
         hold(&modes).choose_wider("manual", process);
         assert_eq!(begins(&modes, process, "plan"), None);
@@ -2393,7 +2385,7 @@ mod tests {
                 instead: None,
                 mode: "manual".into(),
             };
-            assert!(modes.offer(CHAT, offer));
+            hold(&modes).offer(offer);
         };
         let recorded = || modes.note_recorded(CHAT, "manual");
         for (keep, opened) in [(&most as &dyn Fn(), "plan"), (&recorded, "manual")] {

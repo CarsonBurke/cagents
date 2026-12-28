@@ -6225,10 +6225,10 @@ pub(in crate::host) fn narrowed_elsewhere(
     let Some(saved) = saved.or_else(|| started_elsewhere(host, session, launch)) else {
         return;
     };
-    // Whoever holds it knows its mode.
-    if modes.is_held(&conversation) {
+    let Some(held) = modes.hold(&conversation, Duration::ZERO) else {
+        // Whoever has it knows its mode.
         return;
-    }
+    };
     let known = modes.known(&conversation);
     let within = |mode: &str| allows_no_more(session.launch.provider, mode, &saved);
     let narrower = chat::protocol::recorded_mode(launch, known)
@@ -6242,9 +6242,7 @@ pub(in crate::host) fn narrowed_elsewhere(
         instead: instead.clone(),
         mode: saved,
     };
-    if !modes.offer(&conversation, offer) {
-        return;
-    }
+    held.offer(offer);
     waits::change_waiting(host, session.id, |wait| {
         wait.kept.permission_mode.clone_from(&instead);
         wait.mode_chosen = false;
@@ -6678,16 +6676,47 @@ fn save_agent_mode(
         if let Some(meanwhile) = tests::BEFORE_AGENT_MODE_IS_SAVED.take() {
             meanwhile();
         }
-        // Whoever chooses one holds it before they save it.
-        let saved = with_registry(host, |registry| {
-            if name.is_some_and(|name| modes.may_have_been_held(&name, releases)) {
-                return Ok(false);
+        let reading = with_registry(host, |registry| {
+            let reading = Reading::of(&modes, chat, name.as_deref(), releases);
+            if reading == Reading::Current {
+                registry.choose_agent_mode(agent, Some(&mode))?;
             }
-            registry.choose_agent_mode(agent, Some(&mode))?;
-            Ok(true)
+            Ok(reading)
         })?;
-        if saved {
+        if reading != Reading::Old {
             return Ok(());
+        }
+    }
+}
+
+/// What a mode that was read of a chat is worth when it is to be saved. Whoever
+/// chooses one holds it before they save it, so ask this under the registry's
+/// lock that saves the one read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    Current,
+    /// Somebody let go of a mode since, so it is to be read again.
+    Old,
+    /// Somebody holds it, who saves the one it is to have.
+    Held,
+}
+
+impl Reading {
+    /// Of `chat`, whose conversation has the `name`, since there were that many
+    /// [`releases`](owed_modes::OwedModes::releases). It can have got its name
+    /// since somebody held it by the chat's.
+    fn of(
+        modes: &owed_modes::OwedModes,
+        chat: TerminalId,
+        name: Option<&str>,
+        releases: u64,
+    ) -> Self {
+        if name.is_some_and(|name| modes.is_held(name)) || modes.is_held(&chat.to_string()) {
+            Self::Held
+        } else if modes.releases() != releases {
+            Self::Old
+        } else {
+            Self::Current
         }
     }
 }
@@ -6790,18 +6819,34 @@ pub(in crate::host) fn last_looks(
     chats: &[TerminalId],
     patience: Duration,
 ) -> Result<(), String> {
-    let held = save_last_modes(host, chats)?;
-    if held.is_empty() {
+    let until = Instant::now() + patience;
+    let missed = save_last_modes(host, chats)?;
+    let mut missed: Vec<_> = missed.into_iter().map(|(chat, _)| chat).collect();
+    if missed.is_empty() {
         return Ok(());
     }
-    wait_for_modes(host, &held, patience);
-    save_last_modes(host, &held).map(drop)
+    wait_for_modes(host, &missed, patience);
+    loop {
+        let again = save_last_modes(host, &missed)?;
+        missed = again
+            .into_iter()
+            .filter(|(_, reading)| *reading == Reading::Old)
+            .map(|(chat, _)| chat)
+            .collect();
+        if missed.is_empty() || Instant::now() >= until {
+            return Ok(());
+        }
+    }
 }
 
 /// Notes and saves what the processes of `chats` have or had last. Returns those
-/// whose mode somebody may have held meanwhile, so that nothing was noted.
-fn save_last_modes(host: &SharedHost, chats: &[TerminalId]) -> Result<Vec<TerminalId>, String> {
-    let mut held = Vec::new();
+/// whose mode somebody held or may have held meanwhile, which can have kept it
+/// from being noted and of which nothing was saved for their agents.
+fn save_last_modes(
+    host: &SharedHost,
+    chats: &[TerminalId],
+) -> Result<Vec<(TerminalId, Reading)>, String> {
+    let mut missed = Vec::new();
     let mut looked = Vec::new();
     for &chat in chats {
         let releases = host.services().owed_modes().releases();
@@ -6812,17 +6857,24 @@ fn save_last_modes(host: &SharedHost, chats: &[TerminalId]) -> Result<Vec<Termin
             tracing::warn!(%chat, %error, "cannot read the permission mode kept for an agent");
             None
         });
-        looked.push((chat, agent, mode_had(&handle, &mut None).is_some()));
-        if may_have_been_held(host, chat, releases) {
-            held.push(chat);
-        }
+        let name = name_of(host, chat);
+        let known = mode_had(&handle, &mut None).is_some();
+        looked.push((chat, name, releases, agent, known));
+    }
+    #[cfg(test)]
+    if let Some(meanwhile) = tests::BEFORE_AGENT_MODE_IS_SAVED.take() {
+        meanwhile();
     }
     let registry = registry(host)?;
     let mut registry = Registry::lock_syncing_late(&registry);
     // What one of them can't save says nothing of the others.
-    let mut saved = host.services().owed_modes().save(&mut registry);
-    for (chat, agent, known) in looked {
-        if let Some((agent, mode)) = agent {
+    let modes = host.services().owed_modes();
+    let mut saved = modes.save(&mut registry);
+    for (chat, name, releases, agent, known) in looked {
+        let reading = Reading::of(&modes, chat, name.as_deref(), releases);
+        if reading != Reading::Current {
+            missed.push((chat, reading));
+        } else if let Some((agent, mode)) = agent {
             saved = saved.and(registry.choose_agent_mode(agent, Some(&mode)));
         }
         if known {
@@ -6830,7 +6882,7 @@ fn save_last_modes(host: &SharedHost, chats: &[TerminalId]) -> Result<Vec<Termin
         }
     }
     let settled = registry.settle();
-    saved.and(settled).map(|()| held)
+    saved.and(settled).map(|()| missed)
 }
 
 /// Notes what the process of `chat` has or had last, which the caller saves.

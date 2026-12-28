@@ -5443,7 +5443,9 @@ fn the_most_a_waiting_chat_may_have_is_not_given_to_it_after_a_reboot() {
         instead: None,
         mode: "acceptEdits".into(),
     };
-    assert!(modes.offer(&conversation, offer));
+    let held = modes.hold(&conversation, Duration::ZERO).unwrap();
+    held.offer(offer);
+    drop(held);
     owed_modes::save(&chat.host).unwrap();
     chat.change_wait(|wait| wait.kept.permission_mode = None);
     chat.account_is_back();
@@ -10790,16 +10792,37 @@ fn a_mode_chosen_while_the_one_before_is_being_saved_stays_saved() {
     agent.chat.courier = None;
     let id = agent.chat.chat.id;
     let agent = Arc::new(agent);
-    let forgotten = |registry: &mut Registry| registry.choose_agent_mode(agent.agent, None);
-    with_registry(&agent.chat.host, forgotten).unwrap();
-    BEFORE_AGENT_MODE_IS_SAVED.set(Some(Box::new({
-        let agent = Arc::clone(&agent);
-        move || agent.chat.choose_mode_unadmitted("plan")
-    })));
-    keep_agent_mode(&agent.chat.host, id, &agent.chat.handle(id));
-    assert!(BEFORE_AGENT_MODE_IS_SAVED.take().is_none());
-    let saved = agent.registry(|registry| registry.agent_chosen_mode(agent.agent).unwrap());
-    assert_eq!(saved.as_deref(), Some("plan"));
+    let conversation = place(&agent.chat.host, id).unwrap().name;
+    let modes = agent.chat.host.services().owed_modes();
+    let keep = || keep_agent_mode(&agent.chat.host, id, &agent.chat.handle(id));
+    let last = || last_looks(&agent.chat.host, &[id], CONFIRM).unwrap();
+    for save in [&keep as &dyn Fn(), &last] {
+        let forgotten = |registry: &mut Registry| registry.choose_agent_mode(agent.agent, None);
+        with_registry(&agent.chat.host, forgotten).unwrap();
+        owed_modes::owe(&agent.chat.host, &conversation, None).unwrap();
+        let saved = || agent.registry(|registry| registry.agent_chosen_mode(agent.agent).unwrap());
+
+        // Somebody began to choose one before the conversation had its name.
+        let (choosing, chosen) = std::sync::mpsc::channel();
+        BEFORE_AGENT_MODE_IS_SAVED.set(Some(Box::new({
+            let modes = Arc::clone(&modes);
+            move || {
+                let held = modes.hold(&id.to_string(), Duration::ZERO).unwrap();
+                choosing.send(held).unwrap();
+            }
+        })));
+        save();
+        assert_eq!(saved(), None);
+        drop(chosen.recv().unwrap());
+
+        BEFORE_AGENT_MODE_IS_SAVED.set(Some(Box::new({
+            let agent = Arc::clone(&agent);
+            move || agent.chat.choose_mode_unadmitted("plan")
+        })));
+        save();
+        assert!(BEFORE_AGENT_MODE_IS_SAVED.take().is_none());
+        assert_eq!(saved().as_deref(), Some("plan"));
+    }
 }
 
 /// A wider mode that no process ever had doesn't count for the next one.
@@ -13654,7 +13677,9 @@ fn restores_the_most_it_may_have(sandbox: &str, has_more: bool) {
         instead: None,
         mode: "workspaceWrite".into(),
     };
-    assert!(modes.offer(&conversation, offer));
+    let held = modes.hold(&conversation, Duration::ZERO).unwrap();
+    held.offer(offer);
+    drop(held);
     let home = chat.accounts.default.resolved_home().unwrap();
     record_granular(&home, &conversation, sandbox);
     if has_more {
