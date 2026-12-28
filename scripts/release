@@ -11,15 +11,6 @@ BUILD_HOST=${CAGENTS_RELEASE_BUILD_HOST:-fw16}
 MACOS_HOST=${CAGENTS_RELEASE_MACOS_HOST:-}
 BUNDLES=${CAGENTS_RELEASE_BUNDLES:-"${XDG_STATE_HOME:-$HOME/.local/state}/cagents-release"}
 GITHUB_REPOSITORY=${CAGENTS_RELEASE_GITHUB_REPOSITORY:-CarsonBurke/cagents}
-# The rehearsal's private user on the build host; by default
-# PARENT/release-VERSION, short as its sockets need, in the first of these
-# parents with no .git above it. A sandbox that masks .git in its writable
-# roots leaves empty .git mountpoints in /var/tmp, under which the harness
-# refuses to run; /dev/shm is memory, so a failed rehearsal there keeps only
-# its report and screenshots.
-REHEARSAL_ROOT=${CAGENTS_RELEASE_REHEARSAL_ROOT:-}
-# Separated by colons, as ssh splits its arguments at spaces.
-REHEARSAL_PARENTS=${CAGENTS_RELEASE_REHEARSAL_PARENTS:-/var/tmp/cr:/dev/shm/cr}
 VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 # Workspace members that carry the product version.
 MANIFESTS=(Cargo.toml crates/cagents-cli/Cargo.toml crates/cagents-host/Cargo.toml crates/cagents-ui/Cargo.toml crates/ceditor/Cargo.toml crates/cagents-dictate/Cargo.toml
@@ -130,23 +121,22 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    since the newest release that everybody is offered. Unless
                    the tag is on origin, it is made again to name that one.
                    --macos-host and --android-assets add assets as for cut.
-  rehearse VERSION [--staged | --from-draft [--harness SHA]] [--build-host HOST]
+  rehearse VERSION [--from-draft [--harness SHA]] [--build-host HOST]
                    Rehearse installed cagents updating from the newest
-                   published release to the signed cut VERSION, on HOST,
-                   with that commit's scripts/rehearse-update: a private user
-                   with three windows, chats, agents and terminals updates
-                   as a person does in the app, the published build's own
-                   updater fetching the cut from a file feed. Its work must
-                   survive and no reopened window may show the update as
-                   failed. --staged instead runs the cut's own staged
-                   `cagents daemon upgrade`, which needs no signature, and
-                   requires the update to end Complete. --from-draft
-                   rehearses the in-app update to the draft the release
-                   workflow left, served as GitHub would serve it published;
-                   a pass is what lets publish --actions publish that draft.
-                   --harness selects a full commit SHA on origin/main
-                   descended from the draft's tag for scripts/rehearse-update.
-                   It keeps the signed draft fixed and records the harness used.
+                   published release to the cut VERSION, on HOST, with that
+                   commit's scripts/prove-update: a private user with a
+                   window, a draft, chats at work, a bot and terminals
+                   updates as a person does in the app, the published
+                   build's own updater fetching the cut from a file feed,
+                   and restarts afterwards. Nothing may be lost. A cut that
+                   isn't signed yet is taken with a key of HOST's own
+                   (scripts/rehearsal-key). --from-draft rehearses the
+                   draft the release workflow left, served as GitHub would
+                   serve it published; a pass is what lets publish
+                   --actions publish that draft. --harness selects a full
+                   commit SHA on origin/main descended from the draft's
+                   tag for scripts/prove-update. It keeps the signed draft
+                   fixed and records the harness used.
   feed VERSION --feed DIR
                    Add the signed bundle to a file feed, for rehearsing the
                    update before publishing (docs/releasing.md#rehearsing).
@@ -196,7 +186,6 @@ COMMIT=
 KEY=
 ANDROID_ASSETS=
 WAIT=false
-STAGED=false
 FROM_DRAFT=false
 HARNESS_COMMIT=
 ACTIONS=false
@@ -224,7 +213,6 @@ while (($#)); do
             ;;
         --wait) WAIT=true; shift ;;
         --dry-run) DRY_RUN=true; shift ;;
-        --staged) STAGED=true; shift ;;
         --from-draft) FROM_DRAFT=true; shift ;;
         --actions) ACTIONS=true; shift ;;
         --yes) YES=true; shift ;;
@@ -259,8 +247,7 @@ else
     MACOS_HOST=
 fi
 [[ -z $COMMIT || $WAIT == false ]] || fail "--wait releases main's tip; --commit releases another bundle"
-[[ $COMMAND == rehearse || ( $STAGED == false && $FROM_DRAFT == false ) ]] || fail '--staged and --from-draft are for rehearse'
-[[ $STAGED == false || $FROM_DRAFT == false ]] || fail "--from-draft rehearses the in-app update, which publication requires; drop --staged"
+[[ $COMMAND == rehearse || $FROM_DRAFT == false ]] || fail '--from-draft is for rehearse'
 if [[ -n $HARNESS_COMMIT ]]; then
     [[ $COMMAND == rehearse && $FROM_DRAFT == true ]] || fail '--harness requires rehearse --from-draft'
     [[ $HARNESS_COMMIT =~ ^[0-9a-f]{40}$ ]] || fail '--harness requires a full commit SHA'
@@ -1307,40 +1294,6 @@ start_next_version() {
     [[ ! -d $worktree ]] || repository_git worktree remove --force "$worktree"
 }
 
-# What the published source can rehearse, in SOURCE_ENDED_PROVIDER and
-# SOURCE_PERMISSION_REVIEWER. An ended provider exercises the source daemon
-# even when the cut runs the staged updater; the source declares it. A source
-# with the Permission reviewer's own command (0.2.9 to 0.2.12, before #7964
-# made it a built-in automation) turns it on before the update. Read the
-# published tag, which can differ from a local tag, without changing refs or
-# FETCH_HEAD. A failed lookup cannot establish that the source lacks either.
-inspect_published_source() {
-    local version=v$1 ref=refs/tags/v$1 marker=scripts/release-rehearsal-capabilities.txt
-    local reviewer=crates/cagents-cli/src/control/permission_review.rs
-    local advertised tag entry capabilities
-    SOURCE_ENDED_PROVIDER=false SOURCE_PERMISSION_REVIEWER=false
-    local -x GIT_NO_REPLACE_OBJECTS=1
-    advertised=$(repository_git ls-remote --exit-code --refs origin "$ref") \
-        || fail "cannot read published source tag $version from origin"
-    tag=${advertised%%$'\t'*}
-    [[ $tag =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ && $advertised == "$tag"$'\t'"$ref" ]] \
-        || fail "unexpected response for published source tag $version"
-    fetch_cut_objects <<< "$tag" || fail "cannot fetch published source tag $version from origin"
-    entry=$(repository_git ls-tree --full-tree "$tag^{commit}" -- "$reviewer") \
-        || fail "cannot inspect the Permission reviewer in published source tag $version"
-    [[ -z $entry ]] || SOURCE_PERMISSION_REVIEWER=true
-    entry=$(repository_git ls-tree --full-tree "$tag^{commit}" -- "$marker") \
-        || fail "cannot inspect rehearsal capabilities in published source tag $version"
-    case $entry in
-        "") return 0 ;;
-        "100644 blob "*|"100755 blob "*) ;;
-        *) fail "invalid rehearsal capabilities file in published source tag $version" ;;
-    esac
-    capabilities=$(repository_git cat-file blob "$tag^{commit}:$marker") \
-        || fail "cannot read rehearsal capabilities in published source tag $version"
-    [[ $'\n'$capabilities$'\n' != *$'\nended-provider\n'* ]] || SOURCE_ENDED_PROVIDER=true
-}
-
 require_draft_harness_on_main() {
     local tag_sha=$1 harness_sha=$2 subject=$3
     repository_git fetch -q --no-tags origin refs/heads/main:refs/remotes/origin/main \
@@ -1354,14 +1307,12 @@ require_draft_harness_on_main() {
 }
 
 # The version is updated from what is published now to the bytes cut, copied
-# to the build host. By default the published build updates itself as a
-# person does, from a file feed of the signed cut; --staged runs the cut's
-# own staged upgrade instead. --from-draft has the build host download the
-# draft the release workflow left and serve it as it would be published.
+# to the build host, where the published build updates itself as a person's
+# does, from a file feed. --from-draft has the build host download the draft
+# the release workflow left and serve it as it would be published.
 rehearse() {
-    local bundle=$BUNDLES/$VERSION sha previous root started mode=in-app files=() incoming status
-    local source=bundle metadata=release-metadata.json generation state reason ended_provider permission_reviewer
-    local SOURCE_ENDED_PROVIDER SOURCE_PERMISSION_REVIEWER
+    local bundle=$BUNDLES/$VERSION sha previous started signed=true files=() incoming status
+    local source=bundle metadata=release-metadata.json generation state reason
     local harness_sha
     local -x GIT_NO_REPLACE_OBJECTS=1
     if [[ $FROM_DRAFT == true ]]; then
@@ -1384,15 +1335,8 @@ rehearse() {
         ((${generation:-1} == 1)) || metadata=release-metadata-$generation.json
     else
         [[ -f $bundle/release-metadata.json ]] || fail "cut $VERSION first: scripts/release cut"
-        if [[ $STAGED == true ]]; then
-            mode=staged
-            files=("$bundle/cagents-$VERSION-x86_64-unknown-linux-gnu.tar.gz" "$bundle/SHA256SUMS" "$bundle/install.sh")
-        else
-            # The published build trusts only the release keys.
-            [[ -f $bundle/release-metadata.json.sig ]] \
-                || fail "sign $bundle/release-metadata.json first (see --help), or rehearse the staged upgrade, which needs no signature: scripts/release rehearse $VERSION --staged"
-            files=("$bundle"/*)
-        fi
+        files=("$bundle"/*)
+        [[ -f $bundle/release-metadata.json.sig ]] || signed=false
         sha=$(jq -er .source_commit "$bundle/release-metadata.json") || fail "$bundle names no source commit"
     fi
     harness_sha=${HARNESS_COMMIT:-$sha}
@@ -1402,18 +1346,9 @@ rehearse() {
     [[ $previous =~ $VERSION_PATTERN && $previous != "$VERSION" \
         && $(printf '%s\n%s\n' "$previous" "$VERSION" | sort -V | tail -n1) == "$VERSION" ]] \
         || fail "the newest published release is $previous, not older than $VERSION; there is nothing to rehearse"
-    inspect_published_source "$previous"
-    ended_provider=$SOURCE_ENDED_PROVIDER permission_reviewer=$SOURCE_PERMISSION_REVIEWER
-    [[ $ended_provider == true ]] \
-        || printf 'Source %s does not declare ended-provider support. Running the normal upgrade cases.\n' "$previous"
-    [[ $permission_reviewer == false ]] \
-        || printf 'Source %s has its own Permission reviewer; the rehearsal turns it on before the update.\n' "$previous"
-    # ssh would drop an empty argument, and the host's shell parses the rest.
-    root=${REHEARSAL_ROOT:--}
-    [[ $root =~ ^[A-Za-z0-9_./-]+$ && $REHEARSAL_PARENTS =~ ^[A-Za-z0-9_./:-]+$ ]] \
-        || fail 'CAGENTS_RELEASE_REHEARSAL_ROOT and _PARENTS may hold only letters, digits and _ . / - (and : between parents)'
-    printf 'Rehearsing the %s update from %s to %s%s on %s; it takes about 12 minutes.\n' \
-        "$mode" "$previous" "$VERSION" "$([[ $source == bundle ]] || printf ' as drafted on GitHub')" "$BUILD_HOST"
+    printf 'Rehearsing the update from %s to %s%s on %s; it takes about 5 minutes.\n' \
+        "$previous" "$VERSION" "$([[ $source == bundle ]] || printf ' as drafted on GitHub')" "$BUILD_HOST"
+    [[ $signed == true ]] || printf "%s isn't signed, so a copy of %s that trusts a key of %s's own takes it.\n" "$VERSION" "$previous" "$BUILD_HOST"
     printf 'Using harness %s for release commit %s.\n' "$harness_sha" "$sha"
     started=$SECONDS
     # Copied apart from any rehearsal running there; the run moves it into
@@ -1432,44 +1367,29 @@ HOST
         fail "cannot copy the cut to $BUILD_HOST"
     fi
     status=0
-    on_host "$sha" "$VERSION" "$previous" "$GITHUB_REPOSITORY" "$root" "$mode" "$REHEARSAL_PARENTS" "$incoming" \
-        "$source" "$metadata" "$ended_provider" "$harness_sha" "$permission_reviewer" <<'HOST' || status=$?
+    on_host "$sha" "$VERSION" "$previous" "$GITHUB_REPOSITORY" "$incoming" "$source" "$metadata" "$harness_sha" "$signed" \
+        <<'HOST' || status=$?
 # Parsed whole before it runs, so nothing it starts reads the rest of it.
 main() {
 set -euo pipefail
 cd ~/"$1"
 local cache=~/.cache/cagents-release-rehearsal
 # The harness, in its own process group, is what an interrupt stops.
-echo $$ > "$cache/$9.pid"
-trap "rm -rf -- '$cache/$9' '$cache/$9.pid'" EXIT
+echo $$ > "$cache/$6.pid"
+trap "rm -rf -- '$cache/$6' '$cache/$6.pid'" EXIT
 main_run "$@"
 }
 main_run() {
-local repository=$PWD sha=$2 version=$3 previous=$4 github=$5 root=$6 mode=$7 cache=~/.cache/cagents-release-rehearsal
-local new=$cache/cut-$3 old=$cache/$4 harness=$PWD/.worktrees/.rehearse-release status=0
-local feed=$cache/feed-$3 path=() parents parent report update marker before kept
-local source=${10} metadata=${11} ended_provider=${12} harness_sha=${13} permission_reviewer=${14} digest
+local repository=$PWD sha=$2 version=$3 previous=$4 github=$5 source=$7 metadata=$8 harness_sha=$9 signed=${10}
+local cache=~/.cache/cagents-release-rehearsal
+local incoming=$cache/$6 new=$cache/cut-$3 old=$cache/$4 feed=$cache/feed-$3 failed=$cache/failed-$3
+local harness=$PWD/.worktrees/.rehearse-release install status=0 digest root
 local -x GIT_NO_REPLACE_OBJECTS=1
-# The nearest .git above a path, or nothing.
-git_above() {
-    local ancestor=$1
-    while [[ ! -e $ancestor/.git && ! -L $ancestor/.git && $ancestor != / ]]; do ancestor=$(dirname -- "$ancestor"); done
-    [[ ! -e $ancestor/.git && ! -L $ancestor/.git ]] || echo "$ancestor/.git"
-}
-if [[ $root == - ]]; then
-    root=
-    IFS=: read -ra parents <<<"$8"
-    for parent in "${parents[@]}"; do
-        [[ -n $(git_above "$parent") ]] || { root=$parent/release-$version; break; }
-    done
-    [[ -n $root ]] || { echo "release: each of ${parents[*]} has a .git above it; set CAGENTS_RELEASE_REHEARSAL_ROOT" >&2; exit 1; }
-fi
-report=$root/report.txt
 if [[ $source == draft ]]; then
     # What the updater fetches of the draft, as GitHub serves it: the
     # archive, its installer and checksums, the file list and pieces, and
     # every generation's metadata.
-    gh release download "v$version" -R "$github" -D "$cache/$9" --clobber \
+    gh release download "v$version" -R "$github" -D "$incoming" --clobber \
         -p "cagents-$version-x86_64-unknown-linux-gnu.tar.gz" -p SHA256SUMS -p install.sh \
         -p "cagents-$version-x86_64-unknown-linux-gnu.files.json" -p "cagents-$version-x86_64-unknown-linux-gnu.pieces" \
         -p 'release-metadata*.json' -p 'release-metadata*.json.sig'
@@ -1479,21 +1399,17 @@ flock -n 9 || { echo "release: another rehearsal is running on $HOSTNAME" >&2; e
 # Whatever passed before, only this rehearsal's outcome stands.
 rm -f -- "$cache/passed-$version.txt"
 rm -rf -- "$new"
-mv -- "$cache/$9" "$new"
+mv -- "$incoming" "$new"
 (cd "$new" && sha256sum --check --strict --ignore-missing --quiet SHA256SUMS)
-# The metadata the in-app update reads, whose digest a pass records; the
-# staged upgrade reads none.
-digest=
-if [[ $mode == in-app ]]; then
-    /usr/bin/python3 -I -c '
+# The metadata the update reads, whose digest a pass records.
+/usr/bin/python3 -I -c '
 import json, sys
 metadata = json.load(open(sys.argv[1]))
 sys.exit(metadata.get("version") != sys.argv[2] or metadata.get("source_commit") != sys.argv[3])' \
-        "$new/$metadata" "$version" "$sha" \
-        || { echo "release: $metadata is not $version's from $sha" >&2; exit 1; }
-    digest=$(sha256sum < "$new/$metadata")
-    digest=${digest%% *}
-fi
+    "$new/$metadata" "$version" "$sha" \
+    || { echo "release: $metadata is not $version's from $sha" >&2; exit 1; }
+digest=$(sha256sum < "$new/$metadata")
+digest=${digest%% *}
 if [[ ! -f $old/SHA256SUMS ]]; then
     rm -rf -- "$old.partial"
     mkdir -p -- "$old.partial"
@@ -1522,96 +1438,83 @@ if [[ $harness_sha != "$sha" ]]; then
 fi
 # Forced, in case Git still has a record of a harness that is gone.
 git -C "$repository" worktree add -q --force --detach "$harness" "$harness_sha"
-local rehearse=$harness/scripts/rehearse-update
-if [[ $mode == in-app ]]; then
-    rm -rf -- "$feed"
-    if [[ $source == draft ]]; then
-        # The feed serves the draft as published, every file under its
-        # published name.
-        mkdir -p -- "$feed/download" "$feed/latest/download"
-        cp -a -- "$new" "$feed/download/v$version"
-        cp -- "$new"/release-metadata*.json "$new"/release-metadata*.json.sig "$feed/latest/download/"
-    else
-        # The feed offers only the cut, whose signature the published build checks.
-        "$harness/scripts/release-metadata" feed --dir "$new" --feed "$feed" >/dev/null
-    fi
-    # A third window holding nothing reads the update's status as soon as it
-    # reopens, while the published build's worker is still verifying the cut.
-    # Then a reboot: the windows must still read the update as good.
-    path=(--feed "$feed" --empty-window --restart-after-update)
-fi
-# The bundled editor capability belongs to the release commit.
-if git -C "$repository" cat-file -e "$sha:crates/ceditor/build.rs" 2>/dev/null; then
-    path+=(--bundled-ceditor)
-fi
-if [[ $ended_provider == true ]]; then
-    path=(--ended-provider "${path[@]}")
-fi
-if [[ $permission_reviewer == true ]]; then
-    path=(--permission-reviewer "${path[@]}")
-fi
-if [[ -e $root ]]; then
-    echo "Replacing the earlier rehearsal in $root."
-    # Without its marker, init never finished, so nothing there runs.
-    "$rehearse" --root "$root" cleanup >/dev/null || [[ -e $root/.rehearse-update ]] || rm -rf -- "$root"
-    [[ ! -e $root ]] || { echo "release: cannot remove the earlier rehearsal in $root" >&2; exit 1; }
-fi
-before=$(git_above "$(dirname -- "$root")")
-[[ -z $before ]] || { echo "release: $before is above $root, and the product refuses a root inside a checkout; set CAGENTS_RELEASE_REHEARSAL_ROOT" >&2; exit 1; }
-# An interrupt stops the harness, which then stops what it started; the
-# lock stays held until it has.
-trap : TERM
-"$rehearse" --root "$root" run --old-dir "$old" --old-version "$previous" --old-installer "$old/install.sh" \
-    --new-dir "$new" --new-version "$version" --new-installer "$new/install.sh" --answer yes \
-    "${path[@]}" >/dev/null 9>&- || status=$?
-# A sandbox can leave a .git mountpoint above the root while the rehearsal
-# runs, which the product then refuses as a checkout: a failure that says
-# nothing about the cut.
-marker=$(git_above "$(dirname -- "$root")")
-[[ ! -f $report ]] || sed -n '/^Total duration:/p;/^Native desktop admission:/p;/^Duration excluding native desktop admission:/p;/^Outcome:/p;/^Regressions/,/^Steps/{/^Steps/d;/^Notes:$/{N;/\n$/d;};p;}' "$report" || :
-# The update worker's own record: the cut's on the staged path, the
-# published build's in the app. A failed or refused job is what reopened
-# windows report as "Update failed" or "Update not installed".
-update=$(/usr/bin/python3 -I -c '
-import json, sys
-try:
-    job = json.load(open(sys.argv[1]))
-    print(job.get("phase"), *(["refused"] if job.get("refusal") else []))
-except (OSError, ValueError):
-    print("absent")' "$root/home/.local/share/cagents-install/.update/status.json")
-echo "Update status: $update"
-if [[ $update != Complete ]]; then
-    echo "release: the update ended $update, not Complete" >&2
-fi
-if ((status == 0)) && grep -qx 'Outcome: PASS' "$report" && [[ $update == Complete ]]; then
-    # Publishing a draft requires a pass for its exact metadata and source release.
-    mkdir -- "$cache/$9"
-    {
-        [[ -z $digest ]] || printf 'Rehearsed metadata: sha256 %s\nRehearsed from: %s\n' "$digest" "$previous"
-        printf 'Rehearsed harness: %s\n' "$harness_sha"
-        cat -- "$report"
-    } > "$cache/$9/passed.txt"
-    mv -- "$cache/$9/passed.txt" "$cache/passed-$version.txt"
-    "$rehearse" --root "$root" cleanup >/dev/null \
-        || echo "release: the rehearsal passed, but $root could not be removed" >&2
-    git -C "$repository" worktree remove --force "$harness" || :
-    rm -rf -- "$feed" "$new"
-    echo "Its report is in $cache/passed-$version.txt on $HOSTNAME."
-elif [[ -n $marker ]]; then
-    echo "release: $marker appeared above $root during the rehearsal, so its result says nothing" \
-        "about $version; rehearse again (its report is in $root on $HOSTNAME)" >&2
-    exit 1
-elif [[ $root == /dev/shm/* ]]; then
-    # Memory: keep the report and screenshots, and free the rest.
-    kept=$cache/failed-$version
-    rm -rf -- "$kept" && mkdir -p -- "$kept"
-    cp -a -- "$report" "$kept/" 2>/dev/null || :
-    [[ ! -d $root/shots ]] || cp -a -- "$root/shots" "$kept/"
-    "$rehearse" --root "$root" cleanup >/dev/null || :
-    echo "release: its report and screenshots are in $kept on $HOSTNAME" >&2
-    exit 1
+install=$old
+rm -rf -- "$feed"
+if [[ $source == draft ]]; then
+    # The feed serves the draft as published, every file under its
+    # published name.
+    mkdir -p -- "$feed/download" "$feed/latest/download"
+    cp -a -- "$new" "$feed/download/v$version"
+    cp -- "$new"/release-metadata*.json "$new"/release-metadata*.json.sig "$feed/latest/download/"
 else
-    echo "release: its report, records and screenshots are in $root on $HOSTNAME" >&2
+    # The published build takes only what a release key signed. Unsigned, the
+    # cut is signed with a key of this host's own, for a copy that trusts it.
+    if [[ $signed == false ]]; then
+        install=$cache/trusting-$previous
+        "$harness/scripts/rehearsal-key" trust --key "$cache/key/rehearsal" --release "$old" --output "$install"
+        "$harness/scripts/rehearsal-key" sign --key "$cache/key/rehearsal" --dir "$new"
+    fi
+    "$harness/scripts/release-metadata" feed --dir "$new" --feed "$feed" >/dev/null
+fi
+if ! grep -qF -- '"--restart"' "$harness/scripts/prove-update"; then
+    echo "release: the harness of $harness_sha is older than the checks a rehearsal needs. Once $version has a draft, use one of a newer commit of main: scripts/release rehearse $version --from-draft --harness SHA" >&2
+    exit 1
+fi
+# What the last failure left. Its private user is named by its report, or by the
+# output of a run that was killed before it wrote one.
+kept_root() {
+    /usr/bin/python3 -I -c '
+import json, re, sys
+try:
+    root = json.load(open(sys.argv[1] + "/report.json"))["root"]
+except (OSError, ValueError, KeyError):
+    try:
+        root = re.search(r"\broot=(\S+)", open(sys.argv[1] + "/output.txt", errors="replace").read())[1]
+    except (OSError, TypeError):
+        root = ""
+print(root if re.fullmatch("/var/tmp/ti[a-z0-9_]{8}", root) else "")' "$1"
+}
+root=$(kept_root "$failed")
+# One that was killed left its service running too, which this ends.
+if [[ -n $root && -e $root/.rehearse-update ]]; then
+    "$harness/scripts/rehearse-update" --root "$root" cleanup >/dev/null \
+        || { echo "release: cannot clear up after the last rehearsal, whose private user is in $root on $HOSTNAME" >&2; exit 1; }
+fi
+[[ -z $root ]] || rm -rf -- "$root"
+rm -rf -- "$failed"
+mkdir -- "$failed"
+# An interrupt stops the proof, which then stops what it started; the lock
+# stays held until it has.
+trap : TERM
+"$harness/scripts/prove-update" --install "$install" --feed "$feed" --windows --restart --providers codex \
+    --keep --report "$failed/report.json" >"$failed/output.txt" 2>&1 9>&- || status=$?
+tail -n 20 -- "$failed/output.txt"
+# It passes by saying so: that it got to the end, lost nothing and downloaded what people download.
+if ((status == 0)) && /usr/bin/python3 -I -c '
+import json, sys
+report = json.load(open(sys.argv[1]))
+sys.exit(not (report["failures"] == [] and report["route"] == sys.argv[2:]
+              and report["draft_left"] is True and report["restarted_ms"] is not None
+              # A release up to 0.2.19 has an installer fetch the next one from a file.
+              and (report["github_bytes"] or report["legs"][0]["way"] == "install")))' \
+        "$failed/report.json" "$previous" "$version"; then
+    root=$(kept_root "$failed")
+    [[ -z $root ]] || rm -rf -- "$root"
+    # Publishing a draft requires a pass for its exact metadata and source release.
+    {
+        printf 'Rehearsed metadata: sha256 %s\nRehearsed from: %s\nRehearsed harness: %s\n' "$digest" "$previous" "$harness_sha"
+        cat -- "$failed/report.json"
+    } > "$failed/passed.txt"
+    mv -- "$failed/passed.txt" "$cache/passed-$version.txt"
+    git -C "$repository" worktree remove --force "$harness" || :
+    rm -rf -- "$feed" "$new" "$failed"
+    echo "Its report is in $cache/passed-$version.txt on $HOSTNAME."
+else
+    /usr/bin/python3 -I -c '
+import json, sys
+for failure in json.load(open(sys.argv[1]))["failures"]:
+    print("  {kind}: {detail}".format(**failure)[:400])' "$failed/report.json" 2>/dev/null || :
+    echo "release: its report and output are in $failed on $HOSTNAME; the report names the private user's files" >&2
     exit 1
 fi
 }

@@ -566,6 +566,8 @@ JOBS = (
                        "tests/fixtures/fixture-acp.sh", "tests/fixtures/fixture-omp.sh",
                        "tests/fixtures/omp-child-errors.py"),
               reads=("src/chat.rs",)),
+        Suite("rehearsal key", "tests/rehearsal_key.py",
+              sources=("scripts/rehearsal-key", "scripts/script_loader.py", "src/update/release-keys.pub")),
         Suite("update proof computers", "tests/computers_ssh.py", sources=("tests/fixtures/computers-ssh.py",)),
         Suite("update proof network", "tests/prove_network.py",
               sources=("scripts/prove-network", "scripts/script_loader.py", "tests/fixtures/computers-ssh.py")),

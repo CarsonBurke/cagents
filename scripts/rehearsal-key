@@ -1,0 +1,168 @@
+#!/usr/bin/python3
+"""Rehearse an update to a bundle nobody has signed, with the updater people have.
+
+A published release takes only what a release key signed, and a bundle is signed
+when it is published: too late to learn that the update to it fails. So a key of
+the build host's own signs the bundle's metadata, and a private copy of the
+published release trusts that key in place of the release key. Nothing else in
+the copy differs, and nothing at all in the bundle. Neither the copy nor the key
+may leave the host: no installed cagents trusts either.
+
+  trust --key KEY --release DIR --output DIR
+        copy the release in DIR (archive, SHA256SUMS, install.sh) as one that
+        trusts KEY. A copy made before for the same key and release is kept
+  sign --key KEY --dir BUNDLE
+        sign BUNDLE/release-metadata.json
+
+KEY is made when it is missing.
+"""
+
+import argparse
+import fcntl
+import hashlib
+import io
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+# The programs that check a release's signature.
+PROGRAMS = ("cagents", "cagents-ui", "cagentsd")
+# Up to this version the service left that to the others and didn't hold the key.
+SERVICE_WITHOUT_KEY = (0, 2, 19)
+RELEASE_KEYS = Path(__file__).resolve().parents[1] / "src/update/release-keys.pub"
+KEY_LINE = re.compile(rb"ssh-ed25519 [A-Za-z0-9+/]{68}")
+ARCHIVE = re.compile(r"cagents-([0-9.]+)-x86_64-unknown-linux-gnu\.tar\.gz")
+
+
+class Refused(Exception):
+    pass
+
+
+def digest(path):
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def public_key(key):
+    """KEY's public line without its comment, making the pair first if there is none."""
+    key.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(key.with_name(f"{key.name}.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not key.exists():
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "update rehearsals", "-f", key],
+                           stdin=subprocess.DEVNULL, check=True)
+    line = b" ".join(key.with_name(f"{key.name}.pub").read_bytes().split()[:2])
+    if not KEY_LINE.fullmatch(line):
+        raise Refused(f"{key} is no ed25519 key")
+    return line
+
+
+def release_key(path=RELEASE_KEYS):
+    """The one plain key that signs releases. The security key beside it stays trusted."""
+    keys = [line for line in path.read_bytes().splitlines() if line.startswith(b"ssh-ed25519 ")]
+    if len(keys) != 1 or not (found := KEY_LINE.match(keys[0])):
+        raise Refused(f"{path} doesn't name exactly one ssh-ed25519 key")
+    return found[0]
+
+
+def copy_archive(source, output, old, new):
+    """Copy an archive with `old` replaced by `new`, which is as long, once in each program that holds it."""
+    seen = []
+    version = tuple(map(int, ARCHIVE.fullmatch(source.name)[1].split(".")))
+    with open(output, "wb") as raw:
+        packer = subprocess.Popen(["pigz", "-1", "-n"], stdin=subprocess.PIPE, stdout=raw)
+        try:
+            with tarfile.open(source, "r|gz") as archive, \
+                    tarfile.open(fileobj=packer.stdin, mode="w|", format=tarfile.GNU_FORMAT) as copy:
+                for member in archive:
+                    data = archive.extractfile(member) if member.isreg() else None
+                    parts = member.name.split("/")
+                    if data and len(parts) == 3 and parts[1] == "bin" and parts[2] in PROGRAMS:
+                        content = data.read()
+                        held = 0 if parts[2] == "cagentsd" and version <= SERVICE_WITHOUT_KEY else 1
+                        if content.count(old) != held:
+                            raise Refused(f"{member.name} holds the release key {content.count(old)} times, not {held}")
+                        data = io.BytesIO(content.replace(old, new))
+                        seen.append(parts[2])
+                    copy.addfile(member, data)
+        finally:
+            packer.stdin.close()
+            status = packer.wait()
+    if status:
+        raise Refused(f"pigz ended with status {status}")
+    if sorted(seen) != sorted(PROGRAMS):
+        raise Refused(f"{source.name} holds {sorted(seen)} of {sorted(PROGRAMS)}")
+
+
+def trust(key, release, output, keys=RELEASE_KEYS):
+    archives = [path for path in release.iterdir() if ARCHIVE.fullmatch(path.name)]
+    if len(archives) != 1:
+        raise Refused(f"{release} doesn't hold exactly one Linux archive")
+    archive = archives[0]
+    new, old = public_key(key), release_key(keys)
+    sums = dict(reversed(line.split(maxsplit=1)) for line in (release / "SHA256SUMS").read_text().splitlines())
+    for path in (archive, release / "install.sh"):
+        if sums.get(path.name) != digest(path):
+            raise Refused(f"{path} isn't what SHA256SUMS says")
+    made_of = f"{sums[archive.name]} {sums['install.sh']} {new.decode()}\n"
+    made = output / "made-of"
+    if made.is_file() and made.read_text() == made_of:
+        subprocess.run(["sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS"], cwd=output, check=True)
+        return
+    output.parent.mkdir(parents=True, exist_ok=True)
+    partial = Path(tempfile.mkdtemp(prefix=f".{output.name}-", dir=output.parent))
+    try:
+        copy_archive(archive, partial / archive.name, old, new)
+        shutil.copy2(release / "install.sh", partial)
+        (partial / "SHA256SUMS").write_text("".join(f"{digest(partial / name)}  {name}\n"
+                                                    for name in (archive.name, "install.sh")))
+        (partial / "made-of").write_text(made_of)
+        if output.exists():
+            if not made.is_file():
+                raise Refused(f"{output} isn't a copy this made")
+            shutil.rmtree(output)
+        partial.rename(output)
+    finally:
+        shutil.rmtree(partial, ignore_errors=True)
+
+
+def sign(key, bundle):
+    public_key(key)
+    metadata = bundle / "release-metadata.json"
+    signature = bundle / "release-metadata.json.sig"
+    if signature.exists():
+        raise Refused(f"{metadata} is signed already")
+    subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-n", "cagents-release", "-f", key, metadata],
+                   stdin=subprocess.DEVNULL, check=True)
+    if not signature.is_file():
+        raise Refused(f"ssh-keygen left no {signature}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="rehearsal-key", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, places in (("trust", ("release", "output")), ("sign", ("dir",))):
+        command = commands.add_parser(name)
+        for place in ("key", *places):
+            command.add_argument(f"--{place}", type=Path, required=True)
+    options = parser.parse_args(argv)
+    os.umask(0o077)
+    try:
+        if options.command == "trust":
+            trust(options.key.absolute(), options.release, options.output)
+        else:
+            sign(options.key.absolute(), options.dir)
+    except (Refused, OSError, subprocess.CalledProcessError, tarfile.TarError) as error:
+        print(f"rehearsal-key: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

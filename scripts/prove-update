@@ -781,6 +781,8 @@ def same_title(one, other):
     """Whether two titles name the same: each version shortens long ones its own way."""
     one, other = (title.removesuffix(" — cagents") for title in (one, other))
     short, long = sorted((one, other), key=len)
+    if long == f"{short}…":  # cut at the same place, by a version that doesn't say so
+        return True
     return one == other or short.endswith("…") and len(short) > 1 and long.startswith(short[:-1])
 
 
@@ -1787,6 +1789,8 @@ class InstalledProof(Proof):
         self.feeds = [Path(options.feed).resolve(), *(Path(feed).resolve() for feed in extra_feeds)]
         feed_versions = [new, *(feed_version(feed) for feed in self.feeds[1:])]
         root = torture.make_private_root("i" if torture.is_darwin() else "ti")
+        # Said before anything is in it, so that whoever finds this run killed can clear up after it.
+        print(f"prove-update: root={root}", file=sys.stderr, flush=True)
         self.prefix = platform_install_prefix(root)
         self.tree = self.prefix / "versions"
         self.command = Path(root) / "home/.local/bin/cagents"
