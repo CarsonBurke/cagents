@@ -20,6 +20,8 @@ releases it names. Whatever isn't known to have passed did not.
         have the build host rehearse this commit next, in the bundle with this
         archive if it qualified more than once. Fails, and says why, when waiting
         for a verdict would be in vain. Asking again changes nothing
+  ready whether waiting for a verdict on this commit can help: there is a pass
+        already, or the build host's timer runs
   run   rehearse one commit, if there is one to rehearse (build host)
 """
 
@@ -173,22 +175,38 @@ def require(sha, bundle):
     return status
 
 
-def ask(sha, bundle=None):
-    """Runs from anywhere: over SSH, or here on the build host."""
-    there = f"""set -eu
+def on_host(script):
+    """Runs a script on the build host: over SSH, or here if this is it."""
+    here = os.uname().nodename == HOST
+    done = subprocess.run(["bash", "-s"] if here else ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", HOST,
+                                                       "bash -s"], input=script, text=True, stderr=subprocess.PIPE)
+    if done.returncode:
+        raise Broken(f"{HOST} can't be asked: {done.stderr.strip()[-400:]}")
+
+
+TIMER_RUNS = f"""set -eu
 systemctl --user is-active --quiet {UNIT} || {{ echo "{UNIT} isn't running on $(uname -n)" >&2; exit 1; }}
-mkdir -p ~/.local/state/cagents-release-rehearsal/asked
+"""
+
+
+def ready(sha):
+    data = query(f"{STANDING % sha} {RELEASES}")
+    state, says, since = standing(data)
+    covers = COVERS.search(says)
+    if not covers or judge(state, says, since, covers[3], *released(data))[0] != PASSED:
+        on_host(TIMER_RUNS)
+    return 0
+
+
+def ask(sha, bundle=None):
+    there = f"""{TIMER_RUNS}mkdir -p ~/.local/state/cagents-release-rehearsal/asked
 rm -f ~/.local/state/cagents-release-rehearsal/tries/{sha}
 printf %s '{bundle or ""}' > ~/.local/state/cagents-release-rehearsal/asked/{sha}
 systemctl --user start --no-block {UNIT.replace('.timer', '.service')}
 """
     if not prepared(sha, qualifications(), bundle):
         raise Broken(f"GitHub keeps no qualified Linux bundle of {sha}{f' with {bundle}' if bundle else ''}; qualify it again")
-    here = os.uname().nodename == HOST
-    done = subprocess.run(["bash", "-s"] if here else ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", HOST,
-                                                       "bash -s"], input=there, text=True, stderr=subprocess.PIPE)
-    if done.returncode:
-        raise Broken(f"{HOST} can't be asked: {done.stderr.strip()[-400:]}")
+    on_host(there)
     print(f"release-rehearsal: {HOST} rehearses {sha} next")
     return 0
 
@@ -556,7 +574,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="release-rehearsal", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("require", "ask", "run"):
+    for name in ("require", "ask", "ready", "run"):
         command = commands.add_parser(name)
         if name != "run":
             command.add_argument("sha")
@@ -572,6 +590,8 @@ def main(argv=None):
             raise Broken("name the bundle by the SHA-256 of its Linux archive")
         if options.command == "require":
             return require(options.sha, options.bundle)
+        if options.command == "ready":
+            return ready(options.sha)
         return ask(options.sha, options.bundle) if options.command == "ask" else run()
     except (Broken, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
         print(f"release-rehearsal: {error}", file=sys.stderr)

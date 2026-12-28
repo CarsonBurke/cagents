@@ -383,6 +383,13 @@ require_unreleased() {
     [[ -z $pushed ]] || fail "$TAG was released meanwhile, from $pushed; to go on with that: scripts/release ship"
 }
 
+# Refuses before a person agrees and GitHub builds for an hour if the update to
+# SHA could not be rehearsed then.
+require_rehearsals() {
+    [[ -e $REHEARSAL ]] || return 0
+    "$REHEARSAL" ready "$1" || fail "the update to $1 cannot be rehearsed, and $TAG is not released without that; once it can, run $AGAIN again"
+}
+
 # Waits until the update to SHA was rehearsed, which it asks for if nobody has.
 await_rehearsal() {
     local sha=$1 archive digest
@@ -1039,6 +1046,7 @@ ship() {
         print_shipped_notes "$sha"
         name_displaced "$sha"
         [[ $DRY_RUN == false ]] || return 0
+        require_rehearsals "$sha"
         confirm_shipped
         # Without the commit, ship would choose anew.
         AGAIN="scripts/release ship --commit $sha"
@@ -1066,6 +1074,8 @@ ship() {
         repository_git fetch --quiet --no-tags origin '+refs/tags/v*:refs/tags/v*' || fail 'cannot fetch the release tags from origin'
     fi
     if [[ $state == none || $state == draft ]]; then
+        # Just confirmed, it was looked at above.
+        [[ -n ${SHIP_SHA:-} ]] || require_rehearsals "$sha"
         prepare_canaries
         ship_draft "$sha"
         state=prerelease

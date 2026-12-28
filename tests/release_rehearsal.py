@@ -85,6 +85,19 @@ class Verdict(unittest.TestCase):
         self.assertEqual(rehearsal.sources("0.2.23", "0.2.22", RELEASES), ["0.2.22"])
         self.assertEqual(rehearsal.sources("0.2.10", "0.2.8", ["0.2.9", "0.2.10", "0.2.11"]), ["0.2.8", "0.2.9"])
 
+    def test_a_verdict_can_be_had_if_one_passed_or_the_timer_runs(self):
+        def ready(*arguments, timer, **options):
+            ran = subprocess.CompletedProcess([], 0 if timer else 1, stderr="the timer isn't running")
+            with patch.object(rehearsal, "query", return_value=answer(*arguments, **options)), \
+                    patch.object(rehearsal.subprocess, "run", return_value=ran) as host, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                return rehearsal.main(["ready", SHA]), host.call_count
+        self.assertEqual(ready("SUCCESS", COVERS, timer=False), (0, 0))
+        self.assertEqual(ready(timer=True), (0, 1))
+        for verdict, options in (((), {}), (("PENDING",), {}), (("FAILURE", COVERS), {}),
+                                 (("SUCCESS", COVERS), {"releases": RELEASES[1:]})):
+            self.assertEqual(ready(*verdict, timer=False, **options), (2, 1))
+
 
 def run_of(number, title=f"Qualify {SHA}", status="completed", **changes):
     return {"id": number, "path": ".github/workflows/release.yml", "event": "workflow_dispatch", "head_branch": "main",

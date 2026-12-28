@@ -973,6 +973,7 @@ else:
 ```sh
 scripts/release-rehearsal require SHA --bundle SHA256  # exits 0 only for a pass that covers these
 scripts/release-rehearsal ask SHA [--bundle SHA256]    # rehearse this one next
+scripts/release-rehearsal ready SHA                    # exits 0 if it has a pass, or the timer runs
 ```
 
 `require` exits 1 when the update failed, and 3 when there is no verdict that counts (none
@@ -982,7 +983,8 @@ ago and never ended. A run that broke off by itself says nothing about the updat
 tried again, three times in all; `ask` allows three more. An update that only took longer than allowed is done
 once more, as others use the host too, and passes only if that one met every limit; the
 first one's report ends in `-slow.json`. A commit that qualified again has another bundle.
-`ask` with the digest of its archive has that one rehearsed, as `ship` does. Reports and output are in
+`ask` with the digest of its archive has that one rehearsed, as `ship` does. `ship` first
+checks with `ready`, before it asks for confirmation or waits for builds. Reports and output are in
 `~/.local/state/cagents-release-rehearsal/reports/SHA/` on fw16.
 
 One rehearsal runs at a time, for two hours at most, and it takes one native slot. It
@@ -1013,6 +1015,7 @@ WorkingDirectory=/absolute/path/to/cagents/.worktrees/release-rehearsal
 ExecStartPre=/usr/bin/git fetch -q --no-tags origin main
 ExecStartPre=/usr/bin/git checkout -q --force --detach FETCH_HEAD
 ExecStart=/absolute/path/to/cagents/.worktrees/release-rehearsal/scripts/release-rehearsal run
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 TimeoutStartSec=infinity
 TimeoutStopSec=5min
 KillMode=mixed
@@ -1031,6 +1034,9 @@ OnUnitInactiveSec=5min
 [Install]
 WantedBy=timers.target
 ```
+
+`PATH` has to name the folder of `niri-harness`, `niri` and `wtype`, which on fw16 is
+`~/.local/bin`: a user manager that started without a login has only the system's folders.
 
 Then run `systemctl --user daemon-reload` and
 `systemctl --user enable --now cagents-release-rehearsal.timer`. `gh` there must be
