@@ -37,7 +37,10 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
   ship [--yes] [--commit SHA] [--dry-run] [--canaries FILE]
                    Release main as a nightly. Takes the newest commit whose
                    tests passed and whose files for Linux and Apple Silicon
-                   are complete, or SHA, and shows how far it is behind main;
+                   are complete, or SHA, and shows how far it is behind main.
+                   If SHA is not that far, or no commit is, it waits for the
+                   tests and files of SHA, or of the one likely ready first,
+                   and has GitHub build what nothing builds yet. Then it
                    tags it, for GitHub Actions to sign those files; publishes
                    them as a nightly; has a fresh Linux and a fresh Mac
                    machine update to it from GitHub; offers it to those who
