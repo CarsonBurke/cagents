@@ -6652,14 +6652,43 @@ pub(in crate::host) fn mode_chosen(
 /// since a turn can change it, as an approved plan does. Not while it is to
 /// have another.
 fn keep_agent_mode(host: &SharedHost, chat: TerminalId, handle: &runtime::Handle) {
-    let saved = agent_mode_to_keep(host, chat, handle).and_then(|changed| match changed {
-        Some((agent, mode)) => with_registry(host, |registry| {
-            registry.choose_agent_mode(agent, Some(&mode))
-        }),
-        None => Ok(()),
-    });
+    let saved = save_agent_mode(host, chat, || agent_mode_to_keep(host, chat, handle));
     if let Err(error) = saved {
         tracing::warn!(%chat, %error, "cannot save the permission mode of an agent");
+    }
+}
+
+/// Saves the permission mode that `read` finds the agent of `chat` in. The
+/// person can choose another between the two, which is then read again rather
+/// than replaced by the one before it. `read` finds none while someone holds the
+/// mode.
+fn save_agent_mode(
+    host: &SharedHost,
+    chat: TerminalId,
+    read: impl Fn() -> Result<Option<(AgentId, String)>, String>,
+) -> Result<(), String> {
+    let modes = host.services().owed_modes();
+    loop {
+        let releases = modes.releases();
+        let Some((agent, mode)) = read()? else {
+            return Ok(());
+        };
+        let name = name_of(host, chat);
+        #[cfg(test)]
+        if let Some(meanwhile) = tests::BEFORE_AGENT_MODE_IS_SAVED.take() {
+            meanwhile();
+        }
+        // Whoever chooses one holds it before they save it.
+        let saved = with_registry(host, |registry| {
+            if name.is_some_and(|name| modes.may_have_been_held(&name, releases)) {
+                return Ok(false);
+            }
+            registry.choose_agent_mode(agent, Some(&mode))?;
+            Ok(true)
+        })?;
+        if saved {
+            return Ok(());
+        }
     }
 }
 
@@ -6856,24 +6885,23 @@ fn keep_modes(host: &SharedHost) {
         if place(host, chat).is_some_and(|place| !changes_modes(place.provider)) {
             continue;
         }
-        // One that is still to get the mode it should have shows another. One
-        // that has what only its record names stays kept as that.
-        let owed = owed_mode(host, chat, &handle).is_some()
-            || place(host, chat).is_some_and(|place| {
-                let modes = host.services().owed_modes();
-                modes.get(&place.name).is_some()
-                    || modes.let_go(&place.name).is_some()
-                    || modes.is_recorded(&place.name)
-            });
-        let Some(mode) = handle
-            .permission_mode_ahead()
-            .filter(|mode| !owed && kept.as_ref() != Some(mode))
-        else {
-            continue;
-        };
-        if let Err(error) = with_registry(host, |registry| {
-            registry.choose_agent_mode(agent, Some(&mode))
-        }) {
+        let saved = save_agent_mode(host, chat, || {
+            // One that is still to get the mode it should have shows another.
+            // One that has what only its record names stays kept as that.
+            let owed = owed_mode(host, chat, &handle).is_some()
+                || place(host, chat).is_some_and(|place| {
+                    let modes = host.services().owed_modes();
+                    modes.get(&place.name).is_some()
+                        || modes.let_go(&place.name).is_some()
+                        || modes.is_recorded(&place.name)
+                        || modes.is_held(&place.name)
+                });
+            let mode = handle
+                .permission_mode_ahead()
+                .filter(|mode| !owed && kept.as_ref() != Some(mode));
+            Ok(mode.map(|mode| (agent, mode)))
+        });
+        if let Err(error) = saved {
             tracing::warn!(%chat, %error, "cannot save the permission mode of an agent at work");
         }
     }
