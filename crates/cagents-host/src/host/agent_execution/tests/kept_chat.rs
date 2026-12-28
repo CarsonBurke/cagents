@@ -159,7 +159,7 @@ impl Kept {
 
     /// The daemon restarts, and the next run goes on in the chat, whose pane
     /// shows it.
-    fn is_shown_after_a_restart(mut self, open: bool) {
+    fn stays_shown_after_a_restart(mut self, open: bool) {
         let conversation = self.conversation();
         let before = self.session();
         self.restarts();
@@ -391,7 +391,7 @@ fn a_chat_open_through_a_restart_shows_the_next_run() {
     if isolated_retained() {
         return;
     }
-    Kept::new().is_shown_after_a_restart(true);
+    Kept::new().stays_shown_after_a_restart(true);
 }
 
 /// So it does where no window was open to read it.
@@ -404,7 +404,7 @@ fn a_chat_closed_through_a_restart_shows_the_next_run() {
     if isolated_retained() {
         return;
     }
-    Kept::new().is_shown_after_a_restart(false);
+    Kept::new().stays_shown_after_a_restart(false);
 }
 
 /// As well once a person wrote in it.
@@ -424,7 +424,7 @@ fn a_chat_a_person_wrote_in_shows_the_next_run_after_a_restart() {
         "the person's prompt was not sent",
     );
     kept.rests();
-    kept.is_shown_after_a_restart(true);
+    kept.stays_shown_after_a_restart(true);
 }
 
 /// The next run waits for the person's turn, then goes on in the conversation
