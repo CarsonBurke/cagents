@@ -761,21 +761,20 @@ impl Client {
         if self.protocol() < EXITED_QUEUE_PROTOCOL {
             return Ok(None);
         }
-        let can_read_attestation = self.protocol() >= RETIRED_QUEUE_ATTESTATION_PROTOCOL
-            && session.native_continuity.is_supported_retained_actor();
         // The update saves only bounded plain text. Avoid fetching the
         // rest of a large receipt with long messages or attachments.
-        let consumable = self
-            .verified()?
-            .read_exited_chat_queue_bounded(session.clone(), Some(EXITED_QUEUE_PAGE_BYTES))
-            .map_err(|error| invalid(error.to_string()))?;
-        if consumable.is_none() && can_read_attestation {
-            return self
-                .verified()?
-                .read_retired_queue_attestation_bounded(session, EXITED_QUEUE_PAGE_BYTES)
-                .map_err(|error| invalid(error.to_string()));
+        let retired = self.protocol() >= RETIRED_QUEUE_ATTESTATION_PROTOCOL
+            && session.native_continuity.is_supported_retained_actor();
+        let client = self.verified()?;
+        // A helper never leaves a receipt of its own. One kept for its
+        // conversation holds what another actor of it left, perhaps under
+        // another account, and says nothing of what this one held.
+        if retired {
+            client.read_retired_queue_attestation_bounded(session, EXITED_QUEUE_PAGE_BYTES)
+        } else {
+            client.read_exited_chat_queue_bounded(session, Some(EXITED_QUEUE_PAGE_BYTES))
         }
-        Ok(consumable)
+        .map_err(|error| invalid(error.to_string()))
     }
 
     pub(crate) fn commit_exited_chat_queue(
@@ -2253,6 +2252,8 @@ mod prepare_receipt_tests {
         }
     }
 
+    /// Not a receipt of its conversation, which another actor of it can have
+    /// left with other messages.
     #[test]
     fn update_reads_the_exact_retired_queue_attestation() {
         let session = retired_queue_session();
@@ -2268,13 +2269,7 @@ mod prepare_receipt_tests {
             offset: 0,
             bytes,
         };
-        let mut source = leased_source(
-            vec![
-                queue_reply(&session, None),
-                queue_reply(&session, Some(page)),
-            ],
-            None,
-        );
+        let mut source = leased_source(vec![queue_reply(&session, Some(page))], None);
         assert_eq!(
             source
                 .client
@@ -2284,10 +2279,8 @@ mod prepare_receipt_tests {
         );
         assert!(matches!(
             source.finish().as_slice(),
-            [
-                ClientRequest::ChatReadExitedQueue { source: consumable, execution: None },
-                ClientRequest::ChatReadRetiredQueueAttestation { source: retired },
-            ] if consumable == &session && retired == &session
+            [ClientRequest::ChatReadRetiredQueueAttestation { source: retired }]
+                if retired == &session
         ));
     }
 
@@ -2412,6 +2405,13 @@ mod prepare_receipt_tests {
                 };
                 write_lease(lease, &taken);
             })),
+        );
+        assert_eq!(
+            source
+                .client
+                .read_exited_chat_queue(session.clone())
+                .unwrap(),
+            None
         );
         let error = source.client.read_exited_chat_queue(session).unwrap_err();
         assert!(error.to_string().contains("ownership changed"), "{error}");

@@ -5,6 +5,17 @@ use super::*;
 pub(super) const REVISION_FOLLOWS: &str =
     "What to change is in the message sent with this answer, along with its attachments.";
 
+/// How a `PromptMode::Queue` or courier prompt is routed through `submit_prompt_inner`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptRoute {
+    /// Ordinary prompt: `Send` and `Steer` write to stdin; `Queue` buffers locally.
+    Standard,
+    /// Courier steer: written to stdin without joining the reader's visible queue.
+    Courier,
+    /// Buffered `Queue` flushed to stdin (`"priority": "later"`) for `SendQueuedNow`.
+    WireQueue,
+}
+
 impl Claude {
     pub(super) fn tool(&mut self, parent: Option<&str>, item: &Item) {
         let key = ScopedId::new(parent, &item.id);
@@ -263,6 +274,7 @@ impl Claude {
             .values()
             .map(|submission| submission.deferred_bytes)
             .chain(self.held.iter().map(|held| held.bytes))
+            .chain(self.staged_queue.iter().map(|(_, held)| held.bytes))
             .sum()
     }
 
@@ -288,7 +300,29 @@ impl Claude {
         }
     }
 
-    /// Writes a prompt; `courier` marks one the courier steered in, and `id`
+    /// Lets go of a lost message the reader sends again as `input`, which
+    /// stands for it: the chat's end must not give both back.
+    fn forget_resent(&mut self, input: &QueuedInput) {
+        if self.shown_missing.is_empty() {
+            return;
+        }
+        let sent = input.recovery();
+        self.shown_missing.retain(|lost| {
+            let Some(submission) = self.submissions.get_mut(lost) else {
+                return false;
+            };
+            let lost = submission.input.recovery();
+            let again = lost.text == sent.text && lost.attachments == sent.attachments;
+            if again {
+                submission.deferred_bytes = 0;
+            }
+            !again
+        });
+    }
+
+    /// Writes a prompt, or buffers `PromptMode::Queue` locally so a sign-in
+    /// failure, usage limit, or Stop never races Claude Code popping its own
+    /// `"later"` queue; `courier` marks one the courier steered in, and `id`
     /// is the ID to give it in place of a new random one.
     pub(super) fn submit_prompt(
         &mut self,
@@ -298,6 +332,41 @@ impl Claude {
         courier: bool,
         id: Option<uuid::Uuid>,
     ) -> Result<Step, String> {
+        let route = if courier {
+            PromptRoute::Courier
+        } else {
+            PromptRoute::Standard
+        };
+        self.submit_prompt_inner(text, attachments, mode, id, route)
+    }
+
+    /// Writes a buffered `PromptMode::Queue` message to Claude Code's stdin
+    /// (`"priority": "later"`) so `interrupt { send_now: true }` can deliver
+    /// it during a running turn.
+    pub(super) fn write_queued_to_wire(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        id: Option<uuid::Uuid>,
+    ) -> Result<Step, String> {
+        self.submit_prompt_inner(
+            text,
+            attachments,
+            PromptMode::Queue,
+            id,
+            PromptRoute::WireQueue,
+        )
+    }
+
+    fn submit_prompt_inner(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        mode: PromptMode,
+        id: Option<uuid::Uuid>,
+        route: PromptRoute,
+    ) -> Result<Step, String> {
+        let courier = route == PromptRoute::Courier;
         if !self.ready {
             return Err("Claude is still initializing".into());
         }
@@ -441,6 +510,48 @@ impl Claude {
         }
         self.suggestion_turn = None;
         step.events.push(Event::PromptSuggestionCleared);
+        if mode == PromptMode::Queue && route != PromptRoute::WireQueue {
+            let held_before = self.holds_for_reader();
+            let input = QueuedInput::new(id, text, attachments, chat::QueueDelivery::NextTurn);
+            self.forget_resent(&input);
+            if self.held.is_empty() {
+                self.held_state = if self.held_state == BufferedState::ForReader
+                    || self
+                        .submissions
+                        .values()
+                        .any(|submission| submission.hold == Some(Hold::ForReader))
+                {
+                    BufferedState::ForReader
+                } else if self.held_state == BufferedState::ForUsageLimit
+                    || self
+                        .submissions
+                        .values()
+                        .any(|submission| submission.hold == Some(Hold::ForUsageLimit))
+                {
+                    BufferedState::ForUsageLimit
+                } else if self.turn_sign_in_failed
+                    || self
+                        .submissions
+                        .values()
+                        .any(|submission| submission.hold == Some(Hold::ForSignIn))
+                {
+                    BufferedState::ForSignIn
+                } else if self.restart_takes_queue() {
+                    BufferedState::ForRestart
+                } else {
+                    BufferedState::NextTurn
+                };
+            }
+            self.held.push(Held {
+                input,
+                bytes: deferred_bytes,
+                seen_by_provider: false,
+            });
+            self.publish_hold_change(held_before, &mut step);
+            step.events.push(self.queue_listing());
+            step.prompt_queued = true;
+            return Ok(step);
+        }
         self.message(&frame, &mut step)?;
         if self.async_input {
             let delivery = if mode == PromptMode::Steer {
@@ -449,21 +560,8 @@ impl Claude {
                 chat::QueueDelivery::NextTurn
             };
             let input = QueuedInput::new(id.clone(), text, attachments, delivery);
-            if !courier && !self.shown_missing.is_empty() {
-                // The reader sends a lost message again: this one stands for
-                // it, and the chat's end must not give it back too.
-                let sent = input.recovery();
-                self.shown_missing.retain(|lost| {
-                    let Some(submission) = self.submissions.get_mut(lost) else {
-                        return false;
-                    };
-                    let lost = submission.input.recovery();
-                    let again = lost.text == sent.text && lost.attachments == sent.attachments;
-                    if again {
-                        submission.deferred_bytes = 0;
-                    }
-                    !again
-                });
+            if !courier {
+                self.forget_resent(&input);
             }
             let deferred = if mode != PromptMode::Send {
                 let mut items = Vec::new();
@@ -528,6 +626,9 @@ impl Claude {
             self.turn_carriers.observe(&id);
             self.turn_prompt = Some(id.clone());
             self.turn_prompt_received = false;
+            self.turn_prompt_queued = false;
+            self.turn_sign_in_failed = false;
+            self.autonomous_turn = false;
             self.turn_start.submit(id);
             self.status(true, WORKING, &mut step);
         }
