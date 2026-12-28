@@ -1090,8 +1090,9 @@ class Drafts(unittest.TestCase):
                 {"ref": "b", "text": "a message in the chat", "x": 500, "y": 200},
                 {"ref": "c", "text": "Steer this turn", "x": 500, "y": 800}]
         self.assertEqual(proof.composer_ref(runs), "c")
-        with self.assertRaises(RuntimeError):
-            proof.composer_ref(runs[:1])
+        self.assertIsNone(proof.composer_ref(runs[:1]))
+        for says in ("Send while it works", "Send when it’s done", "Send once it has stopped"):
+            self.assertEqual(proof.composer_ref([*runs[:1], {"ref": "d", "text": says, "x": 400, "y": 900}]), "d")
 
     def test_a_draft_is_read_across_lines_and_without_its_first_word(self):
         self.assertTrue(proof.shows_draft(["x", "|arbour lanterns", "before midnight"]))
@@ -1313,6 +1314,8 @@ class FreshEyesTrials(unittest.TestCase):
         short = {"r1": "Updates", "r2": "Updated to 0.2.21", "r3": "Update failed", "r4": " Update "}
         self.assertEqual(proof.update_button_ref(short, "0.2.21"), "r4")
         self.assertEqual(proof.update_button_text(short, "0.2.21"), "Update")
+        self.assertEqual(proof.update_button_ref({"r1": "chat-1", "r2": "A © Update"}, "0.2.21"), "r2")
+        self.assertIsNone(proof.update_button_ref({"r1": "Couldn't Update", "r2": "The next Update"}, "0.2.21"))
         self.assertIsNone(
             proof.update_button_ref(
                 {"r1": "Updates", "r2": "Updated to 0.2.21", "r3": "Update failed"},
