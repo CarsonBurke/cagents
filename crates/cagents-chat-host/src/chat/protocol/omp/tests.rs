@@ -5899,6 +5899,32 @@ fn a_reopened_conversation_shows_what_its_ended_process_left_running_as_stopped(
     }
 }
 
+/// A restored message came when OMP says, not when it was read back.
+#[test]
+fn a_reopened_conversation_keeps_when_its_messages_came() {
+    use crate::chat::runtime::history_test::HistoryHarness;
+
+    let mut adapter = Omp::default();
+    let request = adapter.history_page(None);
+    let step = adapter
+        .receive(json!({
+            "type":"response","command":"get_messages_page","id":request["id"],"success":true,
+            "data":{"messages":[
+                {"role":"user","content":"Tidy the shed","timestamp":1_797_757_200_000_u64},
+                {"role":"assistant","content":[{"type":"text","text":"Tidy now"}],
+                    "timestamp":1_797_757_201_000_u64,"completedAt":1_797_757_500_000_u64},
+            ],"nextCursor":null}
+        }))
+        .unwrap();
+    let mut shown = HistoryHarness::default();
+    shown.apply_step(step);
+    assert_eq!(
+        shown.items.iter().map(|item| item.at).collect::<Vec<_>>(),
+        [Some(1_797_757_200_000), Some(1_797_757_500_000)]
+    );
+    assert_eq!(shown.finished_at, None);
+}
+
 #[test]
 fn live_turn_invalidates_the_error_in_pending_history_pages() {
     let mut adapter = Omp::default();

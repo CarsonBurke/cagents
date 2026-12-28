@@ -3054,6 +3054,145 @@ fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
     }
 }
 
+/// A chat reopened after its process ended has no finish anyone saw. It says
+/// when it was last at work, and nothing of how its turn ended.
+#[test]
+fn a_reopened_chat_says_when_it_was_last_active() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let now = chat::now_ms().unwrap();
+    let last = now - 5 * 60_000 - 5_000;
+    let mut ask = super::super::tests::item(
+        "ask",
+        chat::Role::User,
+        super::super::tests::text("Tidy the shed"),
+    );
+    Arc::make_mut(&mut ask).at = Some(last - 60_000);
+    let mut answer = super::super::tests::presentation_text("answer", "It is tidy.");
+    Arc::make_mut(&mut answer).at = Some(last);
+    let mut published = chat::Snapshot {
+        ready: true,
+        generation: runtime.snapshot.generation + 1,
+        items: vec![ask, answer],
+        ..Default::default()
+    };
+    let install = |runtime: &mut Runtime, published: &mut chat::Snapshot| {
+        published.generation += 1;
+        runtime.install_snapshot(Arc::new(published.clone()), None);
+        runtime.closing_caption().map(|(caption, _)| caption)
+    };
+    let caption = install(&mut runtime, &mut published).unwrap();
+    assert_eq!(caption, "Last active 5 min ago");
+    let (_, full) = runtime.closing_caption().unwrap();
+    let calendar = crate::ui_controls::Calendar::now();
+    assert_eq!(full, FinishedStamp::read(last, &calendar).unwrap().1);
+    assert!(runtime.finished_stamp.is_none());
+    assert!(runtime.said_ending(None).1.is_none());
+    // Read again later, it is as long ago as it then is.
+    let later = runtime.stamps_change_at.unwrap();
+    runtime.relabel_times(&crate::ui_controls::Calendar::new(
+        later,
+        jiff::tz::TimeZone::system(),
+    ));
+    assert_ne!(runtime.closing_caption().unwrap().0, caption);
+    assert!(runtime.stamps_change_at.unwrap() > later);
+
+    // It stays away while anything goes on, or more is to come.
+    let request = chat::Request {
+        kind: chat::RequestKind::Question,
+        id: "ask".into(),
+        title: "Which shed?".into(),
+        description: String::new(),
+        fields: Vec::new(),
+        actions: Vec::new(),
+        subject: None,
+    };
+    for change in [
+        (|s, _| s.busy = true) as fn(&mut chat::Snapshot, &chat::Request),
+        |s, _| s.waiting = true,
+        |s, request| s.requests = vec![request.clone()],
+        |s, _| s.history_loading = true,
+        |s, _| s.has_later = true,
+    ] {
+        let mut changed = published.clone();
+        change(&mut changed, &request);
+        assert_eq!(install(&mut runtime, &mut changed), None);
+        published.generation = changed.generation;
+    }
+
+    // A chat that runs again by itself still says so.
+    let mut scheduled = published.clone();
+    scheduled.schedule = chat::Schedule {
+        jobs: vec![chat::ScheduledJob {
+            id: "loop".into(),
+            cron: "17,47 * * * *".into(),
+            recurring: true,
+            next_at: Some(now + 20 * 60_000),
+            ..Default::default()
+        }],
+        kept: true,
+        ..Default::default()
+    };
+    let caption = install(&mut runtime, &mut scheduled).unwrap();
+    assert!(caption.starts_with("Last active "), "{caption}");
+    assert!(caption.contains(" · runs again at "), "{caption}");
+    published.generation = scheduled.generation;
+
+    // A finish seen here says more, and takes its place.
+    published.finished_at = Some(now);
+    let caption = install(&mut runtime, &mut published).unwrap();
+    assert!(caption.starts_with("Finished "), "{caption}");
+}
+
+/// Only the last exchange says when a chat was last at work.
+#[test]
+fn a_chat_was_last_active_at_the_newest_time_of_its_last_exchange() {
+    let item = |id: &str, role, at| {
+        let mut item = super::super::tests::item(id, role, super::super::tests::text(id));
+        Arc::make_mut(&mut item).at = at;
+        item
+    };
+    use chat::Role::{Assistant, System, User};
+    let first = [
+        item("ask", User, Some(1)),
+        item("answer", Assistant, Some(2)),
+    ];
+    let last = |rest: Vec<Arc<chat::Item>>| {
+        LastActive::of(&first.iter().cloned().chain(rest).collect::<Vec<_>>())
+    };
+    assert_eq!(last(vec![]), Some(2));
+    // A notice is no work of the conversation's.
+    assert_eq!(last(vec![item("notice", System, Some(9))]), Some(2));
+    // An answer without a time came after its question.
+    assert_eq!(
+        last(vec![
+            item("next", User, Some(3)),
+            item("reply", Assistant, None)
+        ]),
+        Some(3)
+    );
+    // The exchange before says nothing of this one.
+    assert_eq!(
+        last(vec![
+            item("next", User, None),
+            item("reply", Assistant, None)
+        ]),
+        None
+    );
+    // Opening it again may have been what stopped a step.
+    let mut step = super::super::tests::item(
+        "step",
+        Assistant,
+        ItemContent::Tool {
+            name: "Read".into(),
+            input: "notes".into(),
+            output: String::new(),
+            status: chat::ToolStatus::Stopped,
+        },
+    );
+    Arc::make_mut(&mut step).at = Some(9);
+    assert_eq!(last(vec![item("next", User, Some(3)), step]), Some(3));
+}
+
 fn unknown_turn_snapshot(stopped_by_reader: bool) -> chat::Snapshot {
     chat::Snapshot {
         ready: true,

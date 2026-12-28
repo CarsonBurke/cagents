@@ -7981,7 +7981,13 @@ fn a_scheduled_run_reads_the_same_live_and_reopened() {
     let live_runs = runs(&live);
     assert_eq!(live_runs.len(), 2, "{live:?}");
     assert!(live_runs.iter().all(|item| item.role == Role::User));
-    assert_eq!(live_runs, runs(&history), "{history:?}");
+    let mut reopened = runs(&history);
+    // Only the transcript says when each came: a live one is stamped as it
+    // is seen.
+    for run in &mut reopened {
+        assert!(run.at.take().is_some(), "{history:?}");
+    }
+    assert_eq!(live_runs, reopened, "{history:?}");
     // Each run's answer follows its notice in both.
     for items in [&live, &history] {
         let order = items
@@ -8023,6 +8029,70 @@ fn synthetic_context_peer_delivery_and_assistant_text_remain_visible() {
     assert!(
         matches!(&deliveries(&answer)[..], [(Role::Assistant, ItemContent::Text { text, .. })] if text == "Skill findings")
     );
+}
+
+/// Reopened, a conversation's messages keep the times their transcript
+/// recorded, and none of them passes for a turn that finished here.
+#[test]
+fn a_reopened_conversation_keeps_when_its_messages_came() {
+    use crate::chat::runtime::history_test::HistoryHarness;
+
+    let ask = json!({"type":"user","uuid":"ask","timestamp":"2026-12-20T09:00:00.500Z",
+        "message":{"content":"Tidy the shed"}});
+    let answer = json!({"type":"assistant","uuid":"answer","parentUuid":"ask",
+        "timestamp":"2026-12-20T09:05:00Z",
+        "message":{"id":"msg","content":[{"type":"text","text":"It is tidy."}]}});
+    let mut shown = HistoryHarness::default();
+    let page = correlation_history(vec![ask, answer.clone()])
+        .page()
+        .unwrap();
+    let mut adapter = Claude::default();
+    let mut step = adapter.replay_history_page(&page).unwrap();
+    // An untimed record, as one of an older version, says nothing.
+    let mut untimed = answer.clone();
+    untimed["parent_tool_use_id"] = json!("call");
+    untimed["uuid"] = json!("helper-untimed");
+    untimed["message"]["id"] = json!("helper-untimed");
+    untimed.as_object_mut().unwrap().remove("timestamp");
+    let mut child = answer;
+    child["parent_tool_use_id"] = json!("call");
+    child["uuid"] = json!("helper");
+    child["message"]["id"] = json!("helper");
+    let mut sidecar = Step::default();
+    adapter
+        .message_with_tools(&child, &mut sidecar, true)
+        .unwrap();
+    adapter
+        .message_with_tools(&untimed, &mut sidecar, true)
+        .unwrap();
+    let times: Vec<_> = sidecar
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::SubagentItem { item, .. } => Some(item.at),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(times, [Some(1_797_757_500_000), None]);
+    step.events.extend(sidecar.events);
+    shown.apply_step(step);
+
+    let times: Vec<_> = shown
+        .items
+        .iter()
+        .map(|item| (item.at, item.started_at))
+        .collect();
+    assert_eq!(times[0].0, Some(1_797_757_200_500));
+    assert_eq!(times[1].0, Some(1_797_757_500_000));
+    // The helper worked then, not as its conversation was read.
+    assert_eq!(
+        shown.subagents[0].items[0].at,
+        Some(1_797_757_500_000),
+        "{:?}",
+        shown.subagents
+    );
+    assert_eq!(shown.finished_at, None);
+    assert!(shown.completions.is_empty());
 }
 
 /// A reopened chat does not add what the live one never showed: a task's

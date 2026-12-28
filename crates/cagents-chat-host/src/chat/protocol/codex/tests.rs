@@ -18652,3 +18652,49 @@ fn the_turn_before_ends_no_stop_held_for_what_follows() {
         assert_eq!(interrupts_written(&started), vec!["wanted"], "{compacts}");
     }
 }
+
+/// Codex says when a turn began and ended, which is when its first message
+/// and its last came. What came between, and a turn seen here, it leaves.
+#[test]
+fn a_restored_turn_keeps_when_it_began_and_ended() {
+    let mut codex = adapter();
+    codex.live_turns.insert("seen".into());
+    let turn = |id: &str, status: &str| {
+        json!({"id":id,"status":status,"startedAt":1_797_757_200,"completedAt":1_797_757_500,
+            "items":[
+                {"type":"userMessage","id":format!("{id}-ask"),"content":[{"type":"text","text":"Tidy"}]},
+                {"type":"agentMessage","id":format!("{id}-note"),"text":"Looking"},
+                {"type":"agentMessage","id":format!("{id}-answer"),"text":"Tidy now"}]})
+    };
+    let mut undated = turn("undated", "completed");
+    undated["startedAt"] = Value::Null;
+    undated["completedAt"] = Value::Null;
+    let mut step = Step::default();
+    codex
+        .page(
+            &json!({"data":[turn("seen", "completed"), turn("stopped", "interrupted"),
+                turn("done", "completed"), undated],"nextCursor":null}),
+            &mut step,
+            false,
+        )
+        .unwrap();
+    let items = step
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::LatestHistory { items, .. } => Some(items),
+            _ => None,
+        })
+        .unwrap();
+    let (began, ended) = (Some(1_797_757_200_000), Some(1_797_757_500_000));
+    assert_eq!(
+        items.iter().map(|item| item.at).collect::<Vec<_>>(),
+        [
+            None, None, None, // undated
+            began, None, ended, // done
+            began, None, ended, ended, // stopped, and its marker
+            None, None, None, // seen here
+        ]
+    );
+    assert!(items.iter().all(|item| item.started_at.is_none()));
+}

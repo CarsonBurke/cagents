@@ -2254,7 +2254,9 @@ impl Codex {
             // The transcript holds this turn's messages under their live IDs,
             // by which these copies can't be matched. A turn known only from
             // pages is numbered alike each time, so its rows still merge.
-            let shown = self.renumbers_items && self.live_turns.contains(turn_id);
+            let seen = self.live_turns.contains(turn_id);
+            let shown = self.renumbers_items && seen;
+            let first = items.len();
             // Codex keeps a message steered into a turn among that turn's
             // items, after what the agent had done by then.
             let mut placing = crate::chat::turn_work::TurnWork::default();
@@ -2375,6 +2377,10 @@ impl Codex {
                     .is_some_and(|(turn, _)| turn == turn_id)
             {
                 items.push(failed_marker(turn_id, errors::error_report(&turn["error"])));
+            }
+            // What this process saw of a turn has better times already.
+            if !active && !seen {
+                date_turn(&mut items[first..], turn);
             }
         }
         // Only now is the page known to be valid. One refused above shows

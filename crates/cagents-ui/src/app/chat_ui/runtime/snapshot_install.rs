@@ -365,6 +365,17 @@ impl Runtime {
         } else if let Some(stamp) = &mut self.finished_stamp {
             stamp.outcome = stamp.outcome.since(&snapshot);
         }
+        let last_active = (snapshot.finished_at.is_none() && !snapshot.busy)
+            .then(|| LastActive::of(&snapshot.items))
+            .flatten();
+        if self.last_active.as_ref().map(|active| active.at) != last_active {
+            self.last_active = last_active.and_then(|at| {
+                let calendar = crate::ui_controls::Calendar::now();
+                let (when, full, changes) = FinishedStamp::read(at, &calendar)?;
+                self.stamps_change_at = sooner(self.stamps_change_at, changes);
+                Some(LastActive { at, when, full })
+            });
+        }
         self.follow_resolved_subagent(&snapshot);
         if self.snapshot.session_id != snapshot.session_id {
             self.kept_children.clear();

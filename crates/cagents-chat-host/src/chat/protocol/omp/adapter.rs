@@ -1282,7 +1282,7 @@ impl Adapter for Omp {
                             if let Some(saved) = &mut self.saved_outcome {
                                 saved.history_item(message, &key);
                             }
-                            let items = self.message_items(message, &key);
+                            let items = self.saved_items(message, &key);
                             self.observe_history_steps(&items);
                             if let Some(opening) = &mut self.history_opening {
                                 for item in &items {

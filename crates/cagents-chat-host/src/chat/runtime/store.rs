@@ -2350,7 +2350,12 @@ impl Store {
                     self.dirty = true;
                     return Ok(out);
                 }
-                if let Some(warning) = self.put_inner(item, false)? {
+                // A provider replaying history event by event says when each
+                // message came.
+                let origin = ItemOrigin::Live {
+                    at: item.at.or_else(observed_at),
+                };
+                if let (Some(warning), _) = self.put_at(item, origin, None)? {
                     out.push(nonfatal(warning));
                 }
             }

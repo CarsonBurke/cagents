@@ -1017,9 +1017,13 @@ impl Runtime {
         full: String,
         again: Option<String>,
     ) -> Element<'static, Message> {
-        let outcome = self.closing_outcome();
+        let icon = if self.finished_stamp.is_some() {
+            self.closing_outcome().icon()
+        } else {
+            Icon::History
+        };
         let base = turn_state_row(
-            TurnStateGlyph::Icon(outcome.icon()),
+            TurnStateGlyph::Icon(icon),
             caption,
             Some(full),
             None,
@@ -1582,7 +1586,7 @@ impl Runtime {
     }
 
     /// The caption that closes a settled transcript, as "Finished 5 min
-    /// ago" (and "· runs again at 01:30" while work is scheduled), and the
+    /// ago", or "Last active 2 days ago" where no finish was seen (and "· runs again at 01:30" while work is scheduled), and the
     /// full time for its tooltip.
     #[cfg(test)]
     pub(in crate::app::chat_ui) fn closing_caption(&self) -> Option<(String, String)> {
@@ -1602,15 +1606,21 @@ impl Runtime {
         if !self.settled() || self.auth_error().is_some() || self.unanswered().is_some() {
             return None;
         }
-        let stamp = self.finished_stamp.as_ref()?;
-        let caption = self.closing_outcome().caption(&stamp.when);
+        let (caption, full) = if let Some(stamp) = &self.finished_stamp {
+            (self.closing_outcome().caption(&stamp.when), &stamp.full)
+        } else if !self.snapshot.history_loading {
+            let active = self.last_active.as_ref()?;
+            (format!("Last active {}", active.when), &active.full)
+        } else {
+            return None;
+        };
         // A chat the provider will run again by itself is not done.
         let again = self.runs_again();
         // What failed it is drawn right above, and says so.
         if again.is_none() && self.failure_closes() {
             return None;
         }
-        Some((caption, stamp.full.clone(), again))
+        Some((caption, full.clone(), again))
     }
 
     /// Whether the newest turn has ended with nothing sent since.

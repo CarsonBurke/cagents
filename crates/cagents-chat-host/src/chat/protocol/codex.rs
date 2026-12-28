@@ -2549,6 +2549,29 @@ pub(super) fn stopped_id(turn: &str) -> String {
     format!("codex-stopped:{turn}")
 }
 
+/// Gives the items of a `turn` read back from history the two times Codex
+/// keeps of it: its opening message came as it started, and what it closed on
+/// as it completed. When anything between came isn't recorded.
+fn date_turn(items: &mut [Item], turn: &Value) {
+    let time = |field: &str| turn[field].as_u64().and_then(|at| at.checked_mul(1000));
+    if let Some(opening) = items.first_mut()
+        && opening.role == Role::User
+    {
+        opening.at = time("startedAt");
+    }
+    let Some(completed) = time("completedAt") else {
+        return;
+    };
+    // A marker of how the turn ended follows what it closed on.
+    let last = items
+        .iter()
+        .rposition(|item| item.role != Role::System)
+        .unwrap_or(0);
+    for item in &mut items[last..] {
+        item.at = Some(completed);
+    }
+}
+
 /// What turn `turn` failed on: one item, whether the turn is seen failing or
 /// read back from history.
 fn failed_marker(turn: &str, text: String) -> Item {

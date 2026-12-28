@@ -3068,7 +3068,7 @@ impl Omp {
         let mut items: Vec<Item> = Vec::new();
         let mut rows = HashMap::new();
         for (message, key) in &messages {
-            for item in self.message_items(message, key) {
+            for item in self.saved_items(message, key) {
                 // A call's result takes the place of the call.
                 let row = *rows.entry(item.id.clone()).or_insert(items.len());
                 if row == items.len() {
@@ -3198,6 +3198,18 @@ impl Omp {
         })
         .chain(images)
         .collect()
+    }
+
+    /// The items of a message read from history, with when it came.
+    fn saved_items(&mut self, message: &Value, key: &str) -> Vec<Item> {
+        let at = message["completedAt"]
+            .as_u64()
+            .or_else(|| message["timestamp"].as_u64());
+        let mut items = self.message_items(message, key);
+        for item in &mut items {
+            item.at = at;
+        }
+        items
     }
 
     fn message_items(&mut self, message: &Value, key: &str) -> Vec<Item> {

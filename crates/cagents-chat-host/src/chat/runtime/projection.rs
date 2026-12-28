@@ -479,9 +479,10 @@ pub(super) fn apply_projected_event(
         Event::Commands(value) => state.commands = value,
         Event::Skills(value) => state.skills = value,
         Event::Item(mut item) => {
-            // The adapters do not know wall-clock time, so the item is stamped
-            // here, where the daemon actually observes the change.
-            item.at = observed_at();
+            // A live item says no time, so it is stamped here, where the
+            // daemon actually observes the change. One read from history may
+            // say when it came.
+            item.at = item.at.or_else(observed_at);
             item.started_at = item.at;
             if let Some(&index) = indices.get(&item.id) {
                 item.started_at = state.items[index]
@@ -562,7 +563,7 @@ pub(super) fn apply_projected_event(
             }
         }
         Event::SubagentItem { id, mut item } => {
-            item.at = observed_at();
+            item.at = item.at.or_else(observed_at);
             item.started_at = item.at;
             let agent = subagent(state, &id);
             if let Some(old) = agent.items.iter_mut().find(|old| old.id == item.id) {
