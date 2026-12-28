@@ -157,15 +157,17 @@ OTHER_PART = "rust-ci: runs in the other part of this lane"
 # runs them. One moves a process between cgroups, which its user may do only
 # below a cgroup it holds.
 USER_SCOPE = ("systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no")
-# The build runs in one too, so that at this limit only the build swaps and waits.
+# The build of `ui` runs in one too, so that at this limit only the build swaps and waits.
 # While it could take all of the machine's memory, GitHub kept losing contact with its
-# own agent there, which fails the lane without a log 50 minutes later.
-BUILD_SCOPE = (*USER_SCOPE, "--property=MemoryMax=87%")
+# own agent there, which fails the lane without a log 50 minutes later. No other lane
+# was lost, and `host`, which has less swap, needs the memory that this keeps from it.
+BUILD_SCOPES = {"ui": (*USER_SCOPE, "--property=MemoryMax=87%")}
 # At most this many failed tests in a lane are tried once more on the same machine.
 RETRY_LIMIT = 5
 # `rust-ci build` samples /proc/meminfo, logging each new low-memory watermark under
 # 1 GiB (stepped so slow pressure does not flood the log) and a summary line at the end.
 MEMINFO = Path("/proc/meminfo")
+VMSTAT = Path("/proc/vmstat")
 MEMORY_POLL_SECONDS = 0.5
 LOW_MEMORY_KIB = 1024 * 1024
 LOW_MEMORY_STEP_KIB = 64 * 1024
@@ -467,6 +469,15 @@ def read_meminfo(path=None):
         return None
     swap_used = max(0, fields["SwapTotal"] - fields["SwapFree"]) if "SwapTotal" in fields and "SwapFree" in fields else 0
     return max(0, available), swap_used
+
+
+def memory_kills(path=None):
+    """How many processes the kernel has killed for memory since the machine started, at a limit or without one."""
+    try:
+        counts = dict(line.split() for line in Path(VMSTAT if path is None else path).read_text().splitlines())
+        return int(counts["oom_kill"])
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 class MemoryWatch:
@@ -1023,9 +1034,10 @@ def main(arguments=None):
             return 0
         if options.command == "build":
             # Warnings show here and fail the test step, so the tests still run.
-            command = [*BUILD_SCOPE, *lane_command(ROOT, options.lane, "--allow-warnings"), "--no-run"]
+            command = [*BUILD_SCOPES.get(options.lane, ()), *lane_command(ROOT, options.lane, "--allow-warnings"), "--no-run"]
             environment = lane_environment(options.lane)
             open_files()
+            kills = memory_kills()
             with MemoryWatch() as watch:
                 previous = signal.getsignal(signal.SIGTERM)
 
@@ -1051,9 +1063,11 @@ def main(arguments=None):
                     signal.signal(signal.SIGTERM, on_sigterm)
                 try:
                     status = run(command, out / "build.log", environment)
+                    if status and kills is not None and (killed := (memory_kills() or 0) - kills) > 0:
+                        _write_stdout(f"rust-ci: the kernel killed {killed} processes for memory during the build\n".encode())
                     if status or options.lane != "host":
                         return status
-                    helper = [*BUILD_SCOPE, sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"),
+                    helper = [sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"),
                               *lane_command(ROOT, "host")[2:]]
                     return run(helper, out / "build.log", environment, answer=out / "host-helper")
                 finally:
