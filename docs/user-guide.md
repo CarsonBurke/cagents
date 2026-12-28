@@ -1729,11 +1729,9 @@ becomes of a run that has to ask: nobody may be there, so it stops until you
 answer it, and later scheduled runs are skipped until then. Changing the agent
 sets it back to that agent's default.
 
-**Show more settings** has the agent, its account, model and effort, the name,
-how runs are started, and a command to run first. A saved automation's
-name is at the top of its form instead. Left empty, the name is made from how
-the instructions begin. These settings open by themselves when one of them was
-chosen or still has to be.
+Left empty, the **Name** is made from how the instructions begin. For **Run a
+command first**, see [When runs start, wait or are
+skipped](#when-runs-start-wait-or-are-skipped).
 
 If cagents can't tell whether a save went through, the form stays open with what
 you wrote. Choose **Save** again: an automation that was already made is not made
@@ -1742,22 +1740,25 @@ removed in the meantime, the form says so, and saving once more adds it as a new
 one. An automation you open from a chat while another is being saved or changed
 opens once that is done.
 
-The account starts as **Auto**: cagents picks each run's account by the usage
-each has left. Your default account, if you set one, comes first until it is out
+**Account** is where you choose the agent, and which of its accounts runs use. With
+**any account**, cagents picks each run's account by the usage each has left. Your
+default account, if you set one, comes first until it is out
 of usage or signed out. If an account is set for the project, every new chat
-uses that one. With **Continue in the same chat**, the chat that is already
-there keeps the account it is on. Choose an account to keep every run on it. A line
+uses that one. When runs [keep one chat](#keep-one-chat-across-runs), that chat
+keeps the account it is on. Choose an account to keep every run on it. A line
 under the account says so where runs may still move, as they can for automations
 saved by an older cagents; choose the account again there to keep every run on it.
 
+A new automation starts with **Save and enable**, or stays paused with **Save**.
+Saving a change to one that is on leaves it on, and one that is paused stays paused
+unless you choose **Save and enable**. When it is saved but can't be turned on, its
+page says why. If another folder is now where it works, the form says so before it
+saves anything.
+
 A paused automation's page shows what it will do and with which settings, and
-**Enable** or **Run now** there starts it at once. Saving a change to one that is
-on leaves it on, and one that is paused stays paused unless you choose **Save and
-enable**. When it is saved but can't be turned on, its page says why. If another
-folder is now where it works, the form says so before it saves anything.
-**Duplicate** and **Remove…** are in the **⋯** menu beside them. **Duplicate**
-opens the new bot form filled in from this one, under a name of its own, and
-makes nothing until you save.
+**Enable** or **Run now** there starts it at once. **Duplicate** and **Remove…** are in
+the **⋯** menu beside them. **Duplicate** opens the new bot form filled in from this
+one, under a name of its own, and makes nothing until you save.
 
 Right-click a bot in the sidebar for the same actions, and to pin it. **Enable**
 and **Run now** there, and **Paused** at the end of its row, start it at once if
@@ -1783,9 +1784,9 @@ have looked at it.
 Every run is shown in that channel as it starts, in place of the last one's, and
 **Next decision** reaches one that waits for you. Reading it and answering what it
 asks leave the chat with the automation, and one you are looking at stays until you
-leave it. **Run history** has the earlier ones. With **Continue in the same chat**,
-you can also write in the chat, and the next run goes on in it (see
-[Keep one chat across runs](#keep-one-chat-across-runs)). Where each run has a chat
+leave it. **Run history** has the earlier ones. When runs
+[keep one chat](#keep-one-chat-across-runs), you can also write in the chat, and the
+next run goes on in it. Where each run has a chat
 of its own, writing a message in one, or opening an earlier run again, makes that
 chat yours: it stays, and the next run starts a new one. So does selecting a run
 that works in a terminal.
@@ -1804,6 +1805,11 @@ You get a notification on this computer when a scheduled run is skipped, or fail
 before its agent starts, at most one a day for each automation. It opens the
 automation, whose history says why, and where **Run now** makes up for it. A run
 that its own first command turned down sends none.
+
+**When a command trigger succeeds** runs a shell command of yours again and again,
+outside the agent's permissions. Each time it exits with zero, a run starts and is
+given its output. The same output starts another run no sooner than 5 minutes after
+the last one ended, and waits longer each time it comes again, up to an hour.
 
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory. If it exits with zero, the prompt is sent; any other exit skips the
@@ -1858,10 +1864,10 @@ by you, press **Enable**: the button there is **Use this folder**, which leaves 
 paused. An automation that answers permission prompts stays on, but its runs fail
 until you press **Use this folder**. Agents can't confirm a folder.
 
-A run moves to another account only where the automation's account is **Auto**, or it
+A run moves to another account only where the automation uses **any account**, or it
 was saved by an older cagents on your default account, and its project has no account
 of its own. Any other waits for the account you chose. To
-use another for a run yet to start, press **Cancel run**, choose Auto, then press
+use another for a run yet to start, press **Cancel run**, choose **any account**, then press
 **Run now**. A run's page says which account it went to and why. A run that was
 stopped continues in the same chat with a short prompt saying what happened; its own
 prompt is never sent twice.
@@ -1882,14 +1888,13 @@ queue, can.
 
 ### Keep one chat across runs
 
-Each run has a chat of its own, which closes when the run is done. With
-**Continue in the same chat**, the next run goes on in the last one's chat.
-**Start over when idle for** limits how long: once that long has passed since its
-last run finished, the next run starts a new chat, so earlier
-runs stop costing more with every turn and stop swaying later ones. The old
-chat stays in run history, and in the window while its pane is open.
-**Never** keeps it for as long as it stays open. Changing it keeps the
-automation on. If the chat's agent stops by itself after a run, the next run
+Each run has a chat of its own, which closes when the run is done, while **Keep the
+same chat for** is **One run**. With a time there, the next run goes on in the last
+one's chat until that long has passed since its last run finished. Then the next run
+starts a new chat, so earlier runs stop costing more with every turn and stop
+swaying later ones. The old chat stays in run history, and in the window while its
+pane is open. **Every run** keeps it for as long as it stays open. Changing the time
+keeps the automation on. If the chat's agent stops by itself after a run, the next run
 opens the same chat again. If it can't after five tries, that run fails without
 sending anything, and the one after it starts a new chat.
 
@@ -1912,7 +1917,7 @@ The chat becomes yours, and the next run starts a new one, when you:
 - write in it, or open it again, after a run was interrupted or while the automation
   is paused over a problem
 - change the automation in a way that needs a new chat, delete it, or let
-  **Start over when idle for** pass after you used the chat
+  the time under **Keep the same chat for** pass after you used the chat
 - write in the chat of an agent cagents can't open again with the automation's
   settings: any but Claude Code, and Codex on Linux
 
@@ -2219,7 +2224,7 @@ menu opens the editor with the default filled in and those three kept, to review
 save. A removed built-in isn't added back on its own: the Automations list offers
 **Add Permission reviewer** or **Add Merged worktree check**. The Permission
 reviewer answers in one chat until that has been idle for 30 minutes, then starts a
-new one; change that under **Start over when idle for**.
+new one; change that under **Keep the same chat for**.
 
 ## Saved commands
 

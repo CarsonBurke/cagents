@@ -34,6 +34,7 @@ pub struct Setting<'a, Message> {
 
 impl<'a, Message: Clone + 'a> Setting<'a, Message> {
     /// Keep the label searchable when the native control already displays it.
+    /// The row is one line tall, unless it is also [`Self::stacked`].
     pub fn label_in_control(mut self) -> Self {
         self.label_in_control = true;
         self
@@ -405,6 +406,7 @@ impl<'a, Message: Clone + 'a> Group<'a, Message> {
                 // it, so the rows of a card keep one rhythm.
                 let line = !self.compact
                     && setting.label_in_control
+                    && !setting.stacked
                     && setting.detail.is_empty()
                     && setting.error.is_none()
                     && setting.warning.is_none();
@@ -692,6 +694,34 @@ mod tests {
                 assert_eq!(named[0].node().toggled(), Some(Toggled::True));
             }
         }
+    }
+
+    #[test]
+    fn a_stacked_control_that_names_itself_keeps_its_own_height() {
+        use iced::advanced::{layout, widget::Tree};
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let height = |stacked: bool| {
+            let row = field::<()>(
+                "What it says",
+                "",
+                widget::Space::new().width(1).height(200).into(),
+            )
+            .label_in_control();
+            let row = if stacked { row.stacked() } else { row };
+            let mut card = group("", "", vec![row]).view("", "").unwrap();
+            let mut tree = Tree::new(&card);
+            card.as_widget_mut()
+                .layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 600.0)),
+                )
+                .size()
+                .height
+        };
+        assert!(height(false) < 200.0, "a switch's row is one line tall");
+        assert!(height(true) >= 200.0, "nothing of it is cut off");
     }
 
     #[test]
