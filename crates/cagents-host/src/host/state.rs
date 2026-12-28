@@ -1728,6 +1728,9 @@ pub(crate) type SharedHost = Arc<HostLock>;
 thread_local! {
     pub(super) static AFTER_SPAWN_RESERVATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Runs while a new terminal's program runs and its worker isn't here yet.
+    pub(super) static BEFORE_TERMINAL_IS_HERE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) struct TerminalRecord {

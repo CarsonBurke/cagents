@@ -49,9 +49,12 @@ pub(in crate::host) fn observe(
     use crate::model::agent_recovery::{ObservedProgram, observed_program};
     let ancestry = crate::daemon::hosted_ancestry(socket, peer).ok()?;
     let root = ancestry.processes.last()?;
-    let (terminal, launch) = host
-        .presentation()
-        .find_live_by_holder(&ancestry.host, root)?;
+    let presentation = host.presentation();
+    let (terminal, launch) = presentation.find_started(
+        // Which one a holder belongs to is known only once it has started.
+        |_| true,
+        || presentation.find_live_by_holder(&ancestry.host, root),
+    )?;
     let last_index = ancestry.processes.len().saturating_sub(1);
     let mut agents = Vec::new();
     let mut root_is_agent = false;

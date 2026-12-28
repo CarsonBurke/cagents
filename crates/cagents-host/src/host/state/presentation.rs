@@ -1,6 +1,10 @@
 //! Per-attachment presentation. No observer can scroll another client's view.
 use super::*;
 use crate::terminal::{LastAgentHint, ViewportAnchor};
+use std::convert::Infallible;
+
+/// How long a terminal's program waits for the terminal it runs in to be here.
+const LONGEST_START: Duration = Duration::from_secs(2);
 
 /// A terminal's directory, its conversation's name, its own title, and who
 /// runs it.
@@ -144,6 +148,23 @@ pub(super) struct PresentationState {
     /// `HostState::terminal_retirements` so retention-availability checks never
     /// serialize on `HostMutex<HostState>`.
     pub(super) retiring: BTreeMap<TerminalId, TerminalHandle>,
+    /// Terminals whose program is being started and may run already, without
+    /// a worker here yet. Each receiver disconnects once that is over.
+    starting: BTreeMap<TerminalId, crossbeam_channel::Receiver<Infallible>>,
+}
+
+/// Marks a terminal as starting until it is dropped, which is due once its
+/// worker is here or the start has failed.
+pub(super) struct Starting {
+    presentation: SharedPresentation,
+    id: TerminalId,
+    _over: crossbeam_channel::Sender<Infallible>,
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        self.presentation.lock().starting.remove(&self.id);
+    }
 }
 
 /// Leaf-locked terminal subscription, viewport, visibility, and worker-handle
@@ -216,6 +237,43 @@ impl SharedPresentation {
                 watermark: 0,
             },
         );
+    }
+
+    /// Marks `id` as starting. Call it before its program can run.
+    pub(super) fn starting(&self, id: TerminalId) -> Starting {
+        let (over, wait) = crossbeam_channel::bounded(0);
+        self.lock().starting.insert(id, wait);
+        Starting {
+            presentation: self.clone(),
+            id,
+            _over: over,
+        }
+    }
+
+    /// Looks with `find` for a terminal here. One that is starting can ask for
+    /// something before its worker is here, so this waits for the starting
+    /// ones `may_be` names and looks again. Call it without holding anything a
+    /// start could want.
+    pub(in crate::host) fn find_started<T>(
+        &self,
+        may_be: impl Fn(TerminalId) -> bool,
+        find: impl Fn() -> Option<T>,
+    ) -> Option<T> {
+        find().or_else(|| {
+            let starting: Vec<_> = self
+                .lock()
+                .starting
+                .iter()
+                .filter(|(id, _)| may_be(**id))
+                .map(|(_, over)| over.clone())
+                .collect();
+            let deadline = Instant::now() + LONGEST_START;
+            for over in starting {
+                let _ = over.recv_deadline(deadline);
+            }
+            // Also when none was starting: it may just have finished.
+            find()
+        })
     }
 
     /// Whether the terminal `id` is an agent's console.

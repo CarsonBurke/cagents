@@ -143,7 +143,13 @@ pub(super) fn checked_caller(
         let live = match source {
             HostedSession::Chat(source) => host.chat_presentation().has_live_chat_source(&source),
             HostedSession::Terminal(source) => {
-                host.presentation().has_live_terminal_source(&source)
+                let presentation = host.presentation();
+                presentation
+                    .find_started(
+                        |id| id == source.id,
+                        || presentation.has_live_terminal_source(&source).then_some(()),
+                    )
+                    .is_some()
             }
         };
         if !live {

@@ -24,6 +24,72 @@ const PERSON: u64 = 3;
 /// An agent CLI running in the person's shell.
 const GUEST: u64 = 4;
 
+/// A program can run a cagents command before the terminal it was started in
+/// is here. It waits for that instead of being told that its session ended.
+#[test]
+fn a_terminals_first_command_waits_for_its_terminal() {
+    if isolated(
+        "host::agent_execution::tests::person_shell::a_terminals_first_command_waits_for_its_terminal",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, path) = fixture();
+    host.lock().unwrap().register_client(USER);
+    let launch = LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "/bin/sh".into(),
+        arguments: vec![],
+        working_directory: path.parent().unwrap().join("project"),
+        environment: Default::default(),
+    };
+    let session = TerminalSession {
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        id: TerminalId::new(),
+        launch: launch.clone(),
+        transcript_path: None,
+        resume_hint: None,
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe: launch,
+            last_exit: None,
+        },
+    };
+    let id = session.id;
+    let (answer, answered) = std::sync::mpsc::channel();
+    let asked = host.clone();
+    crate::host::state::BEFORE_TERMINAL_IS_HERE.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let authority = registry(&asked)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .retained_agent_authority(id)
+                .unwrap();
+            let (looks, looking) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                looks.send(()).unwrap();
+                answer.send(caller(&asked, &authority)).unwrap();
+            });
+            looking.recv().unwrap();
+            // Time for it to look, which finds no terminal here.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }));
+    });
+    process_request(
+        &host,
+        USER,
+        ClientRequest::Spawn {
+            session,
+            options: TerminalSpawnOptions::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(answered.recv().unwrap().unwrap().1, Some(id));
+}
+
 #[test]
 fn the_persons_shell_acts_for_them_and_an_agents_terminal_inherits_its_standing() {
     if isolated("host::agent_execution::tests::person_shell::the_persons_shell_acts_for_them_and_an_agents_terminal_inherits_its_standing").is_some() {
