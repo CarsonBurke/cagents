@@ -113,16 +113,22 @@ impl World {
             methods,
             [
                 "Target.setDiscoverTargets",
+                "Target.setDiscoverTargets",
                 "Browser.getVersion",
                 "Browser.setDownloadBehavior"
             ]
         );
         assert_eq!(
-            calls[2]["params"],
+            [&calls[0]["params"], &calls[1]["params"]],
+            [&json!({"discover": false}), &json!({"discover": true})],
+            "a browser that an earlier daemon had discovering lists its targets again"
+        );
+        assert_eq!(
+            calls[3]["params"],
             json!({"behavior": "default", "eventsEnabled": true}),
             "only events are asked of the person's profile"
         );
-        let discover = calls[0]["id"].as_i64().unwrap();
+        let discover = calls[1]["id"].as_i64().unwrap();
         for target in [
             info(PERSON_PAGE, "page", "DEFAULT"),
             info(PERSON_WORKER, "service_worker", "DEFAULT"),
@@ -629,7 +635,7 @@ fn sessions_a_previous_daemon_left_are_detached_before_any_target_shows() {
             })
             .collect()
     };
-    let discover = calls(&browser)[0]["id"].as_i64().unwrap();
+    let discover = calls(&browser)[1]["id"].as_i64().unwrap();
     let mut left = info(OWN_PAGE, "page", "OWN-CONTEXT");
     left["attached"] = true.into();
     hub.relay_message(
