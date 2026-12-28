@@ -3306,7 +3306,7 @@ fn leaving_asks_about_worktrees_whose_candidates_are_still_being_dismissed() {
     // Given up while it waited, a deletion never begins, whether the window
     // stays before or after the answer, and the window says what it kept.
     app.give_up_unsent_changes(LeavingBy::Close);
-    assert_eq!(asks(&app), [false, true]);
+    assert_eq!(asks(&app), [false; 2], "nothing is left to lose");
     let refused = (second.id, Err("It was changed elsewhere.".into()));
     answer(
         &mut app,
@@ -3336,6 +3336,29 @@ fn leaving_asks_about_worktrees_whose_candidates_are_still_being_dismissed() {
         said.contains("Kept 2 worktrees. You chose to close the window first."),
         "{said}"
     );
+
+    // Nor when another dismissal is confirmed before the answer: only that one's
+    // worktree goes.
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    let [first, second] = candidates_in(&worktrees);
+    for (candidate, worktree) in [&first, &second].into_iter().zip(&worktrees) {
+        drop(app.ask_candidates_dismissal([candidate.clone()].into()));
+        drop(app.update_candidates_selection(Group::DeleteWorktrees(true)));
+        app.project_ui
+            .answer_deletion_check(worktree.id, clean_review_of(worktree));
+        drop(app.update_candidates_selection(Group::Confirm));
+        assert!(app.candidates_selection_ui.dialog.is_none());
+        if candidate.id == first.id {
+            app.give_up_unsent_changes(LeavingBy::Close);
+            app.keep_unsent_changes(LeavingBy::Close);
+        }
+    }
+    for candidate in [first, second] {
+        answer(&mut app, vec![(candidate.id, Ok(Box::new(candidate)))]);
+    }
+    let running = worktrees.each_ref();
+    let running = running.map(|worktree| app.project_ui.is_deleting(worktree.id));
+    assert_eq!(running, [false, true]);
 
     let (mut app, _directory, _, candidates) = dismissing(true);
     let refused = |id| (id, Err("The background service is restarting.".into()));

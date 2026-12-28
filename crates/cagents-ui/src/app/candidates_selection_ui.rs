@@ -16,13 +16,10 @@ pub(super) struct State {
     /// those its dialog named, taken once the daemon has dismissed their
     /// candidates, with what the person confirmed of each.
     pub(super) confirmed: HashMap<CandidateId, (Listed, worktree_deletion::Consent)>,
-    /// The worktrees a confirmed dismissal keeps because another candidate
-    /// in them stays open, and which one, by the candidate dismissed.
+    /// The worktrees a confirmed dismissal keeps, and why, by the candidate
+    /// dismissed: another candidate in one stays open, or the person left
+    /// although it wouldn't be deleted then.
     kept: HashMap<CandidateId, (WorktreeId, String)>,
-    /// The [ways](LeavingBy::mark) of leaving the person chose although the
-    /// worktrees `confirmed` holds aren't deleted then. They stay, also when
-    /// the window does after all.
-    given_up: u8,
 }
 
 impl State {
@@ -32,15 +29,15 @@ impl State {
         !self.confirmed.is_empty()
     }
 
-    /// Whether `leaving` keeps those from being deleted, and the person
-    /// hasn't given them up.
-    pub(super) fn deletion_lost_by(&self, leaving: LeavingBy) -> bool {
-        self.deletions_wait() && self.given_up & leaving.mark() == 0
-    }
-
+    /// Keeps those, as the person was told when `leaving`. They stay, also when
+    /// the window does after all, or another dismissal is confirmed meanwhile.
     pub(super) fn give_up_deletions(&mut self, leaving: LeavingBy) {
-        if self.deletions_wait() {
-            self.given_up |= leaving.mark();
+        // An update waits for them, and says nothing of them.
+        let Some(reason) = project_ui::given_up_reason(leaving.mark()) else {
+            return;
+        };
+        for (id, ((_, worktree, _), _)) in self.confirmed.drain() {
+            self.kept.insert(id, (worktree, reason.to_owned()));
         }
     }
 
@@ -335,8 +332,6 @@ impl Cagents {
                         None => all.remove(&member.id),
                     };
                 }
-                // Leaving was answered for an earlier dismissal, not this one.
-                self.candidates_selection_ui.given_up = 0;
                 let ids = dialog.members.iter().map(|member| member.id).collect();
                 let dismissal =
                     self.update_candidates_ui(crate::candidates_ui::Action::DismissConfirmed {
@@ -373,15 +368,12 @@ impl Cagents {
             .filter_map(|id| confirmed.remove(id))
             .filter(|((_, worktree, _), _)| seen.insert(*worktree))
             .collect();
-        let given_up = project_ui::given_up_reason(self.candidates_selection_ui.given_up);
         let before = self.active_workspace.clone();
         let mut tasks = Vec::new();
         for ((project, worktree, path), consent) in targets {
             // Only the checkout the person saw goes: the window must still
             // list it, under the same project and identity, at that path.
-            let blocker = if let Some(reason) = given_up {
-                Some(reason.to_owned())
-            } else if self.listed_worktree(&path) == Some((project, worktree)) {
+            let blocker = if self.listed_worktree(&path) == Some((project, worktree)) {
                 self.selected_worktree_deletion_blocker(project, worktree)
             } else {
                 Some("The worktree changed after you confirmed.".to_owned())
