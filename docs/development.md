@@ -918,9 +918,10 @@ features, packages (`-p`, `--package`) and executables. A build that finds its
 shares free starts at once. Waiting builds line up behind a queue lock, and
 the one at its head takes shares as they free. When only one is free and the
 head needs two, a build behind it that needs one may start on it, so a share
-doesn't lie idle. Once the head has waited 5 minutes there
-(`CAGENTS_BUILD_PASS_SECONDS`) it keeps the shares it gets, so smaller builds
-can't hold it off for good. The shares are the lock files
+doesn't lie idle. Each build that reaches the head allows that for its first 5
+minutes there (`CAGENTS_BUILD_PASS_SECONDS`), then keeps the shares it gets, so
+smaller builds can't hold it off for good. Those that start early do so in no
+fixed order. The shares are the lock files
 `/var/tmp/cagents-cargo.lock`, `.1`, `.2`, ... (`CAGENTS_BUILD_LOCK` names
 the first), and builds offloaded to the host take them too. A caller that may
 not write there, such as a Codex job whose sandbox mounts `/var/tmp`
