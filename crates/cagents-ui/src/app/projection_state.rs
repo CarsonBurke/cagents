@@ -537,7 +537,7 @@ pub(super) fn update_workspace_viewport(
         }
         WorkspaceViewportEvent::PointerFocused { card, .. } => {
             let update = workspace
-                .focus(card)
+                .focus_pressed(card)
                 .unwrap_or_else(|_| ViewportUpdate::unchanged());
             workspace.take_widget_focus_request();
             (update, true)
