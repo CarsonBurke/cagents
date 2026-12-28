@@ -4968,9 +4968,12 @@ twice what it took before. Updates from 0.2.19 are timed without a limit, and a 
 was told to try again shortly, or whose service had just gone, is sent again.
 `--report FILE` keeps every number, with the share of a switch in which something on the
 computer waited for a CPU, the disk or memory (`cpu_stalled`, `io_stalled`,
-`memory_stalled`). From a CPU share of 0.2 on it calls the switch `busy`, as the same two
-releases then took up to three times as long; the limits stay the same. `--quiet SECONDS`
-waits at most that long before a switch for a moment below it. `--keep` keeps the
+`memory_stalled`) and the CPU time used by everybody (`cpu_s`) and by anybody but this proof and
+its private user (`others_cpu_s`). A busy computer takes up to three times as long for the
+same switch. The limits stay the same, but a failure that took too long says `too_busy` if
+it met its limit without the time others can have cost it: `cpu_stalled` times their share
+of the CPU time. A version that keeps the CPUs busy itself isn't excused. `--quiet SECONDS`
+waits at most that long before a switch for a moment with a `cpu_stalled` below 0.2. `--keep` keeps the
 private user's files, with what the service said in `service.log` (`--way update` or
 `--steps`, up to a strike after which a client started it).
 

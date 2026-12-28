@@ -208,26 +208,31 @@ class Commands(unittest.TestCase):
         self.assertGreater(traffic.summary()["refused_as_full"], 0)
         with patch.object(proof.Traffic, "repeat", lambda *_: None):
             failures, _ = self.traffic(None, 0.0)
-        self.assertEqual([kind for kind, _ in failures], ["nothing_asked"] * 3)
+        self.assertEqual([kind for kind, *_ in failures], ["nothing_asked"] * 3)
 
     def test_a_command_may_not_wait_much_longer_than_before_the_switch(self):
-        traffic = proof.Traffic(None, 1)
-        traffic.fail = lambda kind, detail: failures.append((kind, detail))
+        traffic, leg = proof.Traffic(None, 1), {"cpu_stalled": 0.5, "cpu_s": 10.0, "others_cpu_s": 8.0}
+        traffic.fail = lambda kind, detail, **more: failures.append((kind, detail, more))
         before = [("look", at, at + took) for at, took in ((0.0, 0.1), (1.0, 0.15))]
         for since, expected in (([("look", 9.9, 10.45)], []), ([("look", 9.9, 10.65)], ["command_waited_too_long"]),
                                 ([("look", 9.9, 30.0), ("look", 30.0, 50.0)], ["command_waited_too_long"])):
             failures = []
             traffic.done = [(*command, 0, "") for command in (*before, *since)]
             with patch.object(proof.Traffic, "KINDS", ("look",)):
-                traffic.check_waits(10.0, 300)
-            self.assertEqual([kind for kind, _ in failures], expected)
+                traffic.check_waits(10.0, 300, leg)
+            self.assertEqual([kind for kind, *_ in failures], expected)
         self.assertEqual(failures[0][1], "one look took 20100 ms, and 150 ms before the switch; "
                                          "it began -100 ms from the press")
+        self.assertEqual(failures[0][2], {"too_busy": False})
+        failures, traffic.done = [], [(*command, 0, "") for command in (*before, ("look", 9.9, 10.65))]
+        with patch.object(proof.Traffic, "KINDS", ("look",)):
+            traffic.check_waits(10.0, 300, leg)
+        self.assertEqual(failures[0][2], {"too_busy": True})
         failures = []
         traffic.done = [("look", 9.9, 30.0, 0, "")]
         with patch.object(proof.Traffic, "KINDS", ("look",)):
-            traffic.check_waits(10.0, 300)
-        self.assertEqual([kind for kind, _ in failures], ["nothing_asked"])
+            traffic.check_waits(10.0, 300, leg)
+        self.assertEqual([kind for kind, *_ in failures], ["nothing_asked"])
 
 
 class Ending(unittest.TestCase):
@@ -863,7 +868,7 @@ class Installers(unittest.TestCase):
         run.options = SimpleNamespace(strikes=None, unasked=False, installer=15.0, flushes=False, steps=False)
         run.record_failure = lambda kind, area, detail, kill_index: failures.append((kind, detail))
         self.assertEqual(run.replace_service(1, 10, 11), "changed")
-        self.assertEqual([kind for kind, _ in failures], ["option_without_effect"])
+        self.assertEqual([kind for kind, *_ in failures], ["option_without_effect"])
         self.assertIn("--installer", failures[0][1])
 
     def test_a_switch_waits_for_an_installer_that_was_there_first_and_not_much_longer(self):
@@ -1221,6 +1226,40 @@ class Busy(unittest.TestCase):
         with patch.object(proof.Stalls, "read", staticmethod(lambda: next(totals))), \
                 patch.object(proof.time, "monotonic", lambda: next(clock)):
             self.assertEqual(proof.Stalls().shares(), {"cpu_stalled": 0.5, "io_stalled": 0.12})
+
+    def test_only_the_time_others_can_have_cost_is_excused(self):
+        def leg(stalled, others):
+            return {"cpu_stalled": stalled, "cpu_s": 20.0, "others_cpu_s": 20.0 * others}
+        for waited, stalled, others, excused in (
+                (329.2, 0.45, 0.8, True), (310.8, 0.42, 0.8, True), (386.0, 0.45, 0.8, True), (478.0, 0.46, 0.85, True),
+                (30000.0, 0.21, 1.0, False), (30000.0, 0.95, 0.9, False),
+                (900.0, 0.95, 0.1, False),  # the new version itself keeps the CPUs busy
+                (465.0, 0.06, 1.0, False), (None, 0.9, 1.0, False)):
+            with self.subTest(waited=waited, stalled=stalled, others=others):
+                self.assertEqual(proof.only_too_busy(leg(stalled, others), waited, 300), excused)
+        self.assertFalse(proof.only_too_busy({}, 301.0, 300))
+        self.assertFalse(proof.only_too_busy({"cpu_stalled": 0.9}, 301.0, 300))
+
+    def test_the_cpu_time_of_the_proof_and_its_private_user_is_not_others(self):
+        me = os.getpid()
+        def stat(parent, ticks, childrens=0, began=5):
+            return f"1 (a) b) S {parent} {'0 ' * 9}{ticks} 0 {childrens} 0 0 0 0 0 {began} 0".encode()
+        files = {"stat": b"cpu  100 0 50 900 9 0 0 0 0 0\ncpu0 1", f"{me}/stat": stat(1, 10), "7001/stat": stat(me, 20),
+                 "7002/stat": stat(1, 30), "7002/environ": b"HOME=/var/tmp/ti12/home", "7003/stat": stat(7002, 5),
+                 "7004/stat": stat(1, 7), "7004/cmdline": b"kwin\0--socket\0rehearsal-ti12", "7005/stat": stat(1, 40),
+                 "7006/stat": stat(1, 3)}
+        with patch.object(proof.CpuTime, "file", staticmethod(lambda name: files.get(name, b""))), \
+                patch.object(proof.os, "listdir", lambda _: ["stat", str(me), *map(str, range(7001, 7008))]), \
+                patch.object(proof.os, "sysconf", lambda _: 100):
+            spent = proof.CpuTime("/var/tmp/ti12")
+            # The private user's service is ending, 7006 has reaped another of theirs, and 7007 is new.
+            files |= {"stat": b"cpu  300 0 50 900 9 0 0 0 0 0", "7002/stat": stat(1, 130), "7002/environ": b"",
+                      "7005/stat": stat(1, 90), "7006/stat": stat(1, 4, childrens=5000), "7007/stat": stat(1, 9)}
+            self.assertEqual(spent.since(), {"cpu_s": 2.0, "others_cpu_s": 0.6})
+            files["7005/stat"] = stat(1, 2, began=77)  # another process by the same number; what ended isn't known
+            self.assertEqual(spent.since(), {"cpu_s": 2.0, "others_cpu_s": 0.12})
+            files.clear()
+            self.assertEqual(spent.since(), {})
 
     def quiet(self, shares, patience):
         now, left = [0.0], list(shares)

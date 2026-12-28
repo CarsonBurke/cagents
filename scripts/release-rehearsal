@@ -471,10 +471,7 @@ def prove(source, feed, report, log):
             raise
     try:
         said = json.loads(report.read_text())
-        failures = said["failures"]
-        # A release up to 0.2.19 has an installer fetch the next one from a file.
-        whole = (said["draft_left"] is True and said["restarted_ms"] is not None
-                 and bool(said["github_bytes"] or said["legs"][0]["way"] == "install"))
+        failures, whole = said["failures"], got_to_the_end(said)
     except (OSError, ValueError, KeyError, IndexError):
         return None
     if (proof.returncode == 0) != (not failures) or not failures and not whole:
@@ -483,12 +480,18 @@ def prove(source, feed, report, log):
     return real if real or not failures else None
 
 
+def got_to_the_end(said):
+    # A release up to 0.2.19 has an installer fetch the next one from a file.
+    return (said["draft_left"] is True and said["restarted_ms"] is not None
+            and bool(said["github_bytes"] or said["legs"][0]["way"] == "install"))
+
+
 def update_from(source, feed, kept):
     """What failed in the update from `source`, or None if nothing could be said.
 
     The host is everybody's, so one update that only took too long is done once more. It
-    passes only if that one met every limit. If the host was too busy both times, that says
-    nothing."""
+    passes only if that one met every limit. If others' work explains it both times, that
+    says nothing."""
     report, log = (kept / f"from-{source}.{kind}" for kind in ("json", "log"))
     failures = prove(trusting(source), feed, report, log)
     if failures and all(failure["kind"] in TOO_SLOW for failure in failures):
@@ -499,15 +502,22 @@ def update_from(source, feed, kept):
         if failures and all(failure["kind"] in TOO_SLOW for failure in failures):
             busy.append(stall_of(report))
             if None not in busy:
-                raise Busy(f"only too slow from {source}, while something waited for a CPU "
+                raise Busy(f"only too slow from {source}, while others' work kept the CPUs from it "
                            f"{' and '.join(f'{share:.0%}' for share in busy)} of the time")
     return failures
 
 
 def stall_of(report):
-    """How much of its switch something waited for a CPU, if that was too much to judge how long it took."""
-    legs = [leg for leg in json.loads(report.read_text())["legs"] if leg.get("failures")]
-    return max(leg["cpu_stalled"] for leg in legs) if legs and all(leg.get("busy") for leg in legs) else None
+    """How much of a switch others' work took the CPUs, if the update got to its end and that explains all that failed
+    in it, the harness's own failures too."""
+    said = json.loads(report.read_text())
+    try:
+        whole = got_to_the_end(said)
+    except (KeyError, IndexError):
+        return None
+    if whole and all(failure.get("too_busy") is True for failure in said["failures"]):
+        return max(leg.get("stalled_by_others", 0.0) for leg in said["legs"])
+    return None
 
 
 def record(sha, state, says):

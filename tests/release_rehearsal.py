@@ -402,29 +402,39 @@ class Runner(unittest.TestCase):
                 for name, tries_left in (("from-0.2.19-slow", 2), ("from-0.2.19", 1)):
                     self.assertEqual(json.loads((self.state / f"{name}.json").read_text())["left"], tries_left)
 
-    def test_too_slow_counts_only_if_the_host_was_quiet_enough_to_tell(self):
-        slow = {"kind": "client_waited_too_long", "area": "startup", "detail": "388 ms"}
-        lost = {"kind": "draft_lost", "area": "windows", "detail": "gone"}
-        busy, quiet = ({"failures": 1, "cpu_stalled": share, "busy": share > 0.2} for share in (0.51, 0.09))
-        unsaid = {"failures": 1}  # a computer that doesn't say how busy it is
+    def test_too_slow_says_nothing_only_if_others_work_explains_all_of_it_twice(self):
+        whole = {"draft_left": True, "restarted_ms": 1200, "github_bytes": 9,
+                 "legs": [{"stalled_by_others": 0.1}, {"stalled_by_others": 0.41}]}
+        slow, explained, crashed, lost = (
+            {"kind": kind, "area": area, "detail": "", **more} for kind, area, more in (
+                ("client_waited_too_long", "startup", {"too_busy": False}),
+                ("command_waited_too_long", "switch", {"too_busy": True}),
+                ("harness_exception", "harness", {}), ("draft_lost", "windows", {})))
 
         def update(*tries):
-            left = list(tries)
-
-            def prove(_, __, report, log):
-                failures, leg = left.pop(0)
-                report.write_text(json.dumps({"legs": [{"failures": 0}, leg]}))
-                log.write_text("")
-                return failures
-            with patch.object(rehearsal, "trusting", lambda version: version), patch.object(rehearsal, "prove", prove):
+            left, script = list(tries), self.state / "prove-update"
+            script.write_text("#!/bin/sh\nn=$(cat $0.n 2>/dev/null || echo 0); echo $((n + 1)) > $0.n\n"
+                              + "".join(f"[ $n != {n} ] || {{ echo '{json.dumps(said)}' > {self.state}/from-0.2.22.json; "
+                                        f"exit {int(bool(said['failures']))}; }}\n" for n, said in enumerate(left)))
+            script.chmod(0o755)
+            Path(f"{script}.n").unlink(missing_ok=True)
+            with patch.object(rehearsal, "trusting", lambda version: version), \
+                    patch.object(rehearsal, "SCRIPTS", self.state):
                 return rehearsal.update_from("0.2.22", "feed", self.state)
 
-        with self.assertRaisesRegex(rehearsal.Busy, "only too slow from 0.2.22, .* 51% and 51% of the time"):
-            update(([slow], busy), ([slow], busy))
-        for first, second in ((quiet, quiet), (busy, quiet), (quiet, busy), (busy, unsaid), (unsaid, busy)):
-            self.assertEqual(update(([slow], first), ([slow], second)), [slow])
-        self.assertEqual(update(([slow], busy), ([lost], busy)), [lost])
-        self.assertEqual(update(([slow], busy), ([], busy)), [])
+        def report(*failures, **other):
+            return whole | {"failures": list(failures)} | other
+        busy, quiet = report(explained), report(explained, slow)
+        with self.assertRaisesRegex(rehearsal.Busy, "only too slow from 0.2.22, .* 41% and 41% of the time"):
+            update(busy, busy)
+        self.assertEqual(update(busy, quiet), [explained, slow])
+        self.assertEqual(update(quiet, busy), [explained])
+        for halfway in (report(explained, crashed), report(explained, crashed, restarted_ms=None),
+                        report(explained, restarted_ms=None), report(explained, draft_left=False)):
+            for tries in ((halfway, halfway), (busy, halfway), (halfway, busy)):
+                self.assertEqual(update(*tries), [explained])
+        self.assertEqual(update(busy, report(explained, lost)), [explained, lost])
+        self.assertEqual(update(busy, report()), [])
 
     def test_a_busy_host_never_passes_or_hides_a_failure_and_is_given_up(self):
         def updates(**ends):

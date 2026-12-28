@@ -68,8 +68,8 @@ FIRST_ANSWER_MS = 300
 # What an agent with too much to do answers, whether or not there is an update.
 QUEUE_FULL = re.compile(r"already has \d+ prompts waiting")
 USABLE_MS = 2000
-# From this share of the time on in which something waited for a CPU, what a switch takes says more about the computer
-# than about the version. The same two releases switched in 137 to 179 ms below it and in up to 478 ms above.
+# `--quiet` waits while something waits for a CPU for this share of the time or more. The same two releases switched
+# in 137 to 179 ms below it and in up to 478 ms above.
 BUSY = 0.2
 QUIET_SECONDS = 5.0
 # How long a new version is on trial: `TRIAL` in crates/cagents-host/src/supervisor.rs.
@@ -668,10 +668,10 @@ class Traffic:
             self.fail("request_failed",
                       f"{what} {len(times)} times within {times[-1] - times[0]:.1f} s: {said[:400]}")
 
-    def fail(self, kind, detail):
-        self.proof.record_failure(kind, "switch", detail, kill_index=self.kill_index)
+    def fail(self, kind, detail, **more):
+        self.proof.record_failure(kind, "switch", detail, kill_index=self.kill_index, **more)
 
-    def check_waits(self, pressed, limit_ms):
+    def check_waits(self, pressed, limit_ms, leg):
         """No command may take much longer than such commands took before the switch: twice that and `limit_ms`."""
         for what in self.KINDS:
             before, since = [], []
@@ -680,11 +680,12 @@ class Traffic:
                     (since if ended > pressed else before).append(((ended - started) * 1000.0, started - pressed))
             if not before:
                 self.fail("nothing_asked", f"no {what} ended before the switch, so none shows what it usually takes")
-            elif since and max(since)[0] > 2 * max(before)[0] + limit_ms:
+            elif since and max(since)[0] > (limit := 2 * max(before)[0] + limit_ms):
                 took, began = max(since)
                 self.fail("command_waited_too_long",
                           f"one {what} took {took:.0f} ms, and {max(before)[0]:.0f} ms before the switch; "
-                          f"it began {began * 1000.0:+.0f} ms from the press")
+                          f"it began {began * 1000.0:+.0f} ms from the press",
+                          too_busy=only_too_busy(leg, took, limit))
 
     def first_success(self, after):
         """When a command that began after `after` was first answered well."""
@@ -987,6 +988,66 @@ class Stalls:
         took = max(time.monotonic() - self.began, 1e-6)
         return {f"{what}_stalled": round((total - self.before[what]) / took, 2)
                 for what, total in self.read().items() if what in self.before}
+
+
+class CpuTime:
+    """The CPU seconds that the computer uses from now on, and those of them that neither `root`'s processes nor this
+    proof's do. Of others' processes only those that still run in the end are counted, so that is too low if anything."""
+
+    def __init__(self, root):
+        self.root = os.fsencode(Path(root).name)
+        self.ours = set()
+        self.before = self.read()
+
+    @staticmethod
+    def file(name):
+        try:
+            return Path("/proc", name).read_bytes()
+        except OSError:
+            return b""
+
+    def read(self):
+        """What everybody has used, and each of the others' processes; None where /proc doesn't say."""
+        whole = self.file("stat").split(b"\n", 1)[0].split()[1:]
+        if not whole:
+            return None
+        used, parents, ours = {}, {}, {os.getpid()}
+        for pid in (int(entry) for entry in os.listdir("/proc") if entry.isdigit()):
+            if stat := self.file(f"{pid}/stat"):
+                fields = stat.rsplit(b")", 1)[1].split()
+                # Not what its children used: whoever reaps the old service would have used all that it ever did.
+                parents[pid], used[pid, fields[19]] = int(fields[1]), int(fields[11]) + int(fields[12])
+                # One that is ending no longer says whose it is.
+                if ((pid, fields[19]) in self.ours or self.root in self.file(f"{pid}/environ")
+                        or self.root in self.file(f"{pid}/cmdline")):
+                    ours.add(pid)
+        while more := {pid for pid, parent in parents.items() if parent in ours} - ours:
+            ours |= more
+        self.ours |= {process for process in used if process[0] in ours}
+        user, nice, system, _idle, _iowait, irq, softirq, *_ = map(int, whole)
+        return user + nice + system + irq + softirq, {
+            process: spent for process, spent in used.items() if process not in self.ours}
+
+    def since(self):
+        """What everybody and what others used since this was made."""
+        now = self.read()
+        if not now or not self.before:
+            return {}
+        everybody = now[0] - self.before[0]
+        others = sum(spent - self.before[1].get(process, 0) for process, spent in now[1].items())
+        ticks = os.sysconf("SC_CLK_TCK")
+        return {"cpu_s": round(everybody / ticks, 2), "others_cpu_s": round(min(others, everybody) / ticks, 2)}
+
+
+def stalled_by_others(leg):
+    """The share of a switch in which something waited for a CPU because of others' work: theirs of all that waiting
+    is as large as theirs of all the CPU time used."""
+    return leg.get("cpu_stalled", 0.0) * leg.get("others_cpu_s", 0.0) / leg["cpu_s"] if leg.get("cpu_s") else 0.0
+
+
+def only_too_busy(leg, waited_ms, limit_ms):
+    """Whether what took too long would have met its limit but for the time others' work can have cost it."""
+    return waited_ms is not None and waited_ms * (1.0 - stalled_by_others(leg)) <= limit_ms
 
 
 def wait_for_quiet(patience):
@@ -1502,7 +1563,7 @@ class Proof(torture.TortureRun):
             striker = Striker(strike, self.root, pinned_pid, watch, begun, family) if strike else None
             if striker:
                 striker.start()
-            stalls = Stalls()
+            cpu_time, stalls = CpuTime(self.root), Stalls()
             begun.set()
             if installer and not self.asks_itself and not installer.at_work.wait(10.0):
                 raise RuntimeError("the installer didn't get the launch fence within 10 s")
@@ -1512,9 +1573,8 @@ class Proof(torture.TortureRun):
                 pid = self.settled(watch)
             else:
                 usable, pid = self.switched(leg, target, watch, pressed, pinned_pid, installer)
-            leg.update(stalls.shares())
-        if "cpu_stalled" in leg:
-            leg["busy"] = leg["cpu_stalled"] >= BUSY
+            leg.update(stalls.shares(), **cpu_time.since())
+        leg["stalled_by_others"] = round(stalled_by_others(leg), 2)
         if self.before_switch:
             leg["quiet"] = self.before_switch
         leg["processes"] = family.summary(pressed)
@@ -1544,9 +1604,9 @@ class Proof(torture.TortureRun):
         if not trace and (leg["longest_wait_ms"] is None or leg["longest_wait_ms"] > limit):
             self.record_failure("client_waited_too_long", "startup",
                                 f"{leg['longest_wait_ms']} ms without a serving service, not {limit}",
-                                kill_index=leg["leg"])
+                                kill_index=leg["leg"], too_busy=only_too_busy(leg, leg["longest_wait_ms"], limit))
         if traffic and not trace:
-            traffic.check_waits(pressed, limit)
+            traffic.check_waits(pressed, limit, leg)
         leg["press_to_serving_ms"] = round((usable - pressed) * 1000.0, 1)
         self.run_on(self.version_of(pid, target))
         leg["ended_on"] = self.version
