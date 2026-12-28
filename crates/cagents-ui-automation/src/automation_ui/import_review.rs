@@ -9,7 +9,7 @@ use super::{AUTOMATION_PROVIDERS, COMPACT_HEADER_WIDTH, formatting::*, page};
 use crate::{
     agent_execution::{Surface, Target},
     automations::{
-        CommandChoice, Definition, REMOVED_SINCE, Request,
+        CommandChoice, Definition, PromptScope, REMOVED_SINCE, Request,
         share::{OpenProject, Project, Shared},
     },
     design::{self, space},
@@ -436,7 +436,11 @@ fn facts(bot: &Bot, definition: &Definition, calendar: &Calendar) -> Vec<(&'stat
         .enumerate()
         .map(|(at, when)| {
             let name = if at == 0 { "Trigger" } else { "Also" };
-            (name, trigger_in_full(when, calendar))
+            let mut starts = trigger_in_full(when, calendar);
+            if when.scope() == Some(PromptScope::Everywhere) {
+                starts.push_str(", in every project");
+            }
+            (name, starts)
         })
         .collect();
     facts.extend(precheck_in_full(definition).map(|first| ("First runs", first)));
