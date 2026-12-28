@@ -634,6 +634,7 @@ impl Cagents {
                         "closing a new terminal its shared view does not list"
                     );
                 }
+                self.keep_stopped_queue(id);
                 self.detach_shared_pane(id);
                 continue;
             }

@@ -332,6 +332,28 @@ impl Cagents {
         self.record_kept_draft(card, draft, unsent)
     }
 
+    /// Keeps what a stopped chat's queue left, as a shared view takes its pane.
+    /// The pane goes without asking, as nothing written is left in it, so this
+    /// is all that still says a message was queued.
+    pub(in crate::app) fn keep_stopped_queue(&mut self, card: CardId) {
+        let runtime = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime),
+            _ => self.chat_ui.parked.get(&card),
+        };
+        let left = runtime.is_some_and(|runtime| {
+            runtime.restored_waiting.is_some()
+                || (runtime.latest_snapshot().exited
+                    && runtime.waiting_messages().iter().any(|message| {
+                        !(runtime.restored_queue.as_ref())
+                            .is_some_and(|receipt| receipt.contains(&message.id))
+                    }))
+        });
+        if left {
+            let kept = self.keep_unsent_on_close(card);
+            self.report_kept_chat_work(&[(card, kept)]);
+        }
+    }
+
     /// A visibility change can remove the pane while the automation keeps
     /// its actor. Save the window's unfinished work for the same CardId.
     pub(in crate::app) fn keep_unsent_on_automation_hide(&mut self, card: CardId) {
@@ -2258,7 +2280,17 @@ pub(in crate::app) mod tests {
     fn a_chat_reopened_after_its_channel_was_deleted_tells_of_anothers_message() {
         use crate::app::channel_ui;
         use crate::app::chat_ui::tests::{prompt_of_its_owner, publish};
-        for with_own in [false, true] {
+        use crate::workspace_model::views::{Scope, View};
+        // The registry can say the pane is gone before this window's deletion
+        // is through, and before the window has read that the chat stopped.
+        for (with_own, told, pane_first) in [
+            (false, true, false),
+            (true, true, false),
+            (false, true, true),
+            (true, true, true),
+            (false, false, true),
+            (true, false, true),
+        ] {
             let mut app = crate::app::tests::context_inspector_test_app(false);
             let project = tempfile::tempdir().unwrap();
             let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
@@ -2292,7 +2324,24 @@ pub(in crate::app) mod tests {
                 snapshot.busy = false;
                 snapshot.exited = true;
             });
-            app.chat_runtime_mut(target).unwrap().restore_exited_queue();
+            if told {
+                app.chat_runtime_mut(target).unwrap().restore_exited_queue();
+            }
+            if pane_first {
+                let scope = Scope::Channel(channel);
+                app.initialize_terminal_save_test_scope(scope.clone());
+                app.workspace_model.views = vec![View {
+                    scope,
+                    revision: 1,
+                    panes: Vec::new(),
+                    retired: vec![card],
+                    chat_pane_successions: Vec::new(),
+                }];
+                drop(app.reconcile_shared_views());
+                // What the person wrote holds the pane until they delete it.
+                let held = with_own && told;
+                assert_eq!(app.card_state(card).unwrap().existence.is_open(), held);
+            }
             drop(app.handle_channel_ui(channel_ui::Action::SessionsClosed(
                 channel,
                 operation,
@@ -2311,7 +2360,7 @@ pub(in crate::app) mod tests {
                 Some(
                     "A message marked as sent by another agent or cagents was still queued when this chat stopped. It isn’t in your draft."
                 ),
-                "with the person's own: {with_own}"
+                "with the person's own: {with_own}, told: {told}, pane first: {pane_first}"
             );
             assert_eq!(notice.unwrap().others, [theirs]);
 
