@@ -356,6 +356,39 @@ mod tests {
         assert_eq!(history.traverse(&mut restore, -1), None);
     }
 
+    /// The person goes on before the browser has said what the page went
+    /// through: whether it had committed the page by then or not, its list is
+    /// the history.
+    #[test]
+    fn going_on_in_a_page_that_just_arrived_keeps_its_history_right() {
+        let arrive = || {
+            let mut restore = fresh("b");
+            let mut history = PaneHistory::default();
+            history.arrived(&mut restore);
+            assert!(history.navigate(&mut restore, url("x")));
+            assert_eq!(shown(&restore), (urls(&["b", "x"]), 1, url("x")));
+            (restore, history)
+        };
+        // It gave up the page it was still loading, and "x" redirected.
+        let (mut restore, mut history) = arrive();
+        report(&mut history, &mut restore, &["y"], 0);
+        assert_eq!(shown(&restore), (urls(&["y"]), 0, url("y")));
+        // It says what it had before it takes up the load.
+        let (mut restore, mut history) = arrive();
+        report(&mut history, &mut restore, &["a", "b"], 1);
+        report(&mut history, &mut restore, &["a", "b", "x"], 2);
+        assert_eq!(shown(&restore), (urls(&["a", "b", "x"]), 2, url("x")));
+        assert_eq!(history.traverse(&mut restore, -1), Some(Some(Step::Back)));
+        // Back before either page is there loads the first one again.
+        let (mut restore, mut history) = arrive();
+        assert_eq!(
+            history.traverse(&mut restore, -1),
+            Some(Some(Step::Load(url("b"))))
+        );
+        report(&mut history, &mut restore, &["b"], 0);
+        assert_eq!(shown(&restore), (urls(&["b"]), 0, url("b")));
+    }
+
     #[test]
     fn three_pages_survive_hibernation_with_back_and_forward_and_the_scroll() {
         let mut restore = fresh("a");
