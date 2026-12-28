@@ -12,6 +12,8 @@
 //! which the service knows one it delivered before. What no longer applies is
 //! let go of without a word. What may have been carried out all the same, and
 //! would be carried out twice, is not repeated: the reader is told instead.
+//! Messages written after one of those are the reader's again: they may rest
+//! on what it said.
 //!
 //! A chat that doesn't come back in that time ends them as it does any command
 //! that fails.
@@ -23,6 +25,9 @@ use chat::client::{CommandFailure, Fate};
 /// How soon a command goes again that a connected chat turned away, as it does
 /// while the process that keeps it moves from one service to the next.
 const TURNED_AWAY_WAIT: Duration = Duration::from_millis(250);
+
+/// Said at the composer of messages written after a [`Verdict::Lost`] one.
+const EARLIER_UNCONFIRMED: &str = "An earlier message may not have arrived, so what you wrote after it wasn't sent. Check the chat, then send it.";
 
 /// How a command went before it goes again.
 #[derive(Default)]
@@ -496,7 +501,8 @@ impl Cagents {
         Task::batch([sorted, again, meanwhile])
     }
 
-    /// Lets go of what doesn't go again.
+    /// Lets go of what doesn't go again. Where that is a message that is
+    /// [`Verdict::Lost`], none written after it goes by itself.
     fn sort_out_put_off(&mut self, target: Target) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
@@ -504,6 +510,7 @@ impl Cagents {
         let snapshot = runtime.snapshot.clone();
         let items = runtime.presents();
         let mut tasks = Vec::new();
+        let mut lost = false;
         for let_go in runtime.commands.sort_out(&snapshot, items) {
             let Some(runtime) = self.chat_runtime_mut(target) else {
                 break;
@@ -524,7 +531,7 @@ impl Cagents {
                         runtime.commands.keep_lost(message);
                     }
                     runtime.let_go_as_unconfirmed(&mut pending);
-                    self.persist();
+                    lost = true;
                 }
                 // The chat names the fork, which opens or already has.
                 LetGo::Untold(Command::Branch { .. })
@@ -536,6 +543,14 @@ impl Cagents {
                     runtime.note_attempt(refused::untold(&command));
                 }
             }
+        }
+        if lost {
+            if let Some(runtime) = self.chat_runtime_mut(target)
+                && runtime.return_written_after_lost()
+            {
+                runtime.note_attempt(EARLIER_UNCONFIRMED);
+            }
+            self.persist();
         }
         Task::batch(tasks)
     }
@@ -595,6 +610,16 @@ impl Cagents {
 }
 
 impl Runtime {
+    /// Returns to the composer, in order, the messages that wait behind one
+    /// that is [`Verdict::Lost`]. Whether there were any.
+    fn return_written_after_lost(&mut self) -> bool {
+        let withdrawn = self.commands.withdraw_blocked_prompts();
+        let returned = !withdrawn.outgoing.is_empty() || !self.followups.is_empty();
+        self.take_back_lined_up(withdrawn.outgoing);
+        self.prepare_local_prompt();
+        returned
+    }
+
     /// Lets go of `pending`, which has nothing left to act on, without a word.
     /// What the reader typed for it stays theirs.
     fn let_go_of_moot(&mut self, mut pending: PendingCommand) {

@@ -46330,6 +46330,41 @@ fn a_reopened_chat_does_not_return_a_receipt_read_under_its_earlier_id() {
     }
 }
 
+/// A move to another account saves what an earlier process left with what it
+/// holds itself. Where it then sends only some of it, the rest is offered as
+/// one receipt under the chat's new ID, also what the draft took before the
+/// service heard of it.
+#[test]
+fn a_receipt_merged_by_a_move_returns_only_what_the_draft_has_not_taken() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let (mut app, card, _) = live_app_for(provider, Some(KNOWN_THREAD));
+        let source = chat_runtime(&app, card).session.clone();
+        let taken = provider_message("left-1", "Left by an earlier process");
+        let unsent = provider_message("held-2", "Not sent by the move");
+        let mut earlier = source.clone();
+        earlier.id = TerminalId::new();
+        chat_runtime_mut(&mut app, card).session.id = earlier.id;
+        let receipt = CompletedChatQueue::new(earlier, vec![taken.clone()], false).unwrap();
+        drop(app.restore_completed_chat_queues(card, vec![receipt], true));
+        chat_runtime_mut(&mut app, card).session.id = source.id;
+
+        let merged = vec![taken, unsent];
+        let key = completed_queue_key(source.id, &merged).unwrap();
+        let receipt = CompletedChatQueue::new(source, merged, false).unwrap();
+        drop(app.restore_completed_chat_queues(card, vec![receipt], true));
+        let text = chat_runtime(&app, card).composer.text();
+        let mut lines: Vec<_> = text.trim().lines().collect();
+        lines.sort_unstable();
+        assert_eq!(
+            lines,
+            ["Left by an earlier process", "Not sent by the move"],
+            "{provider:?}"
+        );
+        // The service lets go of all of it.
+        assert!(app.returned_chat_queue(card, key));
+    }
+}
+
 /// Another chat's receipt can name the same message IDs: nothing shows that a
 /// provider never repeats them. It is still that chat's own, as is one whose
 /// conversation isn't known.

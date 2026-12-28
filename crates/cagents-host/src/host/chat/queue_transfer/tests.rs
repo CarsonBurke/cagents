@@ -722,16 +722,17 @@ fn an_ended_queue_is_saved_beside_what_a_move_still_sends() {
         account_scope: None,
         confirmed_session: None,
     };
-    let archive = Archive::new(root.path(), "b".into());
+    let archive = Arc::new(Archive::new(root.path(), "b".into()));
     let [moving, ended] = [Uuid::new_v4(), Uuid::new_v4()];
-    archive.hold_for_move(moving);
+    let hold = Arc::clone(&archive).hold_for_move(moving);
     archive
         .retain_after_earlier(moved.clone(), moved, moving, queue("P3"))
         .unwrap();
     archive
         .retain_after_earlier(successor.clone(), successor.clone(), ended, queue("P2"))
         .unwrap();
-    archive.release_from_move(moving);
+    drop(hold);
+    assert!(!archive.is_held_for_move(moving));
     for (execution, id) in [(moving, "P3"), (ended, "P2")] {
         let kept = archive
             .read_for_test(&successor, Some(execution))
@@ -740,6 +741,22 @@ fn an_ended_queue_is_saved_beside_what_a_move_still_sends() {
         assert_eq!(kept.messages.len(), 1);
         assert_eq!(kept.messages[0].id, id);
     }
+}
+
+/// A move that panics doesn't keep the messages it held from every window until
+/// the daemon ends.
+#[test]
+fn a_move_that_panics_lets_go_of_what_it_held() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let archive = Arc::new(Archive::new(root.path(), "b".into()));
+    let moving = Uuid::new_v4();
+    let moved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _hold = Arc::clone(&archive).hold_for_move(moving);
+        assert!(archive.is_held_for_move(moving));
+        std::panic::resume_unwind(Box::new("fixture"));
+    }));
+    assert!(moved.is_err());
+    assert!(!archive.is_held_for_move(moving));
 }
 
 /// Codex can crash again before any window has taken what it left the first

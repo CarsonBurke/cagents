@@ -20,7 +20,7 @@ const KEPT_ATTACHMENT_BYTES: usize = if cfg!(test) { 1 << 20 } else { 256 << 20 
 
 /// The conversation a queue was left in: what stays the same when reopening it
 /// gives its chat another ID.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct QueueConversation {
     provider: Provider,
     session: String,
@@ -949,6 +949,30 @@ impl Cagents {
             self.give_up_kept_queue(closed, key.0, &queue);
         }
         returned
+    }
+
+    /// What of `source`'s receipt `messages` no draft has taken yet, now taken.
+    /// A move to another account keeps together what the conversation left
+    /// before and since, under its new ID, also where a draft already took the
+    /// earlier ones and the service had yet to hear of it. Like
+    /// [`Self::settle_queue_under_other_ids`], this goes by message ID only
+    /// within one conversation.
+    pub(super) fn take_unreturned_messages(
+        &mut self,
+        source: &chat::Session,
+        mut messages: Vec<chat::QueuedMessage>,
+    ) -> Vec<chat::QueuedMessage> {
+        if matches!(source.launch.provider, Provider::Claude | Provider::Codex)
+            && let Some(conversation) = QueueConversation::of(source)
+        {
+            let returned = self
+                .chat_ui
+                .returned_queue_messages
+                .entry(conversation)
+                .or_default();
+            messages.retain(|message| returned.insert(message.id.clone()));
+        }
+        messages
     }
 
     pub(super) fn checkpoint_returned_chat_queue(
