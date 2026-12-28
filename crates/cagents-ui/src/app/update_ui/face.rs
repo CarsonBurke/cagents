@@ -66,6 +66,12 @@ impl Face {
         Some(design::ROW_ICON_SIZE as f32 + space::XS + 2.0 * space::S + text + 4.0)
     }
 
+    /// Measures the button's label again, in a font that has changed.
+    pub(super) fn measure_again(&mut self) {
+        self.chip = None;
+        self.measure();
+    }
+
     fn measure(&mut self) {
         let label = self.button().map(|button| chip_label(&button));
         if label != self.chip.map(|(label, _)| label) {
@@ -626,5 +632,33 @@ impl Cagents {
             computers: status.exceptions(),
             linked_computers: status.linked_computers(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As in `a_font_change_measures_the_tabs_titles_again`, this comes back
+    /// to the default typography, which is the whole process's.
+    #[test]
+    fn a_font_change_measures_the_button_again() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let status = serde_json::from_value(serde_json::json!({
+            "here": {"running": "0.2.20"},
+            "offer": {"version": "0.2.21"},
+        }))
+        .unwrap();
+        drop(app.update_update_ui(Action::Stands(Box::new(status))));
+        let measured = app.update_ui.face.chip.unwrap();
+        assert!(measured.1 > 1.0);
+
+        app.update_ui.face.chip = Some((measured.0, 1.0));
+        let previous = crate::settings::AppSettings {
+            interface_font_size: *crate::settings::INTERFACE_FONT_SIZE_RANGE.end(),
+            ..app.settings.clone()
+        };
+        drop(app.synchronize_settings(&previous));
+        assert_eq!(app.update_ui.face.chip, Some(measured));
     }
 }

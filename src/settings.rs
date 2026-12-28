@@ -4172,10 +4172,11 @@ fn error_path(path: &serde_path_to_error::Path) -> Option<Vec<Segment>> {
 }
 
 /// The one top-level setting that fails validation with `error`: the first
-/// whose default in its place clears the error or turns it into another.
-/// Only a setting that differs from its default can be the cause, and each
-/// setting fails validation with a message of its own. The shortcut table
-/// says itself which action fails; see `blamed_action`.
+/// whose default in its place clears the error or turns it into another. The
+/// default of a setting `defaults` lacks is to be absent, as
+/// `editor_font_size` is. Only a setting that differs from its default can be
+/// the cause, and each setting fails validation with a message of its own.
+/// The shortcut table says itself which action fails; see `blamed_action`.
 fn invalid_setting(
     read: &toml::Value,
     defaults: &toml::Value,
@@ -4186,11 +4187,11 @@ fn invalid_setting(
         .keys()
         .filter(|key| !matches!(key.as_str(), "schema_version" | "keyboard_shortcuts"))
         .map(|key| vec![Segment::Key(key.clone())])
-        .filter(|path| get(defaults, path).is_some_and(|default| get(read, path) != Some(default)))
+        .filter(|path| get(read, path) != get(defaults, path))
         .find(|path| {
             let mut trial = read.clone();
-            if let (Some(value), Some(default)) = (get_mut(&mut trial, path), get(defaults, path)) {
-                *value = default.clone();
+            if set_aside_value(&mut trial, defaults, path).is_none() {
+                return false;
             }
             trial
                 .try_into::<AppSettings>()

@@ -29,6 +29,7 @@ pub struct Setting<'a, Message> {
     stacked: bool,
     switch: bool,
     keywords: String,
+    choices: &'a [String],
 }
 
 impl<'a, Message: Clone + 'a> Setting<'a, Message> {
@@ -81,11 +82,19 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
         self
     }
 
+    /// A long list of values the setting offers, each of which finds it.
+    pub fn choices(mut self, choices: &'a [String]) -> Self {
+        self.choices = choices;
+        self
+    }
+
     fn matches(&self, context: &str, query: &str) -> bool {
-        matches(
-            &format!("{context} {} {} {}", self.label, self.detail, self.keywords),
-            query,
-        )
+        let text = format!("{context} {} {} {}", self.label, self.detail, self.keywords);
+        matches(&text, query)
+            || !self.choices.is_empty()
+                && query.split_whitespace().all(|word| {
+                    matches(&text, word) || self.choices.iter().any(|choice| matches(choice, word))
+                })
     }
 
     /// One row: the name, with what the choice depends on beneath it, and
@@ -249,6 +258,7 @@ pub fn field<'a, Message: Clone + 'a>(
         stacked: false,
         switch: false,
         keywords: label.to_lowercase().replace([' ', '-'], "_"),
+        choices: &[],
     }
 }
 

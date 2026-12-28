@@ -3731,15 +3731,13 @@ impl Runtime {
         // and a long one should not be read three lines at a time through a
         // scrollbar. `Shrink` measures the editor's wrapped extent, so a
         // single long line that wraps counts as the rows it actually draws,
-        // which counting newlines could not see. The ceiling keeps a very
-        // long paste from squeezing the transcript out, past which the editor
-        // scrolls as before.
+        // which counting newlines could not see. Past the ceiling the editor
+        // scrolls.
         let chat_size = design::text_transcript();
-        let composer_ceiling = 12.0 * composer_line_height() + 2.0 * composer_inset_y();
         let composer_ceiling = if place.fitted {
-            composer_ceiling.min(self.boxed_text_ceiling(pane_height))
+            composer_lines_ceiling(chat_size).min(self.boxed_text_ceiling(pane_height))
         } else {
-            composer_ceiling
+            composer_ceiling(chat_size, pane_height)
         };
         let suggestion = if available && !transitioning {
             self.prompt_suggestion()

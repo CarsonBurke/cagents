@@ -1249,6 +1249,7 @@ impl Cagents {
             design::set_typography(design::TypographyConfig::from_settings(&self.settings));
             // Each tab's title was measured in the font before.
             self.card_chrome.clear();
+            self.measure_update_chips_again();
         }
         if previous.editor_font_family() != self.settings.editor_font_family()
             || previous.editor_font_size() != self.settings.editor_font_size()

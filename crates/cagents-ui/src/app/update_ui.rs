@@ -2149,13 +2149,7 @@ impl Cagents {
         };
         // A wait that ended, or a review that came up, takes the popover.
         let task = Task::batch([task, self.reconcile_update_popup()]);
-        let label = self.idle_wait().map(|wait| wait.label());
-        if label.as_ref() != self.update_ui.waiting_chip.as_ref().map(|(label, _)| label) {
-            self.update_ui.waiting_chip = label.map(|label| {
-                let width = super::chrome_ui::measure_tab_title(&label);
-                (label, width)
-            });
-        }
+        self.measure_waiting_chip();
         match (asked, self.update_ui.confirmation.is_some()) {
             // Before `task`, which may show the session a review named.
             (true, false) => Task::batch([self.focus_after_dialog(), task]),
@@ -2165,6 +2159,23 @@ impl Cagents {
             ]),
             _ => task,
         }
+    }
+
+    fn measure_waiting_chip(&mut self) {
+        let label = self.idle_wait().map(|wait| wait.label());
+        if label.as_ref() != self.update_ui.waiting_chip.as_ref().map(|(label, _)| label) {
+            self.update_ui.waiting_chip = label.map(|label| {
+                let width = super::chrome_ui::measure_tab_title(&label);
+                (label, width)
+            });
+        }
+    }
+
+    /// Measures the header's update chips again, in a font that has changed.
+    pub(super) fn measure_update_chips_again(&mut self) {
+        self.update_ui.face.measure_again();
+        self.update_ui.waiting_chip = None;
+        self.measure_waiting_chip();
     }
 
     pub(super) fn resume_deferred_update_review(&mut self, task: Task<Message>) -> Task<Message> {

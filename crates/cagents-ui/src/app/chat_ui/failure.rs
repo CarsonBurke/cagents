@@ -2578,7 +2578,7 @@ impl Runtime {
                 widget::scrollable(
                     widget::container(selectable_prose::logical_text(
                         vec![iced::widget::text::Span::new(preview.to_owned())].into(),
-                        design::TEXT_CAPTION.into(),
+                        design::text_caption().into(),
                         iced::Font::MONOSPACE,
                         target,
                         None,

@@ -29,17 +29,30 @@ const FONT_MENU_MAX_HEIGHT: f32 = 280.0;
 const FONT_MENU_PAGE_ROWS: usize = 8;
 const FONT_MENU_WIDTH: f32 = 280.0;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FontOption {
-    label: String,
-    value: String,
+/// What a font field offers: nothing chosen, then each installed family. The
+/// names stay the installed list's own.
+#[derive(Debug, Clone, Copy)]
+struct FontOptions<'a> {
+    unset: &'static str,
+    installed: &'a [String],
 }
 
-impl FontOption {
-    fn new(label: impl Into<String>, value: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            value: value.into(),
+impl<'a> FontOptions<'a> {
+    const fn len(self) -> usize {
+        self.installed.len() + 1
+    }
+
+    /// The family option `index` sets, empty for none.
+    fn value(self, index: usize) -> &'a str {
+        index
+            .checked_sub(1)
+            .map_or("", |index| self.installed[index].as_str())
+    }
+
+    fn label(self, index: usize) -> &'a str {
+        match index {
+            0 => self.unset,
+            _ => self.value(index),
         }
     }
 }
@@ -160,8 +173,8 @@ impl FontPicker {
         let Some(unset) = unset_label(field) else {
             return;
         };
-        let options = font_options(unset, installed);
-        let visible = visible_indices(&options, value, true);
+        let options = FontOptions { unset, installed };
+        let visible = visible_indices(options, value, true);
         if visible.is_empty() {
             if self.is_open_for(field) {
                 self.open = None;
@@ -200,11 +213,8 @@ impl FontPicker {
         installed: &[String],
     ) -> Option<usize> {
         let unset = unset_label(field)?;
-        let options = font_options(unset, installed);
-        if options.is_empty() {
-            return None;
-        }
-        let highlighted = selected_index(&options, current_value);
+        let options = FontOptions { unset, installed };
+        let highlighted = selected_index(options, current_value);
         self.open = Some(OpenFontPicker {
             field,
             filtering: false,
@@ -237,8 +247,7 @@ impl FontPicker {
             FontPickerAction::Focused(field) => {
                 if !self.is_open_for(field)
                     && interaction::pointer_pressed_last()
-                    && let Some(unset) = unset_label(field)
-                    && !font_options(unset, installed).is_empty()
+                    && unset_label(field).is_some()
                 {
                     self.open = Some(OpenFontPicker {
                         field,
@@ -274,13 +283,9 @@ impl FontPicker {
                 let Some(unset) = unset_label(field) else {
                     return FontPickerEffect::default();
                 };
-                let options = font_options(unset, installed);
-                if options.is_empty() {
-                    self.open = None;
-                    return FontPickerEffect::default();
-                }
+                let options = FontOptions { unset, installed };
                 let open = self.open.as_mut().expect("checked open for field");
-                let visible = visible_indices(&options, current_value, open.filtering);
+                let visible = visible_indices(options, current_value, open.filtering);
                 if visible.is_empty() {
                     self.open = None;
                     return FontPickerEffect::default();
@@ -292,7 +297,7 @@ impl FontPicker {
                         if open.filtering {
                             None
                         } else {
-                            selected_index(&options, current_value)
+                            selected_index(options, current_value)
                                 .and_then(|opt| visible.iter().position(|&idx| idx == opt))
                         }
                     });
@@ -316,11 +321,11 @@ impl FontPicker {
                     && let Some(row_idx) = open.highlighted
                     && let Some(unset) = unset_label(field)
                 {
-                    let options = font_options(unset, installed);
-                    let visible = visible_indices(&options, &value, open.filtering);
+                    let options = FontOptions { unset, installed };
+                    let visible = visible_indices(options, &value, open.filtering);
                     visible
                         .get(row_idx)
-                        .map(|&opt_idx| options[opt_idx].value.clone())
+                        .map(|&opt_idx| options.value(opt_idx).to_owned())
                 } else {
                     None
                 };
@@ -477,42 +482,22 @@ fn is_installed(family: &str, installed: &[String]) -> bool {
             .any(|candidate| candidate.eq_ignore_ascii_case(family))
 }
 
-fn font_options(unset: &'static str, installed: &[String]) -> Vec<FontOption> {
-    let mut options = Vec::with_capacity(installed.len() + 1);
-    options.push(FontOption::new(unset, ""));
-    options.extend(
-        installed
-            .iter()
-            .map(|name| FontOption::new(name.clone(), name.clone())),
-    );
-    options
+fn selected_index(options: FontOptions<'_>, family: &str) -> Option<usize> {
+    let family = family.trim();
+    if family.is_empty() {
+        return Some(0);
+    }
+    (1..options.len()).find(|&index| options.value(index).eq_ignore_ascii_case(family))
 }
 
-fn selected_index(options: &[FontOption], family: &str) -> Option<usize> {
-    let trimmed = family.trim();
-    options.iter().position(|option| {
-        if trimmed.is_empty() {
-            option.value.is_empty()
-        } else {
-            !option.value.is_empty() && option.value.eq_ignore_ascii_case(trimmed)
-        }
-    })
-}
-
-fn visible_indices(options: &[FontOption], family: &str, filtering: bool) -> Vec<usize> {
+fn visible_indices(options: FontOptions<'_>, family: &str, filtering: bool) -> Vec<usize> {
     let query = family.trim();
     if !filtering || query.is_empty() {
         return (0..options.len()).collect();
     }
     let needle = query.to_lowercase();
-    options
-        .iter()
-        .enumerate()
-        .filter_map(|(index, option)| {
-            let matches = option.label.to_lowercase().contains(&needle)
-                || option.value.to_lowercase().contains(&needle);
-            matches.then_some(index)
-        })
+    (0..options.len())
+        .filter(|&index| options.label(index).to_lowercase().contains(&needle))
         .collect()
 }
 
@@ -543,18 +528,17 @@ pub(super) fn font_setting_with_families<'a>(
     field: SettingsField,
     invalid: &'a HashMap<SettingsField, String>,
     picker: &FontPicker,
-    installed: &[String],
+    installed: &'a [String],
 ) -> Setting<'a, Action> {
-    let options = font_options(unset, installed);
+    let options = FontOptions { unset, installed };
     let open = picker.open.as_ref().filter(|open| open.field == field);
     let visible = open
-        .map(|open| visible_indices(&options, family, open.filtering))
+        .map(|open| visible_indices(options, family, open.filtering))
         .unwrap_or_default();
     let shown = open.is_some() && !visible.is_empty();
     let highlighted = open
         .and_then(|open| open.highlighted)
         .filter(|&idx| idx < visible.len());
-    let selected = selected_index(&options, family);
 
     let field_input_id = input_id(field);
     let list_id = listbox_id(field);
@@ -589,7 +573,6 @@ pub(super) fn font_setting_with_families<'a>(
 
     let field_empty = family.is_empty();
     let has_highlight = highlighted.is_some();
-    let has_options = !options.is_empty();
     let field_control = interaction::focused_key(input, move |event| {
         if shown {
             if let Some(step) =
@@ -608,9 +591,6 @@ pub(super) fn font_setting_with_families<'a>(
                     field,
                 ))));
             }
-            return None;
-        }
-        if !has_options {
             return None;
         }
         if matches!(
@@ -635,9 +615,7 @@ pub(super) fn font_setting_with_families<'a>(
             .tab_stop(false)
             .selected(shown)
             .id(toggle_id(field))
-            .on_press_maybe(
-                has_options.then_some(Action::FontPicker(FontPickerAction::Toggle(field))),
-            ),
+            .on_press(Action::FontPicker(FontPickerAction::Toggle(field))),
         shown,
     );
 
@@ -648,41 +626,44 @@ pub(super) fn font_setting_with_families<'a>(
         .into();
 
     let popup = shown.then(|| {
-        let rows: Vec<Element<'a, Action>> = visible
-            .iter()
-            .enumerate()
-            .map(|(row_idx, &opt_idx)| {
-                let option = &options[opt_idx];
-                let is_selected = selected == Some(opt_idx);
-                let is_highlighted = highlighted == Some(row_idx);
-                ui_controls::listbox::option_of(
-                    ui_controls::option_row(option.label.clone())
-                        .id(option_id(field, opt_idx))
-                        .selected(is_selected)
-                        .highlighted(is_highlighted)
-                        .on_press(Action::FontPicker(FontPickerAction::Pick {
-                            field,
-                            value: option.value.clone(),
-                        })),
-                    is_selected,
-                    row_idx,
-                    visible.len(),
-                )
-            })
-            .collect();
+        let selected = selected_index(options, family);
+        let count = visible.len();
+        // An open menu can offer every font installed here: only the rows
+        // near its view are built, and the one the keyboard is on, which the
+        // field names as active.
+        let active = highlighted.map(|row| visible[row] as u64);
+        let keys = visible.iter().map(|&option| option as u64).collect();
+        let rows = ui_controls::culled_column(keys, move |row| {
+            let option = visible[row];
+            let is_selected = selected == Some(option);
+            ui_controls::listbox::option_of(
+                ui_controls::option_row(options.label(option))
+                    .id(option_id(field, option))
+                    .selected(is_selected)
+                    .highlighted(highlighted == Some(row))
+                    .on_press(Action::FontPicker(FontPickerAction::Pick {
+                        field,
+                        value: options.value(option).to_owned(),
+                    })),
+                is_selected,
+                row,
+                count,
+            )
+        })
+        .spacing(design::POPOVER_ROW_GAP)
+        .estimate(design::DENSE_ROW_HEIGHT)
+        .keep_built(active);
         let list = ui_controls::listbox::passed_by_tab(ui_controls::listbox::listbox(
-            widget::column::with_children(rows)
-                .spacing(design::POPOVER_ROW_GAP)
-                .width(Length::Fill),
+            rows,
             list_id,
             field.label(),
         ));
-        widget::container(ui_controls::popover_scroll(
+        widget::container(ui_controls::keep_in_place(ui_controls::popover_scroll(
             list,
             scroll_id(field),
             FONT_MENU_MAX_HEIGHT,
             ui_controls::SCROLLING_FRAME,
-        ))
+        )))
         .width(Length::Fixed(ui_controls::scrolling_width(FONT_MENU_WIDTH)))
         .into()
     });
@@ -712,8 +693,8 @@ pub(super) fn font_setting_with_families<'a>(
         })
         .keywords(unset);
     // Every installed family would answer any search with these two settings.
-    if !sets_text(field) && !installed.is_empty() {
-        setting = setting.keywords(installed.join(" "));
+    if !sets_text(field) {
+        setting = setting.choices(installed);
     }
     setting
 }
@@ -776,7 +757,7 @@ mod tests {
         unset: &'static str,
         invalid: &'a HashMap<SettingsField, String>,
         picker: &FontPicker,
-        families: &[String],
+        families: &'a [String],
     ) -> Element<'a, Action> {
         settings_group(
             "Text",
@@ -1128,6 +1109,60 @@ mod tests {
         assert_eq!(options[2].node().label(), Some("Fira Code"));
         assert_eq!(options[2].node().is_selected(), Some(true));
         assert_eq!(NodeId::from(options[2].id().clone()), expected_active);
+    }
+
+    /// A menu of every font installed here builds the rows near its view, and
+    /// the one the keyboard is on wherever that is.
+    #[test]
+    fn an_open_menu_builds_only_the_rows_near_its_view() {
+        let families: Vec<_> = (0..2_000).map(|n| format!("Family {n:04}")).collect();
+        let invalid = HashMap::new();
+        let field = SettingsField::InterfaceFontFamily;
+        let mut picker = FontPicker::default();
+        let current = "Family 1500";
+        let _ = picker.update_with_families(FontPickerAction::Open(field), current, &families);
+        let mut row = build_row(
+            current,
+            field,
+            INTERFACE_FONT_UNSET,
+            &invalid,
+            &picker,
+            &families,
+        );
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(900.0, 600.0));
+        let mut tree = Tree::new(row.as_widget());
+        let node = row.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        {
+            let mut overlay = row
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &viewport,
+                    Vector::ZERO,
+                )
+                .expect("the open menu");
+            let _ = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+        }
+        let nodes =
+            row.as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let options: Vec<_> = nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .filter(|entry| entry.node().role() == Role::ListBoxOption)
+            .filter_map(|entry| entry.node().label())
+            .collect();
+        assert!(options.contains(&INTERFACE_FONT_UNSET));
+        assert!(options.contains(&current));
+        assert!(options.len() < 100, "{} rows were built", options.len());
     }
 
     #[test]

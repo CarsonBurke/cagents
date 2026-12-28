@@ -2542,7 +2542,7 @@ fn reason_block(
         column = column.push(disclosure).push(slot(detail.open.then(|| {
             widget::container(
                 widget::selectable_text(detail.text.to_owned())
-                    .size(design::TEXT_CAPTION)
+                    .size(design::text_caption())
                     .font(cosmic::iced::Font::MONOSPACE)
                     .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
                     .width(Length::Fill),

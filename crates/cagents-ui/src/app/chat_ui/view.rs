@@ -302,7 +302,10 @@ const PREVIEW_TURNS: usize = 8;
 /// fixed, so the two have to agree with what the editor draws.
 /// iced's default line height, 1.4 em, at the editor's prose size.
 fn composer_line_height() -> f32 {
-    design::text_transcript() * 1.4
+    composer_line_height_at(design::text_transcript())
+}
+fn composer_line_height_at(size: f32) -> f32 {
+    size * 1.4
 }
 /// Where the composer's glyphs and captions start: the `+` glyph, and the
 /// suggestion hint and footer aligned beneath it.
@@ -318,7 +321,27 @@ const COMPOSER_TOOLBAR_PADDING: f32 = space::XS;
 /// either side, so the row is no taller than its buttons need.
 /// Text taller than its controls keeps the small margin.
 fn composer_inset_y() -> f32 {
-    ((design::PRIMARY_CONTROL_SIZE + 2.0 * space::XS - composer_line_height()) / 2.0).max(space::XS)
+    composer_inset_y_at(design::text_transcript())
+}
+fn composer_inset_y_at(size: f32) -> f32 {
+    let line = composer_line_height_at(size);
+    ((design::PRIMARY_CONTROL_SIZE + 2.0 * space::XS - line) / 2.0).max(space::XS)
+}
+/// The most lines of a draft shown at once.
+const COMPOSER_LINES: f32 = 12.0;
+/// The share of its pane a draft in larger text may take, so that a long one
+/// leaves the transcript the rest.
+const COMPOSER_SHARE: f32 = 0.4;
+/// How tall [`COMPOSER_LINES`] of a draft are at `size`.
+fn composer_lines_ceiling(size: f32) -> f32 {
+    COMPOSER_LINES * composer_line_height_at(size) + 2.0 * composer_inset_y_at(size)
+}
+/// The tallest a draft at `size` grows in a pane `pane_height` tall. Larger
+/// text gets more room than the default size does only up to its share of the
+/// pane.
+fn composer_ceiling(size: f32, pane_height: f32) -> f32 {
+    let default = composer_lines_ceiling(design::TEXT_TRANSCRIPT);
+    composer_lines_ceiling(size).min((pane_height * COMPOSER_SHARE).max(default))
 }
 /// How far a scrolled draft runs on into the editor's vertical inset (#2824):
 /// up to the composer's border, never over it.

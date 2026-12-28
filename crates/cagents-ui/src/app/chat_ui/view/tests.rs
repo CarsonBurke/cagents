@@ -557,6 +557,21 @@ fn composer_text_reach_stops_inside_its_border() {
     }
 }
 
+/// A draft in larger text gets more room than one at the default size only up
+/// to its share of the pane, and the default keeps its lines in any pane.
+#[test]
+fn a_long_draft_in_large_text_leaves_the_transcript_its_room() {
+    let default = composer_lines_ceiling(design::TEXT_TRANSCRIPT);
+    for pane in [300.0, 600.0, 900.0, 1400.0, f32::INFINITY] {
+        assert_eq!(composer_ceiling(design::TEXT_TRANSCRIPT, pane), default);
+    }
+    assert!(composer_lines_ceiling(40.0) > 670.0);
+    assert_eq!(composer_ceiling(40.0, 900.0), 900.0 * COMPOSER_SHARE);
+    assert_eq!(composer_ceiling(40.0, 300.0), default);
+    // Smaller text still stops at its lines.
+    assert!(composer_ceiling(8.0, 900.0) < default);
+}
+
 /// The caret alone marks the composer's focus, except in a high-contrast
 /// theme, which rings the draft in full ink while it has the keyboard and
 /// only then (#11494).

@@ -5549,3 +5549,60 @@ fn an_empty_chat_font_family_in_the_file_follows_the_interface() {
     loaded.interface_font_family = "Inter".into();
     assert_eq!(loaded.validate().unwrap().chat_font_family(), "Inter");
 }
+
+/// Settings the defaults leave out fall back alone too, each to being unset,
+/// and the file keeps what it said until the setting is changed here.
+#[test]
+fn a_refused_font_setting_costs_only_itself() {
+    let too_long = format!("editor_font_family = \"{}\"", "x".repeat(129));
+    for (key, line) in [
+        ("editor_font_family", too_long.as_str()),
+        ("editor_font_size", "editor_font_size = 50"),
+        ("chat_font_family", "chat_font_family = \"  \""),
+        ("chat_font_size", "chat_font_size = 50"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let others = AppSettings {
+            ui_scale: 1.25,
+            ..AppSettings::default()
+        };
+        save(&path, &others).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        // Before the file's first table, so it is a key of its own.
+        fs::write(&path, format!("{line}\n{written}")).unwrap();
+
+        let loaded = load_detailed(&path).unwrap();
+        assert_eq!(loaded.settings, others, "{line}");
+        let notes = unusable_notes(&loaded);
+        assert_eq!(notes.len(), 1, "{line}: {notes:?}");
+        assert_eq!(notes[0].0, key);
+        assert!(notes[0].1.contains(key), "{notes:?}");
+
+        // Another setting still saves.
+        let desired = AppSettings {
+            ui_scale: 1.5,
+            ..others.clone()
+        };
+        save_merged(&path, &others, &desired).unwrap();
+        assert_eq!(load(&path).unwrap(), desired, "{line}");
+        assert!(saved(&path).contains_key(key), "{line}");
+    }
+}
+
+/// Both of two refused settings the defaults leave out are found.
+#[test]
+fn several_refused_font_settings_each_fall_back() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    save(&path, &AppSettings::default()).unwrap();
+    let written = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        format!("editor_font_size = 50\nchat_font_family = \"  \"\nchat_font_size = 50\n{written}"),
+    )
+    .unwrap();
+    let loaded = load_detailed(&path).unwrap();
+    assert_eq!(loaded.settings, AppSettings::default());
+    assert_eq!(unusable_notes(&loaded).len(), 3);
+}
