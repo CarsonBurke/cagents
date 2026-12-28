@@ -2062,6 +2062,14 @@ class ReleaseActions(unittest.TestCase):
         self.assertIn("    if: github.ref == 'refs/heads/main'\n", workflow)
         self.assertIn("          COMMAND: ${{ inputs.command }}\n        run: scripts/release-actions \"$COMMAND\"", workflow)
 
+    def test_the_steps_whose_failure_ends_a_ship_are_those_of_the_rust_workflows(self):
+        for workflow, names in (("rust-compile", ("Check and lint every target", "Check the executable as it ships")),
+                                ("rust", ("Build and lint", "Test"))):
+            text = (ROOT / f".github/workflows/{workflow}.yml").read_text()
+            for name in names:
+                self.assertIn(f"      - name: {name}\n", text)
+                self.assertIn(f'"{name}"', (ROOT / "scripts/release-actions").read_text())
+
     def test_release_actions_avoids_bash4_features_for_macos_bash32(self):
         # macOS runners invoke scripts/release-actions with system Bash 3.2,
         # which rejects Bash 4+ features like associative arrays (-A), namerefs

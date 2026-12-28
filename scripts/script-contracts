@@ -447,6 +447,7 @@ JOBS = (
               sources=("scripts/release-actions", "scripts/release-github-tags.sh", "scripts/release-metadata",
                        "scripts/lane_manifest.py", "scripts/release-warm", "scripts/warm_target.py",
                        ".github/workflows/release.yml", ".github/workflows/release-macos.yml", ".github/workflows/rust-compile.yml",
+                       ".github/workflows/rust.yml",
                        ".github/actions/release-macos-shard/action.yml",
                        ".github/actions/release-macos-bundle/action.yml",
                        ".github/release-macos-steps", "scripts/check-update-sources",

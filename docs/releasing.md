@@ -526,8 +526,9 @@ looks about once a minute and says so when what it waits for changes.
   other. If that run got no Mac, it starts another, up to three in all. GitHub has
   only so many Macs to give, so it cancels the automatic builds of older commits
   that still need one, and any that wait for their turn, and names them.
-- Tests that failed, or a build that did, end it with a link to the run. Nothing
-  is tagged then.
+- A lint error, a failed test or a failed build ends it at the next look, while the
+  other lanes still run, with a link. Nothing is tagged then. If the commit doesn't
+  compile, the build `ship` started for it is cancelled too.
 - GitHub tests a waiting commit only if no newer one lands before its turn. If
   one did, `ship` says so: release a newer commit, which has the change too.
 - Once `scripts/release-rehearsal` is on main, it has the update to those files
@@ -1116,9 +1117,9 @@ because the workflow only admits commits in main's history.
    `gh workflow run release.yml --ref main -f commit=SHA -f verify_macos=true`.
    Without `commit` it qualifies the tip. While one that somebody started is
    going, no automatic run starts, as they would compete for the same Macs; when
-   it ends, one starts for the newest commit that compiles. Look first whether an
-   automatic run has your commit already, and if yours is urgent, cancel that of
-   another commit together with its Apple Silicon run. The run refuses
+   it ends, one starts for the newest commit that compiles. `ship --commit SHA`
+   also takes up an automatic run that has your commit already, and cancels those
+   that would hold the Macs. The run refuses
    a commit that is not on `main`, that is older than the newest release tag's
    own, or whose `release.yml` or `release-macos.yml` differs from `main`'s.
 
