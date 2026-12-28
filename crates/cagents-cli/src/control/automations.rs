@@ -9,7 +9,9 @@ use cagents::hidden_text;
 use std::borrow::Cow;
 use uuid::Uuid;
 
+mod facts;
 mod proposals;
+mod share;
 
 pub(super) fn execute(command: AutomationCommand) -> Result<CommandOutput, AppError> {
     execute_with_context(command, &ServiceRequestContext::capture())
@@ -28,6 +30,15 @@ pub(super) fn execute_with_context(
         AutomationCommand::Decline { id, revision } => {
             return proposals::resolve(id, revision, false, context);
         }
+        AutomationCommand::Duplicate { id } => return share::duplicate(id, context),
+        AutomationCommand::Export { ids, output } => {
+            return share::export(ids, output.as_deref(), context);
+        }
+        AutomationCommand::Import {
+            file,
+            project,
+            request_id,
+        } => return share::import(&file, project, request_id, context),
         AutomationCommand::Trigger {
             id,
             input,
@@ -503,26 +514,31 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
         if why.and_then(StartProblem::folder_doubt).is_some() {
             lines.push(confirm_folder_hint(automation));
         } else if unchanged && !automation.enabled {
-            let command = automation
-                .definition
-                .command
-                .as_ref()
-                .and_then(|command| command.revision)
-                .map_or_else(String::new, |revision| {
-                    format!(" --command-revision {revision}")
-                });
-            lines.push(super::format::hint(&[(
-                format!(
-                    "{} automation enable {} --revision {}{command} --confirm",
-                    super::format::program(),
-                    automation.id,
-                    automation.revision
-                ),
-                "turns it on",
-            )]));
+            lines.push(super::format::hint(&[enabling(automation)]));
         }
     }
     lines.join("\n")
+}
+
+/// The step that turns on `automation` as it was just shown.
+fn enabling(automation: &Automation) -> (String, &'static str) {
+    let command = automation
+        .definition
+        .command
+        .as_ref()
+        .and_then(|command| command.revision)
+        .map_or_else(String::new, |revision| {
+            format!(" --command-revision {revision}")
+        });
+    (
+        format!(
+            "{} automation enable {} --revision {}{command} --confirm",
+            super::format::program(),
+            automation.id,
+            automation.revision
+        ),
+        "turns it on",
+    )
 }
 
 /// `text` with what it hides written out.
@@ -1182,6 +1198,11 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
         AutomationCommand::Trigger { .. } => {
             unreachable!("trigger is handled before request()")
         }
+        AutomationCommand::Duplicate { .. }
+        | AutomationCommand::Export { .. }
+        | AutomationCommand::Import { .. } => {
+            unreachable!("copying automations takes several requests")
+        }
         AutomationCommand::Proposals { .. }
         | AutomationCommand::Approve { .. }
         | AutomationCommand::Decline { .. } => {
@@ -1541,7 +1562,7 @@ mod tests {
         );
     }
 
-    fn test_definition() -> Definition {
+    pub(super) fn test_definition() -> Definition {
         Definition {
             name: "Nightly review".into(),
             prompt: "Review changes.".into(),

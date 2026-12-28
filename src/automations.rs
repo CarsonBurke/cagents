@@ -12,10 +12,12 @@ use crate::{
 
 pub mod builtin;
 mod cadence;
+mod duplicate;
 pub mod merges;
 pub mod prompts;
 #[cfg(any(feature = "host", feature = "ui"))]
 pub mod schedule;
+pub mod share;
 
 pub use cadence::cadence;
 

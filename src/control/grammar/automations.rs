@@ -91,6 +91,40 @@ pub enum AutomationCommand {
         #[arg(help = "JSON definition file; use - for standard input.")]
         definition: PathBuf,
     },
+    /// Copy an automation as a new, paused one.
+    #[command(
+        after_help = "The copy does what the original does. It isn't pinned, has no runs yet and starts a chat of its own. A copy of a built-in is an ordinary automation."
+    )]
+    Duplicate {
+        #[arg(help = "The stable resource ID.")]
+        id: Uuid,
+    },
+    /// Write automations to a file that `import` reads, here or on another computer.
+    #[command(
+        after_help = "The file says what each automation does, with its instructions and commands as written: read it before you share it. It has no account, history or folder of this computer."
+    )]
+    Export {
+        /// The automations to export. Omit to export all of them.
+        #[arg(value_name = "ID")]
+        ids: Vec<Uuid>,
+        /// Write to this file, replacing it. Omit, or use -, for standard output.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Add the automations in a file that `export` wrote, all of them paused.
+    #[command(
+        after_help = "Shows everything each would run, and turns none of them on. Each works in the open project with its Git remote, or else in the only one of its name. Importing a file again adds its automations again."
+    )]
+    Import {
+        /// The file to import; use - for standard input.
+        file: PathBuf,
+        /// The project folder for automations whose own project isn't open here.
+        #[arg(long, value_name = "FOLDER")]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        #[arg(help = "Reuse this ID to retry an import without adding anything twice.")]
+        request_id: Option<Uuid>,
+    },
     /// List definitions, ordered by ID.
     List {
         #[arg(long)]
@@ -283,6 +317,7 @@ impl AutomationCommand {
                 definition: Some(definition),
                 ..
             } => standard_input(definition),
+            Self::Import { file, .. } => standard_input(file),
             Self::Trigger { stdin: true, .. } => true,
             _ => false,
         }

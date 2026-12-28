@@ -1238,6 +1238,15 @@ Reusing a request ID returns the same definition and receipt; use a new ID for
 changed settings. After a wait ends, `cagents automation proposal UUID --wait`
 resumes reading that chat's request.
 
+`cagents automation export` prints a [shared file](user-guide.md#share-automations-as-a-file),
+which `import` reads back; `--json` has it as `data.file`, and with `--output`
+`data.exported` lists the IDs written. The file has a `format`, a `version` and
+`automations`; `import` refuses a version or a field it doesn't know. With
+`--json`, `import` gives the added ones as `data.automations`, the rest as
+`data.failed` with a `name` and `error` each, and `data.request_id`. It exits 4
+if any failed. Repeat it with that `--request-id` and the unchanged file to add
+only what is missing.
+
 `cagents automation audit` returns one receipt for each committed change:
 
 Each receipt identifies its exact revision, time, cause and actor class; these
