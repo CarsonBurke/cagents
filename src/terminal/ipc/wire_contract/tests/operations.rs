@@ -36,6 +36,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         ArtifactShow,
         AttachCheckedTerminal,
         AttendedSide,
+        AutomationDiscardFound,
         AutomationJson,
         AutomationOpenPane,
         AutomationRunDetail,

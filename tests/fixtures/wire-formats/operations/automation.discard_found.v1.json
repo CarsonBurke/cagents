@@ -1,0 +1,26 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::AutomationDiscardFound"
+  },
+  "server": "Unit",
+  "containers": {
+    "cagents::terminal::ipc::named::AutomationDiscardFound": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "found",
+          "Str"
+        ]
+      ]
+    }
+  }
+}

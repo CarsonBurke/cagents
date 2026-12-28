@@ -71,6 +71,14 @@ impl Connection {
             .map(|pane| pane.is_some())
     }
 
+    pub(in crate::app) fn discard_found(
+        &mut self,
+        id: uuid::Uuid,
+        found: String,
+    ) -> Result<(), crate::control::ControlError> {
+        self.client.discard_found(self.authority.clone(), id, found)
+    }
+
     /// Whether `automation` is still there to keep the chats of its runs that
     /// are only read. Those the person took over are no longer its own, which
     /// the workspace model says.

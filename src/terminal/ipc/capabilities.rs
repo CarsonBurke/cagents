@@ -143,6 +143,7 @@ pub enum Capability {
     /// `Request::RunNow { external }` over `AutomationJson`. No request of its
     /// own.
     BotAutomations,
+    AutomationDiscardFound,
 }
 
 impl Capability {
@@ -253,6 +254,7 @@ impl Capability {
         Self::ChatBranchBefore,
         Self::ChatResumesAfterStop,
         Self::BotAutomations,
+        Self::AutomationDiscardFound,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -367,6 +369,7 @@ impl Capability {
             Self::ChatBranchBefore => "chat.branch_before.v1",
             Self::ChatResumesAfterStop => "chat.resumes_after_stop.v1",
             Self::BotAutomations => "automation.bots.v1",
+            Self::AutomationDiscardFound => "automation.discard_found.v1",
         }
     }
 

@@ -220,12 +220,6 @@ pub enum Request {
         session: Option<crate::model::TerminalId>,
         limit: usize,
     },
-    /// Gives up what a trigger command of bot `id` found and no run took up,
-    /// by its [`TriggerNote::holds`].
-    DiscardFound {
-        id: Uuid,
-        found: String,
-    },
 }
 
 impl Request {
@@ -1735,7 +1729,7 @@ pub struct TriggerNote {
     /// The sentence that a person reads under it.
     pub said: String,
     /// Names what its command found, while no run has it, for
-    /// [`Request::DiscardFound`].
+    /// [`crate::terminal_ipc::named::AutomationDiscardFound`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holds: Option<String>,
 }

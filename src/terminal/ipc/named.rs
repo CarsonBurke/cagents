@@ -1055,6 +1055,20 @@ impl Operation for ChatChildren {
     }
 }
 
+/// Gives up what a trigger command of bot `id` found and no run took up, by
+/// its [`crate::automations::TriggerNote::holds`]. Only the person may ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationDiscardFound {
+    pub authority: crate::agent_execution::Authority,
+    pub id: uuid::Uuid,
+    pub found: String,
+}
+
+impl Operation for AutomationDiscardFound {
+    const CAPABILITY: Capability = Capability::AutomationDiscardFound;
+    type Reply = ();
+}
+
 /// Lists the automations related to a conversation: those it requested and
 /// the person approved, those whose runs take place in it, and those whose
 /// runs start in its channel; see [`crate::automations::RelatedAutomations`].
@@ -3167,6 +3181,19 @@ mod tests {
     }
 
     #[test]
+    fn automation_discard_found_frames_match_the_recording() {
+        exchange_matches_its_recording(
+            332,
+            &AutomationDiscardFound {
+                authority: crate::agent_execution::Authority::default(),
+                id: uuid::Uuid::from_u128(1),
+                found: "c0ffee".into(),
+            },
+            &(),
+        );
+    }
+
+    #[test]
     fn hosted_chat_frames_match_the_recording() {
         // The session's encoding follows the protocol, which is pinned here.
         let version = 330;
@@ -4070,6 +4097,32 @@ mod tests {
 
     /// The command revision a person was shown travels with what they agreed
     /// to, and only there.
+    /// Releases 0.2.22 and 0.2.23 read and write a trigger's note without what
+    /// it holds, which a window then offers nothing for.
+    #[test]
+    fn a_trigger_note_reads_the_same_without_what_it_holds() {
+        use crate::automations::TriggerNote;
+        let note = |holds| TriggerNote {
+            index: 1,
+            said: "It waits".into(),
+            holds,
+        };
+        let released = serde_json::json!({"index": 1, "said": "It waits"});
+        assert_eq!(serde_json::to_value(note(None)).unwrap(), released);
+        assert_eq!(
+            serde_json::from_value::<TriggerNote>(released).unwrap(),
+            note(None)
+        );
+        let held = serde_json::to_value(note(Some("c0ffee".into()))).unwrap();
+        #[derive(serde::Deserialize)]
+        struct Released {
+            index: usize,
+            said: String,
+        }
+        let read: Released = serde_json::from_value(held).unwrap();
+        assert_eq!((read.index, read.said.as_str()), (1, "It waits"));
+    }
+
     #[test]
     fn a_shown_command_travels_in_the_json_request_alone() {
         use crate::automations::Request;

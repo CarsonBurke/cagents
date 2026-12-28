@@ -74,8 +74,7 @@ impl Activity {
             | Request::SetEnabled { .. }
             | Request::Remove { .. }
             | Request::Propose { .. }
-            | Request::SetSessionPrompts { .. }
-            | Request::DiscardFound { .. } => Self::ChangeAutomations,
+            | Request::SetSessionPrompts { .. } => Self::ChangeAutomations,
             Request::RunNow { .. } | Request::Cancel { .. } => Self::RunAutomations,
         }
     }
