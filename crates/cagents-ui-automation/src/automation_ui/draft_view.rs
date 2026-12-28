@@ -105,6 +105,7 @@ impl Draft {
         commands: &'a [commands::Summary],
         turned_off: &BTreeSet<Provider>,
         steward_queue: bool,
+        calendar: &Calendar,
     ) -> Element<'a, Action> {
         // One saved on it still shows what starts it without the queue.
         let triggers = if steward_queue || self.stewards() {
@@ -222,10 +223,23 @@ impl Draft {
             });
             schedule = schedule.push(self.timezone_picker()).push(self.next_run());
         }
-        if !self.extra_triggers.is_empty() && (self.answers_prompts() || self.stewards()) {
-            schedule = schedule.push(crate::design::caption(
-                "This trigger can't be combined with others. Saving removes them.",
-            ));
+        if self.is_shell_command() {
+            schedule = schedule.push_maybe(written_out(crate::hidden_text::reveal_command(
+                &self.trigger_command,
+            )));
+        }
+        if !self.extra_triggers.is_empty() {
+            schedule = if self.answers_prompts() || self.stewards() {
+                schedule.push(crate::design::caption(
+                    "This trigger can't be combined with others. Saving removes them.",
+                ))
+            } else {
+                schedule.extend(
+                    self.extra_triggers
+                        .iter()
+                        .map(|when| whole(format!("Also: {}", trigger_in_full(when, calendar)))),
+                )
+            };
         }
         let mut fields = widget::column::with_capacity(12)
             .spacing(space::M)
@@ -246,7 +260,7 @@ impl Draft {
             crate::design::horizontal_rule(),
             self.place_fields(),
         ]);
-        fields = fields.push_maybe(self.permissions()).push(
+        fields = fields.push(self.permissions()).push(
             crate::ui_controls::button::disclosure(
                 "Show more settings",
                 "Hide more settings",
@@ -259,11 +273,8 @@ impl Draft {
                 .push(self.agent_settings(models, turned_off))
                 .push(crate::design::horizontal_rule())
                 .push(self.run_settings());
-        }
-        if self.pauses(models, commands) {
-            fields = fields.push(crate::design::caption(
-                "Saving pauses it. Enable it again to go on.",
-            ));
+        } else {
+            fields = fields.push(crate::design::caption(self.hidden_settings()));
         }
         widget::container(fields)
             .max_width(FORM_WIDTH)
@@ -290,6 +301,7 @@ impl Draft {
                         .on_cursor(Action::PromptCursor)
                         .height(120),
                 )
+                .push_maybe(written_out(crate::hidden_text::reveal(&self.prompt.text())))
                 .into();
         };
         let listed = commands.iter().find(|command| command.id == id);
@@ -304,10 +316,67 @@ impl Draft {
                 .width(ROW_FIELD_WIDTH),
             ));
         }
+        part = match self.command_text(commands) {
+            Some(Ok(command)) => {
+                let text = self.filled_in(&command.definition);
+                let revealed = crate::hidden_text::reveal(&text);
+                let hides = revealed.is_some();
+                part.push(
+                    widget::container(
+                        widget::scrollable(whole(revealed.unwrap_or(text))).width(Length::Fill),
+                    )
+                    .max_height(COMMAND_TEXT_HEIGHT),
+                )
+                .push_maybe(hides.then(|| crate::design::caption(crate::hidden_text::NOTE)))
+            }
+            Some(Err(why)) => part.push(crate::design::failure(why)).push_maybe(
+                self.command_read
+                    .is_some()
+                    .then(|| button("Try again", Action::ReadCommand, true)),
+            ),
+            None => part.push(crate::design::caption("Reading what it says…")),
+        };
         part.push(crate::design::caption(
             "Later changes to the command count here too. Its agent, account and permissions don't: those are set here.",
         ))
         .into()
+    }
+
+    /// What a saved command tells the agent, with what is typed here in its
+    /// place once that is enough for a run.
+    fn filled_in(&self, command: &commands::Definition) -> String {
+        let question = command.input_label.as_deref();
+        let answer = question
+            .map(|question| self.command_answer(question))
+            .filter(|answer| !answer.trim().is_empty());
+        self.working_target()
+            .and_then(|index| {
+                command
+                    .render_unattended(&self.targets[index].target.directory, answer, question)
+                    .ok()
+            })
+            .unwrap_or_else(|| command.prompt.clone())
+    }
+
+    /// What is chosen under "Show more settings", while that is closed.
+    fn hidden_settings(&self) -> String {
+        let mut said = vec![
+            AUTOMATION_PROVIDERS[self.provider].label().to_owned(),
+            match self.account {
+                DraftAccount::Auto => "any account".to_owned(),
+                DraftAccount::Listed(index) => self.accounts[index].label.clone(),
+                DraftAccount::Gone => "an account no longer listed".to_owned(),
+            },
+        ];
+        said.extend(optional(&self.launch.model));
+        said.extend(self.launch.effort.clone());
+        if self.reuses() {
+            said.push("continues in the same agent".into());
+        }
+        if self.precheck && self.takes_precheck() {
+            said.push("runs a command first".into());
+        }
+        said.join(" · ")
     }
 
     /// Chooses between instructions written here and the saved commands that
@@ -353,6 +422,30 @@ impl Draft {
 }
 
 use crate::launch_form::{ROW_FIELD_WIDTH, row as form_row};
+
+/// The tallest a saved command's text shows before it scrolls.
+const COMMAND_TEXT_HEIGHT: f32 = 200.0;
+
+/// Text to be read in full: it breaks anywhere rather than run past the edge.
+fn whole<'a>(text: String) -> Element<'a, Action> {
+    crate::design::body(text)
+        .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+        .width(Length::Fill)
+        .into()
+}
+
+/// What a field holds with its hidden characters written out, where it has
+/// any: the field itself can't show them.
+fn written_out<'a>(revealed: Option<String>) -> Option<Element<'a, Action>> {
+    revealed.map(|text| {
+        widget::column::with_children(vec![
+            crate::design::caption(crate::hidden_text::NOTE).into(),
+            whole(text),
+        ])
+        .spacing(space::XS)
+        .into()
+    })
+}
 
 /// The widest the form is, so that a choice stays near its name.
 const FORM_WIDTH: f32 = 600.0;
@@ -512,20 +605,20 @@ impl Draft {
     }
 
     /// What its agent may do, and what becomes of a run that has to ask.
-    fn permissions(&self) -> Option<Element<'_, Action>> {
+    fn permissions(&self) -> Element<'_, Action> {
         let provider = provider(self.provider);
         if self.answers_prompts() {
             // Its agent reads conversation anyone could have put words in, so
-            // it never writes or stops to ask, which turning it on says.
-            return crate::automations::prompts::read_only_mode(provider)
-                .is_none()
-                .then(|| {
-                    crate::design::caption(format!(
-                        "{} can't answer permission requests, because it has no read-only mode.",
-                        provider.label()
-                    ))
-                    .into()
-                });
+            // it never writes or stops to ask.
+            let effect = if crate::automations::prompts::read_only_mode(provider).is_some() {
+                "Its agent can read files but change nothing.".to_owned()
+            } else {
+                format!(
+                    "{} can't answer permission requests, because it has no read-only mode.",
+                    provider.label()
+                )
+            };
+            return crate::design::caption(effect).into();
         }
         let choices = self.permission_choices();
         let mut column = widget::column::with_children(Vec::new())
@@ -548,15 +641,13 @@ impl Draft {
                 .name("Permissions"),
             ));
         }
-        Some(
-            column
-                .push(crate::design::caption(permission_effect(
-                    provider,
-                    optional(&self.permission).as_deref(),
-                    while_asking(self.stewards(), self.runs_on_merges()),
-                )))
-                .into(),
-        )
+        column
+            .push(crate::design::caption(permission_effect(
+                provider,
+                optional(&self.permission).as_deref(),
+                while_asking(self.stewards(), self.runs_on_merges()),
+            )))
+            .into()
     }
 
     /// Which agent runs it, and as whom.
@@ -670,6 +761,9 @@ impl Draft {
                             .on_cursor(Action::ShellCursor)
                             .height(120),
                     )
+                    .push_maybe(written_out(crate::hidden_text::reveal_command(
+                        &self.shell.text(),
+                    )))
                     .push(input(
                         "Stop the command after this many seconds",
                         "30",

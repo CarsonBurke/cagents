@@ -1699,9 +1699,9 @@ and **Show it here** moves it as it is.
 
 Open **Automations** from the clock button at the top of the sidebar. Choose
 **New bot**, say what the agent should do, when, and in which project or
-worktree, then choose **Save**. With **None** as its **Project**, its runs share
-a folder of their own, and it goes on with no project open. It stays paused until
-you enable it. It can
+worktree, then choose **Save and enable**, or **Save** to leave it paused. With
+**None** as its **Project**, its runs share a folder of their own, and it goes on
+with no project open. It can
 start every hour, day, weekday or week, or on a cron expression. A time can be
 typed as `9`, `9:30`, `21:30` or `9:30 pm`. The timezone starts as the system's,
 and typing a city or region searches the known ones. The form shows when the
@@ -1709,7 +1709,7 @@ schedule as entered runs next, in its timezone and, if that differs, in yours.
 
 Under **Instructions** you can choose a [saved command](#saved-commands) instead
 of writing them. Each run then follows the command as it is when the run starts,
-and the run's page names it. Only the instructions come from the command: the
+and the run's page names it. The form shows what the command says now. Only the instructions come from the command: the
 agent, its account and its permissions are the automation's own, so editing the
 command never lets the automation do more. **Enable** and **Run now** agree to
 the command as the page shows it: if it was changed since, nothing starts until
@@ -1746,10 +1746,11 @@ there keeps the account it is on. Choose an account to keep every run on it. A l
 under the account says so where runs may still move, as they can for automations
 saved by an older cagents; choose the account again there to keep every run on it.
 
-New automations are paused. **Enable…** and **Run now…** show what the
-automation will do, with the settings it was saved with, before confirmation; changing those settings or the schedule
-pauses future runs until you confirm again. Renaming preserves the existing
-execution settings. **Remove…** is in the **⋯** menu beside them.
+**Enable…** and **Run now…** show what the automation will do, with the settings
+it was saved with, before confirmation. Saving a change to one that is on leaves
+it on, and one that is paused stays paused unless you choose **Save and enable**.
+When it is saved but can't be turned on, its page says why. If another folder is
+now where it works, the form says so before it saves anything. **Remove…** is in the **⋯** menu beside them.
 
 When cagents pauses an automation itself, it says why and what to do next: on
 the automation's page, in its row, in a notification that opens it, and in

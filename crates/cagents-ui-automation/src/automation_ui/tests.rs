@@ -7985,16 +7985,34 @@ fn retained_history_press_cannot_open_a_replacement_after_explicit_refresh() {
     }
 }
 
+/// Answers the look at its folder that comes before an edit to one that is
+/// on: it is the folder it was.
+fn past_folder_check(state: &mut State, effect: Option<Effect>) -> Option<Effect> {
+    match effect {
+        Some(Effect::Request {
+            sequence,
+            request: Request::SetEnabled {
+                confirmed: false, ..
+            },
+        }) => state.update(Action::Received {
+            sequence,
+            result: Arc::new(Err(crate::automations::CONFIRM_ENABLING.into())),
+        }),
+        effect => effect,
+    }
+}
+
 /// Sends the open edit, and answers it and the read that follows a refusal.
 fn refuse_save(
     state: &mut State,
     refusal: &str,
     now: Result<Automation, String>,
 ) -> Option<Effect> {
+    let save = state.update(Action::Save);
     let Some(Effect::Request {
         sequence,
         request: Request::Edit { .. },
-    }) = state.update(Action::Save)
+    }) = past_folder_check(state, save)
     else {
         panic!("the edit should save: {:?}", state.error);
     };
@@ -8009,10 +8027,11 @@ fn refuse_save(
         panic!("a refused edit reads the automation again");
     };
     assert!(!state.can_discard_draft(), "it may still be saved");
-    state.update(Action::Received {
+    let next = state.update(Action::Received {
         sequence,
         result: std::sync::Arc::new(now.map(|now| Response::Automation(now.into()))),
-    })
+    });
+    past_folder_check(state, next)
 }
 
 /// An edit written while the automation was paused, enabled or run by itself
@@ -8091,7 +8110,8 @@ fn an_edit_that_came_back_tells_another_edit_from_a_pause() {
         assert_eq!(state.draft.as_ref().unwrap().replaces, edited);
         let again = if edited {
             assert!(again.is_none(), "it is not replaced unasked");
-            state.update(Action::Save)
+            let again = state.update(Action::Save);
+            past_folder_check(&mut state, again)
         } else {
             again
         };
@@ -8968,27 +8988,286 @@ fn a_permission_reviewer_chooses_a_worktree_only_when_its_own_is_gone() {
     assert!(shown("/atlas", queue));
 }
 
-/// The form says that saving pauses the automation only when it will.
-#[test]
-fn the_form_says_that_saving_pauses_only_when_it_does() {
-    let says = |state: &State| Outline::of(state, 900.0, 2400.0).says("Saving pauses it");
+/// A reviewer of every project, whose place is about to change.
+fn reviewer(enabled: bool) -> Automation {
     let mut saved = placed(
         When::PermissionPrompt {
             scope: PromptScope::Everywhere,
         },
         Some(atlas_and_notes()[0].target.clone()),
     );
-    let mut state = editing_placed(&saved);
-    assert!(!says(&state), "nothing changed");
-    state.update(Action::Field(Field::Name, "Renamed".into()));
-    assert!(!says(&state), "a name changes nothing that runs");
-    state.update(Action::Place(Place::Project(2)));
-    assert!(says(&state));
+    saved.enabled = enabled;
+    saved
+}
 
-    saved.enabled = false;
-    let mut state = editing_placed(&saved);
+/// What the daemon answers a save with: the edit, which `paused` it or not.
+fn edited(before: &Automation, edit: Option<Request>, enabled: bool) -> Automation {
+    let Some(Request::Edit { definition, .. }) = edit else {
+        panic!("the edit is saved: {edit:?}");
+    };
+    let mut saved = before.clone();
+    saved.definition = definition;
+    saved.revision += 1;
+    saved.enabled = enabled;
+    saved
+}
+
+fn read(automation: &Automation) -> Result<Response, String> {
+    Ok(Response::Automation(Box::new(automation.clone())))
+}
+
+/// The daemon pauses an edited automation. One that was on goes on without
+/// being enabled again, once its folder is known to be the same.
+#[test]
+fn saving_an_edit_to_one_that_is_on_leaves_it_on() {
+    let before = reviewer(true);
+    let mut state = editing_placed(&before);
     state.update(Action::Place(Place::Project(2)));
-    assert!(!says(&state), "it is off already");
+    state.update(Action::Place(Place::KeptCheckout));
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    assert_eq!(
+        sent(state.update(Action::Save)),
+        Some(turn_on(&before, false)),
+        "its folder is looked at, and nothing changes yet"
+    );
+    let edit = answer(&mut state, refusal(crate::automations::CONFIRM_ENABLING));
+    let paused = edited(&before, edit, false);
+    assert_eq!(
+        answer(&mut state, read(&paused)),
+        Some(turn_on(&paused, true))
+    );
+    let mut on = paused.clone();
+    on.enabled = true;
+    on.revision += 1;
+    answer(&mut state, read(&on));
+    assert!(!state.has_draft() && state.selected.as_ref().unwrap().enabled);
+    assert_eq!(state.notice.as_deref(), Some("Saved."));
+}
+
+/// A name changes nothing that runs, so nothing is asked after it is saved.
+#[test]
+fn an_edit_that_pauses_nothing_enables_nothing() {
+    let before = reviewer(true);
+    let mut state = editing_placed(&before);
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    state.update(Action::Save);
+    let edit = answer(&mut state, refusal(crate::automations::CONFIRM_ENABLING));
+    let saved = edited(&before, edit, true);
+    assert!(matches!(
+        answer(&mut state, read(&saved)),
+        Some(Request::History { .. })
+    ));
+}
+
+#[test]
+fn an_edit_saved_from_a_paused_one_stays_paused_unless_asked() {
+    let before = reviewer(false);
+    let mut state = editing_placed(&before);
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    let edit = sent(state.update(Action::Save));
+    let saved = edited(&before, edit, false);
+    assert!(matches!(
+        answer(&mut state, read(&saved)),
+        Some(Request::History { .. })
+    ));
+    assert_eq!(state.notice.as_deref(), Some(SAVED_PAUSED));
+
+    let mut state = editing_placed(&before);
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    assert_eq!(
+        sent(state.update(Action::SaveAndEnable)),
+        Some(turn_on(&before, false))
+    );
+    let edit = answer(&mut state, refusal(crate::automations::CONFIRM_ENABLING));
+    let saved = edited(&before, edit, false);
+    assert_eq!(
+        answer(&mut state, read(&saved)),
+        Some(turn_on(&saved, true))
+    );
+    let mut on = saved.clone();
+    on.enabled = true;
+    answer(&mut state, read(&on));
+    assert_eq!(state.notice.as_deref(), Some("Saved and enabled."));
+}
+
+/// One paused elsewhere while it was edited is not turned on by saving it.
+#[test]
+fn one_paused_while_it_was_edited_stays_paused() {
+    let before = reviewer(true);
+    let mut state = editing_placed(&before);
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    state.update(Action::Save);
+    // The revision asked about is out of date, as saving it finds too.
+    answer(&mut state, refusal("The automation changed"));
+    let reread = answer(&mut state, refusal("The automation changed"));
+    assert_eq!(reread, Some(Request::Show { id: before.id }));
+    let mut paused = before.clone();
+    paused.enabled = false;
+    paused.revision += 1;
+    let edit = answer(&mut state, read(&paused));
+    let saved = edited(&paused, edit, false);
+    assert!(matches!(
+        answer(&mut state, read(&saved)),
+        Some(Request::History { .. })
+    ));
+    assert_eq!(state.notice.as_deref(), Some(SAVED_PAUSED));
+}
+
+/// Saving would agree to the folder now at its path, so another one there is
+/// told of before anything is saved.
+#[test]
+fn another_folder_is_told_before_an_edit_turns_it_on() {
+    let before = reviewer(true);
+    let mut state = editing_placed(&before);
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    state.update(Action::Save);
+    let doubt = StartProblem::FolderDifferent;
+    assert_eq!(answer(&mut state, refusal(doubt.why_paused())), None);
+    assert!(state.has_draft());
+    let outline = Outline::of(&state, 900.0, 2400.0);
+    assert!(outline.says("A different folder is now at"));
+    assert!(matches!(
+        sent(state.update(Action::Save)),
+        Some(Request::Edit { .. })
+    ));
+}
+
+#[test]
+fn one_saved_but_not_turned_on_says_so_and_why() {
+    let before = reviewer(true);
+    let mut state = editing_placed(&before);
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    state.update(Action::Save);
+    let edit = answer(&mut state, refusal(crate::automations::CONFIRM_ENABLING));
+    let paused = edited(&before, edit, false);
+    answer(&mut state, read(&paused));
+    answer(&mut state, refusal("The account is signed out"));
+    assert!(!state.has_draft());
+    assert_eq!(
+        state.error.as_deref(),
+        Some("Saved, but it’s paused.\nThe account is signed out")
+    );
+    assert!(state.changed, "its runs are read next");
+}
+
+#[test]
+fn a_new_one_is_saved_on_or_off() {
+    for (action, enables) in [(Action::Save, false), (Action::SaveAndEnable, true)] {
+        let mut state = State::default();
+        state.set_choices(atlas_and_notes(), Vec::new(), Models::default());
+        state.update(Action::New);
+        for label in ["Save", "Save and enable"] {
+            Outline::of(&state, 360.0, 700.0).text(label);
+        }
+        state.draft.as_mut().unwrap().prompt = text_editor::Content::with_text("Tidy up");
+        state.draft.as_mut().unwrap().target = Some(0);
+        let Some(Request::Create { id, definition }) = sent(state.update(action)) else {
+            panic!("it is made");
+        };
+        let mut made = reviewer(false);
+        (made.id, made.definition, made.revision) = (id.unwrap(), definition, 1);
+        let next = answer(&mut state, read(&made));
+        assert_eq!(next == Some(turn_on(&made, true)), enables, "{next:?}");
+    }
+}
+
+/// Enabling agrees to what a saved command says, so its text shows first, and
+/// the revision agreed to is the one that was shown.
+#[test]
+fn a_saved_command_is_read_in_the_form_before_it_is_enabled() {
+    let id = Uuid::from_u128(5);
+    let mut state = State::default();
+    state.set_choices(atlas_and_notes(), Vec::new(), Models::default());
+    let mut listed = commands::Summary {
+        id,
+        revision: 7,
+        name: "Look into".into(),
+        description: String::new(),
+        accepts: Accepts::Nothing,
+        input_label: None,
+        providers: vec![Provider::Claude],
+        created_by: commands::CreatedBy::User,
+        updated_at: 0,
+        last_run_at: None,
+    };
+    state.set_commands(std::slice::from_ref(&listed));
+    state.update(Action::New);
+    state.draft.as_mut().unwrap().target = Some(0);
+    assert_eq!(state.command_to_read(), None);
+    state.update(Action::Command(Some(id)));
+    assert_eq!(state.command_to_read(), Some(id));
+    assert_eq!(state.command_to_read(), None, "it is asked for once");
+    let enable = |state: &State| {
+        buttons(state, 900.0)
+            .into_iter()
+            .find(|(label, _)| label == "Save and enable")
+            .unwrap()
+            .1
+    };
+    assert!(!enable(&state));
+
+    let read_as = |state: &mut State, revision| {
+        state.update(Action::CommandRead {
+            id,
+            result: Arc::new(Ok(commands::Command {
+                id,
+                revision,
+                definition: commands::Definition {
+                    name: "Look into".into(),
+                    description: String::new(),
+                    accepts: Accepts::Nothing,
+                    prompt: format!("Look into revision {revision}"),
+                    input_label: None,
+                    variants: Vec::new(),
+                    accounts: Default::default(),
+                    session: Default::default(),
+                },
+                created_by: commands::CreatedBy::User,
+            })),
+        });
+    };
+    read_as(&mut state, 7);
+    assert!(enable(&state));
+    assert!(Outline::of(&state, 900.0, 2400.0).says("Look into revision 7"));
+
+    listed.revision = 8;
+    state.set_commands(std::slice::from_ref(&listed));
+    assert_eq!(state.command_to_read(), Some(id), "it was changed");
+    assert!(!enable(&state));
+    read_as(&mut state, 8);
+
+    let Some(Request::Create {
+        id: new,
+        definition,
+    }) = sent(state.update(Action::SaveAndEnable))
+    else {
+        panic!("it is made");
+    };
+    let mut made = reviewer(false);
+    (made.id, made.definition, made.revision) = (new.unwrap(), definition, 1);
+    made.definition.command.as_mut().unwrap().revision = Some(9);
+    let Some(Request::SetEnabled { shown_command, .. }) = answer(&mut state, read(&made)) else {
+        panic!("it is turned on");
+    };
+    assert_eq!(shown_command, Some(8), "what the form showed");
+}
+
+/// What a run would use shows even where its fields are closed.
+#[test]
+fn closed_settings_and_other_triggers_are_named() {
+    let mut saved = placed(
+        When::External { label: None },
+        Some(atlas_and_notes()[0].target.clone()),
+    );
+    saved.definition.bot.extra_triggers = vec![When::ShellCommand {
+        command: "check-inbox --unread".into(),
+        interval_seconds: 60,
+        timeout_seconds: 10,
+    }];
+    let state = editing_placed(&saved);
+    let outline = Outline::of(&state, 900.0, 2400.0);
+    assert!(outline.says("check-inbox --unread"));
+    assert!(outline.says("any account"));
 }
 
 /// Restoring the default keeps the folder of its own, and the pin.

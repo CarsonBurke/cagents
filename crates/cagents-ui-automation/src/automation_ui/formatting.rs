@@ -268,7 +268,7 @@ fn command_in_full(command: &str) -> Cow<'_, str> {
 
 /// [`when_description`] for where a person agrees to it, with all of the
 /// command that a trigger runs.
-fn trigger_in_full(when: &When, calendar: &Calendar) -> String {
+pub(super) fn trigger_in_full(when: &When, calendar: &Calendar) -> String {
     match when {
         When::ShellCommand {
             command,
@@ -404,7 +404,8 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
         Pending::List { .. } => "Loading automations…",
         Pending::Show { .. } => "Loading automation…",
         Pending::Reload => "Loading automation…",
-        Pending::Save | Pending::Resave => "Saving automation…",
+        Pending::Save | Pending::Resave | Pending::CheckSave => "Saving automation…",
+        Pending::EnableSaved { .. } => "Enabling automation…",
         Pending::Mutate
         | Pending::CheckFolder(_)
         | Pending::SaveFolder(_)

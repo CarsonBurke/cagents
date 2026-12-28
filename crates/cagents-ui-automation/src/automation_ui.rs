@@ -66,6 +66,8 @@ const SAVE_UNKNOWN: &str =
     "Couldn’t tell whether this automation was saved. What you wrote is still here.";
 /// Leads the refusal to turn an automation on again once its folder was
 /// confirmed, until it is on.
+/// Heads why a saved automation couldn't be turned on.
+const SAVED_STILL_PAUSED: &str = "Saved, but it’s paused.";
 const FOLDER_STILL_PAUSED: &str = "Folder confirmed, but it's still paused.";
 /// How many of an automation's newest lifecycle receipts are read to find
 /// why it was paused: enough to reach past the edits made since.
@@ -209,6 +211,16 @@ pub enum Action {
     SelectProposal(Uuid),
     Edit,
     CancelEdit,
+    /// Saves the draft, and has it on from then.
+    SaveAndEnable,
+    /// What the saved command chosen in the form says; see
+    /// [`State::command_to_read`].
+    CommandRead {
+        id: Uuid,
+        result: std::sync::Arc<Result<commands::Command, String>>,
+    },
+    /// Reads that again after it couldn't be read.
+    ReadCommand,
     KeepDraft(u64),
     DiscardDraft(u64),
     Save,
@@ -309,7 +321,10 @@ impl Action {
         matches!(self, Self::KeepDraft(_) | Self::DiscardDraft(_))
     }
     pub fn background(&self) -> bool {
-        matches!(self, Self::Received { .. } | Self::Tick)
+        matches!(
+            self,
+            Self::Received { .. } | Self::CommandRead { .. } | Self::Tick
+        )
     }
 }
 
@@ -451,6 +466,15 @@ fn shown_command(automation: &Automation) -> Option<u64> {
     automation.definition.command.as_ref()?.revision
 }
 
+/// What a saved command says, read for the form that chose it.
+struct CommandRead {
+    id: Uuid,
+    /// The revision it was read for.
+    listed: u64,
+    /// `None` until it is back.
+    text: Option<Result<Box<commands::Command>, String>>,
+}
+
 /// The button that confirms an automation's folder, as it was drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FolderPress {
@@ -483,6 +507,14 @@ enum Pending {
     /// after all, or changed since the draft opened on it.
     Resave,
     Mutate,
+    /// Has the daemon look at the folder of the automation being edited, which
+    /// saving it to be on would agree to.
+    CheckSave,
+    /// Turns on the automation just saved.
+    EnableSaved {
+        /// It was on before the edit, which paused it.
+        was_on: bool,
+    },
     /// Has the daemon look at an automation's folder again before it is
     /// confirmed, so another one put there since the button was drawn is told
     /// rather than saved.
@@ -534,7 +566,12 @@ impl Pending {
     fn command(self) -> bool {
         matches!(
             self,
-            Self::Save | Self::Resave | Self::Mutate | Self::OpenRun
+            Self::Save
+                | Self::Resave
+                | Self::CheckSave
+                | Self::EnableSaved { .. }
+                | Self::Mutate
+                | Self::OpenRun
         ) || self.folder_press().is_some()
     }
 
@@ -700,8 +737,20 @@ pub struct Draft {
     base: Option<(Uuid, u64)>,
     /// The saved definition this edits, as it was at that revision.
     saved: Option<Box<Definition>>,
-    /// Whether that is on, so that an edit may pause it.
+    /// Whether that is on, and so stays on when an edit is saved.
     enabled: bool,
+    /// Whether a run it is stopped at keeps it from being turned on.
+    blocked: bool,
+    /// Whether the person asked to have it on once it is saved.
+    enables: bool,
+    /// The revision whose folder the daemon has looked at since Save was
+    /// pressed, or the person has agreed to.
+    folder_checked: Option<u64>,
+    /// The doubt about that folder the form tells of, which saving again
+    /// agrees to.
+    folder_doubt: Option<StartProblem>,
+    /// What the saved command its runs follow says, once read.
+    command_read: Option<CommandRead>,
     /// What was sent to be saved since then, whose replies may have been lost.
     sent: Vec<Definition>,
     /// Why its last save was refused, while the automation is read again.
@@ -800,6 +849,11 @@ impl Draft {
             base: None,
             saved: None,
             enabled: false,
+            blocked: false,
+            enables: false,
+            folder_checked: None,
+            folder_doubt: None,
+            command_read: None,
             sent: Vec::new(),
             refusal: None,
             replaces: false,
@@ -854,6 +908,7 @@ impl Draft {
             value.base = Some((automation.id, automation.revision));
             value.saved = Some(Box::new(automation.definition.clone()));
             value.enabled = automation.enabled;
+            value.blocked = automation.blocked.is_some();
             value.fill(&automation.definition);
         }
         value.reveal_hidden_settings();
@@ -1273,21 +1328,55 @@ impl Draft {
         }
     }
 
-    /// Whether saving it as it stands pauses an automation that is on, as the
-    /// daemon will decide it. What can't be saved yet needs a change that does.
-    fn pauses(&self, models: &Models, commands: &[commands::Summary]) -> bool {
-        let Some(saved) = self
-            .saved
-            .as_deref()
-            .filter(|_| self.enabled && self.dirty())
-        else {
-            return false;
-        };
-        self.definition(models, commands)
-            .map_or(true, |mut definition| {
-                definition.settle_account(Some(saved));
-                definition.needs_consent_again(saved, false)
-            })
+    /// Whether it is to be on once saved: the person asked for that, or it is
+    /// on and stays so.
+    fn turns_on(&self) -> bool {
+        self.enables || self.enabled
+    }
+
+    /// Whether saving may turn it on, which one already on needs no button
+    /// for.
+    fn offers_enable(&self) -> bool {
+        !self.enabled && !self.blocked
+    }
+
+    /// What the saved command its runs follow says, as the form shows it, or
+    /// why it doesn't.
+    fn command_text(
+        &self,
+        commands: &[commands::Summary],
+    ) -> Option<Result<&commands::Command, &str>> {
+        const REMOVED: &str = "That command was removed. Choose another";
+        let id = self.runs_command()?;
+        match self.command_read.as_ref().filter(|read| read.id == id) {
+            Some(read) => read
+                .text
+                .as_ref()
+                .map(|text| text.as_deref().map_err(String::as_str)),
+            None => (!commands.is_empty() && !commands.iter().any(|command| command.id == id))
+                .then_some(Err(REMOVED)),
+        }
+    }
+
+    fn reads_command(&self) -> bool {
+        self.runs_command().is_some_and(|id| {
+            self.command_read
+                .as_ref()
+                .is_some_and(|read| read.id == id && read.text.is_none())
+        })
+    }
+
+    /// The revision of the saved command its runs follow that the person
+    /// could read in the form: none without one.
+    fn shown_command(&self, commands: &[commands::Summary]) -> Result<Option<u64>, String> {
+        if self.runs_command().is_none() {
+            return Ok(None);
+        }
+        match self.command_text(commands) {
+            Some(Ok(command)) => Ok(Some(command.revision)),
+            Some(Err(why)) => Err(why.to_owned()),
+            None => Err("What its command says couldn't be shown before it was saved.".into()),
+        }
     }
 
     /// The permissions its agent can start with, as a definition names them.
@@ -2450,7 +2539,10 @@ impl State {
         })
     }
     fn saving(&self) -> bool {
-        matches!(self.pending, Some((_, Pending::Save | Pending::Resave)))
+        matches!(
+            self.pending,
+            Some((_, Pending::Save | Pending::Resave | Pending::CheckSave))
+        )
     }
     pub fn can_discard_draft(&self) -> bool {
         self.draft.is_some() && !self.saving()
@@ -2698,6 +2790,7 @@ impl State {
             Action::OpenSession => self.run.as_ref().and_then(openable_run_agent).is_some(),
             Action::CancelEdit
             | Action::Save
+            | Action::SaveAndEnable
             | Action::Field(..)
             | Action::Account(..)
             | Action::Model(..)
@@ -2779,6 +2872,25 @@ impl State {
                 // As the daemon settles it before saving.
                 let mut sent = definition.clone();
                 sent.settle_account(draft.saved.as_deref());
+                // Saving gives it whatever folder is now at its path, which
+                // turning it on would agree to unseen.
+                if let Some((id, revision)) = draft.base
+                    && draft.turns_on()
+                    && draft.folder_checked != Some(revision)
+                    && draft
+                        .saved
+                        .as_ref()
+                        .is_some_and(|saved| saved.agent.target == sent.agent.target)
+                {
+                    let request = Request::SetEnabled {
+                        id,
+                        revision,
+                        enabled: true,
+                        confirmed: false,
+                        shown_command: None,
+                    };
+                    return self.request(Pending::CheckSave, request);
+                }
                 draft.sent.push(sent);
                 let request = match draft.base {
                     Some((id, revision)) => Request::Edit {
@@ -2801,6 +2913,91 @@ impl State {
                 None
             }
         }
+    }
+
+    /// The daemon looked at the folder of the automation being saved. A doubt
+    /// about it is told before anything is saved; whatever else it says is
+    /// about the definition being replaced.
+    fn save_checked(&mut self, result: &Result<Response, String>) -> Option<Effect> {
+        let draft = self.draft.as_mut()?;
+        let doubt = result
+            .as_ref()
+            .err()
+            .and_then(|refusal| StartProblem::folder_doubt(refusal));
+        if let Some(doubt) = doubt {
+            draft.folder_doubt = Some(doubt);
+            let folder = draft
+                .saved
+                .as_ref()
+                .map(|saved| {
+                    crate::ui_controls::display_path(&saved.agent.target.directory).into_owned()
+                })
+                .unwrap_or_default();
+            let why = if doubt == StartProblem::FolderDifferent {
+                format!("A different folder is now at {folder}.")
+            } else {
+                format!("cagents can't tell whether {folder} is still the same folder.")
+            };
+            self.set_error(
+                format!("{why} If it's the right one, save again to use it."),
+                true,
+            );
+            return None;
+        }
+        draft.folder_checked = draft.base.map(|(_, revision)| revision);
+        self.save()
+    }
+
+    /// The automation was saved, and is to be on. An edit that changes what
+    /// its runs do paused it, so it is turned on again at the revision saved.
+    fn enable_saved(&mut self, draft: &Draft) -> Option<Effect> {
+        let saved = self.selected.as_ref()?;
+        let shown_command = match draft.shown_command(&self.commands) {
+            Ok(shown) => shown,
+            Err(why) => {
+                self.set_error(format!("{SAVED_STILL_PAUSED}\n{why}"), true);
+                return None;
+            }
+        };
+        let request = Request::SetEnabled {
+            id: saved.id,
+            revision: saved.revision,
+            enabled: true,
+            confirmed: true,
+            shown_command,
+        };
+        self.request(
+            Pending::EnableSaved {
+                was_on: draft.enabled,
+            },
+            request,
+        )
+    }
+
+    /// The saved command whose text the open form is to show and hasn't
+    /// asked for as it is listed now. The answer is an
+    /// [`Action::CommandRead`].
+    pub fn command_to_read(&mut self) -> Option<Uuid> {
+        let draft = self.draft.as_mut()?;
+        let id = draft.runs_command()?;
+        let listed = self
+            .commands
+            .iter()
+            .find(|command| command.id == id)?
+            .revision;
+        if draft
+            .command_read
+            .as_ref()
+            .is_some_and(|read| (read.id, read.listed) == (id, listed))
+        {
+            return None;
+        }
+        draft.command_read = Some(CommandRead {
+            id,
+            listed,
+            text: None,
+        });
+        Some(id)
     }
 
     /// Whether `result`, read after a save failed, has that save in it: only
@@ -2855,6 +3052,7 @@ impl State {
                         .any(|sent| sent.saved_as(&current.definition));
                 draft.saved = Some(Box::new(current.definition.clone()));
                 draft.enabled = current.enabled;
+                draft.blocked = current.blocked.is_some();
                 self.selected = Some(*current);
                 changed.then_some(edited)
             }
@@ -3856,6 +4054,18 @@ impl State {
             self.show_commands();
             return None;
         }
+        // It changes nothing else, whatever is under way.
+        if let Action::CommandRead { id, result } = action {
+            if let Some(read) = self
+                .draft
+                .as_mut()
+                .and_then(|draft| draft.command_read.as_mut())
+                .filter(|read| read.id == id)
+            {
+                read.text = Some(std::sync::Arc::unwrap_or_clone(result).map(Box::new));
+            }
+            return None;
+        }
         // Whatever else the person does closes it; see `update`.
         if let Action::Menu(open) = action {
             self.menu_open = self
@@ -4056,6 +4266,9 @@ impl State {
                 // the automation was saved with.
                 return self.save_folder(press);
             }
+            if matches!(pending, Pending::CheckSave) {
+                return self.save_checked(&result);
+            }
             let pending = match pending {
                 Pending::Resave if self.save_landed(&result) => Pending::Save,
                 Pending::Resave => return self.read_after_refusal(result),
@@ -4065,6 +4278,12 @@ impl State {
                 Err(error) => {
                     let error = match pending {
                         Pending::ResumeFolder(_) => self.stays_paused(&error),
+                        Pending::EnableSaved { .. } => {
+                            // Its runs are still to be read.
+                            self.changed = true;
+                            let why = crate::design::failure_cause(&error);
+                            format!("{SAVED_STILL_PAUSED}\n{why}")
+                        }
                         _ => error,
                     };
                     if let (Pending::Save, Some(draft)) = (pending, &mut self.draft) {
@@ -4187,14 +4406,33 @@ impl State {
                         self.opened = Some(id);
                     }
                     if matches!(pending, Pending::Save) {
-                        self.draft = None;
+                        let draft = self.draft.take();
                         self.set_automation_section(Section::Automations);
                         self.history.clear();
                         self.history_status = HistoryStatus::Unrequested;
                         self.history_next = None;
                         let enabled = self.selected.as_ref().is_some_and(|saved| saved.enabled);
                         self.requested_run = None;
-                        self.notice = Some(if enabled { "Saved." } else { SAVED_PAUSED }.into());
+                        match draft.filter(|draft| !enabled && draft.turns_on()) {
+                            Some(draft) => {
+                                if let Some(turns_on) = self.enable_saved(&draft) {
+                                    return Some(turns_on);
+                                }
+                            }
+                            None => {
+                                self.notice =
+                                    Some(if enabled { "Saved." } else { SAVED_PAUSED }.into());
+                            }
+                        }
+                    } else if let Pending::EnableSaved { was_on } = pending {
+                        self.notice = Some(
+                            if was_on {
+                                "Saved."
+                            } else {
+                                "Saved and enabled."
+                            }
+                            .into(),
+                        );
                     } else if let (Pending::SaveFolder(press), Some(saved)) =
                         (pending, &self.selected)
                     {
@@ -4223,10 +4461,10 @@ impl State {
                         self.notice = None;
                     }
                     if self.selected.as_ref().is_some_and(|read| read.enabled)
-                        && self
-                            .error
-                            .as_deref()
-                            .is_some_and(|error| error.starts_with(FOLDER_STILL_PAUSED))
+                        && self.error.as_deref().is_some_and(|error| {
+                            error.starts_with(FOLDER_STILL_PAUSED)
+                                || error.starts_with(SAVED_STILL_PAUSED)
+                        })
                     {
                         self.clear_error();
                     }
@@ -4815,7 +5053,22 @@ impl State {
                 self.notice = None;
             }
             Action::KeepDraft(_) | Action::DiscardDraft(_) => {}
-            Action::Save => return self.save(),
+            Action::Save | Action::SaveAndEnable => {
+                let draft = self.draft.as_mut()?;
+                draft.enables = matches!(action, Action::SaveAndEnable);
+                // Pressed again, it agrees to the folder it was told of.
+                draft.folder_checked = draft
+                    .folder_doubt
+                    .take()
+                    .and(draft.base)
+                    .map(|(_, revision)| revision);
+                return self.save();
+            }
+            Action::ReadCommand => {
+                if let Some(draft) = &mut self.draft {
+                    draft.command_read = None;
+                }
+            }
             Action::Field(field, value) => {
                 if let Some(draft) = &mut self.draft {
                     *match field {
@@ -5420,14 +5673,31 @@ impl State {
         }
         // However long the form, saving it is always in reach. The trail
         // leads back without saving, so a narrow pane needs no Cancel.
-        if self.draft.is_some() {
-            if !compact {
-                row = row.push(button("Cancel", Action::CancelEdit, !busy));
+        if let Some(draft) = &self.draft {
+            let unread = draft
+                .shown_command(&self.commands)
+                .is_err()
+                .then_some("What its command says has to show first");
+            if draft.offers_enable() {
+                row = row
+                    .push(button("Save", Action::Save, !busy))
+                    .push(explained(
+                        crate::ui_controls::button::primary("Save and enable").on_press_maybe(
+                            (!busy && unread.is_none()).then_some(Action::SaveAndEnable),
+                        ),
+                        unread,
+                    ));
+            } else {
+                if !compact {
+                    row = row.push(button("Cancel", Action::CancelEdit, !busy));
+                }
+                // It is read in a moment, and staying on goes by it.
+                let reading = draft.enabled && draft.reads_command();
+                row = row.push(
+                    crate::ui_controls::button::primary("Save")
+                        .on_press_maybe((!busy && !reading).then_some(Action::Save)),
+                );
             }
-            row = row.push(
-                crate::ui_controls::button::primary("Save")
-                    .on_press_maybe((!busy).then_some(Action::Save)),
-            );
         }
         widget::container(row)
             .padding([space::S, space::L])
@@ -5647,6 +5917,7 @@ impl State {
                 &self.commands,
                 &self.turned_off,
                 self.steward_queue,
+                calendar,
             ));
         } else {
             if self.run.is_none() {
