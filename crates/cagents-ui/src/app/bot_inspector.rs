@@ -1051,7 +1051,12 @@ impl Cagents {
             .as_ref()
             .filter(|draft| draft.bot_id == bot_id)
         {
-            column = column.push(self.add_trigger_form(draft, busy, modal_open));
+            // Named, so that a row which comes or goes above it leaves the
+            // keyboard in the control that has it.
+            column = column.push(widget::id_container(
+                self.add_trigger_form(draft, busy, modal_open),
+                widget::Id::new("bot.inspector.trigger.form"),
+            ));
         } else if supports_extra_triggers {
             column = column.push(
                 crate::ui_controls::button::secondary("+ Add trigger").on_press_maybe(
@@ -1227,7 +1232,8 @@ impl Cagents {
         if let Some(error) = &draft.error {
             form = form.push(design::failure(error));
         }
-        form = form.push(
+        // Named, as the form is, for the error that comes above it.
+        form = form.push(widget::id_container(
             widget::row::with_children(vec![
                 crate::ui_controls::button::primary("Add")
                     .on_press_maybe(
@@ -1242,7 +1248,8 @@ impl Cagents {
                     .into(),
             ])
             .spacing(space::XS),
-        );
+            widget::Id::new("bot.inspector.trigger.actions"),
+        ));
         form.into()
     }
 }
@@ -1646,6 +1653,84 @@ mod tests {
             .expect("the review opens once the bot is read");
         let (_, question) = app.automation_ui.question().unwrap();
         assert_eq!(question, crate::question::Question::RunAutomationNow);
+    }
+
+    /// What the daemon says of a bot arrives above its "Add trigger" form at
+    /// any time, and must not take the keyboard off what is being filled in.
+    /// Nor must what the form says of itself.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_appears_above_the_trigger_form_leaves_the_keyboard_in_it() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        drop(app.workspace.resize_viewport(1600.0));
+        let card = app.workspace.focused().unwrap();
+        let bot = crate::automation_ui::test_support::automation();
+        app.workspace_model
+            .agents
+            .push(crate::agent_execution::Agent {
+                name: None,
+                id: crate::model::AgentId::from_uuid(card.as_uuid()),
+                spec: bot.definition.agent.clone(),
+                origin: Origin::Automation { id: bot.id },
+                placement: crate::agent_execution::Placement::Worktree {
+                    repository: "/tmp/bot-ws".into(),
+                    path: "/tmp/bot-ws".into(),
+                },
+                created_ms: 1,
+                closed: false,
+                session: None,
+                console: None,
+            });
+        app.bot_inspector.cache.insert(bot.id, bot.clone());
+        app.open_pane_inspector_now(card);
+        app.sync_pane_inspectors();
+        drop(app.handle_bot_inspector(Action::StartAddTrigger(bot.id)));
+
+        let fail = |app: &mut Cagents, failed: bool| {
+            if failed {
+                app.bot_inspector
+                    .errors
+                    .insert(bot.id, "Couldn't reach the daemon".into());
+            } else {
+                app.bot_inspector.errors.remove(&bot.id);
+            }
+        };
+        let mut window = crate::app::tests::Keyboard::new(&mut app);
+        let command = widget::Id::new("bot.inspector.trigger.command");
+        window.focus(&command);
+        for (letter, failed) in [("a", true), ("b", false), ("c", false)] {
+            let (messages, heard) = window.deliver_letter(letter);
+            for message in messages.into_iter().chain([heard]) {
+                window.update(message);
+            }
+            fail(window.app, failed);
+        }
+        assert_eq!(window.focused().as_ref(), Some(&command));
+        let draft = window.app.bot_inspector.adding_trigger.as_ref().unwrap();
+        assert_eq!(draft.command, "abc");
+
+        // The choice of kind above the field has no name to be found by.
+        window.run(iced::widget::operation::focus_previous());
+        let kind = window.focused().expect("the choice of kind");
+        assert_ne!(kind, command);
+        for failed in [true, false] {
+            fail(window.app, failed);
+            assert_eq!(window.focused().as_ref(), Some(&kind), "failed: {failed}");
+        }
+
+        // Add says what is wrong above itself, and can be pressed again.
+        let draft = window.app.bot_inspector.adding_trigger.as_mut().unwrap();
+        draft.command.clear();
+        window.focus(&command);
+        // Past the interval and the timeout.
+        for _ in 0..3 {
+            window.run(iced::widget::operation::focus_next());
+        }
+        let add = window.focused().expect("Add");
+        window.press(cosmic::iced::keyboard::key::Named::Enter);
+        let draft = window.app.bot_inspector.adding_trigger.as_ref().unwrap();
+        assert!(draft.error.is_some(), "Add was pressed");
+        assert_eq!(window.focused(), Some(add));
     }
 
     #[test]
