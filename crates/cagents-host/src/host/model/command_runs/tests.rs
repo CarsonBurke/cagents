@@ -1062,6 +1062,46 @@ fn command_run_reports_waiting_for_slot_and_interrupted_holders() {
 }
 
 #[test]
+fn a_run_without_a_usable_record_is_told_from_a_store_that_cannot_answer() {
+    let mut fixture = Fixture::new();
+    let request = fixture.request();
+    let run = fixture
+        .submit(&Origin::User, &request, 10)
+        .unwrap()
+        .accepted
+        .unwrap()
+        .run
+        .id;
+    assert!(matches!(
+        fixture.registry.command_run(&Origin::User, RunId::new()),
+        Err(RunError::RunUnreadable(_))
+    ));
+
+    fixture
+        .registry
+        .db
+        .execute(
+            "UPDATE command_runs SET record = '{}' WHERE run = ?1",
+            [run.to_string()],
+        )
+        .unwrap();
+    assert!(matches!(
+        fixture.registry.command_run(&Origin::User, run),
+        Err(RunError::RunUnreadable(_))
+    ));
+
+    fixture
+        .registry
+        .db
+        .execute_batch("ALTER TABLE command_runs RENAME TO command_runs_away")
+        .unwrap();
+    assert!(matches!(
+        fixture.registry.command_run(&Origin::User, run),
+        Err(RunError::Unavailable(_))
+    ));
+}
+
+#[test]
 fn command_run_reports_waiting_for_busy_agent_and_clears_when_running() {
     let mut fixture = Fixture::new();
     let fresh_request = fixture.request();
