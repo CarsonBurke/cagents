@@ -41,53 +41,72 @@ struct StartedChat {
     /// start two.
     starting: Mutex<()>,
     /// The key it was started under. The background service knows the agent
-    /// from it, also where its answer was lost. Never held for long, for the
-    /// window reads it as it saves.
-    key: Mutex<Option<String>>,
+    /// from it, also where its answer was lost. Several, the likeliest first,
+    /// where a window ended before it knew whether it started another. Never
+    /// held for long, for the window reads them as it saves.
+    keys: Mutex<Vec<String>>,
 }
 
 impl StartedChat {
-    fn key(&self) -> Option<String> {
-        (self.key.lock().unwrap_or_else(PoisonError::into_inner)).clone()
+    fn keys(&self) -> Vec<String> {
+        (self.keys.lock().unwrap_or_else(PoisonError::into_inner)).clone()
     }
 
     fn set_key(&self, key: Option<String>) {
-        *self.key.lock().unwrap_or_else(PoisonError::into_inner) = key;
+        *self.keys.lock().unwrap_or_else(PoisonError::into_inner) = key.into_iter().collect();
     }
 }
 
 impl Chats {
     /// Takes the `keys` a window saved. One that ended while a comment was
     /// being sent didn't save what that started: the background service knows
-    /// the comment's key if it did start a chat.
+    /// the comment's key if it did start a chat, which it does only where
+    /// there was none by an earlier key.
     pub(super) fn restore(
-        mut keys: BTreeMap<String, String>,
+        mut keys: BTreeMap<String, Vec<String>>,
         comments: &[crate::candidates::SentComment],
     ) -> Self {
         for comment in comments {
             if comment.outcome == CommentOutcome::Sending {
                 keys.entry(comment.pull_request.clone())
-                    .or_insert_with(|| comment_key(comment.id));
+                    .or_default()
+                    .insert(0, comment_key(comment.id));
             }
         }
-        let started = |key| {
+        let started = |keys| {
             Arc::new(StartedChat {
-                key: Mutex::new(Some(key)),
+                keys: Mutex::new(keys),
                 ..StartedChat::default()
             })
         };
         Self(
             keys.into_iter()
-                .map(|(address, key)| (address, started(key)))
+                .map(|(address, keys)| (address, started(keys)))
                 .collect(),
         )
     }
 
     /// The keys by pull request, for the window to save.
-    pub(super) fn keys(&self) -> BTreeMap<String, String> {
+    pub(super) fn keys(&self) -> BTreeMap<String, Vec<String>> {
         (self.0.iter())
-            .filter_map(|(address, chat)| Some((address.clone(), chat.key()?)))
+            .map(|(address, chat)| (address.clone(), chat.keys()))
+            .filter(|(_, keys)| !keys.is_empty())
             .collect()
+    }
+
+    /// Lets go of the chats for pull requests that `seen` has merged or
+    /// closed, but for one a comment is on its way to. Whether there was any.
+    pub(super) fn forget_finished(
+        &mut self,
+        seen: &crate::pull_request_observations::Observations,
+    ) -> bool {
+        let kept = self.0.len();
+        self.0.retain(|address, chat| {
+            Arc::strong_count(chat) > 1
+                || !crate::github::PullRequestKey::from_url(address)
+                    .is_ok_and(|key| seen.has_finished(&key))
+        });
+        self.0.len() < kept
     }
 
     fn of(&mut self, address: &str) -> Arc<StartedChat> {
@@ -352,9 +371,15 @@ fn deliver(
         whose = CLOSED;
     }
     let _starting = (started.starting.lock()).unwrap_or_else(PoisonError::into_inner);
-    if let Some(earlier) = started.key()
-        && let Some(agent) = started_under(context, &mut connect()?, &earlier)?
-    {
+    let mut earlier = None;
+    for key in started.keys() {
+        earlier = started_under(context, &mut connect()?, &key)?;
+        if earlier.is_some() {
+            started.set_key(Some(key));
+            break;
+        }
+    }
+    if let Some(agent) = earlier {
         // The person went on with it in a terminal.
         if matches!(agent.session, Some(HostedSession::Terminal(_))) {
             let mut client = connect()?;
@@ -701,22 +726,41 @@ mod tests {
         let sent = app
             .candidates_ui
             .send_comment(TWO.into(), "Split it".into());
-        app.candidates_ui
-            .send_comment(ONE.into(), "And this".into());
+        let again = (app.candidates_ui).send_comment(ONE.into(), "And this".into());
         drop(app.comment_chats.of(TWO));
         let saved = app.unsent_text();
-        assert_eq!(saved.comment_chats, [(ONE.into(), "first".into())].into());
+        assert_eq!(
+            saved.comment_chats,
+            [(ONE.into(), vec!["first".into()])].into()
+        );
 
         let mut back = crate::app::tests::context_inspector_test_app(false);
         back.restore_unsent_text(saved);
         assert_eq!(
             back.unsent_text().comment_chats,
             [
-                (ONE.into(), "first".into()),
-                (TWO.into(), comment_key(sent))
+                // It may have started another, had the first been closed.
+                (ONE.into(), vec![comment_key(again), "first".into()]),
+                (TWO.into(), vec![comment_key(sent)]),
             ]
             .into()
         );
+    }
+
+    /// Nobody comments there to have more done, so nothing is kept for good.
+    #[test]
+    fn the_chat_of_a_finished_pull_request_is_forgotten() {
+        for (state, kept) in [("OPEN", true), ("CLOSED", false), ("MERGED", false)] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let mut found = crate::pull_request_review::test_support::pull_request(1);
+            found.state = crate::github::RemoteValue(state.into());
+            let chat = app.comment_chats.of(found.url.as_str());
+            chat.set_key(Some("first".into()));
+            drop(chat);
+            let read = Some(crate::work::Read::new("me", 1));
+            app.observe_pull_requests(|seen| seen.take_listed([(&found, read)]));
+            assert_eq!(!app.comment_chats.keys().is_empty(), kept, "{state}");
+        }
     }
 
     /// Work whose agent nobody knows still has someone told what to change: a

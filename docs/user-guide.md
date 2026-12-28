@@ -240,8 +240,9 @@ What the project forbids still holds where the agent has a way to be told, and c
   **Delete the branch … too** is ticked. Deleting one worktree offers that when
   the branch's work is also somewhere else, and ticks it when its pull request
   has merged. You can press **Delete worktree** while the check runs: the
-  worktree is then deleted only if there is nothing to tell you, and otherwise
-  the dialog shows what it found and waits for another press. The main
+  worktree is then deleted only if there is nothing to tell you but that ignored
+  build and dependency folders go too, and otherwise the dialog shows what it
+  found and waits for another press. The main
   checkout cannot be deleted, nor one locked with `git worktree lock`; a lock
   that an interrupted creation left behind is cleared for you. The dialog names
   any [candidate](#candidates) filed from the worktree that is still open.

@@ -2403,6 +2403,7 @@ async fn deleting_a_worktree_gives_up_a_chat_that_has_yet_to_start_in_it() {
             target: target.clone(),
             consent: Answer::clean().consent(false).unwrap(),
             cause: Cause::Chosen,
+            given_up: 0,
             failure: None,
         },
     );
@@ -2446,6 +2447,7 @@ fn worktree_deletion_transport_failure_stays_visible_and_retryable() {
             started_at: Instant::now(),
             consent: Answer::clean().consent(false).unwrap(),
             cause: Cause::Chosen,
+            given_up: 0,
             failure: None,
         },
     );
@@ -2481,6 +2483,7 @@ fn a_worktree_delete_waiting_on_sessions_releases_only_its_original_attempt() {
                 target: target.clone(),
                 consent: Answer::clean().consent(false).unwrap(),
                 cause: Cause::Chosen,
+                given_up: 0,
                 failure: None,
             },
         );
@@ -2531,6 +2534,7 @@ fn a_held_worktree_delete_refused_for_a_changed_workspace_asks_again() {
             target: target.clone(),
             consent: Answer::clean().consent(false).unwrap(),
             cause: Cause::Chosen,
+            given_up: 0,
             failure: None,
         },
     );
@@ -3166,25 +3170,65 @@ fn a_question_says_once_that_ignored_build_folders_go_too() {
     }
 }
 
-/// Closing the window would drop what it hasn't asked for yet.
+/// Closing the window, or switching to another device, would drop what it
+/// hasn't asked for yet, so it asks first, and takes an answer.
 #[test]
-fn a_window_waits_for_its_worktrees_to_be_deleted_before_it_closes() {
+fn leaving_asks_about_worktrees_still_being_deleted() {
     let (mut app, _directory, _, _) = two_worktrees();
-    assert_eq!(app.window_close_transient_blocker(), None);
+    let leaves = [LeavingBy::Close, LeavingBy::SwitchDevice];
+    let asks = |app: &Cagents| leaves.map(|leaving| app.unsent_changes_lost_by(leaving).is_some());
+    assert_eq!(asks(&app), [false, false]);
     app.project_ui
         .begin_deleting("/repo/.worktrees/first".into());
+    assert_eq!(asks(&app), [true, true]);
+    assert!(app.has_unsent_changes_at_close());
     let window = window::Id::unique();
     app.core.set_main_window_id(Some(window));
     drop(app.update(Message::WindowCloseRequested(window)));
     assert_eq!(app.dialogs.transient_work_close, Some(window));
-    assert_eq!(
-        app.window_close_transient_blocker(),
-        Some("Wait for the worktree deletion to finish.")
-    );
-    // One that failed has nothing left to wait for.
-    for deletion in app.project_ui.deletions.values_mut() {
-        deletion.failure = Some(Failure::retry("Git is busy."));
+    let said = |app: &Cagents| {
+        let dialog = app.transient_work_close_dialog_view().unwrap();
+        super::super::chat_ui::tests::texts(dialog, iced::Size::new(1200.0, 800.0)).join("\n")
+    };
+    let text = said(&app);
+    for expected in [
+        "Close before everything is deleted?",
+        "Deletions that haven't started won't happen if you close now.",
+        "Close anyway",
+    ] {
+        assert!(text.contains(expected), "{text}");
     }
+
+    // Failed, it leaves nothing to wait for.
+    let fail = |app: &mut Cagents, failure: Option<Failure>| {
+        for deletion in app.project_ui.deletions.values_mut() {
+            deletion.failure.clone_from(&failure);
+        }
+    };
+    fail(&mut app, Some(Failure::retry("Git is busy.")));
+    let text = said(&app);
+    assert!(text.contains("Close window"), "{text}");
+    assert!(!text.contains("Close anyway"), "{text}");
+    fail(&mut app, None);
+
+    let asked = app.dialogs.automation_close_generation;
+    drop(app.update(Message::DiscardUnsentChangesAndClose(asked)));
+    assert_eq!(app.dialogs.transient_work_close, None);
+    assert_eq!(asks(&app), [false, true], "only the close was answered");
+}
+
+/// A deletion that waits for the workspace to come back can wait forever, so
+/// it keeps nobody in the window.
+#[test]
+fn a_held_deletion_does_not_keep_the_window_open() {
+    let (mut app, _directory, project, [first, _]) = two_worktrees();
+    let target = app.project_target(project, Some(first.id)).unwrap();
+    app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+    let consent = Answer::clean().consent(false).unwrap();
+    drop(app.start_worktree_deletion(target, consent, Cause::Chosen));
+    assert!(app.project_ui.is_deleting(first.id));
+    assert!((app.project_ui.held_worktree_deletions).contains_key(&first.id));
+    assert_eq!(app.unsent_changes_at_close(), None);
     assert_eq!(app.window_close_transient_blocker(), None);
 }
 
@@ -3832,6 +3876,7 @@ fn stalled_worktree_deletion_becomes_retryable() {
             started_at: Instant::now() - Duration::from_secs(46),
             consent: Answer::clean().consent(false).unwrap(),
             cause: Cause::Chosen,
+            given_up: 0,
             failure: None,
         },
     );
@@ -6440,6 +6485,38 @@ fn a_report_on_several_kept_worktrees_says_where_the_other_reasons_are() {
         ids.iter()
             .all(|id| app.project_ui.deletions[id].failure.is_some())
     );
+}
+
+/// A row can still show why an earlier attempt failed. What kept its worktree
+/// this time is then in the report's details.
+#[test]
+fn a_report_does_not_send_anyone_to_a_row_that_says_something_else() {
+    let (mut app, _directory, project, worktrees) = two_worktrees();
+    for worktree in &worktrees {
+        let target = app.project_target(project, Some(worktree.id)).unwrap();
+        let consent = Answer::clean().consent(false).unwrap();
+        drop(app.register_worktree_deletion(&target, consent, Cause::Chosen));
+        app.project_ui
+            .deletions
+            .get_mut(&worktree.id)
+            .unwrap()
+            .failure = Some(Failure::retry("An earlier reason."));
+    }
+    app.sidebar_model.projects[0].unreachable = Some("No folder found at /repo".into());
+    let confirmed = worktrees
+        .iter()
+        .map(|worktree| {
+            (
+                (project, worktree.id, worktree.path.clone()),
+                Answer::clean().consent(false).unwrap(),
+            )
+        })
+        .collect();
+    drop(app.delete_worktrees_together(confirmed));
+    let told = app.status.as_ref().unwrap();
+    assert!(told.message.starts_with("Kept 2 worktrees. first: "));
+    assert!(!told.message.contains("row"), "{}", told.message);
+    assert!(told.details.as_ref().unwrap().starts_with("second: "));
 }
 
 /// An open candidate keeps the worktree it was filed from when many are

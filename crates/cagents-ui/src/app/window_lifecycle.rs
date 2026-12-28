@@ -1807,14 +1807,6 @@ impl Cagents {
         if self.device_ui.busy() {
             return Some("Wait for the device operation to finish.");
         }
-        // The window asks for them one after another, so those it hasn't got
-        // to would stay without a word.
-        if self.project_ui.deletion_running() {
-            return Some("Wait for the worktree deletion to finish.");
-        }
-        if self.channel_ui.deletion_running() {
-            return Some("Wait for the channel deletion to finish.");
-        }
         None
     }
 

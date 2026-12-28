@@ -1134,6 +1134,9 @@ struct PendingDeletion {
     /// Nothing of the channel's is left to close, and the registry was asked
     /// to delete it. Its answer finishes the deletion or ends it.
     asked: bool,
+    /// The [ways](LeavingBy::mark) of leaving the person chose although this
+    /// may not happen then.
+    given_up: u8,
     /// The registry that deleted it, and at which sequence.
     accepted: Option<(uuid::Uuid, u64)>,
 }
@@ -1464,6 +1467,29 @@ impl State {
     /// that it would be lost.
     pub(super) fn deletion_running(&self) -> bool {
         self.deleting.values().any(|deletion| !deletion.asked)
+    }
+
+    /// Whether `leaving` keeps a channel from being deleted that the person
+    /// hasn't given up. One that is held until the workspace is back doesn't
+    /// count: it can't go on, and that may take forever.
+    pub(super) fn deletion_lost_by(&self, leaving: LeavingBy) -> bool {
+        self.deleting.iter().any(|(id, deletion)| {
+            !deletion.asked
+                && deletion.given_up & leaving.mark() == 0
+                && !self.deferred_writes.contains_key(id)
+        })
+    }
+
+    pub(super) fn give_up_deletions(&mut self, leaving: LeavingBy) {
+        for deletion in self.deleting.values_mut() {
+            deletion.given_up |= leaving.mark();
+        }
+    }
+
+    pub(super) fn keep_deletions(&mut self, leaving: LeavingBy) {
+        for deletion in self.deleting.values_mut() {
+            deletion.given_up &= !leaving.mark();
+        }
     }
 
     /// Whether the person is deleting `id` in this window.
@@ -3348,6 +3374,7 @@ impl Cagents {
                     deadline,
                     requested_here: requested_here || self.project_cleanup_requested_here(project),
                     asked: false,
+                    given_up: 0,
                     accepted: None,
                 },
             );

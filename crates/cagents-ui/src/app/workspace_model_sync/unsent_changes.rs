@@ -46,7 +46,7 @@ impl LeavingBy {
         }
     }
 
-    fn mark(self) -> u8 {
+    pub(in crate::app) fn mark(self) -> u8 {
         1 << self as u8
     }
 }
@@ -209,6 +209,9 @@ impl Cagents {
     /// allocating their formatted names.
     #[cfg(any(target_os = "macos", test))]
     pub(in crate::app) fn has_unsent_changes_at_close(&self) -> bool {
+        if self.deletions_cut_short_by(LeavingBy::Close).is_some() {
+            return true;
+        }
         let mut unsent = self.workspace_model_tx.unsent.lost_by(LeavingBy::Close);
         let Some(first) = unsent.next() else {
             return false;
@@ -223,7 +226,46 @@ impl Cagents {
 
     /// The same for any way of `leaving`.
     pub(in crate::app) fn unsent_changes_lost_by(&self, leaving: LeavingBy) -> Option<String> {
-        self.unsent_changes_at(Instant::now(), leaving)
+        let changes = self.unsent_changes_at(Instant::now(), leaving);
+        match (changes, self.deletions_cut_short_by(leaving)) {
+            (Some(changes), Some(deletions)) => Some(format!("{changes} {deletions}")),
+            (Some(changes), None) => Some(changes),
+            (None, deletions) => deletions.map(str::to_owned),
+        }
+    }
+
+    /// Whether deletions are all that `leaving` would cut short.
+    pub(in crate::app) fn loses_only_deletions(&self, leaving: LeavingBy) -> bool {
+        self.deletions_cut_short_by(leaving).is_some()
+            && self.unsent_changes_at(Instant::now(), leaving).is_none()
+    }
+
+    /// Says that the window is still deleting, which it asks for step by step.
+    /// An update isn't let begin meanwhile, so it cuts none short.
+    fn deletions_cut_short_by(&self, leaving: LeavingBy) -> Option<&'static str> {
+        let worktrees = self.project_ui.deletion_lost_by(leaving);
+        let channels = self.channel_ui.deletion_lost_by(leaving);
+        match (leaving, worktrees, channels) {
+            (LeavingBy::Update, _, _) | (_, false, false) => None,
+            (LeavingBy::Close, true, false) => Some(
+                "Worktrees are still being deleted. Deletions that haven't started won't happen if you close now.",
+            ),
+            (LeavingBy::SwitchDevice, true, false) => Some(
+                "Worktrees are still being deleted. Deletions that haven't started won't happen if you switch now.",
+            ),
+            (LeavingBy::Close, false, true) => Some(
+                "Channels are still being deleted. Those that aren't done will stay if you close now.",
+            ),
+            (LeavingBy::SwitchDevice, false, true) => Some(
+                "Channels are still being deleted. Those that aren't done will stay if you switch now.",
+            ),
+            (LeavingBy::Close, true, true) => Some(
+                "Worktrees and channels are still being deleted. Deletions that haven't started won't happen, and channels that aren't done will stay, if you close now.",
+            ),
+            (LeavingBy::SwitchDevice, true, true) => Some(
+                "Worktrees and channels are still being deleted. Deletions that haven't started won't happen, and channels that aren't done will stay, if you switch now.",
+            ),
+        }
     }
 
     /// Whether a change the person made here is on its way.
@@ -276,7 +318,9 @@ impl Cagents {
 
     /// The person goes on `leaving` although it loses these. A change made
     /// after this asks again.
-    pub(in crate::app) fn give_up_unsent_changes(&self, leaving: LeavingBy) {
+    pub(in crate::app) fn give_up_unsent_changes(&mut self, leaving: LeavingBy) {
+        self.project_ui.give_up_deletions(leaving);
+        self.channel_ui.give_up_deletions(leaving);
         for change in self.workspace_model_tx.unsent.lost_by(leaving) {
             change.given_up.fetch_or(leaving.mark(), Ordering::Relaxed);
         }
@@ -284,7 +328,9 @@ impl Cagents {
 
     /// The window stays after all, so the next time the person is `leaving`
     /// asks about these again.
-    pub(in crate::app) fn keep_unsent_changes(&self, leaving: LeavingBy) {
+    pub(in crate::app) fn keep_unsent_changes(&mut self, leaving: LeavingBy) {
+        self.project_ui.keep_deletions(leaving);
+        self.channel_ui.keep_deletions(leaving);
         for change in self.workspace_model_tx.unsent.held() {
             change
                 .given_up
