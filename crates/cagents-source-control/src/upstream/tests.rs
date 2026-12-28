@@ -882,8 +882,7 @@ fn a_commit_with_very_many_files_can_be_looked_through() {
         .unwrap()
         .unwrap();
     let written =
-        replaced_folders::put_back_by_abort(&service, work, kind, &begun_at, None, &cancel)
-            .unwrap();
+        replaced_folders::put_back_by_abort(&service, work, kind, &begun_at, &cancel).unwrap();
     assert_eq!(written.len(), files);
 }
 

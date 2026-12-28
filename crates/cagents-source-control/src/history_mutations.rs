@@ -99,13 +99,27 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
             worktree,
             expected,
             &begun_at,
-            autostash.as_ref(),
             cancellation,
         )?;
-        if let Some(refusal) =
-            replaced_folders::refusal(self.repository, worktree, "Aborting", &files, cancellation)?
-        {
-            return Ok(unsaved(refusal));
+        let stashed = match &autostash {
+            Some(autostash) => replaced_folders::put_back_by_autostash(
+                self.repository,
+                worktree,
+                autostash,
+                cancellation,
+            )?,
+            None => Vec::new(),
+        };
+        for files in [&files, &stashed] {
+            if let Some(refusal) = replaced_folders::refusal(
+                self.repository,
+                worktree,
+                "Aborting",
+                files,
+                cancellation,
+            )? {
+                return Ok(unsaved(refusal));
+            }
         }
         let saved = match abort_snapshot::save(
             self.repository,
@@ -133,18 +147,40 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
                         .to_owned(),
                 ));
             }
-            let untracked = replaced_folders::untracked_in_the_way(
-                self.repository,
-                worktree,
-                &files,
-                cancellation,
-            )
-            .map_err(|error| error.to_string())?;
+            let in_the_way = |files| {
+                replaced_folders::untracked_in_the_way(
+                    self.repository,
+                    worktree,
+                    files,
+                    cancellation,
+                )
+                .map_err(|error| error.to_string())
+            };
+            let mut untracked = in_the_way(&files)?;
+            let mut stops_autostash = in_the_way(&stashed)?;
+            untracked.extend(
+                replaced_folders::ignored(
+                    self.repository,
+                    worktree,
+                    &stops_autostash,
+                    cancellation,
+                )
+                .map_err(|error| error.to_string())?,
+            );
+            stops_autostash.retain(|path| !untracked.contains(path));
             if !untracked.is_empty() {
                 let (them, untracked) = (it_or_them(untracked.len()), Vec::from_iter(untracked));
                 return Ok(Some(format!(
                     "Aborting would delete {}, which Git doesn't track. Move {them} away first.",
                     abort_snapshot::format_paths(&untracked)
+                )));
+            }
+            if !stops_autostash.is_empty() {
+                return Ok(Some(format!(
+                    "Aborting couldn't put back the changes that Git stashed when the {} began over {}, which it doesn't track. Move {} away first.",
+                    expected.noun(),
+                    abort_snapshot::format_paths(&Vec::from_iter(stops_autostash.iter().cloned())),
+                    it_or_them(stops_autostash.len())
                 )));
             }
             let filtered = abort_snapshot::kept_out_of_git(

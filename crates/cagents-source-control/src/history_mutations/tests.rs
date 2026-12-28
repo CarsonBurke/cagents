@@ -1858,9 +1858,9 @@ fn stopped_at_deleted_file(begin: &[&str]) -> tempfile::TempDir {
 }
 
 /// What Git put aside for `--autostash` comes back when aborting, in the place
-/// of an ignored file made since.
+/// of a file made since.
 #[test]
-fn an_abort_that_would_overwrite_a_file_with_the_autostash_is_refused() {
+fn an_abort_whose_autostash_meets_another_file_is_refused() {
     let cases: [(OperationKind, &[&str]); 3] = [
         (
             OperationKind::Rebase,
@@ -1875,11 +1875,23 @@ fn an_abort_that_would_overwrite_a_file_with_the_autostash_is_refused() {
             &["merge", "--no-edit", "--autostash", "side"],
         ),
     ];
-    for (kind, begin) in cases {
+    // Git replaces an ignored file, and keeps the stash for any other.
+    let cases = cases.into_iter().flat_map(|(kind, begin)| {
+        [
+            (kind, begin, "*.local\n", "would delete x.local, which"),
+            (
+                kind,
+                begin,
+                "",
+                "couldn't put back the changes that Git stashed",
+            ),
+        ]
+    });
+    for (kind, begin, exclude, reason) in cases {
         let directory = stopped_after(&["merge", "--no-edit", "side"], |_| {});
         let work = directory.path();
         git(work, &["merge", "--abort"]);
-        fs::write(work.join(".git/info/exclude"), "*.local\n").unwrap();
+        fs::write(work.join(".git/info/exclude"), exclude).unwrap();
         let file = work.join("x.local");
         fs::write(&file, "put aside\n").unwrap();
         git(work, &["add", "--force", "x.local"]);
@@ -1889,11 +1901,7 @@ fn an_abort_that_would_overwrite_a_file_with_the_autostash_is_refused() {
         assert!(!file.exists());
         fs::write(&file, "mine\n").unwrap();
 
-        assert_abort_refused(
-            work,
-            kind,
-            "would delete x.local, which Git doesn't track. Move it away first.",
-        );
+        assert_abort_refused(work, kind, reason);
         assert_eq!(fs::read(&file).unwrap(), b"mine\n");
 
         fs::remove_file(&file).unwrap();
@@ -1903,6 +1911,75 @@ fn an_abort_that_would_overwrite_a_file_with_the_autostash_is_refused() {
         assert!(matches!(aborted.outcome, MutationOutcome::Applied { .. }));
         assert_eq!(fs::read(&file).unwrap(), b"put aside\n");
     }
+}
+
+/// Git deletes files it doesn't ignore either, when they are in a folder that
+/// has the place of a tracked file.
+#[test]
+fn an_abort_that_would_delete_a_folder_in_place_of_a_tracked_file_is_refused() {
+    for backend in ["--merge", "--apply"] {
+        for name in ["x", "n/x"] {
+            let directory = stopped_after(&["rebase", backend, "side"], |work| {
+                fs::write(work.join("unstaged.txt"), "tracked\n").unwrap();
+            });
+            let work = directory.path();
+            let folder = work.join("unstaged.txt");
+            fs::remove_file(&folder).unwrap();
+            let mine = folder.join(name);
+            fs::create_dir_all(mine.parent().unwrap()).unwrap();
+            fs::write(&mine, "mine\n").unwrap();
+
+            let reason = format!("would delete unstaged.txt/{name}, which Git doesn't track.");
+            assert_abort_refused(work, OperationKind::Rebase, &reason);
+            assert_eq!(fs::read(&mine).unwrap(), b"mine\n");
+        }
+    }
+}
+
+/// The other files of a folder can't come back without the file that replaced
+/// it, so they are left out with it.
+#[test]
+fn a_file_in_place_of_a_folder_with_a_conflict_is_left_out_with_all_of_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let work = directory.path();
+    git(work, &["init", "--quiet", "-b", "side"]);
+    let folder = work.join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("x"), "base\n").unwrap();
+    fs::write(folder.join("y"), "y\n").unwrap();
+    git(work, &["add", "--all"]);
+    git(work, &["commit", "--quiet", "-m", "base"]);
+    git(work, &["checkout", "--quiet", "-b", "topic"]);
+    fs::write(folder.join("x"), "topic\n").unwrap();
+    git(work, &["commit", "--quiet", "-am", "topic"]);
+    git(work, &["checkout", "--quiet", "side"]);
+    fs::write(folder.join("x"), "side\n").unwrap();
+    git(work, &["commit", "--quiet", "-am", "side"]);
+    git(work, &["checkout", "--quiet", "topic"]);
+    let svc = service();
+    let begin = svc.git_read(work, ["merge", "--no-edit", "side"]);
+    assert!(!svc.run(&begin, &CancellationToken::new()).unwrap().success);
+    fs::remove_dir_all(&folder).unwrap();
+    fs::write(&folder, "mine\n").unwrap();
+    git(work, &["add", "folder"]);
+
+    let aborted = HistoryMutations::new(&svc)
+        .abort_operation(work, OperationKind::Merge, &CancellationToken::new())
+        .unwrap();
+    assert!(matches!(aborted.outcome, MutationOutcome::Applied { .. }));
+    assert_eq!(aborted.restorable_files, 0);
+    assert_eq!(aborted.conflicted, [path("folder")]);
+    let snapshot = aborted.snapshot.expect("the snapshot is kept").refname;
+    let saved = git_output(work, &["show", &format!("{snapshot}:folder")]);
+    assert_eq!(saved, b"mine\n");
+
+    let MutationOutcome::NotApplied { failure } = restore(work, &snapshot) else {
+        panic!("expected all of the folder to be left out");
+    };
+    let failure = failure.to_string();
+    assert!(failure.contains("Left out folder, which had"), "{failure}");
+    assert_eq!(fs::read(folder.join("x")).unwrap(), b"topic\n");
+    assert_eq!(fs::read(folder.join("y")).unwrap(), b"y\n");
 }
 
 /// Aborting puts back the file from before the conflict, where a resolution

@@ -6,9 +6,9 @@
 //! are compared and written on disk, so none is too large.
 
 use super::{
-    ABORT_BASE_TRAILER, ABORT_CONFLICTS_TRAILER, Git, TreeObj, format_paths, is_above_or_beneath,
-    is_submodule, nul_records, parse_ls_files_stage, parse_ls_tree, parse_repo_paths,
-    push_index_update, same_bytes, trim_line,
+    ABORT_BASE_TRAILER, ABORT_CONFLICTS_TRAILER, Git, TreeObj, format_paths, is_submodule,
+    nul_records, parse_ls_files_stage, parse_ls_tree, parse_repo_paths, push_index_update,
+    same_bytes, take_with_replaced, trim_line,
 };
 use cagents::{
     repository::{
@@ -233,14 +233,11 @@ pub(crate) fn restore<E: ProcessExecutor>(
             .diff_tree_names(&base_tree, &work_tree)
             .map_err(snapshot_error)?,
     );
-    let left_out: BTreeSet<Vec<u8>> = conflicted
-        .iter()
-        .map(|path| path.as_bytes().to_vec())
-        .collect();
+    let bytes = |path: &RepoPath| path.as_bytes().to_vec();
+    let mut kept: BTreeSet<Vec<u8>> = staged_paths.iter().chain(&work_paths).map(bytes).collect();
+    take_with_replaced(&mut kept, conflicted.iter().map(bytes).collect());
     for paths in [&mut staged_paths, &mut work_paths] {
-        paths.retain(|path| {
-            !conflicted.contains(path) && !is_above_or_beneath(path.as_bytes(), &left_out)
-        });
+        paths.retain(|path| kept.contains(path.as_bytes()));
     }
     let changed: BTreeSet<RepoPath> = staged_paths.iter().chain(&work_paths).cloned().collect();
     if changed.is_empty() && conflicted.is_empty() {

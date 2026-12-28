@@ -235,6 +235,27 @@ fn is_above_or_beneath(path: &[u8], others: &BTreeSet<Vec<u8>>) -> bool {
             .is_some_and(|other| other.starts_with(&beneath))
 }
 
+/// Takes `wanted` out of `changed`, with every path that can't be there beside
+/// one that is taken: a folder and the file it replaces go together.
+fn take_with_replaced(
+    changed: &mut BTreeSet<Vec<u8>>,
+    mut wanted: BTreeSet<Vec<u8>>,
+) -> BTreeSet<Vec<u8>> {
+    let mut taken = BTreeSet::new();
+    loop {
+        let more: BTreeSet<Vec<u8>> = changed
+            .extract_if(.., |path| {
+                wanted.contains(path) || is_above_or_beneath(path, &wanted)
+            })
+            .collect();
+        if more.is_empty() {
+            return taken;
+        }
+        wanted.extend(more.iter().cloned());
+        taken.extend(more);
+    }
+}
+
 /// Saves what [`capture`] reads to a `refs/cagents/snapshots/` ref before
 /// `git <operation> --abort` runs.
 pub(crate) fn save<E: ProcessExecutor>(
@@ -279,21 +300,11 @@ pub(crate) fn save<E: ProcessExecutor>(
         put_back
             .into_iter()
             .filter(|path| captured.unmerged.contains(path) || captured.resolved.contains(path))
-            .filter(|path| restorable.contains(path))
             .collect()
     } else {
-        let on_disk = helper.diff_tree_names(&base.tree, &captured.work_tree)?;
-        on_disk
-            .into_iter()
-            .filter(|path| captured.unmerged.contains(path))
-            .collect()
+        captured.unmerged.clone()
     };
-    // A folder and the file it replaces are left out together.
-    let conflicted: Vec<Vec<u8>> = restorable
-        .extract_if(.., |path| {
-            conflicts.contains(path) || is_above_or_beneath(path, &conflicts)
-        })
-        .collect();
+    let conflicted = take_with_replaced(&mut restorable, conflicts);
     let restorable_files = u32::try_from(restorable.len()).unwrap_or(u32::MAX);
 
     let head_tree = helper.line(["rev-parse", "--verify", &format!("{head}^{{tree}}")])?;
@@ -316,7 +327,11 @@ pub(crate) fn save<E: ProcessExecutor>(
     let conflicts_commit = if conflicted.is_empty() {
         None
     } else {
-        let tree = helper.tree_of(&conflicted, [&captured.work_tree, &base.tree], head.len())?;
+        let tree = helper.tree_of(
+            &conflicted,
+            [&captured.work_tree, &captured.index_tree, &base.tree],
+            head.len(),
+        )?;
         Some(helper.commit_tree(&tree, &[], &format!("conflicts on {subject}"))?)
     };
     let mut index_parents = vec![head.as_str(), base_commit.as_str()];
@@ -730,13 +745,13 @@ impl<E: ProcessExecutor> Git<'_, E> {
     }
 
     /// A tree of only `paths`, each as the first of `trees` that has it does.
+    /// Of a folder and a file in its place, it has the one in the earlier tree.
     fn tree_of(
         &self,
-        paths: &[Vec<u8>],
-        trees: [&str; 2],
+        paths: &BTreeSet<Vec<u8>>,
+        trees: [&str; 3],
         oid_length: usize,
     ) -> Result<String, String> {
-        let [first, second] = [self.tree_entries(trees[0])?, self.tree_entries(trees[1])?];
         let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
         let index = scratch.path().join("index");
         let only = Git {
@@ -747,9 +762,14 @@ impl<E: ProcessExecutor> Git<'_, E> {
         };
         only.read(["read-tree", "--empty"])?;
         let mut updates = Vec::new();
-        for path in paths {
-            let entry = first.get(path).or_else(|| second.get(path));
-            push_index_update(&mut updates, path, entry, oid_length);
+        // An entry replaces those that came before it.
+        for tree in trees.into_iter().rev() {
+            let entries = self.tree_entries(tree)?;
+            for path in paths {
+                if let Some(entry) = entries.get(path) {
+                    push_index_update(&mut updates, path, Some(entry), oid_length);
+                }
+            }
         }
         only.update_index(updates)?;
         only.line(["write-tree"])

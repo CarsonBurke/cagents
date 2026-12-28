@@ -4,7 +4,7 @@
 //! beside files it tracks nor a submodule: they go with all that is in them,
 //! and Git reports success.
 
-use crate::stash::{LISTING_LIMIT, PATHS, UNTRACKED_IN, listed_submodules, repository_in_the_way};
+use crate::stash::{LISTING_LIMIT, PATHS, listed_submodules, repository_in_the_way};
 use cagents::{
     process::{CommandSpec, DEFAULT_STDERR_LIMIT},
     repository::{
@@ -178,29 +178,57 @@ pub(crate) fn untracked_in_the_way<E: ProcessExecutor>(
             standing.insert(RepoPath::parse(reached).map_err(ValidationError::from)?);
         }
     }
-    let list = |arguments: &[&str], paths: &BTreeSet<RepoPath>| {
-        let mut found = BTreeSet::new();
-        for some in paths.iter().collect::<Vec<_>>().chunks(PATHS) {
-            let listed = listing(
-                repository,
-                repository
-                    .git_literal_read(worktree, arguments)
-                    .args(["--"])
-                    .args(some.iter().map(|path| path.as_path())),
-                cancellation,
-            )?;
-            found.extend(
-                listed
-                    .split(|byte| *byte == 0)
-                    .filter_map(|path| RepoPath::from_bytes(path).ok()),
-            );
-        }
-        Ok::<_, RepositoryError>(found)
-    };
+    let list = |arguments, paths| list_among(repository, worktree, arguments, paths, cancellation);
     let tracked = list(&["ls-files", "-z"], &standing)?;
-    let mut in_the_way = list(&UNTRACKED_IN, &folders)?;
+    // With `--directory`, Git lists nothing in a folder that has the place of a
+    // tracked file.
+    let mut in_the_way = list(&["ls-files", "--others", "-z"], &folders)?;
     in_the_way.extend(standing.difference(&tracked).cloned());
     Ok(in_the_way)
+}
+
+/// Those of `paths`, which Git doesn't track, that it ignores.
+pub(crate) fn ignored<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    paths: &BTreeSet<RepoPath>,
+    cancellation: &CancellationToken,
+) -> Result<BTreeSet<RepoPath>, RepositoryError> {
+    let arguments = [
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "-z",
+    ];
+    list_among(repository, worktree, &arguments, paths, cancellation)
+}
+
+/// What `arguments` list at `paths`.
+fn list_among<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    arguments: &[&str],
+    paths: &BTreeSet<RepoPath>,
+    cancellation: &CancellationToken,
+) -> Result<BTreeSet<RepoPath>, RepositoryError> {
+    let mut found = BTreeSet::new();
+    for some in paths.iter().collect::<Vec<_>>().chunks(PATHS) {
+        let listed = listing(
+            repository,
+            repository
+                .git_literal_read(worktree, arguments)
+                .args(["--"])
+                .args(some.iter().map(|path| path.as_path())),
+            cancellation,
+        )?;
+        found.extend(
+            listed
+                .split(|byte| *byte == 0)
+                .filter_map(|path| RepoPath::from_bytes(path).ok()),
+        );
+    }
+    Ok(found)
 }
 
 /// The outermost repository in `folder`, which may be `folder` itself.
@@ -304,7 +332,7 @@ pub(crate) fn begun_at<E: ProcessExecutor>(
 }
 
 /// The changes that Git put aside when `operation` began, as `--autostash` has
-/// it do. Aborting applies them again, and replaces ignored files to do so.
+/// it do. Aborting applies them again.
 pub(crate) fn autostash<E: ProcessExecutor>(
     repository: &RepositoryService<E>,
     worktree: &Path,
@@ -320,14 +348,33 @@ pub(crate) fn autostash<E: ProcessExecutor>(
     })
 }
 
-/// What aborting `operation`, begun at `begun_at`, puts back, `autostash`
-/// included.
+/// What applying `autostash` puts in the worktree. Git replaces ignored files to
+/// do so. Where another file is, it applies nothing and keeps the stash.
+pub(crate) fn put_back_by_autostash<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    autostash: &Oid,
+    cancellation: &CancellationToken,
+) -> Result<Vec<Written>, RepositoryError> {
+    let before = format!("{autostash}^1");
+    let mut arguments = vec!["diff-tree", "-r"];
+    arguments.extend(RAW_WRITTEN);
+    arguments.extend([before.as_str(), autostash.as_str(), "--"]);
+    let listed = listing(
+        repository,
+        repository.git_read(worktree, arguments),
+        cancellation,
+    )?;
+    Ok(written(&listed).collect())
+}
+
+/// What aborting `operation`, begun at `begun_at`, puts back, without its
+/// autostash.
 pub(crate) fn put_back_by_abort<E: ProcessExecutor>(
     repository: &RepositoryService<E>,
     worktree: &Path,
     operation: OperationKind,
     begun_at: &Oid,
-    autostash: Option<&Oid>,
     cancellation: &CancellationToken,
 ) -> Result<Vec<Written>, RepositoryError> {
     let mut arguments = vec!["diff-index", "-R"];
@@ -343,20 +390,7 @@ pub(crate) fn put_back_by_abort<E: ProcessExecutor>(
         repository.git_read(worktree, arguments),
         cancellation,
     )?;
-    let mut files: Vec<Written> = written(&listed).collect();
-    if let Some(stash) = autostash {
-        let before = format!("{stash}^1");
-        let mut arguments = vec!["diff-tree", "-r"];
-        arguments.extend(RAW_WRITTEN);
-        arguments.extend([before.as_str(), stash.as_str(), "--"]);
-        let listed = listing(
-            repository,
-            repository.git_read(worktree, arguments),
-            cancellation,
-        )?;
-        files.extend(written(&listed));
-    }
-    Ok(files)
+    Ok(written(&listed).collect())
 }
 
 /// What the steps of `operation` that are still to come write.

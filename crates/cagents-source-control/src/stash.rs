@@ -51,7 +51,7 @@ const DROPS: usize = 3;
 pub(crate) const PATHS: usize = 200;
 
 /// The files in a folder that Git doesn't track, ignored or not.
-pub(crate) const UNTRACKED_IN: [&str; 5] = [
+const UNTRACKED_IN: [&str; 5] = [
     "ls-files",
     "--others",
     "--directory",
