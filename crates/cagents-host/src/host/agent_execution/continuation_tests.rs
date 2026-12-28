@@ -52,6 +52,10 @@ thread_local! {
     /// Runs once an agent's mode was read and before it is saved.
     pub(super) static BEFORE_AGENT_MODE_IS_SAVED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Runs once the record of a conversation was read and names a narrower mode,
+    /// before that counts.
+    pub(super) static BEFORE_A_NARROWER_MODE_COUNTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 const WINDOW: u64 = 1;
@@ -10795,7 +10799,7 @@ fn a_mode_chosen_while_the_one_before_is_being_saved_stays_saved() {
     let conversation = place(&agent.chat.host, id).unwrap().name;
     let modes = agent.chat.host.services().owed_modes();
     let keep = || keep_agent_mode(&agent.chat.host, id, &agent.chat.handle(id));
-    let last = || last_looks(&agent.chat.host, &[id], CONFIRM).unwrap();
+    let last = || last_looks(&agent.chat.host, &[id], POLL).unwrap();
     for save in [&keep as &dyn Fn(), &last] {
         let forgotten = |registry: &mut Registry| registry.choose_agent_mode(agent.agent, None);
         with_registry(&agent.chat.host, forgotten).unwrap();
@@ -10823,6 +10827,21 @@ fn a_mode_chosen_while_the_one_before_is_being_saved_stays_saved() {
         assert!(BEFORE_AGENT_MODE_IS_SAVED.take().is_none());
         assert_eq!(saved().as_deref(), Some("plan"));
     }
+
+    // Nothing looks after the last time, so that waits for who chooses none.
+    let forgotten = |registry: &mut Registry| registry.choose_agent_mode(agent.agent, None);
+    with_registry(&agent.chat.host, forgotten).unwrap();
+    owed_modes::owe(&agent.chat.host, &conversation, None).unwrap();
+    BEFORE_AGENT_MODE_IS_SAVED.set(Some(Box::new(move || {
+        let held = modes.hold(&id.to_string(), Duration::ZERO).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(POLL);
+            drop(held);
+        });
+    })));
+    last_looks(&agent.chat.host, &[id], CONFIRM).unwrap();
+    let saved = agent.registry(|registry| registry.agent_chosen_mode(agent.agent).unwrap());
+    assert_eq!(saved.as_deref(), Some("plan"));
 }
 
 /// A wider mode that no process ever had doesn't count for the next one.
@@ -13554,6 +13573,55 @@ fn a_mode_narrowed_outside_cagents_while_a_chat_waits_counts_when_it_goes_on() {
             "workspaceWrite"
         ))
     );
+}
+
+/// The record can take a while to read. Whoever opens the chat meanwhile finds
+/// the narrower mode as well, and what the person chooses meanwhile is newer.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chat_opened_while_its_record_is_read_has_the_narrower_mode_too() {
+    if isolated("host::agent_execution::continuation::tests::a_chat_opened_while_its_record_is_read_has_the_narrower_mode_too").is_some() {
+        return;
+    }
+    let (mut chat, session, saved) = Limited::kept_in_workspace_write(CODEX_FULL_ACCESS_CONFIG);
+    let conversation = session.launch.session_id.clone().unwrap();
+    chat.reboot_into("opened-while-it-is-read");
+    let home = chat.accounts.default.resolved_home().unwrap();
+    record_read_only(&home, &conversation, "2099-01-01T00:00:00.000Z");
+    let modes = chat.host.services().owed_modes();
+    let wide = || Some("workspaceWrite".to_owned());
+    let finds = |meanwhile: Box<dyn FnOnce()>| {
+        with_registry(&chat.host, |registry| {
+            registry.save_owed_modes(&saved)?;
+            modes.start_again(registry);
+            Ok(())
+        })
+        .unwrap();
+        BEFORE_A_NARROWER_MODE_COUNTS.set(Some(meanwhile));
+        let kept = Kept {
+            permission_mode: wide(),
+            ..Kept::default()
+        };
+        let found = narrowed_meanwhile(&chat.host, &session, &kept);
+        assert!(BEFORE_A_NARROWER_MODE_COUNTS.take().is_none());
+        found
+    };
+
+    let (host, opened) = (Arc::clone(&chat.host), session.clone());
+    let (named, noted) = (conversation.clone(), Arc::clone(&modes));
+    assert!(finds(Box::new(move || {
+        narrowed_elsewhere(&host, &opened, &opened.launch, wide());
+        opens(&host, &opened, None);
+        assert_eq!(noted.kept(&named).as_deref(), Some("readOnly"));
+    })));
+    assert_eq!(modes.kept(&conversation).as_deref(), Some("readOnly"));
+
+    let (named, chosen) = (conversation.clone(), Arc::clone(&modes));
+    assert!(!finds(Box::new(move || {
+        let held = chosen.hold(&named, Duration::ZERO).unwrap();
+        held.note_choice(wide());
+    })));
+    assert_eq!(modes.kept(&conversation).as_deref(), Some("workspaceWrite"));
 }
 
 /// An update notes until when the service knew the mode of each chat. One whose

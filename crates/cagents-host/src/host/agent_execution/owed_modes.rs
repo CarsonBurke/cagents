@@ -46,7 +46,7 @@
 //! the provider's own terminal, and a process can end before the daemon hears of
 //! a change. So beside a mode it is saved until [when](OwedModes::knows) cagents
 //! knew of every change. Where the conversation's own record names a later one
-//! that allows less, that one counts, and the chat [offers](OwedModes::offer)
+//! that allows less, that one counts, and the chat [offers](Held::offer)
 //! the one kept before.
 //!
 //! A fork is [owed](OwedModes::forked) the mode of the chat it was made from.
@@ -411,6 +411,8 @@ struct State {
     held: BTreeSet<String>,
     /// How often someone let go of a mode so far.
     releases: u64,
+    /// Which of those was the last of each conversation.
+    released: BTreeMap<String, u64>,
     /// The process each held one leaves for another, which is to be given the
     /// mode.
     leaves: BTreeMap<String, Uuid>,
@@ -642,6 +644,8 @@ impl Drop for Held {
         let mut state = self.modes.state();
         state.held.remove(&self.conversation);
         state.releases += 1;
+        let release = state.releases;
+        state.released.insert(self.conversation.clone(), release);
         state.leaves.remove(&self.conversation);
         drop(state);
         self.modes.released.notify_all();
@@ -828,7 +832,8 @@ impl OwedModes {
     /// since there were that many [`releases`](Self::releases).
     pub(super) fn may_have_been_held(&self, conversation: &str, releases: u64) -> bool {
         let state = self.state();
-        state.held.contains(conversation) || state.releases != releases
+        let released = state.released.get(conversation);
+        state.held.contains(conversation) || released.is_some_and(|last| *last > releases)
     }
 
     /// Takes up what an earlier daemon, or an earlier connection, saved in
@@ -2256,6 +2261,19 @@ mod tests {
         assert!(begins(&modes, process, "acceptEdits").is_some());
         assert_eq!(begins(&modes, process, "plan"), None);
         assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn only_who_held_the_mode_of_a_conversation_may_have_changed_it() {
+        let modes = Arc::new(OwedModes::default());
+        let before = modes.releases();
+        drop(modes.hold("another", Duration::ZERO));
+        assert!(!modes.may_have_been_held(CHAT, before));
+        let held = hold(&modes);
+        assert!(modes.may_have_been_held(CHAT, before));
+        drop(held);
+        assert!(modes.may_have_been_held(CHAT, before));
+        assert!(!modes.may_have_been_held(CHAT, modes.releases()));
     }
 
     #[test]

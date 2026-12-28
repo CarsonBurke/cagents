@@ -6225,10 +6225,6 @@ pub(in crate::host) fn narrowed_elsewhere(
     let Some(saved) = saved.or_else(|| started_elsewhere(host, session, launch)) else {
         return;
     };
-    let Some(held) = modes.hold(&conversation, Duration::ZERO) else {
-        // Whoever has it knows its mode.
-        return;
-    };
     let known = modes.known(&conversation);
     let within = |mode: &str| allows_no_more(session.launch.provider, mode, &saved);
     let narrower = chat::protocol::recorded_mode(launch, known)
@@ -6237,6 +6233,21 @@ pub(in crate::host) fn narrowed_elsewhere(
     let Some(narrower) = narrower else {
         return;
     };
+    #[cfg(test)]
+    if let Some(meanwhile) = tests::BEFORE_A_NARROWER_MODE_COUNTS.take() {
+        meanwhile();
+    }
+    // A long record takes a while to read. Whoever opens the chat meanwhile goes
+    // on at once where the mode is held, so it is only held once there is one to
+    // note.
+    let Some(held) = modes.hold(&conversation, Duration::ZERO) else {
+        // Whoever has it knows its mode.
+        return;
+    };
+    // What cagents heard of since is newer than what was read.
+    if modes.known(&conversation) != known {
+        return;
+    }
     let instead = narrower.mode;
     let offer = owed_modes::Offer {
         instead: instead.clone(),
@@ -6711,9 +6722,11 @@ impl Reading {
         name: Option<&str>,
         releases: u64,
     ) -> Self {
-        if name.is_some_and(|name| modes.is_held(name)) || modes.is_held(&chat.to_string()) {
+        let unnamed = chat.to_string();
+        let names = || name.into_iter().chain([unnamed.as_str()]);
+        if names().any(|name| modes.is_held(name)) {
             Self::Held
-        } else if modes.releases() != releases {
+        } else if names().any(|name| modes.may_have_been_held(name, releases)) {
             Self::Old
         } else {
             Self::Current
@@ -6759,14 +6772,18 @@ fn agent_mode_to_keep(
 /// caller holds neither the host nor the registry.
 fn wait_for_modes(host: &SharedHost, chats: &[TerminalId], patience: Duration) {
     let until = Instant::now() + patience;
+    let modes = host.services().owed_modes();
     for &chat in chats {
         let moves = host.services().mailbox().is_some_and(|courier| {
             let state = courier.continuations().state();
             state.moving.as_ref().is_some_and(|m| m.carries(chat))
         });
         if !moves && let Some(place) = place(host, chat) {
-            let left = until.saturating_duration_since(Instant::now());
-            host.services().owed_modes().wait_for(&place.name, left);
+            // Who began before it had its name holds it by the chat's.
+            for name in [place.name, chat.to_string()] {
+                let left = until.saturating_duration_since(Instant::now());
+                modes.wait_for(&name, left);
+            }
         }
     }
 }
@@ -6776,7 +6793,8 @@ fn wait_for_modes(host: &SharedHost, chats: &[TerminalId], patience: Duration) {
 /// does, and a look notes nothing meanwhile.
 fn may_have_been_held(host: &SharedHost, chat: TerminalId, releases: u64) -> bool {
     let modes = host.services().owed_modes();
-    place(host, chat).is_some_and(|place| modes.may_have_been_held(&place.name, releases))
+    name_of(host, chat)
+        .is_some_and(|name| Reading::of(&modes, chat, Some(&name), releases) != Reading::Current)
 }
 
 /// As a [`last_look`] at each of `chats` before the daemon ends. Nothing looks
@@ -6833,7 +6851,11 @@ pub(in crate::host) fn last_looks(
             .filter(|(_, reading)| *reading == Reading::Old)
             .map(|(chat, _)| chat)
             .collect();
-        if missed.is_empty() || Instant::now() >= until {
+        if missed.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= until {
+            tracing::warn!(chats = ?missed, "the last permission modes of agents aren't saved: they were still being chosen");
             return Ok(());
         }
     }
@@ -6874,7 +6896,9 @@ fn save_last_modes(
         let reading = Reading::of(&modes, chat, name.as_deref(), releases);
         if reading != Reading::Current {
             missed.push((chat, reading));
-        } else if let Some((agent, mode)) = agent {
+            continue;
+        }
+        if let Some((agent, mode)) = agent {
             saved = saved.and(registry.choose_agent_mode(agent, Some(&mode)));
         }
         if known {
