@@ -1195,6 +1195,14 @@ fn aborting_names_the_snapshot_of_the_files() {
         .clone();
     sidebar_action(
         &mut app,
+        SidebarAction::RequestAbortOperation {
+            key: key.clone(),
+            kind: OperationKind::Rebase,
+            extra_changed_files: 1,
+        },
+    );
+    sidebar_action(
+        &mut app,
         SidebarAction::ConfirmAbortOperation {
             key,
             kind: OperationKind::Rebase,
