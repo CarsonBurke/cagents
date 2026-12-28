@@ -3792,7 +3792,8 @@ impl Cagents {
     /// A visible streaming conversation brings several actions per
     /// presentation: its wake, then the layouts, prose and Find work the new
     /// text starts. Each confines itself to the conversation's own runtime
-    /// unless it changes the facts [`ProjectionInputs`] holds, so it reports
+    /// unless it changes the facts [`ProjectionInputs`] holds, or its row no
+    /// longer says what the runtime does, so it otherwise reports
     /// [`Projection::Unchanged`] then, rather than rebuilding every card's
     /// sidebar row and chrome. `None` leaves the update's own choice.
     pub(in crate::app) fn update_chat_ui(
@@ -3805,11 +3806,16 @@ impl Cagents {
         let card = scope.card(self).cloned();
         let before = ProjectionInputs::capture(self, scope);
         let task = self.handle_chat_ui(action);
-        let projection = before.projection(
-            &ProjectionInputs::capture(self, scope),
-            card.as_ref(),
-            scope.card(self),
-        );
+        let outdated = matches!(scope, LocalScope::Card(card) if self.chat_row_outdated(card));
+        let projection = if outdated {
+            Projection::Full
+        } else {
+            before.projection(
+                &ProjectionInputs::capture(self, scope),
+                card.as_ref(),
+                scope.card(self),
+            )
+        };
         (task, Some(projection))
     }
 

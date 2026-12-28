@@ -249,6 +249,44 @@ fn a_row_says_that_a_reopened_chat_waits_for_usage() {
     assert!(app.window_facts().is_empty());
 }
 
+/// The wait is left out while a turn runs. The agent's report that it works
+/// can come before the turn does, and then nothing else changes with the turn.
+#[test]
+fn a_turn_that_begins_or_ends_changes_what_the_row_says_of_the_wait() {
+    use crate::{
+        agent::ActivityState,
+        app::{chat_ui::Action, projection_oracle::disable_settling},
+        chat::{Snapshot, client::Wake},
+    };
+    let (mut app, [card], [chat]) = app_with(["chat"]);
+    let runtime = chat_runtime_mut(&mut app, card);
+    let (target, handle) = (runtime.target, runtime.handle().unwrap().clone());
+    let shown = |busy, generation| Snapshot {
+        session_id: Some("chat".into()),
+        ready: true,
+        busy,
+        generation,
+        ..Snapshot::default()
+    };
+    crate::app::chat_ui::show_chat_snapshot_for_test(&mut app, card, shown(false, 1));
+    handle.observe_activity_for_test(ActivityState::Working);
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Activity))));
+    app.limit_waits_told(vec![wait(chat, LimitWaitState::Waiting)]);
+    drop(app.project_workspace(false));
+    disable_settling();
+    let waits = |app: &Cagents| {
+        app.sidebar_state
+            .row_unfinished(crate::sidebar::ChatRow::Card(card))
+            .is_some()
+    };
+    assert!(waits(&app));
+    for (busy, generation) in [(true, 2), (false, 3)] {
+        handle.publish_snapshot_for_test(shown(busy, generation));
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+        assert_eq!(waits(&app), !busy);
+    }
+}
+
 #[test]
 fn a_notice_names_every_conversation_that_was_not_started() {
     let labels = ["login", "ci", "notes"].map(str::to_owned);

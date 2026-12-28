@@ -933,7 +933,6 @@ impl Cagents {
         if wanted == current {
             return Task::none();
         }
-        let mut starts_changed = false;
         if let Some(card) = current {
             let on_screen = self.workspace.visibility(card) == Some(VisibilityClass::Visible);
             if !on_screen {
@@ -946,7 +945,7 @@ impl Cagents {
                     },
                 );
                 if let Some(runtime) = self.cards.get_mut(&card) {
-                    starts_changed |= runtime.show_changes_start(false);
+                    let _ = runtime.set_visible(false);
                 }
             }
         }
@@ -958,7 +957,7 @@ impl Cagents {
                 // sweep below, which counts this card as on screen.
                 && (hot || !matches!(runtime, CardRuntime::Terminal(_)))
             {
-                starts_changed |= runtime.show_changes_start(true);
+                let _ = runtime.set_visible(true);
             }
         }
         if let (Some(_), Some(since)) = (wanted, self.chrome_ui.workspace_preview_since) {
@@ -968,7 +967,11 @@ impl Cagents {
         self.advance_start_line();
         self.trim_warm_chats();
         let sweep = self.lifecycle_sweep();
-        if !starts_changed {
+        let outdated = [current, wanted]
+            .into_iter()
+            .flatten()
+            .any(|card| self.chat_row_outdated(card));
+        if !outdated {
             return sweep;
         }
         // The update has projected already, before the pane was brought up or
