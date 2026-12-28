@@ -766,6 +766,74 @@ fn discarding_automation_draft_restores_keyboard_focus() {
     assert_eq!(frames.focused, Some(expected));
 }
 
+/// Resume and Run now in a bot's inspector open Automations and, over unsaved
+/// changes there, the question of discarding them. No scroll reaches the panes
+/// beneath that, so Automations has to come into view after it, with what was
+/// asked of the bot on it.
+#[test]
+fn a_pane_opened_with_a_dialog_is_in_view_once_that_closes() {
+    use super::super::tests::AppFrames;
+    use std::sync::Mutex;
+
+    struct Offset(widget::Id, Arc<Mutex<Option<f32>>>);
+    impl iced::advanced::widget::Operation for Offset {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: iced::Rectangle,
+            _: iced::Rectangle,
+            translation: iced::Vector,
+            _: &mut dyn iced::advanced::widget::operation::Scrollable,
+        ) {
+            if id == Some(&self.0) {
+                *self.1.lock().unwrap() = Some(translation.x);
+            }
+        }
+    }
+    let offset = |app: &mut Cagents, frames: &mut AppFrames| {
+        let found = Arc::new(Mutex::new(None));
+        let read = Offset(app.workspace_scroll_id.clone(), Arc::clone(&found));
+        frames.settle(
+            app,
+            iced::advanced::widget::operate(read).map(|()| unreachable!()),
+        );
+        let found = found.lock().unwrap().take();
+        found.expect("the strip is shown")
+    };
+
+    // None of the scrolls to `card` is carried out, as under a dialog.
+    let go_to = |app: &mut Cagents, card: CardId| {
+        drop(app.update(Message::FocusCard(card)));
+        let start = std::time::Instant::now();
+        for frame in 0..100 {
+            let at = start + std::time::Duration::from_millis(16 * frame);
+            drop(app.update(Message::Frame(at)));
+        }
+    };
+
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    app.workspace.resize_viewport(1_300.0);
+    app.settings.default_column_fraction = 1.0;
+    let beside = app.workspace.focused().unwrap();
+    drop(app.open_utility_card(CardKind::Automations));
+    let automations = app.workspace.focused().unwrap();
+    go_to(&mut app, beside);
+    let mut frames = AppFrames::new();
+    assert_eq!(offset(&mut app, &mut frames), 0.0);
+    go_to(&mut app, automations);
+    assert!(app.workspace.camera().offset() > 0.0);
+    assert_eq!(offset(&mut app, &mut frames), 0.0);
+
+    let generation = open_dirty_draft_prompt(&mut app, &mut frames, Action::CancelEdit);
+    let discard = app.update(Message::AutomationUi(Action::DiscardDraft(generation)));
+    assert!(!app.modal_is_open());
+    frames.settle(&mut app, discard);
+    assert!(offset(&mut app, &mut frames) > 0.0);
+}
+
 /// When another modal sits beneath the draft discard prompt, keeping or
 /// replacing the draft restores focus onto that remaining modal rather than
 /// moving focus to the editor behind it.
