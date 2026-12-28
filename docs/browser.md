@@ -153,7 +153,11 @@ Chromium's subprocesses.
   hibernated (`BrowserHandle::follow_page`).
 - The host ends when the last window closes its socket, and kills its own
   process group if that takes ten seconds, or if its message loop is stuck and
-  doesn't notice. A window gives a host that doesn't answer thirty seconds.
+  doesn't notice. A window gives a host that doesn't answer thirty seconds: it
+  sends `Request::Ping` two seconds after a request, and once no answer comes its
+  panes say so and it lets go. A message loop that hasn't noticed a window
+  leaving after twenty seconds hangs for the others too, so the host then ends,
+  every window hears of it, and **Retry** starts another.
   The first window's compositor decides how frames are drawn, and a window on another compositor has its
   own drawn in software.
 - An agent's page runs in one window at a time, for every window opens the pages

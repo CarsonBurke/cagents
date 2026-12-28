@@ -426,7 +426,7 @@ impl Card {
         });
     }
 
-    /// No browser ever served it, `reason` being why.
+    /// No browser serves it, `reason` being why.
     fn unreached(&mut self, reason: String) {
         self.ended(BrowserEvent::Unreached { reason });
     }
@@ -2065,16 +2065,23 @@ impl Client {
         }
     }
 
-    /// A host another window started that never answers this one is hung.
+    /// Asks the host whether it still acts on requests, and lets go of one that
+    /// hangs: it answers nothing, whichever window started it.
     fn give_up_on_host(&mut self, now: Instant) {
-        if self
-            .host
-            .as_ref()
-            .and_then(|host| host.answers_within(now))
-            .is_some_and(|left| left.is_zero())
-        {
-            self.host_gone(could_not_start(host::UNANSWERED));
+        let Some(host) = &mut self.host else {
+            return;
+        };
+        host.ping(now);
+        if !host.is_hung(now) {
+            return;
         }
+        let reason = if host.ready {
+            tracing::warn!("the browser host doesn't answer");
+            host::HUNG.to_owned()
+        } else {
+            could_not_start(host::UNANSWERED)
+        };
+        self.lose_host(BrowserEvent::Unreached { reason });
     }
 
     /// Gives the host the socket to the daemon it asked for, once there is one.
@@ -2127,10 +2134,24 @@ impl Client {
         self.host.as_ref().is_some_and(host::Host::waits)
     }
 
-    /// Every open pane fails; the next one to open reaches for a host again.
+    /// The host ended, `reason` being how.
     fn host_gone(&mut self, reason: String) {
+        let served = self.host.as_ref().is_some_and(|host| host.ready);
+        self.lose_host(if served {
+            BrowserEvent::Crashed {
+                reason,
+                backtrace: None,
+            }
+        } else {
+            BrowserEvent::Unreached { reason }
+        });
+    }
+
+    /// Lets go of the host. Every open pane fails with `event`; the next one to
+    /// open reaches for a host again.
+    fn lose_host(&mut self, event: BrowserEvent) {
         // One this window started ends its processes itself: see `host::watch`.
-        let served = self.host.take().is_some_and(|host| host.ready);
+        self.host = None;
         // The next host chooses its frames afresh.
         self.software = false;
         self.checking_frames = false;
@@ -2149,11 +2170,7 @@ impl Client {
                 card.surface = None;
                 card.set_connected(false);
                 card.pdf_fetch_lost(DOWNLOAD_HOST_GONE);
-                if served {
-                    card.fault(reason.clone());
-                } else {
-                    card.unreached(reason.clone());
-                }
+                card.ended(event.clone());
             }
         }
     }
@@ -2198,7 +2215,7 @@ impl Client {
                     return;
                 }
                 if let Some(host) = &mut self.host {
-                    host.ready = true;
+                    host.serves();
                 }
                 tracing::info!(engine, ?sandbox, "the browser host is ready");
                 if let Some(mode) = frames {
@@ -2213,7 +2230,12 @@ impl Client {
                 set_frame_mode(Some(mode.clone()));
                 return;
             }
-            Event::Pong { .. } => return,
+            Event::Pong { serial } => {
+                if let Some(host) = &mut self.host {
+                    host.answered(*serial);
+                }
+                return;
+            }
             Event::RelayWanted => {
                 self.handoff.begin(self.wake.clone());
                 return;
@@ -2973,7 +2995,7 @@ impl Client {
             .and_then(|import| import.wake_within(now))
             .into_iter()
             .chain(parted)
-            .chain(self.host.as_ref().and_then(|host| host.answers_within(now)))
+            .chain(self.host.as_ref().and_then(|host| host.wakes_within(now)))
             .min()
             .map_or(-1, |wait| {
                 // Rounded up, so it never wakes just short of the deadline.
@@ -4127,12 +4149,65 @@ mod tests {
         client.give_up_on_host(Instant::now());
         assert!(client.host.is_some(), "it may still answer");
         client.give_up_on_host(Instant::now() + Duration::from_secs(60));
+        client.give_up_on_host(Instant::now() + Duration::from_secs(70));
         assert!(client.host.is_none());
         let said: Vec<_> = std::iter::from_fn(|| client.cards[0].events.try_recv().ok()).collect();
         assert!(
             said.iter().any(|event| matches!(
                 event,
                 BrowserEvent::Unreached { reason } if reason.contains(host::UNANSWERED)
+            )),
+            "{said:?}"
+        );
+    }
+
+    /// A host that served the window and then hangs leaves its pages frozen, which
+    /// only the window can say.
+    #[test]
+    fn a_page_says_that_the_browser_hangs_once_a_request_goes_unanswered() {
+        let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
+        let (host, peer) = host::Host::fixture();
+        client.host = Some(host);
+        let start = Instant::now();
+        let later = |seconds| start + Duration::from_secs(seconds);
+        client.give_up_on_host(later(600));
+        assert!(client.host.is_some(), "it was asked nothing");
+
+        let pinged = |client: &mut Client, now| {
+            client
+                .host
+                .as_mut()
+                .unwrap()
+                .send(Request::Stop { pane: PaneId(1) });
+            client.give_up_on_host(now);
+            client.flush();
+            loop {
+                match peer.recv::<Request>().unwrap().unwrap().message {
+                    Request::Ping { serial } => return serial,
+                    request => assert_eq!(request, Request::Stop { pane: PaneId(1) }),
+                }
+            }
+        };
+        let serial = pinged(&mut client, later(600));
+        // The window was held up, not the host, whose answer is read in time.
+        client.give_up_on_host(later(700));
+        assert!(client.host.is_some(), "it looks once more");
+        peer.send(&Event::Pong { serial }, &[]).unwrap();
+        client.read_host();
+        client.give_up_on_host(later(710));
+        assert!(client.host.is_some(), "it answered");
+
+        pinged(&mut client, later(800));
+        client.give_up_on_host(later(810));
+        assert!(client.host.is_some(), "it may still answer");
+        client.give_up_on_host(later(840));
+        client.give_up_on_host(later(842));
+        assert!(client.host.is_none());
+        let said: Vec<_> = std::iter::from_fn(|| client.cards[0].events.try_recv().ok()).collect();
+        assert!(
+            said.iter().any(|event| matches!(
+                event,
+                BrowserEvent::Unreached { reason } if reason == host::HUNG
             )),
             "{said:?}"
         );

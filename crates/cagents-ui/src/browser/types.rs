@@ -579,8 +579,8 @@ pub enum BrowserEvent {
         reason: String,
         backtrace: Option<String>,
     },
-    /// The browser never served this window. `reason` says why and what the
-    /// person can do, in sentences.
+    /// The browser never served this window, or answers it no more. `reason` says
+    /// why and what the person can do, in sentences.
     Unreached {
         reason: String,
     },

@@ -30,18 +30,31 @@ const ATTEMPTS: u32 = 5;
 /// one never does, and keeps the profile until its windows are closed.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long after a request the host is asked whether it acts on them, so that a
+/// person at work in a page has it answer once in a while, not each time.
+const PING_AFTER: Duration = Duration::from_secs(2);
+
+/// How long after an answer is overdue this window looks once more before it
+/// gives up.
+const GRACE: Duration = Duration::from_secs(2);
+
 /// How long another version's window had the browser for it to have been a wait
 /// rather than one more failed attempt: a host that can't tell who has the
 /// profile gives up sooner.
 const REAL_WAIT: Duration = Duration::from_secs(5);
 
 // Why there is no browser, as said after "The browser couldn't start: ".
-pub(super) const UNANSWERED: &str = "the one your other windows share isn't responding. Close the windows that show web pages, then retry";
+pub(super) const UNANSWERED: &str =
+    "the one your other windows share isn't responding. Retry in a moment";
 const HOSTED: &str =
     "a window opened from a cagents chat or terminal has it. Close that window, then retry";
 const HELD: &str = "another copy of cagents has it. Close your other cagents windows, then retry";
 const STOPPED: &str = "it stopped unexpectedly. Retry, or open the page in your system browser";
 const KEPT_CLOSING: &str = "it kept closing before it answered. Retry in a moment";
+
+/// What a pane says once the host that served it answers nothing.
+pub(super) const HUNG: &str =
+    "The browser isn't responding. Retry, or open the page in your system browser.";
 
 type Outbox = VecDeque<(Request, Vec<OwnedFd>)>;
 
@@ -64,6 +77,56 @@ pub(super) struct Host {
     relays: bool,
     attempts: u32,
     greeted: Instant,
+    answers: Answers,
+    /// When its answer was first seen to be overdue.
+    overdue: Option<Instant>,
+}
+
+/// Whether the host still acts on what it is asked. Most requests have no answer
+/// of their own, so a ping goes after them, which a host that hangs never
+/// answers.
+#[derive(Debug, Default)]
+struct Answers {
+    /// When the first request went that no ping followed yet.
+    asked: Option<Instant>,
+    /// The ping that waits for its answer, and since when.
+    pinged: Option<(u64, Instant)>,
+    pings: u64,
+}
+
+impl Answers {
+    fn asked(&mut self, now: Instant) {
+        self.asked.get_or_insert(now);
+    }
+
+    /// The ping to send now, if one is due.
+    fn due(&mut self, now: Instant) -> Option<u64> {
+        if self.pinged.is_some() || now < self.asked? + PING_AFTER {
+            return None;
+        }
+        self.asked = None;
+        self.pings += 1;
+        self.pinged = Some((self.pings, now));
+        Some(self.pings)
+    }
+
+    fn answered(&mut self, serial: u64) {
+        self.pinged.take_if(|(pinged, _)| *pinged == serial);
+    }
+
+    /// How long from `now` it still has to answer, while that is awaited.
+    fn answers_within(&self, now: Instant) -> Option<Duration> {
+        self.pinged
+            .map(|(_, since)| (since + ANSWER_TIMEOUT).saturating_duration_since(now))
+    }
+
+    /// How long from `now` until there is something to do.
+    fn wakes_within(&self, now: Instant) -> Option<Duration> {
+        self.answers_within(now).or_else(|| {
+            self.asked
+                .map(|asked| (asked + PING_AFTER).saturating_duration_since(now))
+        })
+    }
 }
 
 /// Both sides of a pipe for the host's DevTools endpoint: Chromium's, which go
@@ -182,6 +245,8 @@ impl Host {
             relays,
             attempts,
             greeted: Instant::now(),
+            answers: Answers::default(),
+            overdue: None,
         }
     }
 
@@ -213,11 +278,60 @@ impl Host {
         self.waits.is_some()
     }
 
-    /// How long from `now` a host another window started still has to answer,
-    /// while that is awaited.
+    /// It answered the greeting: what waited for that goes now.
+    pub(super) fn serves(&mut self) {
+        self.ready = true;
+        if !self.outbox.is_empty() {
+            self.answers.asked(Instant::now());
+        }
+    }
+
+    /// It answered ping `serial`.
+    pub(super) fn answered(&mut self, serial: u64) {
+        self.answers.answered(serial);
+    }
+
+    /// Asks the host whether it still acts on requests, once some went that
+    /// nothing says it did.
+    pub(super) fn ping(&mut self, now: Instant) {
+        if self.ready
+            && let Some(serial) = self.answers.due(now)
+        {
+            self.outbox
+                .push_back((Request::Ping { serial }, Vec::new()));
+        }
+    }
+
+    /// How long from `now` the host still has to answer, while that is awaited:
+    /// the greeting, if another window started it, or a ping.
     pub(super) fn answers_within(&self, now: Instant) -> Option<Duration> {
+        if self.ready {
+            return self.answers.answers_within(now);
+        }
         (self.starts_over() && !self.waits())
             .then(|| (self.greeted + ANSWER_TIMEOUT).saturating_duration_since(now))
+    }
+
+    /// Whether the time it had to answer is over, and was already [`GRACE`] ago:
+    /// if this window was held up instead, the answer is read meanwhile.
+    pub(super) fn is_hung(&mut self, now: Instant) -> bool {
+        if self.answers_within(now).is_none_or(|left| !left.is_zero()) {
+            self.overdue = None;
+            return false;
+        }
+        now.saturating_duration_since(*self.overdue.get_or_insert(now)) >= GRACE
+    }
+
+    /// How long from `now` until it is to be pinged or given up on.
+    pub(super) fn wakes_within(&self, now: Instant) -> Option<Duration> {
+        if let Some(overdue) = self.overdue {
+            return Some((overdue + GRACE).saturating_duration_since(now));
+        }
+        if self.ready {
+            self.answers.wakes_within(now)
+        } else {
+            self.answers_within(now)
+        }
     }
 
     pub(super) fn socket(&self) -> BorrowedFd<'_> {
@@ -236,6 +350,9 @@ impl Host {
             return;
         }
         self.outbox.push_back((request.bounded(), fds));
+        if self.ready {
+            self.answers.asked(Instant::now());
+        }
     }
 
     /// Whether requests wait for room in the socket.
@@ -304,6 +421,8 @@ impl Host {
                 relays: false,
                 attempts: 1,
                 greeted: Instant::now(),
+                answers: Answers::default(),
+                overdue: None,
             },
             peer,
         )
@@ -684,5 +803,35 @@ mod tests {
         );
         host.wait_for_other();
         assert_eq!(host.answers_within(greeted), None, "that can take long");
+    }
+
+    #[test]
+    fn a_host_is_pinged_after_requests_and_hangs_once_it_answers_none() {
+        let mut answers = Answers::default();
+        let start = Instant::now();
+        assert_eq!(answers.wakes_within(start), None, "it was asked nothing");
+        answers.asked(start);
+        answers.asked(start + PING_AFTER / 2);
+        assert_eq!(answers.wakes_within(start), Some(PING_AFTER));
+        assert_eq!(answers.due(start), None);
+        let pinged = start + PING_AFTER;
+        assert_eq!(answers.due(pinged), Some(1));
+        assert_eq!(answers.answers_within(pinged), Some(ANSWER_TIMEOUT));
+
+        // The answer says nothing of what was asked since.
+        answers.asked(pinged);
+        assert_eq!(answers.due(pinged + PING_AFTER), None, "one at a time");
+        answers.answered(1);
+        assert_eq!(answers.answers_within(pinged), None);
+        assert_eq!(answers.wakes_within(pinged), Some(PING_AFTER));
+        let again = pinged + PING_AFTER;
+        assert_eq!(answers.due(again), Some(2));
+        answers.answered(1);
+        assert_eq!(
+            answers.answers_within(again + ANSWER_TIMEOUT),
+            Some(Duration::ZERO)
+        );
+        answers.answered(2);
+        assert_eq!(answers.wakes_within(again), None, "it is asked no more");
     }
 }
