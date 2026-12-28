@@ -1089,11 +1089,16 @@ fn mail_is_given_as_soon_as_its_recipient_is_back() {
         state.chat_added(fixture.session);
     }
     let deadline = Instant::now() + Duration::from_secs(5);
-    while fixture.states() != fixture.all(State::Delivered) {
+    // Mail counts as delivered before its prompt is with the provider, which
+    // the pass waits for.
+    loop {
         let left = deadline.saturating_duration_since(Instant::now());
         passes
             .recv_timeout(left)
             .expect("the courier slept through its recipient's return");
+        if fixture.states() == fixture.all(State::Delivered) {
+            break;
+        }
     }
     assert_eq!(fixture.actor.prompt_texts().len(), 1);
     fixture.courier.0.state.lock().unwrap().stopped = true;

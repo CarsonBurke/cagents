@@ -15,7 +15,11 @@ use std::{
     fs,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
+    time::Duration,
 };
+
+/// How long a process that can't be looked at may take to end.
+const ENDING: Duration = Duration::from_secs(1);
 
 /// Finds which folders in the given ones are in use.
 type InUse<'a> = &'a dyn Fn(&[&Path]) -> io::Result<BTreeSet<PathBuf>>;
@@ -168,7 +172,9 @@ fn in_use(parents: &[&Path]) -> io::Result<BTreeSet<PathBuf>> {
                     .any(|it| name.starts_with(it))
             })
         };
-        if !named && ours() && !process.exited().unwrap_or(false) {
+        // One that is ending can't be looked at for some milliseconds before
+        // it is gone.
+        if !named && ours() && !process.wait_for_exit(ENDING).unwrap_or(false) {
             return Err(error);
         }
     }
@@ -233,6 +239,7 @@ mod tests {
     };
     use std::{
         cell::Cell,
+        io::Read as _,
         process::{Child, Command, Stdio},
     };
 
@@ -327,6 +334,60 @@ mod tests {
         command.stdin(Stdio::piped()).spawn().unwrap()
     }
 
+    /// Starts a process named like one of ours whose first thread has ended,
+    /// so it has no program and has not exited, as one that is just ending.
+    /// It ends once `held` is closed.
+    #[cfg(target_os = "linux")]
+    fn ending(input: &std::io::PipeReader, held: &std::io::PipeWriter) -> libc::pid_t {
+        use std::os::fd::AsRawFd;
+
+        extern "C" fn wait(input: *mut libc::c_void) -> *mut libc::c_void {
+            let mut byte = 0_u8;
+            // SAFETY: the byte is writable, and the descriptor is open.
+            unsafe { libc::read(input as libc::c_int, (&raw mut byte).cast(), 1) };
+            // SAFETY: ends the process without running what its parent registered.
+            unsafe { libc::_exit(0) }
+        }
+        let (input, held) = (input.as_raw_fd(), held.as_raw_fd());
+        // SAFETY: the child only names itself, closes its copy of a descriptor,
+        // starts a thread that reads and exits, and ends its own first thread.
+        match unsafe { libc::fork() } {
+            0 => unsafe {
+                libc::prctl(libc::PR_SET_NAME, c"cagents".as_ptr());
+                libc::close(held);
+                let mut thread = std::mem::zeroed();
+                let input = input as *mut libc::c_void;
+                libc::pthread_create(&raw mut thread, std::ptr::null(), wait, input);
+                libc::syscall(libc::SYS_exit, 0);
+                libc::_exit(1)
+            },
+            child => child,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_is_ending_is_waited_for() {
+        let (fixture, _) = Fixture::new(&["31"]);
+        let (input, held) = std::io::pipe().unwrap();
+        let child = ending(&input, &held);
+        assert!(child > 0);
+        let program = format!("/proc/{child}/exe");
+        while fs::read_link(&program).is_ok() {
+            std::thread::yield_now();
+        }
+        // Well within `ENDING`, as other tests look at this process too.
+        let end = std::thread::spawn(move || {
+            std::thread::sleep(ENDING / 5);
+            drop(held);
+        });
+        let used = in_use(&[&fixture.install.prefix().join(VERSIONS)]);
+        end.join().unwrap();
+        // SAFETY: the child is this process's and has not been waited for.
+        unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
+        used.unwrap();
+    }
+
     fn in_use_with(fixture: &Fixture, mut child: Child) -> BTreeSet<PathBuf> {
         let versions = fixture.install.prefix().join(VERSIONS);
         let used = in_use(&[&versions, &fixture.install.trash()]);
@@ -340,11 +401,15 @@ mod tests {
         let (fixture, trees) = Fixture::new(&["11", "12", "13"]);
         let has = |used: &BTreeSet<PathBuf>, tree: &Tree| used.contains(tree.root());
         // This shell is not ours, but its command line names a file of one.
-        let child = wait(
+        let mut child = wait(
             Command::new("sh")
-                .args(["-c", "read -r wait"])
-                .arg(trees[1].program("cagents")),
+                .args(["-c", "echo; read -r wait"])
+                .arg(trees[1].program("cagents"))
+                .stdout(Stdio::piped()),
         );
+        // It has no command line yet when `spawn` returns, only once it runs.
+        let mut runs = [0];
+        child.stdout.take().unwrap().read_exact(&mut runs).unwrap();
         let used = in_use_with(&fixture, child);
         assert!(has(&used, &trees[1]));
         assert!(!has(&used, &trees[0]) && !has(&used, &trees[2]));

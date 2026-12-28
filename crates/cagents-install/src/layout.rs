@@ -52,7 +52,15 @@ pub struct Tree {
 #[derive(Debug)]
 pub struct Lock {
     prefix: PathBuf,
-    _file: File,
+    file: File,
+}
+
+impl Drop for Lock {
+    /// Closing the file is not enough: a program that another thread is
+    /// starting has it open as well until it runs.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 impl Install {
@@ -257,7 +265,7 @@ impl Install {
                     if named.is_ok_and(|it| (it.dev(), it.ino()) == (held.dev(), held.ino())) {
                         return Ok(Lock {
                             prefix: self.prefix.clone(),
-                            _file: file,
+                            file,
                         });
                     }
                 }
@@ -759,6 +767,8 @@ pub(crate) mod tests {
         let (fixture, _) = Fixture::new(&["0.2.20"]);
         let held = fixture.lock();
         assert!(matches!(fixture.install.lock(), Err(Error::Busy)));
+        // As a program has it that is being started meanwhile.
+        let _inherited = held.file.try_clone().unwrap();
         drop(held);
         let (other, _) = Fixture::new(&["0.2.20"]);
         let foreign = other.lock();

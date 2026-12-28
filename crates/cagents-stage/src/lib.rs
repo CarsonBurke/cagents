@@ -212,7 +212,15 @@ const PAUSE: fn(Duration) = if cfg!(test) { |_| () } else { thread::sleep };
 
 /// Held by the one attempt that is going on.
 struct Only {
-    _file: File,
+    file: File,
+}
+
+impl Drop for Only {
+    /// Closing the file is not enough: a program that another thread is
+    /// starting has it open as well until it runs.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 /// Counts failures in a row and waits longer after each.
@@ -611,7 +619,7 @@ fn only_one(install: &Install) -> Result<Only> {
         .open(&path)
         .map_err(|error| failed(&path, &error))?;
     match file.try_lock() {
-        Ok(()) => Ok(Only { _file: file }),
+        Ok(()) => Ok(Only { file }),
         Err(fs::TryLockError::WouldBlock) => Err(Error::Busy),
         Err(fs::TryLockError::Error(error)) => Err(failed(&path, &error)),
     }

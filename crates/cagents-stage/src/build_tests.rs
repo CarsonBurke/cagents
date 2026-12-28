@@ -848,6 +848,8 @@ fn only_one_prepares() {
     world.publish("0.2.20", &new(), &old());
     let held = only_one(&world.install).unwrap();
     assert!(matches!(world.prepare(), Err(Error::Busy)));
+    // As a program has it that is being started meanwhile.
+    let _inherited = held.file.try_clone().unwrap();
     drop(held);
     assert!(world.prepare().unwrap().is_some());
 }
