@@ -10039,6 +10039,64 @@ fn only_a_canonical_removal_reports_a_pane_closed_in_another_client() {
     }
 }
 
+/// The registry drops the panes of a channel this window is deleting before it
+/// answers the deletion. No other window closed them, and none stays to be
+/// saved, so all that is said is where the unsent message went.
+#[test]
+fn deleting_a_channel_does_not_report_its_panes_closed_in_another_client() {
+    let (mut app, channel, card, target, receiver) = unpublished_default_chat();
+    compose_default_chat(&mut app, target);
+    drop(app.reconcile_shared_views());
+    let (operation, pane) = std::iter::from_fn(|| receiver.try_recv().ok())
+        .find_map(|edit| match edit {
+            ModelEdit::ChangeView {
+                operation,
+                change: Change::Insert { pane, .. },
+                ..
+            } if pane.id == card => Some((operation, pane)),
+            _ => None,
+        })
+        .unwrap();
+    let mut accepted = View::empty(channel);
+    accepted.revision = 1;
+    accepted.panes.push(pane);
+    app.workspace_model.views = vec![accepted];
+    app.acknowledge_view_edit(Scope::Channel(channel), Some(operation));
+    drop(app.reconcile_shared_views());
+
+    drop(app.delete_channel(channel));
+    let closing = app.channel_ui.close_operation(channel);
+    drop(
+        app.handle_channel_ui(super::super::channel_ui::Action::SessionsClosed(
+            channel,
+            closing,
+            Ok(()),
+        )),
+    );
+    assert!(app.channel_ui.is_deleting(channel));
+    let view = &mut app.workspace_model.views[0];
+    view.apply(&Change::Remove { id: card }).unwrap();
+    view.revision += 1;
+    drop(app.reconcile_shared_views());
+    let deleted = test_server::channel_deleted(&app.workspace_model, channel);
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(deleted))));
+    assert!(app.channel_ui.was_deleted(channel));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+
+    let said: Vec<_> = (app.status.iter())
+        .chain(app.notices.recent().map(|entry| &entry.notice))
+        .map(|notice| notice.message.as_str())
+        .collect();
+    assert!(
+        said.contains(&"Your unsent message is kept. Find it in Resume chat."),
+        "{said:?}"
+    );
+    assert!(
+        !said.iter().any(|text| text.contains("another window")),
+        "{said:?}"
+    );
+}
+
 #[test]
 fn refused_draft_publication_is_kept_without_claiming_another_client_closed_it() {
     let (mut app, channel, card, target, receiver) = unpublished_default_chat();
