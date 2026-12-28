@@ -2177,6 +2177,10 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
                 outcome: CommentOutcome::Sending,
             },
         ],
+        comment_chats: BTreeMap::from([(
+            "https://github.com/o/r/pull/9".into(),
+            "cagents-pull-request-comment:9".into(),
+        )]),
         runs: BTreeMap::from([(
             command,
             UnsentRun {

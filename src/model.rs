@@ -2298,6 +2298,11 @@ pub struct UnsentText {
     /// that nobody has said did.
     #[serde(default)]
     pub comments: Vec<crate::candidates::SentComment>,
+    /// The keys that chats were started under for comments on pull requests
+    /// nobody was known to have made, by the pull request's address. They
+    /// are no text of the person's: the next comment goes to the same chat.
+    #[serde(default)]
+    pub comment_chats: BTreeMap<String, String>,
     /// What saved commands were to run on and with, by the command.
     #[serde(default)]
     pub runs: BTreeMap<Uuid, crate::commands::UnsentRun>,

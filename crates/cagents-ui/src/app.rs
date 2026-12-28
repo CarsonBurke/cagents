@@ -1835,7 +1835,7 @@ impl Application for Cagents {
             work_ui: crate::work_ui::State::default(),
             worktrees_ui: crate::worktrees_ui::State::default(),
             candidates_ui: crate::candidates_ui::State::default(),
-            comment_chats: candidate_comments::Chats::new(),
+            comment_chats: candidate_comments::Chats::default(),
             window_comes_back: instance::window_comes_back(),
             automation_approval: automation_approval::State::default(),
             chrome_ui: chrome_ui::State::default()
