@@ -1436,11 +1436,17 @@ impl OwedModes {
 
     /// The process `instance` of `conversation` is ready in `mode`, and about to
     /// be told the one it is owed. Another than either is a choice from here on.
-    pub(super) fn opened_in(&self, conversation: &str, instance: Uuid, mode: &str) {
-        if let Some(owed) = self.state().owed.get_mut(conversation) {
-            let process = owed.running(instance);
-            process.opened.get_or_insert_with(|| mode.to_owned());
-        }
+    /// Returns the mode it opened in, where that is known.
+    pub(super) fn opened_in(
+        &self,
+        conversation: &str,
+        instance: Uuid,
+        mode: &str,
+    ) -> Option<String> {
+        let mut state = self.state();
+        let process = state.owed.get_mut(conversation)?.running(instance);
+        let opened = process.opened.get_or_insert_with(|| mode.to_owned());
+        Some(opened.clone())
     }
 
     /// The mode kept for `conversation` is no more than `mode` from here on.

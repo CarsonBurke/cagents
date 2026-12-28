@@ -45,7 +45,10 @@ use std::{
     io::Write as _,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 thread_local! {
@@ -59,6 +62,32 @@ thread_local! {
     /// before that counts.
     pub(super) static BEFORE_A_NARROWER_MODE_COUNTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Whether whoever gives a process its settings waits before it looks whether
+/// they were taken. Moves run on other threads than their test.
+static SETTINGS_ARE_HELD: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn while_settings_are_held() {
+    while SETTINGS_ARE_HELD.load(Ordering::Acquire) {
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Holds that wait open until it is dropped, also where the test fails.
+struct HeldSettings;
+
+impl HeldSettings {
+    fn hold() -> Self {
+        SETTINGS_ARE_HELD.store(true, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for HeldSettings {
+    fn drop(&mut self) {
+        SETTINGS_ARE_HELD.store(false, Ordering::Release);
+    }
 }
 
 const WINDOW: u64 = 1;
@@ -13041,6 +13070,7 @@ fn a_mode_chosen_while_a_move_waits_for_an_older_one_counts() {
     let chat = Limited::held("1", |_, _| {});
     let refusal = refuse_modes(&chat.accounts.other);
     chat.choose_mode(chat.chat.id, "acceptEdits");
+    let held = HeldSettings::hold();
     chat.run_out();
     eventually("the next process refusing the older mode", || {
         chat.scan_unless_moving();
@@ -13050,8 +13080,10 @@ fn a_mode_chosen_while_a_move_waits_for_an_older_one_counts() {
     let successor = chat.arrived();
     changes_mode(&chat.handle(successor), "plan");
     assert!(chat.continuations().continuations().moving());
+    drop(held);
     assert_eq!(chat.assert_moved(), successor);
-    chat.assert_chose_plan(successor);
+    chat.assert_in_plan_mode(successor);
+    assert_eq!(chat.modes_given(), ["acceptEdits", "plan"]);
 }
 
 /// Nor is it undone where the person picks the account. The mode not taken in
@@ -13066,28 +13098,94 @@ fn a_mode_chosen_while_a_picked_account_is_given_an_older_one_counts() {
     chat.choose_mode(chat.chat.id, "acceptEdits");
     chat.hold(true);
     chat.run_out();
-    let successor = std::thread::scope(|scope| {
-        let switching = scope.spawn(|| chat.switch().unwrap());
-        eventually("the next process refusing the older mode", || {
-            chat.root.join("setting-refused").exists()
-        });
-        std::fs::remove_file(refusal).unwrap();
-        changes_mode(&chat.handle(chat.arrived()), "plan");
-        assert!(!switching.is_finished());
-        switching.join().unwrap()
-    });
-    chat.assert_chose_plan(successor);
+    chat.switch_changing_to("plan", &refusal);
+    assert_eq!(chat.modes_given(), ["acceptEdits", "plan"]);
+}
+
+/// It is given its model first, which can take as long.
+#[test]
+fn a_mode_chosen_while_a_picked_account_is_given_its_model_counts() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_chosen_while_a_picked_account_is_given_its_model_counts").is_some() {
+        return;
+    }
+    let (chat, refusal) = Limited::with_another_model("acceptEdits");
+    chat.switch_changing_to("plan", &refusal);
+    assert_eq!(chat.modes_given(), ["acceptEdits", "plan"]);
+}
+
+/// A process can leave the mode it opened in by itself, as where the account
+/// doesn't have that. One that allows more than the person chose is no choice.
+#[test]
+fn a_wider_mode_while_a_picked_account_is_given_its_model_does_not_count() {
+    if isolated("host::agent_execution::continuation::tests::a_wider_mode_while_a_picked_account_is_given_its_model_does_not_count").is_some() {
+        return;
+    }
+    let (chat, refusal) = Limited::with_another_model("plan");
+    chat.switch_changing_to("acceptEdits", &refusal);
+    assert_eq!(chat.modes_given(), ["plan", "acceptEdits", "plan"]);
 }
 
 impl Limited {
+    /// A chat at its limit that is in `mode` and has another model than its
+    /// next process starts with. That refuses it while the file returned exists.
+    fn with_another_model(mode: &str) -> (Self, PathBuf) {
+        let chat = Self::held("1", |_, root| {
+            // Each process says which model it starts with.
+            std::fs::write(root.join("runtime-settings"), "").unwrap();
+        });
+        let refusal = chat
+            .accounts
+            .other
+            .resolved_home()
+            .unwrap()
+            .join("refuse-setting");
+        std::fs::write(&refusal, "set_model").unwrap();
+        chat.choose_mode(chat.chat.id, mode);
+        chat.command(
+            chat.chat.id,
+            Command::SetModel {
+                model: "updated-model".into(),
+                reasoning: None,
+            },
+        );
+        let handle = chat.handle(chat.chat.id);
+        eventually("the model changing", || {
+            let shown = Kept::of(&handle.snapshot(None).unwrap());
+            shown.model.as_deref() == Some("updated-model")
+        });
+        chat.hold(true);
+        chat.run_out();
+        (chat, refusal)
+    }
+
+    /// The person picks the other account, where the next process refuses a
+    /// setting by `refusal`, and changes to `mode` while cagents waits for it to
+    /// take that. The conversation is in plan mode then.
+    fn switch_changing_to(&self, mode: &str, refusal: &Path) {
+        let successor = std::thread::scope(|scope| {
+            let held = HeldSettings::hold();
+            let switching = scope.spawn(|| self.switch().unwrap());
+            eventually("the next process refusing the setting", || {
+                self.root.join("setting-refused").exists()
+            });
+            std::fs::remove_file(refusal).unwrap();
+            changes_mode(&self.handle(self.arrived()), mode);
+            assert!(!switching.is_finished());
+            drop(held);
+            switching.join().unwrap()
+        });
+        self.assert_in_plan_mode(successor);
+    }
+
     /// The process the conversation went to, also before its move ended.
     fn arrived(&self) -> TerminalId {
         let mut running = self.running().into_iter().map(|(chat, _)| chat);
         running.find(|chat| *chat != self.chat.id).unwrap()
     }
 
-    /// The person chose plan mode in the process `chat`, which nothing undoes.
-    fn assert_chose_plan(&self, chat: TerminalId) {
+    /// The process `chat` has plan mode when a message goes there, and so does
+    /// the next one.
+    fn assert_in_plan_mode(&self, chat: TerminalId) {
         let handle = self.handle(chat);
         super::super::admit_chat_input(&self.host, chat, &handle)
             .map_err(String::from)
@@ -13097,7 +13195,6 @@ impl Limited {
         let modes = self.host.services().owed_modes();
         let conversation = place(&self.host, chat).unwrap().name;
         assert_eq!(modes.kept(&conversation).as_deref(), Some("plan"));
-        assert_eq!(self.modes_given(), ["acceptEdits", "plan"]);
     }
 }
 
