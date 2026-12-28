@@ -225,6 +225,24 @@ impl Cagents {
             kept.append(&mut attachments);
             attachments = kept;
         }
+        // What a chat that stopped left out of its draft was only told of there,
+        // so it waits for the chat to be reopened, which tells of it again.
+        let notice = match runtime {
+            Some(runtime) => runtime.restored_waiting.as_ref(),
+            None => self.chat_ui.restored_draft_queues.get(&card),
+        };
+        if confirmed.is_none()
+            && let Some(notice) = notice
+        {
+            for message in notice.left_out() {
+                if !queue.messages.iter().any(|held| held.id == message.id) {
+                    queue.messages.push(message.clone());
+                }
+                if let Some(receipt) = &mut queue.restored {
+                    receipt.ids.retain(|id| *id != message.id);
+                }
+            }
+        }
         KeptChatDraft {
             text,
             attachments,
@@ -2205,7 +2223,7 @@ pub(in crate::app) mod tests {
             runtime.restored_waiting,
             Some(RestoredWaiting {
                 count: 1,
-                cut: 0,
+                cut: Vec::new(),
                 others: Vec::new(),
                 whole: true,
                 delivery: RecoveredDelivery::Uncertain,
@@ -2231,6 +2249,78 @@ pub(in crate::app) mod tests {
         assert_eq!(app.durable.kept_chat_drafts[&card].waiting, draft.waiting);
         draft.waiting.push(queued("mine", "Then the tests"));
         assert_eq!(app.record_kept_draft(card, draft, None), KeptWork::Saved);
+    }
+
+    /// Deleting a channel stops its chat before the pane goes, which puts the
+    /// person's queued message in the draft that is kept. What another agent
+    /// sent stays out of it, and the reopened chat still tells of that.
+    #[test]
+    fn a_chat_reopened_after_its_channel_was_deleted_tells_of_anothers_message() {
+        use crate::app::channel_ui;
+        use crate::app::chat_ui::tests::{prompt_of_its_owner, publish};
+        for with_own in [false, true] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let project = tempfile::tempdir().unwrap();
+            let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+            let channel = crate::model::ChannelId::new();
+            Arc::make_mut(&mut app.durable)
+                .channels
+                .push(crate::model::ProjectChannel {
+                    id: channel,
+                    project_id: crate::model::ProjectId::new(),
+                    title: "Investigation".into(),
+                    title_source: Default::default(),
+                    ordinal: 0,
+                    shared: false,
+                    cards: vec![card],
+                    focused: Some(card),
+                    checkout: None,
+                });
+            let theirs = prompt_of_its_owner("theirs");
+            let mut messages = vec![theirs.clone()];
+            messages.extend(with_own.then(|| queued("mine", "Then the tests")));
+            let target = chat_runtime(&app, card).target;
+            let handle = chat_runtime(&app, card).handle().unwrap().clone();
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.busy = true;
+                snapshot.queued_messages = messages;
+            });
+
+            drop(app.delete_channel(channel));
+            let operation = app.channel_ui.close_operation(channel);
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.busy = false;
+                snapshot.exited = true;
+            });
+            app.chat_runtime_mut(target).unwrap().restore_exited_queue();
+            drop(app.handle_channel_ui(channel_ui::Action::SessionsClosed(
+                channel,
+                operation,
+                Ok(()),
+            )));
+            assert!(!app.card_state(card).unwrap().existence.is_open());
+
+            let reopened = reopen_with(&mut app, card, Vec::new());
+            let target = chat_runtime(&app, reopened).target;
+            let runtime = chat_runtime(&app, reopened);
+            let draft = if with_own { "Then the tests" } else { "" };
+            assert_eq!(runtime.composer.text().trim_end(), draft);
+            let notice = runtime.restored_waiting.as_ref();
+            assert_eq!(
+                notice.map(RestoredWaiting::caption).as_deref(),
+                Some(
+                    "A message marked as sent by another agent or cagents was still queued when this chat stopped. It isn’t in your draft."
+                ),
+                "with the person's own: {with_own}"
+            );
+            assert_eq!(notice.unwrap().others, [theirs]);
+
+            // Dismissed, it is told no more.
+            drop(app.handle_chat_ui(Action::DismissRestoredWaiting(target)));
+            close(&mut app, reopened);
+            let kept = app.durable.kept_chat_drafts.get(&reopened);
+            assert!(kept.is_none_or(|kept| kept.waiting.is_empty()));
+        }
     }
 
     /// Resuming a crashed Codex takes its queue out before the chat runs

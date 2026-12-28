@@ -27515,7 +27515,7 @@ fn a_queue_the_daemon_lost_comes_back_to_the_draft_unsent() {
         runtime.restored_waiting,
         Some(RestoredWaiting {
             count: 2,
-            cut: 0,
+            cut: Vec::new(),
             others: Vec::new(),
             whole: true,
             delivery: RecoveredDelivery::Uncertain,
@@ -27629,7 +27629,7 @@ fn a_left_out_message_can_be_copied_after_the_draft_is_sent() {
     settle(&mut app, card, Ok(()));
     let notice = chat_runtime(&app, card).restored_waiting.as_ref().unwrap();
     assert_eq!(notice.count, 0);
-    assert_eq!(notice.others, [sent.text.as_str()]);
+    assert_eq!(notice.others, [sent.clone()]);
     let copy = app.handle_chat_ui(Action::CopyLeftOutMessages(target));
     assert_eq!(answer_text_write(&mut app, copy, Ok(())), sent.text);
 }
@@ -27680,7 +27680,10 @@ fn the_persons_own_framed_message_and_files_come_back() {
     );
     assert_eq!(runtime.attachments, pasted.attachments);
     let notice = runtime.restored_waiting.as_ref().unwrap();
-    assert_eq!((notice.count, notice.cut, notice.others.len()), (2, 1, 0));
+    assert_eq!(
+        (notice.count, notice.cut.len(), notice.others.len()),
+        (2, 1, 0)
+    );
     assert!(notice.caption().ends_with(
         "A long message was still queued when this chat stopped. Only part of it was saved, so it isn’t in your draft."
     ));
@@ -27748,7 +27751,7 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
     assert_eq!(
         RestoredWaiting {
             count: 1,
-            cut: 0,
+            cut: Vec::new(),
             others: Vec::new(),
             whole: true,
             delivery: RecoveredDelivery::Undelivered,
@@ -27759,7 +27762,7 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
     assert_eq!(
         RestoredWaiting {
             count: 1,
-            cut: 0,
+            cut: Vec::new(),
             others: Vec::new(),
             whole: true,
             delivery: RecoveredDelivery::Uncertain,
@@ -27770,7 +27773,7 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
     assert_eq!(
         RestoredWaiting {
             count: 3,
-            cut: 0,
+            cut: Vec::new(),
             others: Vec::new(),
             whole: false,
             delivery: RecoveredDelivery::Uncertain,
@@ -27791,7 +27794,7 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
         runtime.restored_waiting,
         Some(RestoredWaiting {
             count: 1,
-            cut: 0,
+            cut: Vec::new(),
             others: Vec::new(),
             whole: false,
             delivery: RecoveredDelivery::Uncertain,
@@ -27826,7 +27829,7 @@ fn a_queue_the_new_provider_still_lists_stays_with_the_provider() {
             runtime.restored_waiting,
             Some(RestoredWaiting {
                 count: 1,
-                cut: 0,
+                cut: Vec::new(),
                 others: Vec::new(),
                 whole: false,
                 delivery: RecoveredDelivery::Uncertain,
