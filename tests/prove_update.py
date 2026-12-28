@@ -106,6 +106,49 @@ class Commands(unittest.TestCase):
         self.assertIn("the run is over", " ".join(detail for _, detail in failures))
         self.assertGreater(traffic.summary()["send"]["count"], 0)
 
+    def test_what_an_old_release_puts_off_is_tried_again_as_the_same_prompt_and_as_another_line(self):
+        run = object.__new__(proof.Proof)
+        run.held, run.chats, run.accepted_prompts = {"chat-1": "t"}, {}, {}
+        run.typist = {"id": "t", "answered": [], "unanswered": []}
+        tokens = iter(range(9))
+        run.next_token = lambda stem: f"{stem}-{next(tokens)}"
+        for again_for, tries in ((60.0, 2), (0.0, 1)):  # any later release may put none off
+            asked = {"send": [], "write": []}
+
+            def cli(command):
+                asked[command[1]].append(command)
+                if len(asked[command[1]]) == 1:
+                    return 1, None, "", '{"retryable":true}' if command[1] == "send" else "Connection reset by peer"
+                return 0, {"ok": True, "data": {"run": {"id": "r"}}}, "", ""
+
+            traffic = proof.Traffic(run, 1, again_for=again_for)
+            with patch.object(proof.Proof, "cli", lambda _, *command, **__: cli(command)), \
+                    patch.object(proof.time, "sleep"):
+                ended = [traffic.answered(action, 1, time.monotonic())[0] for action in (traffic.send, traffic.type)]
+            self.assertEqual(ended, [0, 0] if again_for else [1, 1])
+            self.assertEqual(traffic.put_off, 2 if again_for else 0)
+            self.assertEqual([len(commands) for commands in asked.values()], [tries, tries])
+        # Again, it is the same prompt and another line.
+        traffic = proof.Traffic(run, 2, again_for=60.0)
+        with patch.object(proof.Proof, "cli", lambda _, *command, **__: (asked[command[1]].append(command)
+                                                                         or (1, None, "", "no"))):
+            for commands in asked.values():
+                commands.clear()
+            for tries in (1, 2):
+                traffic.send(1, tries)
+                traffic.type(1, tries)
+        self.assertEqual(asked["send"][0], asked["send"][1])
+        self.assertNotEqual(asked["write"][0], asked["write"][1])
+
+    def test_only_what_says_try_again_is_and_not_for_ever(self):
+        traffic = proof.Traffic(None, 1, again_for=60.0)
+        with patch.object(proof.time, "sleep"):
+            said = iter([(1, "Connection refused"), (1, "no such chat"), (0, "")])
+            self.assertEqual(traffic.answered(lambda *_: next(said), 1, time.monotonic()), (1, "no such chat"))
+            late = time.monotonic() - 61.0
+            self.assertEqual(traffic.answered(lambda *_: (1, "Connection refused"), 1, late), (1, "Connection refused"))
+        self.assertEqual(traffic.put_off, 0)
+
     def test_a_full_chat_is_counted_and_nothing_tried_is_a_failure(self):
         failures, traffic = self.traffic(lambda command: (1, None, "", "chat-1 already has 8 prompts waiting")
                                          if command[1] == "send" else (0, {"ok": True}, "", ""))
@@ -196,6 +239,7 @@ class Ending(unittest.TestCase):
                        says=lambda at: ["Completed prompt t1 in 2 steps."], no_picture=False, chat_after=1.0):
         """What is found wrong with a window that follows and changes at these seconds after the switch."""
         run, failures, at = object.__new__(proof.InstalledProof), [], [0.0]
+        run.binaries = Path("/nowhere")  # it brings no editor
 
         def rehearse(*arguments):
             if arguments[0] == "shot" and no_picture:
@@ -218,6 +262,7 @@ class Ending(unittest.TestCase):
         run.rehearse, run.window_versions = rehearse, window_versions
         run.record_failure = lambda kind, area, detail, kill_index=None: failures.append((kind, kill_index))
         with patch.object(proof.Proof, "verify_post_restart"), patch.object(proof.Proof, "settle_and_verify_end"), \
+                patch.object(proof.InstalledProof, "verify_editor"), \
                 patch.object(proof.time, "sleep", lambda seconds: at.__setitem__(0, at[0] + seconds)), \
                 patch.object(proof.time, "monotonic", lambda: at[0]):
             run.verify_post_restart(1, 10, 20)
@@ -985,6 +1030,126 @@ class Installed(unittest.TestCase):
         self.assertIsInstance(windows.error, OSError)
 
 
+class Drafts(unittest.TestCase):
+    def test_the_composer_is_the_lowest_text_that_asks_for_a_message_beside_the_sidebar(self):
+        runs = [{"ref": "a", "text": "Message everyone", "x": 40, "y": 900},
+                {"ref": "b", "text": "a message in the chat", "x": 500, "y": 200},
+                {"ref": "c", "text": "Steer this turn", "x": 500, "y": 800}]
+        self.assertEqual(proof.composer_ref(runs), "c")
+        with self.assertRaises(RuntimeError):
+            proof.composer_ref(runs[:1])
+
+    def test_a_draft_is_read_across_lines_and_without_its_first_word(self):
+        self.assertTrue(proof.shows_draft(["x", "|arbour lanterns", "before midnight"]))
+        self.assertFalse(proof.shows_draft(["Harbour lanterns before"]))
+        self.assertFalse(proof.shows_draft([]))
+
+    def test_a_draft_is_found_in_whichever_table_and_window_store_holds_it(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            data = Path(folder)
+            (data / "windows/second").mkdir(parents=True)
+            stores = {"sessions.sqlite3": "nothing", "carried.sqlite3": json.dumps({"text": proof.DRAFT}),
+                      "windows/second/sessions.sqlite3": f"[{proof.DRAFT}]".encode()}
+            for name, value in stores.items():
+                with sqlite3.connect(data / name) as store:
+                    store.execute('CREATE TABLE "odd ""name" (value)')
+                    store.execute('INSERT INTO "odd ""name" VALUES (?)', (value,))
+                store.close()
+            self.assertEqual(sorted(proof.stores_with(data, proof.DRAFT)),
+                             ["carried.sqlite3", "windows/second/sessions.sqlite3"])
+            self.assertEqual(proof.stores_with(data / "nowhere", proof.DRAFT), [])
+
+    def test_a_draft_the_update_sent_is_no_kept_one(self):
+        run, failures = object.__new__(proof.InstalledProof), []
+        run.chats, run.others, run.draft_left = {"chat-1": {}}, SimpleNamespace(chats={"codex-1": "codex"}), True
+        run.record_failure = lambda kind, area, detail, **_: failures.append((kind, detail))
+        run.conversation = lambda name: [said("user", "Work"), said("assistant", f"No {proof.DRAFT} here")]
+        run.verify_draft_unsent()
+        self.assertEqual(failures, [])
+        run.conversation = lambda name: [said("user", proof.DRAFT)] if name == "codex-1" else []
+        run.verify_draft_unsent()
+        self.assertEqual(failures, [("draft_sent", "codex-1 got the draft as a prompt")])
+
+
+class Editor(unittest.TestCase):
+    def test_a_release_without_its_editor_fails(self):
+        run, failures = object.__new__(proof.InstalledProof), []
+        run.versions, run.version = {"0.2.23": Path("/nowhere")}, "0.2.23"
+        run.record_failure = lambda kind, area, detail, **_: failures.append(kind)
+        with patch.object(proof.InstalledProof, "binaries", Path("/nowhere"), create=True):
+            run.verify_editor()
+        self.assertEqual(failures, ["editor_missing"])
+
+
+class Asks(unittest.TestCase):
+    def test_only_a_release_up_to_0_2_19_may_hang_up_on_the_question(self):
+        run = object.__new__(proof.InstalledProof)
+        run.socket_path = "/nowhere"
+        with patch.object(proof, "ask", side_effect=ConnectionError("closed")):
+            run.version = "0.2.19"
+            self.assertEqual(run.asks(), ())
+            for run.version in ("0.2.20", "0.3.0"):
+                with self.assertRaises(ConnectionError):
+                    run.asks()
+
+
+class Restart(unittest.TestCase):
+    def test_what_is_gone_or_differs_is_named_and_what_is_new_is_not(self):
+        before = {"bot": {"1": ("review", True, 3)}, "agent": {"a": "chat-1", "b": "chat-2"}}
+        self.assertEqual(proof.lost_in(before, {**before, "channel": {"c": "new"}}), [])
+        lost = proof.lost_in(before, {"bot": {"1": ("review", False, 4)}, "agent": {"a": "chat-1"}})
+        self.assertEqual(len(lost), 2)
+        self.assertIn("bot 1: was", lost[0])
+        self.assertEqual(lost[1], "agent b: gone")
+
+    def restarted(self, *, bots=None, codex=None, no_terminal=None):
+        """What a restart is found to have lost that leaves these bots and this Codex conversation."""
+        run, failures, stopped, typed = object.__new__(proof.InstalledProof), [], [], []
+
+        def cli(*command, **_):
+            if command[:2] == ("terminal", no_terminal):
+                raise RuntimeError("no terminal")
+            typed.extend(command[3:] if command[:2] == ("terminal", "write") else ())
+            bot = [{"id": "b", "name": "review", "enabled": True, "revision": 1}]
+            return 0, {"data": {"agents": [], "channels": [], "automations": bots if stopped and bots is not None else bot,
+                                "terminal": {"session": {"id": "t"}}}}, "", ""
+        whole = [said("user", "Work"), said("assistant", "Done")]
+        run.root, run.runtime_subdir, run.daemon_bin, run.project = "/nowhere", "run", Path("/nowhere"), Path("/nowhere")
+        run.has_desktop, run.version = False, "0.2.23"
+        run.chats, run.others = {"chat-1": {"id": "1"}}, SimpleNamespace(chats={"codex-1": "codex"})
+        run.cli, run.serves_again = cli, lambda: True
+        run.conversation = lambda name: codex if stopped and codex is not None and name == "codex-1" else whole
+        run.rehearse = lambda *command: stopped.append(command)
+        run.record_failure = lambda kind, area, detail, **_: failures.append((kind, detail))
+        with patch.object(proof.torture, "verify_owned_daemon", return_value=(1, 0)), \
+                patch.object(proof.torture, "close_process_pin"), \
+                patch.object(proof.select, "select", return_value=([0], [], [])), \
+                patch.object(proof, "comes_true", lambda condition, seconds: condition()):
+            run.restart_after_update()
+        self.assertEqual(stopped, [("stop-daemon",)])
+        self.assertIsNotNone(run.restarted_ms)
+        self.assertEqual(typed, [] if no_terminal in ("spawn", "write") else ["a line\n"])
+        return failures
+
+    def test_bots_and_the_chats_of_every_provider_have_to_outlive_it(self):
+        self.assertEqual(self.restarted(), [])
+        self.assertEqual(self.restarted(bots=[]), [("lost_by_restart", "bot b: gone")])
+        [(kind, detail)] = self.restarted(codex=[])
+        self.assertEqual(kind, "lost_by_restart")
+        self.assertIn("conversation codex-1", detail)
+
+    def test_a_new_terminal_has_to_work_after_it(self):
+        for command in ("spawn", "write", "wait"):
+            with self.subTest(fails=command):
+                self.assertEqual([kind for kind, _ in self.restarted(no_terminal=command)], ["no_new_terminal"])
+
+    def test_it_needs_an_installed_release(self):
+        with patch.object(proof.torture, "check_caller_authority"), patch("sys.stderr"), \
+                self.assertRaises(SystemExit) as refused:
+            proof.main(["--version", "a=/nowhere", "--route", "a,a", "--restart"])
+        self.assertEqual(refused.exception.code, 2)
+
+
 class Trial(unittest.TestCase):
     def test_the_end_waits_until_the_last_version_can_no_longer_be_given_up(self):
         run = object.__new__(proof.Proof)
@@ -1166,6 +1331,9 @@ class FreshEyesTrials(unittest.TestCase):
         run.options = SimpleNamespace(back_in_trial=True, broken_current=False, chats=60, profile="full")
         run.route = ["0.2.20", "0.2.21", "0.2.20", "0.2.21"]
         run.next_ready_ms = {"0.2.21": 15000}
+        run.asks = lambda: ()
+        self.assertEqual(run.leg_hold_extra(1), proof.OLD_UPDATE_SECONDS)
+        run.asks = lambda: ("hello", "prepare")
         self.assertEqual(run.leg_hold_extra(1), 0)
         self.assertEqual(run.leg_hold_extra(3), 62)
         run.options.chats = 4

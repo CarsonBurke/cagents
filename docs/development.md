@@ -4884,6 +4884,9 @@ scripts/prove-update --version old=DIR --version new=DIR --route old,new,old --w
 
 # A release that updates itself from a feed (see scripts/release feed), and goes back:
 scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
+
+# The same, with a restart of everything in the end, as a release is rehearsed:
+scripts/prove-update --install RELEASE_DIR --feed FEED --windows --restart --providers codex
 ```
 
 - `--way kill` (the default) kills the old service and starts the new version, and
@@ -4913,6 +4916,10 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
 - `--steps` keeps how the old service let go and what each part of the new one's start
   took, by their own account. With `--install`, for releases from 0.2.20 on, it starts
   the installed service again, as only one that is started here writes `service.log`.
+- `--restart` closes the window in the end, stops the service and starts both again, as
+  after a reboot. The bots and channels from before must all be there and every chat's
+  conversation whole. Terminals end with a service that is stopped, so a new one must
+  open and take a line. Those of before have to outlive the update itself.
 - `--computers 3` links three private users, over an `ssh` of its own, and presses
   Update on the first.
 
@@ -4922,10 +4929,13 @@ says otherwise, when another version serves than was asked for, or when no chat 
 work, and names each. With `--windows` it also fails when the window stays on the old
 version or shows something else once it has followed, when it gave up on the chat it
 shows, which was started from the command line, and when that chat isn't connected and
-in view at the end. Where commands go on
+in view at the end. The window's chat holds a draft, which must be in view after every
+switch and restart and never be sent, and the last version must bring an editor that opens.
+Where commands go on
 during the switch, none may fail, and none may wait: 300 ms without a service that
 serves is the most, 2 s after a strike, and a command may take that much longer than
-twice what it took before. Updates from 0.2.19 are timed without a limit.
+twice what it took before. Updates from 0.2.19 are timed without a limit, and a command that
+was told to try again shortly, or whose service had just gone, is sent again.
 `--report FILE` keeps every number, `--keep` the private user's files, with what the
 service said in `service.log` (`--way update` or `--steps`, up to a strike after
 which a client started it).

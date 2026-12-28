@@ -205,6 +205,8 @@ def conversation_issues(entries, prompts):
 INSTALLER_SECONDS = 2.0
 # How long a service may take to have the next version ready. It tries that out first, in three rounds of 180 s at most.
 OFFER_SECONDS = 600.0
+# How long one by the updater of a release up to 0.2.19 takes before the service changes: 23 s on fw16, with room.
+OLD_UPDATE_SECONDS = 40
 # How long an update somebody pressed for may take once no installer is in its way any more.
 AFTER_INSTALLER_MS = 5000
 
@@ -567,17 +569,25 @@ def refusals(done):
     return failed
 
 
+# What a service up to 0.2.19 answers while its update replaces it, and what a command hears as it goes.
+TRY_AGAIN = re.compile(r'"retryable": ?true|try again shortly|Connection reset by peer|Connection refused|Broken pipe')
+
+
 class Traffic:
     """What a person and their scripts go on doing during a switch: typing, sending and looking.
 
-    Each goes through the command line, one after another, and none may fail."""
+    Each goes through the command line, one after another, and none may fail. A release up to 0.2.19 has
+    commands wait for its update by saying so: with `again_for` seconds, each is tried again as it says, the
+    same one, and only fails when it isn't answered within them."""
 
     KINDS = ("type", "send", "look")
 
-    def __init__(self, proof, kill_index):
-        self.proof, self.kill_index = proof, kill_index
+    def __init__(self, proof, kill_index, again_for=0.0):
+        self.proof, self.kill_index, self.again_for = proof, kill_index, again_for
+        self.put_off = 0  # commands that were answered only when tried again
         self.stopped = threading.Event()
         self.done = []  # (what, started at, ended at, exit status, what it said)
+        self.tokens = {}  # number -> the prompt's token
         self.full = 0  # prompts that a chat with enough to do refused, as it does without an update
         self.threads = [threading.Thread(target=self.repeat, args=(what, getattr(self, what), pause), daemon=True)
                         for what, pause in zip(self.KINDS, (0.1, 0.5, 0.05))]
@@ -588,19 +598,33 @@ class Traffic:
             number += 1
             started = time.monotonic()
             try:
-                rc, said = action(number)
+                rc, said = self.answered(action, number, started)
             except Exception as error:  # what nobody hears of would count as gone well
                 rc, said = None, repr(error)
             self.done.append((what, started, time.monotonic(), rc, said))
             self.stopped.wait(pause)
 
-    def type(self, number):
-        return self.proof.type_line(f"typed-{self.kill_index}-{number}")
+    def answered(self, action, number, started):
+        rc, said = action(number)
+        tries = 1
+        while rc != 0 and TRY_AGAIN.search(said) and time.monotonic() < started + self.again_for:
+            time.sleep(0.5)
+            tries += 1
+            rc, said = action(number, tries)
+        self.put_off += rc == 0 and tries > 1
+        return rc, said
 
-    def send(self, number):
+    def type(self, number, tries=1):
+        # Whether an unanswered line arrived is unknown, so the next try types another.
+        return self.proof.type_line(f"typed-{self.kill_index}-{number}" + (f"-{tries}" if tries > 1 else ""))
+
+    def send(self, number, _tries=1):
         names = sorted(self.proof.held) or sorted(self.proof.chats)
         name = names[number % len(names)]
-        token = self.proof.next_token(f"during-{name}")
+        # Tried again, it is the same prompt under the same key, which may arrive once.
+        if number not in self.tokens:
+            self.tokens[number] = self.proof.next_token(f"during-{name}")
+        token = self.tokens[number]
         prompt = f"Sent during switch {self.kill_index} [torture-prompt: {token} steps=1 sleep=0.1]"
         rc, out, said = self.proof.tried("agent", "send", name, "--idempotency-key", f"ik-{token}", prompt)
         if rc == 0 and out and out.get("ok"):
@@ -611,7 +635,7 @@ class Traffic:
             rc = 0  # as it says
         return rc, said
 
-    def look(self, _):
+    def look(self, _number, _tries=1):
         rc, _, said = self.proof.tried("agent", "list")
         return rc, said
 
@@ -665,7 +689,7 @@ class Traffic:
         for what, started, ended, *_ in self.done:
             count, longest = kinds.get(what, (0, 0.0))
             kinds[what] = (count + 1, max(longest, ended - started))
-        return {"refused_as_full": self.full, **{what: {"count": count, "longest_ms": round(longest * 1000.0)}
+        return {"refused_as_full": self.full, "put_off": self.put_off, **{what: {"count": count, "longest_ms": round(longest * 1000.0)}
                                                  for what, (count, longest) in sorted(kinds.items())}}
 
 
@@ -782,6 +806,50 @@ def chat_trouble(seen, over):
     if says := re.search(r"Could not reconnect.*|\bDisconnected\b" + (r"|\bReconnecting\b|\bReopen chat\b" if over else ""), seen):
         return f"says {says[0]!r}"
     return "shows nothing of it" if over and not re.search(r"Completed prompt|step-\d", seen) else None
+
+
+# Plain words, which a picture reads the same in every window.
+DRAFT = "Harbour lanterns before midnight"
+# What an empty composer says, idle and while a turn runs.
+COMPOSER = re.compile(r"\b(?:message|steer this turn)\b", re.IGNORECASE)
+SIDEBAR_WIDTH = 260
+
+
+def composer_ref(runs):
+    """The empty composer among the texts of a window: the lowest, as a conversation above may use the same words."""
+    found = [run for run in runs if run.get("x", 0) > SIDEBAR_WIDTH and COMPOSER.search(run["text"])]
+    if not found:
+        raise RuntimeError(f"the window shows no empty composer: {[run['text'] for run in runs]}")
+    return max(found, key=lambda run: run.get("y", 0))["ref"]
+
+
+def shows_draft(texts):
+    """Whether the draft is in these texts. The text cursor can garble the word beside it, so the first may differ."""
+    return DRAFT.split(" ", 1)[1].lower() in " ".join(" ".join(texts).split()).lower()
+
+
+def stores_with(data, text):
+    """The window stores below `data` that hold `text`, whichever of their tables a version keeps drafts in."""
+    holding = []
+    stores = [path for name in ("sessions.sqlite3", "carried.sqlite3")
+              for path in (Path(data) / name, *Path(data).glob(f"windows/*/{name}")) if path.is_file()]
+    for path in stores:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=5.0)) as store:
+            store.text_factory = lambda raw: raw.decode("utf-8", "replace")
+            for (table,) in store.execute("SELECT name FROM sqlite_schema WHERE type = 'table'").fetchall():
+                quoted = table.replace('"', '""')
+                if any(text in (value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value))
+                       for row in store.execute(f'SELECT * FROM "{quoted}"') for value in row):
+                    holding.append(str(path.relative_to(data)))
+                    break
+    return holding
+
+
+def lost_in(before, after):
+    """What `after` lacks or has otherwise than `before`, one sentence for each."""
+    return [f"{kind} {name}: " + ("gone" if name not in after.get(kind, {}) else
+                                 f"was {str(was)[:300]}, is {str(after[kind][name])[:300]}")
+            for kind, rows in before.items() for name, was in rows.items() if after.get(kind, {}).get(name) != was]
 
 
 # What a window shows if a double press or concurrent switch produces a false failure notice.
@@ -1697,6 +1765,8 @@ class InstalledProof(Proof):
     root_is_prepared = True
     asks_itself = False  # its own command does
     at_desktop = threading.Lock()  # one look or picture at a time
+    draft_left = False  # whether the chat's composer holds DRAFT
+    restarted_ms = None  # how long the restart after the update took, with its checks
 
     def __init__(self, options):
         old, new = installed_versions(options.install, options.feed)
@@ -1825,7 +1895,8 @@ class InstalledProof(Proof):
 
     def leg_hold_extra(self, kill_index):
         if not self.is_reprepare_leg(kill_index):
-            return 0
+            # Such a source fetches and checks the next version only after the press.
+            return 0 if "prepare" in self.asks() else OLD_UPDATE_SECONDS
         target = self.route[kill_index]
         # Re-preparing a previously refused version at owner's size runs the full try-out on copies again.
         chats = getattr(self.options, "chats", None)
@@ -1849,6 +1920,36 @@ class InstalledProof(Proof):
         if self.windows:
             # The window has only heard of the agents so far. Now it shows one, as whoever started it would.
             self.open_chat()
+            self.leave_draft()
+
+    def leave_draft(self):
+        """Type into the chat's composer and send nothing."""
+        with self.at_desktop:
+            runs = json.loads(self.rehearse("drive", "--json", "observe"))["runs"]
+            self.rehearse("drive", "click", "--stale-ok", composer_ref(runs))
+            self.rehearse("drive", "type", DRAFT)
+        if not comes_true(lambda: shows_draft(self.seen().values()), 20.0):
+            raise RuntimeError("the draft typed into the chat isn't shown")
+        self.draft_left = True
+
+    def verify_draft(self, kill_index=None):
+        """It is still in view. Once sent it would be too, which `verify_draft_unsent` tells apart."""
+        if not self.draft_left:
+            return
+        try:
+            if not comes_true(lambda: shows_draft(self.seen().values()), 20.0):
+                self.picture("draft-lost", kill_index)
+                self.record_failure("draft_lost", "windows", f"the window no longer shows {DRAFT!r}",
+                                    kill_index=kill_index)
+        except (RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            self.record_failure("window_unread", "harness", str(error), kill_index=kill_index)
+
+    def verify_draft_unsent(self):
+        """Nobody sent the draft, so no chat has it as a prompt. Asked once no turn runs that it could wait for."""
+        for name in (*self.chats, *self.others.chats) if self.draft_left else ():
+            if any(entry.get("kind") == "user" and shows_draft([entry.get("text") or ""])
+                   for entry in self.conversation(name)):
+                self.record_failure("draft_sent", "chats", f"{name} got the draft as a prompt")
 
     def open_chat(self):
         """Have the window show a chat. Its list may change between the look and the click, so this tries again twice."""
@@ -2058,6 +2159,7 @@ class InstalledProof(Proof):
                                     kill_index=kill_index)
             self.wait_for_chat(kill_index)
             self.verify_chat_in_window(kill_index)
+            self.verify_draft(kill_index)
             if getattr(self, "second_window_opened", False):
                 self.check_windows_for_update_errors(kill_index, shown=shown)
             leg["looked_at_windows_ms"] = (time.monotonic() - began) * 1000.0
@@ -2155,6 +2257,127 @@ class InstalledProof(Proof):
 
     def settle_and_verify_end(self):
         super().settle_and_verify_end()
+        self.verify_windows_end()
+        self.verify_draft_unsent()
+        if self.has_desktop:
+            self.verify_editor()
+        if getattr(getattr(self, "options", None), "restart", False):
+            self.restart_after_update()
+
+    def kept(self):
+        """What a restart has to leave as it is, by kind and name. Terminals end with a service that is stopped."""
+        def rows(kind, *command):
+            _, out, _, _ = self.cli(*command, timeout=30.0)
+            return out["data"][kind]
+        return {
+            "agent": {row["id"]: row.get("name") for row in rows("agents", "agent", "list")},
+            "channel": {row["id"]: row.get("title") for row in rows("channels", "channel", "list")},
+            "bot": {row["id"]: (row["name"], row["enabled"], row["revision"])
+                    for row in rows("automations", "automation", "list")},
+            "conversation": {name: [(entry.get("kind"), entry.get("text") or entry.get("output"))
+                                    for entry in self.conversation(name)]
+                             for name in (*self.chats, *self.others.chats)},
+        }
+
+    def restart_after_update(self):
+        """Close the window and stop the service, as before a reboot, and start again on what the update left."""
+        began = time.monotonic()
+        before = self.kept()
+        old_pid, pin = torture.verify_owned_daemon(self.root, self.runtime_subdir, self.daemon_bin)
+        try:
+            if self.has_desktop:
+                titles = self.windows.now()
+                for window_id, _ in self.windows.list_windows():
+                    self.rehearse("wm", "action", "close-window", "--id", window_id)
+                self.windows.wait_for(lambda titles: not titles, "end of the windows")
+                if self.draft_left and not stores_with(self.data_home / "cagents", DRAFT):
+                    self.record_failure("draft_not_saved", "windows", "no window store holds the draft once closed")
+            self.rehearse("stop-daemon")
+            if not select.select([pin], [], [], 30.0)[0]:
+                raise RuntimeError(f"the service {old_pid} didn't end within 30 s of being stopped")
+        finally:
+            torture.close_process_pin(pin)
+        if self.has_desktop:
+            self.rehearse("launch", "main")
+            self.windows.wait_for(bool, "window after the restart")
+        else:
+            self.cli("daemon", "start", timeout=START_SECONDS)
+        if not comes_true(self.serves_again, START_SECONDS):
+            self.record_failure("not_serving_after_restart", "startup", f"{self.version} doesn't serve")
+            return
+        for lost in lost_in(before, self.kept()):
+            self.record_failure("lost_by_restart", "workspace", lost)
+        self.verify_new_terminal()
+        if self.has_desktop:
+            if not comes_true(lambda: self.window_versions() == [self.version], 30.0):
+                self.record_failure("window_stayed", "windows", f"after the restart it runs {self.window_versions()}")
+            if not comes_true(lambda: any(same_title(old, new) for old in titles if old != "cagents"
+                                          for new in self.windows.now()), 30.0):
+                self.record_failure("window_differs", "windows",
+                                    f"showed {titles!r}, after the restart {self.windows.now()}")
+            self.verify_chat_in_window()
+            self.verify_draft()
+            self.verify_draft_unsent()
+            if error := window_update_error(self.seen()):
+                self.record_failure("false_update_error", "windows", f"after the restart it shows {error!r}")
+            self.picture("after-restart", None)
+        self.restarted_ms = round((time.monotonic() - began) * 1000.0)
+
+    def verify_new_terminal(self):
+        """One opens, takes a line and shows what its program says to it."""
+        program = 'IFS= read -r line; echo "got $line"; exec sleep 600'
+        try:
+            _, out, _, _ = self.cli("terminal", "spawn", "--cwd", str(self.project), "--", "/bin/sh", "-c", program)
+            terminal = out["data"]["terminal"]["session"]["id"]
+            self.cli("terminal", "write", terminal, "a line\n")
+            self.cli("terminal", "wait", terminal, "--text", "got a line", timeout=30.0)
+            self.cli("terminal", "close", terminal)
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            self.record_failure("no_new_terminal", "terminals", f"after the restart: {error}")
+
+    def verify_editor(self):
+        """The editor a release brings opens by its command, is that release's, and leaves the service alone."""
+        if not (self.binaries / "ceditor").is_file():
+            self.record_failure("editor_missing", "editor", f"{self.version} came without one")
+            return
+        try:
+            for name in ("cagents", "ceditor"):
+                program = self.command.with_name(name)
+                said = subprocess.run([program, "--version"], env=self.env(), stdin=subprocess.DEVNULL,
+                                      capture_output=True, text=True, timeout=20.0).stdout.split()
+                if said != [name, self.version]:
+                    self.record_failure("editor_version", "editor", f"{program.name} says {said}, not {self.version}")
+            before, pin = torture.verify_owned_daemon(self.root, self.runtime_subdir, self.daemon_bin)
+            torture.close_process_pin(pin)
+            windows = {window_id for window_id, _ in self.windows.list_windows()}
+            self.rehearse("ceditor", "start-installed", timeout=90.0)
+            self.picture("editor", None)
+            runs = {process["exe"] for process in torture.discover_root_processes(self.root)
+                    if process["exe"] and Path(process["exe"]).name == "ceditor"}
+            if {Path(path).resolve() for path in runs} != {(self.binaries / "ceditor").resolve()}:
+                self.record_failure("editor_version", "editor", f"its window runs {sorted(runs)}")
+            after, pin = torture.verify_owned_daemon(self.root, self.runtime_subdir, self.daemon_bin)
+            torture.close_process_pin(pin)
+            if after != before:
+                self.record_failure("editor_replaced_service", "editor", f"the service was {before} and is {after}")
+            for window_id, _ in self.windows.list_windows():
+                if window_id not in windows:
+                    self.rehearse("wm", "action", "close-window", "--id", window_id)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            self.record_failure("editor_not_opened", "editor", str(error))
+
+    def serves_again(self):
+        try:
+            _, pin = torture.verify_owned_daemon(self.root, self.runtime_subdir, self.daemon_bin)
+        except (OSError, RuntimeError, ValueError):
+            return False
+        torture.close_process_pin(pin)
+        return True
+
+    def report(self):
+        return {**super().report(), "restarted_ms": self.restarted_ms, "draft_left": self.draft_left}
+
+    def verify_windows_end(self):
         if not self.has_desktop:
             return
         self.verify_chat_in_window()
@@ -2338,6 +2561,8 @@ class InstalledProof(Proof):
         try:
             return (ask(self.socket_path, {"ask": "hello"}).get("hello") or {}).get("asks", ())
         except (ConnectionError, ValueError):
+            if tuple(map(int, re.findall(r"\d+", self.version)[:3])) > (0, 2, 19):
+                raise  # it would be updated as an old one, with more patience than its people have
             return ()
 
     def wait_until_ready(self, target):
@@ -2544,7 +2769,7 @@ class InstalledProof(Proof):
                                   daemon=True)
         waiter.start()
         try:
-            with Traffic(self, kill_index) as traffic:
+            with Traffic(self, kill_index, again_for=60.0) as traffic:
                 pressed = time.monotonic()
                 leg["said"] = self.rehearse("update", assets, target, assets / platform_installer(), "--in-app",
                                             timeout=600.0).splitlines()[-12:]
@@ -2708,6 +2933,9 @@ def build_parser():
     parser.add_argument("--then-feed", action="append", default=[], metavar="DIR",
                         help="after updating from --feed, switch the feed here and update again (repeat; --install)")
     parser.add_argument("--back", action="store_true", help="then go back to it (--install)")
+    parser.add_argument("--restart", action="store_true",
+                        help="in the end close the window, stop the service and start both again, as after a reboot "
+                             "(--install)")
     parser.add_argument("--back-in-trial", action="store_true",
                         help="go back within the 60 s trial minute, verify current/previous/state.failed, then update "
                              "explicitly to the version again (--install)")
@@ -2795,8 +3023,9 @@ def main(argv=None):
     if options.install and options.root:
         parser.error("--install makes a root of its own")
     if not options.install and (options.windows or options.back or options.back_in_trial or options.broken_current
-                                or options.double_press or options.computers or options.then_feed):
-        parser.error("--windows, --back, --back-in-trial, --broken-current, --double-press, --then-feed and "
+                                or options.double_press or options.computers or options.then_feed
+                                or options.restart):
+        parser.error("--windows, --restart, --back, --back-in-trial, --broken-current, --double-press, --then-feed and "
                      "--computers need --install")
     if sum(bool(flag) for flag in (options.back, options.back_in_trial, options.broken_current)) > 1:
         parser.error("--back, --back-in-trial and --broken-current cannot be combined")
