@@ -1011,6 +1011,19 @@ fn notable_ignored(inspection: &crate::worktree_content::Inspection) -> Option<S
         .then(|| format!("Ignored files will be lost: {}.", named(&notable, unlisted)))
 }
 
+/// Said once in a question where [`takes_disposable`] is so of any worktree.
+pub(super) const TAKES_DISPOSABLE: &str = "Ignored build and dependency folders are deleted too.";
+
+/// Whether ignored folders go that tools fill again, going by their names, so
+/// that [`notable_ignored`] says nothing of them.
+pub(super) fn takes_disposable(review: &Review) -> bool {
+    let disposable = crate::repository::default_disposable_ignored_directories();
+    review.inspection().is_some_and(|inspection| {
+        (inspection.ignored.iter())
+            .any(|entry| crate::repository::is_disposable(&disposable, entry))
+    })
+}
+
 /// The names of all ignored files, those a person may have made first, since
 /// tools make the others again.
 fn left_out(inspection: &crate::worktree_content::Inspection) -> Option<String> {

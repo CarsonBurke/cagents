@@ -46,6 +46,15 @@ pub(super) struct AwaitedClose {
     /// Something else held it, such as a comment being posted, whose end the
     /// person reads before the window goes.
     pub(super) other: bool,
+    /// The deletions that had failed before, which it never waited for.
+    pub(super) failed_deletions: FailedDeletions,
+}
+
+/// The worktrees and channels whose last deletion failed.
+#[derive(Default)]
+pub(super) struct FailedDeletions {
+    pub(super) worktrees: HashSet<crate::model::WorktreeId>,
+    pub(super) channels: HashSet<crate::model::ChannelId>,
 }
 
 /// Asks what to do with `window`, which couldn't be saved for `error`. That
@@ -747,7 +756,7 @@ impl Cagents {
         }
     }
 
-    fn transient_work_close_dialog_view(&self) -> Option<Element<'_, Message>> {
+    pub(super) fn transient_work_close_dialog_view(&self) -> Option<Element<'_, Message>> {
         let window = self.dialogs.transient_work_close?;
         if self.dialogs.update_losing_changes.is_some() {
             return Some(self.update_losing_changes_dialog());
@@ -841,11 +850,26 @@ impl Cagents {
                     ))
                     .into(),
             );
-            ("Close before your changes are saved?", Cow::Owned(lost))
+            let title = if self.loses_only_deletions(LeavingBy::Close) {
+                "Close before everything is deleted?"
+            } else {
+                "Close before your changes are saved?"
+            };
+            (title, Cow::Owned(lost))
         } else {
+            controls.push(
+                crate::ui_controls::button::primary("Close window")
+                    .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
+                    .on_press(Message::WindowCloseRequested(window))
+                    .into(),
+            );
             (
-                "Keep unsaved work before closing",
-                Cow::Borrowed("The pending work is complete. Cancel this dialog and close again."),
+                "The window can close now",
+                Cow::Borrowed(if self.deletion_failed_since_close_was_asked() {
+                    "Some deletions failed. Cancel to see why."
+                } else {
+                    "What it waited for has ended."
+                }),
             )
         };
         let mut body: Vec<Element<'_, Message>> =

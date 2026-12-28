@@ -206,6 +206,9 @@ struct Deletion {
     cause: Cause,
     /// Why the last attempt failed; `None` while one is running.
     failure: Option<Failure>,
+    /// The [ways](LeavingBy::mark) of leaving the person chose although this
+    /// may not happen then.
+    given_up: u8,
 }
 
 #[derive(Debug)]
@@ -382,6 +385,7 @@ impl State {
                 started_at: Instant::now(),
                 consent: Consent::Device(None),
                 cause: Cause::Chosen,
+                given_up: 0,
                 failure: None,
             },
         );
@@ -428,6 +432,7 @@ impl State {
                 started_at: Instant::now(),
                 consent: Consent::Device(None),
                 cause: Cause::Chosen,
+                given_up: 0,
                 failure: Some(Failure::retry("failed")),
             },
         );
@@ -481,6 +486,34 @@ impl State {
     /// Whether any worktree deletion is under way.
     pub(super) fn deletion_running(&self) -> bool {
         self.running().next().is_some()
+    }
+
+    /// Whether `leaving` may keep a worktree from being deleted that the
+    /// person hasn't given up, one that is held until the workspace is back
+    /// included.
+    pub(super) fn deletion_lost_by(&self, leaving: LeavingBy) -> bool {
+        self.deletions
+            .values()
+            .any(|deletion| deletion.failure.is_none() && deletion.given_up & leaving.mark() == 0)
+    }
+
+    /// The worktrees whose last deletion failed.
+    pub(super) fn failed_deletions(&self) -> impl Iterator<Item = WorktreeId> + '_ {
+        (self.deletions.iter())
+            .filter(|(_, deletion)| deletion.failure.is_some())
+            .map(|(id, _)| *id)
+    }
+
+    pub(super) fn give_up_deletions(&mut self, leaving: LeavingBy) {
+        for deletion in self.deletions.values_mut() {
+            deletion.given_up |= leaving.mark();
+        }
+    }
+
+    pub(super) fn keep_deletions(&mut self, leaving: LeavingBy) {
+        for deletion in self.deletions.values_mut() {
+            deletion.given_up &= !leaving.mark();
+        }
     }
 }
 
@@ -540,6 +573,8 @@ struct Costs {
     closed: Option<String>,
     /// Whether terminals are among what closes.
     terminals: bool,
+    /// Whether folders go that are taken for ones tools fill again.
+    disposable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2882,6 +2917,7 @@ impl Cagents {
                 started_at: Instant::now(),
                 consent,
                 cause,
+                given_up: 0,
                 failure: None,
             },
         );
@@ -3633,6 +3669,7 @@ impl Cagents {
             lost,
             closed: sessions.closed,
             terminals: sessions.terminals,
+            disposable: (reviews.iter()).any(|review| worktree_deletion::takes_disposable(review)),
         })
     }
 
@@ -3685,6 +3722,10 @@ impl Cagents {
             .chain(costs.lost)
             .map(super::notice_warning)
             .chain(reviewed.kept.into_iter().map(super::notice_detail))
+            .chain(
+                (costs.disposable)
+                    .then(|| super::notice_detail(worktree_deletion::TAKES_DISPOSABLE)),
+            )
             .chain(costs.closed.map(super::notice_body))
             .collect()
     }
@@ -3758,8 +3799,10 @@ impl Cagents {
 
     /// Carries out a Delete that was pressed while `check` was under way, now
     /// that it is answered. This deletes someone's folder, so it goes ahead
-    /// only if the answer holds nothing they haven't been shown. Otherwise the
-    /// question shows what it found and waits to be pressed again.
+    /// only if the answer holds nothing they haven't been shown, but for
+    /// ignored build and dependency folders: most worktrees have some.
+    /// Otherwise the question shows what it found and waits to be pressed
+    /// again.
     fn settle_deletion_press(&mut self, worktree: WorktreeId, check: u64) -> Task<Message> {
         let pressed = self
             .project_ui

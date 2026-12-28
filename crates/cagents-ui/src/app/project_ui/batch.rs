@@ -8,10 +8,19 @@ use super::*;
 pub(super) struct Batch {
     waiting: HashSet<WorktreeId>,
     gone: usize,
-    /// Those that are still there, and why.
-    kept: Vec<(WorktreeId, String)>,
+    /// Those that are still there.
+    kept: Vec<Kept>,
     /// The repositories to read again once all are done.
     repositories: HashMap<PathBuf, ProjectId>,
+}
+
+#[derive(Debug)]
+struct Kept {
+    worktree: WorktreeId,
+    /// Its name, and why it stayed.
+    why: String,
+    /// Whether its row says so: only that of a deletion that began does.
+    on_row: bool,
 }
 
 impl Batch {
@@ -27,34 +36,53 @@ impl Batch {
         };
         match outcome {
             Ok(()) => self.gone += 1,
-            Err(failure) => self
-                .kept
-                .push((id, format!("{}: {}", target.label, failure.reason))),
+            Err(failure) => self.kept.push(Kept {
+                worktree: id,
+                why: format!("{}: {}", target.label, failure.reason),
+                on_row: true,
+            }),
         }
     }
 
     /// Leaves out a kept worktree whose deletion the person asks for again.
     pub(super) fn retried(&mut self, worktree: WorktreeId) {
-        self.kept.retain(|(kept, _)| *kept != worktree);
+        self.kept.retain(|kept| kept.worktree != worktree);
     }
 
-    fn report(&self) -> TransientNotice {
+    /// Quotes one reason. The others are on the rows still `listed`, or else
+    /// in the notice's details.
+    fn report(&self, listed: impl Fn(WorktreeId) -> bool) -> TransientNotice {
         let count = candidates_selection_ui::worktrees;
-        let Some((_, because)) = self.kept.first() else {
+        let Some((first, others)) = self.kept.split_first() else {
             return TransientNotice::success(
                 Raised::Asked,
                 format!("Deleted {}", count(self.gone)),
             );
         };
-        let kept = format!("Kept {}. {because}", count(self.kept.len()));
-        TransientNotice::warning(
+        let mut kept = format!("Kept {}. {}", count(self.kept.len()), first.why);
+        let on_rows = (others.iter()).all(|kept| kept.on_row && listed(kept.worktree));
+        if !others.is_empty() && on_rows {
+            if !kept.ends_with('.') {
+                kept.push('.');
+            }
+            kept.push_str(match others.len() {
+                1 => " The other one's row says why it stayed.",
+                _ => " The others' rows say why they stayed.",
+            });
+        }
+        let notice = TransientNotice::warning(
             Raised::Asked,
             if self.gone == 0 {
                 kept
             } else {
                 format!("Deleted {}. {kept}", count(self.gone))
             },
-        )
+        );
+        if on_rows {
+            return notice;
+        }
+        let others: Vec<_> = others.iter().map(|kept| kept.why.as_str()).collect();
+        notice.with_details(others.join("\n"))
     }
 }
 
@@ -166,7 +194,11 @@ impl Cagents {
             let name = path.file_name().unwrap_or(path.as_os_str());
             let why = format!("{}: {blocker}", name.display());
             self.project_ui.batch.retried(worktree);
-            self.project_ui.batch.kept.push((worktree, why));
+            self.project_ui.batch.kept.push(Kept {
+                worktree,
+                why,
+                on_row: false,
+            });
         }
         if started.is_empty() {
             return self.settle_worktree_batch();
@@ -196,7 +228,8 @@ impl Cagents {
         if batch.gone > 0 || !batch.kept.is_empty() {
             // What was told of the last one, such as where its work went,
             // stands beside the report.
-            if let Some(told) = self.status.replace(batch.report()) {
+            let report = batch.report(|id| self.project_ui.deletions.contains_key(&id));
+            if let Some(told) = self.status.replace(report) {
                 self.notices.record(told);
             }
         }
