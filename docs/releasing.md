@@ -1172,8 +1172,12 @@ because the workflow only admits commits in main's history.
    Actions has Linux and Apple Silicon bundles of the commits that get a verdict. A
    commit already known not to compile gets none. They are kept for three
    days. These runs wait for one another: one that has started finishes, and one
-   still queued is replaced only by a newer commit's. A commit you choose waits
-   for none of them:
+   still queued is replaced only by a newer commit's. If the tests of its commit
+   fail, a run is cancelled with its Apple Silicon run, so that the next commit's
+   can start. Tests run again start another, unless a newer commit has one by then;
+   if they pass then, `scripts/release ship --commit SHA` has the commit built. When
+   GitHub took a lane's machine away and the lane is run again by itself, the build
+   goes on. A commit you choose waits for none of them:
    `gh workflow run release.yml --ref main -f commit=SHA -f verify_macos=true`.
    Without `commit` it qualifies the tip. While one that somebody started is
    going, no automatic run starts, as they would compete for the same Macs; when
