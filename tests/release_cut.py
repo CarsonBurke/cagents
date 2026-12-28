@@ -3410,6 +3410,49 @@ mv "$next"/* "$FIXTURE" && rmdir "$next"
             self.assertFalse(any(line.startswith("run cancel") for line in self.log("gh.log")))
         self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
 
+    def test_ship_does_not_build_a_commit_whose_tests_were_cancelled_at_work(self):
+        sha, _ = self.shippable()
+        page = "https://github.com/CarsonBurke/cagents/actions/runs/1001"
+        lost = {"name": "Rust ui", "conclusion": "cancelled", "html_url": f"{page}/job/1",
+                "steps": [{"name": "Build and lint", "conclusion": None}, {"name": "Test", "conclusion": None}]}
+        passed = {"name": "Rust host", "conclusion": "success", "html_url": f"{page}/job/2",
+                  "steps": [{"name": "Build and lint", "conclusion": "success"}, {"name": "Test", "conclusion": "success"}]}
+        failed = passed | {"conclusion": "failure", "steps": [
+            {"name": "Build and lint", "conclusion": "success"}, {"name": "Test", "conclusion": "failure"}]}
+
+        def cancelled(other):
+            self.rust_tests(sha, "completed", "cancelled")
+            (self.root / "run-jobs-1001").write_text(json.dumps({"jobs": [lost, other]}))
+        build_ends = lambda: self.build(201, sha, "completed", "cancelled", starter="Bot")
+        for case, other, where, waiting in (
+            ("a lost machine, and ship was waiting", passed, page, True),
+            ("a lost machine", passed, page, False),
+            ("a lost machine and a lane that failed", failed, f"{page}/job/2", False),
+        ):
+            for at_once in (True, False):
+                with self.subTest(case, build_ends_with_it=at_once):
+                    (self.root / "qualified-runs").unlink(missing_ok=True)
+                    going = lambda: (self.rust_tests(sha, "in_progress"), self.build(201, sha, "in_progress", starter="Bot"))
+                    end = lambda: (cancelled(other), build_ends() if at_once else None)
+                    self.timeline(*([going] if waiting else [(going, end)]), *([end] if waiting else []), build_ends)
+                    refused = self.release("ship", "--yes", "--commit", sha)
+                    self.assertEqual(refused.returncode, 1)
+                    self.assertIn(f"as its tests failed or could not run: {where}. Release a commit with the repair.", refused.stderr)
+                    self.assertEqual(self.dispatched(), [])
+        with self.subTest("a commit passed over"):
+            shutil.rmtree(self.root / "moments", ignore_errors=True)
+            self.build(201, sha, "completed", "success", ("linux", "macos"))
+            for other in (passed, failed):
+                cancelled(other)
+                self.assertIn("as its tests failed or could not run.", self.release("ship", "--dry-run").stdout)
+            # A newer commit took its turn before any lane began.
+            (self.root / "run-jobs-1001").write_text('{"jobs": []}')
+            self.assertIn("as GitHub did not test it, since a newer commit came before its turn.", self.release("ship", "--dry-run").stdout)
+            # Without its jobs it can't be told which it was.
+            (self.root / "run-jobs-1001").unlink()
+            self.assertIn("as its tests have not finished.", self.release("ship", "--dry-run").stdout)
+        self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
+
     def test_ship_starts_nothing_for_a_version_released_meanwhile(self):
         sha, _ = self.shippable()
         (self.root / "qualified-runs").write_text('{"workflow_runs": []}')

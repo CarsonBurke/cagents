@@ -1084,6 +1084,35 @@ class UnderWay(GitHub):
         self.run_at(1, "success", attempt=2)
         self.assertIsNone(self.read()[0][RUST]["detail"])
 
+    def test_a_lane_that_failed_just_before_its_run_was_cancelled_is_told(self):
+        for host_failed, said in ((True, ["cli", "host"]), (False, ["host"])):
+            with self.subTest(host_failed=host_failed):
+                self.setUp()
+                self.run_at(0, "success")
+                self.run_at(1, None, status="in_progress")
+                self.lanes(1, cli=None, host=self.failed("host", "b::two") if host_failed else None, ui=None)
+                self.read()
+                self.run_at(1, "cancelled")
+                lanes = {"cli": self.failed("cli", "a::one")} if host_failed else {"cli": "success"}
+                self.lanes(1, **lanes, host=self.failed("host", "b::two"), ui="cancelled")
+                read, self.answers = self.answers, [["runs/101/jobs", 502, {}, ""]]
+                self.read()
+                self.answers = read
+                entry = self.read()[0][RUST]
+                self.assertEqual(sorted(entry["lanes"]), said)
+                self.assertNotIn("not finished", entry["detail"])
+                self.assertEqual(len(self.read()[1]), 1, "it is read again")
+
+    def test_a_cancelled_run_in_which_nothing_failed_says_nothing(self):
+        self.run_at(0, "success")
+        self.run_at(1, None, status="in_progress")
+        self.lanes(1, cli=None, ui=None)
+        self.read()
+        self.run_at(1, "cancelled")
+        self.lanes(1, cli="success", ui="cancelled")
+        self.assertIsNone(self.read()[0][RUST]["detail"])
+        self.assertEqual(len(self.read()[1]), 1, "it is read again")
+
     def test_a_failure_whose_run_ended_unread_stands_until_it_is(self):
         self.run_at(0, "success")
         self.run_at(1, None, status="in_progress")
