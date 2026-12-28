@@ -45,7 +45,7 @@ fn bot_chip<'a, Message: 'a>(name: &str, size: f32, muted: bool) -> Element<'a, 
     let initials = bot_initials(name);
     let opacity = if muted { 0.5 } else { 1.0 };
     let text_size = if size >= 20.0 {
-        design::TEXT_CAPTION
+        design::text_caption()
     } else {
         9.5
     };
