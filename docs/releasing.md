@@ -525,7 +525,9 @@ looks about once a minute and says so when what it waits for changes.
 - Files that nothing is building, it has GitHub build, in a run that waits for no
   other. If that run got no Mac, it starts another, up to three in all. GitHub has
   only so many Macs to give, so it cancels the automatic builds of older commits
-  that still need one, and any that wait for their turn, and names them.
+  that still need one, and any that wait for their turn. Those at work it names
+  before it asks for the version, and cancels no others: another person's `ship`
+  may be waiting for one, and `--commit` with that commit releases it instead.
 - A lint error, a failed test or a failed build ends it at the next look, while the
   other lanes still run, with a link. Nothing is tagged then. If the commit doesn't
   compile, the build `ship` started for it is cancelled too.

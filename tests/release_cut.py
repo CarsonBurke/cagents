@@ -3281,12 +3281,13 @@ exec /usr/bin/git "$@"
         (self.root / "runs").write_text(json.dumps([
             {"status": status, "displayTitle": f"Qualify {sha}", "url": "its page"} for sha in commits]))
 
-    def build(self, run_id, sha, status, conclusion=None, platforms=()):
+    def build(self, run_id, sha, status, conclusion=None, platforms=(), starter="User"):
         """GitHub's run `run_id` builds `sha`, and has kept the files for `platforms`."""
         path = self.root / "qualified-runs"
         runs = [run for run in json.loads(path.read_text())["workflow_runs"] if run["id"] != run_id] if path.exists() else []
         path.write_text(json.dumps({"workflow_runs": runs + [
-            self.qualification(run_id, sha, platforms) | {"status": status, "conclusion": conclusion, "display_title": f"Qualify {sha}"}]}))
+            self.qualification(run_id, sha, platforms) | {"status": status, "conclusion": conclusion, "display_title": f"Qualify {sha}",
+                                                          "triggering_actor": {"type": starter}}]}))
 
     def rust_tests(self, sha, status, conclusion=None):
         (self.root / "rust-runs").unlink(missing_ok=True)
@@ -3319,7 +3320,7 @@ mv "$next"/* "$FIXTURE" && rmdir "$next"
         self.canaries(digest, 501)
         (self.root / "qualified-runs").unlink()
         self.timeline(
-            (lambda: self.rust_tests(sha, "in_progress"), lambda: self.build(200, sha, "pending")),
+            (lambda: self.rust_tests(sha, "in_progress"), lambda: self.build(200, sha, "pending", starter="Bot")),
             # Its own run, once asked for, is not listed at once.
             lambda: None,
             (lambda: self.build(200, sha, "completed", "cancelled"), lambda: self.build(201, sha, "queued")),
@@ -3339,13 +3340,13 @@ mv "$next"/* "$FIXTURE" && rmdir "$next"
         self.assertEqual([line for line in self.log("gh.log") if line.startswith("run cancel")][0], "run cancel 200 -R CarsonBurke/cagents")
         runs = "https://github.com/CarsonBurke/cagents/actions/runs"
         said = [line for line in result.stdout.splitlines()
-                if line.startswith(("Interrupted", "Started building", "Waiting", "GitHub ", "Tagged"))]
+                if line.startswith(("Interrupted", "Started building", "Waiting", "GitHub ", "A build", "Tagged"))]
         self.assertEqual([re.sub(r"\(\d+ s\)$", "(T)", line) for line in said], [
             f"Interrupted, it goes on with: scripts/release ship --commit {sha}",
             "Started building it.",
             f"Waiting for its tests, which are running ({runs}/1001), and its files ({runs}/201).",
             f"Waiting for its files ({runs}/201).",
-            f"GitHub broke off a build of it or had no Mac for it: {runs}/201",
+            f"A build of it got no Mac, broke off or was cancelled: {runs}/201",
             "Started building it.",
             f"Waiting for its files ({runs}/202).",
             f"Waiting for its files for Apple Silicon and updates ({runs}/202).",
@@ -3374,21 +3375,67 @@ mv "$next"/* "$FIXTURE" && rmdir "$next"
             {"id": run + 100, "status": status, "display_title": f"Apple Silicon {commit} for run {run}", "head_sha": sha} | bot
             for run, status, commit in ((110, "completed", self.bump), (111, "in_progress", self.feature),
                                         (112, "in_progress", self.fix), (113, "in_progress", newer))]}))
+        cancelled = lambda: [line.split()[2] for line in self.log("gh.log") if line.startswith("run cancel")]
+        named = ("which are cancelled. Another ship may be waiting for one; to release that commit instead, name it:\n"
+                 f"  --commit {self.feature} (feat(chat): something people asked for): "
+                 "https://github.com/CarsonBurke/cagents/actions/runs/111\n\n")
+        self.rust_tests(sha, "in_progress")
+        others()
+        shown = self.release("ship", "--dry-run", "--commit", sha)
+        self.assertTrue(shown.stdout.endswith(named), shown.stdout)
+        # Whoever would rather keep it answers no.
+        refused = self.release("ship", "--commit", sha, stdin="\n")
+        self.assertIn("nothing released", refused.stderr)
+        self.assertIn(named, refused.stdout)
+        self.assertEqual((cancelled(), self.dispatched()), ([], []))
+        # One that is being built already takes no other's Macs.
+        self.build(120, sha, "in_progress", starter="Bot")
+        self.assertNotIn("which are cancelled", self.release("ship", "--dry-run", "--commit", sha).stdout)
+
+        (self.root / "qualified-runs").unlink()
         self.timeline((lambda: self.rust_tests(sha, "in_progress"), others),
                       lambda: self.build(201, sha, "in_progress"),
                       lambda: self.rust_tests(sha, "completed", "failure"))
         result = self.release("ship", "--yes", "--commit", sha)
         self.assertIn("as its tests failed", result.stderr)
-        cancelled = [line.split()[2] for line in self.log("gh.log") if line.startswith("run cancel")]
-        self.assertEqual(cancelled, ["114", "111", "211"])
+        self.assertIn(named, result.stdout)
+        self.assertEqual(cancelled(), ["114", "111", "211"])
         self.assertRegex(result.stdout, r"Cancelled the build of \w+ feat\(chat\): something people asked for, "
                                         r"which would hold the Macs it needs: https://\S+/runs/111\n")
+
+    def test_ship_cancels_no_build_at_work_that_it_did_not_name(self):
+        sha, _ = self.shippable()
+        (self.root / "qualified-runs").write_text('{"workflow_runs": []}')
+        # Its own build got no Mac, and an automatic one has started since the question.
+        self.timeline((lambda: self.rust_tests(sha, "in_progress"), lambda: self.build(201, sha, "in_progress")),
+                      (lambda: self.build(201, sha, "completed", "cancelled"),
+                       lambda: self.build(210, self.feature, "in_progress", starter="Bot")),
+                      lambda: self.build(202, sha, "in_progress"),
+                      lambda: self.rust_tests(sha, "completed", "failure"))
+        result = self.release("ship", "--yes", "--commit", sha)
+        self.assertIn("as its tests failed", result.stderr)
+        self.assertEqual(len(self.dispatched()), 1)
+        self.assertFalse(any(line.startswith("run cancel") for line in self.log("gh.log")))
+
+    def test_ship_waits_for_a_build_somebody_else_started_of_its_commit(self):
+        sha, _ = self.shippable()
+        (self.root / "qualified-runs").write_text('{"workflow_runs": []}')
+        # An automatic run of it waits too, and loses its turn to nobody's harm.
+        self.timeline((lambda: self.rust_tests(sha, "in_progress"), lambda: self.build(200, sha, "pending"),
+                       lambda: self.build(201, sha, "pending", starter="Bot")),
+                      lambda: None,
+                      lambda: self.rust_tests(sha, "completed", "failure"))
+        result = self.release("ship", "--yes", "--commit", sha)
+        self.assertIn("as its tests failed", result.stderr)
+        self.assertIn("its files, whose build waits for its turn (https://github.com/CarsonBurke/cagents/actions/runs/200)", result.stdout)
+        self.assertEqual(self.dispatched(), [])
+        self.assertFalse(any(line.startswith("run cancel") for line in self.log("gh.log")))
 
     def test_ship_stops_at_what_waiting_cannot_change(self):
         sha, _ = self.shippable()
         running = lambda: self.build(201, sha, "in_progress")
         for case, said, *moments in (
-            ("tests failed", "as its tests failed: https://github.com/CarsonBurke/cagents/actions/runs/1001",
+            ("tests failed", "as its tests failed or could not run: https://github.com/CarsonBurke/cagents/actions/runs/1001",
              lambda: self.rust_tests(sha, "in_progress"), lambda: self.rust_tests(sha, "completed", "failure")),
             ("build failed", "GitHub could not build",
              lambda: self.rust_tests(sha, "in_progress"), lambda: self.build(201, sha, "completed", "failure", ("linux",))),
@@ -3409,7 +3456,7 @@ mv "$next"/* "$FIXTURE" && rmdir "$next"
             self.timeline(lambda: self.rust_tests(sha, "completed", "success"), *[
                 (lambda run=run: self.build(run, sha, "completed", "success", ("linux",))) for run in range(202, 206)])
             refused = self.release("ship", "--yes", "--commit", sha)
-            self.assertIn("GitHub broke off 3 builds of", refused.stderr)
+            self.assertIn(f"3 builds of {sha} got no Mac, broke off or were cancelled", refused.stderr)
             self.assertEqual(len(self.dispatched()), 3)
         self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
 
@@ -3443,9 +3490,25 @@ mv "$next"/* "$FIXTURE" && rmdir "$next"
             # Its files are of no use then.
             self.assertEqual([line.split()[2] for line in self.log("gh.log") if line.startswith("run cancel")], ["201", "301"])
             # Once the run ended, it is no different, though the lanes that compile are tested.
-            self.compiling(sha, conclusion="failure")
+            self.compiling(sha, ("Check and lint every target", "failure"), conclusion="failure")
             self.rust_tests(sha, "in_progress")
             self.assertIn("does not compile", self.release("ship", "--yes", "--commit", sha).stderr)
+            self.build(201, sha, "completed", "success", ("linux", "macos"))
+            passed_over = self.release("ship", "--dry-run")
+            self.assertIn("as it does not compile or has a lint error.", passed_over.stdout)
+        with self.subTest("a compile check that failed at something else"):
+            (self.root / "gh.log").unlink()
+            (self.root / "rust-runs").unlink()
+            self.compiling(sha, ("Download crates", "failure"), conclusion="failure")
+            self.assertIn("as its tests failed or could not run.", self.release("ship", "--dry-run").stdout)
+            (self.root / "qualified-runs").write_text('{"workflow_runs": []}')
+            self.timeline(lambda: self.compiling(sha), lambda: self.build(201, sha, "in_progress"),
+                          lambda: self.compiling(sha, ("Download crates", "failure"), conclusion="failure"))
+            refused = self.release("ship", "--yes", "--commit", sha)
+            self.assertIn("as its tests failed or could not run: https://github.com/CarsonBurke/cagents/actions/runs/800.", refused.stderr)
+            self.assertIn("If that was only by chance, have GitHub run them again", refused.stderr)
+            # Its files are good once that is run again.
+            self.assertFalse(any(line.startswith("run cancel") for line in self.log("gh.log")))
         with self.subTest("a failed test"):
             (self.root / "gh.log").unlink()
             (self.root / "compile-runs").unlink()
@@ -3457,7 +3520,7 @@ mv "$next"/* "$FIXTURE" && rmdir "$next"
                      "steps": [{"name": name, "conclusion": ended} for name, ended in steps]}]}))
             self.timeline(testing, lambda: testing(("Build and lint", "success"), ("Test", "failure")))
             refused = self.release("ship", "--yes", "--commit", sha)
-            self.assertIn("as its tests failed: https://github.com/its-job. Release a commit with the repair.", refused.stderr)
+            self.assertIn("as its tests failed or could not run: https://github.com/its-job. Release a commit with the repair.", refused.stderr)
             # They can have failed by chance, and its files are good then.
             self.assertFalse(any(line.startswith("run cancel") for line in self.log("gh.log")))
         self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")

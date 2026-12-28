@@ -27,6 +27,8 @@ NIGHTLY_UPLOADING=cagents-nightly.uploading.json
 REHEARSAL=$ROOT_DIR/scripts/release-rehearsal
 # Whether the chosen commit has all it needs, and what is known of one that has not.
 SHIP_READY=true TESTS='' TESTS_URL='' OLDER_TESTS_READ=false BUILD='' BUILD_RUN='' BUILD_DETAIL=''
+# The runs of the automatic builds it named as those it would cancel.
+DISPLACED=''
 
 duration() {
     if (($1 < 60)); then printf '%d s' "$1"; else printf '%d min %02d s' $(($1 / 60)) $(($1 % 60)); fi
@@ -83,9 +85,12 @@ print_passed_over() {
                     false) reason='its tests failed' ;;
                     *)
                         reason='its tests have not finished'
-                        # GitHub tests a waiting commit only if no newer one lands first.
-                        [[ $(actions test-progress "$sha" 2>/dev/null) != *$'\tnone\t'* ]] \
-                            || reason='GitHub did not test it, since a newer commit came before its turn'
+                        case $(actions test-progress "$sha" 2>/dev/null | cut -f 2) in
+                            # GitHub tests a waiting commit only if no newer one lands first.
+                            none) reason='GitHub did not test it, since a newer commit came before its turn' ;;
+                            broken) reason='it does not compile or has a lint error' ;;
+                            failed) reason='its tests failed or could not run' ;;
+                        esac
                         ;;
                 esac
                 ;;
@@ -189,10 +194,16 @@ require_progress() {
     if [[ $TESTS == broken ]]; then
         fail "$1 cannot be released, as it does not compile or has a lint error: $TESTS_URL. Release a commit with the repair: scripts/release ship"
     elif [[ $TESTS == failed ]]; then
-        fail "$1 cannot be released, as its tests failed: $TESTS_URL. Release a commit with the repair. If they failed only by chance, have GitHub run them again once that run has ended (gh run rerun ID --failed), then: scripts/release ship --commit $1"
+        fail "$1 cannot be released, as its tests failed or could not run: $TESTS_URL. Release a commit with the repair. If that was only by chance, have GitHub run them again once that run has ended (gh run rerun ID --failed), then: scripts/release ship --commit $1"
     elif [[ $BUILD == failed ]]; then
         fail "GitHub could not build $1: $(run_url "$BUILD_RUN"). If the cause is not in the commit, start another build, then run ship again: gh workflow run release.yml -R $GITHUB_REPOSITORY --ref main -f commit=$1 -f verify_macos=true"
     fi
+}
+
+# Whether ship has to start a build, as none is going. An automatic one that
+# waits can lose its turn to a newer commit; one that a person started cannot.
+needs_build() {
+    [[ $BUILD == none || $BUILD == ended || ( $BUILD == waiting && $BUILD_DETAIL == automatic ) ]]
 }
 
 # What SHA still waits for, one per line; nothing once it is ready.
@@ -211,6 +222,12 @@ print_missing() {
                 printf 'its files for Apple Silicon and updates (%s)\n' "$(run_url "$BUILD_RUN")"
             else
                 printf 'its files (%s)\n' "$(run_url "$BUILD_RUN")"
+            fi ;;
+        waiting)
+            if needs_build; then
+                printf 'its files, which GitHub is not building yet\n'
+            else
+                printf 'its files, whose build waits for its turn (%s)\n' "$(run_url "$BUILD_RUN")"
             fi ;;
         *) printf 'its files, which GitHub is not building yet\n' ;;
     esac
@@ -244,21 +261,48 @@ cancel_build() {
     [[ -z $mac || $status == completed ]] || gh run cancel "$mac" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || :
 }
 
-# Best-effort cancels the automatic builds that would take GitHub's Macs from
-# that of SHA: of the commits SHA contains, and of any that wait for their turn.
-# One whose Mac build has ended holds none, and goes on.
-make_way_for() {
-    local sha=$1 runs macs id status starter commit
-    runs=$(build_runs release.yml) && macs=$(build_runs release-macos.yml) || return 0
-    # The newest first, or one that waits would start as soon as another ends.
+# The automatic builds, of the rows of RUNS, that would take GitHub's Macs from
+# that of SHA, as `RUN STATUS COMMIT`: of the commits SHA contains, and of any that
+# wait for their turn. One whose Mac build, of the rows of MACS, has ended holds none.
+rival_builds() {
+    local sha=$1 runs=$2 macs=$3 id status starter commit
     while IFS=$'\t' read -r id status starter commit _; do
         [[ -n $id && $status != completed && $starter == Bot && $commit != "$sha" ]] || continue
         [[ $status == pending ]] || repository_git merge-base --is-ancestor "$commit" "$sha" 2>/dev/null || continue
         [[ $(mac_run_of "$id" "$macs") != *$'\tcompleted' ]] || continue
+        printf '%s\t%s\t%s\n' "$id" "$status" "$commit"
+    done <<< "$runs"
+}
+
+# Names the automatic builds at work that building SHA would cancel, for a person
+# to decide: GitHub does not show whether a ship waits for one. None waits for a
+# build that has yet to have its turn.
+name_displaced() {
+    local sha=$1 runs macs id status commit said=false
+    DISPLACED=''
+    [[ $SHIP_READY == false ]] && needs_build || return 0
+    runs=$(build_runs release.yml) && macs=$(build_runs release-macos.yml) || return 0
+    while IFS=$'\t' read -r id status commit; do
+        [[ -n $id && $status != pending ]] || continue
+        [[ $said == true ]] || printf 'Its build needs the Macs of these automatic builds, which are cancelled. Another ship may be waiting for one; to release that commit instead, name it:\n'
+        said=true
+        printf '  --commit %s (%s): %s\n' "$commit" "$(repository_git log -1 --format=%s "$commit")" "$(run_url "$id")"
+        DISPLACED+=" $id "
+    done < <(rival_builds "$sha" "$runs" "$macs")
+    [[ $said == false ]] || printf '\n'
+}
+
+# Best-effort cancels those, and the automatic builds that wait for their turn.
+make_way_for() {
+    local runs macs id status commit
+    runs=$(build_runs release.yml) && macs=$(build_runs release-macos.yml) || return 0
+    # The newest first, or one that waits would start as soon as another ends.
+    while IFS=$'\t' read -r id status commit; do
+        [[ -n $id ]] && [[ $status == pending || $DISPLACED == *" $id "* ]] || continue
         cancel_build "$id" "$macs" || continue
         printf 'Cancelled the build of %s, which would hold the Macs it needs: %s\n' \
             "$(repository_git log -1 --format='%h %s' "$commit" 2>/dev/null || echo "$commit")" "$(run_url "$id")"
-    done <<< "$runs"
+    done < <(rival_builds "$1" "$runs" "$macs")
 }
 
 # Has GitHub build SHA, in a run that waits for no other and that none replaces.
@@ -302,10 +346,10 @@ await_ready() {
             elif (((absent += 1) >= SHIP_POLL_LIMIT / 4)); then
                 fail "GitHub does not test $sha: a newer commit of main came before its turn. Release one that has it: scripts/release ship"
             fi
-            if [[ $BUILD == none || $BUILD == ended || ( $BUILD == waiting && $BUILD_RUN != "$own" ) ]]; then
+            if needs_build && [[ $BUILD != waiting || $BUILD_RUN != "$own" ]]; then
                 (((builds += 1) <= SHIP_BUILDS)) \
-                    || fail "GitHub broke off $SHIP_BUILDS builds of $sha or had no Mac for them, the last in $(run_url "$BUILD_RUN"). Run $AGAIN again to have it try more"
-                [[ $BUILD != ended ]] || printf 'GitHub broke off a build of it or had no Mac for it: %s\n' "$(run_url "$BUILD_RUN")"
+                    || fail "$SHIP_BUILDS builds of $sha got no Mac, broke off or were cancelled, the last in $(run_url "$BUILD_RUN"). Run $AGAIN again to have it try more"
+                [[ $BUILD != ended ]] || printf 'A build of it got no Mac, broke off or was cancelled: %s\n' "$(run_url "$BUILD_RUN")"
                 require_unreleased
                 start_build "$sha"
                 own=$BUILD_RUN
@@ -984,6 +1028,7 @@ ship() {
         "$ROOT_DIR/scripts/release-actions" require-desktop-source "$sha" "$VERSION" || exit 1
         require_update_sources "$sha"
         print_shipped_notes "$sha"
+        name_displaced "$sha"
         [[ $DRY_RUN == false ]] || return 0
         confirm_shipped
         # Without the commit, ship would choose anew.
