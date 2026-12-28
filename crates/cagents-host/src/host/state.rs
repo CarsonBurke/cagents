@@ -48,6 +48,8 @@ pub(in crate::host) mod side_by_side;
 mod subscriptions;
 mod transcript;
 pub(in crate::host) mod watchers;
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use presentation::LONGEST_START;
 pub(super) use presentation::snapshot as client_snapshot;
 #[cfg(test)]
 use std::fs;
@@ -1727,6 +1729,9 @@ pub(crate) type SharedHost = Arc<HostLock>;
 #[cfg(test)]
 thread_local! {
     pub(super) static AFTER_SPAWN_RESERVATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Runs while a new terminal's program runs and its worker isn't here yet.
+    pub(super) static BEFORE_TERMINAL_IS_HERE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 

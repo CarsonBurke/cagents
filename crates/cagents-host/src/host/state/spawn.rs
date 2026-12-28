@@ -1087,6 +1087,11 @@ pub(super) fn start_terminal_view_owned_reserved(
         }
         Ok(())
     };
+    // Its program can run, and ask for something, before its worker is here.
+    let starting = (!adopting).then(|| {
+        let presentation = shared.presentation();
+        presentation.starting(terminal_id)
+    });
     let result = if parked {
         TerminalHandle::spawn_parked_for_update(
             session.clone(),
@@ -1163,6 +1168,10 @@ pub(super) fn start_terminal_view_owned_reserved(
     handle
         .set_output_observer(move |sequence| broadcast_output(&output_host, terminal_id, sequence));
 
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_TERMINAL_IS_HERE.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
     let redraw_handle = handle.clone();
     {
         let mut state = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -1210,6 +1219,7 @@ pub(super) fn start_terminal_view_owned_reserved(
             },
         );
     }
+    drop(starting);
     let activity_wake = Arc::clone(shared.agent_activity_wake());
     redraw_handle.set_agent_process_observer(move || activity_wake.notify());
     redraw_handle.set_event_observer(move |handle, event| {
