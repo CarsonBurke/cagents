@@ -263,6 +263,14 @@ fn unanswered_prompt_lifts_stop_only_when_accepted() {
                     self.gate.recv().unwrap()?;
                     Ok(Step::default())
                 }
+                // Closing the chat waits for its turn to stop.
+                Command::Interrupt => Ok(Step {
+                    events: vec![Event::Status {
+                        busy: false,
+                        detail: String::new(),
+                    }],
+                    ..Step::default()
+                }),
                 _ => Ok(Step::default()),
             }
         }

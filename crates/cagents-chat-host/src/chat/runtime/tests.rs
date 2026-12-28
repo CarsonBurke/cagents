@@ -33,6 +33,18 @@ fn transcript_collection_can_defer_on_a_busy_actor_snapshot() {
     );
 }
 
+/// What an adapter answers a Stop with. Closing a chat waits for its turn to
+/// end, so one that never says so holds up the test for that whole wait.
+fn turn_ended() -> Step {
+    Step {
+        events: vec![Event::Status {
+            busy: false,
+            detail: String::new(),
+        }],
+        ..Step::default()
+    }
+}
+
 #[test]
 fn notification_frame_fixture_preserves_busy_capture_and_acknowledges_teardown() {
     struct Waiting;
@@ -6709,11 +6721,15 @@ fn what_the_provider_has_yet_to_record_is_known_and_shown_to_nobody() {
             })
         }
         fn command(&mut self, command: Command) -> Result<Step, String> {
-            if let Command::Prompt { text, .. } = command {
-                self.0
-                    .push(crate::chat::QueuedMessage::new("steer".into(), text));
-            }
-            Ok(Step::default())
+            Ok(match command {
+                Command::Prompt { text, .. } => {
+                    self.0
+                        .push(crate::chat::QueuedMessage::new("steer".into(), text));
+                    Step::default()
+                }
+                Command::Interrupt => turn_ended(),
+                _ => Step::default(),
+            })
         }
         fn receive(&mut self, _: Value) -> Result<Step, String> {
             Ok(Step::default())
@@ -14511,6 +14527,7 @@ fn each_message_the_provider_answers_later_is_answered_by_itself() {
                     }
                     step
                 }
+                Command::Interrupt => turn_ended(),
                 _ => return Err("unsupported fixture command".into()),
             })
         }
@@ -14628,6 +14645,7 @@ fn stopping_one_command_is_answered_by_itself() {
                     }),
                     ..Step::default()
                 },
+                Command::Interrupt => turn_ended(),
                 _ => return Err("unsupported fixture command".into()),
             })
         }
@@ -14801,6 +14819,7 @@ fn a_message_given_to_a_running_turn_keeps_what_the_provider_said_it_is_doing() 
                     }],
                     ..Step::default()
                 },
+                Command::Interrupt => turn_ended(),
                 _ => Step::default(),
             })
         }
@@ -15060,6 +15079,7 @@ fn a_message_an_idle_provider_queues_does_not_make_the_chat_look_at_work() {
                     }),
                     ..Step::default()
                 },
+                Command::Interrupt => turn_ended(),
                 _ => return Err("unsupported fixture command".into()),
             })
         }
