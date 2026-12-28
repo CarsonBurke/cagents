@@ -523,7 +523,9 @@ platform. `ship` asks for the version first, then waits for what is missing. It
 looks about once a minute and says so when what it waits for changes.
 
 - Files that nothing is building, it has GitHub build, in a run that waits for no
-  other. If that run got no Mac, it starts another, up to three in all.
+  other. If that run got no Mac, it starts another, up to three in all. GitHub has
+  only so many Macs to give, so it cancels the automatic builds of older commits
+  that still need one, and any that wait for their turn, and names them.
 - Tests that failed, or a build that did, end it with a link to the run. Nothing
   is tagged then.
 - GitHub tests a waiting commit only if no newer one lands before its turn. If

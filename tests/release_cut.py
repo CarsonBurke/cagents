@@ -3234,7 +3234,9 @@ exec /usr/bin/git "$@"
         self.qualified({self.feature: None})
         self.building(self.fix)
         refused = self.release("ship", "--dry-run")
-        self.assertIn("its tests have not finished", refused.stdout)
+        self.assertIn("GitHub did not test it, since a newer commit came before its turn", refused.stdout)
+        self.github_rust_run(self.feature, status="in_progress", conclusion="")
+        self.assertIn("its tests have not finished", self.release("ship", "--dry-run", "--commit", self.feature).stdout)
         self.assertRegex(refused.stdout, r"Being built: \w+ fix\(terminal\): something that broke \(its page\)")
         self.assertIn("no commit of main can be released yet, and none is being tested", refused.stderr)
         self.assertFalse(any(line.startswith("workflow run") for line in self.log("gh.log")))
@@ -3350,6 +3352,37 @@ mv "$next"/* "$FIXTURE" && rmdir "$next"
             "GitHub has tested and built it (T)",
             "Tagged v0.2.4 (T)"])
         self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}", cwd=self.origin), sha)
+
+    def test_a_build_ship_starts_takes_the_macs_of_automatic_ones(self):
+        sha, _ = self.shippable()
+        newer = self.commit("fix(chat): something later")
+        self.git("push", "-q", "origin", "main")
+        (self.root / "qualified-runs").unlink()
+        bot = {"triggering_actor": {"type": "Bot"}}
+
+        def others():
+            path = self.root / "qualified-runs"
+            runs = json.loads(path.read_text())["workflow_runs"] if path.exists() else []
+            path.write_text(json.dumps({"workflow_runs": runs + [
+                self.qualification(run, commit, ()) | {"status": status, "conclusion": None, "display_title": f"Qualify {commit}"} | starter
+                for run, commit, status, starter in (
+                    (110, self.bump, "in_progress", bot), (111, self.feature, "in_progress", bot),
+                    # A person's, a newer one at work, and one that waits.
+                    (112, self.fix, "in_progress", {"triggering_actor": {"type": "User"}}),
+                    (113, newer, "in_progress", bot), (114, newer, "pending", bot))]}))
+        (self.root / "macos-runs").write_text(json.dumps({"workflow_runs": [
+            {"id": run + 100, "status": status, "display_title": f"Apple Silicon {commit} for run {run}", "head_sha": sha} | bot
+            for run, status, commit in ((110, "completed", self.bump), (111, "in_progress", self.feature),
+                                        (112, "in_progress", self.fix), (113, "in_progress", newer))]}))
+        self.timeline((lambda: self.rust_tests(sha, "in_progress"), others),
+                      lambda: self.build(201, sha, "in_progress"),
+                      lambda: self.rust_tests(sha, "completed", "failure"))
+        result = self.release("ship", "--yes", "--commit", sha)
+        self.assertIn("as its tests failed", result.stderr)
+        cancelled = [line.split()[2] for line in self.log("gh.log") if line.startswith("run cancel")]
+        self.assertEqual(cancelled, ["114", "111", "211"])
+        self.assertRegex(result.stdout, r"Cancelled the build of \w+ feat\(chat\): something people asked for, "
+                                        r"which would hold the Macs it needs: https://\S+/runs/111\n")
 
     def test_ship_stops_at_what_waiting_cannot_change(self):
         sha, _ = self.shippable()

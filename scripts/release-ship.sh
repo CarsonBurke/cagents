@@ -81,7 +81,12 @@ print_passed_over() {
                         reason="its version, $(version_at "$sha"), is tagged already"
                         ;;
                     false) reason='its tests failed' ;;
-                    *) reason='its tests have not finished' ;;
+                    *)
+                        reason='its tests have not finished'
+                        # GitHub tests a waiting commit only if no newer one lands first.
+                        [[ $(actions test-progress "$sha" 2>/dev/null) != *$'\tnone\t'* ]] \
+                            || reason='GitHub did not test it, since a newer commit came before its turn'
+                        ;;
                 esac
                 ;;
         esac
@@ -197,6 +202,45 @@ print_missing() {
     esac
 }
 
+# main's newest runs of WORKFLOW that build a commit, newest first, as
+# tab-separated `RUN STATUS STARTER COMMIT QUALIFICATION`: STARTER is `Bot` for
+# those no person started, and QUALIFICATION the run a Mac run works for, or `-`.
+build_runs() {
+    gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$1/runs" \
+        -f branch=main -f event=workflow_dispatch -F per_page=50 2>/dev/null \
+        | jq -r '[(.workflow_runs // [])[]
+            | . + ((.display_title // "") | capture("^(Qualify|Apple Silicon) (?<sha>[0-9a-f]{40})( for run (?<of>[0-9]+))?$")
+                // {sha: null, of: null})
+            | .sha //= (if .display_title == "Release" then .head_sha else null end)
+            | select((.sha // "") | test("^[0-9a-f]{40}$"))]
+            | sort_by(.id) | reverse | .[]
+            | [.id, .status, .triggering_actor.type // "-", .sha, .of // "-"] | @tsv' 2>/dev/null
+}
+
+# Best-effort cancels the automatic builds that would take GitHub's Macs from
+# that of SHA: of the commits SHA contains, and of any that wait for their turn.
+# One whose Mac build has ended holds none, and goes on.
+make_way_for() {
+    local sha=$1 runs macs id status starter commit mac mac_id mac_status of ended
+    runs=$(build_runs release.yml) && macs=$(build_runs release-macos.yml) || return 0
+    # The newest first, or one that waits would start as soon as another ends.
+    while IFS=$'\t' read -r id status starter commit _; do
+        [[ -n $id && $status != completed && $starter == Bot && $commit != "$sha" ]] || continue
+        [[ $status == pending ]] || repository_git merge-base --is-ancestor "$commit" "$sha" 2>/dev/null || continue
+        mac='' ended=false
+        while IFS=$'\t' read -r mac_id mac_status _ _ of; do
+            [[ $of == "$id" ]] || continue
+            [[ $mac_status == completed ]] && ended=true || mac=$mac_id
+            break
+        done <<< "$macs"
+        [[ $ended == false ]] || continue
+        gh run cancel "$id" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || continue
+        [[ -z $mac ]] || gh run cancel "$mac" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || :
+        printf 'Cancelled the build of %s, which would hold the Macs it needs: %s\n' \
+            "$(repository_git log -1 --format='%h %s' "$commit" 2>/dev/null || echo "$commit")" "$(run_url "$id")"
+    done <<< "$runs"
+}
+
 # Has GitHub build SHA, in a run that waits for no other and that none replaces.
 start_build() {
     local sha=$1 before=$BUILD_RUN replaced='' tries
@@ -208,6 +252,7 @@ start_build() {
         || fail "cannot start building $sha on GitHub; run ship again to go on"
     # It would build the same again once its turn came.
     [[ -z $replaced ]] || gh run cancel "$replaced" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || :
+    make_way_for "$sha"
     for ((tries = 0; tries < SHIP_POLL_LIMIT; tries++)); do
         sleep "$SHIP_POLL_SECONDS"
         if read_build "$sha" && [[ $BUILD_RUN != "$before" && $BUILD_RUN != - ]]; then
@@ -369,26 +414,13 @@ print_shipped_notes() {
 # still declares VERSION, now that TAG owns VERSION. Never touches runs whose
 # commit declares another version or cannot be read locally.
 cancel_tagged_qualifications() {
-    local workflow runs id title head_sha sha run_version
+    local workflow runs id status sha
     # Each has its Macs in a run of their own, which would go on without it.
     for workflow in release.yml release-macos.yml; do
-        runs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
-            -f branch=main -f event=workflow_dispatch -F per_page=20 2>/dev/null \
-            | jq -r '(.workflow_runs // [])[] | select(.status != "completed")
-                | [(.id | tostring), (.display_title // ""), (.head_sha // "")] | @tsv' 2>/dev/null) || continue
-        while IFS=$'\t' read -r id title head_sha; do
-            [[ $id =~ ^[0-9]+$ ]] || continue
-            sha=''
-            if [[ $title =~ ^(Qualify|Apple\ Silicon)\ ([0-9a-f]{40})(\ for\ run\ [0-9]+)?$ ]]; then
-                sha=${BASH_REMATCH[2]}
-            elif [[ $title == Release && $head_sha =~ ^[0-9a-f]{40}$ ]]; then
-                sha=$head_sha
-            fi
-            [[ -n $sha ]] || continue
-            run_version=$(version_at "$sha" 2>/dev/null) || run_version=''
-            if [[ -n $run_version && $run_version == "$VERSION" ]]; then
-                gh run cancel "$id" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || :
-            fi
+        runs=$(build_runs "$workflow") || continue
+        while IFS=$'\t' read -r id status _ sha _; do
+            [[ -n $id && $status != completed && $(version_at "$sha" 2>/dev/null) == "$VERSION" ]] || continue
+            gh run cancel "$id" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || :
         done <<< "$runs"
     done
 }

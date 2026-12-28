@@ -893,7 +893,7 @@ build_progress() {
     repository_id=$(github_repository_id) || exit 1
     runs=$(qualification_runs "$commit" "$repository_id" true) || exit 1
     while IFS=$'\t' read -r run attempts status _ head conclusion; do
-        [[ -n $run ]] || continue
+        [[ -n $run ]] && ran_on_main "$head" || continue
         if [[ $status == pending ]]; then
             [[ $state == building || $state == waiting ]] || state=waiting number=$run detail=-
             continue
