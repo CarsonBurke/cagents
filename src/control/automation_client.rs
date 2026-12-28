@@ -317,6 +317,7 @@ fn baseline_lacks(operation: &Request) -> Option<&'static str> {
         Request::RunNow {
             external: Some(_), ..
         } => Some("bot triggers with event input"),
+        Request::DiscardFound { .. } => Some("bot triggers"),
         Request::Create { definition, .. }
         | Request::Edit { definition, .. }
         | Request::Propose { definition, .. } => {
@@ -706,6 +707,7 @@ mod tests {
                 waiting: None,
                 blocked: Some("example".into()),
                 paused_because: None,
+                failed_because: None,
                 trigger_notes: Vec::new(),
                 visibility: Visibility::Headless,
                 event: None,

@@ -976,3 +976,21 @@ fn automation_draft_prompt_behind_higher_modal_preserves_covering_focus() {
     frames.settle(&mut app, discarded);
     assert_eq!(frames.focused, Some(discard_close));
 }
+
+/// The heading counts a failed bot, so its row has to be marked too.
+#[test]
+fn a_bot_whose_last_run_failed_says_so_in_its_row() {
+    let mut row = automation().summary(Some(FiringState::Succeeded));
+    assert_eq!(super::bot_warning(&row), None);
+    row.last_state = Some(FiringState::Failed);
+    assert_eq!(super::bot_warning(&row).unwrap(), "Last run failed");
+    row.failed_because = Some("\nNo such folder\nat line 3".into());
+    assert_eq!(
+        super::bot_warning(&row).unwrap(),
+        "Last run failed: No such folder"
+    );
+    row.failed_because = Some("a".repeat(300));
+    assert!(super::bot_warning(&row).unwrap().ends_with("aa…"));
+    row.paused_because = Some("Its project was closed.".into());
+    assert_eq!(super::bot_warning(&row).unwrap(), "Its project was closed.");
+}

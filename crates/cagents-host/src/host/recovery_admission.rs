@@ -354,7 +354,8 @@ fn automation_access(request: &crate::automations::Request) -> Access<'static> {
         | R::ResolveProposal { .. }
         | R::Audit { .. }
         | R::PromptAnswering
-        | R::PromptDecisions { .. } => Access::Open,
+        | R::PromptDecisions { .. }
+        | R::DiscardFound { .. } => Access::Open,
         // Turning answering back on for a session lets an automation answer
         // its prompts, which gives it work.
         R::RunNow { .. } | R::Cancel { .. } | R::SetSessionPrompts { .. } => Access::Held,

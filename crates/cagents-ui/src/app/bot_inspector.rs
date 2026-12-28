@@ -163,6 +163,11 @@ pub enum Action {
         expected_revision: u64,
         extra_index: usize,
     },
+    /// Gives up what a trigger command found and no run took up.
+    DiscardFound {
+        id: Uuid,
+        found: String,
+    },
     MutationFinished {
         id: Uuid,
         was_enabled: bool,
@@ -209,6 +214,14 @@ fn edit_bot_on_client(
         revision: automation.revision,
         definition: automation.definition,
     };
+    change_bot_on_client(context, id, request)
+}
+
+fn change_bot_on_client(
+    context: transport::Context,
+    id: Uuid,
+    request: Request,
+) -> Result<Option<Automation>, String> {
     let activity = super::request_failure::Activity::automation(&request);
     let scoped = context.is_scoped();
     let failed = |error| super::request_failure::message(error, activity, scoped);
@@ -731,6 +744,29 @@ impl Cagents {
                 })
                 .map(cosmic::Action::App)
             }
+            Action::DiscardFound { id, found } => {
+                if self.refuse_workspace_write() || self.bot_inspector.mutating.contains(&id) {
+                    return Task::none();
+                }
+                let was_enabled = self.bot_inspector.cache.get(&id).is_some_and(|a| a.enabled);
+                self.bot_inspector.mutating.insert(id);
+                self.bot_inspector.errors.remove(&id);
+                let context = transport::Context::capture();
+                iced::Task::future(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        change_bot_on_client(context, id, Request::DiscardFound { id, found })
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(error.to_string()));
+                    Message::BotInspector(Action::MutationFinished {
+                        id,
+                        was_enabled,
+                        changed_triggers: false,
+                        result: Arc::new(result),
+                    })
+                })
+                .map(cosmic::Action::App)
+            }
             Action::MutationFinished {
                 id,
                 was_enabled,
@@ -1023,6 +1059,17 @@ impl Cagents {
                     .find(|note| note.index == index)
                 {
                     column = column.push(design::caption(note.said.as_str()));
+                    if let Some(found) = &note.holds {
+                        column = column.push(
+                            crate::ui_controls::button::secondary("Discard what it found")
+                                .on_press_maybe((!busy && !modal_open).then(|| {
+                                    Message::BotInspector(Action::DiscardFound {
+                                        id: bot_id,
+                                        found: found.clone(),
+                                    })
+                                })),
+                        );
+                    }
                 }
             }
         } else if let Some(summary) = summary {
@@ -1359,6 +1406,7 @@ mod tests {
             waiting: None,
             blocked: None,
             paused_because: None,
+            failed_because: None,
             trigger_notes: Vec::new(),
             visibility: crate::automations::Visibility::Headfull,
             event: Some(When::External {
@@ -1486,6 +1534,7 @@ mod tests {
             waiting: None,
             blocked: None,
             paused_because: None,
+            failed_because: None,
             trigger_notes: Vec::new(),
             visibility: crate::automations::Visibility::Headfull,
             event: Some(When::External { label: None }),

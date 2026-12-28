@@ -7742,6 +7742,8 @@ fn apply_run_update(
         && run.state == State::Interrupted
         && run.started_ms.is_none()
         && run.provider_key.is_none();
+    // A helper that outlived its daemon may have been handed the prompt.
+    let may_have_prompt = interrupted_before_send && helper_may_have_prompt(tx, id)?;
     let ended_turn_json = match resolved_ended_turn {
         Some(ended_turn)
             if matches!(
@@ -7795,6 +7797,13 @@ fn apply_run_update(
             ended_turn_json,
         ],
     )?;
+    if may_have_prompt {
+        tx.execute(
+            "UPDATE agent_runs SET request = json_set(request, '$.prompt_may_be_sent', json('true'))
+             WHERE id = ?1",
+            [id.to_string()],
+        )?;
+    }
     super::automation_attention::stage(tx, &run)?;
     tx.execute(
         "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
@@ -7814,6 +7823,35 @@ pub(super) fn interrupted_before_send(db: &Connection, run: RunId) -> Result<boo
            AND json_type(request, '$.prompt_unsent') = 'true')",
     )
     .and_then(|mut query| query.query_row([run.to_string()], |row| row.get(0)))
+    .map_err(|error| error.to_string())
+}
+
+/// Whether a claimed `run` was offered to a helper that outlived its daemon,
+/// so that its prompt may have arrived though nobody heard of it.
+fn helper_may_have_prompt(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_runs
+         WHERE id = ?1 AND json_valid(request)
+           AND (json_type(request, '$.retained_send_attempt') IS NOT NULL
+                OR json_extract(request, '$.pre_launch_claim.stage') = 'sending_retained'))",
+        [run.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
+}
+
+/// Whether `run` ended `Interrupted` and its prompt surely reached nobody:
+/// [`interrupted_before_send`], without those a helper may have had.
+pub(super) fn surely_unsent(db: &Connection, run: RunId) -> Result<bool, String> {
+    if !interrupted_before_send(db, run)? {
+        return Ok(false);
+    }
+    db.query_row(
+        "SELECT json_type(request, '$.prompt_may_be_sent') IS NULL
+         FROM agent_runs WHERE id = ?1",
+        [run.to_string()],
+        |row| row.get(0),
+    )
     .map_err(|error| error.to_string())
 }
 

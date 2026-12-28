@@ -50,8 +50,8 @@ mod command_schema;
 mod commands;
 mod damaged;
 pub(super) use automations::{
-    AccountRoute, AccountWait, CANCEL_WAITING, Claimed, PutBack, RanWith, SlotRetry,
-    UnlaunchedPrecheck, UnsentRun,
+    AccountRoute, AccountWait, CANCEL_WAITING, Claimed, PutBack, RanWith, RequestedFiring,
+    SlotRetry, UnlaunchedPrecheck, UnsentRun,
 };
 pub(super) mod console_relaunch;
 mod execution;

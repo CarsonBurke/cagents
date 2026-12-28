@@ -952,6 +952,53 @@ impl Registry {
         Ok(previous)
     }
 
+    /// The run of `id` claimed with the manual `request`, at whatever revision.
+    /// Unlike [`Self::previous_manual_automation_firing`], this only tells what
+    /// became of it, and so refuses no other revision.
+    pub(crate) fn requested_firing(
+        &self,
+        id: Uuid,
+        request: Uuid,
+    ) -> Result<RequestedFiring, String> {
+        let key = occurrence_key(0, &crate::automations::Trigger::Manual { request });
+        let firing: Option<String> = self
+            .db
+            .query_row(
+                "SELECT record FROM automation_firings WHERE automation=?1 AND occurrence_key=?2",
+                params![id.to_string(), key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some(firing) = firing else {
+            return Ok(if history::manual_key_retired(&self.db, id, &key)? {
+                RequestedFiring::Expired
+            } else {
+                RequestedFiring::None
+            });
+        };
+        let firing: Firing = decode(&firing)?;
+        let sent = firing.started_ms.is_some()
+            || match firing.run {
+                Some(run) => self.agent_run(run)?.started_ms.is_some(),
+                None => false,
+            };
+        // Without a run, its own first command was cut off.
+        let cut_off = firing.state == FiringState::Interrupted
+            && match firing.run {
+                Some(run) => super::execution::surely_unsent(&self.db, run)?,
+                None => true,
+            };
+        let current = find_automation(&self.db, id)?
+            .is_some_and(|automation| automation.execution_revision == firing.revision);
+        Ok(RequestedFiring::Found {
+            firing: Box::new(firing),
+            sent,
+            cut_off,
+            current,
+        })
+    }
+
     pub(crate) fn automation_firing(&self, id: Uuid) -> Result<Firing, String> {
         read_firing(&self.db, id)
     }
@@ -2590,7 +2637,8 @@ impl Registry {
         Ok(summary)
     }
 
-    /// As [`summary_now`](Self::summary_now), with why the system paused it.
+    /// As [`summary_now`](Self::summary_now), with why the system paused it
+    /// and why its last run failed.
     fn listed_summary(&self, record: &str) -> Result<Summary, String> {
         let mut summary = self.summary_now(record)?;
         if !summary.enabled {
@@ -2599,6 +2647,15 @@ impl Registry {
                 summary.blocked.is_some(),
                 summary.active_firing.is_some(),
             );
+        }
+        if summary.last_state == Some(FiringState::Failed) {
+            summary.failed_because = read_automation(&self.db, summary.id)
+                .and_then(|automation| last_told(&self.db, &automation))
+                .unwrap_or_else(|error| {
+                    tracing::warn!(id = %summary.id, %error, "cannot tell why an automation failed");
+                    None
+                })
+                .and_then(|firing| firing.diagnostic);
         }
         Ok(summary)
     }
@@ -2761,15 +2818,17 @@ impl Registry {
         definition.settle_account(Some(&automation.definition));
         settle_question(&tx, &mut definition, Some(&automation.definition));
         fill_in_command(&tx, &mut definition, Some(&automation.definition))?;
+        // What only looks different runs nothing, so it needs no open project.
+        let looks_only = definition.only_looks_unlike(&automation.definition);
         // A place saved earlier may have closed since; the next run replaces it.
         let (chosen, saved) = (
             &definition.agent.target,
             &automation.definition.agent.target,
         );
-        if (&chosen.repository, &chosen.placement) == (&saved.repository, &saved.placement) {
-            require_open_project(&tx, &definition)?;
-        } else {
+        if (&chosen.repository, &chosen.placement) != (&saved.repository, &saved.placement) {
             require_project(&tx, &definition)?;
+        } else if !looks_only {
+            require_open_project(&tx, &definition)?;
         }
         let previous_target = read_target_identity(&tx, id, automation.execution_revision)?;
         let target_changed = !previous_target.matches(&target_identity);
@@ -3396,12 +3455,17 @@ fn told_of(db: &Connection, automation: &Automation) -> Result<Option<Firing>, S
     }))
 }
 
-/// How the run the list tells of stands: one under way, or else the newest
+/// How the run the list tells of stands.
+fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringState>, String> {
+    Ok(last_told(tx, automation)?.map(|firing| firing.state))
+}
+
+/// The run the list tells of: one under way, or else the newest
 /// there was. A time skipped because a run was under way says nothing that run
 /// doesn't, and would hide how it ends.
-fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringState>, String> {
+fn last_told(tx: &Connection, automation: &Automation) -> Result<Option<Firing>, String> {
     if let Some(firing) = told_of(tx, automation)? {
-        return Ok(Some(firing.state));
+        return Ok(Some(firing));
     }
     for which in [
         "json_extract(record,'$.skip') IS NOT 'overlap'",
@@ -3421,8 +3485,8 @@ fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringS
         )?
         .next()
         .transpose()?;
-        if let Some(newest) = newest {
-            return Ok(Some(newest.state));
+        if newest.is_some() {
+            return Ok(newest);
         }
     }
     Ok(None)
@@ -5158,6 +5222,22 @@ fn read_firing(db: &Connection, id: Uuid) -> Result<Firing, String> {
         .map_err(|error| error.to_string())?;
     decode(&record)
 }
+/// What [`Registry::requested_firing`] found.
+pub(crate) enum RequestedFiring {
+    None,
+    /// It ended, and has left the history since.
+    Expired,
+    Found {
+        firing: Box<Firing>,
+        /// Whether its agent was sent anything.
+        sent: bool,
+        /// Whether it was interrupted before anything can have been sent.
+        cut_off: bool,
+        /// Whether its automation still is what the run was claimed for.
+        current: bool,
+    },
+}
+
 fn read_firing_key(
     db: &Connection,
     id: Uuid,

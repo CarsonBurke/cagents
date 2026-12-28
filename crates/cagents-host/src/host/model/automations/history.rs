@@ -84,6 +84,20 @@ pub(super) fn require_unretired_manual_key(
     Ok(())
 }
 
+/// Whether the run claimed under `key` has left the history.
+pub(super) fn manual_key_retired(
+    db: &Connection,
+    automation: Uuid,
+    key: &str,
+) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM automation_retired_manual_requests WHERE automation=?1 AND request=?2)",
+        params![automation.to_string(), key],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
 fn cleanup_clear(db: &Connection, firing: &Firing) -> Result<bool, String> {
     let definition = read_definition(db, firing.automation, firing.revision)?;
     // These exact scheduler outcomes never acquire a precheck owner. This also
