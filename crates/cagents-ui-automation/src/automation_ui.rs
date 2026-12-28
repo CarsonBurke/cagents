@@ -1830,6 +1830,13 @@ pub struct State {
     /// changed, a read failed, or one was set aside, since the last
     /// background read began; see [`State::read_owed`].
     changed: bool,
+    /// The list may be out of date likewise. The sidebar shows its bots
+    /// whatever covers it here, so it is read by itself behind a run, a run
+    /// history or Commands, which the reads for `changed` leave it out of.
+    list_changed: bool,
+    /// What covers the list was read last, so the list goes next: neither
+    /// holds the other back by failing or by changing again.
+    list_next: bool,
     /// The list's loaded rows past those a background read just read are
     /// owed, and read by the next [`Action::Tick`] before anything else, so
     /// a long list doesn't read the open automation again for each page. A
@@ -2008,6 +2015,7 @@ impl State {
     /// current non-Commands section to return to when leaving Commands.
     pub fn show_commands(&mut self) {
         if self.section != Section::Commands {
+            self.list_changed |= std::mem::take(&mut self.list_owed);
             self.last_automation_section = self.section;
             self.section = Section::Commands;
             self.returning = None;
@@ -2080,6 +2088,7 @@ impl State {
     /// again once nothing holds that back, as soon as failed reads allow.
     pub fn changed(&mut self) {
         self.changed = true;
+        self.list_changed = true;
     }
 
     /// The daemon says automations, their runs or their receipts changed,
@@ -2087,7 +2096,7 @@ impl State {
     /// daemon answering is reason to read now rather than wait out earlier
     /// failures.
     pub fn told_changed(&mut self) {
-        self.changed = true;
+        self.changed();
         self.read_failures = 0;
     }
 
@@ -2128,6 +2137,7 @@ impl State {
     fn list_settling(&self) -> bool {
         self.list_unconfirmed
             && (self.changed
+                || self.list_changed
                 || self.list_owed
                 || self
                     .pending
@@ -2158,17 +2168,22 @@ impl State {
             && self.run.is_none()
     }
 
+    /// Whether more than the list alone is to be read again.
+    fn page_owed(&self) -> bool {
+        !self.shows_commands()
+            && (self.changed
+                || (self.run.is_none()
+                    && (self.selected_unconfirmed() || (self.returned && self.is_all_history()))))
+    }
+
     /// Whether what is shown is to be read again with [`Action::Tick`] now:
     /// it may be out of date, and no read is in flight, nor an editor or a
-    /// question open, which a read would wait for anyway. An automation whose
+    /// question open, which a read would wait for anyway. Behind Commands
+    /// only the list is, for the sidebar's bots. An automation whose
     /// controls wait to be read, or a run history the user came back to, is
     /// owed that once no run covers it, however the run was left.
     pub fn read_owed(&self) -> bool {
-        !self.shows_commands()
-            && (self.changed
-                || self.list_pages_owed
-                || (self.run.is_none()
-                    && (self.selected_unconfirmed() || (self.returned && self.is_all_history()))))
+        (self.page_owed() || self.list_changed || self.list_pages_owed)
             && self.pending.is_none()
             && self.draft.is_none()
             && self.discard_draft.is_none()
@@ -2329,10 +2344,18 @@ impl State {
             && !self.pending.is_some_and(|(_, pending)| pending.command())
     }
 
+    /// Has what is being read, if anything, read again later: it is let go.
+    fn set_aside_read(&mut self) {
+        if let Some((_, pending)) = self.pending {
+            self.changed = true;
+            self.list_changed |= pending.reads_list();
+        }
+    }
+
     /// Makes way for a notice or link that opens an automation: what was
     /// being read behind it is let go, and read again after it.
     pub fn make_way(&mut self) {
-        self.changed |= self.pending.is_some();
+        self.set_aside_read();
         self.sequence = self.sequence.wrapping_add(1);
         self.pending = None;
         self.history_refresh = None;
@@ -3104,6 +3127,11 @@ impl State {
         let Some(selected) = &self.selected else {
             return;
         };
+        // A run opened from it stays as it is; it is read, and found to be
+        // gone, once the run is closed.
+        if self.run.is_some() {
+            return;
+        }
         let id = selected.id;
         if self.rows.iter().any(|row| row.id == id)
             || !(complete || listed_through.is_some_and(|through| id <= through))
@@ -3355,14 +3383,15 @@ impl State {
             ) if *sequence == expected && result.is_ok()
         );
         // Only a background read reads the list beside an open automation;
-        // anything the person does in between settles what it owed. Ignore
-        // Refresh/Tick while Commands is showing so they don't mutate pending
-        // state, errors, or confirmations behind Commands.
-        if self.shows_commands() && matches!(action, Action::Refresh | Action::Tick) {
+        // anything the person does in between leaves it to be read by itself.
+        // Ignore Refresh while Commands is showing so it doesn't mutate
+        // pending state, errors, or confirmations behind Commands. A Tick
+        // reads only the list then.
+        if self.shows_commands() && matches!(action, Action::Refresh) {
             return None;
         }
         if !matches!(action, Action::Tick | Action::Received { .. }) {
-            self.list_owed = false;
+            self.list_changed |= std::mem::take(&mut self.list_owed);
         }
         // A read that failed is tried again by itself, later each time it
         // fails again; nothing else would tell the pane to.
@@ -3384,6 +3413,7 @@ impl State {
             }
             if pending.reads_list() {
                 self.list_unconfirmed = false;
+                self.list_changed |= read_answered == Some(false);
             }
         }
         if read_answered == Some(false) {
@@ -3639,7 +3669,7 @@ impl State {
                 revision: proposal.revision,
             });
         }
-        if self.shows_commands() && matches!(action, Action::Refresh | Action::Tick) {
+        if self.shows_commands() && matches!(action, Action::Refresh) {
             return None;
         }
         // Switching back to an Automations view from Commands always reveals
@@ -3655,8 +3685,8 @@ impl State {
         {
             self.leave_commands();
             if self.pending.is_some_and(|(_, pending)| !pending.command()) {
+                self.set_aside_read();
                 self.pending = None;
-                self.changed = true;
             }
         }
         if self.discard_draft.is_some() && !action.background() && !action.answers_draft_dialog() {
@@ -3902,6 +3932,7 @@ impl State {
                             self.selected
                                 .as_ref()
                                 .is_some_and(|selected| selected.id == row.id)
+                                && !(complete || through.is_some_and(|through| row.id <= through))
                                 && !self.rows.iter().any(|listed| listed.id == row.id)
                         }) {
                             self.rows.push(row);
@@ -4261,18 +4292,35 @@ impl State {
             // User input owns the next request. Its sequence (or no pending
             // request) fences off the superseded read's eventual response;
             // what a refresh was for is read once the input's own is done.
+            if pending.background_read() {
+                self.set_aside_read();
+            }
             self.pending = None;
-            self.changed |= pending.background_read();
         }
         if matches!(action, Action::Tick) {
-            if self.shows_commands() || self.draft.is_some() || self.confirmation.is_some() {
+            if self.draft.is_some() || self.confirmation.is_some() {
                 return None;
             }
             self.pass_failed = false;
             if std::mem::take(&mut self.list_pages_owed) && self.loaded_list_refresh.is_some() {
                 return self.read_list();
             }
+            // What covers the list is read first, then the list, in turns.
+            let covered = self.run.is_some() || self.is_all_history();
+            if self.list_changed && (!self.page_owed() || (covered && self.list_next)) {
+                self.list_next = false;
+                self.list_changed = false;
+                let error = self.error.clone();
+                let read = self.read_list();
+                self.error = error;
+                return read;
+            }
+            if self.shows_commands() {
+                return None;
+            }
             self.changed = false;
+            self.list_changed &= covered;
+            self.list_next = covered;
             // An automation opened from elsewhere in the window is read
             // before the list, which the next poll reads once, so the list
             // beside it holds every automation rather than that one.

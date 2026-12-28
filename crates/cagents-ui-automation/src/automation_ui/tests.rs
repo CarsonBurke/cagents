@@ -1929,7 +1929,7 @@ fn commands_section_suppresses_automation_polls_and_returns_to_prior_section() {
     assert!(state.shows_commands());
     assert!(
         !state.read_owed(),
-        "Commands suppresses background automation polls"
+        "behind Commands only the list is read, when that changed"
     );
     assert!(state.update(Action::Tick).is_none());
     assert!(state.update(Action::Refresh).is_none());
@@ -5009,6 +5009,127 @@ fn the_list_beside_an_open_automation_follows_changes_and_its_removal() {
             .as_str()
         )
     );
+}
+
+/// Answers background reads until none is owed, or a few times over when one
+/// keeps failing: `unreadable` says that what covers the list can't be read.
+fn answer_covered_polls(state: &mut State, owner: &Automation, list: &[Summary], unreadable: bool) {
+    for _ in 0..4 {
+        if !state.read_owed() {
+            return;
+        }
+        let mut effect = state.update(Action::Tick);
+        assert!(effect.is_some(), "an owed read is made");
+        while let Some(Effect::Request { sequence, request }) = effect {
+            let response = match request {
+                Request::List { after: None, .. } => Ok(Response::Listed(list.to_vec())),
+                _ if unreadable => Err("It can’t be read".to_owned()),
+                Request::ShowFiring { .. } => Ok(Response::Detail(Box::new(run_of(owner)))),
+                Request::History { id: None, .. } => {
+                    Ok(Response::History(history_page(Vec::new(), false)))
+                }
+                other => panic!("unexpected read {other:?}"),
+            };
+            effect = state.update(Action::Received {
+                sequence,
+                result: std::sync::Arc::new(response),
+            });
+        }
+    }
+    assert!(unreadable, "the reads settle");
+}
+
+/// The sidebar lists the bots from the same rows, whatever the pane shows.
+#[test]
+fn an_automation_added_elsewhere_is_listed_behind_a_run_the_history_and_commands() {
+    let owner = automation();
+    let mut added = automation();
+    added.id = Uuid::from_u128(owner.id.as_u128().wrapping_add(1));
+    let list = [owner.summary(None), added.summary(None)];
+    for (covering, unreadable) in [
+        ("run", false),
+        ("run", true),
+        ("history", false),
+        ("history", true),
+        ("commands", false),
+    ] {
+        let mut state = State {
+            rows: vec![owner.summary(None)].into(),
+            list_status: ListStatus::Loaded,
+            history_status: HistoryStatus::Loaded,
+            ..Default::default()
+        };
+        match covering {
+            "run" => state.run = Some(run_of(&owner)),
+            "history" => state.set_section(Section::RunHistory),
+            _ => state.show_commands(),
+        }
+        assert!(!state.read_owed(), "{covering}: nothing changed yet");
+        state.told_changed();
+        answer_covered_polls(&mut state, &owner, &list, unreadable);
+        assert_eq!(
+            state.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [owner.id, added.id],
+            "{covering}, unreadable {unreadable}"
+        );
+        assert_eq!(state.error.is_some(), unreadable, "{covering}");
+        assert_eq!(state.run.is_some(), covering == "run");
+        if covering == "commands" {
+            state.leave_commands();
+            assert!(state.read_owed(), "the pane itself is read once shown");
+        }
+    }
+}
+
+/// Neither holds the other back, by changing all the time or by failing.
+#[test]
+fn an_open_run_and_the_list_behind_it_are_read_in_turns() {
+    let owner = automation();
+    let mut state = State {
+        run: Some(run_of(&owner)),
+        list_status: ListStatus::Loaded,
+        ..Default::default()
+    };
+    let mut lists = Vec::new();
+    for _ in 0..4 {
+        state.told_changed();
+        let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
+            panic!("a read is owed");
+        };
+        let list = matches!(request, Request::List { .. });
+        lists.push(list);
+        state.told_changed();
+        let result = if list {
+            Err("The daemon is busy".to_owned())
+        } else {
+            Ok(Response::Detail(Box::new(run_of(&owner))))
+        };
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(result),
+        });
+    }
+    assert_eq!(lists, [false, true, false, true]);
+}
+
+#[test]
+fn an_automation_removed_elsewhere_leaves_the_list_but_not_its_open_run() {
+    let owner = automation();
+    let mut state = State {
+        rows: vec![owner.summary(None)].into(),
+        list_status: ListStatus::Loaded,
+        selected: Some(owner.clone()),
+        run: Some(run_of(&owner)),
+        notice: Some(CANCELLATION_REQUESTED.into()),
+        ..Default::default()
+    };
+    // The run is still going, so what was asked of it still stands.
+    state.run.as_mut().unwrap().firing.id = Uuid::from_u128(9);
+    state.told_changed();
+    answer_covered_polls(&mut state, &owner, &[], false);
+    assert!(state.rows.is_empty());
+    assert!(state.run.is_some() && state.selected.is_some());
+    assert_eq!(state.notice.as_deref(), Some(CANCELLATION_REQUESTED));
 }
 
 #[test]

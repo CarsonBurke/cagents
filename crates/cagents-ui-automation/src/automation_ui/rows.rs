@@ -765,6 +765,13 @@ mod tests {
         assert!(matches!(request, Request::ShowFiring { .. }));
         let detail = state.run.clone().unwrap();
         received(&mut state, sequence, Response::Detail(Box::new(detail)));
+        // The list behind it is read by itself, for the sidebar's bots.
+        let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
+            panic!("the list is read");
+        };
+        assert!(matches!(request, Request::List { .. }));
+        let rows = state.rows.to_vec();
+        received(&mut state, sequence, Response::Listed(rows));
         assert!(!state.read_owed());
         for action in leaves {
             state.update(action.clone());
