@@ -4521,339 +4521,70 @@ Published releases still come from `scripts/build-release-linux`; see
 
 ## Rehearsing an update
 
-`scripts/rehearse-update` runs installed archives in a disposable user environment.
-It measures what an update does to two windows, their saved panes, channels,
-agents, chats, terminals and a long-lived terminal child. It never builds or
-changes product code. Use a fresh, absent root outside a checkout, under
-`/var/tmp`, `/tmp` or `/dev/shm`, at most 40 bytes long, such as `/var/tmp/cr/u1`.
-`init` records its absolute path in `.rehearse-update`; `cleanup` requires that
-marker to match the root before removing it.
-
-Run from a genuine user shell. A hosted agent uses plain `ssh fw16`; never
-remove or forward `CAGENTS_AGENT_AUTHORITY`, `CAGENTS_AGENT_TOKEN` or
-`CAGENTS_SESSION_TOKEN` to bypass the harness's refusal. On fw16, fetch the
-branch and use your own worktree under the repository's `.worktrees/`.
-
-Each input directory must contain
-`cagents-VERSION-x86_64-unknown-linux-gnu.tar.gz` and `SHA256SUMS`. Supply the
-matching revision's `install.sh`, for example from `git show SHA:install.sh`.
-The archive bytes, rather than the harness checkout, select the tested code.
+`scripts/rehearse-update` makes the private user that updates are rehearsed in, with
+installed archives rather than a build of this checkout. `scripts/prove-update`,
+`scripts/prove-network` and `scripts/release-canary` work in one, and say whether an
+update is good: use them for that, see [Proving updates](#proving-updates). Use this
+script by itself to look around in such a user.
 
 ```sh
-scripts/rehearse-update --root /var/tmp/cr/u1 run \
-  --old-dir /var/tmp/cagents-rehearsal/builds/0.1.3+local.991daa43e \
-  --old-version 0.1.3+local.991daa43e \
-  --old-installer /var/tmp/cagents-rehearsal/builds/0.1.3+local.991daa43e/install.sh \
-  --new-dir /var/tmp/cagents-rehearsal/builds/0.1.3+local.d25093651 \
-  --new-version 0.1.3+local.d25093651 \
-  --new-installer /var/tmp/cagents-rehearsal/builds/0.1.3+local.d25093651/install.sh \
-  --answer yes
+root=/var/tmp/cr/u1
+scripts/rehearse-update --root $root init
+scripts/rehearse-update --root $root install RELEASE_DIR VERSION RELEASE_DIR/install.sh
+scripts/rehearse-update --root $root feed FEED
+scripts/rehearse-update --root $root desktop start --limit 300
+scripts/rehearse-update --root $root launch main
+scripts/rehearse-update --root $root drive --json observe --no-text
+scripts/rehearse-update --root $root env cagents agent list
+scripts/rehearse-update --root $root cleanup
 ```
 
-The scenario installs OLD, starts a KWin virtual desktop with nested niri,
-opens the main and `second` windows, seeds offline work, records and captures
-both windows, stages NEW, and invokes the staged CLI's `daemon upgrade` on a
-controlling pseudo-terminal. `--answer` responds to each observed `[Y/n]`
-confirmation; `--yes` instead passes the updater's approval flag. `--working`
-is typed at the choice offered while agents are mid-turn (empty presses Enter,
-which waits for them; `i` interrupts them). `--stop` is typed at the destructive
-stop list; it defaults to empty, which cancels, so a rehearsal stops panes only
-with `--stop stop`, as a person would type. Extra upgrade flags use
-`--upgrade-arg=--interrupt`; the harness adds no policy automatically. Refusals are measured outcomes: even
-a deliberately expected refusal, such as `--uncarryable`, reports `Outcome: FAIL`.
+`--help` lists the commands. `stop` ends everything and keeps the files; `cleanup`
+removes them too, so copy what you need first.
 
-NEW's own worker runs this staged path, as it does for `scripts/install-local`.
-Update from the app and OLD's installed worker
-runs the whole update, including the checks after NEW starts. Add `--feed DIR`
-to rehearse that path: DIR is a file feed holding NEW's signed bundle
-(`scripts/release feed`), and the feed's archive must match `--new-dir`. OLD's
-own `cagents daemon upgrade --version NEW` then finds NEW in the feed and starts
-the update worker the app's Update button starts; the CLI, rather than a window,
-answers its review. A rehearsal or development
-build reads the feed as `CAGENTS_UPDATE_FEED`. An unmodified published build
-ignores that variable and asks github.com, and the private user's curl answers
-those release URLs from the feed, so the published previous release can be the
-OLD side when NEW's bundle carries a signature from a key in
-`src/update/release-keys.pub`; a published build ignores rehearsal keys. On the
-staged path, an update that exits 0 passes only when its status ends `Complete`
-for NEW with no refusal. On the in-app path OLD's worker writes that status and
-OLD's CLI exits on it, and a worker older than NEW may record Failed for an
-update NEW's windows rightly accept (#3877). There NEW must be serving and every
-window must reopen on NEW. No window may show "Update failed" or "Update not
-installed" from reopening until the worker has exited and 12 seconds more.
-After that, the harness reads settled header tooltips and opens any notices
-control. For completed updates with bundled header icons, it hovers positions
-that could contain a control and checks the remaining positions again for any
-newly painted controls. It reuses OCR for identical image tiles. An update
-control asking to retry or reopen fails the run, as does any error notice or
-warning about the update. All of
-it is kept in `records/after/update-shown.json`. Only OLD's protocol refusal
-of NEW becomes a note in the report; any other status that is not `Complete`
-still fails the run. The Notes also say when a window was seen confirming
-"Updated to cagents NEW". The watch is not expected to see that confirmation,
-so the Notes say nothing when it was not seen. The confirmation is a notice
-whose text is painted only in the notices popover or tooltip. It retires after
-six seconds of the window being focused. Each round focuses every window in
-turn, and the popovers are opened only after the job has settled, by which
-time those six seconds have been spent. Add `--empty-window` to open a third window holding nothing:
-reopened, it reports ready at once, so its first read of the status races
-OLD's worker still verifying NEW. Add `--restart-after-update`, on either path, to then close
-every window, stop NEW's daemon and reopen the windows, as after a reboot. It
-runs once the update has passed, and requires new window processes and a new
-daemon. The windows must still show no failure
-(`records/after/update-shown-after-restart.json`); there an error notice
-counts only when it is about the update, since stopping the daemon ends its
-terminals and the windows rightly say so. The update's status
-must then read `Complete` for NEW with no refusal: by then NEW has had its
-chance to settle a Failed record from OLD's worker. The private runtime
-directory is not cleared, as a reboot would clear it. It can't be combined
-with `--ceditor`.
+- The root must be new, outside a checkout, below `/var/tmp`, `/tmp` or `/dev/shm`, and
+  at most 40 bytes long. `init` writes its path to `.rehearse-update` in it, and
+  `cleanup` removes nothing without that.
+- `init` refuses a root with a `.git` in its ancestry, as recovery storage does. A
+  sandbox that masks `.git` in its writable roots (Codex's does) leaves an empty
+  `/tmp/.git` or `/var/tmp/.git` behind. When the refusal names one, use a `/dev/shm`
+  root and clean it up afterwards, and run the tests with
+  `REHEARSE_UPDATE_TEST_PARENT=/dev/shm`.
+- Run it from a genuine user shell. A hosted agent uses plain `ssh fw16`; never remove
+  or forward `CAGENTS_AGENT_AUTHORITY`, `CAGENTS_AGENT_TOKEN` or `CAGENTS_SESSION_TOKEN`
+  to get past the refusal. On fw16, use your own worktree under `.worktrees/`.
+- A directory to install from holds `cagents-VERSION-x86_64-unknown-linux-gnu.tar.gz` and
+  `SHA256SUMS`. Take `install.sh` from the same revision.
+- A feed is a folder with GitHub's layout, see `scripts/release feed`. A rehearsal or
+  development build reads it as `CAGENTS_UPDATE_FEED`. A published build ignores that: up
+  to 0.2.19 it asks github.com with `curl`, and the private user's answers from the feed;
+  later ones ask by themselves, through the proxy that `scripts/prove_update_github.py`
+  is. A published build only takes a bundle signed with a key in
+  `src/update/release-keys.pub`.
+- The root owns `HOME`, the XDG directories, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, and
+  offline providers come before every real one on `PATH`. That is no network sandbox.
+- Terminals and their holders do register transient scopes with the real systemd user
+  manager, as an installed cagents does: `src/daemon/process_scope.rs` and
+  `src/upgrade.rs` connect to `/run/user/UID/systemd/private`. `stop` finds this root's
+  scopes by their processes' private `HOME` or `XDG_RUNTIME_DIR`, fails if one of them
+  survives, and never stops another.
+- The desktop holds one of the host's native slots (`/var/tmp/cagents-fw16-native.lock`,
+  or `CAGENTS_EVIDENCE_NATIVE_LOCK`). `desktop start` waits in their queue for as long as
+  it takes; only its start after that is limited, to five minutes. Don't run it inside
+  `scripts/native-evidence`, which holds a slot of its own. Keep sessions short.
 
-`init` refuses a root with a `.git` in its ancestry, as recovery storage does.
-A sandbox that masks `.git` in its writable roots (Codex's does) leaves an empty
-`/tmp/.git` or `/var/tmp/.git` behind. When the refusal names one, use a
-`/dev/shm` root and clean it up when the run ends, and run the harness tests
-with `REHEARSE_UPDATE_TEST_PARENT=/dev/shm`.
+The script's own tests need no compositor, archive or build, and run with the other
+[script contracts](#testing):
 
-Add `--ceditor /var/tmp/cagents-rehearsal/builds/ceditor-07e7efc/bin` to launch
-that build with its matched `cagents` and `cagentsd`, in the same private runtime.
-The scenario verifies its mapped window too. To verify the editor shipped with
-NEW, use `--bundled-ceditor`. After the successful update and any requested
-restart, the scenario opens the private user's installed `ceditor` command. It
-checks that the editor paints a window from the selected release, the public
-CLI reports the same version, and the matched daemon is still serving.
-It saves the result in `records/after/bundled-ceditor.json` and the window in
-`shots/after-ceditor.webp`.
+```sh
+mise run test:scripts "update rehearsal"
+/usr/bin/python3 -I -B tests/rehearse_update.py -v
+```
 
-The default seed includes Claude
-chat and console agents, an offline Codex app-server, two untitled conversations
-in one project, a channel containing ` Details: `, a shell and `sleep 86400`.
-Use `--untitled 0|1|2`, `--no-codex`, `--no-console` and `--no-child` to vary that baseline.
+From a hosted agent's shell, those in which the script has to act are skipped, since it
+refuses inherited authority; a plain `ssh fw16` shell runs them.
 
-Use `--scale-chats 120` to rehearse a daemon that has run for days: it also
-opens that many chats, every third one Codex, across both projects. Each opens
-with `--scale-entries` earlier messages (default 400) of about `--scale-bytes`
-each (default 1536), then settles idle, so the update records long transcript
-pages without treating the chats as working. The Claude fake reads
-`fixture-long-history` and `fixture-first-turn-seconds` at launch, and the
-Codex peer reads `history` from `codex-fixture.json`; the seed removes those
-settings once every scale chat is idle, so later launches are unaffected.
-Spawns wait for a free slot, as the daemon runs at most eight agents a person
-starts at once, so seeding 120 chats takes several minutes; it therefore cannot
-be combined with the working or natural-idle cases, whose Codex turn would end
-first. `scale-seed.json` records the counts and seeding time.
-
-Use `--queue-behind N` to rehearse work waiting behind a running turn. Once
-the seed is verified, it sends `chat-alpha`, whose first turn is still running,
-N prompts with `agent send` and, after the first of them, one message with
-`send`. Each holds a unique token. The daemon holds at most 64 prompts and
-messages behind a run, so N is at most 63, or 62 with `--send-while-draining`. `--send-while-draining` also sends
-one prompt the first time the confirmed update waits for turns to finish,
-which the update must hold for NEW. The update waits only for conversations it
-replaces, not for the carried Claude chat, so give it one to wait for, such as
-`--codex-pause 60`. Otherwise it moves on to saving windows at once, and the
-daemon refuses that prompt until the update ends, which makes the case
-invalid. `--queue-behind` needs `--turn-seconds SECONDS`,
-which has every turn of `chat-alpha` end by itself after that long, the first
-included, so a queue keeps the agent working. Other seeded Claude sessions keep
-their usual turns. The update carries the Claude
-chat's retained actor, running turn and all, so the queue moves only once that
-turn ends. Make the turn outlast seeding and the update's review, or the queue
-starts before confirmation. The seed writes it to
-`home/.claude/fixture-turn-seconds` until `chat-alpha`'s provider has started.
-
-The Claude fake appends each turn's start and end to
-`home/.claude/fixture-turns.jsonl`. Each line names the time, the provider's
-process, the executables above it (the `cagentsd` that started it among them)
-and the prompts it took. A provider carried across the update keeps OLD's
-holder above it, so the scenario also records who holds the daemon lock
-(`logs/daemon-owners.json`). After the update, the scenario waits for every
-queued run on NEW and writes `records/after/queued-work.json`. The run fails
-if an item started more than once or never, appears in the transcripts other
-than once, started out of the order it was sent, or started after confirmation
-while OLD still held the daemon lock. It also fails if a run ended other than succeeded, or if an
-update transcript line calls work lost or not sent. With
-`--upgrade-arg=--wait-for-idle` and `--turn-seconds`, at least one queued item
-must have been left for NEW. The drain, from confirmation to closing windows,
-must also end within 15 seconds of the Codex turns that were running at
-confirmation (in `logs/codex-provider.jsonl`), since those are what it waits
-for. The update's phases
-and their times are in `logs/update-phases.json`, and the report's "Queued
-work" section lists the key numbers. In every scenario, each Claude transcript
-recorded in `records/before/transcripts.json` must be an unchanged prefix of
-itself afterwards (`records/after/transcripts.json`).
-
-`--hold-modifier` presses the private New terminal shortcut twice before the
-baseline record. The first terminal it opens sees the shortcut's modifiers go
-down, then loses focus to the second before they come up, so its view never
-releases them (#5564). `held-modifier.json` names both terminals. The CLI
-cannot show whether the hold took: an OLD without the fix refuses the update
-with "Terminal input or control is still pending".
-Add `--held-tui` to also start `vi` in that terminal with `terminal write`,
-which leaves the hold in place. The result is an idle, unviewed TUI holding a
-modifier. The update must not refuse for it, and `vi` must still be running
-there afterwards.
-
-`--expect-continued-run` requires the seeded Codex agent's run, which the
-update stops (#5571), to carry on as the same run. Its run must end Succeeded,
-and its conversation must start a new turn after confirmation, before the run
-ends. The Codex turn must still be running when you confirm, so pair this
-option with a long `--codex-pause` such as 90, and don't use `--wait-for-idle`.
-
-`--background-agents` also seeds `chat-subagents`. It is a Claude chat whose
-busy first turn starts two background agents: the fake's `fixture-subagents`
-switch is present only while that chat's provider starts. No update output may
-refuse its background agents or a pending terminal. The review must do one of
-two things:
-- Name the chat. If the update interrupts the chat's turn, the review must
-  have said so.
-- Carry the chat on. The review counts it under Keep running, its turn is not
-  interrupted, and the same run is still running after the update.
-
-All three options record what they found in `records/after/carried.json`.
-
-Four options change a person's work while the confirmed update is under way.
-Each opens its own chats and terminals after the baseline record, so the
-comparison ignores them, and what they found is in `during-update.json`:
-
-- `--close-while-waiting` closes a listed chat and terminal and renames another
-  chat while the update waits for turns to finish. It must not ask again. It
-  needs `--upgrade-arg=--wait-for-idle` and a Codex turn that lasts, such as
-  `--codex-pause 90`.
-- `--terminals-in-handover` has a terminal exit by itself as the daemon is
-  handed over, and opens another as soon as a daemon accepts it. The update
-  must still be verified.
-- `--kill-holder-in-handover` kills a terminal's holder, and so its program, at
-  that moment. The update must be recorded unverified and name the terminal.
-  Such an update has failed, so the run reports `Outcome: FAIL`; the Notes say
-  that it was recorded as it must be.
-- `--confirm-twice` replaces the private holder directory with a file once the
-  confirmed inventory is saved, as `--uncarryable` does, and restores it when
-  the update asks again. Confirmed again, the same update must complete. It
-  rehearses NEW's worker, so it can't be combined with `--feed`.
-
-`--unsent-text` types a sentence into the seeded Claude chat in the main window
-and another into the seeded Codex chat in the second one, and sends neither.
-After the update each must still be in its composer, and must not have been
-sent. With `--restart-after-update` they are checked again after the restart,
-and with `--go-back` after OLD runs again.
-
-`--held-approval` also opens a Claude and a Codex chat whose turns ask to run a
-command and wait for the person. After the update, a request that still waits
-is answered with `agent answer`, and its run must then succeed. One that no
-longer waits must have ended its run; a run that still reads as waiting, with
-nothing left to answer, fails the rehearsal. The report's Notes say which
-happened to each.
-
-`--automation-work` creates an automation that is on, runs in the background
-and has one run waiting for the person to allow a command. After the update the
-automation must be set up as it was and still be on, and the run must succeed
-once `agent answer` answers it, or have ended. A run that was interrupted turns
-its automation off, so it fails the rehearsal. A branch is then
-marked for the steward queue on NEW. It must still be marked after
-`--restart-after-update`, and after `--go-back unconverted` once NEW runs
-again. A converted store has no place for the queue, so
-`--go-back converted` empties it.
-
-`--go-back` returns to OLD once the update has been checked. `--go-back
-converted` follows [Daemon](daemon.md#failure-and-rollback): it closes the
-windows, stops NEW's daemon, runs NEW's `daemon downgrade-store` with the
-schema OLD's store had, and selects OLD, which must then serve every seeded
-agent, channel and automation. `--go-back unconverted` leaves the conversion
-out and records what OLD's windows show. Either then selects NEW again and
-requires everything to be back. All these options record what they found in
-`unfinished.json`.
-
-`--permission-reviewer` rehearses the Permission reviewer becoming a built-in
-automation (#7964). Use it with a source that still has the reviewer's own
-`cagents permission-reviewer` command (0.2.9 through 0.2.12). Through that
-command, the seed sets a 45-minute reuse time and turns the reviewer on. It
-then opens `codex-reviewed`, a Codex chat in the `Permission rehearsal`
-channel. Its turn asks to run the tests and waits for approval. The offline
-Codex peer plays the reviewer agent too, and the reviewer approves the
-request. The seed turns the reviewer off for that chat and requires an open
-reviewer agent. After the update, NEW must have the built-in Permission
-reviewer, enabled, with the 45-minute reuse time. It must keep the decision
-and opt-out, and every agent the old reviewer kept open must be closed. The
-comparison accepts only the closing of those agents, their conversations and
-their channel. Every other seeded chat, agent and terminal must survive as
-usual. The evidence is in `permission-reviewer.json` and
-`records/after/permission-reviewer.json`. The option needs the seeded Codex
-chat and a completed update.
-
-Use `--codex-pause 90` to keep the offline Codex turn active at the update
-prompt. `--codex-never-confirm-interrupt` acknowledges interruption without a
-completion receipt; `--codex-never-confirm-close` retains the connection to
-exercise Prepared recovery. These options configure the same fake peer through
-the private root's `codex-fixture.json`, restoring its `CAGENTS_TOOL_ROWS_*`
-settings after native launches filter the caller's environment. Accepted turn
-notifications and interruption requests are recorded in
-`logs/codex-provider.jsonl` with their thread and turn identities.
-
-Use `--expect-refusal interrupt` with the unconfirmed-interrupt peer, or
-`--expect-refusal cancel --answer no` to decline the review. These scenarios
-pass only when the exact expected refusal preserves OLD's installed version,
-daemon process, windows and inventory. The interrupt scenario also checks its
-30-second settlement bound and absence of an interrupted receipt.
-`--require-prepared` records the checkpoint transitions and requires this job's
-source proof in Prepared. `--plain-restart` then exercises an ordinary daemon
-start after recovery: it pins only the private daemon by its socket peer,
-executable, namespace and lock, simulates a crash with a pidfd, and verifies the
-original census again through the public command. Both windows must reopen the
-paused history and console without starting provider work. The original
-recovered views and records remain under `recovered/`.
-
-Comparison qualifications use the shared update census verifier's fresh usable
-outcome, bound to this job and the original census bytes. That outcome can
-account for a paused conversation; it cannot excuse a missing pane, changed
-thread or recipe, replacement run, or unrelated daemon. A history presentation
-must match the exact source projection, and a console relaunch must retain its
-pane and Running run while selecting this successful job's target executable.
-Cancellation additionally needs the typed interruption choice and its matching
-accepted parent-turn receipt. Raw changes remain in the report alongside each
-qualified disposition.
-
-`--stall-window-after-flush SLOT` injects a window that stalls after saving: it
-SIGSTOPs that source window once its `final_flush complete=true` record appears
-and its diagnostics append has released the lock. `--stall-suppress-flush` also
-removes that record, so the update cannot prove the save, and
-`--stall-resume-after SECONDS` continues the window later. `--stall-under-lock`
-instead stops the window while that append still holds the diagnostics lock.
-`window-close-trace.jsonl` labels each injection and records whether the stop
-landed under the lock, attributed to the window's own pid in `/proc/locks`.
-
-Optional problem states each have their own switch:
-
-- `--no-init`: a Claude peer that accepts work without reporting a session ID.
-- `--exit-mid-turn`: a Claude peer that exits without a completion receipt.
-- `--ignore-term`: a terminal job that ignores SIGTERM.
-- `--uncarryable`: a live job plus OLD's `prepare-upgrade --yes
-  --no-relaunch-agents` probe. Local jobs normally carry, so this option
-  temporarily replaces the private holder registry directory with a file,
-  retaining the directory beside it. This makes preservation unavailable and
-  exercises the active-job refusal. `stop` restores the directory before
-  cleanup. If preparation unexpectedly succeeds, it can stop the private
-  daemon; the report identifies that outcome.
-- `--unreachable`: SIGSTOP the selected terminal's private holder.
-- `--fail-new-daemon`: create a checksum-verified fault archive in the marked
-  private root before staging, with a daemon entrypoint that exits 1 on normal
-  startup. The input archive stays unchanged. Informational,
-  source-inspection and store-maintenance commands still use the candidate's
-  real binary. The scenario requires the worker to report this failure, restore
-  OLD as `current`, serve daemon requests again, reopen OLD's windows and retain
-  the seeded work. The fault and original binary digests are saved in
-  `logs/startup-fault.txt`; `logs/daemon-start-failure.txt` records actual
-  execution. This option never modifies either input archive. Use `--no-console`
-  to test rollback with ordinary terminals. With a managed console, add
-  `--expect-console-refusal` instead: the scenario requires a refusal before
-  startup, no execution receipt, the original daemon serving and all work intact.
-
-Use `--expect-refusal window-startup` with a checksum-verified candidate
-whose UI exits before presenting a frame. Pass the same fault archive in a
-signed file feed to exercise the release worker. On Linux, the release worker
-comes from OLD, so OLD must include the first-frame check and NEW must request
-a daemon replacement. The rehearsal requires the original daemon, windows and
-inventory to survive the refusal and checks the recorded failure message.
+### An update that didn't finish
 
 If the selected daemon has recovered and a real saved workspace fails to
 reopen, the update reports `cagents daemon reopen-update-windows --job JOB`.
@@ -4876,82 +4607,6 @@ checkpoint, original census, claim and private update log for investigation.
 Check daemon status and terminal inventory without autostart. Do not delete the
 claim, relabel it as settled, or restart an older daemon to bypass this refusal.
 
-A seeded state does not guarantee a particular refusal on every revision.
-`seeds.json` preserves spawn results, OLD's actual inventories, verification
-failures and the preparation probe. Retained Claude actors can carry work
-without an exact resume ID on builds that support that protocol.
-
-The root owns HOME, XDG directories, XDG_RUNTIME_DIR, CLAUDE_CONFIG_DIR and
-CODEX_HOME. Fakes precede every real provider on PATH. This is environment and
-fixture isolation, not an OS network sandbox. The installed daemon and editor
-service use that private namespace. Terminals and holders deliberately register
-transient scopes with the real systemd user manager for update fidelity, just
-as the development runner does: `src/daemon/process_scope.rs` and
-`src/upgrade.rs` connect to the hard-coded `/run/user/UID/systemd/private`.
-Before killing private processes, `stop` attributes their cgroup scope names
-using their private HOME or XDG_RUNTIME_DIR. It then checks the real user
-manager's running scopes and fails if any attributed scope survives. It never
-stops a unit it did not attribute to this root.
-
-The desktop holds
-`/var/tmp/cagents-fw16-native.lock` (override with
-`CAGENTS_EVIDENCE_NATIVE_LOCK`), shared with native evidence work. `desktop start`
-waits in that lock's queue for as long as it takes, reporting every five minutes;
-only the desktop's startup after it takes the lock is bounded (five minutes), so a
-busy host delays a rehearsal instead of failing it. `run` stops its desktop and all
-private processes on completion; keep manual sessions short.
-Do not run the harness inside `native-evidence`: both acquire the same native
-lock, so the inner invocation would wait on its caller.
-
-`report.txt` contains elapsed time, time queued for native desktop admission,
-elapsed time excluding that queue, step durations, the complete update
-transcript, prompts, refusals, comparison changes and seed verification.
-`records/before/` and
-`records/after/` contain CLI envelopes and stable `snapshot.json` inventories,
-including read-only SQLite/WAL card and terminal recipe rows for each window.
-`shots/` contains a WebP for each mapped window before and after. A missing
-inventory is an evidence failure, not proof that no items existed. A nonzero
-exit means an update refusal, lost/changed state, or a harness/evidence failure;
-read the report to distinguish them. Healthy completion and chat resumption
-are listed as changes without being counted as losses.
-
-For a manual investigation, compose the same commands:
-
-```sh
-scripts/rehearse-update --root /var/tmp/cr/u1 status
-scripts/rehearse-update --root /var/tmp/cr/u1 compare before after
-# On a manually initialized/installed root:
-scripts/rehearse-update --root /var/tmp/cr/u2 desktop start --limit 300
-scripts/rehearse-update --root /var/tmp/cr/u2 launch main
-scripts/rehearse-update --root /var/tmp/cr/u2 launch second
-scripts/rehearse-update --root /var/tmp/cr/u2 seed --no-init
-scripts/rehearse-update --root /var/tmp/cr/u2 record before
-scripts/rehearse-update --root /var/tmp/cr/u2 drive --json observe --no-text
-scripts/rehearse-update --root /var/tmp/cr/u2 desktop stop
-scripts/rehearse-update --root /var/tmp/cr/u2 cleanup
-```
-
-`env CMD...` runs inside the private user; `app CMD...` also receives the nested
-display. `ceditor start BIN_DIR`, `record NAME`, `shot NAME` and `update DIR
-VERSION INSTALLER --answer yes` are available separately. `stop` retains evidence;
-`cleanup` stops everything and removes the marked root. Copy reports and images
-elsewhere before cleanup.
-Without a running desktop, `record NAME` records no windows and expects no window stores; comparing a record taken with a desktop to one taken without reports the difference.
-
-The harness's pure checks need no compositor, archive or Rust build, and CI
-runs them as the `update rehearsal` job of the script contracts (see [Testing](#testing)):
-
-```sh
-mise run test:scripts "update rehearsal"
-/usr/bin/python3 -I -B tests/rehearse_update.py -v   # one suite
-```
-
-From a hosted agent's shell, the nine tests that need the harness to act skip,
-since it refuses inherited authority; CI and a plain `ssh fw16` shell run them.
-The tests of that refusal still run.
-The two that run `stop` also skip where the user has no systemd user manager,
-and the startup bind fixture's check skips without a C compiler.
-
 ## Proving updates
 
 `scripts/prove-update` moves a working cagents from version to version and counts
@@ -4960,7 +4615,7 @@ starts it again: a private user with offline providers that log every prompt the
 get. Chats are in the middle of a turn when the service changes, and afterwards
 each turn and terminal is compared with what its provider or shell noted, and each
 Claude chat's whole transcript with what it was sent. Run it on fw16 from a plain
-`ssh`, as the rehearsal.
+`ssh`, as [the private user](#rehearsing-an-update) needs.
 
 ```sh
 # Between directories that hold a matched cagents and cagentsd:
@@ -5009,7 +4664,8 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
 - `--button` clicks Update in the window. Otherwise `cagents update` asks for the same.
 - `--report REPORT.json` also keeps the pictures of a run with failures, in `REPORT.shots/`.
 - `--app` goes through what people do with the app once the update is over, in
-  `scripts/prove_update_app.py`: it makes, runs and pauses a bot, deletes a worktree
+  `scripts/prove_update_app.py`: it makes, runs and pauses a bot, sends a message
+  behind two prompts, which has to go into the running turn before them, deletes a worktree
   before and after closing the terminal in it, stops a turn with a prompt waiting and
   reopens a chat whose provider was killed. With `--windows` it also presses the main
   controls with the pointer: tabs and their x (focused or not), the sidebar and its search,
@@ -5021,7 +4677,11 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
 - `--restart` closes the window in the end, stops the service and starts both again, as
   after a reboot. The bots and channels from before must all be there and every chat's
   conversation whole. Terminals end with a service that is stopped, so a new one must
-  open and take a line. Those of before have to outlive the update itself.
+  open and take a line. Those of before have to outlive the update itself. With
+  `--windows`, a bot that goes on in one chat also runs before the update, after it and
+  after the restart, with its chat in view: the pane must follow it, and all its runs must
+  be in one conversation. Releases up to 0.2.19 give a bot's chat away once a window
+  shows it, so under those it isn't opened.
 - `--computers 3` links three private users, over an `ssh` of its own, and presses
   Update on the first.
 

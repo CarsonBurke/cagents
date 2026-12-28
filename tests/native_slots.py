@@ -1,12 +1,16 @@
 #!/usr/bin/python3
 """Contract tests for scripts/native_slots.py: arrival order, release and cancellation."""
+import contextlib
 import fcntl
 import os
 import select
+import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 from pathlib import Path
@@ -242,6 +246,93 @@ class NativeSlots(unittest.TestCase):
         finally:
             os.close(queue)
             os.close(slot)
+
+    def test_a_waiter_that_is_stopped_or_killed_leaves_nobody_to_take_the_slot(self) -> None:
+        for way, status in (("stop file", 75), ("killed", -signal.SIGKILL)):
+            with self.subTest(way=way):
+                holder = self.take(1)
+                self.assertEqual(self.outcome(holder), "slot 0")
+                stop = Path(self.directory.name) / "stop"
+                stop.unlink(missing_ok=True)
+                with self.waiting("--stop", str(stop)) as waiter:
+                    self.queued(1)
+                    [line_child] = self.children(waiter)
+                    child = os.pidfd_open(line_child)
+                    try:
+                        if way == "killed":
+                            waiter.kill()
+                        else:
+                            stop.touch()
+                        self.assertEqual(waiter.wait(timeout=HANG_GUARD), status)
+                        # It had this test's open file, so a slot it took would stay taken.
+                        self.assertEqual(select.select([child], [], [], HANG_GUARD)[0], [child])
+                    finally:
+                        os.close(child)
+                    self.release(holder)
+                    self.assertFalse(held(self.lock))
+
+    def test_a_waiter_killed_before_its_child_can_die_with_it_leaves_none_waiting(self) -> None:
+        folder = Path(self.directory.name)
+        ready, go_on = folder / "ready", folder / "go-on"
+        shim = folder / "bin/setpriv"
+        shim.parent.mkdir()
+        setpriv = shutil.which("setpriv")
+        shim.write_text(f"#!{sys.executable}\nimport os, sys, time\nfrom pathlib import Path\n"
+                        f"Path({str(ready)!r}).touch()\nwhile not Path({str(go_on)!r}).exists(): time.sleep(.01)\n"
+                        f"os.execv({setpriv!r}, [{setpriv!r}, *sys.argv[1:]])\n")
+        shim.chmod(0o755)
+        holder = self.take(1)
+        self.assertEqual(self.outcome(holder), "slot 0")
+        with self.waiting(path=f"{shim.parent}:{os.environ['PATH']}") as waiter:
+            try:
+                deadline = time.monotonic() + HANG_GUARD
+                while not (ready.exists() and self.children(waiter)
+                           and self.unread(self.children(waiter)[0]) == 1):  # it may go on once it reads that
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                child = os.pidfd_open(self.children(waiter)[0])
+                try:
+                    waiter.kill()
+                    waiter.wait(timeout=HANG_GUARD)
+                    go_on.touch()
+                    self.assertEqual(select.select([child], [], [], HANG_GUARD)[0], [child])
+                finally:
+                    os.close(child)
+                self.release(holder)
+                self.assertFalse(held(self.lock))
+            finally:
+                go_on.touch()
+
+    @contextlib.contextmanager
+    def waiting(self, *arguments: str, path: str | None = None):
+        """A process that waits for the only slot, on open files of this one."""
+        queue = os.open(f"{self.lock}.queue", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        slot = os.open(self.lock, os.O_WRONLY | os.O_APPEND)
+        waiter = subprocess.Popen(
+            [sys.executable, "-I", str(SCRIPT), "acquire", "--queue-fd", str(queue), "--slot-fd", str(slot),
+             "--parent-pid", str(os.getpid()), *arguments],
+            env={**os.environ, "CAGENTS_EVIDENCE_NATIVE_SLOTS": "1", "PATH": path or os.environ["PATH"]},
+            pass_fds=(queue, slot), stdout=subprocess.DEVNULL)
+        try:
+            yield waiter
+        finally:
+            if waiter.poll() is None:
+                waiter.kill()
+            waiter.wait()
+            os.close(queue)
+            os.close(slot)
+
+    def children(self, process: subprocess.Popen) -> list[int]:
+        return [int(pid) for pid in
+                Path(f"/proc/{process.pid}/task/{process.pid}/children").read_text().split()]
+
+    def unread(self, pid: int) -> int:
+        """How many bytes wait on its standard input."""
+        descriptor = os.open(f"/proc/{pid}/fd/0", os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            return struct.unpack("I", fcntl.ioctl(descriptor, termios.FIONREAD, struct.pack("I", 0)))[0]
+        finally:
+            os.close(descriptor)
 
     def tool(self, *arguments: str, slots: int = 1, **options) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, "-I", str(SCRIPT), *arguments], capture_output=True, text=True,

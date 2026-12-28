@@ -131,13 +131,10 @@ CODEX_PEER = ("tests/fixtures/codex-tool-rows.py", "tests/fixtures/terminal-esca
 # Every Cargo manifest, which `cargo metadata` and the lane manifest read:
 MANIFESTS = ("Cargo.toml", "crates/*/Cargo.toml", "vendor/*/Cargo.toml")
 
-# What the update rehearsal's suites load from scripts/, and the fixtures its
-# private user runs in place of providers and GitHub.
-REHEARSAL_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/rehearse-update", "scripts/git-ancestry.sh", "scripts/native_slots.py",
-                     "scripts/script_loader.py",
-                     *(f"scripts/rehearse_update_{module}.py" for module in (
-                         "records", "run", "restart", "fault", "standby_fault", "pty", "driver", "queued", "carried", "reviewer",
-                         "unfinished", "automations", "during")))
+# What the private user of update rehearsals loads from scripts/, and the fixtures
+# it runs in place of providers and GitHub.
+REHEARSAL_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/rehearse-update", "scripts/rehearse_update_pty.py",
+                     "scripts/git-ancestry.sh", "scripts/native_slots.py")
 REHEARSAL_FIXTURES = tuple(f"tests/fixtures/{fixture}" for fixture in (
     "chat-composer-claude.sh", "fixture-gh.sh", "rehearsal-codex.sh", "rehearsal-codex.py",
     "codex-tool-rows.py", "codex-permission-review.py", "terminal-escape-codex.py"))
@@ -257,7 +254,7 @@ JOBS = (
     )),
     Job("tooling", suites=(
         Suite("fixture home guard", "tests/fixture_home_guard.py",
-              sources=(*FIXTURE_HOME_HELPERS, "tests/fixtures/fixture-ssh.sh", "scripts/rehearse_update_fault.py",
+              sources=(*FIXTURE_HOME_HELPERS, "tests/fixtures/fixture-ssh.sh",
                        "scripts/run-redraw-latency", "scripts/measure-work-polling", "scripts/fixture-workspace",
                        "scripts/git_ancestry.py", "scripts/native-evidence-seed.py", "scripts/device-traffic"),
               reads=("tests/fixtures/**", "scripts/fixture_workspace/*.py"),
@@ -551,20 +548,12 @@ JOBS = (
                        "tests/fixtures/fake-acp-agent.py", "tests/fixtures/fixture-acp.sh",
                        "tests/fixtures/lib/fixture-home.sh")),
     )),
-    # The rehearsal's pure contracts: records, comparison, staging and retry.
-    # The desktop, installed archives and a real update run only on fw16 (see
-    # "Rehearsing an update" in docs/development.md).
+    # What the rehearsals' scripts promise by themselves. The desktop, installed
+    # archives and a real update run only on fw16 (see "Proving updates" in
+    # docs/development.md).
     Job("update rehearsal", suites=(
         Suite("update rehearsal", "tests/rehearse_update.py", sources=(*REHEARSAL_SCRIPTS, *REHEARSAL_FIXTURES),
               syntax=(("bash", "scripts/rehearse-update"),)),
-        Suite("update rehearsal staging", "tests/rehearse_update_staging.py", sources=(*REHEARSAL_SCRIPTS, "install.sh")),
-        Suite("update rehearsal retry", "tests/rehearse_update_retry.py",
-              sources=("scripts/rehearse_update_retry.py", *REHEARSAL_SCRIPTS, *REHEARSAL_FIXTURES,
-                       "tests/fixtures/rehearsal-startup-bind.c", "scripts/script-contracts", "scripts/script_imports.py"),
-              reads=("src/update/review.rs", "src/update/terminal_review.rs", "src/update/floor_display.rs",
-                     "src/update/installed.rs")),
-        Suite("update rehearsal startup bind fixture", "tests/rehearse_update_retry_bind.py",
-              sources=("tests/fixtures/rehearsal-startup-bind.c",)),
         Suite("update rehearsal Codex peer", "tests/rehearse_codex.py",
               sources=(*CODEX_PEER, "tests/fixtures/rehearsal-codex.py", "tests/fixtures/codex-permission-review.py")),
         # The proof's own rules: routes, comparisons, reports. The switches run

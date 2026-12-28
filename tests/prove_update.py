@@ -6,6 +6,7 @@ import sys
 sys.dont_write_bytecode = True
 
 from collections import Counter
+from contextlib import closing
 import fcntl
 import http.client
 import json
@@ -1047,12 +1048,18 @@ class Installed(unittest.TestCase):
     def test_the_chat_to_open_is_one_in_the_list(self):
         seen = {"t1": "quiet-heron", "t2": "4 Work of omp-5 [torture-pro", "t3": "* Initial check for chat-12..."}
         self.assertEqual(proof.chat_to_open(seen), ("t3", "chat-12"))
+        seen["t3"] = "check for chat-12 [torture-pr"
+        self.assertEqual(proof.chat_to_open(seen, "chat-12"), ("t3", "chat-12"))
         del seen["t3"]
         self.assertEqual(proof.chat_to_open(seen), ("t2", "omp-5"))
         with self.assertRaises(RuntimeError):
             proof.chat_to_open(seen, "chat-12")
         del seen["t2"]
         with self.assertRaises(RuntimeError):
+            proof.chat_to_open(seen)
+        seen = {"t1": f"Work of {proof.BOT} · idle"}
+        self.assertEqual(proof.chat_to_open(seen, proof.BOT), ("t1", proof.BOT))
+        with self.assertRaisesRegex(RuntimeError, "lists no chat"):
             proof.chat_to_open(seen)
 
     def test_a_window_is_back_once_it_shows_what_it_showed(self):
@@ -1098,6 +1105,76 @@ class Installed(unittest.TestCase):
         windows.start()
         windows.join(timeout=5.0)
         self.assertIsInstance(windows.error, OSError)
+
+
+class Bot(unittest.TestCase):
+    """One that goes on in one chat, which the window shows."""
+
+    def ran(self, *, pane="new", asked=2, said="", state="succeeded", agent="a", opens=True, runs=1, told=True, version="0.2.20"):
+        """What is recorded when it runs once more, after so many `runs`."""
+        with tempfile.TemporaryDirectory() as folder:
+            run = object.__new__(proof.InstalledProof)
+            run.failures, store = [], Path(folder, "workspace.sqlite3")
+            with closing(sqlite3.connect(store)) as db, db:
+                db.execute("CREATE TABLE panes (id TEXT, kind TEXT, descriptor TEXT)")
+                if pane:
+                    db.execute("INSERT INTO panes VALUES ('a', 'chat', ?)", (json.dumps({"id": pane}),))
+            run.version = version
+            run.bot, run.opened, shown = {"id": "b", "token": "T-1", "runs": runs, "agent": "a" if runs else None}, "chat-1", []
+
+            def open_chat(name):
+                if not opens:
+                    raise RuntimeError("the window lists no chat")
+                shown.append(name)
+                return name
+            run.open_chat, run.picture = open_chat, lambda *_: None
+            run.bot_run = lambda: {"state": state, "agent": agent}
+
+            def cli(*_):
+                if not told:
+                    raise RuntimeError("This caller does not own the agent")
+                return 0, {"data": {"agent": {"session": {"Chat": {"id": "new"}}}}}, "", ""
+            run.cli = cli
+            run.conversation = lambda _: [{"kind": "user", "text": "Work [torture-sched: T-1 steps=1]"}] * asked + [
+                {"kind": "assistant", "text": "T-1 done"}, {"kind": "user", "text": "[torture-sched: T-10 steps=1]"}]
+            run.seen = lambda: {"t1": "Work of bot-1", "t2": said}
+            run.record_failure = lambda kind, area, detail: run.failures.append((kind, area, detail))
+            with patch.object(proof, "comes_true", lambda met, seconds: met()), patch.object(proof.time, "sleep"), \
+                    patch.object(proof.InstalledProof, "workspace_db_path", store):
+                run.run_bot("after the restart")
+        return run.failures, shown
+
+    def test_one_whose_pane_follows_it_is_left_as_the_window_was(self):
+        self.assertEqual(self.ran(), ([], [proof.BOT, proof.BOT, "chat-1"]))
+
+    def test_one_that_its_pane_or_its_conversation_lost_is_left_behind(self):
+        for how, said in ((dict(pane="old"), "its pane names old, and it goes on in new"),
+                          (dict(pane=None), "its pane names None, and it goes on in new"),
+                          (dict(asked=1), "its conversation holds 1 of its 2 runs"),
+                          (dict(said="Can’t reconnect to this chat"), "the window says 'Can’t reconnect to this chat'")):
+            with self.subTest(**how):
+                self.assertEqual(self.ran(**how)[0], [("bot_left_behind", "windows", f"after the restart: {said}")])
+
+    def test_one_that_does_not_run_in_its_chat_fails(self):
+        for how in (dict(state="failed"), dict(agent="another")):
+            with self.subTest(**how):
+                [(kind, area, _)] = self.ran(**how)[0]
+                self.assertEqual((kind, area), ("bot_did_not_run", "schedules"))
+
+    def test_only_from_its_second_run_on_must_the_service_tell_its_chat(self):
+        self.assertEqual(self.ran(runs=0, told=False), ([], [proof.BOT, "chat-1"]))
+        [(kind, area, _)] = self.ran(told=False)[0]
+        self.assertEqual((kind, area), ("bot_did_not_run", "schedules"))
+
+    def test_a_release_that_would_give_its_chat_away_does_not_show_it(self):
+        self.assertEqual(self.ran(runs=0, told=False, version="0.2.19"), ([], []))
+        for version, gives in (("0.2.9", True), ("0.1.30", True), ("0.2.20", False), ("0.10.0", False), ("new", False)):
+            with self.subTest(version):
+                self.assertEqual(proof.gives_opened_bots_away(version), gives)
+
+    def test_a_window_that_does_not_open_its_chat_proves_nothing(self):
+        [(kind, area, _)] = self.ran(opens=False)[0]
+        self.assertEqual((kind, area), ("window_unread", "harness"))
 
 
 class Drafts(unittest.TestCase):
@@ -1549,14 +1626,34 @@ class AppPass(unittest.TestCase):
             run.service_now = lambda: next(answers)
             run.options = SimpleNamespace(app=SimpleNamespace(App=lambda *_: SimpleNamespace(carry_out=lambda: ["parts"])))
             run.record_failure = lambda kind, area, detail: failures.append((kind, detail))
-            with patch.object(proof, "comes_true", lambda met, seconds: met()):
+            with patch.object(proof, "comes_true", lambda met, seconds: met() or met()):
                 run.go_through_app()
             self.assertEqual(run.app_parts, ["parts"])
             return failures
         self.assertEqual(ended(7, 7), [])
+        # One look that found nothing says nothing.
+        self.assertEqual(ended(None, 7, None, 7), [])
         # It went with the window, and nothing or the next window started another.
-        self.assertEqual(ended(7, None), [("service_gone", "it was 7 before --app and is None after it")])
+        self.assertEqual(ended(7, None, None), [("service_gone", "it was 7 before --app and is None after it")])
         self.assertEqual(ended(7, 9), [("service_gone", "it was 7 before --app and is 9 after it")])
+
+    def test_a_message_goes_before_the_prompts_that_wait(self):
+        def order(*arrived):
+            """What the part says where the provider got these, of the message and two prompts."""
+            service = self.Service(**{"send_app-order": {}})
+            run, prompts = proof.app.App(service, kill=None), iter(("turn", "first", "second"))
+            run.start = lambda *_: next(prompts)
+            run.send = lambda *_: next(prompts)
+            run.begun = run.finished = lambda *_: None
+            service.next_token = lambda _: "message"
+            run.events = lambda: [{"event": "prompt_start", "token": "turn"}, *(
+                {"event": "mail_received" if token == "message" else "prompt_start", "token": token} for token in arrived)]
+            run.order()
+        order("message", "first", "second")
+        for arrived in (("first", "message", "second"), ("message", "second", "first"), ("first", "second"),
+                        ("message", "message", "first", "second")):
+            with self.subTest(arrived=arrived), self.assertRaisesRegex(proof.app.Unexpected, "reached the provider as"):
+                order(*arrived)
 
     def test_an_entry_of_a_menu_is_found_by_the_others_where_it_cannot_be_read(self):
         def controls(*texts):
@@ -1619,10 +1716,11 @@ class AppPass(unittest.TestCase):
         service = self.Service(automation_create="no such command", work_rm={})
         run = proof.app.App(service, kill=None)
         run.bot = lambda: run.ask("automation", "create")
+        run.order = lambda: None
         run.worktree = lambda: run.refused("work", "rm")
         run.stop = lambda: {}["missing"]
         run.killed = lambda: None
-        self.assertEqual([part["part"] for part in run.carry_out()], ["bot", "worktree", "stop", "killed"])
+        self.assertEqual([part["part"] for part in run.carry_out()], ["bot", "order", "worktree", "stop", "killed"])
         self.assertEqual(service.failures, [
             ("app_bot", "app", "`automation create` failed: no such command"),
             ("app_worktree", "app", "`work rm` wasn't refused: "), ("app_stop", "app", "KeyError('missing')")])
@@ -2036,8 +2134,9 @@ class FreshEyesTrials(unittest.TestCase):
             watch = proof.LinkWatch(prefix, "current")
             watch.start()
             time.sleep(0.06)
-            (prefix / "current").unlink()
-            (prefix / "current").symlink_to("versions/0.2.21-abc")
+            # As the installer does: there is no moment without one.
+            (prefix / "next").symlink_to("versions/0.2.21-abc")
+            (prefix / "next").replace(prefix / "current")
             time.sleep(0.06)
             watch.stop()
             self.assertEqual(watch.seen, ["versions/0.2.20", "versions/0.2.21-abc"])

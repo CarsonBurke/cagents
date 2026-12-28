@@ -133,6 +133,21 @@ class App:
         shown = self.ask("automation", "show", made["id"])["automation"]
         expect(not paused["enabled"] and not shown["enabled"], "the paused bot is still on")
 
+    def order(self):
+        """A message goes in at the next step of the turn that runs, before prompts that wait for its end."""
+        name = "app-order"
+        turn = self.start(name, "steps=12 sleep=0.5")
+        self.begun(turn)
+        waiting = [self.send(name, "steps=1 sleep=0.2") for _ in range(2)]
+        message = self.proof.next_token(name)
+        self.ask("send", name, f"By the way [torture-mail: {message}]")
+        self.finished(name, turn, *waiting)
+        noted = [(row["event"], row["token"]) for row in self.events()
+                 if (row.get("event"), row.get("token")) in {("mail_received", message),
+                                                             *(("prompt_start", token) for token in waiting)}]
+        expect(noted == [("mail_received", message), *(("prompt_start", token) for token in waiting)],
+               f"the message and the prompts sent before it reached the provider as {noted}")
+
     def worktree(self):
         """A worktree isn't deleted while a terminal is open in it, and is once that is closed."""
         project, branch = self.proof.project, "app-pass"
@@ -389,7 +404,7 @@ class App:
         self.proof.windows.wait_for(bool, "window opened again")
         self.closing = False
 
-    PARTS = ("bot", "worktree", "stop", "killed")
+    PARTS = ("bot", "order", "worktree", "stop", "killed")
     IN_WINDOW = ("tabs", "sidebar", "search", "chat", "terminal", "permission", "window")
 
     def tidy(self, name):

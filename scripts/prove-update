@@ -45,9 +45,9 @@ import socket
 import sqlite3
 import struct
 import subprocess
-import tempfile
 import threading
 import time
+import uuid
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 # What some chats change their permission mode to. A chat keeps its mode through a switch.
@@ -808,10 +808,12 @@ def comes_true(condition, seconds):
 
 
 def chat_to_open(seen, wanted=None):
-    """Which of the texts `seen` in a window is a chat in its list, or the `wanted` one, and what that chat is called."""
-    for kind in ("Initial check for", "Work of"):
+    """Which of the texts `seen` in a window is a chat in its list, or the `wanted` one, and what that chat is called.
+    A bot's is only taken when it is wanted. Of "Initial check for chat-3" the first word is sometimes not read, and
+    a window where nothing moves reads the same at every try."""
+    for kind in ("check for", "Work of"):
         for reference, text in seen.items():
-            if (found := re.search(rf"{kind} ([\w-]+-\d+)", text)) and wanted in (None, found[1]):
+            if (found := re.search(rf"{kind} ([\w-]+-\d+)", text)) and (found[1] == wanted if wanted else found[1] != BOT):
                 return reference, found[1]
     raise RuntimeError(f"the window lists no chat: {list(seen.values())}")
 
@@ -851,6 +853,38 @@ def composer_in(runs):
 def shows_draft(texts):
     """Whether the draft is in these texts. The text cursor can garble the word beside it, so the first may differ."""
     return DRAFT.split(" ", 1)[1].lower() in " ".join(" ".join(texts).split()).lower()
+
+
+BOT = "bot-1"
+# How a window says that it can't show a chat.
+REFUSALS = ("can't reconnect", "could not reconnect", "connection unavailable", "isn't connected", "couldn't be saved",
+            "pane was closed")
+
+
+def refused_in(texts):
+    """The first of the texts that says so."""
+    return next((text for text in texts if any(words in text.casefold().replace("’", "'") for words in REFUSALS)), None)
+
+
+def pane_chat(store, agent):
+    """The chat that the agent's pane names, or None."""
+    with closing(sqlite3.connect(f"{Path(store).as_uri()}?mode=ro", uri=True, timeout=5.0)) as db:
+        row = db.execute("SELECT descriptor FROM panes WHERE id = ? AND kind = 'chat'", (agent,)).fetchone()
+    return row and json.loads(row[0])["id"]
+
+
+def gives_opened_bots_away(version):
+    """Whether this release takes a bot's chat for a person's own once a window shows it, and starts another for the
+    bot. Those up to 0.2.19 do."""
+    number = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)
+    return number is not None and tuple(map(int, number.groups())) <= (0, 2, 19)
+
+
+def bot_troubles(pane, chat, conversation, token, runs):
+    """What is wrong where a bot that ran so many times goes on in `chat`, and its pane names `pane`."""
+    asked = sum(entry.get("kind") == "user" and f"{token} " in (entry.get("text") or "") for entry in conversation)
+    return [*([f"its pane names {pane}, and it goes on in {chat}"] if pane != chat else ()),
+            *([f"its conversation holds {asked} of its {runs} runs"] if asked != runs else ())]
 
 
 def stores_with(data, text):
@@ -1922,6 +1956,7 @@ class InstalledProof(Proof):
     button = None, ()  # where the window offers the update, and all that it showed then
     app_parts = ()  # what --app went through, with how long each part took
     restarted_ms = None  # how long the restart after the update took, with its checks
+    bot = None  # one that goes on in one chat, which the window shows
     github = None  # what both versions take for github.com
 
     def __init__(self, options):
@@ -2098,9 +2133,89 @@ class InstalledProof(Proof):
             self.windows = Windows(self.root)
         super().seed_workload()
         if self.windows:
+            if self.options.restart:
+                self.seed_bot()
             # The window has only heard of the agents so far. Now it shows one, as whoever started it would.
             self.opened = self.open_chat()
             self.leave_draft()
+
+    def seed_bot(self):
+        """A bot that goes on in one chat, run once and shown in the window."""
+        token = self.next_token("bot")
+        rc, made, _, err = self.create_automation(f"Work of {BOT}", f"[torture-sched: {token} steps=1 sleep=0.2]",
+                                                  cron="0 0 1 1 *", session_mode="reuse", visibility="headfull")
+        if rc != 0:
+            raise RuntimeError(f"the bot wasn't made: {err.strip()}")
+        made = made["data"]["automation"]
+        self.cli("automation", "enable", made["id"], "--revision", str(made["revision"]), "--confirm")
+        self.bot = {"id": made["id"], "token": token, "runs": 0, "agent": None}
+        self.launches_besides += 1
+        self.run_bot("before the update")
+
+    def run_bot(self, when):
+        """Run the bot with its chat in view, as a person has it open. The window reads a chat that ended with the
+        service from its history, and the next run opens the conversation again as another chat: the pane has to follow
+        its agent there, or it shows none of its runs from then on (#11776)."""
+        if not self.bot:
+            return
+        if self.bot["runs"]:
+            if not self.shows(BOT):
+                return
+            time.sleep(3.0)  # until the window has read it, and saved what it read
+        try:
+            run = self.bot_run()
+            self.bot["runs"] += 1
+            self.bot["agent"] = self.bot["agent"] or run["agent"]
+            if run["state"] != "succeeded" or run["agent"] != self.bot["agent"]:
+                self.record_failure("bot_did_not_run", "schedules", f"{when}: {run}, not in {self.bot['agent']}")
+                return
+            troubles = []
+
+            def whole():
+                _, out, _, _ = self.cli("agent", "status", self.bot["agent"])
+                troubles[:] = bot_troubles(pane_chat(self.workspace_db_path, self.bot["agent"]),
+                                           out["data"]["agent"]["session"]["Chat"]["id"],
+                                           self.conversation(self.bot["agent"]), self.bot["token"], self.bot["runs"])
+                return not troubles
+            # The first run has nothing to go on in yet, and releases up to 0.2.19 don't tell a person this.
+            if self.bot["runs"] > 1:
+                comes_true(whole, 10.0)
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error,
+                subprocess.SubprocessError) as error:
+            self.record_failure("bot_did_not_run", "schedules", f"{when}: {error!r}")
+            return
+        if gives_opened_bots_away(self.version):
+            return
+        if self.shows(BOT) and (refusal := comes_true(lambda: refused_in(self.seen().values()), 2.0)):
+            troubles.append(f"the window says {refusal!r}")
+        if troubles:
+            self.picture(f"bot-{when.split()[-1]}", None)
+            self.record_failure("bot_left_behind", "windows", f"{when}: {'; '.join(troubles)}")
+        if self.opened:
+            self.shows(self.opened)
+
+    def bot_run(self):
+        """One run of the bot, once it has ended or a minute is over."""
+        _, out, _, _ = self.cli("automation", "show", self.bot["id"])
+        _, out, _, _ = self.cli("automation", "run-now", self.bot["id"], "--execution-revision",
+                                str(out["data"]["automation"]["execution_revision"]),
+                                "--request-id", str(uuid.uuid4()), "--confirm")
+        firing, run = out["data"]["firing"]["id"], {"state": "unknown", "agent": None}
+
+        def ended():
+            _, out, _, _ = self.cli("automation", "history", self.bot["id"], "--limit", "10")
+            run.update(next(row for row in out["data"]["history"]["firings"] if row["id"] == firing))
+            return run["state"] in ("succeeded", "failed", "interrupted", "skipped", "cancelled")
+        comes_true(ended, 60.0)
+        return run
+
+    def shows(self, name):
+        """Have the window show this chat, and say whether it does."""
+        try:
+            return self.open_chat(name)
+        except (RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            self.picture(f"no-{name}", None)
+            self.record_failure("window_unread", "harness", f"{name} isn't opened: {error}")
 
     def leave_draft(self):
         """Type into the chat's composer and send nothing."""
@@ -2469,6 +2584,7 @@ class InstalledProof(Proof):
         self.verify_draft_unsent()
         if self.has_desktop:
             self.verify_editor()
+        self.run_bot("after the update")
         if getattr(getattr(self, "options", None), "app", False):
             self.go_through_app()
         if getattr(getattr(self, "options", None), "restart", False):
@@ -2476,7 +2592,7 @@ class InstalledProof(Proof):
 
     def go_through_app(self):
         """Nothing in it ends the service, not even closing the last window."""
-        before = self.service_now()
+        before = comes_true(self.service_now, 10.0)
         self.app_parts = self.options.app.App(self, self.kill_own).carry_out()
         after = comes_true(self.service_now, 10.0)
         if not after or after != before:
@@ -2544,6 +2660,7 @@ class InstalledProof(Proof):
             if error := window_update_error(self.seen()):
                 self.record_failure("false_update_error", "windows", f"after the restart it shows {error!r}")
             self.picture("after-restart", None)
+            self.run_bot("after the restart")
         self.restarted_ms = round((time.monotonic() - began) * 1000.0)
 
     def verify_new_terminal(self):
@@ -3034,8 +3151,7 @@ class InstalledProof(Proof):
         try:
             with Traffic(self, kill_index, again_for=60.0) as traffic:
                 pressed = time.monotonic()
-                leg["said"] = self.rehearse("update", assets, target, assets / platform_installer(), "--in-app",
-                                            timeout=600.0).splitlines()[-12:]
+                leg["said"] = self.rehearse("update", assets, target, timeout=600.0).splitlines()[-12:]
                 leg["update_ms"] = round((time.monotonic() - pressed) * 1000.0)
             waiter.join(timeout=5.0)
         finally:
