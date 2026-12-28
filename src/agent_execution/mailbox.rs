@@ -1605,6 +1605,34 @@ pub fn persons_words(text: &str) -> Option<String> {
     (!words.is_empty()).then(|| words.join("\n\n"))
 }
 
+/// Whom `text` names as the one sender of all of it, when it is
+/// [only frames](is_only_frames). A session's title is quoted, and none can
+/// pass for cagents itself. A shape proves nothing, so this only words a
+/// notice of a message that the person can read for themselves.
+pub fn named_sender(text: &str) -> Option<String> {
+    let text = text.trim();
+    let frames = open_all(text, &SealShaped)
+        .or_else(|| parse(text.strip_suffix(']')?).map(|frame| vec![frame]))?;
+    let (first, rest) = frames.split_first()?;
+    if rest
+        .iter()
+        .any(|frame| (&frame.from, &frame.sender) != (&first.from, &first.sender))
+    {
+        return None;
+    }
+    if first.sender.is_empty() {
+        return (first.from == CAGENTS).then(|| CAGENTS.to_owned());
+    }
+    // Text that only has a frame's shape can hold any title.
+    let from = title(&first.from);
+    let id = first.sender.split(' ').next()?;
+    Some(if from == format!("agent {id}") {
+        from
+    } else {
+        format!("“{from}”")
+    })
+}
+
 #[cfg(feature = "host")]
 fn frame_text(item: &crate::chat::Item) -> Option<&str> {
     match &item.content {

@@ -1482,6 +1482,7 @@ fn unsaved_or_saving_editors_block_silent_channel_deletion() {
                 requested_here: true,
                 asked: false,
                 given_up: 0,
+                kept_here: Vec::new(),
                 accepted: None,
             },
         );

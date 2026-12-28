@@ -27584,7 +27584,7 @@ fn a_message_another_agent_sent_stays_out_of_the_draft() {
     let notice = runtime.restored_waiting.as_ref().unwrap();
     assert_eq!((notice.count, notice.others.len()), (2, 2));
     assert!(notice.caption().ends_with(
-        "2 messages marked as sent by another agent or cagents were still queued when this chat stopped. They aren’t in your draft."
+        "2 messages from “Land the open changes” were still queued when this chat stopped. Copy them if you still want the agent to have them."
     ));
     assert!(!app.chat_ui.waiting.contains_key(&card));
 
@@ -27595,7 +27595,7 @@ fn a_message_another_agent_sent_stays_out_of_the_draft() {
     assert_eq!(runtime.composer.text().trim(), "typed after");
     assert_eq!(
         runtime.restored_waiting.as_ref().unwrap().caption(),
-        "A message marked as sent by another agent or cagents was still queued when this chat stopped. It isn’t in your draft."
+        "A message from “Land the open changes” was still queued when this chat stopped. Copy it if you still want the agent to have it."
     );
     // The person can have pasted it, so it can be copied as it was.
     let copy = app.handle_chat_ui(Action::CopyLeftOutMessages(target));
@@ -27605,6 +27605,65 @@ fn a_message_another_agent_sent_stays_out_of_the_draft() {
     runtime.composer_action(text_editor::Action::SelectAll);
     runtime.composer_action(text_editor::Action::Edit(text_editor::Edit::Backspace));
     assert!(runtime.restored_waiting.is_some());
+}
+
+/// Who sent a message that was left out is named only as far as its text says
+/// it of all of them, and a title there can't break out of the sentence.
+#[test]
+fn a_notice_names_the_sender_of_what_was_left_out() {
+    use crate::agent_execution::mailbox::Party;
+    let sent = |title: Option<&str>, session: Option<TerminalId>| {
+        let from = Party {
+            title: title.map(Into::into),
+            session,
+            ..Party::user()
+        };
+        let framed = crate::agent_execution::mailbox::owner_frame(&from, "Go on", TaskFrame::Short);
+        provider_message("queued-1", &format!("{framed}]"))
+    };
+    let said = |messages: &[chat::QueuedMessage]| {
+        let told = RestoredWaiting::collect(messages, RecoveredDelivery::Uncertain);
+        let caption = told.unwrap().2.caption();
+        caption
+            .split_once(" still queued when this chat stopped. Copy ")
+            .unwrap()
+            .0
+            .to_owned()
+    };
+    let session = TerminalId::new();
+    let short = crate::agent_execution::mailbox::short(session);
+    let builder = sent(Some("Builder"), Some(session));
+    assert_eq!(said(&[builder.clone()]), "A message from “Builder” was");
+    assert_eq!(
+        said(&[sent(None, Some(session))]),
+        format!("A message from agent {short} was")
+    );
+    assert_eq!(
+        said(&[sent(Some("cagents"), None)]),
+        "A message from cagents was"
+    );
+    // A session with that title is no cagents.
+    assert_eq!(
+        said(&[sent(Some("cagents"), Some(session))]),
+        format!("A message from agent {short} was")
+    );
+    assert_eq!(
+        said(&[builder.clone(), sent(Some("Tester"), Some(session))]),
+        "2 messages from other agents or cagents were"
+    );
+    let mut turned = builder.clone();
+    turned.text = turned.text.replace("Builder", "Buil\u{202e}der");
+    assert_eq!(said(&[turned]), "A message from “Builder” was");
+    // What cagents words itself has no frame to name it.
+    let resumed = format!(
+        "{}\n- a command\n{}",
+        chat::RESUME_STOPPED_WORK,
+        chat::RESUME_STOPPED_WORK_ENDS
+    );
+    assert_eq!(
+        said(&[provider_message("queued-1", &resumed)]),
+        "A message from cagents was"
+    );
 }
 
 /// Sending the draft takes with it only what the notice said of the draft. What

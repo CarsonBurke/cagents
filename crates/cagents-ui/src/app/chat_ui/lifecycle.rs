@@ -2151,6 +2151,18 @@ impl Cagents {
         self.chat_local_work(card).is_some()
     }
 
+    /// Whether something its reader wrote or attached in chat `card` is unsent.
+    pub(in crate::app) fn chat_has_unsent_message(&self, card: CardId) -> bool {
+        let runtime = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime.as_ref()),
+            _ => self.chat_ui.parked.get(&card).map(Box::as_ref),
+        };
+        runtime.is_some_and(Runtime::has_unsent_words_or_attachments)
+            || (self.chat_ui.drafts.get(&card)).is_some_and(|draft| !draft.trim().is_empty())
+            || (self.chat_ui.draft_attachments.get(&card)).is_some_and(|images| !images.is_empty())
+            || self.chat_ui.unsent_attachments.contains_key(&card)
+    }
+
     /// What chat `card` has here that another window's change must not
     /// replace. What needs its reader is said before what ends by itself,
     /// which alone would not free the pane.

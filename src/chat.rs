@@ -1921,6 +1921,18 @@ impl QueuedMessage {
         self.persons_text().is_none()
     }
 
+    /// Which agent, or cagents, the text says [sent all of
+    /// it](Self::sent_by_others), as a notice names them.
+    pub fn named_sender(&self) -> Option<String> {
+        if !self.sent_by_others() {
+            return None;
+        }
+        if worded_by_cagents(&self.text) {
+            return Some(crate::agent_execution::mailbox::Party::cagents().label());
+        }
+        crate::agent_execution::mailbox::named_sender(&self.text)
+    }
+
     /// The beginning of the message, when that is all its text holds of it.
     pub fn cut_text(&self) -> Option<&str> {
         self.text.strip_suffix(Self::CUT).filter(|_| !self.editable)

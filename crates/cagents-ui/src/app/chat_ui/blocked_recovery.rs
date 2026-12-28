@@ -835,10 +835,11 @@ impl Cagents {
             let Some(intent) = runtime.start_blocked.and_then(Reopen::reopen_intent) else {
                 return Task::none();
             };
-            if !runtime.commands.is_idle()
-                || runtime.choosing_attachments()
-                || runtime.attachment_inserts.count() > 0
-            {
+            if let Some(refusal) = runtime.reconnect_attachment_refusal() {
+                runtime.note_attempt(refusal);
+                return Task::none();
+            }
+            if !runtime.commands.is_idle() {
                 return Task::none();
             }
             runtime.release_start_block();
