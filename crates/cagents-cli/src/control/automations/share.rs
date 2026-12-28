@@ -6,8 +6,8 @@ use cagents::{
     automations::{
         MAX_HISTORY_PAGE, REMOVED_SINCE, SAVED_OTHERWISE,
         share::{
-            HOLDS_AS_WRITTEN, MAX_AUTOMATIONS, MAX_FILE_BYTES, OpenProject, Project, Shared, read,
-            remote_identity, write,
+            Gathered, HOLDS_AS_WRITTEN, MAX_AUTOMATIONS, MAX_FILE_BYTES, OpenProject, Project,
+            Shared, gather, read, remotes_of, write,
         },
     },
     commands,
@@ -70,18 +70,7 @@ impl Service for Connection {
         if cagents::device::is_remote() || project.kind != ProjectKind::Git {
             return Vec::new();
         }
-        let mut remotes = cagents::repository::RepositoryService::system("git")
-            .remotes(
-                &project.repository,
-                &cagents::process::CancellationToken::new(),
-            )
-            .unwrap_or_default();
-        let preferred = cagents::repository::preferred_remote(&remotes).map(str::to_owned);
-        remotes.sort_by_key(|remote| Some(&remote.name) != preferred.as_ref());
-        remotes
-            .iter()
-            .filter_map(|remote| remote_identity(remote.fetch_url.as_deref()?))
-            .collect()
+        remotes_of(&project.repository)
     }
 
     fn command(&mut self, name: &str) -> Result<Option<commands::Command>, String> {
@@ -255,30 +244,17 @@ fn export_from(
     } else {
         service.projects().map_err(protocol_error)?
     };
-    // Git is asked once for a project, however many work in it.
-    let mut known = std::collections::HashMap::new();
-    let (mut shared, mut exported, mut left_out) = (Vec::new(), Vec::new(), Vec::new());
-    for (id, definition) in ids.into_iter().zip(&definitions) {
-        let repository = &definition.agent.target.repository;
-        let project = known.entry(repository).or_insert_with(|| {
-            let open = projects
-                .iter()
-                .find(|open| open.repository == *repository)?;
-            Some(Project {
-                name: open.name.clone(),
-                remote: service.remotes(open).into_iter().next(),
-            })
-        });
-        let one = Shared::new(definition, project.clone());
-        // Such as one saved before what it asks for was checked.
-        match one.check() {
-            Ok(()) => {
-                shared.push(one);
-                exported.push(id);
-            }
-            Err(why) => left_out.push((one.name, why)),
-        }
-    }
+    let Gathered {
+        shared,
+        ids: exported,
+        left_out,
+    } = gather(ids.into_iter().zip(&definitions), |repository| {
+        let open = projects.iter().find(|open| open.repository == repository)?;
+        Some(Project {
+            name: open.name.clone(),
+            remote: service.remotes(open).into_iter().next(),
+        })
+    });
     let mut beside: Vec<_> = left_out
         .iter()
         .map(|(name, why)| format!("Not exported: {}", named(name, why)))

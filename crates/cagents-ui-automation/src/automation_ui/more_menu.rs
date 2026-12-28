@@ -46,12 +46,18 @@ impl State {
 }
 
 fn more_choices<'a>(selected: &Automation, held: Option<&'static str>) -> Element<'a, Action> {
-    let mut choices: Vec<Element<'a, Action>> = Vec::with_capacity(3);
+    let mut choices: Vec<Element<'a, Action>> = Vec::with_capacity(4);
     choices.push(keyboard_list_row(popover_item(
         Icon::Copy.handle(),
         BotAction::Duplicate.label(),
         "",
         Action::Duplicate,
+    )));
+    choices.push(keyboard_list_row(popover_item(
+        Icon::Export.handle(),
+        BotAction::Export.label(),
+        "",
+        Action::Export(selected.id),
     )));
     if selected.definition.builtin.is_some() && !builtin::unedited(&selected.definition) {
         choices.push(keyboard_list_row(popover_item(

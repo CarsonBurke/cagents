@@ -259,6 +259,65 @@ fn read_file(bytes: &[u8]) -> Result<Vec<Shared>, String> {
     Ok(file.automations)
 }
 
+/// What of some automations can go in a file.
+pub struct Gathered {
+    pub shared: Vec<Shared>,
+    /// The ID of each of those.
+    pub ids: Vec<Uuid>,
+    /// The name of each that can't, and why.
+    pub left_out: Vec<(String, String)>,
+}
+
+/// What a file can hold of `automations`, `project` being which open one a
+/// repository is.
+pub fn gather<'a>(
+    automations: impl IntoIterator<Item = (Uuid, &'a Definition)>,
+    mut project: impl FnMut(&Path) -> Option<Project>,
+) -> Gathered {
+    // Git is asked once for a project, however many work in it.
+    let mut known = std::collections::HashMap::new();
+    let mut gathered = Gathered {
+        shared: Vec::new(),
+        ids: Vec::new(),
+        left_out: Vec::new(),
+    };
+    for (id, definition) in automations {
+        let repository = &definition.agent.target.repository;
+        let project = (!definition.is_project_agnostic())
+            .then(|| {
+                known
+                    .entry(repository)
+                    .or_insert_with(|| project(repository))
+                    .clone()
+            })
+            .flatten();
+        let one = Shared::new(definition, project);
+        // Such as one saved before what it asks for was checked.
+        match one.check() {
+            Ok(()) => {
+                gathered.shared.push(one);
+                gathered.ids.push(id);
+            }
+            Err(why) => gathered.left_out.push((one.name, why)),
+        }
+    }
+    gathered
+}
+
+/// The identity of each remote of the Git repository at `repository` that has
+/// one, the preferred first.
+pub fn remotes_of(repository: &Path) -> Vec<String> {
+    let mut remotes = crate::repository::RepositoryService::system("git")
+        .remotes(repository, &crate::process::CancellationToken::new())
+        .unwrap_or_default();
+    let preferred = crate::repository::preferred_remote(&remotes).map(str::to_owned);
+    remotes.sort_by_key(|remote| Some(&remote.name) != preferred.as_ref());
+    remotes
+        .iter()
+        .filter_map(|remote| remote_identity(remote.fetch_url.as_deref()?))
+        .collect()
+}
+
 impl Shared {
     /// `definition`, whose project is open as `project`, or for one that isn't
     /// is called by its folder. None is said for one that works without any.

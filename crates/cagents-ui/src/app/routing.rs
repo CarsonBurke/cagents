@@ -568,6 +568,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::AddBuiltinBot(_)
                     | SidebarAction::Bots(
                         sidebar::BotsAction::Do { .. }
+                            | sidebar::BotsAction::Import
                             | sidebar::BotsAction::Review(_)
                             | sidebar::BotsAction::Open(_),
                     )

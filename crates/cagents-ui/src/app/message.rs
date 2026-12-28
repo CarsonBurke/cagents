@@ -1013,6 +1013,10 @@ pub enum Message {
     DaemonHealthUi(daemon_health_ui::Action),
     AccountUi(account_ui::Action),
     AutomationUi(crate::automation_ui::Action),
+    /// Bots were written to a file, or the person picked none.
+    BotsExported(Result<Option<bot_file::Exported>, String>),
+    /// A file of bots was read, or the person picked none.
+    BotsRead(Result<Option<bot_file::Read>, String>),
     BotInspector(bot_inspector::Action),
     AutomationPaneOpened(automation_pane::Opened),
     AutomationPaneHoverReady(CardId),

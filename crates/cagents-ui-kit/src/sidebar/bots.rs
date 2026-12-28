@@ -598,8 +598,49 @@ pub fn bots_search_toggle_focus_id() -> Id {
     stable_id("bots.search.toggle")
 }
 
+/// The button that writes the bots the list shows to a file: those its filter
+/// finds, or all of them, listed yet or not.
+fn export_shown(
+    bots: &[SidebarBot],
+    nav: &NavigationListState,
+    modal_open: bool,
+) -> Element<'static, SidebarAction> {
+    let query = Query::new(&nav.bot_query);
+    let (shown, label) = if query.is_empty() {
+        (None, "Export all bots…".to_owned())
+    } else {
+        let shown: Vec<_> = bots
+            .iter()
+            .filter(|bot| bot_matches(bot, &query))
+            .map(|bot| bot.id)
+            .collect();
+        let label = match shown.len() {
+            1 => "Export the bot shown…".to_owned(),
+            count => format!("Export the {count} bots shown…"),
+        };
+        (Some(shown), label)
+    };
+    let nothing = if bots.is_empty() {
+        Some("There are no bots to export")
+    } else {
+        shown
+            .as_ref()
+            .is_some_and(Vec::is_empty)
+            .then_some("No bot is shown to export")
+    };
+    let export = SidebarAction::Bots(BotsAction::Export(shown));
+    let button = crate::ui_controls::icon_button(Icon::Export, label)
+        .id(stable_id("bots.export"))
+        .on_press_maybe(gated(export, modal_open || nothing.is_some()));
+    match nothing {
+        Some(reason) => button.disabled_reason(reason).into(),
+        None => button.into(),
+    }
+}
+
 /// Header for the main sidebar when switched into Bot Mode.
 pub(super) fn bot_mode_header(
+    bots: &[SidebarBot],
     nav: &NavigationListState,
     compact: bool,
     modal_open: bool,
@@ -659,6 +700,13 @@ pub(super) fn bot_mode_header(
             .width(Length::Fill)
             .into(),
         search.into(),
+        icon_action(
+            Icon::Download,
+            "Import bots…",
+            gated(SidebarAction::Bots(BotsAction::Import), modal_open),
+            stable_id("bots.import"),
+        ),
+        export_shown(bots, nav, modal_open),
         new,
     ])
     .align_y(Alignment::Center)

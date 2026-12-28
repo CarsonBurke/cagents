@@ -208,6 +208,10 @@ pub enum Action {
     /// Reads the list again, which couldn't be read.
     ReadList,
     New,
+    /// Writes this one to a file the person picks.
+    Export(Uuid),
+    /// What is done on the page of a file being imported.
+    Import(import_review::Message),
     Select(Uuid),
     /// Opens a pending automation proposal in the shared approval modal.
     SelectProposal(Uuid),
@@ -1976,6 +1980,8 @@ pub struct State {
     /// long ones cut short.
     instructions_open: Option<Uuid>,
     draft: Option<Draft>,
+    /// The file being imported, over whatever else is open.
+    import: Option<import_review::ImportReview>,
     /// What was written when the window last went, until its form opens.
     unsent: Vec<crate::automations::UnsentAutomation>,
     /// What it showed in the window's last process, until it shows that.
@@ -2455,6 +2461,42 @@ impl State {
     pub fn read_failures(&self) -> u32 {
         self.read_failures
     }
+    /// Shows what a file holds, for the person to say what to import. One
+    /// being imported stays.
+    pub fn review_import(
+        &mut self,
+        found: Vec<import_review::Found>,
+        places: Vec<import_review::Place>,
+    ) {
+        if self.importing() {
+            return;
+        }
+        self.leave_commands();
+        let taken: Vec<_> = self.rows.iter().map(|row| row.name.as_str()).collect();
+        self.import = Some(import_review::ImportReview::new(found, places, &taken));
+    }
+
+    pub fn update_import(
+        &mut self,
+        message: import_review::Message,
+    ) -> Option<import_review::Step> {
+        self.import.as_mut()?.update(message)
+    }
+
+    /// Leaves the file being reviewed, unless its bots are being added.
+    pub fn close_import(&mut self) {
+        if !self.importing() {
+            self.import = None;
+        }
+    }
+
+    /// Whether bots of a file are being added.
+    pub fn importing(&self) -> bool {
+        self.import
+            .as_ref()
+            .is_some_and(import_review::ImportReview::importing)
+    }
+
     pub fn has_draft(&self) -> bool {
         self.draft.is_some()
     }
@@ -3686,6 +3728,9 @@ impl State {
         if !action.background() {
             self.returning = None;
             self.menu_open = None;
+            // Whatever else the person turns to takes the place of a file they
+            // haven't imported.
+            self.close_import();
         }
         // The open automation's runs are the last of its reads, whether it
         // was opened, refreshed or polled.
@@ -5482,6 +5527,9 @@ impl State {
         let busy = self
             .pending
             .is_some_and(|(_, pending)| !pending.background_read());
+        if let Some(import) = &self.import {
+            return import.view().map(Action::Import);
+        }
         if let Some(confirmation) = &self.confirmation {
             let name = crate::hidden_text::shown_line(&confirmation.automation.definition.name);
             let progress = self.header_progress(busy).map(progress_indicator);

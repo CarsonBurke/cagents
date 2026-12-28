@@ -399,6 +399,11 @@ impl Cagents {
                     .map(cosmic::Action::App);
                 Task::batch([focus, self.enable_bot(id, revision)])
             }
+            Bots::Do {
+                id,
+                action: BotAction::Export,
+                ..
+            } => self.export_bots(Some(vec![id])),
             // The rest is seen or agreed to on the bot's page.
             Bots::Do {
                 id,
@@ -414,6 +419,8 @@ impl Cagents {
                 });
                 Task::batch([open, act])
             }
+            Bots::Import => self.import_bots(),
+            Bots::Export(shown) => self.export_bots(shown),
             Bots::Review(id) => self.update_automation_ui(Action::SelectProposal(id)),
             Bots::More => self.update_automation_ui(Action::More),
             Bots::Retry => self.update_automation_ui(Action::ReadList),
@@ -905,6 +912,13 @@ impl Cagents {
         }
         if let Action::OpenChat(id) = action {
             return self.find_bot_chat(id);
+        }
+        if let Action::Export(id) = action {
+            let close = self.apply_automation_ui(Action::Menu(false), None, None);
+            return Task::batch([close, self.export_bots(Some(vec![id]))]);
+        }
+        if let Action::Import(message) = action {
+            return self.review_import(message);
         }
         if let Action::OpenPromptSession(session) = action {
             return self.open_session_link(session.to_string());

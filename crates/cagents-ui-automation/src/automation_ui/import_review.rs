@@ -80,8 +80,9 @@ pub struct Unsaved {
 pub enum Step {
     /// Send this, and answer with [`Message::Saved`] and the same ID.
     Save { id: Uuid, request: Request },
-    /// Everything chosen was added.
-    Done,
+    /// Everything chosen was added, the `first` of the `count` the page added
+    /// being the one to go on with.
+    Done { first: Uuid, count: usize },
     /// The person left the page.
     Close,
 }
@@ -217,7 +218,14 @@ impl ImportReview {
         if self.importing() {
             self.next()
         } else {
-            self.to_add().is_empty().then_some(Step::Done)
+            if !self.to_add().is_empty() {
+                return None;
+            }
+            let added = self.which(|bot| bot.saved);
+            Some(Step::Done {
+                first: self.bots[*added.first()?].id,
+                count: added.len(),
+            })
         }
     }
 
@@ -451,6 +459,10 @@ fn facts(bot: &Bot, definition: &Definition, calendar: &Calendar) -> Vec<Fact> {
         .any(|when| when.scope() == Some(PromptScope::Everywhere));
     if everywhere {
         facts.push(Fact::new("Starts for", "Every project", ""));
+    }
+    // Its answers let other agents go on, which the trigger alone doesn't say.
+    if definition.all_triggers().any(|when| when.answers_prompts()) {
+        facts.push(Fact::new("Answers for you", "Permission prompts", ""));
     }
     facts.extend(first_runs_fact(definition));
     let mut runs_on = provider_index(agent.provider)
