@@ -490,6 +490,14 @@ class LandTests(unittest.TestCase):
                           self.lines({10: "feature's line 10\n", 11: "main's line 11\n"}))
         self.assertEqual(self.run_land(), 0, self.output)
 
+    def test_one_line_put_back_for_a_block_is_refused(self):
+        guards = "".join(f"main's guard {n}\n" for n in range(10))
+        self.squash_stale("long.txt", self.lines(),
+                          self.lines({2: guards, 11: "main's line 11\n"}),
+                          self.lines({10: "feature's line 10\n", 11: "main's line 11\n"}))
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("long.txt lacks", self.output)
+
     def test_a_conflict_resolved_to_the_older_side_is_refused_for_one_line(self):
         self.advance_main("long.txt", self.lines())
         self.git(self.repo, "fetch", "-q", "origin")

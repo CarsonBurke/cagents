@@ -478,10 +478,10 @@ def lacks_change(root, base, head, path, history):
     """The newest commit in HISTORY with a hunk that BASE has and HEAD lacks.
 
     Check hunks independently so a retained change cannot mask a dropped one.
-    One line alone, of a commit that changed the file in several places, is no
-    old copy: an edit of the new text can arrive at the line that was there. A
-    branch that merged is still asked about it, as a conflict resolved to the
-    wrong side can cost a single line.
+    One line lost or put back, of a commit that changed the file in several
+    places, is no old copy: an edit of the new text can arrive at the line that
+    was there. A branch that merged is still asked about it, as a conflict
+    resolved to the wrong side can cost a single line.
     """
     merged = bool(git(root, "rev-list", "--merges", "--max-count=1", f"{base}..{head}").stdout)
     with tempfile.TemporaryDirectory(prefix="land-pr-") as directory:
@@ -535,7 +535,7 @@ def lacks_change(root, base, head, path, history):
                         if parent_to_base is None:
                             parent_to_base = list(diff_edits(file_patch(root, path, parent, base, 0)))
                         if restores_lines(removed, parent_to_base, pr_edits):
-                            undone += len(removed)
+                            undone += max(len(removed), len(added))
                             continue
                     if not added:
                         continue
@@ -547,7 +547,7 @@ def lacks_change(root, base, head, path, history):
                     if deleted is None:
                         deleted = deleted_by(root, base, path, pr_patch)
                     if restores_replacement(added, before, pr_edits, deleted.get(commit, {})):
-                        undone += len(removed)
+                        undone += max(len(removed), len(added))
                 else:
                     # Repeated context can make a retained addition apply
                     # again. Require a deletion blamed on this hunk's lines.
