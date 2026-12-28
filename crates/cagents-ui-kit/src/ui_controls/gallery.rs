@@ -15,16 +15,19 @@ use cosmic::{
 
 use crate::{
     design::{self, Tone, space},
+    interaction,
     settings::AppTheme,
+    settings_widgets,
 };
 
 use super::{
-    CheckState, CountTone, Icon, MarkSweep, Segment, ViewTab, badge, button,
+    CheckState, Chosen, CountTone, Icon, MarkSweep, MultiOption, MultiSelectAction,
+    MultiSelectState, Segment, ViewTab, badge, button,
     checkbox::tile::{self, Access, Look, Motion, Place, Pointer},
     count_badge, field,
     hover_reveal::{self, Region},
-    mark_sweep, option_row, option_row_style, row_mark, segmented_compact, segmented_full_width,
-    segmented_tabs, view_tabs,
+    mark_sweep, multi_select, option_row, option_row_style, row_mark, segmented_compact,
+    segmented_full_width, segmented_tabs, view_tabs,
 };
 
 const SORT_OPTIONS: [&str; 3] = ["Most usage left first", "Soonest reset first", "By name"];
@@ -104,6 +107,50 @@ const MARKED_ROWS: [(Icon, &str, &str); 5] = [
     (Icon::MergedPullRequest, "Name every icon button", "Merged"),
 ];
 
+/// The settings that a multi-select is shown in: what each is called, what its
+/// list holds, how many of it there are, and whether the first is always
+/// chosen.
+const MULTI_SELECTS: [(&str, &str, usize, bool); 5] = [
+    ("All", "Every device", 4, true),
+    ("Some", "Devices chosen one by one", 4, true),
+    ("None", "Its placeholder", 4, false),
+    ("More than fit", "With a search, over seven", 12, true),
+    ("Two hundred", "Only the rows in view are built", 200, true),
+];
+/// The setting that is shown again in a narrow column.
+const NARROW_MULTI_SELECT: usize = MULTI_SELECTS.len();
+const DEVICE_NAMES: [&str; 12] = [
+    "desk",
+    "laptop",
+    "media-box",
+    "studio",
+    "build-server",
+    "garage-pi",
+    "kitchen-tablet",
+    "office-workstation",
+    "render-node",
+    "spare-laptop",
+    "test-bench",
+    "travel-laptop",
+];
+
+fn devices(count: usize, keeps_first: bool) -> Vec<MultiOption<usize>> {
+    (0..count)
+        .map(|index| {
+            let name = DEVICE_NAMES
+                .get(index)
+                .map_or_else(|| format!("runner-{index}"), |name| (*name).to_owned());
+            let device = MultiOption::new(index, name);
+            match index {
+                0 if keeps_first => device.icon(Icon::Display).note("This computer").fixed(),
+                0 => device.icon(Icon::Display).note("This computer"),
+                2 => device.icon(Icon::Server).note("Needs an update"),
+                _ => device.icon(Icon::Server),
+            }
+        })
+        .collect()
+}
+
 /// Interactive state for the native component gallery.
 #[derive(Debug, Clone)]
 pub struct GalleryState {
@@ -125,6 +172,8 @@ pub struct GalleryState {
     /// marks rows or clears them, and how they were before it.
     mark_drag: Option<(usize, bool, [bool; MARKED_ROWS.len()])>,
     pub toggle_on: bool,
+    /// Each of [`MULTI_SELECTS`], then the narrow one.
+    multi_selects: [(MultiSelectState<usize>, Chosen<usize>); NARROW_MULTI_SELECT + 1],
 }
 
 impl Default for GalleryState {
@@ -152,10 +201,20 @@ impl GalleryState {
             marked: [false, true, false, false, false],
             mark_drag: None,
             toggle_on: true,
+            multi_selects: [
+                Chosen::All,
+                Chosen::These(vec![0, 1]),
+                Chosen::These(Vec::new()),
+                Chosen::These((0..9).collect()),
+                Chosen::These(vec![0, 40]),
+                Chosen::These((0..9).collect()),
+            ]
+            .map(|chosen| (MultiSelectState::default(), chosen)),
         }
     }
 
-    pub fn update(&mut self, message: GalleryMessage) {
+    /// Answers `message`; the task moves the keyboard and scrolls with it.
+    pub fn update(&mut self, message: GalleryMessage) -> iced::Task<GalleryMessage> {
         match message {
             GalleryMessage::Theme(theme) => self.theme = theme,
             GalleryMessage::ModelQuery(query) => self.model_query = query,
@@ -187,8 +246,13 @@ impl GalleryState {
                 self.marked = [self.marked.contains(&false); MARKED_ROWS.len()];
             }
             GalleryMessage::Toggle(on) => self.toggle_on = on,
+            GalleryMessage::MultiSelect(index, action) => {
+                let (state, chosen) = &mut self.multi_selects[index];
+                return state.update(action, chosen).1;
+            }
             GalleryMessage::Noop => {}
         }
+        iced::Task::none()
     }
 
     pub fn view(&self) -> Element<'_, GalleryMessage> {
@@ -237,11 +301,12 @@ impl GalleryState {
         .spacing(space::XL)
         .align_y(Alignment::Start);
 
-        widget::scrollable(
+        let page = widget::scrollable(
             widget::container(
                 widget::column::with_children(vec![
                     header.into(),
                     top_row.into(),
+                    self.multi_select_specimen(),
                     self.checkbox_specimen(),
                     self.row_mark_specimen(),
                 ])
@@ -255,8 +320,58 @@ impl GalleryState {
             design::scrollbar(),
         ))
         .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+        .height(Length::Fill);
+        interaction::notes_input(page)
+    }
+
+    /// Multi-selects as Settings shows them, live.
+    fn multi_select_specimen(&self) -> Element<'_, GalleryMessage> {
+        let setting = |index: usize,
+                       (label, detail, count, keeps_first): (
+            &'static str,
+            &'static str,
+            usize,
+            bool,
+        )| {
+            let (state, chosen) = &self.multi_selects[index];
+            let control = multi_select(
+                format!("gallery.multi.{index}"),
+                label,
+                devices(count, keeps_first),
+                chosen,
+            )
+            .every("Every device", Some(Icon::Grid))
+            .placeholder("No devices")
+            .search("Find a device")
+            .footer("Requests and recent messages from other devices are sent to this computer.")
+            .view(state)
+            .map(move |action| GalleryMessage::MultiSelect(index, action));
+            settings_widgets::field(label, detail, control)
+        };
+        let group = |settings| {
+            settings_widgets::group("", "", settings)
+                .view("", "")
+                .unwrap_or_else(|| widget::Space::new().into())
+        };
+        let wide = MULTI_SELECTS
+            .into_iter()
+            .enumerate()
+            .map(|(index, shown)| setting(index, shown))
+            .collect();
+        specimen(
+            "6. Multi-select",
+            widget::row::with_children(vec![
+                widget::container(group(wide)).width(Length::Fill).into(),
+                widget::container(group(vec![setting(
+                    NARROW_MULTI_SELECT,
+                    ("Narrow", "", DEVICE_NAMES.len(), true),
+                )]))
+                .width(260.0)
+                .into(),
+            ])
+            .spacing(space::XL)
+            .into(),
+        )
     }
 
     fn model_picker_specimen(&self) -> Element<'_, GalleryMessage> {
@@ -625,7 +740,7 @@ impl GalleryState {
         .width(Length::Fixed(320.0));
 
         specimen(
-            "6. Checkboxes",
+            "7. Checkboxes",
             widget::row::with_children(vec![matrix.into(), live.into()])
                 .spacing(space::XL * 2.0)
                 .into(),
@@ -701,7 +816,7 @@ impl GalleryState {
         let list = widget::column::with_children(rows);
 
         specimen(
-            "7. Row Marks",
+            "8. Row Marks",
             widget::column::with_children(vec![
                 header.into(),
                 mark_sweep(list, &sweep)
@@ -789,6 +904,8 @@ pub enum GalleryMessage {
     MarksEnd,
     MarkAll,
     Toggle(bool),
+    /// An action of one of the multi-selects.
+    MultiSelect(usize, MultiSelectAction<usize>),
     Noop,
 }
 
@@ -804,29 +921,29 @@ mod tests {
     #[test]
     fn gallery_lays_out_cleanly_and_handles_interactions() {
         let mut state = GalleryState::default();
-        state.update(GalleryMessage::SelectModel(2));
-        state.update(GalleryMessage::SelectEffort(3));
-        state.update(GalleryMessage::SelectPermissionMode(1));
-        state.update(GalleryMessage::SelectSort(2));
-        state.update(GalleryMessage::ProviderFilter(1));
+        drop(state.update(GalleryMessage::SelectModel(2)));
+        drop(state.update(GalleryMessage::SelectEffort(3)));
+        drop(state.update(GalleryMessage::SelectPermissionMode(1)));
+        drop(state.update(GalleryMessage::SelectSort(2)));
+        drop(state.update(GalleryMessage::ProviderFilter(1)));
         assert_eq!(state.selected_model, 2);
         assert_eq!(state.selected_effort, 3);
         assert_eq!(state.selected_permission_mode, 1);
         assert_eq!(state.sort_order, 2);
         assert_eq!(state.provider_filter, 1);
-        state.update(GalleryMessage::CheckAll(true));
-        state.update(GalleryMessage::Check(0, false));
+        drop(state.update(GalleryMessage::CheckAll(true)));
+        drop(state.update(GalleryMessage::Check(0, false)));
         assert_eq!(state.checked, [false, true]);
         // A drag back past where it began marks only what lies between.
-        state.update(GalleryMessage::Mark(2));
-        state.update(GalleryMessage::MarkTo(4));
+        drop(state.update(GalleryMessage::Mark(2)));
+        drop(state.update(GalleryMessage::MarkTo(4)));
         assert_eq!(state.marked, [false, true, true, true, true]);
-        state.update(GalleryMessage::MarkTo(0));
+        drop(state.update(GalleryMessage::MarkTo(0)));
         assert_eq!(state.marked, [true, true, true, false, false]);
-        state.update(GalleryMessage::MarksEnd);
-        state.update(GalleryMessage::MarkTo(4));
+        drop(state.update(GalleryMessage::MarksEnd));
+        drop(state.update(GalleryMessage::MarkTo(4)));
         assert_eq!(state.marked, [true, true, true, false, false]);
-        state.update(GalleryMessage::MarkAll);
+        drop(state.update(GalleryMessage::MarkAll));
         assert_eq!(state.marked, [true; MARKED_ROWS.len()]);
 
         let renderer = headless_renderer();

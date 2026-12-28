@@ -42,12 +42,12 @@ static CHECK_MARK: LazyLock<svg::Handle> =
     LazyLock::new(|| svg::Handle::from_memory(Icon::Check.svg()));
 
 /// A secondary button's own padding, so its label and the select's line up.
-const TRIGGER_PAD_LEFT: f32 = space::M;
-const TRIGGER_PAD_RIGHT: f32 = space::S;
-const TRIGGER_CHEVRON_SIZE: f32 = design::COMPACT_ICON_SIZE as f32;
-const TRIGGER_CHEVRON_GAP: f32 = space::S;
-const MENU_GAP: f32 = space::XS;
-const MENU_MAX_HEIGHT: f32 = 280.0;
+pub(super) const TRIGGER_PAD_LEFT: f32 = space::M;
+pub(super) const TRIGGER_PAD_RIGHT: f32 = space::S;
+pub(super) const TRIGGER_CHEVRON_SIZE: f32 = design::COMPACT_ICON_SIZE as f32;
+pub(super) const TRIGGER_CHEVRON_GAP: f32 = space::S;
+pub(super) const MENU_GAP: f32 = space::XS;
+pub(super) const MENU_MAX_HEIGHT: f32 = 280.0;
 const MENU_ROW_HEIGHT: f32 = design::DENSE_ROW_HEIGHT;
 const MENU_ROW_GAP: f32 = design::POPOVER_ROW_GAP;
 const MENU_ROW_PAD_X: f32 = design::POPOVER_ROW_INSET_X;

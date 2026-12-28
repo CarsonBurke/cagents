@@ -26,6 +26,24 @@ pub enum Position {
     Bottom,
     Top,
     Point(Point),
+    /// Beside the content rather than over it: `gap` below it, its trailing
+    /// edge on the content's. It opens above instead where there is less than
+    /// `room` below and more above, and is held to the height of the side it
+    /// opens on. `room` is the height it opens at, not the one it has, so it
+    /// stays on its side while what it holds grows and shrinks.
+    BelowEnd { gap: f32, room: f32 },
+}
+
+/// How close to an edge of the window [`Position::BelowEnd`] comes.
+const WINDOW_MARGIN: f32 = 8.0;
+
+/// Where [`Position::BelowEnd`] opens beside `anchor` in a window `window`
+/// large: whether that is above it, and how high it may be there.
+fn beside(anchor: Rectangle, window: Size, gap: f32, room: f32) -> (bool, f32) {
+    let below = window.height - (anchor.y + anchor.height) - gap - WINDOW_MARGIN;
+    let above = anchor.y - gap - WINDOW_MARGIN;
+    let opens_above = below < room && above > below;
+    (opens_above, if opens_above { above } else { below }.max(0.0))
 }
 
 /// A container which displays overlays when a popup widget is assigned.
@@ -449,7 +467,11 @@ where
                     bounds.position() + Vector::new(relative.x, relative.y)
                 }
                 Position::Top => Point::new(bounds.x + bounds.width / 2.0, bounds.y),
+                Position::BelowEnd { .. } => {
+                    Point::new(bounds.x + bounds.width, bounds.y + bounds.height)
+                }
             };
+            let anchor = bounds + translation;
 
             // Round position to prevent rendering issues
             overlay_position.x = overlay_position.x.round();
@@ -467,6 +489,7 @@ where
                 content: popup,
                 position: self.position,
                 pos: Point::new(translation.x, translation.y),
+                anchor,
                 modal: self.modal,
             })))
         } else {
@@ -577,6 +600,8 @@ pub struct Overlay<'a, 'b, Message, Renderer> {
     content: &'a mut Element<'b, Message, crate::Theme, Renderer>,
     position: Position,
     pos: Point,
+    /// The content the popup opens from, in the window.
+    anchor: Rectangle,
     modal: bool,
 }
 
@@ -588,7 +613,12 @@ where
 {
     fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
         let mut position = self.pos;
-        let limits = layout::Limits::new(Size::UNIT, bounds);
+        let side = match self.position {
+            Position::BelowEnd { gap, room } => Some(beside(self.anchor, bounds, gap, room)),
+            _ => None,
+        };
+        let room = Size::new(bounds.width, side.map_or(bounds.height, |(_, height)| height));
+        let limits = layout::Limits::new(Size::UNIT, room);
         let node = self
             .content
             .as_widget_mut()
@@ -621,6 +651,18 @@ where
                 if position.y + size.height > bounds.height {
                     position.y = (position.y - size.height).clamp(0.0, bounds.height - size.height);
                 }
+            }
+            Position::BelowEnd { gap, .. } => {
+                let size = node.size();
+                position.x = (position.x - size.width)
+                    .min(bounds.width - size.width - WINDOW_MARGIN)
+                    .max(0.0);
+                position.y = if side.is_some_and(|(above, _)| above) {
+                    self.anchor.y - gap - size.height
+                } else {
+                    position.y + gap
+                }
+                .max(0.0);
             }
         }
 

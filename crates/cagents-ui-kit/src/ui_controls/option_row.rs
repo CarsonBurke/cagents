@@ -6,7 +6,7 @@
 //! corners, and clear typographic hierarchy between medium-weight titles and
 //! quieter secondary descriptions.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 use cosmic::{
     Element,
@@ -16,7 +16,10 @@ use cosmic::{
 
 use crate::design::{self, space};
 
-use super::Icon;
+use super::{Icon, fade_text, trailing_apart};
+
+/// The room a row's name keeps from the [`OptionRow::note`] after it.
+const NAME_KEEPS: f32 = 120.0;
 
 /// A selectable choice row inside a popover or picker.
 pub struct OptionRow<'a, Message> {
@@ -24,12 +27,30 @@ pub struct OptionRow<'a, Message> {
     description: Option<Cow<'a, str>>,
     tag: Option<Cow<'a, str>>,
     trailing: Option<Element<'a, Message>>,
+    of_many: Option<OfMany<'a>>,
     selected: bool,
     highlighted: bool,
     name: Option<Cow<'a, str>>,
     accessible_description: Option<Cow<'a, str>>,
     id: Option<widget::Id>,
     on_press: Option<Message>,
+}
+
+/// What a row of a list that several can be chosen from shows besides.
+struct OfMany<'a> {
+    tick: Tick,
+    icon: Option<Icon>,
+    note: Option<Cow<'a, str>>,
+    matching: Option<Range<usize>>,
+}
+
+/// Whether one of several options is chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tick {
+    Off,
+    On,
+    /// Chosen, and not the reader's to take out.
+    Fixed,
 }
 
 /// Builds a selectable option row titled `title`.
@@ -39,6 +60,7 @@ pub fn option_row<'a, Message>(title: impl Into<Cow<'a, str>>) -> OptionRow<'a, 
         description: None,
         tag: None,
         trailing: None,
+        of_many: None,
         selected: false,
         highlighted: false,
         name: None,
@@ -86,6 +108,37 @@ impl<'a, Message> OptionRow<'a, Message> {
     /// Optional trailing element before the check mark.
     pub fn trailing_maybe(mut self, trailing: Option<Element<'a, Message>>) -> Self {
         self.trailing = trailing;
+        self
+    }
+
+    /// Makes this one of a list that several can be chosen from. Only its
+    /// tick says that it is chosen: with a filled, heavier row for each, a
+    /// list of them would read as one block. It is led by `icon`.
+    pub fn of_many(mut self, tick: Tick, icon: Option<Icon>) -> Self {
+        self.of_many = Some(OfMany {
+            tick,
+            icon,
+            note: None,
+            matching: None,
+        });
+        self
+    }
+
+    /// A few muted words at the end of a row [`Self::of_many`], such as why
+    /// choosing it does nothing yet. They give way to its name.
+    pub fn note(mut self, note: Option<impl Into<Cow<'a, str>>>) -> Self {
+        if let Some(row) = &mut self.of_many {
+            row.note = note.map(Into::into);
+        }
+        self
+    }
+
+    /// The part of the title that a search found, a byte range, drawn bold in
+    /// a row [`Self::of_many`].
+    pub fn matching(mut self, range: Option<Range<usize>>) -> Self {
+        if let Some(row) = &mut self.of_many {
+            row.matching = range;
+        }
         self
     }
 
@@ -159,20 +212,27 @@ pub fn inline_tag<'a, Message: 'a>(label: impl Into<Cow<'a, str>> + 'a) -> Eleme
 /// check mark in the accent tone when chosen, or matching reserved width so
 /// every option's content aligns cleanly.
 pub fn option_check<'a, Message: 'a>(selected: bool) -> Element<'a, Message> {
-    if selected {
-        widget::icon(Icon::Check.handle())
-            .size(design::LEADING_ICON_SIZE)
-            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
-                iced::widget::svg::Style {
-                    color: Some(design::accent_color(theme)),
-                }
-            })))
-            .into()
-    } else {
-        iced::widget::Space::new()
-            .width(f32::from(design::LEADING_ICON_SIZE))
-            .into()
-    }
+    tick(if selected { Tick::On } else { Tick::Off })
+}
+
+fn tick<'a, Message: 'a>(tick: Tick) -> Element<'a, Message> {
+    let color: fn(&cosmic::Theme) -> iced::Color = match tick {
+        Tick::Off => {
+            return iced::widget::Space::new()
+                .width(f32::from(design::LEADING_ICON_SIZE))
+                .into();
+        }
+        Tick::On => design::accent_color,
+        Tick::Fixed => design::muted_icon_color,
+    };
+    widget::icon(Icon::Check.handle())
+        .size(design::LEADING_ICON_SIZE)
+        .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
+            iced::widget::svg::Style {
+                color: Some(color(theme)),
+            }
+        })))
+        .into()
 }
 
 /// Unified button style for selectable option rows in popovers and menus.
@@ -254,6 +314,7 @@ impl<'a, Message: Clone + 'a> From<OptionRow<'a, Message>> for Element<'a, Messa
             description,
             tag,
             trailing,
+            of_many,
             selected,
             highlighted,
             name,
@@ -262,20 +323,45 @@ impl<'a, Message: Clone + 'a> From<OptionRow<'a, Message>> for Element<'a, Messa
             on_press,
         } = row;
         let two_line = description.is_some();
-        let title_widget = if selected || two_line {
+        let chosen = of_many
+            .as_ref()
+            .map_or(if selected { Tick::On } else { Tick::Off }, |row| row.tick);
+        let icon = of_many.as_ref().and_then(|row| row.icon);
+        let accessible_description =
+            accessible_description.or_else(|| of_many.as_ref().and_then(|row| row.note.clone()));
+        let title_widget: Element<'a, Message> = if let Some(row) = of_many {
+            let matching: Vec<_> = row.matching.into_iter().collect();
+            trailing_apart(
+                fade_text(title.clone()).highlight(&matching, cosmic::theme::Text::Default),
+                row.note
+                    .map(|note| {
+                        Element::from(
+                            fade_text(note)
+                                .size(design::text_description())
+                                .class(cosmic::theme::Text::Custom(design::muted_text)),
+                        )
+                    })
+                    .unwrap_or_else(|| widget::Space::new().into()),
+                space::S,
+                NAME_KEEPS,
+            )
+        } else if selected || two_line {
             design::heading(title.clone())
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into()
         } else {
             design::body(title.clone())
-        }
-        .wrapping(iced::widget::text::Wrapping::None);
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into()
+        };
 
         let title_line: Element<'a, Message> = if let Some(tag) = tag {
-            widget::row::with_children(vec![title_widget.into(), inline_tag(tag)])
+            widget::row::with_children(vec![title_widget, inline_tag(tag)])
                 .spacing(space::XS + space::XXS)
                 .align_y(Alignment::Center)
                 .into()
         } else {
-            title_widget.into()
+            title_widget
         };
 
         let label_column: Element<'a, Message> = if let Some(description) = description {
@@ -295,9 +381,13 @@ impl<'a, Message: Clone + 'a> From<OptionRow<'a, Message>> for Element<'a, Messa
                 .into()
         };
 
-        let body = widget::row::with_children(vec![label_column])
+        let body = widget::row::with_capacity(4)
+            .push_maybe(icon.map(|icon| {
+                super::icon_slot(widget::icon(icon.handle()).size(design::ROW_ICON_SIZE))
+            }))
+            .push(label_column)
             .push_maybe(trailing)
-            .push(option_check(selected))
+            .push(tick(chosen))
             .spacing(space::S)
             .align_y(Alignment::Center)
             .width(Length::Fill);
