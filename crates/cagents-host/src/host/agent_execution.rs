@@ -3057,6 +3057,17 @@ fn dispatch_with_claim(
             .recipe
             .arguments
             .extend(launch_options(&accepted.agent.spec));
+        let instructions = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_standing_instructions(accepted.agent.id)
+            .map_err(before)?;
+        if let Some(text) = instructions {
+            // Its prompt relies on them, so it never starts without.
+            let given = crate::chat::instructions::launch_arguments(spec.provider, &text)
+                .ok_or_else(|| before("The agent can't be given its instructions".into()))?;
+            session.launch.recipe.arguments.extend(given);
+        }
         if launches_by_switch(&accepted.agent.spec) {
             chat::apply_native_permission_mode(
                 &mut session.launch.recipe,

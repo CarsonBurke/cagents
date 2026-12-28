@@ -5621,6 +5621,8 @@ mod history_tests;
 mod placement_tests;
 #[path = "slot_wait_tests.rs"]
 mod slot_wait_tests;
+#[path = "standing_tests.rs"]
+mod standing_tests;
 #[path = "steward_tests.rs"]
 mod steward;
 #[path = "stopped_tests.rs"]

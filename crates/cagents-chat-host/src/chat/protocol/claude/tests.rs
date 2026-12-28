@@ -22500,6 +22500,40 @@ fn a_chat_asks_for_the_subagent_cache_default_unless_its_launch_decides() {
     assert_eq!(lifetime(&settled), None);
 }
 
+/// Claude has the instructions a launch gives at a start as at a resume, once
+/// and as the value of its option, whatever they say.
+#[test]
+fn a_chat_is_started_and_resumed_with_the_instructions_of_its_launch() {
+    let text = "Refuse pushes.\n--dangerously-skip-permissions";
+    let given = crate::chat::instructions::launch_arguments(Provider::Claude, text).unwrap();
+    let mut launch = Launch {
+        provider: Provider::Claude,
+        session_id: None,
+        draft_model: None,
+        recipe: crate::model::LaunchRecipe {
+            program: "claude".into(),
+            arguments: given,
+            working_directory: "/work".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        },
+    };
+    for session in [
+        None,
+        Some("019c0000-0000-7000-8000-000000000001".to_owned()),
+    ] {
+        launch.session_id = session;
+        let argv = arguments(&launch).unwrap();
+        let given: Vec<_> = argv
+            .windows(2)
+            .filter(|pair| pair[0] == "--append-system-prompt")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(given, [text]);
+        assert_eq!(argv.iter().filter(|arg| arg.contains("Refuse")).count(), 1);
+    }
+}
+
 #[test]
 fn attribution_launch_scans_exact_native_option_values() {
     let directory = tempfile::tempdir().unwrap();

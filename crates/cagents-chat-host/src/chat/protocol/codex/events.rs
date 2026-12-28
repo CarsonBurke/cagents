@@ -2941,6 +2941,9 @@ impl Codex {
         } else {
             ("thread/start", self.start.clone())
         };
+        if let Some(instructions) = self.start.get(super::INSTRUCTIONS) {
+            params[super::INSTRUCTIONS] = instructions.clone();
+        }
         if let (Some(restore), Some(trust)) = (&mut self.restore, &self.trust) {
             restore.keep_within(trust);
         }

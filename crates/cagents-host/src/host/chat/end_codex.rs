@@ -221,7 +221,8 @@ impl Conversation {
 ///
 /// The conversation brings back its approvals, its model and effort, and a
 /// sandbox that allows no writes or everything. A permission profile it brings
-/// back only where the account's configuration selects the same one.
+/// back only where the account's configuration selects the same one. Its
+/// standing instructions let it do nothing more.
 fn own_setup(arguments: &[String]) -> Option<String> {
     let kept_sandbox = |sandbox: &str| matches!(sandbox, "read-only" | "danger-full-access");
     let mut arguments = arguments.iter();
@@ -243,7 +244,7 @@ fn own_setup(arguments: &[String]) -> Option<String> {
                     Some(("sandbox_mode", sandbox)) => {
                         kept_sandbox(sandbox.trim().trim_matches(['"', '\'']))
                     }
-                    _ => crate::chat::fresh::codex_config_effort(setting).is_some(),
+                    _ => crate::chat::fresh::codex_config_carries(setting),
                 }
             }),
             _ => true,

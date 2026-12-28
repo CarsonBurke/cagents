@@ -463,6 +463,25 @@ class PermissionReviewerTests(unittest.TestCase):
             self.assertEqual([(row["ref"], row["decision"], row.get("action")) for row in reply["prompts"]],
                              [("P1", "answer", "accept")])
 
+    def test_a_reviewer_told_by_its_thread_approves_running_the_tests(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            _, scenario = self.scenario(directory)
+            rules = module("review_rules", "codex-permission-review.py").ANSWERING
+            text = ("Decide the permission prompts below by your standing instructions.\n\n## Session\n"
+                    "Written by the person, oldest first:\nMessage 1:\n~~~~\n"
+                    "Permission rehearsal: run the test suite\n~~~~\n\n### Prompt P1\n"
+                    "Details:\n~~~~\ncargo test --workspace\n~~~~\n"
+                    "Actions (choose one id):\n- `accept`: accept\n- `decline`: decline\n")
+            for method in ("thread/start", "thread/resume"):
+                scenario.request({"id": 8, "method": method, "params": {
+                    "threadId": scenario.thread, "developerInstructions": rules}}, directory)
+                frames = self.prompt(scenario, text, directory)
+                self.assertEqual(frames[-1]["method"], "turn/completed")
+                reply = json.loads(frames[-2]["params"]["item"]["text"])
+                self.assertEqual([(row["ref"], row["action"]) for row in reply["prompts"]],
+                                 [("P1", "accept")])
+                scenario.latest = None
+
     def test_other_conversations_play_the_tool_rows(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
             _, scenario = self.scenario(directory)

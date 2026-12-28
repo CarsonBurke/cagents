@@ -16,6 +16,7 @@ use super::{
 mod going_back;
 mod history;
 mod kept_chat;
+mod standing;
 mod taking_turns;
 mod unsent;
 
@@ -2026,6 +2027,9 @@ impl Registry {
     /// automation and the run it last finished, and when the next of the
     /// others will have. `only` narrows it to one automation.
     ///
+    /// One that answers prompts by other instructions than its automation has
+    /// now has waited long enough at once; see [`standing`].
+    ///
     /// One whose chat a person used since counts from then. An agent is left
     /// out while its automation has a run going or one waiting to be resolved,
     /// while the person has taken it over for good, and while
@@ -2043,7 +2047,6 @@ impl Registry {
                 "SELECT record FROM automations WHERE deleted_ms IS NULL
                      AND (?1 IS NULL OR id=?1)
                      AND json_extract(record,'$.definition.session_mode')='reuse'
-                     AND json_extract(record,'$.definition.reuse_minutes') IS NOT NULL
                      AND json_extract(record,'$.reuse_agent') IS NOT NULL
                      AND json_extract(record,'$.active_firing') IS NULL
                      AND json_extract(record,'$.blocked') IS NULL",
@@ -2079,8 +2082,10 @@ impl Registry {
     ) -> Result<Option<(Uuid, crate::agent_execution::Run, u64)>, String> {
         use crate::agent_execution::State;
         let automation: Automation = decode(record)?;
-        let (Some(agent), Some(minutes)) =
-            (automation.reuse_agent, automation.definition.reuse_minutes)
+        let minutes = automation.definition.reuse_minutes;
+        let Some(agent) = automation
+            .reuse_agent
+            .filter(|_| minutes.is_some() || automation.definition.when.answers_prompts())
         else {
             return Ok(None);
         };
@@ -2097,6 +2102,13 @@ impl Registry {
             .finished_ms
             .filter(|_| run.state.is_terminal() && run.state != State::Interrupted)
         else {
+            return Ok(None);
+        };
+        // One a person used is theirs to keep for its time.
+        if used.is_none() && standing::outdated(&self.db, &automation, &kept)? {
+            return Ok(Some((automation.id, run, 0)));
+        }
+        let Some(minutes) = minutes else {
             return Ok(None);
         };
         let last = used.map_or(finished, |used| used.max(finished));
@@ -4584,10 +4596,11 @@ fn accept_firing(
         automation.reuse_agent = None;
     }
     // Nor does a run go on in a chat whose provider can't be put back to what
-    // the automation is to run with. A person who used it keeps it.
+    // the automation is to run with, or that was started with instructions the
+    // automation no longer has. The person keeps it.
     if let Some(id) = automation.reuse_agent {
         let agent = super::execution::read_agent(tx, id).map_err(|error| error.to_string())?;
-        if kept_chat::put_back(tx, automation, &agent)? == Some(PutBack::Impossible) {
+        if kept_chat::is_left(tx, automation, &agent)? {
             kept_chat::give_away(tx, &agent)?;
             super::execution::claim_agent_interaction_in(tx, id, None)?;
             automation.reuse_agent = None;
@@ -4730,12 +4743,32 @@ fn accept_firing(
         .flatten();
     let sent_from_outside =
         input.is_some() && matches!(firing.trigger, crate::automations::Trigger::Manual { .. });
+    // One that answers prompts is told once per chat how to judge them.
+    let standing = match (&firing.trigger, &input) {
+        (crate::automations::Trigger::PermissionPrompts { .. }, Some(_)) => {
+            Some(crate::automations::prompts::standing(&instructions))
+        }
+        _ => None,
+    };
+    let stands = match (&standing, &destination) {
+        (Some(text), Destination::New(spec)) => standing::can_have(spec, text),
+        (Some(text), Destination::Existing(agent)) => {
+            let agent =
+                super::execution::read_agent(tx, *agent).map_err(|error| error.to_string())?;
+            standing::in_force(tx, &agent, text)?
+        }
+        _ => false,
+    };
     let prompt = match input {
         // The prompt is all the person's own, naming what it wants of the item.
         _ if work.is_some() => work
             .as_ref()
             .map_or_else(String::new, |work| work.prompt(&instructions)),
-        Some(input) => format!("{}\n\n{input}", instructions.trim_end()),
+        Some(input) if stands => format!("{}\n\n{input}", crate::automations::prompts::REMINDER),
+        Some(input) => format!(
+            "{}\n\n{input}",
+            standing.as_deref().unwrap_or(&instructions).trim_end()
+        ),
         None => instructions.to_string(),
     };
     let request = Submit {
@@ -4779,6 +4812,9 @@ fn accept_firing(
             now_ms,
             slots,
         )?;
+        if let Some(text) = standing.as_deref().filter(|_| stands && creates_agent) {
+            standing::keep(tx, accepted.agent.id, text)?;
+        }
         Ok((accepted, rehomed))
     })();
     match accepted {
