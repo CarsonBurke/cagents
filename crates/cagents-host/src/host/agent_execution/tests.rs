@@ -11483,20 +11483,21 @@ pub(in crate::host) fn eventually(mut condition: impl FnMut() -> bool, reason: &
     }
 }
 
-/// Reconciles the authority of reopened chats as the app does, which tries again
-/// after any error: another thread can hold an agent's control just then.
+/// Reconciles the authority of reopened chats, trying again while it is busy, as
+/// another thread can hold an agent's control just then. The app does so after
+/// any error, but another one can leave part of the work done for the next try to
+/// go on from, so it fails at once here.
+#[cfg(target_os = "linux")]
 fn reopened_authority_reconciles(host: &SharedHost) {
-    let mut last = None;
     eventually(
-        || {
-            let error = crate::host::chat::reconcile_reopened_authority(host).err();
-            if error.is_some() && error != last {
-                eprintln!("reopened authority isn't reconciled yet: {error:?}");
+        || match crate::host::chat::reconcile_reopened_authority(host) {
+            Ok(()) => true,
+            Err(error) => {
+                assert!(error.contains("is busy"), "{error}");
+                false
             }
-            last = error;
-            last.is_none()
         },
-        "the authority of the reopened chats was never reconciled",
+        "the authority of the reopened chats stayed busy",
     );
 }
 
