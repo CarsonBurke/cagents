@@ -3790,16 +3790,17 @@ impl Runtime {
     }
 
     /// Whether the composer offers to let this Codex chat edit files in one
-    /// press: it is known to be read-only, and nobody made that the default.
+    /// press: it is known to be read-only, nobody made that the default, and
+    /// the press changes nothing else, such as when Codex asks.
     pub(super) fn offers_edits(&self) -> bool {
         self.session.launch.provider == Provider::Codex
             && !self.read_only_is_default.get()
             && self.snapshot.read_only_reason.is_none()
             && self.draft_permission.pending.is_none()
             && self.draft_permission.checking_start.is_none()
-            && self
-                .chosen_permission_mode()
-                .is_some_and(chat::permission_mode::codex_reads_only)
+            && self.chosen_permission_mode().is_some_and(|mode| {
+                chat::permission_mode::codex_only_adds_edits(mode, EDITING_MODE)
+            })
             && self
                 .snapshot
                 .capabilities

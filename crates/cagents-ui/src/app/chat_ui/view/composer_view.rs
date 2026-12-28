@@ -1291,10 +1291,21 @@ impl Runtime {
                     let now = snapshot.permission_mode.as_deref();
                     tooltip = tooltip.note(chat::permission_mode::this_turn_keeps(provider, now));
                 }
-                // A narrower pane has no room for it beside the mode, whose
-                // menu offers the same.
+                // A narrower pane has no room for it, and the menu offers the
+                // same. Codex takes no change during a turn, so the button
+                // goes until it ends, and its room stays for the others to
+                // keep their places.
                 if fit == FooterFit::Wide && self.offers_edits() {
-                    controls.allow_edits = Some(self.allow_edits());
+                    let button = self.allow_edits();
+                    controls.allow_edits = Some(if self.turn_under_way() {
+                        crate::ui_controls::reserving(
+                            widget::Space::new(),
+                            [button],
+                            iced::alignment::Vertical::Center,
+                        )
+                    } else {
+                        button
+                    });
                 }
                 crate::interaction::menu_tooltip_above(anchor, tooltip, open)
             });
@@ -1303,7 +1314,7 @@ impl Runtime {
     }
 
     /// Lets this read-only Codex chat edit files in one press. Unlike a choice
-    /// in the menu beside it, that says nothing of the next chats. It says why
+    /// in the permissions menu, that says nothing of the next chats. It says why
     /// when the chat can't change now.
     pub(super) fn allow_edits(&self) -> Element<'_, Message> {
         let refusal = if !self.composer_available(false) {

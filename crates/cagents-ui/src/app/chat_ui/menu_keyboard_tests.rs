@@ -496,6 +496,50 @@ fn a_key_that_chooses_in_a_footer_picker_twice_sends_no_draft() {
     }
 }
 
+/// "Allow edits" is gone once pressed and the keyboard is in the message, for
+/// which the same key, pressed again, is not meant.
+#[test]
+fn an_enter_pressed_twice_on_allow_edits_sends_nothing() {
+    for live in [false, true] {
+        let (mut app, card) = if live {
+            let mut app = context_inspector_test_app(false);
+            let card = live_chat_for_provider(&mut app, Provider::Codex, Some("session"));
+            drop(app.workspace.resize_viewport(1600.0));
+            (app, card)
+        } else {
+            draft(Provider::Codex)
+        };
+        app.settings.chat_enter_sends = true;
+        let target = chat_runtime(&app, card).target;
+        if live {
+            let runtime = super::tests::chat_runtime_mut(&mut app, card);
+            let snapshot = Arc::make_mut(&mut runtime.snapshot);
+            snapshot.ready = true;
+            snapshot.capabilities.permission_modes = draft_permission_modes(Provider::Codex);
+            snapshot.permission_mode = Some("readOnly".into());
+        } else {
+            let read_only = Action::PermissionMode(target, "readOnly".into(), true);
+            drop(app.update(Message::ChatUi(read_only)));
+        }
+        super::tests::chat_runtime_mut(&mut app, card)
+            .replace_draft(text_editor::Content::with_text("Half a message"));
+        let mut window = Keyboard::new(&mut app);
+        window.focus(&card_control_id(card, ALLOW_EDITS_CONTROL));
+        window.press(Named::Enter);
+        assert_eq!(
+            window.focused(),
+            Some(card_control_id(card, "chat-composer"))
+        );
+        let runtime = chat_runtime(window.app, card);
+        assert_eq!(runtime.chosen_permission_mode(), Some(EDITING_MODE));
+
+        window.press(Named::Enter);
+        let runtime = chat_runtime(window.app, card);
+        assert_eq!(runtime.composer.text().trim_end(), "Half a message");
+        assert!(runtime.queued.is_none() && !window.app.chat_start_pending(card));
+    }
+}
+
 /// An effort leaves the picker open, unless the model it was for has changed:
 /// the picker then closes, and its keyboard goes to the message.
 #[test]

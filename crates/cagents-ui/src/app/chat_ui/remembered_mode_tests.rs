@@ -153,7 +153,7 @@ fn a_mode_a_running_conversation_takes_starts_new_drafts() {
     );
 }
 
-/// Presses "Allow edits" beside `card`'s mode, which has to be there.
+/// Presses `card`'s "Allow edits", which has to be there.
 fn allow_edits(app: &mut Cagents, card: CardId) {
     let runtime = chat_runtime(app, card);
     assert!(runtime.offers_edits());
@@ -187,6 +187,60 @@ fn allowing_edits_says_nothing_of_the_next_chats() {
         Some("readOnly"),
         "the menu's choice stays"
     );
+}
+
+/// A project's command rules don't apply while it is off, so Codex asks there
+/// before most commands. No press that is said to allow edits ends that.
+#[test]
+fn a_project_that_is_off_offers_no_edits_that_end_its_questions() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let project = root.join("project");
+    let home = root.join("home");
+    std::fs::create_dir_all(project.join(".codex/rules")).unwrap();
+    std::fs::write(project.join(".codex/rules/default.rules"), "").unwrap();
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        "approval_policy = 'on-request'\nsandbox_mode = 'read-only'\n",
+    )
+    .unwrap();
+    let made = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&project)
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_codex(&mut app, "off-edits", "readOnly");
+    let mut recipe = chat_runtime(&app, card).session.launch.recipe.clone();
+    recipe.arguments.clear();
+    recipe.working_directory.clone_from(&project);
+    recipe
+        .environment
+        .insert("CODEX_HOME".into(), home.display().to_string());
+    let mut settings = crate::settings::AppSettings::default();
+    let folder = project.join(".git").display().to_string();
+    for (off, offered) in [(false, true), (true, false)] {
+        if off {
+            settings.project_trust.insert(folder.clone(), false);
+        }
+        let mode = cagents_project_trust::draft_permission::draft_with(
+            &recipe,
+            Provider::Codex,
+            &settings,
+        );
+        assert_eq!(
+            mode.as_deref() == Some("untrusted/read-only"),
+            off,
+            "{mode:?}"
+        );
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut runtime.snapshot).permission_mode = mode;
+        assert_eq!(runtime.offers_edits(), offered);
+    }
 }
 
 /// A press that reaches a chat mid-turn sends nothing, then or later.

@@ -4642,9 +4642,10 @@ impl Runtime {
         } else {
             widget::row::with_children(
                 [
+                    // First, where the room it leaves is no gap between others.
+                    controls.allow_edits,
                     controls.model,
                     permissions_control,
-                    controls.allow_edits,
                     spend,
                 ]
                 .into_iter()

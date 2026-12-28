@@ -9096,7 +9096,7 @@ fn furnished_codex(mode: Option<&str>) -> (Runtime, Arc<ClientHandle>) {
     (runtime, handle)
 }
 
-/// A wide pane offers a read-only Codex chat its edits beside the mode. Where
+/// A wide pane offers a read-only Codex chat its edits before the mode. Where
 /// there is no room for that the menu alone does, and nothing is squeezed.
 #[test]
 fn a_read_only_codex_chat_offers_edits_where_the_footer_has_room() {
@@ -9117,7 +9117,7 @@ fn a_read_only_codex_chat_offers_edits_where_the_footer_has_room() {
         }
         let mode = laid.controls["chat-permission-picker"];
         let edits = laid.controls[ALLOW_EDITS_CONTROL];
-        assert!(mode.x + mode.width <= edits.x, "{mode:?} {edits:?}");
+        assert!(edits.x + edits.width <= mode.x, "{mode:?} {edits:?}");
         for role in roles {
             let control = laid.controls[role];
             assert!(
@@ -9137,8 +9137,16 @@ fn a_read_only_codex_chat_offers_edits_where_the_footer_has_room() {
             .controls
             .contains_key(ALLOW_EDITS_CONTROL)
     };
-    assert!(offered(&furnished_codex(Some("never/read-only")).0));
-    for mode in [Some("workspaceWrite"), Some("yolo"), None] {
+    assert!(offered(&furnished_codex(Some("on-request/read-only")).0));
+    // The press would also change when Codex asks in the first three.
+    for mode in [
+        Some("untrusted/read-only"),
+        Some("on-failure/read-only"),
+        Some("never/read-only"),
+        Some("workspaceWrite"),
+        Some("yolo"),
+        None,
+    ] {
         assert!(!offered(&furnished_codex(mode).0), "{mode:?}");
     }
     let (mut runtime, _handle) = furnished_codex(Some("readOnly"));
@@ -9153,6 +9161,30 @@ fn a_read_only_codex_chat_offers_edits_where_the_footer_has_room() {
         .permission_modes
         .retain(|mode| mode != EDITING_MODE);
     assert!(!offered(&runtime), "Codex doesn't offer it here");
+}
+
+/// Codex takes no change during a turn, so the button is gone until it ends.
+/// Nothing else in the footer moves for that.
+#[test]
+fn a_turn_hides_allow_edits_and_moves_nothing() {
+    let roles = [
+        "chat-model-picker",
+        "chat-permission-picker",
+        ALLOW_EDITS_CONTROL,
+    ];
+    for width in [600.0_f32, 900.0] {
+        let (mut runtime, _handle) = furnished_codex(Some("readOnly"));
+        let mut laid = |busy| {
+            Arc::make_mut(&mut runtime.snapshot).busy = busy;
+            lay_out(&runtime, width, Some(fixture_accounts()), &roles)
+        };
+        let mut resting = laid(false);
+        let turn = laid(true);
+        assert!(resting.controls.remove(ALLOW_EDITS_CONTROL).is_some());
+        assert_eq!(turn.controls, resting.controls, "at {width}");
+        assert_eq!(turn.footer.height, resting.footer.height);
+        assert!(!turn.footer_names.iter().any(|name| name == "Allow edits"));
+    }
 }
 
 /// A mode that nobody can name is said to be Codex's own, and only once that
