@@ -1220,7 +1220,12 @@ To answer permission prompts instead of running on a schedule, replace `schedule
 `"permission_prompt": { "scope": "everywhere" }`, or `"project"` for the
 definition's own project only.
 `"steward_queue": { "scope": "project", "at_once": 1 }` starts it on the steward
-queue in the same way.
+queue in the same way. `"extra_triggers": [...]` holds up to 16 more triggers of any
+kinds, each written as the first one is. `cagents bot triggers ID --json` gives every
+trigger with its ID, and `bot add-trigger`, `edit-trigger` and `remove-trigger` change
+one without writing the others. A definition you edit whole keeps the IDs in
+`trigger_ids`, in the order of the triggers; without them, triggers that stayed the
+same keep theirs.
 
 `reasoning_effort` is optional: omit it, or use `null`, for the provider's
 default, or name a level the model offers, such as `"low"`. The app's

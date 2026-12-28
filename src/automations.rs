@@ -89,9 +89,29 @@ pub struct BotOptions {
     /// Additional triggers attached to this bot beyond its primary `when`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_triggers: Vec<When>,
+    /// Which trigger each of [`Definition::all_triggers`] is, in that order.
+    /// Empty where they are 1, 2 and so on, and from a writer that says
+    /// nothing of them, whose triggers the daemon [tells
+    /// apart](Definition::settle_triggers) as it saves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trigger_ids: Vec<TriggerId>,
+    /// The last ID given to a trigger of this bot, where no trigger has it any
+    /// more: another one never gets it.
+    #[serde(default, skip_serializing_if = "is_no_trigger")]
+    pub last_trigger_id: TriggerId,
+}
+
+/// Names one trigger of a bot, for as long as it has it: what a trigger keeps,
+/// such as when its command is next due, and the runs it started stay its own
+/// while it or others are edited. Another bot's may have the same.
+pub type TriggerId = u32;
+
+fn is_no_trigger(id: &TriggerId) -> bool {
+    *id == 0
 }
 
 impl BotOptions {
+    /// Whether it has none of these options. Which trigger is which isn't one.
     pub fn is_default(&self) -> bool {
         !self.pinned && !self.project_agnostic && self.extra_triggers.is_empty()
     }
@@ -1186,6 +1206,10 @@ pub struct UnsentAutomation {
     #[serde(default)]
     pub extra_triggers: Vec<When>,
     #[serde(default)]
+    pub trigger_ids: Vec<TriggerId>,
+    #[serde(default)]
+    pub last_trigger_id: TriggerId,
+    #[serde(default)]
     pub trigger_label: String,
     #[serde(default)]
     pub trigger_command: String,
@@ -1303,8 +1327,196 @@ pub struct Definition {
 impl Definition {
     /// Every trigger attached to this bot: its primary trigger followed by any
     /// additional triggers.
-    pub fn all_triggers(&self) -> impl Iterator<Item = &When> {
+    pub fn all_triggers(&self) -> impl Iterator<Item = &When> + Clone {
         std::iter::once(&self.when).chain(self.bot.extra_triggers.iter())
+    }
+
+    /// Every trigger and its ID, in the order of [`Self::all_triggers`].
+    pub fn triggers(&self) -> impl Iterator<Item = (TriggerId, &When)> {
+        self.trigger_ids().into_iter().zip(self.all_triggers())
+    }
+
+    pub fn trigger(&self, id: TriggerId) -> Option<&When> {
+        self.triggers()
+            .find_map(|(its, when)| (its == id).then_some(when))
+    }
+
+    /// The IDs its writer gave each trigger, unless they can't be right, as
+    /// when a release that doesn't know them changed the triggers.
+    fn given_trigger_ids(&self) -> Option<&[TriggerId]> {
+        let ids = &self.bot.trigger_ids;
+        let distinct: std::collections::BTreeSet<_> = ids.iter().filter(|id| **id != 0).collect();
+        (ids.len() == 1 + self.bot.extra_triggers.len() && distinct.len() == ids.len())
+            .then_some(ids)
+    }
+
+    fn trigger_ids(&self) -> Vec<TriggerId> {
+        self.given_trigger_ids().map_or_else(
+            || (1..).take(1 + self.bot.extra_triggers.len()).collect(),
+            <[_]>::to_vec,
+        )
+    }
+
+    fn last_trigger_id(&self) -> TriggerId {
+        let highest = self.trigger_ids().into_iter().max().unwrap_or_default();
+        highest.max(self.bot.last_trigger_id)
+    }
+
+    /// Adds a trigger to the others and returns its ID.
+    pub fn add_trigger(&mut self, when: When) -> Result<TriggerId, String> {
+        self.require_new_trigger(&when, None)?;
+        let id = self
+            .last_trigger_id()
+            .checked_add(1)
+            .ok_or("This bot can't have another trigger")?;
+        self.bot.trigger_ids = self.trigger_ids();
+        self.bot.trigger_ids.push(id);
+        self.bot.extra_triggers.push(when);
+        Ok(id)
+    }
+
+    /// Has the trigger `id` be `when` from now on. The others stay as they are.
+    pub fn edit_trigger(&mut self, id: TriggerId, when: When) -> Result<(), String> {
+        let at = self.trigger_place(id)?;
+        self.require_new_trigger(&when, Some(id))?;
+        self.bot.trigger_ids = self.trigger_ids();
+        match at.checked_sub(1) {
+            None => self.when = when,
+            Some(extra) => self.bot.extra_triggers[extra] = when,
+        }
+        Ok(())
+    }
+
+    /// Takes the trigger `id` away. The others stay as they are.
+    pub fn remove_trigger(&mut self, id: TriggerId) -> Result<(), String> {
+        let at = self.trigger_place(id)?;
+        if self.bot.extra_triggers.is_empty() {
+            return Err(
+                "A bot needs a trigger. Edit this one, or give the bot another before you remove it; to stop the bot, pause it"
+                    .into(),
+            );
+        }
+        self.bot.last_trigger_id = self.last_trigger_id();
+        self.bot.trigger_ids = self.trigger_ids();
+        self.bot.trigger_ids.remove(at);
+        match at.checked_sub(1) {
+            None => self.when = self.bot.extra_triggers.remove(0),
+            Some(extra) => drop(self.bot.extra_triggers.remove(extra)),
+        }
+        Ok(())
+    }
+
+    fn trigger_place(&self, id: TriggerId) -> Result<usize, String> {
+        self.trigger_ids()
+            .iter()
+            .position(|its| *its == id)
+            .ok_or_else(|| format!("This bot has no trigger {id}"))
+    }
+
+    /// Refuses a trigger just like another it has, apart from `id`.
+    fn require_new_trigger(&self, when: &When, id: Option<TriggerId>) -> Result<(), String> {
+        match self
+            .triggers()
+            .find(|(its, other)| Some(*its) != id && *other == when)
+        {
+            Some((same, _)) => Err(format!("Trigger {same} of this bot is the same already")),
+            None => Ok(()),
+        }
+    }
+
+    /// Settles which trigger is which, as this is saved in place of `saved`:
+    /// one that is unchanged stays the one it was, whatever else changed. One
+    /// that changed is the one its writer says, or else, from a writer that
+    /// says nothing of IDs, the one that was in its place or the next of its
+    /// kind. Any other is new, under an ID no trigger of the bot had.
+    pub fn settle_triggers(&mut self, saved: Option<&Self>) {
+        let whens: Vec<&When> = self.all_triggers().collect();
+        let mut ids: Vec<Option<TriggerId>> = vec![None; whens.len()];
+        let mut last = 0;
+        if let Some(saved) = saved {
+            last = saved.last_trigger_id();
+            let before: Vec<(TriggerId, &When)> = saved.triggers().collect();
+            let given = self.given_trigger_ids();
+            let mut settle = |is_it: &dyn Fn(usize, usize) -> bool| {
+                for at in 0..ids.len() {
+                    if ids[at].is_none() {
+                        let found = (0..before.len())
+                            .find(|was| !ids.contains(&Some(before[*was].0)) && is_it(at, *was));
+                        ids[at] = found.map(|was| before[was].0);
+                    }
+                }
+            };
+            let named = |at: usize, was: usize| given.is_some_and(|ids| ids[at] == before[was].0);
+            let same = |at: usize, was: usize| whens[at] == before[was].1;
+            settle(&|at, was| named(at, was) && same(at, was));
+            settle(&same);
+            if given.is_some() {
+                settle(&named);
+            } else {
+                settle(&|at, was| at == was && whens.len() == before.len());
+                settle(&|at, was| {
+                    std::mem::discriminant(whens[at]) == std::mem::discriminant(before[was].1)
+                });
+            }
+        }
+        let ids: Vec<TriggerId> = ids
+            .into_iter()
+            .map(|id| {
+                id.unwrap_or_else(|| {
+                    last += 1;
+                    last
+                })
+            })
+            .collect();
+        let gone = ids.iter().max().is_none_or(|highest| *highest < last);
+        self.bot.last_trigger_id = if gone { last } else { 0 };
+        self.bot.trigger_ids = if ids.iter().copied().eq((1..).take(ids.len())) {
+            Vec::new()
+        } else {
+            ids
+        };
+    }
+
+    /// Whether it has triggers together that a peer from before any could be
+    /// combined holds impossible. One would take some of them for lost and save
+    /// the bot without them.
+    pub fn combines_triggers(&self) -> bool {
+        let extras = &self.bot.extra_triggers;
+        !extras.is_empty() && self.when.outlives_interruption()
+            || extras.iter().any(|when| when.scope().is_some())
+    }
+
+    /// Whether nothing but events that may happen in any project start it, so
+    /// that it belongs to no single project.
+    pub fn answers_everywhere(&self) -> bool {
+        self.all_triggers()
+            .all(|when| when.scope() == Some(PromptScope::Everywhere))
+    }
+
+    /// Whether an event in any project starts it, whatever else does.
+    pub fn reaches_every_project(&self) -> bool {
+        self.all_triggers()
+            .any(|when| when.scope() == Some(PromptScope::Everywhere))
+    }
+
+    /// Whether running it by hand has it answer the prompts that wait, which it
+    /// does only while it is on, rather than giving it a run of its own.
+    pub fn answers_when_run(&self) -> bool {
+        self.has_permission_prompt() && !self.starts_without_app_event()
+    }
+
+    /// Whether nothing but permission prompts start it.
+    pub fn only_answers_prompts(&self) -> bool {
+        self.all_triggers().all(When::answers_prompts)
+    }
+
+    /// Whether it differs from `saved` in what starts it, and otherwise at most
+    /// in how it looks.
+    pub fn only_starts_unlike(&self, saved: &Self) -> bool {
+        let mut starts = saved.clone();
+        starts.when = self.when.clone();
+        starts.bot.extra_triggers = self.bot.extra_triggers.clone();
+        self.same_execution_as(&starts) && !self.same_execution_as(saved)
     }
 
     pub fn has_schedule(&self) -> bool {
@@ -1336,10 +1548,7 @@ impl Definition {
     /// this bot: schedules, external triggers, shell-command bots, and
     /// permission-prompt answerers all support manual runs.
     pub fn can_run_manually(&self) -> bool {
-        self.has_schedule()
-            || self.has_external()
-            || self.has_shell_command()
-            || self.has_permission_prompt()
+        self.starts_without_app_event() || self.answers_when_run()
     }
 
     /// Whether something other than an app event starts this bot, so that a
@@ -1398,10 +1607,12 @@ impl Definition {
 
     /// Whether `saved` is what the daemon kept of this one: it fills in what
     /// a saved command is called and says, a daemon-assigned project-agnostic
-    /// bot workspace, and a visibility left out.
+    /// bot workspace, which trigger is which, and a visibility left out.
     pub fn saved_as(&self, saved: &Self) -> bool {
         let mut kept = self.clone();
         kept.visibility = kept.visibility.or(saved.visibility);
+        kept.bot.trigger_ids = saved.bot.trigger_ids.clone();
+        kept.bot.last_trigger_id = saved.bot.last_trigger_id;
         if self.bot.project_agnostic
             && saved.bot.project_agnostic
             && self.agent.target.directory.as_os_str().is_empty()
@@ -1511,12 +1722,12 @@ impl Definition {
         }
         .validate()?;
         if let Some(command) = &self.command {
-            if !matches!(
-                self.when,
-                When::Schedule(_) | When::PullRequestMerged { .. }
-            ) {
+            if !(self.has_schedule() || self.has_pull_request_merged())
+                || self.has_permission_prompt()
+                || self.has_steward()
+            {
                 return Err(
-                    "Only an automation that runs on a schedule or when a pull request merges can run a saved command"
+                    "Only an automation that runs on a schedule or when a pull request merges, and doesn't answer permission prompts or work through the steward queue, can run a saved command"
                         .into(),
                 );
             }
@@ -1535,27 +1746,6 @@ impl Definition {
             return Err(format!(
                 "A bot can have at most {MAX_EXTRA_TRIGGERS} additional triggers"
             ));
-        }
-        if !self.bot.extra_triggers.is_empty()
-            && (self.when.answers_prompts() || self.when.stewards())
-        {
-            return Err(
-                "Permission-prompt and steward-queue bots cannot combine with additional triggers"
-                    .into(),
-            );
-        }
-        for extra in &self.bot.extra_triggers {
-            if matches!(
-                extra,
-                When::PermissionPrompt { .. }
-                    | When::PullRequestMerged { .. }
-                    | When::StewardQueue { .. }
-            ) {
-                return Err(
-                    "Permission prompt, pull request merge, and steward queue triggers must be the bot's primary trigger"
-                        .into(),
-                );
-            }
         }
         for trigger in self.all_triggers() {
             if self.bot.project_agnostic
@@ -1733,7 +1923,7 @@ pub struct Automation {
 /// Why a trigger command starts nothing, where its bot being on doesn't say.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriggerNote {
-    /// Its place among [`Definition::all_triggers`].
+    /// Its place among [`Definition::all_triggers`], as a reply is made.
     pub index: usize,
     /// The sentence that a person reads under it.
     pub said: String,
@@ -1753,11 +1943,6 @@ impl Automation {
 
     pub fn holds(&self, firing: Uuid) -> bool {
         self.held().any(|held| held == firing)
-    }
-
-    /// Whether another run may start beside those it holds.
-    pub fn has_room(&self) -> bool {
-        self.held().count() < self.definition.when.at_once()
     }
 
     pub fn hold(&mut self, firing: Uuid) {
@@ -1886,6 +2071,36 @@ pub enum Trigger {
         pull_request: Option<String>,
         mode: crate::candidates::steward::Mode,
     },
+}
+
+impl Trigger {
+    /// Whether the run answers agents' permission prompts.
+    pub fn answers_prompts(&self) -> bool {
+        matches!(self, Self::PermissionPrompts { .. })
+    }
+
+    /// Whether the run is about an item of the steward queue.
+    pub fn stewards(&self) -> bool {
+        matches!(self, Self::StewardQueue { .. })
+    }
+
+    /// Whether the bot goes on after the run lost its provider, whose agent is
+    /// then closed, rather than waiting for the person to look into that.
+    pub fn outlives_interruption(&self) -> bool {
+        self.answers_prompts() || self.stewards()
+    }
+
+    /// Whether `when` is of the kind that starts runs this way. One started by
+    /// hand is of no kind.
+    pub fn is_of(&self, when: &When) -> bool {
+        match self {
+            Self::Scheduled { .. } => when.schedule().is_some(),
+            Self::PermissionPrompts { .. } => when.answers_prompts(),
+            Self::PullRequestMerged { .. } => matches!(when, When::PullRequestMerged { .. }),
+            Self::StewardQueue { .. } => when.stewards(),
+            Self::Manual { .. } | Self::RetiredCandidateSteward { .. } => false,
+        }
+    }
 }
 
 /// A client from before [`AUTOMATION_TRIGGERS`] is sent a firing permission
@@ -2096,6 +2311,11 @@ pub struct Firing {
     /// Carried only as JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_source: Option<String>,
+    /// Which trigger started it, as [`Definition::trigger`] of its revision
+    /// has it. None for one started by hand, and for one from before this was
+    /// recorded. Carried as [`Self::account`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_id: Option<TriggerId>,
 }
 
 /// The account a run went to, and why it was that one.
@@ -2810,6 +3030,189 @@ mod tests {
         );
     }
 
+    fn daily(hour: u8) -> When {
+        When::Schedule(Schedule {
+            pattern: SchedulePattern::Daily { hour, minute: 0 },
+            timezone: "UTC".into(),
+        })
+    }
+
+    fn external(label: &str) -> When {
+        When::External {
+            label: Some(label.into()),
+        }
+    }
+
+    /// A bot on `triggers`, as the daemon first saves it.
+    fn starts_on(triggers: &[When]) -> Definition {
+        let target = agent_execution::Target {
+            repository: "/repo".into(),
+            directory: "/repo".into(),
+            placement: None,
+        };
+        let mut definition = builtin::default(builtin::MERGED_WORKTREES, target).unwrap();
+        definition.builtin = None;
+        definition.when = triggers[0].clone();
+        definition.bot.extra_triggers = triggers[1..].to_vec();
+        definition.settle_triggers(None);
+        definition
+    }
+
+    fn ids(definition: &Definition) -> Vec<(TriggerId, String)> {
+        definition
+            .triggers()
+            .map(|(id, when)| (id, when.trigger_summary()))
+            .collect()
+    }
+
+    fn named(expected: &[(TriggerId, &When)]) -> Vec<(TriggerId, String)> {
+        expected
+            .iter()
+            .map(|(id, when)| (*id, when.trigger_summary()))
+            .collect()
+    }
+
+    #[test]
+    fn a_trigger_keeps_its_id_while_others_are_added_edited_and_removed() {
+        let (nine, ten, ci) = (daily(9), daily(10), external("CI"));
+        let saved = starts_on(&[nine.clone(), ci.clone()]);
+        let json = serde_json::to_string(&saved).unwrap();
+        assert!(!json.contains("trigger_id"), "as earlier releases saved it");
+
+        let mut edited = saved.clone();
+        edited.edit_trigger(1, ten.clone()).unwrap();
+        edited.settle_triggers(Some(&saved));
+        assert_eq!(ids(&edited), named(&[(1, &ten), (2, &ci)]));
+
+        // Another kind of trigger, too, is an edit of the same one.
+        edited.edit_trigger(2, daily(12)).unwrap();
+        edited.settle_triggers(Some(&saved));
+        assert_eq!(ids(&edited), named(&[(1, &ten), (2, &daily(12))]));
+
+        // The first can go like any other, and the next is the first then.
+        let mut removed = saved.clone();
+        removed.remove_trigger(1).unwrap();
+        removed.settle_triggers(Some(&saved));
+        assert_eq!(ids(&removed), named(&[(2, &ci)]));
+        assert!(removed.remove_trigger(2).is_err(), "one has to be left");
+        assert!(removed.edit_trigger(1, nine.clone()).is_err());
+
+        // An ID is never given twice, not even that of the last trigger.
+        let mut again = saved.clone();
+        again.remove_trigger(2).unwrap();
+        again.settle_triggers(Some(&saved));
+        let kept: Definition =
+            serde_json::from_str(&serde_json::to_string(&again).unwrap()).unwrap();
+        assert_eq!(kept, again);
+        let mut added = kept.clone();
+        assert_eq!(added.add_trigger(ci.clone()), Ok(3));
+        added.settle_triggers(Some(&kept));
+        assert_eq!(ids(&added), named(&[(1, &nine), (3, &ci)]));
+        assert!(added.add_trigger(nine).is_err(), "it has that one");
+    }
+
+    #[test]
+    fn a_writer_that_knows_no_ids_leaves_each_trigger_the_one_it_was() {
+        let (nine, ten, ci, chat) = (daily(9), daily(10), external("CI"), external("chat"));
+        let mut saved = starts_on(&[nine.clone(), ci.clone(), chat.clone()]);
+        let first = saved.clone();
+        saved.remove_trigger(1).unwrap();
+        saved.settle_triggers(Some(&first));
+        let second = saved.clone();
+        saved.add_trigger(nine.clone()).unwrap();
+        saved.settle_triggers(Some(&second));
+        assert_eq!(ids(&saved), named(&[(2, &ci), (3, &chat), (4, &nine)]));
+
+        let sent = |triggers: &[When]| {
+            let mut sent = starts_on(triggers);
+            assert!(sent.saved_as(&sent));
+            sent.settle_triggers(Some(&saved));
+            ids(&sent)
+        };
+        let same = [ci.clone(), chat.clone(), nine.clone()];
+        assert_eq!(sent(&same), ids(&saved));
+        // In another order, one edited, one gone and one more.
+        assert_eq!(
+            sent(&[nine.clone(), ci.clone(), chat.clone()]),
+            named(&[(4, &nine), (2, &ci), (3, &chat)])
+        );
+        assert_eq!(
+            sent(&[ci.clone(), chat.clone(), ten.clone()]),
+            named(&[(2, &ci), (3, &chat), (4, &ten)])
+        );
+        assert_eq!(
+            sent(&[ci.clone(), ten.clone()]),
+            named(&[(2, &ci), (4, &ten)])
+        );
+        assert_eq!(
+            sent(&[ci.clone(), chat.clone(), nine.clone(), ten.clone()]),
+            named(&[(2, &ci), (3, &chat), (4, &nine), (5, &ten)])
+        );
+
+        // IDs that a release without them left beside other triggers say
+        // nothing.
+        let mut stale = saved.clone();
+        stale.bot.extra_triggers.pop();
+        stale.settle_triggers(Some(&saved));
+        assert_eq!(ids(&stale), named(&[(2, &ci), (3, &chat)]));
+    }
+
+    #[test]
+    fn a_bot_takes_triggers_of_any_kinds_together_with_the_limits_of_each() {
+        let everywhere = PromptScope::Everywhere;
+        let prompts = When::PermissionPrompt { scope: everywhere };
+        let merges = When::PullRequestMerged { scope: everywhere };
+        let queue = When::StewardQueue {
+            scope: everywhere,
+            at_once: 3,
+        };
+        let mut bot = starts_on(&[
+            prompts.clone(),
+            When::PermissionPrompt {
+                scope: PromptScope::Project,
+            },
+            daily(9),
+            merges.clone(),
+            queue.clone(),
+            external("CI"),
+        ]);
+        bot.validate().unwrap();
+        assert!(bot.combines_triggers());
+        assert!(!bot.only_answers_prompts());
+        assert!(starts_on(&[prompts.clone()]).only_answers_prompts());
+        assert!(!bot.answers_everywhere(), "its schedule is a project's");
+        assert!(starts_on(&[prompts.clone(), merges.clone()]).answers_everywhere());
+        assert!(!starts_on(&[daily(9), external("CI")]).combines_triggers());
+
+        // Each trigger's limits hold in whichever place it is.
+        for first in [&prompts, &queue] {
+            for triggers in [[first.clone(), daily(9)], [daily(9), first.clone()]] {
+                let mut checked = starts_on(&triggers);
+                checked.precheck = Some(Precheck {
+                    command: "true".into(),
+                    timeout_seconds: 5,
+                });
+                assert!(checked.validate().is_err());
+            }
+        }
+        bot.bot.project_agnostic = true;
+        assert!(bot.validate().is_err(), "it has no project of its own");
+        bot.remove_trigger(2).unwrap();
+        bot.validate().unwrap();
+    }
+
+    #[test]
+    fn only_what_starts_a_bot_tells_an_edit_of_its_triggers() {
+        let saved = starts_on(&[daily(9)]);
+        let mut edited = saved.clone();
+        edited.name = "Another name".into();
+        assert!(!edited.only_starts_unlike(&saved));
+        edited.add_trigger(external("CI")).unwrap();
+        assert!(edited.only_starts_unlike(&saved));
+        edited.prompt.push_str(" Also this.");
+        assert!(!edited.only_starts_unlike(&saved));
+    }
+
     #[test]
     fn bot_options_and_arbitrary_triggers_roundtrip_and_validate() {
         let mut definition = builtin::default(
@@ -2832,6 +3235,7 @@ mod tests {
                 interval_seconds: 30,
                 timeout_seconds: 15,
             }],
+            ..Default::default()
         };
         definition.validate().unwrap();
         let json = serde_json::to_string(&definition).unwrap();
@@ -2935,6 +3339,9 @@ pub struct Summary {
     /// What starts it, when an event does rather than a schedule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<When>,
+    /// The app events that start it besides what `event` and `next` tell of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_events: Vec<When>,
     /// The built-in it began as, if it is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin: Option<builtin::Reference>,
@@ -2969,6 +3376,45 @@ fn is_zero_usize(value: &usize) -> bool {
     *value == 0
 }
 
+/// As [`Definition`] has them, by what a row knows of its triggers.
+impl Summary {
+    /// The app events that start it.
+    fn app_events(&self) -> impl Iterator<Item = &When> {
+        self.event
+            .iter()
+            .filter(|when| when.scope().is_some())
+            .chain(&self.other_events)
+    }
+
+    fn starts_without_app_event(&self) -> bool {
+        self.app_events().count() < self.trigger_count.max(1)
+    }
+
+    pub fn has_permission_prompt(&self) -> bool {
+        self.app_events().any(When::answers_prompts)
+    }
+
+    pub fn has_steward(&self) -> bool {
+        self.app_events().any(When::stewards)
+    }
+
+    pub fn answers_when_run(&self) -> bool {
+        self.has_permission_prompt() && !self.starts_without_app_event()
+    }
+
+    pub fn reaches_every_project(&self) -> bool {
+        self.app_events()
+            .any(|when| when.scope() == Some(PromptScope::Everywhere))
+    }
+
+    pub fn answers_everywhere(&self) -> bool {
+        !self.starts_without_app_event()
+            && self
+                .app_events()
+                .all(|when| when.scope() == Some(PromptScope::Everywhere))
+    }
+}
+
 impl Automation {
     pub fn summary(&self, last_state: Option<FiringState>) -> Summary {
         let redacted_when = self.definition.when.list_redacted();
@@ -2989,6 +3435,14 @@ impl Automation {
             trigger_notes: self.trigger_notes.clone(),
             visibility: self.definition.visibility.unwrap_or_default(),
             event: redacted_when.is_event().then(|| redacted_when.clone()),
+            other_events: self
+                .definition
+                .bot
+                .extra_triggers
+                .iter()
+                .filter(|when| when.scope().is_some())
+                .cloned()
+                .collect(),
             builtin: self.definition.builtin.clone(),
             command: self.definition.command.as_ref().map(|command| command.id),
             pinned: self.definition.bot.pinned,

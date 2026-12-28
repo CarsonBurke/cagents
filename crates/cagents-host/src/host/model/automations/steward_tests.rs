@@ -1068,3 +1068,81 @@ fn going_back_a_release_settles_the_queues_runs_that_were_never_sent() {
         assert_eq!(firing.diagnostic, Some(said));
     }
 }
+
+/// Its items run side by side; a run that anything else starts takes its turn
+/// with them, and they with it.
+#[test]
+fn a_bot_works_on_the_queue_beside_its_other_triggers() {
+    use crate::automations::{SkipReason, Trigger, When};
+    let mut queue = Queue::new(2);
+    let saved = queue.registry.automation(queue.automation.id).unwrap();
+    let mut definition = saved.definition;
+    definition
+        .add_trigger(When::External { label: None })
+        .unwrap();
+    let steward = definition.when.clone();
+    // The queue goes second, and is the trigger it was.
+    definition
+        .edit_trigger(
+            1,
+            When::External {
+                label: Some("CI".into()),
+            },
+        )
+        .unwrap();
+    definition.edit_trigger(2, steward).unwrap();
+    let edited = queue
+        .registry
+        .edit_automation(saved.id, saved.revision, definition, 150, test_identity())
+        .unwrap();
+    queue
+        .registry
+        .set_event_automation_enabled(saved.id, edited.revision, true, true, 160)
+        .unwrap();
+    let by_hand = |queue: &mut Queue| {
+        queue.now += 1;
+        let current = queue.registry.automation(saved.id).unwrap();
+        let trigger = Trigger::Manual {
+            request: Uuid::new_v4(),
+        };
+        let started = super::Started {
+            trigger,
+            by: Some(2),
+        };
+        queue
+            .registry
+            .claim_automation(
+                saved.id,
+                current.execution_revision,
+                None,
+                started,
+                None,
+                true,
+                None,
+                queue.now,
+            )
+            .unwrap()
+    };
+
+    queue.mark(&["a", "b", "c"], Mode::Merge);
+    let first = queue.take();
+    let second = queue.take();
+    assert_eq!(first.firing.trigger_id, Some(1));
+    assert_eq!(second.firing.trigger_id, Some(1));
+    assert_eq!(queue.registry.stewards().unwrap()[0].trigger, 1);
+    assert_eq!(by_hand(&mut queue).firing.skip, Some(SkipReason::Overlap));
+    placement_finish(&mut queue.registry, first, queue.now + 1);
+    placement_finish(&mut queue.registry, second, queue.now + 2);
+    queue.now += 100;
+
+    let other = by_hand(&mut queue);
+    assert_eq!(other.firing.trigger_id, Some(2));
+    assert!(other.accepted.is_some());
+    assert!(!queue.registry.stewards().unwrap()[0].has_room);
+    let next = queue.registry.waiting_for_steward().unwrap().remove(0);
+    assert!(queue.claim(&next).is_err());
+    placement_finish(&mut queue.registry, other, queue.now + 1);
+    queue.now += 100;
+    assert!(queue.registry.stewards().unwrap()[0].has_room);
+    queue.take();
+}

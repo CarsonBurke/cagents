@@ -56,6 +56,8 @@ struct BaselineSummary {
     #[serde(skip)]
     event: Option<When>,
     #[serde(skip)]
+    other_events: Vec<When>,
+    #[serde(skip)]
     builtin: Option<builtin::Reference>,
     #[serde(skip)]
     command: Option<Uuid>,
@@ -119,6 +121,8 @@ struct BaselineFiring {
     agreed_command: Option<u64>,
     #[serde(skip)]
     trigger_source: Option<String>,
+    #[serde(skip)]
+    trigger_id: Option<TriggerId>,
 }
 
 fn baseline_visibility() -> Visibility {

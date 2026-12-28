@@ -311,7 +311,7 @@ fn a_builtin_is_added_once_with_what_it_kept_and_stays_removed() {
     );
     let answerers = registry.prompt_answerers().unwrap();
     assert_eq!(answerers.len(), 1);
-    assert_eq!(answerers[0].scope, PromptScope::Everywhere);
+    assert_eq!(answerers[0].triggers, [(1, PromptScope::Everywhere)]);
     assert_eq!(registry.prompt_opt_outs().unwrap(), vec![session]);
     let decisions = registry
         .prompt_decisions(Some(automation.id), None, 10)
@@ -503,9 +503,10 @@ fn a_prompt_goes_to_its_projects_automation_before_one_for_every_project() {
         execution_revision: 1,
         name: format!("A{id}"),
         repository: repository.into(),
-        scope,
+        triggers: vec![(1, scope)],
         created_ms,
         active_firing: None,
+        busy: false,
     };
     let answerers = [
         answerer(1, PromptScope::Everywhere, "/a", 20),
@@ -1117,4 +1118,80 @@ fn a_busy_linked_computer_hides_none_of_the_decisions_here() {
     );
     assert_eq!(registry.runs_for_device("laptop", 7).unwrap(), [8, 10, 12]);
     assert_eq!(registry.runs_for_device("desktop", 0).unwrap(), [0_u64; 0]);
+}
+
+#[test]
+fn a_bot_that_also_runs_on_a_schedule_answers_prompts_only_in_runs_they_start() {
+    let (mut registry, _directory, target) = fixture();
+    let scope = PromptScope::Project;
+    let mut mixed = scheduled(target.clone());
+    mixed.agent.permission_mode = Some(crate::agent::claude::READ_ONLY.into());
+    let prompts = mixed.add_trigger(When::PermissionPrompt { scope }).unwrap();
+    let mixed = registry.create_automation(mixed, 100, identity()).unwrap();
+    let next = Occurrence {
+        due_ms: 1_000,
+        local: "2026-12-01T09:00".into(),
+    };
+    let on = registry
+        .set_prompt_automation_enabled(
+            mixed.id,
+            mixed.revision,
+            true,
+            Some(next.clone()),
+            true,
+            &[],
+            200,
+        )
+        .unwrap();
+    assert_eq!(on.next, Some(next.clone()));
+    let answerer = registry.prompt_answerers().unwrap().remove(0);
+    assert_eq!(answerer.triggers, [(prompts, scope)]);
+    assert!(!answerer.busy);
+    assert_eq!(
+        answerer.starter(Some(&target.repository)),
+        Some((scope, prompts))
+    );
+
+    let run = registry
+        .claim_automation(
+            mixed.id,
+            on.execution_revision,
+            None,
+            Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            on.next.clone(),
+            true,
+            None,
+            300,
+        )
+        .unwrap();
+    assert!(run.firing.state.is_active());
+    assert_eq!(run.firing.trigger_id, None, "no trigger started it");
+    // It works on something else, and the prompts wait for its end.
+    let answerer = registry.prompt_answerers().unwrap().remove(0);
+    assert_eq!((answerer.active_firing, answerer.busy), (None, true));
+    assert!(!super::answers_prompts(&registry.db, mixed.id).unwrap());
+
+    // Those of linked devices are for one that covers every project, by
+    // whichever of its triggers.
+    assert_eq!(answerer.everywhere(), None);
+    assert!(registry.prompt_deciders().unwrap().is_empty());
+    let saved = registry.automation(mixed.id).unwrap();
+    let mut wider = saved.definition;
+    let scope = PromptScope::Everywhere;
+    wider
+        .edit_trigger(prompts, When::PermissionPrompt { scope })
+        .unwrap();
+    let wider = registry
+        .edit_automation(mixed.id, saved.revision, wider, 400, identity())
+        .unwrap();
+    let deciders = registry.prompt_deciders().unwrap();
+    assert_eq!(deciders.len(), 1);
+    assert_eq!(deciders[0].automation, mixed.id);
+    registry
+        .set_prompt_automation_enabled(mixed.id, wider.revision, true, on.next, true, &[], 500)
+        .unwrap();
+    let answerer = registry.prompt_answerers().unwrap().remove(0);
+    assert_eq!(answerer.everywhere(), Some(prompts));
 }

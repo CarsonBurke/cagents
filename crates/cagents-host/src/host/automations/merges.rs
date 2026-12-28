@@ -205,6 +205,7 @@ impl Handle {
         let mut next = None;
         let mut again =
             |after: Duration| next = Some(next.map_or(after, |n: Duration| n.min(after)));
+        let mut started_now = BTreeSet::new();
         for listener in &listeners {
             let covered = covered(listener, &merges);
             if covered.is_empty() {
@@ -221,7 +222,7 @@ impl Handle {
             let Some(merge) = pending.next() else {
                 continue;
             };
-            if listener.busy {
+            if listener.busy || started_now.contains(&listener.id) {
                 // A run ending wakes this through the automations changing;
                 // the slow look is only in case that wake is missed.
                 again(BUSY_FALLBACK);
@@ -232,10 +233,11 @@ impl Handle {
                 again(BUSY_FALLBACK);
             }
             let key = (listener.id, merge.occurrence());
-            let outcome = broker.fire_on_merge(listener.id, listener.execution_revision, merge);
+            let outcome = broker.fire_on_merge(listener, merge);
             let mut failures = self.0.failures.lock().unwrap_or_else(|p| p.into_inner());
             match outcome {
                 Ok(()) => {
+                    started_now.insert(listener.id);
                     failures.remove(&key);
                 }
                 Err(error) => {
@@ -284,6 +286,7 @@ mod tests {
         Listener {
             id: Uuid::nil(),
             execution_revision: 1,
+            trigger: 1,
             repository: "/home".into(),
             scope,
             armed_ms,

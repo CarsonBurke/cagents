@@ -3,11 +3,15 @@
 //! each has started for, so none starts it twice, however long its history
 //! is kept.
 
+use std::collections::BTreeMap;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
 use super::Registry;
-use crate::automations::{Automation, Firing, PromptScope, Trigger, When, builtin, merges};
+use crate::automations::{
+    Automation, Definition, Firing, PromptScope, Trigger, TriggerId, When, builtin, merges,
+};
 
 /// Whether a row of `automations`, as `row`, is listening for merges now.
 const LISTENING: &str = "{row}.enabled = 1 AND {row}.deleted_ms IS NULL
@@ -118,10 +122,12 @@ pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
 pub(crate) struct Listener {
     pub(crate) id: Uuid,
     pub(crate) execution_revision: u64,
+    /// Its trigger. One with several is listed once for each.
+    pub(crate) trigger: TriggerId,
     /// Its own project.
     pub(crate) repository: std::path::PathBuf,
     pub(crate) scope: PromptScope,
-    /// When it was last turned on as one a merge starts, other than after it
+    /// When it was last turned on with this trigger, other than after it
     /// stopped by itself.
     pub(crate) armed_ms: u64,
     /// A run of it is still active or interrupted, so a merge waits.
@@ -162,14 +168,123 @@ pub(super) fn keep_arm(db: &Connection, automation: Uuid, armed_ms: i64) -> Resu
     .map_err(|error| error.to_string())
 }
 
+/// Keeps `automation`, as it was just written, armed since `armed_ms`, or from
+/// that write if it began to listen by it. The triggers of the table see only
+/// the first trigger of a bot.
+pub(super) fn keep_armed(
+    db: &Connection,
+    automation: &Automation,
+    armed_ms: Option<i64>,
+) -> Result<(), String> {
+    match armed_ms {
+        Some(armed_ms) => keep_arm(db, automation.id, armed_ms),
+        None if automation.enabled && automation.definition.has_pull_request_merged() => {
+            let now = i64::try_from(automation.updated_ms).unwrap_or(i64::MAX);
+            keep_arm(db, automation.id, now)
+        }
+        None => Ok(()),
+    }
+}
+
 /// Has `automation` listen only from when it is next turned on.
 pub(super) fn disarm(db: &Connection, automation: Uuid) -> Result<(), String> {
     db.execute(
         "DELETE FROM automation_merge_arms WHERE automation = ?1",
         [automation.to_string()],
     )
+    .map_err(|error| error.to_string())?;
+    keep_later(db, automation, &Later::new())
+}
+
+/// The merge triggers of a bot that listen from later than the bot does, which
+/// was armed already when they were added or changed: from when, or `None` until
+/// the bot is next turned on.
+type Later = BTreeMap<TriggerId, Option<u64>>;
+
+/// Where a record has them. No release that doesn't know them removes them.
+const LATER: &str = "$.merge_arms";
+
+fn later(db: &Connection, automation: Uuid) -> Result<Later, String> {
+    let kept: Option<String> = db
+        .prepare_cached("SELECT json_extract(record, ?2) FROM automations WHERE id = ?1")
+        .and_then(|mut query| query.query_row([&automation.to_string(), LATER], |row| row.get(0)))
+        .map_err(|error| error.to_string())?;
+    read_later(kept.as_deref())
+}
+
+fn read_later(kept: Option<&str>) -> Result<Later, String> {
+    kept.map_or_else(
+        || Ok(Later::new()),
+        |kept| {
+            serde_json::from_str(kept).map_err(|error| {
+                format!("Since when a bot listens for merges can't be read: {error}")
+            })
+        },
+    )
+}
+
+fn keep_later(db: &Connection, automation: Uuid, later: &Later) -> Result<(), String> {
+    let id = automation.to_string();
+    if later.is_empty() {
+        db.prepare_cached(
+            "UPDATE automations SET record = json_remove(record, ?2)
+             WHERE id = ?1 AND json_type(record, ?2) IS NOT NULL",
+        )
+        .and_then(|mut update| update.execute([&id, LATER]))
+    } else {
+        let later = serde_json::to_string(later).map_err(|error| error.to_string())?;
+        db.prepare_cached(
+            "UPDATE automations SET record = json_set(record, ?2, json(?3)) WHERE id = ?1",
+        )
+        .and_then(|mut update| update.execute([&id, LATER, &later]))
+    }
     .map(drop)
     .map_err(|error| error.to_string())
+}
+
+/// Has `automation`, edited from `previous`, still owe the merges that the
+/// triggers it kept are armed for, and those of a new or changed one only from
+/// when it is next turned on.
+pub(super) fn edited(
+    db: &Connection,
+    automation: &Automation,
+    previous: &Definition,
+) -> Result<(), String> {
+    let definition = &automation.definition;
+    // One started by its own project's merges never listened to those of the
+    // project it moves to.
+    let moved = previous.agent.target.repository != definition.agent.target.repository;
+    let (kept, new): (Vec<_>, Vec<_>) = merge_triggers(definition).partition(|(id, scope)| {
+        previous.trigger(*id) == definition.trigger(*id)
+            && !(moved && *scope == PromptScope::Project)
+    });
+    if kept.is_empty() {
+        return disarm(db, automation.id);
+    }
+    let mut later = later(db, automation.id)?;
+    later.retain(|id, _| kept.iter().any(|(kept, _)| kept == id));
+    later.extend(new.into_iter().map(|(id, _)| (id, None)));
+    keep_later(db, automation.id, &later)
+}
+
+/// Has the triggers that waited for `automation` to be turned on listen from
+/// `now_ms`.
+pub(super) fn arm_new(db: &Connection, automation: Uuid, now_ms: u64) -> Result<(), String> {
+    let mut later = later(db, automation)?;
+    if later.values().all(Option::is_some) {
+        return Ok(());
+    }
+    for armed in later.values_mut() {
+        armed.get_or_insert(now_ms);
+    }
+    keep_later(db, automation, &later)
+}
+
+fn merge_triggers(definition: &Definition) -> impl Iterator<Item = (TriggerId, PromptScope)> + '_ {
+    definition.triggers().filter_map(|(id, when)| match when {
+        When::PullRequestMerged { scope } => Some((id, *scope)),
+        _ => None,
+    })
 }
 
 /// Whether the merge `occurrence` already started `automation`.
@@ -224,38 +339,54 @@ pub(super) fn unstart(tx: &Transaction<'_>, firing: &Firing) -> Result<(), Strin
 }
 
 impl Registry {
-    /// Every automation a merge starts now.
+    /// Every automation a merge starts now, with each trigger that has it.
     pub(crate) fn merge_listeners(&self) -> Result<Vec<Listener>, String> {
-        let rows: Vec<(String, i64)> = self
+        type Row = (String, Option<i64>, Option<String>);
+        let rows: Vec<Row> = self
             .db
-            .prepare_cached(
-                "SELECT a.record, m.armed_ms FROM automations a
-                 JOIN automation_merge_arms m ON m.automation = a.id
-                 WHERE a.deleted_ms IS NULL AND a.enabled = 1",
-            )
+            .prepare_cached(&format!(
+                "SELECT a.record, m.armed_ms, json_extract(a.record, '{LATER}')
+                 FROM automations a
+                 LEFT JOIN automation_merge_arms m ON m.automation = a.id
+                 WHERE a.deleted_ms IS NULL AND a.enabled = 1 AND {}",
+                super::automations::has_trigger("a.record", "pull_request_merged")
+            ))
             .and_then(|mut statement| {
                 statement
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                     .collect::<rusqlite::Result<_>>()
             })
             .map_err(|error| error.to_string())?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(record, armed_ms)| {
-                let automation = serde_json::from_str::<Automation>(&record).ok()?;
-                let When::PullRequestMerged { scope } = automation.definition.when else {
-                    return None;
+        let mut listeners = Vec::new();
+        for (record, armed_ms, later) in rows {
+            let Ok(automation) = serde_json::from_str::<Automation>(&record) else {
+                continue;
+            };
+            let later = read_later(later.as_deref())?;
+            // One turned on by a release that doesn't look for it past a bot's
+            // first trigger isn't armed. It listens from its last change.
+            let armed_ms = armed_ms.map_or(automation.updated_ms, |armed| armed.max(0) as u64);
+            for (trigger, scope) in merge_triggers(&automation.definition) {
+                let armed_ms = match later.get(&trigger) {
+                    None => armed_ms,
+                    Some(Some(later)) => armed_ms.max(*later),
+                    // As above: turned on by one that doesn't know of it.
+                    Some(None) => armed_ms.max(automation.updated_ms),
                 };
-                Some(Listener {
+                listeners.push(Listener {
                     id: automation.id,
                     execution_revision: automation.execution_revision,
-                    repository: automation.definition.agent.target.repository,
+                    trigger,
+                    repository: automation.definition.agent.target.repository.clone(),
                     scope,
-                    armed_ms: u64::try_from(armed_ms).ok()?,
+                    armed_ms,
                     busy: automation.active_firing.is_some() || automation.blocked.is_some(),
-                })
-            })
-            .collect())
+                });
+            }
+        }
+        // As for a prompt, one for the project itself before one for them all.
+        listeners.sort_by_key(|listener| (listener.id, listener.scope, listener.trigger));
+        Ok(listeners)
     }
 
     /// Which of `occurrences` `automation` has already started for.

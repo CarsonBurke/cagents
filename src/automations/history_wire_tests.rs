@@ -33,6 +33,7 @@ fn counted_wire_firing() -> Firing {
         command: None,
         agreed_command: None,
         trigger_source: None,
+        trigger_id: None,
     }
 }
 #[test]
@@ -319,7 +320,7 @@ fn external_trigger_validation_and_project_agnostic_scope_rules() {
         bot: BotOptions {
             pinned: true,
             project_agnostic: true,
-            extra_triggers: Vec::new(),
+            ..Default::default()
         },
     };
     assert!(

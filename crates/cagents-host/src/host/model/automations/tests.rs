@@ -467,6 +467,75 @@ fn rename_preserves_schedule_but_material_edit_pauses_and_fences_old_requests() 
 }
 
 #[test]
+fn only_what_starts_a_bot_can_change_during_a_run_which_goes_on() {
+    use crate::automations::When;
+    let (mut registry, _directory, definition) = fixture();
+    let created = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let schedule = created.definition.when.schedule().unwrap();
+    let schedule = Compiled::new(schedule).unwrap();
+    let next = schedule.next_after(200).unwrap();
+    let later = schedule.next_after(next.due_ms).unwrap();
+    let due = next.due_ms;
+    let on = registry
+        .set_automation_enabled(created.id, 1, Some(next.clone()), true, 200)
+        .unwrap();
+    let run = registry
+        .claim_automation(
+            on.id,
+            on.execution_revision,
+            Some(&next),
+            Trigger::Scheduled {
+                occurrence: next.clone(),
+            },
+            Some(later),
+            false,
+            None,
+            due,
+        )
+        .unwrap();
+    assert_eq!(run.firing.trigger_id, Some(1));
+    let accepted = run.accepted.expect("it starts");
+    bind_fixture_agent(&mut registry, &accepted.agent);
+    registry
+        .update_agent_run(
+            accepted.run.id,
+            accepted.run.revision,
+            crate::agent_execution::Update::Started {
+                provider_key: "turn".into(),
+            },
+            due + 10,
+        )
+        .unwrap();
+    let saved = registry.automation(on.id).unwrap();
+    let mut other = saved.definition.clone();
+    other.prompt = "Something else".into();
+    assert!(
+        registry
+            .edit_automation(on.id, saved.revision, other, due + 20, test_identity())
+            .is_err()
+    );
+    let mut more = saved.definition;
+    let added = more.add_trigger(When::External { label: None }).unwrap();
+    more.remove_trigger(1).unwrap();
+    let edited = registry
+        .edit_automation(on.id, saved.revision, more, due + 30, test_identity())
+        .unwrap();
+    assert!(!edited.enabled);
+    assert_eq!(edited.active_firing, Some(run.firing.id));
+    let ids: Vec<_> = edited.definition.triggers().map(|(id, _)| id).collect();
+    assert_eq!(ids, [added]);
+    let going = registry.automation_run_detail(run.firing.id).unwrap();
+    assert!(going.firing.state.is_active());
+    assert_eq!(going.firing.trigger_id, Some(1));
+    assert!(
+        going.definition.trigger(1).is_some(),
+        "as it was when it started"
+    );
+}
+
+#[test]
 fn removal_tombstones_identity_without_reopening_stale_enable() {
     let (mut registry, _directory, definition) = fixture();
     let created = registry
@@ -6283,6 +6352,7 @@ fn project_agnostic_bot_survives_closing_projects_and_supports_arbitrary_trigger
             interval_seconds: 30,
             timeout_seconds: 15,
         }],
+        ..Default::default()
     };
     let created = registry
         .create_automation(definition.clone(), 100, test_identity())
@@ -6375,7 +6445,7 @@ fn project_agnostic_reuse_bot_second_run_and_unsent_rehome_succeed_without_proje
     definition.bot = crate::automations::BotOptions {
         pinned: true,
         project_agnostic: true,
-        extra_triggers: Vec::new(),
+        ..Default::default()
     };
 
     // Close the only open project so the projects table has no matching row.

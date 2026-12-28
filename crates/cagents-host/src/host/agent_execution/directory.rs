@@ -297,7 +297,7 @@ fn leave_out_prompt_answerers(
     let answering = registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .prompt_answering_automations()?;
+        .only_prompt_answering_automations()?;
     let listed = sessions.len();
     sessions.retain(|member| {
         !member.session.delegation.as_ref().is_some_and(|delegation| {

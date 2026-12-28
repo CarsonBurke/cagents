@@ -29,7 +29,7 @@ use super::{
 use crate::{
     agent_execution::State as RunState,
     automations::{
-        FiringState, PromptScope,
+        FiringState, TriggerId,
         prompts::{
             self as shared, Decision, Outcome, PromptContext, Verdict,
             remote::{Answer, Answered, Decider, Named, Reply, Request, Waiting},
@@ -111,7 +111,21 @@ struct Active {
     id: Uuid,
     revision: u64,
     execution_revision: u64,
+    /// The one of its triggers that covers the devices.
+    trigger: TriggerId,
     created_ms: u64,
+}
+
+impl Active {
+    fn of(answerer: &Answerer) -> Option<Self> {
+        Some(Self {
+            id: answerer.id,
+            revision: answerer.revision,
+            execution_revision: answerer.execution_revision,
+            trigger: answerer.everywhere()?,
+            created_ms: answerer.created_ms,
+        })
+    }
 }
 
 /// What a device is followed for. Another takes another connection.
@@ -151,16 +165,7 @@ impl Devices {
         registry: &agent_execution::SharedRegistry,
         answerers: &[Answerer],
     ) {
-        let enabled: Vec<Active> = answerers
-            .iter()
-            .filter(|answerer| answerer.scope == PromptScope::Everywhere)
-            .map(|answerer| Active {
-                id: answerer.id,
-                revision: answerer.revision,
-                execution_revision: answerer.execution_revision,
-                created_ms: answerer.created_ms,
-            })
-            .collect();
+        let enabled: Vec<Active> = answerers.iter().filter_map(Active::of).collect();
         let mut state = self.state();
         // One that ended had its reason, which the store or the registry says.
         let ended = |follower: &Follower| follower.thread.is_finished();
@@ -1140,8 +1145,15 @@ impl Desk {
         let input = shared::input(&contexts);
         let fired = owner.when_free(host, registry, &self.by, now, |broker| {
             let device = Some(self.device.as_str());
-            let revision = self.by.execution_revision;
-            let firing = broker.fire_on_prompts(self.by.id, revision, count, &input, device)?;
+            let Active {
+                id,
+                execution_revision,
+                trigger,
+                ..
+            } = self.by;
+            let by = Some(trigger);
+            let firing =
+                broker.fire_on_prompts(id, execution_revision, by, count, &input, device)?;
             if firing.state.is_active() {
                 return Ok(firing.id);
             }
@@ -1282,9 +1294,7 @@ impl Handle {
             .prompt_answerers()?
             .iter()
             .any(|answerer| {
-                answerer.id == by.id
-                    && answerer.revision == by.revision
-                    && answerer.active_firing.is_none()
+                answerer.id == by.id && answerer.revision == by.revision && !answerer.busy
             });
         if !free {
             return Ok(None);

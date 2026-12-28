@@ -27,7 +27,7 @@ use crate::{
     agent_execution::{Accepted, HostedSession, Spec},
     automations::{
         AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_CONNECTION, AWAITING_SIGN_IN,
-        AWAITING_USAGE, AccountReason, Definition, LeftAccount, LeftBecause, RunAccount, When,
+        AWAITING_USAGE, AccountReason, Definition, LeftAccount, LeftBecause, RunAccount, Trigger,
     },
     chat,
     commands::RoutingReason,
@@ -275,11 +275,12 @@ impl Routed {
 /// the accounts now, as a command is routed. An account known to be out or
 /// signed out gets no work: one that nobody chose is left for another with
 /// room, and otherwise the firing waits. It stays so while nothing newer is
-/// known, since no agent may be running whose usage would tell. `firing` is
-/// the one it is for, once claimed.
+/// known, since no agent may be running whose usage would tell. `trigger` is
+/// what starts the run, and `firing` the one it is for, once claimed.
 pub(in crate::host) fn route(
     host: &SharedHost,
     definition: &Definition,
+    trigger: &Trigger,
     firing: Option<Uuid>,
 ) -> Result<Routed, String> {
     let spec = &definition.agent;
@@ -321,7 +322,7 @@ pub(in crate::host) fn route(
         // A prompt can't wait, and goes by what was last read.
         let plans = (spec.account.is_none()
             && accounts.may_route(Some(&spec.target.repository), spec.provider)
-            && !definition.when.answers_prompts())
+            && !trigger.answers_prompts())
         .then(|| accounts.prepare_refresh_of_plans(host, &account))
         .flatten();
         if plans.is_some_and(|plans| waits_for_plans(host, firing, &account.id(), plans)) {
@@ -410,16 +411,18 @@ pub(in crate::host) fn route(
         });
     if room_elsewhere && accounts.may_route(Some(&spec.target.repository), spec.provider) {
         // A merge can't be started again by hand, so its run is left to wait.
-        why.push_str(match definition.when {
-            When::Schedule(_) | When::External { .. } | When::ShellCommand { .. } => {
+        why.push_str(match trigger {
+            Trigger::Scheduled { .. } | Trigger::Manual { .. } => {
                 " To use an account with room now, press Cancel run, choose Auto as the automation's account, then press Run now."
             }
             // Cancelled, it would only make room for the next item to wait.
             // Paused, the automation gives its items back to the queue.
-            When::StewardQueue { .. } => {
+            Trigger::StewardQueue { .. } => {
                 " To use an account with room now, press Pause, choose Auto as the automation's account, then press Enable."
             }
-            When::PullRequestMerged { .. } | When::PermissionPrompt { .. } => "",
+            Trigger::PullRequestMerged { .. }
+            | Trigger::PermissionPrompts { .. }
+            | Trigger::RetiredCandidateSteward { .. } => "",
         });
     }
     Ok(Routed::to(AccountRoute::Wait {

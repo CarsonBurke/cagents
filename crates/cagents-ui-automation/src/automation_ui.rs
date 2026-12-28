@@ -9,7 +9,7 @@ use crate::{
     automations::{
         Automation, CommandChoice, Definition, Firing, HistoryCursor, PromptScope, Request,
         Response, RunDetail, Schedule, SchedulePattern, SessionMode, StartProblem, Summary,
-        WEEKDAYS, When, builtin,
+        TriggerId, WEEKDAYS, When, builtin,
         prompts::{Decision, Outcome},
         reuse_time_label,
     },
@@ -43,6 +43,7 @@ mod run_page;
 mod run_result;
 mod run_work;
 mod shown;
+mod triggers;
 mod unsent;
 pub use bot_action::{AGREEMENT_EVENTS, Seen, enables_unread, run_by_hand};
 use bot_action::{Agreement, Asked, OnPage};
@@ -60,6 +61,8 @@ pub use formatting::{
 use rows::{Derived, Tracked};
 pub use run_work::{NamedIssue, RunWork, WorkItem};
 pub use shown::{Returning, Shown};
+pub use triggers::{BY_A_COMMAND, BY_A_SCRIPT, ON_A_SCHEDULE, TriggerRow, consent, triggers_card};
+use triggers::{KINDS, trigger_rows};
 
 const PAGE: usize = 50;
 const CANCELLATION_REQUESTED: &str =
@@ -92,15 +95,6 @@ const SCHEDULES: [&str; 5] = [
     "Every week",
     "Custom (cron)",
 ];
-/// What can start a bot's runs, as the editor offers it.
-const TRIGGERS: [&str; 6] = [
-    "On a schedule",
-    "When an agent asks for permission",
-    "When a pull request merges",
-    "When triggered externally (CLI)",
-    "When a command trigger succeeds",
-    "When the steward queue has items",
-];
 /// The editor's index of a run started by a permission prompt.
 const PERMISSION_PROMPT: usize = 1;
 /// The editor's index of a run started by a worktree's pull request merging.
@@ -112,6 +106,8 @@ const SHELL_COMMAND_TRIGGER: usize = 4;
 /// The editor's index of a run started by an item of the steward queue: the
 /// last one, which only a daemon that has the queue is offered.
 const STEWARD_QUEUE: usize = 5;
+/// Why a trigger that starts a bot already can't be chosen for it again.
+const REPEATS_TRIGGER: &str = "It already has this trigger. Choose another.";
 /// Whose events start an automation's runs and where those work, as the one
 /// choice the editor makes of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,7 +262,7 @@ pub enum Action {
     /// Writes one of [`crate::candidates::steward::PLACEHOLDERS`] at the
     /// prompt's cursor.
     Placeholder(usize),
-    /// Chooses what starts its runs, from [`TRIGGERS`].
+    /// Chooses what starts its runs, from [`KINDS`].
     Trigger(usize),
     /// Chooses how many items of the steward queue it works on at once: one
     /// more than this.
@@ -865,8 +861,13 @@ pub struct Draft {
     gone_checkout: Option<usize>,
     pinned: bool,
     extra_triggers: Vec<When>,
-    /// What starts its runs: an index into [`TRIGGERS`].
+    /// Which trigger is which, the first one's and then the others', as saved.
+    trigger_ids: Vec<TriggerId>,
+    last_trigger_id: TriggerId,
+    /// What starts its runs: an index into [`KINDS`].
     trigger: usize,
+    /// The same as it was read, which may be one of its others too.
+    loaded_trigger: usize,
     /// Where the event that starts it may happen, when one does: whose
     /// prompts it answers, whose merges start it, or whose items it takes.
     scope: PromptScope,
@@ -951,7 +952,10 @@ impl Draft {
             gone_checkout: None,
             pinned: false,
             extra_triggers: Vec::new(),
+            trigger_ids: Vec::new(),
+            last_trigger_id: 0,
             trigger: 0,
+            loaded_trigger: 0,
             scope: PromptScope::default(),
             at_once: 1,
             builtin: None,
@@ -1005,6 +1009,8 @@ impl Draft {
         self.project_agnostic = definition.bot.project_agnostic;
         self.pinned = definition.bot.pinned;
         self.extra_triggers = definition.bot.extra_triggers.clone();
+        self.trigger_ids = definition.bot.trigger_ids.clone();
+        self.last_trigger_id = definition.bot.last_trigger_id;
         self.target = self
             .targets
             .iter()
@@ -1104,6 +1110,7 @@ impl Draft {
             self.shell = text_editor::Content::with_text(&precheck.command);
             self.timeout = precheck.timeout_seconds.to_string();
         }
+        self.loaded_trigger = triggers::kind(&definition.when);
         let schedule = match &definition.when {
             When::Schedule(schedule) => schedule,
             When::PermissionPrompt { scope } => {
@@ -1312,7 +1319,7 @@ impl Draft {
         match self.kept_checkout.filter(|_| self.watches()) {
             // Its agent has no work there, so where it runs is no choice to make
             // while it can start there.
-            Some(kept) if self.answers_prompts() && self.gone_checkout != Some(kept) => {
+            Some(kept) if self.only_answers_prompts() && self.gone_checkout != Some(kept) => {
                 places.push((own.to_owned(), Place::KeptCheckout));
             }
             kept => {
@@ -1507,6 +1514,50 @@ impl Draft {
         self.trigger == PERMISSION_PROMPT
     }
 
+    /// Whether the app event chosen to start it does so already, which would
+    /// answer or work on the same twice.
+    fn repeats_trigger(&self) -> bool {
+        self.watches()
+            && self.trigger != self.loaded_trigger
+            && self
+                .extra_triggers
+                .iter()
+                .any(|when| triggers::kind(when) == self.trigger)
+    }
+
+    /// Whether saving would remove triggers that it has, as restoring a
+    /// built-in's default does.
+    fn drops_triggers(&self) -> bool {
+        self.extra_triggers.is_empty()
+            && self
+                .saved
+                .as_ref()
+                .is_some_and(|saved| !saved.bot.extra_triggers.is_empty())
+    }
+
+    /// Whether a permission prompt starts any of its runs.
+    fn answers_any_prompts(&self) -> bool {
+        self.answers_prompts() || self.extra_triggers.iter().any(When::answers_prompts)
+    }
+
+    /// Whether nothing but permission prompts starts it, so that its agent has
+    /// no work where it runs.
+    fn only_answers_prompts(&self) -> bool {
+        self.answers_prompts() && self.extra_triggers.iter().all(When::answers_prompts)
+    }
+
+    /// Whether the steward queue starts any of its runs.
+    fn takes_items(&self) -> bool {
+        self.stewards() || self.extra_triggers.iter().any(When::stewards)
+    }
+
+    /// What becomes of its runs while one waits for an answer.
+    fn while_asking(&self) -> &'static str {
+        let others = self.extra_triggers.iter().map(triggers::kind);
+        let kinds = std::iter::once(self.trigger).chain(others);
+        Meanwhile::said(kinds.map(Meanwhile::of))
+    }
+
     /// Whether a worktree's pull request merging starts its runs.
     fn runs_on_merges(&self) -> bool {
         self.trigger == PULL_REQUEST_MERGED
@@ -1530,7 +1581,9 @@ impl Draft {
     /// Whether its runs may follow a saved command. Only scheduled and
     /// PR-merged automations accept a saved command.
     fn takes_command(&self) -> bool {
-        self.trigger == 0 || self.runs_on_merges()
+        (self.trigger == 0 || self.runs_on_merges())
+            && !self.answers_any_prompts()
+            && !self.takes_items()
     }
 
     /// The saved command its runs follow, if they follow one.
@@ -1593,14 +1646,14 @@ impl Draft {
     /// Whether its runs may go on in one agent. Each item of the steward
     /// queue is other work, in another folder.
     fn reuses(&self) -> bool {
-        self.reuse && !self.stewards()
+        self.reuse && !self.takes_items()
     }
 
     /// Whether a command may decide if a run starts. One would only keep a
     /// permission request waiting, and would take an item off the queue
     /// before it is known whether anything runs.
     fn takes_precheck(&self) -> bool {
-        !self.answers_prompts() && !self.stewards()
+        !self.answers_any_prompts() && !self.takes_items()
     }
 
     /// A new automation from the built-in `key`'s current default, in the
@@ -1933,6 +1986,9 @@ impl Draft {
     ) -> Result<Definition, String> {
         self.launch
             .check(self.models(models), self.moved_account(), None)?;
+        if self.repeats_trigger() {
+            return Err(REPEATS_TRIGGER.into());
+        }
         let when = match self.trigger {
             PERMISSION_PROMPT => When::PermissionPrompt { scope: self.scope },
             PULL_REQUEST_MERGED => When::PullRequestMerged { scope: self.scope },
@@ -2020,11 +2076,9 @@ impl Draft {
             bot: crate::automations::BotOptions {
                 pinned: self.pinned,
                 project_agnostic: self.has_own_folder(),
-                extra_triggers: if self.answers_prompts() || self.stewards() {
-                    Vec::new()
-                } else {
-                    self.extra_triggers.clone()
-                },
+                extra_triggers: self.extra_triggers.clone(),
+                trigger_ids: self.trigger_ids.clone(),
+                last_trigger_id: self.last_trigger_id,
             },
         };
         value.validate()?;
@@ -2992,7 +3046,7 @@ impl State {
             | Action::RestoreDefault => self.selected.is_some(),
             Action::Pause(id) => self.selected.as_ref().is_some_and(|it| it.id == *id),
             Action::AddBuiltin(_) => true,
-            Action::Trigger(index) => self.draft.is_some() && *index < TRIGGERS.len(),
+            Action::Trigger(index) => self.draft.is_some() && *index < KINDS.len(),
             Action::Place(_) => self.draft.is_some(),
             Action::AtOnce(index) => self.draft.is_some() && *index < MAX_AT_ONCE as usize,
             Action::CloseRun => self.run.is_some(),
@@ -3337,12 +3391,7 @@ impl State {
         if let Some(row) = self.rows.iter_mut().find(|row| row.id == firing.automation) {
             // One that may have several under way tells of the one that needs
             // the person first, which only the list knows.
-            if row.active_firing.is_some()
-                && matches!(
-                    row.event,
-                    Some(crate::automations::When::StewardQueue { .. })
-                )
-            {
+            if row.active_firing.is_some() && row.has_steward() {
                 return;
             }
             // Nor does one that is over tell of an automation still at another.
@@ -3872,7 +3921,7 @@ impl State {
         let id = self
             .selected
             .as_ref()
-            .filter(|selected| selected.definition.when.answers_prompts())?
+            .filter(|selected| selected.definition.has_permission_prompt())?
             .id;
         if self
             .decisions
@@ -3971,11 +4020,8 @@ impl State {
         let selected = self.selected.as_ref().filter(|selected| selected.id == id);
         let row = self.rows.iter().find(|row| row.id == id);
         let answers = selected.map_or_else(
-            || {
-                row.and_then(|row| row.event.as_ref())
-                    .is_some_and(When::answers_prompts)
-            },
-            |selected| selected.definition.when.answers_prompts(),
+            || row.is_some_and(Summary::has_permission_prompt),
+            |selected| selected.definition.has_permission_prompt(),
         );
         if answers {
             requests.push(self.decisions_request(id));
@@ -4202,13 +4248,13 @@ impl State {
     }
 
     /// The doubt on record about the folder of `automation`: the one that
-    /// paused it, or of one that answers prompts, which stays on and fails
+    /// paused it, or of one that only answers prompts, which stays on and fails
     /// each time, the one its last run failed over.
     fn recorded_folder_doubt(&self, automation: &Automation) -> Option<StartProblem> {
         if !automation.enabled {
             return StartProblem::folder_doubt(automation.paused_because.as_deref()?);
         }
-        if !automation.definition.when.answers_prompts() {
+        if !automation.definition.only_answers_prompts() {
             return None;
         }
         self.history
@@ -5318,7 +5364,7 @@ impl State {
                     }
                 }
             }
-            Action::Trigger(index) if index < TRIGGERS.len() => {
+            Action::Trigger(index) if index < KINDS.len() => {
                 if let Some(draft) = &mut self.draft {
                     draft.choose_trigger(index);
                 }
@@ -6037,7 +6083,9 @@ impl State {
 fn removal_question(confirmation: &Confirmation, busy: bool) -> Element<'_, Action> {
     let definition = &confirmation.automation.definition;
     let when = &definition.when;
-    let stops = if when.answers_prompts() {
+    let stops = if definition.all_triggers().nth(1).is_some() {
+        "None of its triggers start it any more."
+    } else if when.answers_prompts() {
         "It stops answering permission prompts."
     } else if matches!(when, When::PullRequestMerged { .. }) {
         "It stops running when pull requests merge."
@@ -6266,6 +6314,7 @@ pub mod test_support {
             command: None,
             agreed_command: None,
             trigger_source: None,
+            trigger_id: None,
         }
     }
 

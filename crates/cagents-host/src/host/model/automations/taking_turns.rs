@@ -258,10 +258,14 @@ fn agree_with_execution_revision(
     if !bot.project_agnostic && bot.extra_triggers.is_empty() {
         bot.project_agnostic = saved.project_agnostic;
         bot.extra_triggers = std::mem::take(&mut saved.extra_triggers);
+        bot.trigger_ids = std::mem::take(&mut saved.trigger_ids);
+        bot.last_trigger_id = saved.last_trigger_id;
         return Ok(true);
     }
     saved.project_agnostic = bot.project_agnostic;
     saved.extra_triggers = bot.extra_triggers.clone();
+    saved.trigger_ids = bot.trigger_ids.clone();
+    saved.last_trigger_id = bot.last_trigger_id;
     tx.execute(
         "UPDATE automation_revisions SET definition=?3 WHERE automation=?1 AND revision=?2",
         params![

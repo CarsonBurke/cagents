@@ -4,8 +4,10 @@
 //!
 //! A built-in's definition is versioned. One the person never edited follows
 //! later versions of it; one they edited keeps their edits, and returns to the
-//! current default only when they restore it. One they removed stays removed
-//! until they add it back.
+//! current default only when they restore it. What starts it is apart from the
+//! rest: triggers they changed stay theirs while what it is told, and the rest
+//! of it, still follows, unless its agent may do something else from then on.
+//! One they removed stays removed until they add it back.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -126,6 +128,16 @@ pub fn description(key: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether [`description`] tells of what `when` starts the built-in `key` for,
+/// which it doesn't of a trigger the person added.
+pub fn describes(key: &str, when: &When) -> bool {
+    match key {
+        PERMISSION_REVIEWER => when.answers_prompts(),
+        MERGED_WORKTREES => matches!(when, When::PullRequestMerged { .. }),
+        _ => false,
+    }
+}
+
 /// Version `version` of `key`'s default, run in `target`. `None` for a key or
 /// version cagents doesn't know.
 pub fn default_at(key: &str, version: u32, target: agent_execution::Target) -> Option<Definition> {
@@ -215,44 +227,71 @@ pub fn default(key: &str, target: agent_execution::Target) -> Option<Definition>
 /// where it runs, the account it runs on, how it is shown and how long it
 /// reuses its agent, which every install chooses for itself.
 pub fn unedited(definition: &Definition) -> bool {
-    let Some(reference) = &definition.builtin else {
-        return false;
-    };
-    default_at(
-        &reference.key,
-        reference.version,
-        definition.agent.target.clone(),
-    )
-    .is_some_and(|default| same_default(&default, definition))
+    began_as(definition).is_some_and(|default| {
+        same_apart_from_triggers(&default, definition) && same_triggers(&default, definition)
+    })
 }
 
-fn same_default(default: &Definition, definition: &Definition) -> bool {
+/// The default `definition` began as, where it runs now.
+fn began_as(definition: &Definition) -> Option<Definition> {
+    let reference = definition.builtin.as_ref()?;
+    let target = definition.agent.target.clone();
+    default_at(&reference.key, reference.version, target)
+}
+
+fn same_triggers(default: &Definition, definition: &Definition) -> bool {
+    default.all_triggers().eq(definition.all_triggers())
+}
+
+fn same_apart_from_triggers(default: &Definition, definition: &Definition) -> bool {
     let mut agent = definition.agent.clone();
     agent.account = default.agent.account.clone();
     definition.name == default.name
         && definition.prompt == default.prompt
         && definition.command.is_none()
         && agent == default.agent
-        && definition.when == default.when
         && definition.session_mode == default.session_mode
         && definition.precheck == default.precheck
 }
 
-/// The latest default for a built-in the person never edited, keeping where
-/// it runs, its account and how it is shown, and a reuse time the person
-/// chose rather than the one its version came with. `None` when it is
-/// current, was edited, or isn't a built-in.
+/// The latest default for a built-in the person never edited, but maybe for
+/// what starts it, keeping where it runs, its account and how it is shown, and
+/// the triggers and a reuse time the person chose rather than those its version
+/// came with. `None` when it is current, was edited, isn't a built-in, or has
+/// triggers the latest default can't have.
+///
+/// One whose triggers the person changed doesn't take a default whose agent may
+/// do something else, as the Permission reviewer's third version may: they
+/// chose those triggers for what it could do then. It goes on as it is.
 pub fn upgraded(definition: &Definition) -> Option<Definition> {
     let reference = definition.builtin.as_ref()?;
     let latest = latest(&reference.key)?;
-    if reference.version >= latest || !unedited(definition) {
+    if reference.version >= latest {
         return None;
     }
-    let mut upgraded = default_at(&reference.key, latest, definition.agent.target.clone())?;
+    let target = definition.agent.target.clone();
+    follow(definition, default_at(&reference.key, latest, target)?)
+}
+
+/// `definition` as [`upgraded`] brings it to `upgraded`, a newer default.
+fn follow(definition: &Definition, mut upgraded: Definition) -> Option<Definition> {
+    let reference = definition.builtin.as_ref()?;
+    let came_as = began_as(definition)?;
+    if !same_apart_from_triggers(&came_as, definition) {
+        return None;
+    }
     upgraded.agent.account = definition.agent.account.clone();
     upgraded.account_chosen = definition.account_chosen;
     upgraded.visibility = definition.visibility;
-    upgraded.bot = definition.bot.clone();
+    upgraded.bot.pinned = definition.bot.pinned;
+    upgraded.bot.project_agnostic = definition.bot.project_agnostic;
+    if !same_triggers(&came_as, definition) {
+        if upgraded.agent.permission_mode != came_as.agent.permission_mode {
+            return None;
+        }
+        upgraded.when = definition.when.clone();
+        upgraded.bot = definition.bot.clone();
+    }
     if upgraded.session_mode == SessionMode::Reuse
         && chose_reuse_time(
             reference,
@@ -263,7 +302,7 @@ pub fn upgraded(definition: &Definition) -> Option<Definition> {
     {
         upgraded.reuse_minutes = definition.reuse_minutes;
     }
-    Some(upgraded)
+    upgraded.validate().is_ok().then_some(upgraded)
 }
 
 /// Whether `definition` answers prompts by the rules of its own default, which
@@ -278,7 +317,7 @@ pub fn brings_rules(definition: &Definition) -> bool {
 
 /// Whether an upgrade from `saved` to `definition` leaves it on, though the
 /// person hasn't agreed to what it may do now: only that of a Permission
-/// reviewer they never edited or gave another trigger, from an earlier version
+/// reviewer they never edited, its triggers included, from an earlier version
 /// to version 4, which runs with full access, as from version 3. Any other
 /// upgrade that changes what a built-in may do turns it off until they turn it
 /// on again.
@@ -292,7 +331,6 @@ pub fn stays_on(saved: &Definition, definition: &Definition) -> bool {
         && saved.agent.account == definition.agent.account
         && saved.agent.target == definition.agent.target
         && saved.bot == definition.bot
-        && saved.bot.extra_triggers.is_empty()
 }
 
 /// Whether a built-in at `reference` that reuses its agent (`reusing`) for
@@ -435,11 +473,75 @@ mod tests {
         changed(|definition| definition.builtin = None);
         let mut both = at(2);
         both.bot.extra_triggers = vec![fourth.when.clone()];
-        assert!(!stays_on(&both, &upgraded(&both).unwrap()));
+        assert_eq!(upgraded(&both), None);
         // Nor does another built-in, whatever a later version of it brings.
         let merged = default(MERGED_WORKTREES, target()).unwrap();
         assert!(!stays_on(&merged, &merged));
         assert_eq!(merged.agent.permission_mode.as_deref(), Some(ONLY_READS));
+    }
+
+    /// One added and removed again leaves its number taken, not a trigger.
+    #[test]
+    fn a_reviewer_whose_triggers_are_its_own_again_stays_on() {
+        let mut saved = default_at(PERMISSION_REVIEWER, 2, target()).unwrap();
+        let added = saved.add_trigger(schedule()).unwrap();
+        saved.remove_trigger(added).unwrap();
+        saved.settle_triggers(Some(&saved.clone()));
+        assert!(unedited(&saved));
+        let mut next = upgraded(&saved).unwrap();
+        next.settle_triggers(Some(&saved));
+        assert!(stays_on(&saved, &next));
+    }
+
+    fn schedule() -> When {
+        When::Schedule(super::super::Schedule {
+            pattern: super::super::SchedulePattern::Daily { hour: 9, minute: 0 },
+            timezone: "UTC".into(),
+        })
+    }
+
+    /// The first reviewer in each way its triggers can be changed.
+    fn changed_triggers() -> [Definition; 3] {
+        let first = || default_at(PERMISSION_REVIEWER, 1, target()).unwrap();
+        let mut more = first();
+        more.bot.pinned = true;
+        more.add_trigger(schedule()).unwrap();
+        let mut narrower = first();
+        let here = PromptScope::Project;
+        narrower
+            .edit_trigger(1, When::PermissionPrompt { scope: here })
+            .unwrap();
+        let mut another = first();
+        another.add_trigger(schedule()).unwrap();
+        another.remove_trigger(1).unwrap();
+        [more, narrower, another]
+    }
+
+    #[test]
+    fn changed_triggers_stay_the_persons_while_the_rest_follows_new_versions() {
+        let mut later = default_at(PERMISSION_REVIEWER, 3, target()).unwrap();
+        later.agent.permission_mode = Some(ONLY_READS.into());
+        for changed in changed_triggers() {
+            assert!(!unedited(&changed), "the default can be restored");
+            let next = follow(&changed, later.clone()).unwrap();
+            assert_eq!(next.when, changed.when);
+            assert_eq!(next.bot, changed.bot);
+            assert_eq!(next.prompt, later.prompt);
+            assert_eq!(next.reuse_minutes, Some(REVIEWER_REUSE_MINUTES));
+
+            // Its instructions are the person's as soon as they change them.
+            let mut told = changed;
+            told.prompt.push_str("\nNever approve network access.");
+            assert_eq!(follow(&told, later.clone()), None);
+        }
+    }
+
+    /// Version 3 has full access, which nobody agreed to for other triggers.
+    #[test]
+    fn a_reviewer_with_changed_triggers_keeps_only_reading() {
+        for changed in changed_triggers() {
+            assert_eq!(upgraded(&changed), None);
+        }
     }
 
     #[test]

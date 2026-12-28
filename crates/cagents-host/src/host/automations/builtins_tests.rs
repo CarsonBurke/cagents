@@ -395,6 +395,133 @@ fn the_reviewers_reuse_time_carries_over_when_added_or_brought_up_to_date() {
     }
 }
 
+/// The Permission reviewer of cagents 0.2.24 in `host`, its second version, on
+/// as it came.
+fn second_reviewer(host: &SharedHost) -> crate::automations::Automation {
+    let registry = agent_execution::registry(host).unwrap();
+    let project = registry.lock().unwrap().projects().unwrap().remove(0);
+    let target = service::project_target(project.repository);
+    let second = builtin::default_at(PERMISSION_REVIEWER, 2, target).unwrap();
+    let (definition, identity) = service::prepare_builtin(host, second, None).unwrap();
+    let on = Legacy {
+        enabled: true,
+        ..Default::default()
+    };
+    registry
+        .lock()
+        .unwrap()
+        .add_builtin(PERMISSION_REVIEWER_ID, definition, identity, on, 1)
+        .unwrap()
+}
+
+/// Saves the reviewer in `host` as `change` has it, and turns it on again.
+fn changed_by_the_person(
+    host: &SharedHost,
+    change: impl FnOnce(&mut crate::automations::Definition),
+) -> crate::automations::Automation {
+    let before = reviewer(host);
+    let mut definition = before.definition;
+    change(&mut definition);
+    service::edit(host, before.id, before.revision, definition).unwrap();
+    let edited = reviewer(host);
+    assert!(!edited.enabled);
+    let registry = agent_execution::registry(host).unwrap();
+    let mut registry = registry.lock().unwrap();
+    registry
+        .set_event_automation_enabled(edited.id, edited.revision, true, true, 2)
+        .unwrap()
+}
+
+/// The third version has full access. One whose triggers the person changed
+/// isn't given that, nor turned off: it goes on as it was, by the rules it had.
+#[test]
+fn an_update_leaves_a_reviewer_with_changed_triggers_on_and_only_reading() {
+    use crate::{
+        automations::{PromptScope, When, prompts::FORMER_RULES, prompts::FORMER_RULES_KEY},
+        host::agent_execution::tests::{fixture, isolated},
+    };
+    if isolated(
+        "host::automations::builtins::tests::an_update_leaves_a_reviewer_with_changed_triggers_on_and_only_reading",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, path) = fixture();
+    second_reviewer(&host);
+    let before = changed_by_the_person(&host, |definition| {
+        let scope = PromptScope::Project;
+        definition
+            .edit_trigger(1, When::PermissionPrompt { scope })
+            .unwrap();
+    });
+    // Whatever kept the rules from it, it isn't brought up to date instead.
+    let database = Connection::open(crate::secure_file::sqlite_path(&path)).unwrap();
+    database
+        .execute(
+            "INSERT INTO automation_builtins_added(key, added_ms) VALUES (?1, 1)",
+            [FORMER_RULES_KEY],
+        )
+        .unwrap();
+    assert!(seed_from(&host, None));
+    assert_eq!(reviewer(&host), before);
+
+    database
+        .execute(
+            "DELETE FROM automation_builtins_added WHERE key = ?1",
+            [FORMER_RULES_KEY],
+        )
+        .unwrap();
+    assert!(seed_from(&host, None));
+    let after = reviewer(&host);
+    assert!(after.enabled);
+    let mut expected = before.definition;
+    expected.prompt = format!("{}\n\n{FORMER_RULES}", expected.prompt.trim_end());
+    assert_eq!(after.definition, expected, "nothing else of it changed");
+    assert_eq!(
+        after.definition.agent.permission_mode.as_deref(),
+        Some("never/read-only")
+    );
+    assert!(seed_from(&host, None));
+    assert_eq!(reviewer(&host), after);
+}
+
+/// A trigger added and removed again leaves the reviewer as it came.
+#[test]
+fn an_update_leaves_a_reviewer_on_whose_added_trigger_was_removed() {
+    use crate::{
+        automations::When,
+        host::agent_execution::tests::{fixture, isolated},
+    };
+    if isolated(
+        "host::automations::builtins::tests::an_update_leaves_a_reviewer_on_whose_added_trigger_was_removed",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, _) = fixture();
+    second_reviewer(&host);
+    let mut added = None;
+    changed_by_the_person(&host, |definition| {
+        added = Some(
+            definition
+                .add_trigger(When::External { label: None })
+                .unwrap(),
+        );
+    });
+    let before = changed_by_the_person(&host, |definition| {
+        definition.remove_trigger(added.unwrap()).unwrap();
+    });
+    assert_ne!(before.definition.bot, Default::default(), "its ID is taken");
+    assert!(seed_from(&host, None));
+    let after = reviewer(&host);
+    assert!(after.enabled);
+    assert_eq!(after.definition.builtin.as_ref().unwrap().version, 3);
+    assert_eq!(after.definition.bot, before.definition.bot);
+    assert!(builtin::unedited(&after.definition));
+}
+
 /// The fixture host with only a `--separate-git-dir` project open, whose
 /// checkout nothing names, and its built-ins added at the key: that key, and
 /// the checkout.

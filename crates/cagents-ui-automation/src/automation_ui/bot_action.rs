@@ -92,7 +92,7 @@ pub fn run_by_hand(
         automation.active_firing.is_some(),
         paused_by.or_else(|| interrupted(automation.paused_because.as_deref())),
     );
-    let refused = if automation.definition.when.answers_prompts() {
+    let refused = if automation.definition.answers_when_run() {
         held.filter(|_| blocked)
             .or((!automation.enabled).then_some("Enable it first"))
     } else if automation.definition.can_run_manually() {
@@ -230,7 +230,7 @@ impl State {
             return self.request(Pending::Mutate, request);
         }
         let (id, execution_revision) = (automation.id, automation.execution_revision);
-        let request = if automation.definition.when.answers_prompts() {
+        let request = if automation.definition.answers_when_run() {
             Uuid::new_v4()
         } else {
             // One whose reply was lost is asked for again rather than twice.
@@ -296,10 +296,18 @@ mod tests {
         let prompts = When::PermissionPrompt {
             scope: crate::automations::PromptScope::Everywhere,
         };
-        for when in [
-            automation().definition.when,
-            When::External { label: None },
-            prompts,
+        let scheduled = automation().definition.when;
+        let merges = When::PullRequestMerged {
+            scope: crate::automations::PromptScope::Project,
+        };
+        for (when, extra) in [
+            (scheduled.clone(), None),
+            (When::External { label: None }, None),
+            (prompts.clone(), None),
+            (scheduled.clone(), Some(prompts.clone())),
+            (prompts.clone(), Some(scheduled)),
+            (merges.clone(), Some(prompts.clone())),
+            (prompts, Some(merges)),
         ] {
             for (enabled, active, blocked) in [
                 (true, false, false),
@@ -309,6 +317,7 @@ mod tests {
             ] {
                 let mut automation = automation();
                 automation.definition.when = when.clone();
+                automation.definition.bot.extra_triggers = extra.iter().cloned().collect();
                 automation.enabled = enabled;
                 automation.active_firing = active.then(Uuid::new_v4);
                 automation.blocked = blocked.then(|| "Its run may still go on".into());

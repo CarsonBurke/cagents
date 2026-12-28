@@ -2,7 +2,7 @@
 //! what it says at its end, what it offers to do, and what finds it.
 
 use crate::{
-    automations::{AWAITING_SIGN_IN, FiringState, LifecycleCause, PromptScope, Summary, When},
+    automations::{AWAITING_SIGN_IN, FiringState, LifecycleCause, Summary, When},
     moment::Calendar,
     ui_controls::Icon,
 };
@@ -109,7 +109,7 @@ impl Offers {
         // trigger.
         let by_hand = row.runs_by_hand.unwrap_or(row.next.is_some());
         let runs = match &row.event {
-            Some(When::PermissionPrompt { .. }) => Runs::WhileOn,
+            _ if row.answers_when_run() => Runs::WhileOn,
             // One that an event starts may have another trigger beside that.
             Some(When::PullRequestMerged { .. } | When::StewardQueue { .. }) if !by_hand => {
                 Runs::No
@@ -210,13 +210,21 @@ pub fn last_label(row: &Summary) -> Option<&str> {
     }
 }
 
-/// Which project a bot belongs to. One an event in every project starts belongs
-/// to none: its agent runs in whichever is open.
+/// Which project a bot belongs to. One that only events in every project start
+/// belongs to none: its agent runs in whichever is open.
 pub fn place(row: &Summary) -> Cow<'_, str> {
-    match row.event.as_ref().and_then(When::scope) {
-        Some(PromptScope::Everywhere) => "Every project".into(),
-        _ if row.project_agnostic => "No project".into(),
-        _ => crate::ui_controls::display_path(&row.directory),
+    if row.answers_everywhere() {
+        return "Every project".into();
+    }
+    let own = if row.project_agnostic {
+        "No project".into()
+    } else {
+        crate::ui_controls::display_path(&row.directory)
+    };
+    if row.reaches_every_project() {
+        format!("{own}, and every project for some triggers").into()
+    } else {
+        own
     }
 }
 

@@ -73,7 +73,7 @@ impl Registry {
         // the next prompt starts a run of its own.
         if !automation.holds(firing.id)
             || automation.blocked.is_some()
-            || automation.definition.when.answers_prompts()
+            || firing.trigger.answers_prompts()
             || !still_current(&automation, &firing)
             || super::agent_closed(&tx, run.agent)?
             || super::super::execution::run_was_held(&tx, run.id)?
@@ -122,7 +122,7 @@ impl Registry {
                 created: true,
             },
             current: still_current(&automation, firing),
-            answers_prompts: automation.definition.when.answers_prompts(),
+            answers_prompts: firing.trigger.answers_prompts(),
         }))
     }
 

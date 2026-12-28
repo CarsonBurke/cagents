@@ -134,11 +134,12 @@ impl Draft {
             Field::Name,
             NAME_WIDTH,
         )];
-        rows.extend(self.trigger_rows(steward_queue, calendar));
+        rows.extend(self.trigger_rows(steward_queue));
         rows.extend(self.place_rows());
         widget::column::with_children(
             [
                 group("", "", rows).view("", ""),
+                self.other_triggers(calendar),
                 Some(self.instructions(commands)),
                 group("Agent", "", self.agent_rows(models, turned_off)).view("", ""),
             ]
@@ -152,19 +153,14 @@ impl Draft {
     }
 
     /// What starts its runs.
-    fn trigger_rows<'a>(
-        &'a self,
-        steward_queue: bool,
-        calendar: &Calendar,
-    ) -> Vec<Setting<'a, Action>> {
+    fn trigger_rows(&self, steward_queue: bool) -> Vec<Setting<'_, Action>> {
         // One saved on it still shows what starts it without the queue.
         let offered = if steward_queue || self.stewards() {
-            TRIGGERS.len()
+            KINDS.len()
         } else {
             STEWARD_QUEUE
         };
-        let drops = !self.extra_triggers.is_empty() && (self.answers_prompts() || self.stewards());
-        let detail = if drops {
+        let detail = if self.drops_triggers() {
             "Saving removes its other triggers.".to_owned()
         } else if self.runs_on_merges() {
             "Counts only pull requests from your worktrees.".to_owned()
@@ -176,13 +172,17 @@ impl Draft {
         } else {
             String::new()
         };
-        let mut rows = vec![select_row(
-            "Trigger",
-            detail,
-            TRIGGERS[..offered].to_vec(),
-            Some(self.trigger),
-            Action::Trigger,
-        )];
+        let kinds = KINDS[..offered].iter().map(|(_, name)| *name).collect();
+        let mut rows = vec![
+            select_row(
+                "Trigger",
+                detail,
+                kinds,
+                Some(self.trigger),
+                Action::Trigger,
+            )
+            .error(self.repeats_trigger().then_some(REPEATS_TRIGGER)),
+        ];
         if self.stewards() {
             rows.push(select_row(
                 "At once",
@@ -229,16 +229,17 @@ impl Draft {
         } else if !self.answers_prompts() && !self.runs_on_merges() {
             rows.extend(self.schedule_rows());
         }
-        if !drops && !self.extra_triggers.is_empty() {
-            let also = self
-                .extra_triggers
-                .iter()
-                .map(|when| trigger_in_full(when, calendar))
-                .collect::<Vec<_>>()
-                .join("\n");
-            rows.push(field("Other triggers", "", whole(also)).stacked());
-        }
         rows
+    }
+
+    /// What else starts it, which this form keeps as it is.
+    fn other_triggers<'a>(&self, calendar: &Calendar) -> Option<Element<'a, Action>> {
+        let others: Vec<_> = self
+            .extra_triggers
+            .iter()
+            .map(|when| TriggerRow::new(when, calendar))
+            .collect();
+        (!others.is_empty()).then(|| triggers_card("Other triggers", others, |_| Vec::new()))
     }
 
     /// When a schedule starts it.
@@ -330,7 +331,7 @@ impl Draft {
                     .view("", ""),
                 );
         }
-        if self.stewards() {
+        if self.takes_items() {
             section = section.push(self.placeholders());
         }
         section.into()
@@ -616,7 +617,7 @@ impl Draft {
         // unless the one it has is gone.
         let chooses_checkout = matches!(place, Some(Place::Project(_)))
             && checkouts.len() > 1
-            && (!self.answers_prompts()
+            && (!self.only_answers_prompts()
                 || self.gone_checkout.is_some() && self.gone_checkout == self.target);
         let mut rows = vec![select_row(
             label,
@@ -649,7 +650,7 @@ impl Draft {
     fn place_effect(&self) -> &'static str {
         match self.place() {
             None => "",
-            Some(_) if self.answers_prompts() => "",
+            Some(_) if self.only_answers_prompts() => "",
             Some(Place::Project(_)) if self.stewards() => {
                 "An item without a worktree is worked on in this checkout, uncommitted changes included."
             }
@@ -701,11 +702,7 @@ impl Draft {
             permission_effect(
                 provider,
                 optional(&self.permission).as_deref(),
-                while_asking(
-                    self.stewards(),
-                    self.runs_on_merges(),
-                    self.answers_prompts(),
-                ),
+                self.while_asking(),
             ),
             choices
                 .iter()
@@ -717,7 +714,7 @@ impl Draft {
             choices.iter().position(|mode| *mode == self.permission),
             Action::Permission,
         ));
-        if !self.stewards() {
+        if !self.takes_items() {
             let times = self.reuse_times();
             rows.push(select_row(
                 match self.surface {

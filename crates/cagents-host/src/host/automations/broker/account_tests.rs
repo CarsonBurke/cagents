@@ -25,6 +25,12 @@ use crate::{
     test_timing::eventually,
 };
 
+fn asked_for() -> Trigger {
+    Trigger::Manual {
+        request: Uuid::new_v4(),
+    }
+}
+
 struct Fixture {
     host: SharedHost,
     root: PathBuf,
@@ -143,7 +149,7 @@ impl Fixture {
     fn fire_of(&self, automation: &Automation) -> Firing {
         let routed = self
             .handle
-            .route(&self.host, automation.id, None, None, false);
+            .route(&self.host, automation.id, &asked_for(), None, None, false);
         let (claim, _) = self
             .handle
             .claim_manual(
@@ -575,10 +581,14 @@ fn a_run_in_another_project_starts_on_the_account_chosen_for_that() {
         registry.set_project_default(&elsewhere, other);
     });
     let on = |project: Option<&Path>| {
-        let routed =
-            fixture
-                .handle
-                .route(&fixture.host, fixture.automation.id, project, None, false);
+        let routed = fixture.handle.route(
+            &fixture.host,
+            fixture.automation.id,
+            &asked_for(),
+            project,
+            None,
+            false,
+        );
         match &routed.route {
             AccountRoute::On(on) => on.account.clone(),
             _ => panic!("an account with room takes the run"),
@@ -598,12 +608,11 @@ fn a_waiting_run_advises_only_what_its_automation_offers() {
     let fixture = Fixture::new("Read the owned fixture");
     let default = &fixture.accounts.default;
     fixture.accounts.keep(default, UsageStatus::Limited, 1.0);
-    let says = |when: When| {
+    let says = |trigger: Trigger| {
         let mut definition = fixture.automation.definition.clone();
         definition.agent.account = Some(default.id());
         definition.account_chosen = true;
-        definition.when = when;
-        match agent_execution::continuation::route(&fixture.host, &definition, None)
+        match agent_execution::continuation::route(&fixture.host, &definition, &trigger, None)
             .unwrap()
             .route
         {
@@ -611,15 +620,23 @@ fn a_waiting_run_advises_only_what_its_automation_offers() {
             _ => panic!("its account is out"),
         }
     };
-    let scope = crate::automations::PromptScope::Project;
-    let scheduled = says(fixture.automation.definition.when.clone());
+    let scheduled = says(asked_for());
     assert!(scheduled.ends_with("then press Run now."), "{scheduled}");
-    let steward = says(When::StewardQueue { scope, at_once: 1 });
+    let steward = says(Trigger::StewardQueue {
+        attempt: Uuid::new_v4(),
+        work: "fixture".into(),
+        pull_request: None,
+        mode: crate::candidates::steward::Mode::Soft,
+    });
     assert!(
         steward.contains("press Pause, choose Auto") && steward.ends_with("press Enable."),
         "{steward}"
     );
-    let merged = says(When::PullRequestMerged { scope });
+    let merged = says(Trigger::PullRequestMerged {
+        request: Uuid::new_v4(),
+        repository: "owner/code".into(),
+        number: 42,
+    });
     assert!(!merged.contains("press"), "{merged}");
 }
 
@@ -990,12 +1007,12 @@ fn a_new_run_has_the_plans_read_before_it_is_billed() {
     accounts.reported(other, UsageStatus::Ok, 0.1, 0.0, old);
     accounts.edit(|registry| registry.set_automatic(Provider::Claude));
     let mut definition = fixture.automation.definition.clone();
-    let route = |definition: &Definition, firing| {
-        agent_execution::continuation::route(&fixture.host, definition, firing)
+    let route = |definition: &Definition, trigger: Trigger| {
+        agent_execution::continuation::route(&fixture.host, definition, &trigger, None)
             .unwrap()
             .route
     };
-    let AccountRoute::Wait { wait, .. } = route(&definition, None) else {
+    let AccountRoute::Wait { wait, .. } = route(&definition, asked_for()) else {
         panic!("the plans are read first");
     };
     assert!(wait.why.starts_with(AWAITING_USAGE), "{}", wait.why);
@@ -1003,7 +1020,11 @@ fn a_new_run_has_the_plans_read_before_it_is_billed() {
     definition.when = When::PermissionPrompt {
         scope: crate::automations::PromptScope::Project,
     };
-    assert!(matches!(route(&definition, None), AccountRoute::On(_)));
+    let prompts = Trigger::PermissionPrompts {
+        request: Uuid::new_v4(),
+        prompts: 1,
+    };
+    assert!(matches!(route(&definition, prompts), AccountRoute::On(_)));
 }
 
 /// Claude's own login was never set up, so the run starts, at once, on the
@@ -1084,7 +1105,7 @@ fn a_run_starts_after_one_round_of_reads_that_fail() {
         let accounts = &fixture.accounts;
         accounts.reported(other, UsageStatus::Limited, 1.0, 0.0, old);
         let definition = &fixture.automation.definition;
-        agent_execution::continuation::route(&fixture.host, definition, firing)
+        agent_execution::continuation::route(&fixture.host, definition, &asked_for(), firing)
             .unwrap()
             .route
     };
@@ -1357,7 +1378,14 @@ fn a_run_that_leaves_its_chat_starts_on_an_account_with_room() {
     let route = || {
         fixture
             .handle
-            .route(&fixture.host, automation.id, None, None, false)
+            .route(
+                &fixture.host,
+                automation.id,
+                &asked_for(),
+                None,
+                None,
+                false,
+            )
             .route
     };
     assert!(matches!(route(), AccountRoute::Kept { account, .. } if account == default.id()));
@@ -1864,11 +1892,16 @@ fn a_merges_run_that_could_not_start_is_sent_after_a_restart() {
         branch: "fixture".into(),
         uncommitted: Some(false),
     };
-    let fire = |fixture: &Fixture| {
-        fixture
-            .handle
-            .fire_on_merge(automation.id, automation.execution_revision, &merge)
+    let listener = Listener {
+        id: automation.id,
+        execution_revision: automation.execution_revision,
+        trigger: 1,
+        scope: crate::automations::PromptScope::Project,
+        repository: fixture.root.join("project"),
+        armed_ms: 0,
+        busy: false,
     };
+    let fire = |fixture: &Fixture| fixture.handle.fire_on_merge(&listener, &merge);
     fire(&fixture).unwrap();
     let firing = {
         let registry = fixture.handle.0.registry.lock().unwrap();

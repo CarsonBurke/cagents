@@ -128,6 +128,7 @@ fn an_older_daemon_goes_on_without_the_bots_it_cannot_read_and_they_come_back() 
             interval_seconds: 30,
             timeout_seconds: 5,
         }],
+        ..Default::default()
     };
     let scheduled = registry
         .create_automation(definition, 100, test_identity())

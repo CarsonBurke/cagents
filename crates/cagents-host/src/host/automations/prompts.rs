@@ -738,7 +738,7 @@ impl Handle {
                     continue;
                 };
                 // Its last run is still being wound up; the next starts after.
-                if answerer.active_firing.is_some() {
+                if answerer.busy {
                     continue;
                 }
                 match self.begin(
@@ -946,9 +946,13 @@ impl Handle {
             .iter()
             .map(|(key, context)| (key.0, context.clone()))
             .collect();
+        let by = described
+            .first()
+            .and_then(|(key, _)| starter(host, registry, answerer, key.0));
         let firing = broker.fire_on_prompts(
             answerer.id,
             answerer.execution_revision,
+            by,
             count,
             &shared::input(&shown),
             None,
@@ -1339,7 +1343,8 @@ pub(in crate::host) fn process(host: &SharedHost, request: Request) -> Result<Re
 
 /// Has `id`, an automation that answers permission prompts, answer those that
 /// wait now, also the ones left for the person: what running it by hand does.
-/// `None` for an automation that something else starts.
+/// `None` for an automation that something else starts, also besides prompts:
+/// running that by hand gives it a run of its own.
 pub(super) fn answer_waiting(
     host: &SharedHost,
     id: Uuid,
@@ -1353,7 +1358,8 @@ pub(super) fn answer_waiting(
         let Ok(automation) = registry.automation(id) else {
             return Ok(None);
         };
-        if !automation.definition.when.answers_prompts() {
+        let definition = &automation.definition;
+        if !definition.answers_when_run() {
             return Ok(None);
         }
         if !confirmed {
@@ -1740,7 +1746,8 @@ impl Places {
     ) -> Result<Self, String> {
         let needed = answerers
             .iter()
-            .any(|answerer| answerer.scope == PromptScope::Project);
+            .flat_map(|answerer| &answerer.triggers)
+            .any(|(_, scope)| *scope == PromptScope::Project);
         Ok(Self(needed.then(|| registry.model()).transpose()?))
     }
 
@@ -1748,6 +1755,28 @@ impl Places {
         let model = self.0.as_ref()?;
         crate::project_location::place(directory, model).project
     }
+}
+
+/// Which trigger of `answerer` has it answer `session`.
+fn starter(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+    answerer: &Answerer,
+    session: TerminalId,
+) -> Option<crate::automations::TriggerId> {
+    if let [(only, _)] = answerer.triggers[..] {
+        return Some(only);
+    }
+    let directory = {
+        let host = host.lock().unwrap_or_else(|p| p.into_inner());
+        let chat = host.chats.get(&session)?;
+        chat.session().launch.recipe.working_directory.clone()
+    };
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let places = Places::new(&registry, std::slice::from_ref(answerer)).ok()?;
+    answerer
+        .starter(places.project(&directory).as_deref())
+        .map(|(_, trigger)| trigger)
 }
 
 /// Every prompt live sessions wait on that an automation covers, other than
@@ -1835,9 +1864,10 @@ mod tests {
             execution_revision: 1,
             name: "Reviewer".into(),
             repository: "/project".into(),
-            scope: crate::automations::PromptScope::Everywhere,
+            triggers: vec![(1, crate::automations::PromptScope::Everywhere)],
             created_ms: 0,
             active_firing: None,
+            busy: false,
         }
     }
 
@@ -2369,6 +2399,7 @@ mod tests {
                 agreed_command: None,
                 command: None,
                 trigger_source: None,
+                trigger_id: None,
             };
             let answers = {
                 let mut work = self.answering.work();
@@ -3296,6 +3327,7 @@ mod tests {
             agreed_command: None,
             command: None,
             trigger_source: None,
+            trigger_id: None,
         };
         let answers = {
             let mut work = answering.work();

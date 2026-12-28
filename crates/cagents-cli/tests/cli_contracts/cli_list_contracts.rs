@@ -500,6 +500,7 @@ impl Listing {
                         project_agnostic: false,
                         trigger_label: None,
                         trigger_count: 0,
+                        other_events: Vec::new(),
                         runs_by_hand: None,
                         channel: None,
                         reuse_agent: None,
@@ -578,6 +579,7 @@ impl Listing {
                         command: None,
                         agreed_command: None,
                         trigger_source: None,
+                        trigger_id: None,
                     }]
                 } else {
                     vec![]

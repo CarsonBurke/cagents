@@ -446,11 +446,6 @@ fn a_hostile_file_is_refused_in_one_short_plain_line() {
             file["automations"][0]["triggers"][0]["schedule"]["pattern"] =
                 json!({"cron": {"expression": "0 9 31 2 *"}});
         }),
-        // Answering prompts can't be tucked in behind another trigger.
-        file(|file| {
-            let triggers = file["automations"][0]["triggers"].as_array_mut().unwrap();
-            triggers.push(json!({"permission_prompt": {"scope": "everywhere"}}));
-        }),
         // One without a project has none for a trigger to be limited to.
         file(|file| {
             file["automations"][0]["project"] = Value::Null;

@@ -136,7 +136,7 @@ fn a_tick_leaves_a_merges_first_command_to_the_thread_starting_it() {
         .claim_on_event(
             automation.id,
             automation.execution_revision,
-            merge.trigger(Uuid::new_v4()),
+            merge.trigger(Uuid::new_v4()).into(),
             &merge.input(),
             None,
             &AccountRoute::Saved,
@@ -180,7 +180,8 @@ fn an_unsent_prompt_answering_firing_is_skipped_while_launching_and_failed_once_
             Trigger::PermissionPrompts {
                 request: Uuid::new_v4(),
                 prompts: 1,
-            },
+            }
+            .into(),
             "Review pending prompt",
             None,
             &AccountRoute::Saved,
@@ -1533,6 +1534,7 @@ fn an_automation_answering_prompts_stays_on_when_it_cannot_start() {
             claim.definition.when = When::PermissionPrompt {
                 scope: PromptScope::Everywhere,
             };
+            started_by_prompts(&registry.lock().unwrap(), &mut claim.firing);
         }
         let firing = claim.firing.id;
         if left && answers {
@@ -1571,6 +1573,26 @@ fn an_automation_answering_prompts_stays_on_when_it_cannot_start() {
         assert_eq!(automation.enabled, answers, "{automation:?}");
         assert_eq!(automation.active_firing, None);
     }
+}
+
+/// Has `firing`, which a fixture claimed by hand, be one that prompts started.
+fn started_by_prompts(registry: &Registry, firing: &mut Firing) {
+    firing.trigger = Trigger::PermissionPrompts {
+        request: Uuid::new_v4(),
+        prompts: 1,
+    };
+    let changed = registry
+        .fixture_connection()
+        .execute(
+            "UPDATE automation_firings SET record=json_set(record, '$.trigger', json(?2))
+             WHERE id=?1",
+            [
+                firing.id.to_string(),
+                serde_json::to_string(&firing.trigger).unwrap(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
 }
 
 /// As when it is first started, a folder problem met as a run is tried again
@@ -1627,7 +1649,7 @@ fn a_retry_without_its_folder_pauses_only_an_automation_that_answers_no_prompts(
             let enabled = registry
                 .set_automation_enabled(automation.id, automation.revision, next, true, 100)
                 .unwrap();
-            let claim = registry
+            let mut claim = registry
                 .claim_automation(
                     enabled.id,
                     enabled.execution_revision,
@@ -1642,6 +1664,7 @@ fn a_retry_without_its_folder_pauses_only_an_automation_that_answers_no_prompts(
                 )
                 .unwrap();
             if answers {
+                started_by_prompts(&registry, &mut claim.firing);
                 // The fixture's provider isn't one that may answer prompts, so
                 // the saved definition is made one that does.
                 let mut saved = registry.automation(automation.id).unwrap();
@@ -1736,7 +1759,7 @@ fn an_automation_answering_prompts_outlives_its_provider() {
                     100,
                 )
                 .unwrap();
-            let accepted = registry
+            let mut claim = registry
                 .claim_automation(
                     enabled.id,
                     enabled.execution_revision,
@@ -1749,10 +1772,9 @@ fn an_automation_answering_prompts_outlives_its_provider() {
                     None,
                     200,
                 )
-                .unwrap()
-                .accepted
                 .unwrap();
             if answers {
+                started_by_prompts(&registry, &mut claim.firing);
                 // The fixture's provider isn't one that may answer prompts,
                 // so the saved definition is made one that does.
                 definition.when = When::PermissionPrompt {
@@ -1769,7 +1791,7 @@ fn an_automation_answering_prompts_outlives_its_provider() {
                     )
                     .unwrap();
             }
-            accepted
+            claim.accepted.unwrap()
         };
         agent_execution::dispatch_accepted(&host, accepted.clone()).unwrap();
         let run = settled(&host, accepted.run.id);
@@ -4635,7 +4657,10 @@ fn poll_command_triggers_cancels_in_flight_on_pause_and_claim_allows_saved_comma
         .claim_manual_with(
             enabled.id,
             enabled.execution_revision,
-            Uuid::new_v4(),
+            Trigger::Manual {
+                request: Uuid::new_v4(),
+            }
+            .into(),
             None,
             true,
             None,
@@ -4680,7 +4705,7 @@ fn poll_command_triggers_cancels_in_flight_on_pause_and_claim_allows_saved_comma
         .lock()
         .unwrap()
         .active
-        .get(&(enabled2.id, enabled2.execution_revision, 0))
+        .get(&(enabled2.id, enabled2.execution_revision, 1))
         .cloned()
         .expect("in-flight trigger flag");
     assert!(!cancel_flag.load(Ordering::Acquire));
@@ -4922,9 +4947,14 @@ fn let_pass(handle: &Handle, time: Duration) {
     }
 }
 
+fn definition_of(handle: &Handle, bot: Uuid) -> crate::automations::Definition {
+    let registry = handle.0.registry.lock().unwrap();
+    registry.automation(bot).unwrap().definition
+}
+
 fn notes(handle: &Handle, bot: Uuid) -> Vec<String> {
     handle
-        .trigger_notes(bot, true)
+        .trigger_notes(bot, &definition_of(handle, bot), true)
         .into_iter()
         .map(|note| note.said)
         .collect()
@@ -5248,7 +5278,7 @@ fn what_a_trigger_command_took_is_held_until_a_run_starts() {
         (
             bot.id,
             registry.automation(bot.id).unwrap().execution_revision,
-            0,
+            1,
         )
     };
     let last = || {
@@ -5270,7 +5300,7 @@ fn what_a_trigger_command_took_is_held_until_a_run_starts() {
     // Nor is it lost when its bot is paused while the command runs.
     switch(false);
     let _ = handle.poll_command_triggers(&host);
-    assert!(handle.0.command_triggers.lock().unwrap().is_empty());
+    assert!(!holds(&handle));
     handle.take_up_check(&host, key, day, from(), last());
     let _ = handle.poll_command_triggers(&host);
     assert!(holds(&handle));
@@ -5333,7 +5363,7 @@ fn a_run_claimed_before_its_bot_was_paused_settles_what_the_trigger_holds() {
             text: text.into(),
             digest: blake3::hash(text.as_bytes()),
         };
-        let key = (bot.id, revision(), 0);
+        let key = (bot.id, revision(), 1);
         handle.take_up_check(&host, key, Duration::ZERO, command_of(&bot), Ok(output));
         let request = request().unwrap();
         let (claim, launching) = handle
@@ -5382,7 +5412,7 @@ fn a_run_claimed_before_its_bot_was_paused_settles_what_the_trigger_holds() {
             switch(true);
         }
         let _ = handle.settle_held();
-        handle.carry_held();
+        handle.carry_triggers();
         request
     };
 
@@ -5412,10 +5442,13 @@ fn a_run_claimed_before_its_bot_was_paused_settles_what_the_trigger_holds() {
     // once its command has found nothing more.
     claimed("may be sent", FiringState::Interrupted, None, false);
     assert_eq!(request(), None);
-    let key = (bot.id, revision(), 0);
+    let key = (bot.id, revision(), 1);
     let nothing = Err(TriggerFailure::Exited(1));
     handle.take_up_check(&host, key, Duration::ZERO, command_of(&bot), nothing);
-    let note = handle.trigger_notes(bot.id, true).pop().unwrap();
+    let note = handle
+        .trigger_notes(bot.id, &definition_of(&handle, bot.id), true)
+        .pop()
+        .unwrap();
     assert_eq!(note.said, MAY_BE_LOST);
     handle.0.command_triggers.lock().unwrap().clear();
 
@@ -5451,12 +5484,12 @@ fn what_a_trigger_holds_follows_its_place_and_can_be_discarded() {
         text: "work".into(),
         digest: blake3::hash(b"work"),
     };
-    let key = (bot.id, edited.execution_revision, 2);
+    let key = (bot.id, edited.execution_revision, 3);
     handle.take_up_check(&host, key, Duration::from_secs(3600), from, Ok(output));
 
     // The trigger before it is removed.
     let edited = edit(vec![trigger("exit 3")]);
-    handle.carry_held();
+    handle.carry_triggers();
     let held = |handle: &Handle| -> Vec<_> {
         let timers = handle.0.command_triggers.lock().unwrap();
         timers
@@ -5465,9 +5498,12 @@ fn what_a_trigger_holds_follows_its_place_and_can_be_discarded() {
             .map(|(key, _)| *key)
             .collect()
     };
-    assert_eq!(held(&handle), [(bot.id, edited.execution_revision, 1)]);
+    assert_eq!(held(&handle), [(bot.id, edited.execution_revision, 3)]);
 
-    let note = handle.trigger_notes(bot.id, false).pop().unwrap();
+    let note = handle
+        .trigger_notes(bot.id, &definition_of(&handle, bot.id), false)
+        .pop()
+        .unwrap();
     assert_eq!((note.index, note.said.as_str()), (1, WAITS_FOR_BOT));
     // Asked for as a window asks.
     host.services().set_automations(Some(handle.clone()));
@@ -5487,7 +5523,89 @@ fn what_a_trigger_holds_follows_its_place_and_can_be_discarded() {
     assert!(held(&handle).is_empty());
     drop(client);
     daemon.join().unwrap();
-    assert!(handle.trigger_notes(bot.id, false).is_empty());
+    assert!(
+        handle
+            .trigger_notes(bot.id, &definition_of(&handle, bot.id), false)
+            .is_empty()
+    );
+}
+
+/// Each command is due when it was, whatever becomes of the bot's other
+/// triggers, and also over a pause.
+#[test]
+fn changing_one_trigger_leaves_when_the_others_are_next_checked() {
+    use crate::automations::When;
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let (bot, _) = command_bot(directory.path(), &handle, automation.definition, "exit 1");
+    let edit = |change: &dyn Fn(&mut crate::automations::Definition)| {
+        let mut registry = handle.0.registry.lock().unwrap();
+        let now = registry.automation(bot.id).unwrap();
+        let mut definition = now.definition;
+        change(&mut definition);
+        let edited = registry
+            .edit_automation(bot.id, now.revision, definition, 400, now.target_identity)
+            .unwrap();
+        assert!(!edited.enabled);
+        registry
+            .set_event_automation_enabled(bot.id, edited.revision, true, true, 410)
+            .unwrap();
+    };
+    let command = |command: &str| When::ShellCommand {
+        command: command.into(),
+        interval_seconds: 3600,
+        timeout_seconds: 5,
+    };
+    edit(&|bot| assert_eq!(bot.add_trigger(command("exit 2")).unwrap(), 2));
+    let _ = handle.poll_command_triggers(&host);
+    // Apart from the loop: each thread takes this lock as it ends.
+    let threads = handle.0.command_in_flight.lock().unwrap().take_threads();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    let dues = || -> Vec<_> {
+        let revision = {
+            let registry = handle.0.registry.lock().unwrap();
+            registry.automation(bot.id).unwrap().execution_revision
+        };
+        let timers = handle.0.command_triggers.lock().unwrap();
+        timers
+            .iter()
+            .map(|(&(id, its, trigger), timer)| {
+                assert_eq!((id, its), (bot.id, revision));
+                (trigger, timer.due)
+            })
+            .collect()
+    };
+    let before = dues();
+    assert_eq!(before.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [1, 2]);
+
+    edit(&|bot| {
+        bot.edit_trigger(1, When::External { label: None }).unwrap();
+        bot.add_trigger(When::External {
+            label: Some("CI".into()),
+        })
+        .unwrap();
+    });
+    handle.carry_triggers();
+    assert_eq!(dues(), before[1..]);
+
+    // Which of its outside triggers it was, by the name it gives.
+    let revision = {
+        let registry = handle.0.registry.lock().unwrap();
+        registry.automation(bot.id).unwrap().execution_revision
+    };
+    for (source, by) in [(Some("CI"), 3), (Some("else"), 1), (None, 1)] {
+        let external = crate::automations::ExternalTrigger {
+            input: Some("Build failed".into()),
+            source: source.map(Into::into),
+        };
+        let request = Uuid::new_v4();
+        let run = handle
+            .run_now(bot.id, revision, request, true, None, Some(external))
+            .unwrap();
+        assert_eq!(run.trigger_id, Some(by), "{source:?}");
+        end_runs(&handle, bot.id);
+    }
 }
 
 #[test]
@@ -5518,7 +5636,7 @@ fn a_daemon_that_restarts_goes_on_from_the_last_check_of_each_trigger() {
     assert!(!path.exists(), "one checked this often isn't written down");
 
     let hour = Duration::from_secs(60 * 60);
-    let key = (bot.id, bot.execution_revision, 0);
+    let key = (bot.id, bot.execution_revision, 1);
     let nothing = Err(TriggerFailure::Exited(1));
     handle.take_up_check(&host, key, hour * 24, from(), nothing);
     let hours = |hours: u64| hours * 60 * 60 * 1000;
@@ -5594,7 +5712,7 @@ fn a_daemon_that_restarts_goes_on_from_the_last_check_of_each_trigger() {
 fn a_trigger_file_that_cannot_be_read_yet_is_not_written_over() {
     let (directory, host, handle, automation) = manual_precheck_fixture();
     let (bot, _) = command_bot(directory.path(), &handle, automation.definition, "exit 1");
-    let key = (bot.id, bot.execution_revision, 0);
+    let key = (bot.id, bot.execution_revision, 1);
     let path = directory.path().join(trigger_file::NAME);
     let hour = Duration::from_secs(60 * 60);
     let hold = |text: &str| {
@@ -5654,7 +5772,7 @@ fn a_trigger_file_that_never_can_be_read_is_set_aside_after_a_while() {
         text: "new".into(),
         digest: blake3::hash(b"new"),
     };
-    let key = (bot.id, bot.execution_revision, 0);
+    let key = (bot.id, bot.execution_revision, 1);
     let hour = Duration::from_secs(60 * 60);
     handle.take_up_check(&host, key, hour, command_of(&bot), Ok(output));
     let read = trigger_file::read(&path, Instant::now(), 0).unwrap().0;

@@ -421,6 +421,7 @@ impl Shared {
                 pinned: false,
                 project_agnostic,
                 extra_triggers: triggers.collect(),
+                ..Default::default()
             },
         }
     }

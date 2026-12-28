@@ -168,7 +168,7 @@ pub(super) fn tick(
             continue;
         }
         let (id, name) = (steward.id, steward.name.clone());
-        match broker.fire_on_steward(id, steward.execution_revision, item.attempt, &work) {
+        match broker.fire_on_steward(steward, item.attempt, &work) {
             Ok(()) => {
                 failures.remove(&item.attempt);
             }

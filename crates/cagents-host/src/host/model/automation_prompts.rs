@@ -11,7 +11,9 @@ use uuid::Uuid;
 use super::Registry;
 use crate::{
     agent_execution::Origin,
-    automations::{Automation, PromptScope, When, builtin, prompts::Decision},
+    automations::{
+        Automation, Occurrence, PromptScope, TriggerId, When, builtin, prompts::Decision,
+    },
     chat,
     model::TerminalId,
 };
@@ -138,34 +140,74 @@ pub(crate) struct Answerer {
     pub(crate) execution_revision: u64,
     pub(crate) name: String,
     pub(crate) repository: std::path::PathBuf,
-    pub(crate) scope: PromptScope,
+    /// Its triggers that permission prompts start, and where each covers them.
+    pub(crate) triggers: Vec<(TriggerId, PromptScope)>,
     pub(crate) created_ms: u64,
+    /// The run it answers prompts in now.
     pub(crate) active_firing: Option<Uuid>,
+    /// Whether a run is under way, whatever started it, which the next waits
+    /// for.
+    pub(crate) busy: bool,
 }
 
 impl Answerer {
-    fn of(automation: Automation) -> Option<Self> {
-        let When::PermissionPrompt { scope } = automation.definition.when else {
+    fn of(db: &rusqlite::Connection, automation: Automation) -> Option<Self> {
+        let triggers: Vec<_> = automation
+            .definition
+            .triggers()
+            .filter_map(|(id, when)| match when {
+                When::PermissionPrompt { scope } => Some((id, *scope)),
+                _ => None,
+            })
+            .collect();
+        if triggers.is_empty() || !automation.enabled || automation.blocked.is_some() {
             return None;
-        };
-        (automation.enabled && automation.blocked.is_none()).then_some(Self {
+        }
+        let answering = automation.active_firing.filter(|firing| {
+            // Nothing else starts it.
+            automation.definition.only_answers_prompts()
+                || super::automations::firing_answers_prompts(db, *firing).unwrap_or(false)
+        });
+        Some(Self {
             id: automation.id,
             revision: automation.revision,
             execution_revision: automation.execution_revision,
             name: automation.definition.name,
             repository: automation.definition.agent.target.repository,
-            scope,
+            triggers,
             created_ms: automation.created_ms,
-            active_firing: automation.active_firing,
+            busy: automation.active_firing.is_some(),
+            active_firing: answering,
         })
+    }
+
+    /// Which of its triggers has it answer a session working in `repository`:
+    /// one for its own project before one for every project.
+    pub(crate) fn starter(
+        &self,
+        repository: Option<&std::path::Path>,
+    ) -> Option<(PromptScope, TriggerId)> {
+        self.triggers
+            .iter()
+            .map(|(id, scope)| (*scope, *id))
+            .filter(|(scope, _)| match scope {
+                PromptScope::Everywhere => true,
+                PromptScope::Project => repository == Some(self.repository.as_path()),
+            })
+            .min()
+    }
+
+    /// Which of its triggers has it answer every project's prompts, if any: only
+    /// those cover the linked devices it is chosen for.
+    pub(crate) fn everywhere(&self) -> Option<TriggerId> {
+        self.triggers
+            .iter()
+            .find_map(|(id, scope)| (*scope == PromptScope::Everywhere).then_some(*id))
     }
 
     /// Whether it answers a session working in `repository`.
     pub(crate) fn covers(&self, repository: Option<&std::path::Path>) -> bool {
-        match self.scope {
-            PromptScope::Everywhere => true,
-            PromptScope::Project => repository == Some(self.repository.as_path()),
-        }
+        self.starter(repository).is_some()
     }
 }
 
@@ -177,8 +219,9 @@ pub(crate) fn route<'a>(
 ) -> Option<&'a Answerer> {
     answerers
         .iter()
-        .filter(|answerer| answerer.covers(repository))
-        .min_by_key(|answerer| (answerer.scope, answerer.created_ms, answerer.id))
+        .filter_map(|answerer| Some((answerer.starter(repository)?.0, answerer)))
+        .min_by_key(|(scope, answerer)| (*scope, answerer.created_ms, answerer.id))
+        .map(|(_, answerer)| answerer)
 }
 
 /// Live waiting prompts of an answerable session, with the open project its
@@ -313,11 +356,32 @@ pub(crate) struct Legacy {
     pub(crate) settled: Vec<Settled>,
 }
 
-/// Whether the automation `id` is started by permission prompts.
+/// Whether the automation `id` answers permission prompts in a run that is
+/// under way, or has nothing else to do in one.
 pub(super) fn answers_prompts(db: &rusqlite::Connection, id: Uuid) -> Result<bool, String> {
+    let record: Option<String> = db
+        .query_row(
+            &format!(
+                "SELECT record FROM automations WHERE id = ?1 AND {}",
+                super::automations::has_trigger("record", "permission_prompt")
+            ),
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some(record) = record else {
+        return Ok(false);
+    };
+    let automation: Automation =
+        serde_json::from_str(&record).map_err(|error| error.to_string())?;
+    if automation.definition.only_answers_prompts() {
+        return Ok(true);
+    }
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM automations
-         WHERE id = ?1 AND json_type(record, '$.definition.permission_prompt') IS NOT NULL)",
+        "SELECT EXISTS(SELECT 1 FROM automation_firings
+         WHERE automation = ?1 AND json_type(record, '$.finished_ms') IS NOT 'integer'
+           AND json_type(record, '$.trigger.permission_prompts') IS NOT NULL)",
         [id.to_string()],
         |row| row.get(0),
     )
@@ -330,11 +394,10 @@ fn encode(value: &impl serde::Serialize) -> Result<String, String> {
 
 fn prompt_answerers_in(db: &rusqlite::Connection) -> Result<Vec<Answerer>, String> {
     let records: Vec<String> = db
-        .prepare_cached(
-            "SELECT record FROM automations
-             WHERE deleted_ms IS NULL AND enabled = 1
-               AND json_type(record, '$.definition.permission_prompt') IS NOT NULL",
-        )
+        .prepare_cached(&format!(
+            "SELECT record FROM automations WHERE deleted_ms IS NULL AND enabled = 1 AND {}",
+            super::automations::has_trigger("record", "permission_prompt")
+        ))
         .and_then(|mut statement| {
             statement
                 .query_map([], |row| row.get(0))?
@@ -344,16 +407,16 @@ fn prompt_answerers_in(db: &rusqlite::Connection) -> Result<Vec<Answerer>, Strin
     Ok(records
         .iter()
         .filter_map(|record| serde_json::from_str::<Automation>(record).ok())
-        .filter_map(Answerer::of)
+        .filter_map(|automation| Answerer::of(db, automation))
         .collect())
 }
 
 fn prompt_answering_automations_in(db: &rusqlite::Connection) -> Result<Vec<Uuid>, String> {
     let ids: Vec<String> = db
-        .prepare_cached(
-            "SELECT id FROM automations
-             WHERE json_type(record, '$.definition.permission_prompt') IS NOT NULL",
-        )
+        .prepare_cached(&format!(
+            "SELECT id FROM automations WHERE {}",
+            super::automations::has_trigger("record", "permission_prompt")
+        ))
         .and_then(|mut statement| {
             statement
                 .query_map([], |row| row.get(0))?
@@ -412,12 +475,10 @@ impl Registry {
     pub(crate) fn prompt_deciders(&self) -> Result<Vec<Bot>, String> {
         let records: Vec<String> = self
             .db
-            .prepare_cached(
-                "SELECT record FROM automations
-                 WHERE deleted_ms IS NULL
-                   AND json_type(record, '$.definition.permission_prompt') IS NOT NULL
-                 ORDER BY id",
-            )
+            .prepare_cached(&format!(
+                "SELECT record FROM automations WHERE deleted_ms IS NULL AND {} ORDER BY id",
+                super::automations::has_trigger("record", "permission_prompt")
+            ))
             .and_then(|mut statement| {
                 statement
                     .query_map([], |row| row.get(0))?
@@ -430,9 +491,13 @@ impl Registry {
         for record in records {
             let automation: Automation =
                 serde_json::from_str(&record).map_err(|error| error.to_string())?;
-            if let When::PermissionPrompt {
+            let everywhere = When::PermissionPrompt {
                 scope: PromptScope::Everywhere,
-            } = automation.definition.when
+            };
+            if automation
+                .definition
+                .all_triggers()
+                .any(|when| *when == everywhere)
             {
                 deciders.push(Bot {
                     automation: automation.id,
@@ -449,6 +514,33 @@ impl Registry {
         prompt_answering_automations_in(&self.db)
     }
 
+    /// Those of [`Self::prompt_answering_automations`] that do nothing else.
+    /// The other runs of one that does are work like any other automation's.
+    pub(crate) fn only_prompt_answering_automations(&self) -> Result<Vec<Uuid>, String> {
+        let mut ids = prompt_answering_automations_in(&self.db)?;
+        let records: Vec<String> = self
+            .db
+            .prepare_cached(&format!(
+                "SELECT record FROM automations
+                 WHERE json_array_length(record, '$.definition.extra_triggers') > 0 AND {}",
+                super::automations::has_trigger("record", "permission_prompt")
+            ))
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .map_err(|error| error.to_string())?;
+        for record in records {
+            if let Ok(automation) = serde_json::from_str::<Automation>(&record)
+                && !automation.definition.only_answers_prompts()
+            {
+                ids.retain(|id| *id != automation.id);
+            }
+        }
+        Ok(ids)
+    }
+
     /// Turns a permission-prompt automation on or off atomically with
     /// settling the live waiting prompts that stay the person's across the
     /// transition:
@@ -461,6 +553,7 @@ impl Registry {
         id: Uuid,
         expected_revision: u64,
         enabled: bool,
+        next: Option<Occurrence>,
         confirmed: bool,
         waiting: &[WaitingSession],
         now_ms: u64,
@@ -479,14 +572,16 @@ impl Registry {
             id,
             expected_revision,
             enabled,
-            None,
+            next,
             now_ms,
         )?;
         let mut settled_any = false;
-        if !waiting.is_empty() && automation.definition.when.answers_prompts() {
+        if !waiting.is_empty() && automation.definition.has_permission_prompt() {
             let own = prompt_answering_automations_in(&tx)?;
             let opt_outs: BTreeSet<TerminalId> = prompt_opt_outs_in(&tx)?.into_iter().collect();
-            let newly_enabled = enabled.then(|| Answerer::of(automation.clone())).flatten();
+            let newly_enabled = enabled
+                .then(|| Answerer::of(&tx, automation.clone()))
+                .flatten();
             for entry in waiting {
                 if session_answers_prompts_in(&tx, entry.session, &own)? {
                     continue;
