@@ -4275,7 +4275,10 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
-                let text = notice.others.join("\n\n");
+                let text: Vec<_> = (notice.others.iter())
+                    .map(|message| message.text.as_str())
+                    .collect();
+                let text = text.join("\n\n");
                 let said = if notice.others.len() == 1 {
                     "Copied message"
                 } else {

@@ -4444,14 +4444,14 @@ impl RecoveredDelivery {
 struct RestoredWaiting {
     /// How many of the person's messages came back.
     count: usize,
-    /// How many were saved only by their beginning, which is no message to
-    /// send and may not even be the person's.
-    cut: usize,
+    /// Those saved only by their beginning, which is no message to send and may
+    /// not even be the person's.
+    cut: Vec<chat::QueuedMessage>,
     /// What is marked as sent by another agent or cagents. It never goes in the
     /// draft, from where it would be sent as the person's: the run or message
     /// it came as says to its sender how it ended. The notice offers a copy, as
     /// a person can have pasted such a message.
-    others: Vec<String>,
+    others: Vec<chat::QueuedMessage>,
     /// Whether every message came back whole; a provider lists only a
     /// preview of a long message or of input the composer cannot hold, and
     /// may list an attachment without a file it can name.
@@ -4468,18 +4468,18 @@ impl RestoredWaiting {
         let mut attachments = Vec::new();
         let mut notice = Self {
             count: 0,
-            cut: 0,
+            cut: Vec::new(),
             others: Vec::new(),
             whole: true,
             delivery,
         };
         for message in messages {
             if message.cut_text().is_some() {
-                notice.cut += 1;
+                notice.cut.push(message.clone());
                 continue;
             }
             let Some(words) = message.persons_text() else {
-                notice.others.push(message.text.clone());
+                notice.others.push(message.clone());
                 continue;
             };
             notice.count += 1;
@@ -4503,7 +4503,7 @@ impl RestoredWaiting {
                 }
             }
         }
-        (notice.count + notice.cut + notice.others.len() != 0).then_some((
+        (notice.count + notice.cut.len() + notice.others.len() != 0).then_some((
             text,
             attachments,
             notice,
@@ -4519,7 +4519,7 @@ impl RestoredWaiting {
             .any(|notice| notice.count != 0 && notice.delivery == RecoveredDelivery::Uncertain);
         Self {
             count: self.count + previous.count,
-            cut: self.cut + previous.cut,
+            cut: [previous.cut, self.cut].concat(),
             others: [previous.others, self.others].concat(),
             whole: self.whole && previous.whole,
             delivery: if uncertain {
@@ -4532,15 +4532,20 @@ impl RestoredWaiting {
 
     /// What is left to say once the draft it describes is cleared away.
     fn without_draft(self) -> Option<Self> {
-        (self.cut + self.others.len() != 0).then_some(Self {
+        (self.cut.len() + self.others.len() != 0).then_some(Self {
             count: 0,
             whole: true,
             ..self
         })
     }
 
+    /// The messages that aren't in the draft.
+    fn left_out(&self) -> impl Iterator<Item = &chat::QueuedMessage> {
+        self.cut.iter().chain(&self.others)
+    }
+
     fn caption(&self) -> String {
-        let cut = match self.cut {
+        let cut = match self.cut.len() {
             0 => None,
             1 => Some(
                 "A long message was still queued when this chat stopped. Only part of it was saved, so it isn’t in your draft."
