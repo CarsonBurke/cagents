@@ -1470,14 +1470,16 @@ impl State {
     }
 
     /// Whether `leaving` keeps a channel from being deleted that the person
-    /// hasn't given up. One that is held until the workspace is back doesn't
-    /// count: it can't go on, and that may take forever.
+    /// hasn't given up, one that is held until the workspace is back included.
     pub(super) fn deletion_lost_by(&self, leaving: LeavingBy) -> bool {
-        self.deleting.iter().any(|(id, deletion)| {
-            !deletion.asked
-                && deletion.given_up & leaving.mark() == 0
-                && !self.deferred_writes.contains_key(id)
-        })
+        self.deleting
+            .values()
+            .any(|deletion| !deletion.asked && deletion.given_up & leaving.mark() == 0)
+    }
+
+    /// The channels whose last deletion failed.
+    pub(super) fn failed_deletions(&self) -> impl Iterator<Item = ChannelId> + '_ {
+        self.failed.keys().copied()
     }
 
     pub(super) fn give_up_deletions(&mut self, leaving: LeavingBy) {

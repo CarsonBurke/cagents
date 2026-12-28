@@ -46,6 +46,15 @@ pub(super) struct AwaitedClose {
     /// Something else held it, such as a comment being posted, whose end the
     /// person reads before the window goes.
     pub(super) other: bool,
+    /// The deletions that had failed before, which it never waited for.
+    pub(super) failed_deletions: FailedDeletions,
+}
+
+/// The worktrees and channels whose last deletion failed.
+#[derive(Default)]
+pub(super) struct FailedDeletions {
+    pub(super) worktrees: HashSet<crate::model::WorktreeId>,
+    pub(super) channels: HashSet<crate::model::ChannelId>,
 }
 
 /// Asks what to do with `window`, which couldn't be saved for `error`. That
@@ -856,7 +865,11 @@ impl Cagents {
             );
             (
                 "The window can close now",
-                Cow::Borrowed("What it waited for has ended."),
+                Cow::Borrowed(if self.deletion_failed_since_close_was_asked() {
+                    "Some deletions failed. Cancel to see why."
+                } else {
+                    "What it waited for has ended."
+                }),
             )
         };
         let mut body: Vec<Element<'_, Message>> =

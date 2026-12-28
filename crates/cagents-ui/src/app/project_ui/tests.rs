@@ -3208,17 +3208,42 @@ fn leaving_asks_about_worktrees_still_being_deleted() {
     fail(&mut app, Some(Failure::retry("Git is busy.")));
     let text = said(&app);
     assert!(text.contains("Close window"), "{text}");
+    assert!(
+        text.contains("Some deletions failed. Cancel to see why."),
+        "{text}"
+    );
     assert!(!text.contains("Close anyway"), "{text}");
+    // One that had failed before is not what the question waited for.
+    app.dialogs
+        .awaited_close
+        .as_mut()
+        .unwrap()
+        .failed_deletions
+        .worktrees = app.project_ui.failed_deletions().collect();
+    let text = said(&app);
+    assert!(text.contains("What it waited for has ended."), "{text}");
     fail(&mut app, None);
 
     let asked = app.dialogs.automation_close_generation;
     drop(app.update(Message::DiscardUnsentChangesAndClose(asked)));
     assert_eq!(app.dialogs.transient_work_close, None);
     assert_eq!(asks(&app), [false, true], "only the close was answered");
+
+    // An editor's unsaved changes are asked about next. Cancelled there, the
+    // window stays, and the next close asks about the deletions again.
+    let card = CardId::new();
+    app.dialogs.dirty_repository_close = Some(DirtyRepositoryClose {
+        card,
+        remaining: Default::default(),
+        intent: DirtyCloseIntent::Application(window),
+    });
+    drop(app.update(Message::CancelRepositoryClose));
+    assert!(app.dialogs.dirty_repository_close.is_none());
+    assert_eq!(asks(&app), [true, true]);
 }
 
 /// A deletion that waits for the workspace to come back can wait forever, so
-/// it keeps nobody in the window.
+/// closing asks about it, as it would be lost, but goes on when told to.
 #[test]
 fn a_held_deletion_does_not_keep_the_window_open() {
     let (mut app, _directory, project, [first, _]) = two_worktrees();
@@ -3228,8 +3253,10 @@ fn a_held_deletion_does_not_keep_the_window_open() {
     drop(app.start_worktree_deletion(target, consent, Cause::Chosen));
     assert!(app.project_ui.is_deleting(first.id));
     assert!((app.project_ui.held_worktree_deletions).contains_key(&first.id));
-    assert_eq!(app.unsent_changes_at_close(), None);
+    assert!(app.unsent_changes_at_close().is_some());
     assert_eq!(app.window_close_transient_blocker(), None);
+    app.give_up_unsent_changes(LeavingBy::Close);
+    assert_eq!(app.unsent_changes_at_close(), None);
 }
 
 /// Each of several worktrees says on its own row that a terminal closes with

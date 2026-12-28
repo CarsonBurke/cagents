@@ -489,15 +489,19 @@ impl State {
     }
 
     /// Whether `leaving` may keep a worktree from being deleted that the
-    /// person hasn't given up. One that is held until the workspace is back
-    /// doesn't count: it can't go on, and that may take forever.
+    /// person hasn't given up, one that is held until the workspace is back
+    /// included.
     pub(super) fn deletion_lost_by(&self, leaving: LeavingBy) -> bool {
-        self.deletions.iter().any(|(id, deletion)| {
-            deletion.failure.is_none()
-                && deletion.given_up & leaving.mark() == 0
-                && (self.held_worktree_deletions.get(id))
-                    .is_none_or(|held| held.started_at != deletion.started_at)
-        })
+        self.deletions
+            .values()
+            .any(|deletion| deletion.failure.is_none() && deletion.given_up & leaving.mark() == 0)
+    }
+
+    /// The worktrees whose last deletion failed.
+    pub(super) fn failed_deletions(&self) -> impl Iterator<Item = WorktreeId> + '_ {
+        (self.deletions.iter())
+            .filter(|(_, deletion)| deletion.failure.is_some())
+            .map(|(id, _)| *id)
     }
 
     pub(super) fn give_up_deletions(&mut self, leaving: LeavingBy) {
