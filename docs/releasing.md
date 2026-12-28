@@ -1012,7 +1012,7 @@ Description=Rehearse updates to what qualified for a release
 [Service]
 Type=oneshot
 WorkingDirectory=/absolute/path/to/cagents/.worktrees/release-rehearsal
-ExecStartPre=/usr/bin/git fetch -q --no-tags origin main
+ExecStartPre=/usr/bin/git -c maintenance.auto=false fetch -q --no-tags origin main
 ExecStartPre=/usr/bin/git checkout -q --force --detach FETCH_HEAD
 ExecStart=/absolute/path/to/cagents/.worktrees/release-rehearsal/scripts/release-rehearsal run
 Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
