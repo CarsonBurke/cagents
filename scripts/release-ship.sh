@@ -12,6 +12,9 @@ SHIP_POLL_LIMIT=12
 SHIP_WAIT_SECONDS=$((SHIP_POLL_SECONDS * 4))
 # How many runs ship starts to build one commit, as GitHub may have no Mac for one.
 SHIP_BUILDS=3
+# How many looks in a row a rehearsal may stay without an answer: three hours, as
+# one may take two and first waits for room on the build host.
+SHIP_REHEARSAL_LOOKS=180
 # How many of main's newest commits it chooses from when none is ready.
 SHIP_CANDIDATES=30
 STEP_STARTED=0
@@ -411,7 +414,7 @@ await_draft_rehearsal() {
 # Waits until the update to the Linux archive DIGEST of SHA was rehearsed. INSTEAD
 # is what to do once it failed.
 require_rehearsal() {
-    local sha=$1 digest=$2 instead=$3 reason status failures=0 asked=false said=''
+    local sha=$1 digest=$2 instead=$3 reason status failures=0 looks=0 ended=0 asked=false said=''
     while :; do
         status=0
         reason=$("$REHEARSAL" require "$sha" --bundle "$digest" 2>&1 >/dev/null) || status=$?
@@ -420,9 +423,16 @@ require_rehearsal() {
             1) fail "$TAG is not released, as rehearsing the update to $sha failed: ${reason%.}. $instead" ;;
             3)
                 failures=0
+                (((looks += 1) <= SHIP_REHEARSAL_LOOKS)) \
+                    || fail "nobody could say in $((SHIP_REHEARSAL_LOOKS * SHIP_WAIT_SECONDS / 60)) minutes whether the update to $sha works: ${reason%.}. Look at \`journalctl --user -u cagents-release-rehearsal\` on fw16, then run $AGAIN again to go on"
                 if [[ $asked == false ]]; then
-                    "$REHEARSAL" ask "$sha" >/dev/null || fail "the update to $sha cannot be rehearsed; once it can, run $AGAIN again to go on"
+                    "$REHEARSAL" ask "$sha" --bundle "$digest" >/dev/null || fail "the update to $sha cannot be rehearsed; once it can, run $AGAIN again to go on"
                     asked=true
+                    # One already going on may be of another bundle, and ends before the one just asked for.
+                    [[ $reason != *'its rehearsal is going on'* ]] || ended=-1
+                elif [[ $said == *'its rehearsal is going on'* && $reason == *'another bundle of it was rehearsed'* ]]; then
+                    (((ended += 1) <= 0)) \
+                        || fail "$TAG is not released, as the rehearsal it asked for has ended without a verdict on the Linux archive $digest: ${reason%.}. Look at \`journalctl --user -u cagents-release-rehearsal\` on fw16, then run $AGAIN again to go on"
                 fi
                 [[ $reason == "$said" ]] || printf 'Waiting for the rehearsal of the update: %s.\n' "${reason%.}"
                 said=$reason

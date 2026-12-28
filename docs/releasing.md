@@ -957,6 +957,88 @@ An installed build reads that feed only when it is a development build or was
 built with `CAGENTS_UPDATE_REHEARSAL_KEYS`, and `CAGENTS_UPDATE_FEED` is
 `file:///DIR`; see [Rehearsing an update](development.md#rehearsing-an-update).
 
+#### Before a release is cut
+
+`scripts/release-rehearsal` rehearses updates to what qualified for a release, without
+a person and before anything is tagged. On fw16 a timer runs it every five minutes. It
+takes the unsigned Linux bundle of the commit that qualified last, signs its copy with a
+key of its own (`scripts/rehearsal-key`), and has private users update to it, one from the
+release everybody is offered and one from the newest nightly if that is newer. Each goes
+through [`prove-update --windows --restart`](development.md#proving-updates).
+
+The verdict is the commit status `cagents/release-rehearsal`. It names the version, the
+releases it was updated from and the SHA-256 of the Linux archive, and counts for nothing
+else:
+
+```sh
+scripts/release-rehearsal require SHA --bundle SHA256  # exits 0 only for a pass that covers these
+scripts/release-rehearsal ask SHA [--bundle SHA256]    # rehearse this one next
+```
+
+`require` exits 1 when the update failed, and 3 when there is no verdict that counts (none
+yet, other bytes, or people have another release by now). It exits 2 when it can't tell:
+GitHub couldn't be asked, the rehearsal broke off three times, or it began over two hours
+ago and never ended. A run that broke off by itself says nothing about the update and is
+tried again, three times in all; `ask` allows three more. An update that only took longer than allowed is done
+once more, as others use the host too, and passes only if that one met every limit; the
+first one's report ends in `-slow.json`. A commit that qualified again has another bundle.
+`ask` with the digest of its archive has that one rehearsed, as `ship` does. Reports and output are in
+`~/.local/state/cagents-release-rehearsal/reports/SHA/` on fw16.
+
+One rehearsal runs at a time, for two hours at most, and it takes one native slot. It
+begins only while 8 GiB of memory are available and a slot is free, or three if nobody
+asked for the commit. Until then it asks GitHub nothing.
+
+What it holds on fw16 is bounded:
+
+- In `~/.local/state/cagents-release-rehearsal`, the two releases people update from, with
+  a copy of each that trusts the rehearsal key, the reports of the last 20 commits, and
+  while one runs the bundle in `work/`.
+- While one runs, a private user in `/var/tmp`. If a run was killed, the next one first
+  ends that user's processes and removes its files. While that fails it rehearses nothing,
+  so no second one is left.
+
+Its checkout is a worktree that follows main. Create it on fw16 from the repository with
+`git worktree add --detach .worktrees/release-rehearsal origin/main`, and put this in
+`~/.config/systemd/user/cagents-release-rehearsal.service`, replacing
+`/absolute/path/to/cagents`:
+
+```ini
+[Unit]
+Description=Rehearse updates to what qualified for a release
+
+[Service]
+Type=oneshot
+WorkingDirectory=/absolute/path/to/cagents/.worktrees/release-rehearsal
+ExecStartPre=/usr/bin/git fetch -q --no-tags origin main
+ExecStartPre=/usr/bin/git checkout -q --force --detach FETCH_HEAD
+ExecStart=/absolute/path/to/cagents/.worktrees/release-rehearsal/scripts/release-rehearsal run
+TimeoutStartSec=infinity
+TimeoutStopSec=5min
+KillMode=mixed
+```
+
+and this in `cagents-release-rehearsal.timer` beside it:
+
+```ini
+[Unit]
+Description=Rehearse updates every five minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target
+```
+
+Then run `systemctl --user daemon-reload` and
+`systemctl --user enable --now cagents-release-rehearsal.timer`. `gh` there must be
+signed in with push access, which writing a status takes. Without
+`loginctl enable-linger`, the timer stops when you log out and doesn't start after a reboot
+until you log in. Follow it with
+`journalctl --user -u cagents-release-rehearsal`.
+
 ### Abandoned tags
 
 The `Release tags` ruleset forbids deleting or moving a `v*` tag, so a pushed

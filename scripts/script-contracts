@@ -568,6 +568,8 @@ JOBS = (
               reads=("src/chat.rs",)),
         Suite("rehearsal key", "tests/rehearsal_key.py",
               sources=("scripts/rehearsal-key", "scripts/script_loader.py", "src/update/release-keys.pub")),
+        Suite("release rehearsal", "tests/release_rehearsal.py",
+              sources=("scripts/release-rehearsal", "scripts/native_slots.py", "scripts/script_loader.py")),
         Suite("update proof computers", "tests/computers_ssh.py", sources=("tests/fixtures/computers-ssh.py",)),
         Suite("update proof network", "tests/prove_network.py",
               sources=("scripts/prove-network", "scripts/script_loader.py", "tests/fixtures/computers-ssh.py")),
