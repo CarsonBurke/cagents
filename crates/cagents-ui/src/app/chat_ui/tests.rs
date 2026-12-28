@@ -1911,6 +1911,7 @@ fn assert_matching_fences(actual: &CachedItem, expected: &CachedItem) {
     });
 }
 use super::*;
+use crate::agent_execution::mailbox::TaskFrame;
 
 #[test]
 fn new_chat_pins_selected_home_credential_policy_and_system_resolves_the_default() {
@@ -27549,13 +27550,19 @@ fn a_queue_the_daemon_lost_comes_back_to_the_draft_unsent() {
 /// An agent's prompt, as an earlier helper saved it among the person's queued
 /// messages.
 pub(in crate::app) fn prompt_of_its_owner(id: &str) -> chat::QueuedMessage {
+    prompt_worded(id, TaskFrame::Short)
+}
+
+/// The same in the words of `frame`.
+fn prompt_worded(id: &str, frame: TaskFrame) -> chat::QueuedMessage {
     let owner = crate::agent_execution::mailbox::Party {
         lineage: None,
         session: Some(TerminalId::new()),
         title: Some("Land the open changes".into()),
         device: None,
     };
-    let framed = crate::agent_execution::mailbox::owner_frame(&owner, "Go on with the next one");
+    let framed =
+        crate::agent_execution::mailbox::owner_frame(&owner, "Go on with the next one", frame);
     provider_message(id, &format!("{framed}]"))
 }
 
@@ -27564,7 +27571,9 @@ pub(in crate::app) fn prompt_of_its_owner(id: &str) -> chat::QueuedMessage {
 #[test]
 fn a_message_another_agent_sent_stays_out_of_the_draft() {
     let mut queue = saved_queue();
-    queue.insert(1, prompt_of_its_owner("queued-3"));
+    // An earlier helper words it as it was.
+    queue.insert(1, prompt_worded("queued-3", TaskFrame::Short));
+    queue.insert(1, prompt_worded("queued-4", TaskFrame::Earlier));
     let (app, card) = reopen_with_saved_queue("old", queue, vec![]);
     let runtime = chat_runtime(&app, card);
     assert_eq!(
@@ -27572,9 +27581,9 @@ fn a_message_another_agent_sent_stays_out_of_the_draft() {
         "Then run the tests\nAnd summarize\ntyped after"
     );
     let notice = runtime.restored_waiting.unwrap();
-    assert_eq!((notice.count, notice.others), (2, 1));
+    assert_eq!((notice.count, notice.others), (2, 2));
     assert!(notice.caption().ends_with(
-        "A message that you didn’t write was still queued when this chat stopped. It isn’t in your draft."
+        "2 messages that you didn’t write were still queued when this chat stopped. They aren’t in your draft."
     ));
     assert!(!app.chat_ui.waiting.contains_key(&card));
 
@@ -27617,7 +27626,8 @@ fn words_written_beside_another_agents_message_come_back() {
 #[test]
 fn the_persons_own_framed_message_and_files_come_back() {
     let person = crate::agent_execution::mailbox::Party::user();
-    let framed = crate::agent_execution::mailbox::owner_frame(&person, "Go on without me");
+    let framed =
+        crate::agent_execution::mailbox::owner_frame(&person, "Go on without me", TaskFrame::Short);
     let shell = provider_message("queued-1", &format!("{framed}]"));
     let mut pasted = prompt_of_its_owner("queued-2");
     pasted.attachments = vec![Attachment::file("/project/plan.txt")];
