@@ -59,6 +59,7 @@ class App:
         self.proof = proof
         self.kill = kill  # kills a process of the private user's by its pid, and says whether it did
         self.did = []
+        self.closing = False  # whether the window may be gone, as its Close was pressed
         self.spoilt_by = None  # the first part that failed in the window, which may have left it as no other expects
 
     def ask(self, *command, timeout=60.0):
@@ -211,8 +212,8 @@ class App:
             return whole and not any(re.fullmatch(called, control["text"], re.DOTALL) for control in controls)
         until(away, said)
 
-    def click(self, called, role=None):
-        """Press the one control of this name with the left button, where it is drawn."""
+    def find(self, called, role=None):
+        """Where the one control of this name is drawn."""
         found = []
 
         def still():
@@ -225,7 +226,11 @@ class App:
         self.proof.drive("hover", ASIDE)
         until(still, lambda: f"the window shows {len(found)} controls called {called!r}, not one that stands still")
         at = found[0]
-        self.proof.drive("click", f"{at['x'] + at['width'] // 2},{at['y'] + at['height'] // 2}")
+        return f"{at['x'] + at['width'] // 2},{at['y'] + at['height'] // 2}"
+
+    def click(self, called, role=None):
+        """Press it with the left button."""
+        self.proof.drive("click", self.find(called, role))
 
     def choose(self, called):
         """Press an entry of the open menu. A menu is a surface of its own and says only where its entries are in that.
@@ -370,19 +375,30 @@ class App:
         self.click("Maximize")
         self.click("Restore")
         self.shown("Maximize")
-        self.click("Close")
+        at = self.find("Close")
+        self.closing = True
+        self.proof.drive("click", at)
         self.proof.windows.wait_for(lambda titles: len(titles) == before - 1, "end of the window its button closes")
         expect(self.proof.serves_again(), "the service went with the window")
         if before == 1:
-            self.proof.rehearse("launch", "main")
-            self.proof.windows.wait_for(bool, "window opened again")
+            self.open_window()
         self.proof.open_chat(self.proof.opened)
+
+    def open_window(self):
+        self.proof.rehearse("launch", "main")
+        self.proof.windows.wait_for(bool, "window opened again")
+        self.closing = False
 
     PARTS = ("bot", "worktree", "stop", "killed")
     IN_WINDOW = ("tabs", "sidebar", "search", "chat", "terminal", "permission", "window")
 
-    def tidy(self):
-        """After a part that failed, put the window back to where the next one begins, as far as that works."""
+    def tidy(self, name):
+        """After a part that failed, put the window back to where the next one begins, as far as that works. A window
+        that went by itself is no slip of this walk's, which one more try could excuse, so it is a failure of its own."""
+        if not self.proof.windows.now():
+            if not self.closing:
+                self.proof.record_failure("window_gone", "windows", f"nothing closed it, and after {name} there is none")
+            self.open_window()  # what is checked after the walk needs one too
         if not self.named()[1]:  # an open menu or question
             self.proof.drive("key", "Escape")
         if self.controls("Show Projects sidebar"):
@@ -406,6 +422,6 @@ class App:
                     self.spoilt_by = self.spoilt_by or name
                     self.proof.picture(f"app-{name}", None)
                     with contextlib.suppress(*FAILED):
-                        self.tidy()
+                        self.tidy(name)
             self.did.append({"part": name, "ms": round((time.monotonic() - began) * 1000.0)})
         return self.did

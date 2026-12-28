@@ -22,7 +22,7 @@ TOOLKIT = ("Maximize", "Restore")
 TOOLKIT_TEST = ROOT / "crates/cagents-ui/src/app/chrome_ui/tests.rs"
 # What the window calls a permission mode, and the answers to Claude's questions.
 CALLED_ELSEWHERE = ("src/chat/permission_mode.rs", "crates/cagents-chat-host/src/chat/protocol/claude/session_prompts.rs")
-FINDERS = ("click", "choose", "shown", "gone", "controls")
+FINDERS = ("find", "click", "choose", "shown", "gone", "controls")
 # What a name has where the walk leaves it open: nothing, a title, or a title and what follows it.
 OPEN = ("", "\0", "\0, \0", "\0, \0, \0")
 TOKEN = re.compile(r"""//[^\n]*|/\*.*?\*/|'(?:\\.|[^\\'])'|r(?P<hashes>#*)"(?P<raw>.*?)"(?P=hashes)|"(?P<text>(?:[^"\\]|\\.)*)\"""",

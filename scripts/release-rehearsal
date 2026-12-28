@@ -501,14 +501,15 @@ def got_to_the_end(said, walk):
 
 
 def update_from(source, feed, kept, walk):
-    """What failed in the update from `source`, or None if nothing could be said.
+    """What failed in the update from `source`, or None if nothing could be said, and what
+    failed only the first time.
 
     The host is everybody's, so one update that only took too long is done once more, and so
     is one that was fine until the app was gone through, some sixty presses and waits. It
     passes only if nothing at all fails then: a control that is broken fails twice. If
     others' work explains twice that it was too slow, that says nothing."""
     report, log = (kept / f"from-{source}.{kind}" for kind in ("json", "log"))
-    failures = prove(trusting(source), feed, report, log, walk)
+    failures, once = prove(trusting(source), feed, report, log, walk), []
     if failures and all(may_have_slipped(failure) for failure in failures):
         busy = [stall_of(report, walk)]
         print(*(f"release-rehearsal: from {source}, which is done once more: {told(failure)}" for failure in failures),
@@ -518,13 +519,14 @@ def update_from(source, feed, kept, walk):
                 kept_as = path.with_stem(f"{path.stem}-first")
                 shutil.rmtree(kept_as, ignore_errors=True)
                 path.replace(kept_as)
-        failures = prove(trusting(source), feed, report, log, walk)
+        first, failures = failures, prove(trusting(source), feed, report, log, walk)
+        once = first if failures == [] else []
         if failures and all(failure["kind"] in TOO_SLOW for failure in failures):
             busy.append(stall_of(report, walk))
             if None not in busy:
                 raise Busy(f"only too slow from {source}, while others' work kept the CPUs from it "
                            f"{' and '.join(f'{share:.0%}' for share in busy)} of the time")
-    return failures
+    return failures, once
 
 
 def may_have_slipped(failure):
@@ -533,6 +535,17 @@ def may_have_slipped(failure):
 
 def told(failure):
     return f"{failure['kind']}: {failure['detail'][:200]}"
+
+
+def in_full(failed):
+    return {source: [told(failure) for failure in failures] for source, failures in failed.items()}
+
+
+def in_short(once):
+    """What failed only the first time, for the end of a status, where GitHub leaves room for one name."""
+    kinds = list(dict.fromkeys(failure["kind"] for failures in once.values() for failure in failures))
+    more = f" and {len(kinds) - 1} more" if len(kinds) > 1 else ""
+    return f"; failed once: {kinds[0]}{more}" if kinds else ""
 
 
 def stall_of(report, walk):
@@ -582,19 +595,21 @@ def rehearse(sha, artifact):
             came_from = sources(version, *released(query(RELEASES)))
             prune(came_from)
             walk = walk_of(sha, work)
-            failed, unclear = {}, None
+            failed, once, unclear = {}, {}, None
             for source in came_from:
                 since = time.monotonic()
                 try:
                     # Every update ends in the same app, which is walked through once.
-                    failures = update_from(source, feed, kept, walk=walk if source == came_from[0] else None)
+                    failures, slipped = update_from(source, feed, kept, walk=walk if source == came_from[0] else None)
                 except Busy as error:
-                    unclear, failures = error, []
+                    unclear, failures, slipped = error, [], []
                 took[source] = time.monotonic() - since
                 if failures is None:
                     raise Broken(f"the update from {source} broke off; see {kept / f'from-{source}.log'}")
                 if failures:
-                    failed[source] = [told(failure) for failure in failures]
+                    failed[source] = failures
+                if slipped:
+                    once[source] = slipped
             if unclear and not failed:
                 raise unclear
         signal.alarm(0)
@@ -606,18 +621,19 @@ def rehearse(sha, artifact):
         raise
     covers = f"{version} from {' '.join(came_from)} {found}"
     (kept / "verdict.json").write_text(json.dumps({
-        "artifact": artifact, "covers": covers, "failed": failed,
+        "artifact": artifact, "covers": covers, "failed": in_full(failed), "failed_once": in_full(once),
         "seconds": {name: round(seconds) for name, seconds in took.items()}}, indent=2) + "\n")
+    note = "" if failed else in_short(once)  # what failed once isn't what refuses it
     # Written last, so that nothing before it can be taken for a pass.
-    record(sha, "failure" if failed else "success", covers)
+    record(sha, "failure" if failed else "success", covers + note)
     (STATE / "tries" / sha).unlink(missing_ok=True)
     # Somebody who asked since may mean another bundle.
     with contextlib.suppress(FileNotFoundError):
         if (asked := STATE / "asked" / sha).stat().st_mtime < asked_before:
             asked.unlink()
-    print(f"release-rehearsal: {sha} {'failed' if failed else 'passed'}: {covers} {json.dumps(took)}")
+    print(f"release-rehearsal: {sha} {'failed' if failed else 'passed'}: {covers}{note} {json.dumps(took)}")
     for source, failures in failed.items():
-        print(*(f"  from {source}: {failure}" for failure in failures), sep="\n")
+        print(*(f"  from {source}: {told(failure)}" for failure in failures), sep="\n")
     return 0
 
 

@@ -999,9 +999,11 @@ is tried again, three times in all; `ask` allows three more.
 Others use the host too. Before each switch the rehearsal waits up to ten minutes for a
 quiet moment. An update that only took longer than allowed, or after which only something
 in the app went wrong (`app_...`), is done once more, and passes only if nothing fails
-then. The output names what failed the first time, so that a control that fails now and
-then is seen; that report and its pictures are kept as `from-VERSION-first.*`. If both
-were too slow, it failed, unless both got to the end and other people's work on the host
+then. What failed only the first time is named at the end of a pass (`; failed once:
+app_tabs`), which `require` and `ship` print, and in full in `verdict.json`: a control
+that fails now and then isn't refused, but whoever ships is told. That report and its
+pictures are kept as `from-VERSION-first.*`. An app or a service that ended meanwhile
+(`window_gone`, `service_gone`) is refused without a second try. If both were too slow, it failed, unless both got to the end and other people's work on the host
 explains every failure in both ([`too_busy`](development.md#proving-updates)): then the
 status says "Can't tell" with the shares, which is no pass, and counts as one of the
 three tries. A commit that qualified again has another bundle. `ask` with the digest of

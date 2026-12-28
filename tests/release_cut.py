@@ -3665,7 +3665,8 @@ elif [[ $1 == ready ]]; then
 fi
 read -r status reason < "$FIXTURE/verdicts"
 sed -i 1d "$FIXTURE/verdicts"
-echo "$reason" >&2
+((status == 0)) || exec >&2
+echo "$reason"
 exit "$status"
 """)
         sha, digest = self.shippable()
@@ -3715,8 +3716,9 @@ exit "$status"
             self.assertEqual((len(asked), asked.count(ask)), (len(verdicts) + 1, 1))
         self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
         result, asked = ship("2 HTTP 502", "3 nobody has rehearsed it", "3 its rehearsal is going on",
-                             "3 its rehearsal is going on", "0", "0")
+                             "3 its rehearsal is going on", "0 updates to it passed: 0.2.4 from 0.2.3 abc; failed once: app_tabs", "0")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(re.findall(r"The update to it was rehearsed(.*) \(", result.stdout), ["; failed once: app_tabs", ""])
         # The last is for the draft's own archive, just before that is published.
         drafted = f"require {sha} --bundle {hashlib.sha256(b'the draft').hexdigest()}"
         self.assertEqual(asked, [require, require, ask, require, require, require, drafted])
@@ -3730,7 +3732,8 @@ echo "$*" >> "$FIXTURE/rehearsal.log"
 [[ $1 == require ]] || exit 0
 read -r status reason < "$FIXTURE/verdicts"
 sed -i 1d "$FIXTURE/verdicts"
-echo "$reason" >&2
+((status == 0)) || exec >&2
+echo "$reason"
 exit "$status"
 """)
         sha, _ = self.shippable()

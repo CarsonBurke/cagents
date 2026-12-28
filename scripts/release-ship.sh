@@ -466,12 +466,17 @@ await_draft_rehearsal() {
 # Waits until the update to the Linux archive DIGEST of SHA was rehearsed. INSTEAD
 # is what to do once it failed.
 require_rehearsal() {
-    local sha=$1 digest=$2 instead=$3 reason status failures=0 looks=0 ended=0 asked=false said=''
+    local sha=$1 digest=$2 instead=$3 reason status once='' failures=0 looks=0 ended=0 asked=false said=''
     while :; do
         status=0
-        reason=$("$REHEARSAL" require "$sha" --bundle "$digest" 2>&1 >/dev/null) || status=$?
+        reason=$("$REHEARSAL" require "$sha" --bundle "$digest" 2>&1) || status=$?
         case $status in
-            0) step 'The update to it was rehearsed'; return 0 ;;
+            0)
+                # It counts as a pass, and whoever releases it should know.
+                [[ $reason != *'; failed once: '* ]] || once="; failed once: ${reason##*; failed once: }"
+                step "The update to it was rehearsed$once"
+                return 0
+                ;;
             1) fail "$TAG is not released, as rehearsing the update to $sha failed: ${reason%.}. $instead" ;;
             3)
                 failures=0
