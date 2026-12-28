@@ -565,6 +565,9 @@ print("said by", os.path.basename(sys.argv[0]))
                 # What the build scripts take for "leave the checkout's commit alone".
                 self.assertEqual((environment["CAGENTS_BUILD_METADATA_SUPPLIED"], environment["CAGENTS_BUILD_METADATA"]), ("1", ""))
                 self.assertEqual(ci.JOBS["ui"], 2)
+                # Only where fewer compilers run than there are cores.
+                self.assertEqual([ci.lane_environment(lane).get("CAGENTS_COMPILER_TOKENS") for lane in ("ui", "host", "cli")],
+                                 ["2", "2", None])
                 self.assertLessEqual(int(ci.lane_environment("ui")["CARGO_BUILD_JOBS"]), 2)
                 self.assertEqual(environment["RUSTC_WORKSPACE_WRAPPER"], str(driver))
                 self.assertTrue(os.access(environment["RUSTC_WRAPPER"], os.X_OK))
@@ -1365,6 +1368,15 @@ class Workflow(unittest.TestCase):
                 self.assertTrue(any(line.startswith(f"{fail_step} ") and line.endswith("/mnt/cagents-ci-swapfile") for line in recorded), recorded)
                 self.assertTrue(any(line.startswith("rm -f ") and line.endswith("/mnt/cagents-ci-swapfile") for line in recorded), recorded)
                 self.assertEqual(leftover, [])
+
+        # Turns zswap on last, once it knows how to compress; a kernel without it still gets the swap.
+        for fail_step in ("", "tee", "sysctl"):
+            with self.subTest(fail_step=fail_step):
+                code, _, recorded, leftover = run_swap(["/dev/sdb1 ext4 70000 {mnt}"], fail_cmd=fail_step)
+                self.assertEqual((code, len(leftover)), (0, 1))
+                self.assertEqual([line.rsplit("/", 1)[1] for line in recorded if line.startswith("tee ")],
+                                 ["compressor", "max_pool_percent", "enabled"])
+                self.assertIn("sysctl vm.page-cluster=0 vm.swappiness=100", recorded)
 
         # Skips cleanly without failing when no local disk has enough room or swapfile already exists.
         code, out, recorded, _ = run_swap(["/dev/loop0 ext4 90000 {loop_dir}", "/dev/sda1 ext4 4096 {disk_root}"])
