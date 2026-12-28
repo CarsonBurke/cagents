@@ -3606,6 +3606,8 @@ exit "$status"
         refused = self.release("ship")
         self.assertIn("cannot read the digest of the Linux archive in the draft of v0.2.4", refused.stderr)
         (self.root / "rehearsal.log").unlink()
+        # GitHub lists the Mac's files before it.
+        (self.root / "drafts/v0.2.4/cagents-0.2.4-aarch64-apple-darwin.tar.gz").write_bytes(b"for a Mac")
         (self.root / f"drafts/v0.2.4/cagents-0.2.4-{TARGET}.tar.gz").write_bytes(b"the draft")
         (self.root / "verdicts").write_text("1 the draft was gone after the restart\n")
         refused = self.release("ship")
