@@ -3476,6 +3476,9 @@ echo "$*" >> "$FIXTURE/rehearsal.log"
 if [[ $1 == ask ]]; then
     [[ ! -e $FIXTURE/ask-refuses ]] || { echo "fw16 cannot be reached" >&2; exit 1; }
     exit 0
+elif [[ $1 == ready ]]; then
+    [[ ! -e $FIXTURE/not-ready ]] || { echo "the timer isn't running on fw16" >&2; exit 2; }
+    exit 0
 fi
 read -r status reason < "$FIXTURE/verdicts"
 sed -i 1d "$FIXTURE/verdicts"
@@ -3494,8 +3497,18 @@ exit "$status"
             (self.root / "verdicts").write_text("".join(f"{line}\n" for line in verdicts))
             (self.root / "rehearsal.log").unlink(missing_ok=True)
             result = self.release("ship", "--yes")
-            return result, self.log("rehearsal.log")
+            asked = self.log("rehearsal.log")
+            # Once, before anything else.
+            self.assertEqual((asked[0], asked.count(asked[0])), (f"ready {sha}", 1))
+            return result, asked[1:]
 
+        (self.root / "not-ready").touch()
+        refused, asked = ship()
+        self.assertIn("the timer isn't running on fw16", refused.stderr)
+        self.assertIn(f"the update to {sha} cannot be rehearsed, and v0.2.4 is not released without that", refused.stderr)
+        self.assertNotIn("Interrupted, it goes on with", refused.stdout)
+        self.assertEqual(asked, [])
+        (self.root / "not-ready").unlink()
         refused, asked = ship("1 the draft was gone after the restart")
         self.assertIn("rehearsing the update to", refused.stderr)
         self.assertIn("failed: the draft was gone after the restart", refused.stderr)
@@ -3503,38 +3516,66 @@ exit "$status"
         (self.root / "ask-refuses").touch()
         refused, asked = ship("3 nobody has rehearsed it")
         self.assertIn("fw16 cannot be reached", refused.stderr)
-        self.assertEqual(asked, [require, f"ask {sha}"])
+        ask = f"ask {sha} --bundle {archive}"
+        self.assertEqual(asked, [require, ask])
         (self.root / "ask-refuses").unlink()
         refused, _ = ship(*["2 HTTP 502"] * 12)
         self.assertIn("cannot tell whether the update to", refused.stderr)
+        refused, asked = ship(*["3 its rehearsal is going on"] * 181)
+        self.assertIn("its rehearsal is going on. Look at `journalctl --user -u cagents-release-rehearsal` on fw16", refused.stderr)
+        self.assertEqual((len(asked), asked.count(ask)), (182, 1))
+        # The rehearsal it asked for has begun once `going on` follows, and has ended when that is over.
+        going_on, another = "3 its rehearsal is going on", f"3 another bundle of it was rehearsed, {'d' * 64}"
+        for verdicts in ([another, another, going_on, going_on, another], [going_on, another, another, going_on, another]):
+            refused, asked = ship(*verdicts)
+            self.assertIn(f"has ended without a verdict on the Linux archive {archive}: another bundle", refused.stderr)
+            self.assertEqual((len(asked), asked.count(ask)), (len(verdicts) + 1, 1))
         self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
         result, asked = ship("2 HTTP 502", "3 nobody has rehearsed it", "3 its rehearsal is going on",
                              "3 its rehearsal is going on", "0", "0")
         self.assertEqual(result.returncode, 0, result.stderr)
         # The last is for the draft's own archive, just before that is published.
         drafted = f"require {sha} --bundle {hashlib.sha256(b'the draft').hexdigest()}"
-        self.assertEqual(asked, [require, require, f"ask {sha}", require, require, require, drafted])
+        self.assertEqual(asked, [require, require, ask, require, require, require, drafted])
         self.assertEqual(result.stdout.count("Waiting for the rehearsal of the update: its rehearsal is going on.\n"), 1)
         self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}", cwd=self.origin), sha)
 
     def test_ship_publishes_no_draft_whose_update_was_not_rehearsed(self):
         self.tool(self.repo / "scripts/release-rehearsal", """#!/bin/bash
 echo "$*" >> "$FIXTURE/rehearsal.log"
-echo "the draft was gone after the restart" >&2
-exit 1
+[[ $1 != ready || ! -e $FIXTURE/not-ready ]] || exit 2
+[[ $1 == require ]] || exit 0
+read -r status reason < "$FIXTURE/verdicts"
+sed -i 1d "$FIXTURE/verdicts"
+echo "$reason" >&2
+exit "$status"
 """)
         sha, _ = self.shippable()
         # Pushed by hand, so nothing looked for a verdict before.
         self.git("tag", "-a", "v0.2.4", "-m", "v0.2.4", sha)
         self.git("push", "-q", "origin", "v0.2.4")
         self.state("draft")
+        (self.root / "not-ready").touch()
+        refused = self.release("ship")
+        self.assertIn("v0.2.4 is not released without that", refused.stderr)
+        self.assertEqual(self.log("rehearsal.log"), [f"ready {sha}"])
+        (self.root / "not-ready").unlink()
         refused = self.release("ship")
         self.assertIn("cannot read the digest of the Linux archive in the draft of v0.2.4", refused.stderr)
+        (self.root / "rehearsal.log").unlink()
         (self.root / f"drafts/v0.2.4/cagents-0.2.4-{TARGET}.tar.gz").write_bytes(b"the draft")
+        (self.root / "verdicts").write_text("1 the draft was gone after the restart\n")
         refused = self.release("ship")
         self.assertIn("failed: the draft was gone after the restart. Give v0.2.4 up, and ship releases the next version: "
                       "scripts/release abandon 0.2.4 --reason TEXT", refused.stderr)
-        self.assertEqual(self.log("rehearsal.log"), [f"require {sha} --bundle {hashlib.sha256(b'the draft').hexdigest()}"])
+        required = f"{sha} --bundle {hashlib.sha256(b'the draft').hexdigest()}"
+        self.assertEqual(self.log("rehearsal.log"), [f"ready {sha}", f"require {required}"])
+        # The commit qualified again since, and only that bundle was rehearsed.
+        another = "3 another bundle of it was rehearsed\n"
+        (self.root / "verdicts").write_text(f"{another}3 its rehearsal is going on\n{another}")
+        refused = self.release("ship")
+        self.assertIn("v0.2.4 is not released, as the rehearsal it asked for has ended without a verdict", refused.stderr)
+        self.assertEqual(self.log("rehearsal.log").count(f"ask {required}"), 1)
         self.assertEqual(self.publications(), [])
 
     def test_ship_goes_on_from_where_the_release_stands(self):
