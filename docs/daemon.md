@@ -924,6 +924,26 @@ was recently sent a message in the middle of a turn may also refuse to reopen
 in the older release, with an error naming `Steer`. The conversation is still
 saved: it opens after a restart of the computer, or after updating again.
 
+Neither 0.2.19, which reads schema 65, nor 0.2.22, which needs no conversion,
+knows what 0.2.23 added to bots and pull requests:
+
+- A bot started from outside or by a command doesn't run, and isn't listed. Once
+  you update again it is back with its settings, and on if it was on, unless its
+  project was closed meanwhile. A run of it that hadn't started when you went
+  back to 0.2.19 doesn't start later. After 30 days on 0.2.19, the history of its
+  runs is deleted.
+- 0.2.22 can't close a project that such a bot belongs to. While such a bot has
+  a run under way, 0.2.22 can't remove any worktree either. Let its runs end,
+  then remove the bot or move it to another project, before you go back.
+- A bot on a schedule runs on that schedule alone. Once it runs on 0.2.19, or
+  you change it there, it is no longer pinned. If you edit more than its name
+  there, or turn it on or off, it also forgets its other triggers and that it
+  belongs to no project. 0.2.22 keeps all of these.
+- Both turn off a scheduled bot of no project when it comes due. Turn it on
+  again once you update.
+- Both forget comments on a pull request that weren't sent. Copy those you want
+  to keep.
+
 A retained native conversation that its provider refuses to reattach, for
 example because Codex no longer finds the thread's rollout in its account
 storage, does not fail the restore. The replacement daemon still starts and

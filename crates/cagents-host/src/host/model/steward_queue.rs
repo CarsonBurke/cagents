@@ -50,6 +50,9 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
+/// Which of `automations`, as `a`, the queue starts.
+pub(super) const STEWARDS: &str = "json_type(a.record, '$.definition.steward_queue') = 'object'";
+
 /// Undoes [`migrate`] for an older daemon, which knows no steward queue. As
 /// the merges' conversion does, each automation the queue starts becomes a
 /// removed one, its history kept, with a schedule it never runs on, and its
