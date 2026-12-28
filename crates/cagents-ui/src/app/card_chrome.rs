@@ -931,7 +931,7 @@ impl Cagents {
             return CaptionSource::Directory(Cow::Borrowed(directory));
         }
         #[cfg(target_os = "linux")]
-        if let Some(session) = self.browser_stand_in(card.id) {
+        if let Some(session) = self.browser_own_session(card.id) {
             return CaptionSource::Location(Cow::Borrowed(&session.current_url));
         }
         match &card.kind {
@@ -1158,7 +1158,7 @@ impl Cagents {
             // agent's pane is, and any other for the site it shows.
             return self.browser_agent_title(session.id).unwrap_or_else(|| {
                 #[cfg(target_os = "linux")]
-                let session = self.browser_stand_in(card.id).unwrap_or(session);
+                let session = self.browser_own_session(card.id).unwrap_or(session);
                 session.site()
             });
         }
@@ -1476,13 +1476,7 @@ impl Cagents {
             || self.antigravity_recovery_home(card).is_some()
         {
             FailedPaneLead::Nothing
-        } else if browser
-            && (self.browser_unavailable_reason().is_some()
-                || matches!(
-                    self.cards.get(&card),
-                    Some(CardRuntime::Failed(terminal_failure::Failure::BrowserInUse))
-                ))
-        {
+        } else if browser && self.browser_unavailable_reason().is_some() {
             FailedPaneLead::SystemBrowser
         } else if self.terminal_closed_project(card) {
             FailedPaneLead::ReopenProject
@@ -1571,6 +1565,24 @@ impl Cagents {
     pub(super) fn notice_pane_or(&self, card: CardId) -> String {
         self.notice_pane_name(card)
             .unwrap_or_else(|| "this pane".to_owned())
+    }
+
+    /// Why a browser pane shows no page, where that is known.
+    pub(super) fn browser_failure_reason<'a>(
+        &self,
+        failure: &'a terminal_failure::Failure,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        if let Some(reason) = self.browser_unavailable_reason() {
+            return Some(if reason.is_recoverable() {
+                "The integrated browser didn't start in time. Open this page in your system browser, or try the integrated browser again.".into()
+            } else {
+                format!("{reason}. Open this page in your system browser instead.").into()
+            });
+        }
+        match failure {
+            terminal_failure::Failure::Browser(reason) => Some(reason.as_str().into()),
+            _ => None,
+        }
     }
 
     pub(super) fn fail_runtime_with(

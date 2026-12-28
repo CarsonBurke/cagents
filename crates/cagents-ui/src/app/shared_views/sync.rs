@@ -182,6 +182,14 @@ impl Cagents {
                 && before.scope == pane.scope
                 && matches!((&before.kind, &pane.kind),
                     (CardKind::Terminal(a), CardKind::Terminal(b)) if a.same_terminal(b)));
+        // Each window keeps its own page of a tab they share, so one that went
+        // somewhere as another did has lost nothing. The tab is named for the
+        // site it is on, so its name goes with the version the registry kept.
+        let page_report = matches!(change, Change::Update { before, pane }
+            if before.pending_terminal_start == pane.pending_terminal_start
+                && before.scope == pane.scope
+                && matches!((&before.kind, &pane.kind),
+                    (CardKind::Browser(a), CardKind::Browser(b)) if a.id == b.id && a != b));
         // Another window can publish the same session update first, as when two
         // windows attached to one conversation both learn its provider session.
         // Only a session update qualifies: a refused name or width edit can be lost.
@@ -236,7 +244,10 @@ impl Cagents {
                         if after.id == pane.id && field(before, after))
                     })
                 };
-                if before.title != pane.title && !superseded(|a, b| a.title != b.title) {
+                if !page_report
+                    && before.title != pane.title
+                    && !superseded(|a, b| a.title != b.title)
+                {
                     presentation.title = pane.title.clone();
                 }
                 if before.user_title != pane.user_title
@@ -265,7 +276,7 @@ impl Cagents {
         // Nothing was lost once any name or width it changed is on its way again
         // or already there, so there is nothing to tell anyone about. A field it
         // did not change may have moved on since, as a suggested title does.
-        let nothing_lost = (session_already_applied || terminal_report)
+        let nothing_lost = (session_already_applied || terminal_report || page_report)
             && (retry.is_some()
                 || matches!(change, Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. }
                     if self
@@ -274,7 +285,9 @@ impl Cagents {
                         .iter()
                         .flat_map(|view| &view.panes)
                         .filter(|current| current.id == pane.id)
-                        .all(|current| (before.title == pane.title || current.title == pane.title)
+                        .all(|current| (page_report
+                            || before.title == pane.title
+                            || current.title == pane.title)
                             && (before.user_title == pane.user_title
                                 || current.user_title == pane.user_title)
                             && (before.width_fraction == pane.width_fraction

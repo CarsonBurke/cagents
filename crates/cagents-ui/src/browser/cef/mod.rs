@@ -63,6 +63,14 @@ use super::{
 /// What a pane reports when the host process ends under it.
 const HOST_GONE: &str = "The browser host stopped unexpectedly";
 
+/// What a pane says about a browser that never served it.
+fn could_not_start(why: &str) -> String {
+    format!("The browser couldn't start: {}.", why.trim_end_matches('.'))
+}
+
+/// Why no sign-ins are imported while another version's window has the browser.
+const IMPORT_WAITS: &str = "Another version of cagents is using the browser, so nothing was imported. Close its windows, then retry.";
+
 /// How long a cancelled import waits for the host to say what it set.
 const CANCEL_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -209,7 +217,7 @@ pub(crate) fn register(
     Ok(())
 }
 
-/// Closes every pane, stops the host and joins the client thread, at the
+/// Closes every pane, lets go of the host and joins the client thread, at the
 /// end of the process.
 pub(crate) fn shutdown() {
     let live = {
@@ -274,12 +282,14 @@ struct LoadingIndicator {
     painted: bool,
     has_pane: bool,
     visible: bool,
+    /// For a host, which may be long.
+    waiting: bool,
     reported: bool,
 }
 
 impl LoadingIndicator {
     fn active(&self) -> bool {
-        self.browser_loading || (self.has_pane && self.visible && !self.painted)
+        !self.waiting && (self.browser_loading || (self.has_pane && self.visible && !self.painted))
     }
 
     fn sync(&mut self) -> Option<&'static str> {
@@ -319,6 +329,11 @@ impl LoadingIndicator {
         self.sync()
     }
 
+    fn set_waiting(&mut self, waiting: bool) -> Option<&'static str> {
+        self.waiting = waiting;
+        self.sync()
+    }
+
     fn set_painted(&mut self) -> Option<&'static str> {
         self.painted = true;
         self.sync()
@@ -348,6 +363,8 @@ struct Card {
     browser: Option<BrowserId>,
     /// An agent's DevTools connection has a session on it.
     connected: bool,
+    /// Its page opens once another version's window lets go of the browser.
+    waiting: bool,
     /// The agent controls it. It stays open and shown to the browser while
     /// off screen, so the agent's page runs on, and opens no input method,
     /// dialog or prompt.
@@ -405,6 +422,11 @@ impl Card {
         });
     }
 
+    /// No browser ever served it, `reason` being why.
+    fn unreached(&mut self, reason: String) {
+        self.ended(BrowserEvent::Unreached { reason });
+    }
+
     /// Its browser is gone, for the reason `event` gives.
     fn ended(&mut self, event: BrowserEvent) {
         let _ = self.loading.closed();
@@ -418,6 +440,16 @@ impl Card {
         if std::mem::replace(&mut self.connected, connected) != connected {
             self.events
                 .semantic(BrowserEvent::AgentConnected(connected));
+        }
+    }
+
+    /// Says whether another version's window has the browser, when that changed.
+    /// A page that waits for it isn't loading.
+    fn set_waiting(&mut self, waiting: bool) {
+        if std::mem::replace(&mut self.waiting, waiting) != waiting {
+            self.events.semantic(BrowserEvent::Waiting(waiting));
+            let change = self.loading.set_waiting(waiting);
+            self.emit_loading(change);
         }
     }
 
@@ -624,6 +656,7 @@ impl Client {
             client.serve_cards();
             client.serve_downloads();
             client.read_host();
+            client.give_up_on_host(Instant::now());
             client.watch_import();
             client.pass_on_offer();
             client.pass_on_unsandboxed();
@@ -638,9 +671,8 @@ impl Client {
             client.wait();
         }
         client.downloads_bridge.set_waker(None);
-        client.flush();
         if let Some(host) = client.host.take() {
-            host.stop();
+            host.leave();
         }
     }
 
@@ -695,6 +727,7 @@ impl Client {
             profile,
             browser,
             connected: false,
+            waiting: false,
             driven,
             hibernation_deferred: false,
             field_focused: false,
@@ -799,7 +832,7 @@ impl Client {
     /// the presenter if this is the first.
     fn open(&mut self, index: usize) {
         if let Err(error) = self.try_open(index) {
-            self.cards[index].fault(format!("Browser initialization failed: {error}"));
+            self.cards[index].unreached(could_not_start(&error));
         }
     }
 
@@ -856,6 +889,7 @@ impl Client {
 
     /// Card `index` has the browser `pane` in the host, shown on `surface`.
     fn opened(&mut self, index: usize, pane: PaneId, surface: surface::PaneSurface) {
+        let waiting = self.waits();
         let card = &mut self.cards[index];
         card.pane = Some(pane);
         card.closed_by_page = false;
@@ -867,11 +901,12 @@ impl Client {
         let _ = card.lifecycle.resources_created(card.visible);
         card.ready();
         card.lifecycle_changed();
+        card.set_waiting(waiting);
         let change = card.loading.opened(card.visible);
         card.emit_loading(change);
     }
 
-    /// Starts the host and the presenter, in card `index`'s window, unless
+    /// Reaches the host and starts the presenter, in card `index`'s window, unless
     /// they run, and returns that window's connection.
     fn start_host(&mut self, index: usize) -> Result<SharedWayland, String> {
         let shared = self.cards[index]
@@ -888,7 +923,7 @@ impl Client {
             // A window that shows another device's daemon can't hand it a
             // socket.
             let relays = !crate::device::is_remote();
-            self.host = Some(host::Host::spawn(presenter.display(), relays)?);
+            self.host = Some(host::Host::reach(presenter.display(), relays)?);
         }
         Ok(shared)
     }
@@ -916,6 +951,7 @@ impl Client {
             card.parted = None;
             if pane.is_some() {
                 card.set_connected(false);
+                card.set_waiting(false);
                 card.pdf_fetch_lost(downloads);
                 // A closed browser has no text field for an input method, and
                 // its pointer shape goes with it.
@@ -1300,6 +1336,18 @@ impl Client {
                     fresh,
                     past_cache,
                 })
+            }
+            Command::Follow {
+                url,
+                history,
+                current,
+            } => {
+                let card = &mut self.cards[index];
+                if card.pane.is_none() {
+                    card.history
+                        .follow(&mut card.restore, url, history, current);
+                    card.events.semantic(BrowserEvent::Followed);
+                }
             }
             Command::Stop => self.send(index, |pane| Request::Stop { pane }),
             Command::Find {
@@ -1807,6 +1855,10 @@ impl Client {
             )));
             return;
         }
+        if self.waits() {
+            let _ = result.send(Err(IMPORT_WAITS.to_owned()));
+            return;
+        }
         let Some(host) = &mut self.host else {
             let _ = result.send(Err(
                 "The in-app browser couldn't start, so nothing was imported.".into(),
@@ -1921,14 +1973,27 @@ impl Client {
                     if error.kind() != std::io::ErrorKind::UnexpectedEof {
                         tracing::warn!(%error, "the browser host's socket failed");
                     }
-                    let reason = self
-                        .host
-                        .as_mut()
-                        .map_or_else(|| HOST_GONE.to_owned(), host::Host::ended);
-                    self.host_gone(reason);
+                    if host.starts_over() {
+                        self.start_over();
+                    } else {
+                        let reason = host.ended();
+                        self.host_gone(reason);
+                    }
                     return;
                 }
             }
+        }
+    }
+
+    /// A host another window started that never answers this one is hung.
+    fn give_up_on_host(&mut self, now: Instant) {
+        if self
+            .host
+            .as_ref()
+            .and_then(|host| host.answers_within(now))
+            .is_some_and(|left| left.is_zero())
+        {
+            self.host_gone(could_not_start(host::UNANSWERED));
         }
     }
 
@@ -1941,30 +2006,60 @@ impl Client {
         }
     }
 
-    /// Every open pane fails; the next one to open starts a new host.
-    fn host_gone(&mut self, reason: String) {
-        self.host_ended(&BrowserEvent::Crashed {
-            reason,
-            backtrace: None,
-        });
+    /// The host ended before it served this window, or another does: finds that
+    /// one, or starts one. The panes, which never showed anything, open there.
+    fn start_over(&mut self) {
+        let Some(host) = self.host.take() else {
+            return;
+        };
+        match host.start_over() {
+            Ok(host) => {
+                self.host = Some(host);
+                self.set_waiting(false);
+            }
+            Err(error) => self.host_gone(could_not_start(&error)),
+        }
     }
 
-    /// As [`Self::host_gone`], each pane saying `event`.
-    fn host_ended(&mut self, event: &BrowserEvent) {
-        if let Some(mut host) = self.host.take() {
-            host.kill();
+    /// Another version's window has the browser, which shares it with this one
+    /// no more than Chromium lets two have the profile. The panes say so, and
+    /// open once that window lets go.
+    fn wait_for_other(&mut self) {
+        if let Some(host) = &mut self.host {
+            host.wait_for_other();
         }
+        self.set_waiting(true);
+        if let Some(import) = self.import.take() {
+            let _ = import.result.send(Err(IMPORT_WAITS.to_owned()));
+        }
+    }
+
+    fn set_waiting(&mut self, waiting: bool) {
+        for card in &mut self.cards {
+            if card.pane.is_some() {
+                card.set_waiting(waiting);
+            }
+        }
+    }
+
+    /// Whether another version's window has the browser.
+    fn waits(&self) -> bool {
+        self.host.as_ref().is_some_and(host::Host::waits)
+    }
+
+    /// Every open pane fails; the next one to open reaches for a host again.
+    fn host_gone(&mut self, reason: String) {
+        // One this window started ends its processes itself: see `host::watch`.
+        let served = self.host.take().is_some_and(|host| host.ready);
         // The next host chooses its frames afresh.
         self.software = false;
         self.checking_frames = false;
         set_frame_mode(None);
         if let Some(import) = self.import.take() {
-            let _ = import.result.send(Err(if matches!(event, BrowserEvent::InUse) {
-                "Another cagents window is showing web pages, so sign-ins can't be imported from this one. Import them there, or close that window and retry."
-            } else {
+            let _ = import.result.send(Err(
                 "The in-app browser stopped during the import. Some cookies may not have been saved; retry it."
-            }
-            .into()));
+                    .into(),
+            ));
         }
         self.windows.clear();
         self.all_downloads_lost(DOWNLOAD_HOST_GONE);
@@ -1974,7 +2069,11 @@ impl Client {
                 card.surface = None;
                 card.set_connected(false);
                 card.pdf_fetch_lost(DOWNLOAD_HOST_GONE);
-                card.ended(event.clone());
+                if served {
+                    card.fault(reason.clone());
+                } else {
+                    card.unreached(reason.clone());
+                }
             }
         }
     }
@@ -2007,15 +2106,19 @@ impl Client {
                 sandbox,
                 frames,
             } => {
+                if *protocol != wire::PROTOCOL_VERSION {
+                    if self.host.as_ref().is_some_and(host::Host::is_ours) {
+                        self.host_gone(
+                            "The browser host is from a different version of cagents. Restart cagents to use it."
+                                .to_owned(),
+                        );
+                    } else {
+                        self.wait_for_other();
+                    }
+                    return;
+                }
                 if let Some(host) = &mut self.host {
                     host.ready = true;
-                }
-                if *protocol != wire::PROTOCOL_VERSION {
-                    self.host_gone(
-                        "The browser host is from a different version of cagents. Restart cagents to use it."
-                            .to_owned(),
-                    );
-                    return;
                 }
                 tracing::info!(engine, ?sandbox, "the browser host is ready");
                 if let Some(mode) = frames {
@@ -2133,7 +2236,11 @@ impl Client {
                 return;
             }
             Event::ProfileInUse => {
-                self.host_ended(&BrowserEvent::InUse);
+                self.wait_for_other();
+                return;
+            }
+            Event::Shared => {
+                self.start_over();
                 return;
             }
             Event::Failed {
@@ -2141,7 +2248,7 @@ impl Client {
                 message,
             } if self.host.as_ref().is_some_and(|host| !host.ready) => {
                 // Its last word before exiting.
-                self.host_gone(format!("The browser couldn't start: {message}"));
+                self.host_gone(could_not_start(message));
                 return;
             }
             Event::Failed {
@@ -2507,6 +2614,7 @@ impl Client {
             | Event::CookiesImported { .. }
             | Event::OfferImport { .. }
             | Event::ProfileInUse
+            | Event::Shared
             | Event::CookiesWithoutKeyring => {}
         }
         for (pool, buffer) in released {
@@ -2710,10 +2818,16 @@ impl Client {
             && let Err(error) = host.flush()
         {
             tracing::warn!(%error, "could not send to the browser host");
-            // One that couldn't start says why before it exits.
+            // One that couldn't start says why before it exits, and one that
+            // ended is started over from.
             self.read_host();
-            if self.host.is_some() {
-                self.host_gone(HOST_GONE.to_owned());
+            // One that ended again already is read again, up to its last attempt.
+            if let Some(host) = &mut self.host
+                && host.flush().is_err()
+                && !host.starts_over()
+            {
+                let reason = host.ended();
+                self.host_gone(reason);
             }
         }
     }
@@ -2770,6 +2884,7 @@ impl Client {
             .and_then(|import| import.wake_within(now))
             .into_iter()
             .chain(parted)
+            .chain(self.host.as_ref().and_then(|host| host.answers_within(now)))
             .min()
             .map_or(-1, |wait| {
                 // Rounded up, so it never wakes just short of the deadline.
@@ -3231,6 +3346,7 @@ mod tests {
             profile: None,
             browser: None,
             connected: false,
+            waiting: false,
             driven: false,
             hibernation_deferred: false,
             field_focused: false,
@@ -3855,46 +3971,110 @@ mod tests {
         peer.shutdown().unwrap();
         drop(peer);
 
-        client
-            .host
-            .as_mut()
-            .unwrap()
-            .send(Request::Ping { serial: 2 });
-        client.flush();
+        client.read_host();
         assert!(client.host.is_none());
         let reason =
             std::iter::from_fn(|| client.cards[0].events.try_recv().ok()).find_map(|event| {
                 match event {
-                    BrowserEvent::Crashed { reason, .. } => Some(reason),
+                    BrowserEvent::Unreached { reason } => Some(reason),
                     _ => None,
                 }
             });
         assert_eq!(
             reason.as_deref(),
-            Some("The browser couldn't start: the profile is in use")
+            Some("The browser couldn't start: the profile is in use.")
         );
     }
 
+    /// A window of another version has the browser, however this one learns it:
+    /// from the host it started, or from that window's own.
     #[test]
-    fn a_pane_says_that_another_window_has_the_browser() {
+    fn a_page_waits_while_another_versions_window_has_the_browser() {
+        let ready = Event::Ready {
+            protocol: wire::PROTOCOL_VERSION + 1,
+            engine: String::new(),
+            sandbox: wire::Sandbox::On,
+            frames: None,
+        };
+        for (event, connected) in [(Event::ProfileInUse, false), (ready, true)] {
+            let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
+            let (mut host, _peer) = host::Host::fixture();
+            host.ready = false;
+            if connected {
+                host.connected();
+            }
+            client.host = Some(host);
+            client.host_event(event, Vec::new());
+            let host = client.host.as_ref().expect("it waits for its end");
+            assert!(host.starts_over());
+            assert!(client.cards[0].waiting && !client.cards[0].closed);
+            let said: Vec<_> =
+                std::iter::from_fn(|| client.cards[0].events.try_recv().ok()).collect();
+            assert!(
+                said.iter()
+                    .any(|event| matches!(event, BrowserEvent::Waiting(true))),
+                "{said:?}"
+            );
+            assert!(
+                !said.iter().any(|event| matches!(
+                    event,
+                    BrowserEvent::Crashed { .. } | BrowserEvent::Unreached { .. }
+                )),
+                "{said:?}"
+            );
+        }
+    }
+
+    /// One that never answers served nothing, so nothing stopped: the pane says
+    /// what is in the way.
+    #[test]
+    fn a_page_says_why_the_shared_browser_never_answered() {
         let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
         let (mut host, _peer) = host::Host::fixture();
         host.ready = false;
+        host.connected();
         client.host = Some(host);
-        client.host_event(Event::ProfileInUse, Vec::new());
+        client.give_up_on_host(Instant::now());
+        assert!(client.host.is_some(), "it may still answer");
+        client.give_up_on_host(Instant::now() + Duration::from_secs(60));
         assert!(client.host.is_none());
         let said: Vec<_> = std::iter::from_fn(|| client.cards[0].events.try_recv().ok()).collect();
         assert!(
-            said.iter()
-                .any(|event| matches!(event, BrowserEvent::InUse)),
+            said.iter().any(|event| matches!(
+                event,
+                BrowserEvent::Unreached { reason } if reason.contains(host::UNANSWERED)
+            )),
             "{said:?}"
         );
-        assert!(
-            !said
-                .iter()
-                .any(|event| matches!(event, BrowserEvent::Crashed { .. })),
-            "{said:?}"
-        );
+    }
+
+    /// Another window went on with the tab. A pane that hibernated opens where
+    /// it went, and one whose page is open keeps it.
+    #[test]
+    fn a_pane_without_a_page_follows_its_tab() {
+        let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
+        let before = client.cards[0].restore.url.clone();
+        let next: Url = "https://next.test/".parse().unwrap();
+        let follow = || Command::Follow {
+            url: next.clone(),
+            history: vec![before.clone(), next.clone()],
+            current: 1,
+        };
+        let followed = |client: &Client| {
+            std::iter::from_fn(|| client.cards[0].events.try_recv().ok())
+                .any(|event| matches!(event, BrowserEvent::Followed))
+        };
+        client.command(0, follow());
+        assert_eq!(client.cards[0].restore.url, before);
+        assert!(!followed(&client));
+
+        client.close_browser(0, false, "hibernated");
+        client.command(0, follow());
+        let restore = &client.cards[0].restore;
+        assert_eq!(restore.url, next);
+        assert_eq!(restore.history, [before.clone(), next.clone()]);
+        assert_eq!(restore.history_index, 1);
+        assert!(followed(&client));
     }
 
     /// A page and the window it opened, both off screen, and what the host is

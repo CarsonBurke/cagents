@@ -271,6 +271,7 @@ mod tests {
                 address_error: false,
                 unverified: false,
                 cut_off: false,
+                waiting: false,
                 cursor: None,
                 load_state: None,
                 title: None,
@@ -282,6 +283,7 @@ mod tests {
                 driven: false,
                 agent_connected: false,
                 opener: None,
+                kept: None,
             })),
         );
         (app, card)

@@ -127,6 +127,8 @@ pub(super) struct BrowserRuntime {
     /// Its page can't load more until it is reloaded, and the person hasn't
     /// put that off.
     pub(super) cut_off: bool,
+    /// Its page opens once another version of cagents lets go of the browser.
+    pub(super) waiting: bool,
     /// The pointer's shape over the page, from engines that report it.
     pub(super) cursor: Option<cosmic::iced::mouse::Interaction>,
     pub(super) load_state: Option<String>,
@@ -150,6 +152,23 @@ pub(super) struct BrowserRuntime {
     pub(super) agent_connected: bool,
     /// The pane whose page opened this one's as a window.
     pub(super) opener: Option<CardId>,
+    /// Where the page is, once another window went somewhere else with the
+    /// tab and the saved session followed that window. It is `None` while the
+    /// saved session is where the page is.
+    pub(super) kept: Option<Box<crate::model::BrowserSession>>,
+}
+
+#[cfg(target_os = "linux")]
+impl BrowserRuntime {
+    /// Tells the engine that another window went to `session` with the tab.
+    pub(super) fn follow_page(&self, session: &crate::model::BrowserSession) {
+        // An engine that is gone says so itself.
+        let _ = self.handle.follow_page(
+            session.current_url.clone(),
+            session.history.clone(),
+            session.history_index,
+        );
+    }
 }
 
 /// A control of a browser pane's toolbar or find bar.

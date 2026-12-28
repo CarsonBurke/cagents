@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeSet, HashSet},
     marker::PhantomData,
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use cosmic::iced::{
@@ -23,11 +23,15 @@ use cosmic::{Element, Renderer, Theme};
 use super::{
     BrowserError, BrowserHandle, BrowserInput, ButtonState, ImeInput, InputMethodState,
     PhysicalViewport, SurfacePlacement, TouchState, WheelUnit,
+    handle::CommandMailbox,
     input::{iced_key, iced_mouse_button, local_device_point, wheel_pixels},
 };
 
 #[derive(Default)]
 struct WidgetState {
+    /// The page the rest is about. A pane that opens its page again gives the
+    /// widget another, which has heard none of it.
+    page: Weak<CommandMailbox>,
     focused: bool,
     focus_requested: bool,
     cursor_inside: bool,
@@ -270,6 +274,21 @@ impl<'a, Message> BrowserWidget<'a, Message> {
         self.obscured || self.inert
     }
 
+    /// Starts `state` over if it is about another page.
+    fn synchronize_page(&self, state: &mut WidgetState) {
+        if !std::ptr::eq(state.page.as_ptr(), Arc::as_ptr(&self.handle.mailbox)) {
+            *state = self.started();
+        }
+    }
+
+    /// The state of a page that has heard nothing from its widget yet.
+    fn started(&self) -> WidgetState {
+        WidgetState {
+            page: Arc::downgrade(&self.handle.mailbox),
+            ..WidgetState::default()
+        }
+    }
+
     fn synchronize_presentation(&self, state: &mut WidgetState) -> Result<(), BrowserError> {
         let presented = state.geometry_presented && !self.obscured;
         if state.last_presented != Some(presented) {
@@ -469,13 +488,14 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(WidgetState::default())
+        tree::State::new(self.started())
     }
 
     fn diff(&mut self, tree: &mut Tree) {
         // Overlay widgets may stop forwarding events to their covered content.
         // Reconcile at tree construction, before that overlay is first drawn.
         let state = tree.state.downcast_mut::<WidgetState>();
+        self.synchronize_page(state);
         let _ = self.synchronize_presentation(state);
         let _ = self.synchronize_focus(state);
     }
@@ -493,6 +513,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
     ) {
         let bounds = layout.bounds();
         let state = tree.state.downcast_mut::<WidgetState>();
+        self.synchronize_page(state);
         let native = native_placement(
             bounds,
             *viewport,
@@ -1086,6 +1107,49 @@ mod tests {
                 .pointer_capture
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_page_opened_again_in_its_pane_hears_where_it_is() {
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Renderer::new(
+                cosmic::iced::Font::default(),
+                cosmic::iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let node = layout::Node::new(Size::new(400.0, 300.0)).move_to(Point::new(300.0, 100.0));
+        let clip = Rectangle::new(Point::ORIGIN, Size::new(1000.0, 800.0));
+        let first = BrowserHandle::fixture();
+        let mut tree =
+            Tree::new(&BrowserWidget::<()>::new(&first) as &dyn Widget<(), Theme, Renderer>);
+        let again = BrowserHandle::fixture();
+        for handle in [&first, &again] {
+            let mut widget = BrowserWidget::<()>::new(handle)
+                .scale_factor(2.0)
+                .model_focused(true);
+            widget.diff(&mut tree);
+            let mut messages = Vec::new();
+            widget.update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::CursorLeft),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &clip,
+            );
+            let commands = handle.mailbox.drain_coalesced();
+            let placement = commands.placement.expect("it hears where it is");
+            assert_eq!((placement.logical_x, placement.logical_y), (300, 100));
+            assert_eq!(commands.scale_factor, Some(2.0));
+            assert_eq!(commands.presented, Some(true));
+            assert_eq!(commands.focused, Some(true));
+        }
     }
 
     #[test]

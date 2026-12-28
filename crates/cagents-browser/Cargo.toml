@@ -17,7 +17,6 @@ default = []
 engine = [
     "dep:ash",
     "dep:base64",
-    "dep:cagents-os",
     "dep:cef",
     "dep:cef-dll-sys",
     "dep:directories",
@@ -89,17 +88,19 @@ name = "devtools_relay"
 required-features = ["engine"]
 
 [[test]]
-name = "second_host"
+name = "shared_host"
 required-features = ["engine"]
+
 [build-dependencies]
 cagents-build-meta = { path = "../cagents-build-meta" }
 
 [dependencies]
 cagents-build-meta = { path = "../cagents-build-meta" }
 cagents-ids = { path = "../cagents-ids" }
-# The frames the DevTools relay speaks to the daemon.
-cagents-os = { path = "../cagents-os", optional = true }
-rustix = { workspace = true, features = ["fs", "net", "process"] }
+# Who is at the other end of a socket, and the frames the DevTools relay speaks
+# to the daemon.
+cagents-os = { path = "../cagents-os", features = ["peer-scope"] }
+rustix = { workspace = true, features = ["event", "fs", "net", "process", "system"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 # Zeroes every buffer that held an imported cookie's value.

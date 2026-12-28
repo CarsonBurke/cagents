@@ -43,6 +43,12 @@ pub(crate) enum Command {
     FreshNavigate(Url),
     Back,
     Forward,
+    /// See [`BrowserHandle::follow_page`].
+    Follow {
+        url: Url,
+        history: Vec<Url>,
+        current: usize,
+    },
     Reload,
     /// See [`BrowserHandle::reload_past_cache`].
     ReloadPastCache,
@@ -424,6 +430,8 @@ enum EventKind {
     PrimarySelection,
     Ready,
     Crashed,
+    Waiting,
+    Followed,
     Closed,
     Lifecycle,
     Refused,
@@ -458,7 +466,9 @@ fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
             DelegateRequest::ClipboardClear | DelegateRequest::ClipboardWrite { .. },
         ) => Some(EventKind::ClipboardMutation),
         BrowserEvent::Ready { .. } => Some(EventKind::Ready),
-        BrowserEvent::Crashed { .. } | BrowserEvent::InUse => Some(EventKind::Crashed),
+        BrowserEvent::Crashed { .. } | BrowserEvent::Unreached { .. } => Some(EventKind::Crashed),
+        BrowserEvent::Waiting(_) => Some(EventKind::Waiting),
+        BrowserEvent::Followed => Some(EventKind::Followed),
         BrowserEvent::ClosedByContent => Some(EventKind::Closed),
         BrowserEvent::LifecycleChanged(_) => Some(EventKind::Lifecycle),
         _ => None,
@@ -481,7 +491,9 @@ fn is_critical(event: &BrowserEvent) -> bool {
             | BrowserEvent::Unsandboxed(_)
             | BrowserEvent::CookiesWithoutKeyring
             | BrowserEvent::Crashed { .. }
-            | BrowserEvent::InUse
+            | BrowserEvent::Unreached { .. }
+            | BrowserEvent::Waiting(_)
+            | BrowserEvent::Followed
             | BrowserEvent::ClosedByContent
             // The page waits until it is answered.
             | BrowserEvent::Dialog(_)
@@ -794,6 +806,22 @@ impl BrowserHandle {
     /// [`BrowserHandle::reload_fresh`] does.
     pub fn navigate_fresh(&self, url: Url) -> Result<(), BrowserError> {
         self.mailbox.send(Command::FreshNavigate(url))
+    }
+
+    /// Another window went to `url` with the tab, entry `current` of
+    /// `history`. A pane with no page open opens there, and answers with
+    /// [`BrowserEvent::Followed`]; one that has a page keeps it.
+    pub fn follow_page(
+        &self,
+        url: Url,
+        history: Vec<Url>,
+        current: usize,
+    ) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::Follow {
+            url,
+            history,
+            current,
+        })
     }
 
     pub fn stop(&self) -> Result<(), BrowserError> {

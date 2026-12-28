@@ -1,4 +1,4 @@
-//! One end of the UI–host socket pair: JSON datagrams with descriptors.
+//! One end of a window's socket to the host: JSON datagrams with descriptors.
 
 use std::{
     io::{self, IoSlice, IoSliceMut},

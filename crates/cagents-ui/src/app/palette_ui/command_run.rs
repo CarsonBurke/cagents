@@ -958,6 +958,10 @@ impl Cagents {
                 ))
             }
             CardKind::Browser(session) => {
+                #[cfg(target_os = "linux")]
+                let session = self
+                    .browser_own_session(self.workspace.focused()?)
+                    .unwrap_or(session);
                 let subject = Subject::parse(kind, session.current_url.as_str()).ok()?;
                 let here = self.workspace_context();
                 // One of an open project's own pull requests runs in it, and

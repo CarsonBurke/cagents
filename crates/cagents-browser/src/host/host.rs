@@ -47,8 +47,17 @@ pub fn set_sandbox(sandbox: wire::Sandbox) {
     let _ = SANDBOX.set(sandbox);
 }
 
+/// As [`set_sandbox`] recorded it. Only the first window is asked to tell the
+/// person.
 fn sandbox() -> wire::Sandbox {
-    SANDBOX.get().copied().unwrap_or_default()
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    match SANDBOX.get().copied().unwrap_or_default() {
+        wire::Sandbox::Off { why, notify: true } => wire::Sandbox::Off {
+            why,
+            notify: !TOLD.swap(true, Ordering::Relaxed),
+        },
+        sandbox => sandbox,
+    }
 }
 
 pub fn engine_version() -> String {
@@ -161,6 +170,8 @@ struct Pane {
     driven: bool,
     /// The agent's pane it is to the daemon: see [`Request::Open`].
     id: Option<BrowserId>,
+    /// Its DevTools target, once known.
+    target: Option<String>,
     /// An agent's DevTools connection has a session on it. While one has and
     /// the pane is driven, a page's `alert`, `confirm`, `prompt` or
     /// `beforeunload` waits, with nothing shown, for the agent to answer it
@@ -327,6 +338,7 @@ impl Pane {
             profile: None,
             driven: false,
             id: None,
+            target: None,
             connected: false,
             dialog: None,
             stands_at: None,
@@ -607,7 +619,9 @@ struct Host {
     contexts: HashMap<Profile, RequestContext>,
     /// The profiles the UI released, which go once their grace ends.
     releases: Releases,
-    /// The pane whose DevTools target the daemon knows each agent's pane by.
+    /// The pane whose DevTools target the daemon knows each agent's pane by. Two
+    /// windows may each have a page for one: the agent keeps the first, until
+    /// that goes.
     targets: HashMap<BrowserId, PaneId>,
     /// The agents' panes an agent is connected to, as the daemon last said.
     connected: HashSet<BrowserId>,
@@ -616,6 +630,12 @@ struct Host {
     /// The last window closed its end: close every browser, then quit the
     /// loop.
     quitting: bool,
+    /// How frames are drawn was decided, or is being checked, for the first
+    /// window's compositor.
+    frames_chosen: bool,
+    /// The windows on another compositor than that: theirs are drawn in
+    /// software.
+    frames_apart: HashSet<ClientId>,
     /// Checking, before any pane opens, whether GPU frames work here.
     check: Option<FrameCheck>,
     /// The browser that checks GPU frames, until it has closed.
@@ -635,6 +655,8 @@ struct FrameCheck {
     loaded: bool,
     /// The copy of Chromium's frame a window was asked to import.
     target: Option<vk::Target>,
+    /// Its size.
+    size: wire::Size,
     /// The window asked.
     asked: Option<ClientId>,
 }
@@ -735,21 +757,38 @@ fn left(client: ClientId) {
     };
     crate::devtools::left(client);
     crate::import::left(client);
-    if links::none_left() {
-        quit();
+    if end_if_idle() {
         return;
     }
-    with_host(|host| {
-        if let Some(check) = &mut host.check {
-            check.held.retain(|(from, _)| *from != client);
-        }
+    let asked = with_host(|host| {
+        host.frames_apart.remove(&client);
+        let Some(check) = &mut host.check else {
+            return false;
+        };
+        check.held.retain(|(from, _)| *from != client);
+        check.asked.take_if(|asked| *asked == client).is_some()
     });
+    if asked {
+        ask_to_check();
+    }
     for pane in panes {
         close(pane);
     }
     for profile in &profiles {
         release_profile(profile);
     }
+}
+
+/// Ends the host if no window has the browser or is about to, taking no more.
+/// Whether it did.
+fn end_if_idle() -> bool {
+    if !links::close_if_idle() {
+        return false;
+    }
+    // A window may be waiting for the profile.
+    crate::end_if(crate::END_TIMEOUT, || true);
+    quit();
+    true
 }
 
 /// Handles one of `client`'s requests, which names panes by the host's
@@ -897,47 +936,42 @@ fn handle(client: ClientId, request: Request) {
             display,
             relays,
         } => {
-            if protocol != wire::PROTOCOL_VERSION {
-                // Every version answers Hello with Ready, so the UI can tell
-                // which protocol this host speaks and say what to do.
-                links::tell(
-                    client,
-                    Event::Ready {
-                        protocol: wire::PROTOCOL_VERSION,
-                        engine: engine_version(),
-                        sandbox: sandbox(),
-                        frames: None,
-                    },
-                    Vec::new(),
-                );
-                quit();
+            let serves = protocol == wire::PROTOCOL_VERSION;
+            if !links::greeted(client, serves) {
                 return;
             }
-            let software = choose_frames(display);
-            if let Some(reason) = &software {
-                eprintln!("cagents-browser: drawing frames in software: {reason}");
-            }
-            let check = software.is_none();
-            let frames = software
-                .clone()
-                .map(|reason| wire::FrameMode::Software { reason });
-            with_host(|host| host.software = software);
+            // Every version answers Hello with Ready, so a window can tell
+            // which protocol this host speaks. One it can't serve waits for it
+            // to end, and is told so by its socket closing.
+            let (frames, check) = if serves {
+                frames_for(client, display)
+            } else {
+                (None, false)
+            };
             links::tell(
                 client,
                 Event::Ready {
                     protocol: wire::PROTOCOL_VERSION,
                     engine: engine_version(),
-                    sandbox: sandbox(),
+                    // As little as can be, for any version to read.
+                    sandbox: if serves { sandbox() } else { wire::Sandbox::On },
                     frames,
                 },
                 Vec::new(),
             );
+            if !serves {
+                end_if_idle();
+                return;
+            }
             crate::import::offer(client);
             if relays {
                 crate::devtools::joined(client);
             }
             if check {
                 check_frames_here();
+            } else {
+                // The window asked before may have left.
+                ask_to_check();
             }
         }
         Request::Open {
@@ -956,6 +990,7 @@ fn handle(client: ClientId, request: Request) {
             if let Some(profile) = &profile {
                 links::hold(client, profile);
             }
+            let software = software || with_host(|host| host.frames_apart.contains(&client));
             open(
                 pane, url, size, scale, hidden, focused, profile, browser, driven, software, scroll,
             );
@@ -2506,31 +2541,50 @@ pub fn target_known(pane: PaneId, target: Option<String>) {
         let browser = state
             .id
             .filter(|_| target.is_some() && !state.closing && !state.retiring);
+        state.target.clone_from(&target);
+        let registration = state.devtools.take();
+        let browser = browser.filter(|browser| !host.targets.contains_key(browser));
         if let Some(browser) = browser {
             host.targets.insert(browser, pane);
         }
-        (state.devtools.take(), browser)
+        (registration, browser)
     });
     // Dropped outside the borrow: unregistering calls into CEF.
     drop(registration);
     if let (Some(browser), Some(target)) = (browser, target) {
         crate::devtools::notice(Notice::Target { browser, target });
+        settle_connected();
     }
 }
 
-/// `pane` is on its way out: if the daemon knows an agent's pane by it, that
-/// has no browser any more.
+/// `pane` is on its way out: if the daemon knows an agent's pane by it, that has
+/// no browser any more, or the one another window has for it.
 fn target_gone(pane: PaneId) {
     let gone = with_host(|host| {
-        let browser = host.panes.get(&pane)?.id?;
-        (host.targets.get(&browser) == Some(&pane)).then(|| {
-            host.targets.remove(&browser);
-            browser
-        })
+        let state = host.panes.get_mut(&pane)?;
+        state.target = None;
+        let browser = state.id?;
+        if host.targets.get(&browser) != Some(&pane) {
+            return None;
+        }
+        host.targets.remove(&browser);
+        let next = host
+            .panes
+            .iter()
+            .filter(|(_, state)| state.id == Some(browser) && !state.closing && !state.retiring)
+            .filter_map(|(pane, state)| Some((*pane, state.target.clone()?)))
+            .min_by_key(|(pane, _)| *pane);
+        if let Some((pane, _)) = &next {
+            host.targets.insert(browser, *pane);
+        }
+        Some((browser, next))
     });
-    if let Some(browser) = gone {
-        crate::devtools::notice(Notice::Gone { browser });
+    let Some((browser, next)) = gone else { return };
+    crate::devtools::notice(Notice::Gone { browser });
+    if let Some((_, target)) = next {
+        crate::devtools::notice(Notice::Target { browser, target });
     }
+    settle_connected();
 }
 
 /// Has the message loop take the panes an agent is connected to.
@@ -2541,13 +2595,21 @@ pub fn post_connected(browsers: Vec<BrowserId>) {
 
 /// Agents are connected to `browsers` and no other pane, as the daemon says.
 pub fn set_connected(browsers: &[BrowserId]) {
+    with_host(|host| host.connected = browsers.iter().copied().collect());
+    settle_connected();
+}
+
+/// Tells the panes whose agent connected, or is no longer connected, since.
+fn settle_connected() {
     let changed: Vec<_> = with_host(|host| {
-        host.connected = browsers.iter().copied().collect();
-        let connected = &host.connected;
+        let (connected, targets) = (&host.connected, &host.targets);
         host.panes
             .iter_mut()
             .filter_map(|(pane, state)| {
-                let now = state.id.is_some_and(|id| connected.contains(&id));
+                // Of a page two windows have, the one its agent has.
+                let now = state.id.is_some_and(|id| {
+                    connected.contains(&id) && targets.get(&id).is_none_or(|its| its == pane)
+                });
                 (std::mem::replace(&mut state.connected, now) != now).then_some((*pane, now))
             })
             .collect()
@@ -3304,7 +3366,8 @@ fn open(
             return None;
         }
         let software = software || host.software.is_some();
-        let connected = id.is_some_and(|id| host.connected.contains(&id));
+        let connected =
+            id.is_some_and(|id| host.connected.contains(&id) && !host.targets.contains_key(&id));
         host.panes.insert(
             pane,
             Pane {
@@ -5351,6 +5414,62 @@ fn give_up(
     }
 }
 
+/// Whether two windows' compositors take the same frames.
+fn same_display(one: &wire::Display, other: &wire::Display) -> bool {
+    let formats = |display: &wire::Display| -> HashSet<(u32, u64)> {
+        display
+            .formats
+            .iter()
+            .map(|format| (format.fourcc, format.modifier))
+            .collect()
+    };
+    one.main_device == other.main_device && formats(one) == formats(other)
+}
+
+/// How `client`'s frames are drawn, if that is known, and whether to check that
+/// first. The first window decides for the host, and a window whose compositor
+/// takes other frames has its own drawn in software.
+fn frames_for(client: ClientId, display: Option<wire::Display>) -> (Option<wire::FrameMode>, bool) {
+    if !with_host(|host| std::mem::replace(&mut host.frames_chosen, true)) {
+        let software = choose_frames(display);
+        if let Some(reason) = &software {
+            eprintln!("cagents-browser: drawing frames in software: {reason}");
+        }
+        let check = software.is_none();
+        with_host(|host| host.software.clone_from(&software));
+        return (
+            software.map(|reason| wire::FrameMode::Software { reason }),
+            check,
+        );
+    }
+    let frames = with_host(|host| {
+        if let Some(reason) = &host.software {
+            return Some(wire::FrameMode::Software {
+                reason: reason.clone(),
+            });
+        }
+        let same = match (&display, &host.display) {
+            (Some(one), Some(other)) => same_display(one, other),
+            _ => false,
+        };
+        if !same {
+            host.frames_apart.insert(client);
+            return Some(wire::FrameMode::Software {
+                reason: "another window's desktop takes other frames".to_owned(),
+            });
+        }
+        // Every window hears how the check ends.
+        host.check.is_none().then(|| wire::FrameMode::Gpu {
+            device: host
+                .blitter
+                .as_ref()
+                .map(|blitter| blitter.name.clone())
+                .unwrap_or_default(),
+        })
+    });
+    (frames, false)
+}
+
 /// Whether every pane's frames are drawn in software, and why: when
 /// [`wire::FRAMES_ENV`] asks, the compositor imports no DMA-BUFs, or the
 /// GPU it composites on can't write any it imports. Otherwise opens the
@@ -5441,13 +5560,14 @@ fn check_frames_here() {
 }
 
 /// Keeps a request for after the check of GPU frames, while it runs, except
-/// the answer it waits for and cookie imports that open no pane.
+/// a greeting, the answer it waits for and cookie imports that open no pane.
 fn hold_while_checking(client: ClientId, request: Request) -> Option<Request> {
     with_host(|host| match &mut host.check {
         Some(check)
             if !matches!(
                 request,
-                Request::FrameChecked { .. }
+                Request::Hello { .. }
+                    | Request::FrameChecked { .. }
                     | Request::ImportCookies { .. }
                     | Request::CancelImport { .. }
                     | Request::ImportOffered
@@ -5508,7 +5628,6 @@ pub fn check_drew(info: &AcceleratedPaintInfo) {
     };
     let checked = with_host(|host| {
         let check = host.check.as_mut().filter(|check| check.target.is_none())?;
-        let client = links::first()?;
         let (Some(display), Some(blitter)) = (host.display.as_ref(), host.blitter.as_mut()) else {
             return Some(Err("the host has no GPU to copy frames on".to_owned()));
         };
@@ -5523,37 +5642,52 @@ pub fn check_drew(info: &AcceleratedPaintInfo) {
             width: coded.width,
             height: coded.height,
         }];
-        let shared = blitter
-            .copy(&source, &mut target, &whole, None)
-            .map_err(|message| format!("can't copy Chromium's frames: {message}"))
-            .and_then(|()| {
-                target
-                    .planes
-                    .iter()
-                    .map(|_| target.fd.try_clone())
-                    .collect::<Result<Vec<OwnedFd>, _>>()
-                    .map_err(|error| format!("can't share a frame buffer: {error}"))
-            });
-        let fds = match shared {
+        if let Err(message) = blitter.copy(&source, &mut target, &whole, None) {
+            blitter.destroy_target(target);
+            return Some(Err(format!("can't copy Chromium's frames: {message}")));
+        }
+        check.target = Some(target);
+        check.size = coded;
+        Some(Ok(()))
+    });
+    match checked {
+        Some(Ok(())) => ask_to_check(),
+        Some(Err(reason)) => end_check(Some(reason)),
+        None => {}
+    }
+}
+
+/// Asks a window whether its compositor imports the copy of Chromium's frame,
+/// once there is one and no other was asked. With no window to ask, the next
+/// that comes is, until [`check_overdue`].
+fn ask_to_check() {
+    let question = with_host(|host| {
+        let check = host.check.as_mut().filter(|check| check.asked.is_none())?;
+        let target = check.target.as_ref()?;
+        let client = links::served()
+            .into_iter()
+            .find(|client| !host.frames_apart.contains(client))?;
+        let fds = target
+            .planes
+            .iter()
+            .map(|_| target.fd.try_clone())
+            .collect::<Result<Vec<OwnedFd>, _>>();
+        let fds = match fds {
             Ok(fds) => fds,
-            Err(message) => {
-                blitter.destroy_target(target);
-                return Some(Err(message));
-            }
+            Err(error) => return Some(Err(format!("can't share a frame buffer: {error}"))),
         };
+        check.asked = Some(client);
         let event = Event::FrameCheck {
-            size: coded,
+            size: check.size,
             fourcc: wire::DRM_FORMAT_ARGB8888,
             memory: wire::Memory::Dmabuf {
                 modifier: target.modifier,
                 planes: target.planes.clone(),
             },
         };
-        check.target = Some(target);
-        check.asked = Some(client);
         Some(Ok((client, event, fds)))
     });
-    match checked {
+    match question {
         Some(Ok((client, event, fds))) => links::tell(client, event, fds),
         Some(Err(reason)) => end_check(Some(reason)),
         None => {}
@@ -5640,7 +5774,13 @@ fn end_check(software: Option<String>) {
             wire::FrameMode::Gpu { device }
         }
     };
-    send(Event::FrameMode { mode }, Vec::new());
+    let apart = with_host(|host| host.frames_apart.clone());
+    for client in links::served() {
+        // Told already that its own are drawn in software.
+        if !apart.contains(&client) {
+            links::tell(client, Event::FrameMode { mode: mode.clone() }, Vec::new());
+        }
+    }
     if let Some(checker) = checker {
         close_browser(checker);
     }
@@ -6457,6 +6597,7 @@ mod tests {
     fn closing_a_pane_refuses_the_download_retries_waiting_for_its_browser() {
         let (ours, theirs) = transport::Channel::pair().unwrap();
         let client = links::join(theirs, |_, _| {}).unwrap();
+        assert!(links::greeted(client, true));
         let (pane, unknown) = (PaneId(1), PaneId(2));
         let size = wire::Size::new(400, 300);
         let opened = links::received(

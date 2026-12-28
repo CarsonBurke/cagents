@@ -231,8 +231,10 @@ under the shared library (`fs_safety`, `process`, `descriptor`, `flock`,
 that name nothing above themselves) is the `cagents-os` package in
 `crates/cagents-os`; the shared library re-exports each module, so
 `crate::fs_safety` still names it everywhere, and every lane builds it with
-the same `host` and `ui` features as the shared library. Editing the shared
-library no longer recompiles that layer. The record and evidence identifiers
+the same `host` and `ui` features as the shared library. Both turn on its
+`peer-scope` feature, which tells the person's processes from those cagents
+hosts for an agent: the daemon, the browser host and its windows ask that of
+whoever connects. Editing the shared library no longer recompiles that layer. The record and evidence identifiers
 (`WorkspaceId`, `OperationId`, `BootId` and the rest that `model` re-exports)
 are the `cagents-ids` package in `crates/cagents-ids`, beside it. The
 installation on disk (its versions, moving to the next one, going back and
@@ -2374,7 +2376,7 @@ An older daemon can recognize its hosted peers by ancestry while the holder
 lives. A replacement daemon can still recognize a retained Cagents holder.
 After the holder exits and the payload reparents, a fresh local socket needs
 independent process evidence. The production peer check in
-`src/daemon/peer_scope.rs` also recognizes Linux session cgroups.
+`crates/cagents-os/src/hosted_peer.rs` also recognizes Linux session cgroups.
 
 Run the native probe for [#4624](https://github.com/CarsonBurke/cagents/issues/4624)
 from an external user session with access to the OS user manager and Python 3.9 or later:

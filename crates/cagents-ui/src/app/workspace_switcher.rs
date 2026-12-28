@@ -1316,11 +1316,15 @@ impl Cagents {
                         ),
                     }
                 }
-                CardKind::Browser(session) => (
-                    session.site().to_owned(),
-                    crate::ui_controls::FadeEdge::End,
-                    None,
-                ),
+                CardKind::Browser(session) => {
+                    #[cfg(target_os = "linux")]
+                    let session = self.browser_own_session(card).unwrap_or(session);
+                    (
+                        session.site().to_owned(),
+                        crate::ui_controls::FadeEdge::End,
+                        None,
+                    )
+                }
                 _ => (
                     self.card_labels(Some(&state.kind)).type_label.to_owned(),
                     crate::ui_controls::FadeEdge::End,

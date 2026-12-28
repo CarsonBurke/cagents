@@ -17,6 +17,7 @@ use std::{
 use cagents_browser::{
     agent,
     protocol::{self as wire, Event, PaneId, Request, Size},
+    rendezvous,
     transport::{self, Channel},
 };
 
@@ -85,7 +86,8 @@ fn respond(
 
 pub struct Host {
     channel: Channel,
-    child: Child,
+    /// The host's process, for the window that started it.
+    child: Option<Child>,
     profile: PathBuf,
     /// Whether the profile goes with this host rather than with another.
     owns_profile: bool,
@@ -96,29 +98,123 @@ pub const PANE: PaneId = PaneId(1);
 
 impl Host {
     pub fn start(name: &str) -> Self {
-        Self::start_window(name, false)
+        Self::start_window(name, false, false)
     }
 
     /// Starts a host with a DevTools pipe, for a window that can hand it a
     /// socket to the daemon.
     pub fn start_relaying(name: &str) -> Self {
-        Self::start_window(name, true)
+        Self::start_window(name, true, true)
     }
 
-    fn start_window(name: &str, relays: bool) -> Self {
+    /// As [`Host::start_relaying`], for a window that shows another device's
+    /// daemon, which it can't hand the host a socket to.
+    pub fn start_unrelaying(name: &str) -> Self {
+        Self::start_window(name, true, false)
+    }
+
+    fn start_window(name: &str, pipe: bool, relays: bool) -> Self {
         let profile = std::env::temp_dir().join(format!(
             "cagents-pane-host-test-{name}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&profile);
-        let host = Self::launch(profile, true, relays);
+        let host = Self::launch(profile, true, pipe, relays);
         host.until(|event| matches!(event, Event::Ready { .. }).then_some(()));
         host
     }
 
-    /// Starts another host with this one's profile, as another window does.
+    /// Starts another host with this one's profile, as another window does that
+    /// found none listening.
     pub fn start_beside(&self) -> Self {
-        Self::launch(self.profile.clone(), false, false)
+        Self::launch(self.profile.clone(), false, false, false)
+    }
+
+    /// Connects to the running host as another window does, one that speaks
+    /// `protocol`. None if no host listens.
+    pub fn connect_as(&self, protocol: u32) -> Option<Self> {
+        let channel = rendezvous::connect(&self.profile).unwrap()?;
+        // One that just ended can't be looked at.
+        assert!(rendezvous::admits(&channel).ok()?);
+        let window = Self {
+            channel,
+            child: None,
+            profile: self.profile.clone(),
+            owns_profile: false,
+        };
+        // It may be ending, and have closed the socket already.
+        let _ = window.channel.send(
+            &Request::Hello {
+                protocol,
+                display: None,
+                // Only a host started with a DevTools pipe asks.
+                relays: true,
+            },
+            &[],
+        );
+        Some(window)
+    }
+
+    /// Another window with this one's profile, once it is served: it connects,
+    /// or starts a host if none listens, and starts over as cagents does.
+    pub fn beside(&self) -> Self {
+        for _ in 0..5 {
+            let window = self
+                .connect_as(wire::PROTOCOL_VERSION)
+                .unwrap_or_else(|| self.start_beside());
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < deadline {
+                match window.channel.try_recv::<Event>() {
+                    Ok(Some(received)) => match received.message {
+                        Event::Ready { protocol, .. } => {
+                            assert_eq!(protocol, wire::PROTOCOL_VERSION);
+                            return window;
+                        }
+                        Event::Shared => break,
+                        other => panic!("the pane host said {other:?} before it was ready"),
+                    },
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+        panic!("no pane host served the window");
+    }
+
+    /// Closes the window's end, as one that closes or crashes does, leaving the
+    /// host be.
+    pub fn leave(&self) {
+        let _ = self.channel.shutdown();
+    }
+
+    /// Whether the host closes its end within `time`, whatever it says before.
+    pub fn is_let_go(&self, time: Duration) -> bool {
+        let deadline = Instant::now() + time;
+        while Instant::now() < deadline {
+            match self.channel.try_recv::<Event>() {
+                Ok(Some(_)) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) | Err(_) => return true,
+            }
+        }
+        false
+    }
+
+    /// Whether the host this window started exits within `time`.
+    pub fn exits(&mut self, time: Duration) -> bool {
+        let child = self.child.as_mut().expect("the window started no host");
+        let deadline = Instant::now() + time;
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
     }
 
     /// Ends the host and starts it again on the same profile.
@@ -126,14 +222,14 @@ impl Host {
         self.end();
         // The old one's profile is the new one's now.
         let owns_profile = std::mem::take(&mut self.owns_profile);
-        *self = Self::launch(self.profile.clone(), owns_profile, false);
+        *self = Self::launch(self.profile.clone(), owns_profile, false, false);
         self.until(|event| matches!(event, Event::Ready { .. }).then_some(()));
     }
 
-    fn launch(profile: PathBuf, owns_profile: bool, relays: bool) -> Self {
+    fn launch(profile: PathBuf, owns_profile: bool, pipe: bool, relays: bool) -> Self {
         // What the browser reads, and the host writes to it; then what the
         // browser writes, and the host reads.
-        let pipes = relays.then(|| {
+        let pipes = pipe.then(|| {
             let end = |fd| transport::above_stdio(fd).unwrap();
             [(); 2].map(|()| {
                 let (reads, writes) =
@@ -158,6 +254,7 @@ impl Host {
             .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
             .env_remove(wire::ROLE_ENV)
             .env_remove(wire::DEVTOOLS_ENV)
+            .env(wire::SHARES_ENV, "1")
             .stdin(Stdio::null())
             .process_group(0);
         if let Some([.., from, to]) = numbers {
@@ -184,7 +281,7 @@ impl Host {
         drop(theirs);
         let host = Self {
             channel: ours,
-            child,
+            child: Some(child),
             profile,
             owns_profile,
         };
@@ -296,14 +393,21 @@ impl Host {
 impl Host {
     /// Ends the host with no warning, as a crash does.
     pub fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     /// Ends the processes that show the host's pages, as a crash of one does.
     /// Chromium forks them from its sandboxed zygote, whose command line they
     /// keep: they are the ones that started nothing themselves.
     pub fn kill_pages(&self) {
+        let host = self
+            .child
+            .as_ref()
+            .expect("the window started no host")
+            .id();
         let parent = |pid: u32| -> Option<u32> {
             let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
             let line = status.lines().find_map(|line| line.strip_prefix("PPid:"))?;
@@ -321,8 +425,7 @@ impl Host {
                 })
             })
             .filter(|&pid| {
-                std::iter::successors(Some(pid), |&pid| parent(pid))
-                    .any(|pid| pid == self.child.id())
+                std::iter::successors(Some(pid), |&pid| parent(pid)).any(|pid| pid == host)
             })
             .collect();
         let parents: Vec<u32> = forks.iter().filter_map(|&pid| parent(pid)).collect();
@@ -339,12 +442,9 @@ impl Host {
 
     fn end(&mut self) {
         let _ = self.channel.shutdown();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && !matches!(self.child.try_wait(), Ok(Some(_))) {
-            std::thread::sleep(Duration::from_millis(50));
+        if self.child.is_some() && !self.exits(Duration::from_secs(5)) {
+            self.kill();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

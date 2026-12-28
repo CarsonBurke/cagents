@@ -1245,6 +1245,7 @@ impl Cagents {
                     && session.current_url != url
                 {
                     session.current_url = url;
+                    self.save_kept_page(id);
                     durable_changed = true;
                 }
                 // The person may have gone somewhere in a pane that stood in
@@ -1272,6 +1273,7 @@ impl Cagents {
                 {
                     session.history = entries;
                     session.history_index = current;
+                    self.save_kept_page(id);
                     durable_changed = true;
                 }
             }
@@ -1399,6 +1401,7 @@ impl Cagents {
                     browser.lifecycle = lifecycle;
                 }
                 if lifecycle == crate::browser::BrowserLifecycle::Hibernated {
+                    self.follow_kept_page(id);
                     self.browser_document_slept(id);
                     // So is the page that asked, which nothing else says.
                     self.refuse_browser_clipboard_read(id);
@@ -1424,11 +1427,11 @@ impl Cagents {
                 );
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
-            BrowserEvent::InUse => {
-                // Its pane says so, with what to do; nothing went wrong that
-                // a notice would add to.
-                let failure = terminal_failure::Failure::BrowserInUse;
-                self.fail_runtime_with(id, failure.message().to_owned(), failure);
+            BrowserEvent::Unreached { reason } => {
+                // Its pane says why; nothing the person had running stopped,
+                // so a notice would add nothing.
+                let failure = terminal_failure::Failure::Browser(reason.clone());
+                self.fail_runtime_with(id, reason, failure);
                 durable_changed = true;
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
@@ -1485,6 +1488,12 @@ impl Cagents {
                 tasks.push(self.update_browser_view(id, browser_view::Action::CloseFind));
                 self.browser_document_started(id, arrival);
             }
+            BrowserEvent::Waiting(waiting) => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.waiting = waiting;
+                }
+            }
+            BrowserEvent::Followed => self.browser_followed(id),
             BrowserEvent::CutOff(cut_off) => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
                     browser.cut_off = cut_off;
@@ -1560,6 +1569,8 @@ impl Cagents {
                     })
             }),
             CardKind::Browser(session) => self.sidebar_model.projects.iter().find_map(|project| {
+                #[cfg(target_os = "linux")]
+                let session = self.browser_own_session(card.id).unwrap_or(session);
                 project
                     .display_pull_requests()
                     .iter()

@@ -1856,6 +1856,82 @@ fn a_refused_terminal_source_update_speaks_only_for_a_shown_pane() {
     }
 }
 
+/// Two windows can each take a tab they share somewhere at once. Both keep
+/// their page, so the one the registry refuses says nothing, and the tab keeps
+/// the name of the site it is saved at.
+#[test]
+fn a_page_that_moved_as_another_windows_did_says_nothing() {
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    for renamed in [false, true] {
+        let (mut app, original) = close_fixture(directory.path(), false, false);
+        let at = |site: &str| {
+            let mut pane = original.clone();
+            let CardKind::Browser(session) = &mut pane.kind else {
+                unreachable!()
+            };
+            session.current_url = format!("https://{site}/").parse().unwrap();
+            pane.title = site.into();
+            pane
+        };
+        let mut here = at("here.test");
+        if renamed {
+            here.user_title = Some("Release notes".into());
+        }
+        let scope = app
+            .workspace_model
+            .views
+            .iter()
+            .find(|view| view.panes.iter().any(|pane| pane.id == original.id))
+            .unwrap()
+            .scope
+            .clone();
+        let change = Change::Update {
+            before: original.clone(),
+            pane: here,
+        };
+        let operation = uuid::Uuid::new_v4();
+        app.shared_views
+            .pending
+            .push((operation, scope.clone(), change.clone()));
+        // As when the change was sent.
+        let Scope::Channel(channel) = &scope else {
+            unreachable!()
+        };
+        let repository = app
+            .workspace_model
+            .channel(*channel)
+            .unwrap()
+            .repository
+            .clone();
+        app.shared_views
+            .source_bases
+            .insert(operation, (app.workspace_model.identity, repository));
+        let mut held = view_holding(&app, &scope);
+        held.panes = vec![at("there.test")];
+        registry_refuses(&mut app, operation, change, held);
+
+        assert_eq!(notices(&app), Vec::<String>::new(), "renamed {renamed}");
+        let retried: Vec<_> = app
+            .shared_views
+            .pending
+            .iter()
+            .filter_map(|(_, _, change)| match change {
+                Change::Update { pane, .. } if pane.id == original.id => {
+                    Some((pane.title.to_string(), pane.user_title.is_some()))
+                }
+                _ => None,
+            })
+            .collect();
+        // A name the person gave it is theirs, and is sent again.
+        let expected = if renamed {
+            vec![("there.test".to_string(), true)]
+        } else {
+            vec![]
+        };
+        assert_eq!(retried, expected, "renamed {renamed}");
+    }
+}
+
 /// What a terminal reports of itself is nothing a person did, so a report
 /// that comes too late says nothing: another window saw the same end first,
 /// an agent's pane shows its chat again, the terminal was started again, or

@@ -395,7 +395,7 @@ impl Cagents {
         };
         let browser_session = card.and_then(|card| match &card.kind {
             #[cfg(target_os = "linux")]
-            CardKind::Browser(session) => Some(self.browser_stand_in(id).unwrap_or(session)),
+            CardKind::Browser(session) => Some(self.browser_own_session(id).unwrap_or(session)),
             #[cfg(not(target_os = "linux"))]
             CardKind::Browser(session) => Some(session),
             _ => None,
@@ -562,6 +562,10 @@ impl Cagents {
             let mut toolbar = vec![toolbar.into(), crate::design::horizontal_rule()];
             if let Some(find) = browser_runtime.and_then(|browser| browser.find.as_ref()) {
                 toolbar.push(browser_view::find_bar(id, find));
+                toolbar.push(crate::design::horizontal_rule());
+            }
+            if browser_runtime.is_some_and(|browser| browser.waiting) {
+                toolbar.push(browser_view::waiting_notice());
                 toolbar.push(crate::design::horizontal_rule());
             }
             // What the page waits on comes first.
@@ -863,14 +867,8 @@ impl Cagents {
                         .spacing(space::S)
                         .into(),
                         widget::selectable_text(if browser_session.is_some() {
-                            if let Some(reason) = self.browser_unavailable_reason() {
-                                std::borrow::Cow::Owned(if reason.is_recoverable() {
-                                    "The integrated browser didn't start in time. Open this page in your system browser, or try the integrated browser again.".to_owned()
-                                } else {
-                                    format!("{reason}. Open this page in your system browser instead.")
-                                })
-                            } else if matches!(message, terminal_failure::Failure::BrowserInUse) {
-                                std::borrow::Cow::Borrowed(message.message())
+                            if let Some(reason) = self.browser_failure_reason(message) {
+                                reason
                             } else if cfg!(target_os = "linux") {
                                 std::borrow::Cow::Borrowed("The browser could not load. Try again or open it in your system browser.")
                             } else {

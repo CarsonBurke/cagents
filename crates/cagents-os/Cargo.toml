@@ -13,7 +13,7 @@ workspace = true
 # Isolates a release-optimized development build like a debug one.
 development = []
 host = ["peer-scope"]
-ui = []
+ui = ["peer-scope"]
 # Tells the person's processes from those cagents hosts for an agent, by the
 # peer of a local socket: see `hosted_peer`.
 peer-scope = []

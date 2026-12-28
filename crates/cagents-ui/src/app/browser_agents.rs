@@ -826,6 +826,102 @@ impl Cagents {
         self.browser_agents.standing_in.get(&card)
     }
 
+    /// The session browser pane `card` runs when it isn't the saved one: the
+    /// one it stands in with, or where its page stayed when another window
+    /// went somewhere else with the tab.
+    #[cfg(target_os = "linux")]
+    pub(super) fn browser_own_session(
+        &self,
+        card: CardId,
+    ) -> Option<&crate::model::BrowserSession> {
+        self.browser_stand_in(card)
+            .or_else(|| match self.cards.get(&card)? {
+                CardRuntime::Browser(browser) => browser.kept.as_deref(),
+                _ => None,
+            })
+    }
+
+    /// The session browser pane `card` shows in this window.
+    #[cfg(target_os = "linux")]
+    pub(super) fn browser_session(&self, card: CardId) -> Option<&crate::model::BrowserSession> {
+        self.browser_own_session(card)
+            .or_else(|| match &self.card_state(card)?.kind {
+                CardKind::Browser(session) => Some(session),
+                _ => None,
+            })
+    }
+
+    /// Keeps the page of browser pane `card` where it is, now that its saved
+    /// session, `saved`, becomes `shared`, where another window went with the
+    /// tab. Opening the page again there would lose what the person typed in
+    /// it, and two windows whose page changes its address as it loads would
+    /// send each other on without end. A pane whose page isn't open, such as
+    /// one that hibernated, follows. Answers whether the pane has a browser.
+    #[cfg(target_os = "linux")]
+    pub(super) fn keep_browser_page(
+        &mut self,
+        card: CardId,
+        saved: &crate::model::BrowserSession,
+        shared: &crate::model::BrowserSession,
+    ) -> bool {
+        let stands_in = self.browser_agents.standing_in.contains_key(&card);
+        let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) else {
+            return false;
+        };
+        if !stands_in {
+            let kept = browser
+                .kept
+                .take()
+                .unwrap_or_else(|| Box::new(saved.clone()));
+            browser.kept = Some(kept).filter(|kept| {
+                kept.current_url != shared.current_url
+                    || kept.history != shared.history
+                    || kept.history_index != shared.history_index
+            });
+            browser.follow_page(shared);
+        }
+        true
+    }
+
+    /// Browser pane `card` no longer has its page open, so if another window
+    /// went on with its tab meanwhile, it opens there next.
+    #[cfg(target_os = "linux")]
+    pub(super) fn follow_kept_page(&self, card: CardId) {
+        if let Some(CardKind::Browser(saved)) = self.card_state(card).map(|state| &state.kind)
+            && let Some(CardRuntime::Browser(browser)) = self.cards.get(&card)
+            && browser.kept.is_some()
+        {
+            browser.follow_page(saved);
+        }
+    }
+
+    /// Browser pane `card` has no page of its own any more, and opens where
+    /// its tab is.
+    #[cfg(target_os = "linux")]
+    pub(super) fn browser_followed(&mut self, card: CardId) {
+        let Some(CardKind::Browser(saved)) = self.card_state(card).map(|state| &state.kind) else {
+            return;
+        };
+        let url = saved.current_url.clone();
+        if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
+            browser.kept = None;
+            browser.address.report_location(&url);
+        }
+    }
+
+    /// The page of browser pane `card` went somewhere in this window, which
+    /// is where the tab is now, in every window.
+    #[cfg(target_os = "linux")]
+    pub(super) fn save_kept_page(&mut self, card: CardId) {
+        if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card)
+            && let Some(kept) = browser.kept.take()
+            && let Some(CardKind::Browser(session)) =
+                self.card_state_mut(card).map(|state| &mut state.kind)
+        {
+            *session = *kept;
+        }
+    }
+
     /// Whether `event`, from browser pane `card`'s runtime in `profile`,
     /// comes from a runtime the pane no longer runs, in a profile other than
     /// its owner's now: one closed as an agent's page found running in the
@@ -867,7 +963,7 @@ impl Cagents {
     }
 
     /// The session browser pane `card` runs in this window, which its page's
-    /// reports update: its saved one, or the one it stands in with.
+    /// reports update: its own, if it runs one, or its saved one.
     #[cfg(target_os = "linux")]
     pub(super) fn browser_session_mut(
         &mut self,
@@ -875,6 +971,13 @@ impl Cagents {
     ) -> Option<&mut crate::model::BrowserSession> {
         if self.browser_agents.standing_in.contains_key(&card) {
             return self.browser_agents.standing_in.get_mut(&card);
+        }
+        if matches!(self.cards.get(&card), Some(CardRuntime::Browser(browser)) if browser.kept.is_some())
+        {
+            return match self.cards.get_mut(&card)? {
+                CardRuntime::Browser(browser) => browser.kept.as_deref_mut(),
+                _ => None,
+            };
         }
         match &mut self.card_state_mut(card)?.kind {
             CardKind::Browser(session) => Some(session),
@@ -901,6 +1004,10 @@ impl Cagents {
         if !persons {
             let address = blank_session(session);
             self.browser_agents.unloaded.insert(card, address);
+        } else if let Some(shown) = self.browser_own_session(source_card) {
+            let id = session.id;
+            session.clone_from(shown);
+            session.id = id;
         }
         self.remember_persons_browser(session.id);
     }
@@ -1561,7 +1668,7 @@ impl Cagents {
     /// the main frame just started a document that isn't from the history.
     #[cfg(target_os = "linux")]
     pub(super) fn browser_history_moved(&mut self, card: CardId, entries: &[Url], current: usize) {
-        let Some(CardKind::Browser(session)) = self.card_state(card).map(|card| &card.kind) else {
+        let Some(session) = self.browser_session(card) else {
             return;
         };
         let browser = session.id;
@@ -1723,10 +1830,9 @@ impl Cagents {
         plain: impl FnOnce(&crate::browser::BrowserHandle) -> Result<(), crate::browser::BrowserError>,
         fresh: impl FnOnce(&crate::browser::BrowserHandle) -> Result<(), crate::browser::BrowserError>,
     ) -> Task<Message> {
-        let session = match self.card_state(card).map(|card| &card.kind) {
-            Some(CardKind::Browser(session)) => Some((session.id, session.history_index)),
-            _ => None,
-        };
+        let session = self
+            .browser_session(card)
+            .map(|session| (session.id, session.history_index));
         if let Some((browser, at)) = session
             && self.browser_agents.lingering.contains_key(&browser)
         {
@@ -1809,7 +1915,7 @@ impl Cagents {
     /// the person loaded: see [`Self::browser_history_moved`].
     #[cfg(target_os = "linux")]
     pub(super) fn browser_document_started(&mut self, card: CardId, arrival: DocumentArrival) {
-        let Some(CardKind::Browser(session)) = self.card_state(card).map(|card| &card.kind) else {
+        let Some(session) = self.browser_session(card) else {
             return;
         };
         let (browser, at) = (session.id, session.history_index);
