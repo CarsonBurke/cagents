@@ -10578,6 +10578,7 @@ fn stopped_antigravity_ignores_early_mode_reports_and_refuses_unconfirmed_live_c
     acp.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
         mode: "plan".into(),
         pinned: None,
+        bypass: None,
     });
     acp.config.learn(&agy_new());
     assert_eq!(acp.config.current_mode(), Some("default"));
@@ -10946,14 +10947,63 @@ fn an_adapter_made_from_what_was_prepared_decides_nothing_again() {
     let prepared = hand_over(&launch, adapter.as_ref());
     account("strict");
     let (mut made, mut helper) = create_prepared(prepared).unwrap();
-    helper.place_private_files(&mut made.arguments).unwrap();
     assert_eq!(made.arguments, spec.arguments);
     assert_eq!(
         made.arguments.last().map(String::as_str),
         Some(crate::agent::antigravity::BYPASS_SWITCH)
     );
-    let policy = helper.provider_metadata().antigravity_startup_policy();
-    assert_eq!(policy.unwrap().mode(), BYPASS);
+    helper.place_private_files(&mut made.arguments).unwrap();
+    let placed = made.arguments.last().unwrap();
+    let written: Value = serde_json::from_slice(
+        &std::fs::read(
+            settings
+                .parent()
+                .unwrap()
+                .join(placed)
+                .join("settings.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(written["toolPermission"], "always-proceed");
+    let policy = helper
+        .provider_metadata()
+        .antigravity_startup_policy()
+        .unwrap();
+    assert_eq!(policy.mode(), BYPASS);
+    assert!(policy.preserves_tool_rules());
+
+    // Asking next, it doesn't start under settings that approve everything.
+    account("always-proceed");
+    let asking = policy.in_mode("default".into());
+    assert!(!asking.preserves_tool_rules());
+    let mut asks = launch.clone();
+    asks.recipe.arguments = vec!["--mode".into(), "default".into()];
+    let (_, helper) = protocol::create_for_antigravity_policy_resume(&asks, &asking).unwrap();
+    let policy = helper
+        .provider_metadata()
+        .antigravity_startup_policy()
+        .unwrap();
+    assert_eq!(policy.pinned.unwrap()["toolPermission"], "request-review");
+    assert!(policy.bypass.is_none());
+
+    // Settings nobody can read are nothing it could be started with again.
+    save_antigravity_settings(&home, "{");
+    let mut bypasses = launch.clone();
+    bypasses.recipe.arguments = vec![crate::agent::antigravity::BYPASS_SWITCH.into()];
+    let (mut spec, mut adapter) = create_for_start(&bypasses).unwrap();
+    let arguments = spec.arguments.clone();
+    adapter.place_private_files(&mut spec.arguments).unwrap();
+    assert_eq!(spec.arguments, arguments);
+    assert_eq!(
+        adapter.delegation_restrictions(&spec),
+        [crate::agent_execution::permission::Restriction::UnreadableSettings]
+    );
+    let policy = adapter
+        .provider_metadata()
+        .antigravity_startup_policy()
+        .unwrap();
+    assert!(!policy.preserves_tool_rules());
 
     // A Muse chat still puts the model of the terminal it came from first.
     let mut launch = launch;
@@ -11119,14 +11169,14 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     assert!(acp.take_restart().is_none());
     let mut arguments = spec.arguments.clone();
     restart.apply(&mut arguments).unwrap();
-    assert_eq!(arguments.last().map(String::as_str), Some(switch));
-    assert_eq!(
+    let named = |arguments: &[String], option: &str| {
         arguments
             .iter()
-            .filter(|argument| *argument == switch)
-            .count(),
-        1
-    );
+            .filter(|argument| *argument == option)
+            .count()
+    };
+    assert_eq!(named(&arguments, switch), 1);
+    assert_eq!(named(&arguments, "--cli_dir_name"), 1);
 
     // The new process opens the same conversation without repeating it.
     let initialize = only_write(&restart.initial).clone();
@@ -11205,12 +11255,8 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     assert!(back.writes.is_empty());
     let restart = fresh.take_restart().unwrap().unwrap();
     restart.apply(&mut arguments).unwrap();
-    assert!(!arguments.iter().any(|argument| argument == switch));
-    assert!(
-        arguments
-            .iter()
-            .any(|argument| argument == "--cli_dir_name")
-    );
+    assert_eq!(named(&arguments, switch), 0);
+    assert_eq!(named(&arguments, "--cli_dir_name"), 1);
     assert_eq!(records.permission_mode(&session).as_deref(), Some("plan"));
     let restored =
         antigravity::startup_following_choice(&reopened, Some(&records), true, false).unwrap();
@@ -11490,6 +11536,120 @@ fn a_prompt_left_unanswered_by_a_stop_does_not_hold_a_restart() {
         .unwrap();
     assert!(statuses(&step).is_empty(), "nothing is waited for");
     assert!(acp.take_restart().unwrap().is_ok());
+}
+
+/// What a conversation sets in its process counts, whether it or a subagent
+/// set it, and what a reopened one repeats of an earlier process doesn't.
+#[test]
+fn a_job_set_in_the_running_process_is_pending() {
+    let job = |id: &str| {
+        json!({"sessionUpdate": "tool_call", "toolCallId": id, "name": "schedule",
+            "status": "in_progress", "rawInput": {"CronExpression": "* * * * *", "Prompt": "Look"}})
+    };
+    let new = agy_new();
+    let session = new["sessionId"].as_str().unwrap();
+    for id in ["call_1", "9f2b1c1e-7a55-4c39-8d0c-2f6a3b1d5e77:call_1"] {
+        let home = tempfile::tempdir().unwrap();
+        let mut launch = antigravity_launch(home.path(), &["--mode", "default"]);
+        launch.session_id = Some(session.to_owned());
+        let startup = antigravity::startup_following_choice(&launch, None, false, false).unwrap();
+        let (_, mut acp) = prepare_startup(&antigravity::PROFILE, &launch, startup, None).unwrap();
+        let initialize = acp.initialize().unwrap();
+        let opened = acp
+            .receive(reply(only_write(&initialize), agy_initialize()))
+            .unwrap();
+        let load = only_write(&opened);
+        assert_eq!(load["method"], "session/load");
+        let repeated = acp.receive(update(session, job(id))).unwrap();
+        assert_eq!(acp.session.as_deref(), Some(session), "{repeated:?}");
+        let mut step = acp.receive(reply(load, new.clone())).unwrap();
+        while let Some(setting) = step.writes.first().cloned() {
+            let options = agy_new()["configOptions"].clone();
+            step = acp
+                .receive(reply(&setting, json!({"configOptions": options})))
+                .unwrap();
+        }
+        prompt(&mut acp, "Look every minute");
+        assert!(!acp.timer_pending(), "an earlier process set it");
+        acp.receive(update(session, job(id))).unwrap();
+        assert!(acp.timer_pending());
+    }
+}
+
+/// One that bypasses permissions is reopened in the mode that goes with the
+/// switch, so it isn't put away while it says it is in another.
+#[test]
+fn a_bypassed_conversation_in_another_mode_is_not_put_away() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut acp, session) = bypassed_at_rest(home.path(), &[]);
+    let launch = acp.antigravity_launch.clone().unwrap();
+    acp.pin_bypass_settings(&launch, &[], None);
+    acp.antigravity_startup_policy = Some(acp.permission_policy(BYPASS.into()));
+    let own = crate::agent::antigravity::BYPASS_SESSION_MODE;
+    assert!(acp.can_reopen_after_idle_retirement());
+    for (mode, can) in [("plan", false), (own, true), ("default", false)] {
+        acp.receive(update(
+            &session,
+            json!({"sessionUpdate": "current_mode_update", "currentModeId": mode}),
+        ))
+        .unwrap();
+        assert_eq!(acp.config.current_mode(), Some(mode));
+        assert_eq!(acp.can_reopen_after_idle_retirement(), can, "{mode}");
+    }
+}
+
+/// A copy of the account's settings has none of the rules kept elsewhere, so a
+/// conversation that may have some goes by the account's own files and stays.
+/// One that was put away before there were any keeps its copy, and stays too.
+#[test]
+fn a_bypassed_conversation_with_rules_outside_its_settings_is_not_put_away() {
+    use crate::chat::protocol::{self, create_for_start};
+
+    let home = tempfile::tempdir().unwrap();
+    save_antigravity_settings(home.path(), r#"{"permissions":{"deny":["command(a)"]}}"#);
+    let mut launch = antigravity_launch(home.path(), &[crate::agent::antigravity::BYPASS_SWITCH]);
+    launch.recipe.working_directory = home.path().to_str().unwrap().into();
+    let policy = |adapter: &dyn Adapter| {
+        let metadata = adapter.provider_metadata();
+        metadata.antigravity_startup_policy().unwrap()
+    };
+    let (_, first) = create_for_start(&launch).unwrap();
+    let kept = policy(first.as_ref());
+    assert!(kept.preserves_tool_rules());
+
+    let hooks = home.path().join(".agents/hooks.json");
+    std::fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+    std::fs::write(hooks, r#"{"gate":{"PreToolUse":[]}}"#).unwrap();
+    let (mut spec, mut started) = create_for_start(&launch).unwrap();
+    started.place_private_files(&mut spec.arguments).unwrap();
+    assert!(
+        !spec
+            .arguments
+            .iter()
+            .any(|argument| argument == "--cli_dir_name")
+    );
+    assert!(!policy(started.as_ref()).preserves_tool_rules());
+
+    let (_, resumed) = protocol::create_for_antigravity_policy_resume(&launch, &kept).unwrap();
+    assert_eq!(policy(resumed.as_ref()).bypass, kept.bypass);
+    let (mut acp, _) = bypassed_at_rest(home.path(), &[]);
+    acp.antigravity_startup_policy = Some(kept.clone());
+    acp.pin_bypass_settings(&launch, &[], kept.bypass.clone());
+    assert!(!acp.can_reopen_after_idle_retirement());
+    std::fs::remove_dir_all(home.path().join(".agents")).unwrap();
+    acp.pin_bypass_settings(&launch, &[], kept.bypass.clone());
+    assert!(acp.can_reopen_after_idle_retirement());
+
+    let added = tempfile::tempdir().unwrap();
+    std::fs::create_dir(added.path().join(".agent")).unwrap();
+    std::fs::write(
+        added.path().join(".agent/hooks.json"),
+        r#"{"gate":{"PreToolUse":[]}}"#,
+    )
+    .unwrap();
+    let arguments = ["--add-dir".into(), added.path().to_str().unwrap().into()];
+    acp.pin_bypass_settings(&launch, &arguments, kept.bypass);
+    assert!(!acp.can_reopen_after_idle_retirement());
 }
 
 /// A mode that needs a new process and doesn't get one is reported as one of

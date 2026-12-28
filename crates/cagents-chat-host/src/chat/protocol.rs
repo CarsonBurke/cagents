@@ -1275,6 +1275,12 @@ pub trait Adapter: Send {
     fn next_turn_due(&self) -> bool {
         false
     }
+    /// Whether the provider's process keeps something that may start a turn by
+    /// itself and is lost with the process. What a [`Event::Schedule`] listed is
+    /// counted from that.
+    fn timer_pending(&self) -> bool {
+        false
+    }
     /// Whether a turn is under way that no interrupt was sent for. A provider
     /// that starts turns by itself can start one as the turn that closing
     /// interrupted ends, and closing then interrupts that one too.
