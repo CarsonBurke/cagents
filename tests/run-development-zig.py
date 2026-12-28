@@ -1209,7 +1209,7 @@ exit 1
             except OSError:
                 executable = ""
             if os.path.basename(executable).startswith("cagentsd"):
-                self.skipTest("these tests run in a session a daemon hosts")
+                self.skipTest("needs a genuine user shell: a daemon hosts this session")
             process = int(Path(f"/proc/{process}/stat").read_text().rsplit(") ", 1)[1].split()[1])
         self.fake_harness_session()
         hosted = subprocess.run(

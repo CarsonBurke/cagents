@@ -75,6 +75,7 @@ TITLES = {path: f"Main GitHub sentinel: {name} failed" for path, name in WORKFLO
 QUIET_TITLE = "Main GitHub sentinel: no word on main"
 RUST, COMPILES = ".github/workflows/rust.yml", ".github/workflows/rust-compile.yml"
 MACOS = ".github/workflows/macos.yml"
+SCRIPTS = ".github/workflows/script-contracts.yml"
 # Narrow manual runs of macOS behavior check only a slice and never clear main's daily run.
 MACOS_NARROW = "macOS behavior [narrow:"
 # What a job of theirs is called before its lane.
