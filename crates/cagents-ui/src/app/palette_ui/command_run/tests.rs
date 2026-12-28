@@ -1835,10 +1835,21 @@ fn a_run_that_waited_for_a_slot_stops_saying_so_once_it_starts() {
     let _ = answer(&mut app, read(now(RunState::Cancelled, None)));
     assert_eq!(headline(&app), "The run was cancelled.");
 
-    // One that it may not read is not asked about again.
-    let mut app = start();
-    let denied = RunError::PermissionDenied("not yours".into());
-    assert_eq!(answer(&mut app, Ok(Response::Refused(denied))), 0);
+    // One that can't be read, now or later, is not asked about again, and is
+    // no longer said to wait. Its agent is offered only while there is one.
+    for refused in [
+        RunError::PermissionDenied("not yours".into()),
+        RunError::RunUnreadable("no record".into()),
+    ] {
+        let mut app = start();
+        let why = refused.to_string();
+        assert_eq!(answer(&mut app, Ok(Response::Refused(refused))), 0);
+        assert!(flow(&app).wait_read.is_none());
+        assert_eq!(flow(&app).lost.as_ref(), Some(&why));
+        assert_eq!(app.update_command_run(Action::WaitDue(run)).units(), 0);
+        assert!(!flow(&app).typed(), "it was sent, so nothing is kept of it");
+        assert!(app.command_run_primary().is_none());
+    }
 
     // Another run's reply is not about this one.
     let mut app = start();

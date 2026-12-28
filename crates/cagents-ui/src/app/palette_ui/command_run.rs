@@ -24,6 +24,8 @@ const PRIMARY: &str = "palette.command.primary";
 /// How long after hearing that a run waits the palette asks about it again.
 /// Nothing announces that a run got its slot.
 const WAIT_READ_DELAY: Duration = Duration::from_secs(2);
+/// Said of a run that waited to start when the service lost track of it.
+const LOST: &str = "This run can't be read anymore, so whether it started is unknown.";
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -197,6 +199,9 @@ pub(in crate::app) struct Flow {
     awaited: Option<AgentId>,
     /// The next look at a run that waits to start, called off with the flow.
     wait_read: Option<iced::task::Handle>,
+    /// Why the service can say no more of the run on screen, which was
+    /// waiting to start when last heard of.
+    lost: Option<String>,
 }
 
 impl Flow {
@@ -375,6 +380,7 @@ impl Flow {
             held_link: false,
             awaited: None,
             wait_read: None,
+            lost: None,
         }
     }
 
@@ -470,6 +476,7 @@ impl Flow {
     /// The run on screen, while the palette says that it waits to start.
     fn waiting_run(&mut self) -> Option<&mut RunSummary> {
         match &mut self.stage {
+            _ if self.lost.is_some() => None,
             Stage::Done(outcome, _) => Some(run_of_mut(outcome)).filter(|run| run.waits.is_some()),
             _ => None,
         }
@@ -779,6 +786,11 @@ fn refusal(
             Some(reason.clone()),
             // The same request: it may have been recorded before it failed.
             vec![("Try again".into(), Action::Retry), back()],
+        ),
+        RunError::RunUnreadable(reason) => (
+            "It was already sent, but its run can't be read.".into(),
+            Some(reason.clone()),
+            vec![back()],
         ),
         RunError::InvalidRequest(reason) | RunError::PermissionDenied(reason) => {
             (reason.clone(), None, vec![back()])
@@ -1469,7 +1481,12 @@ impl Cagents {
                     // the run.
                     Err(_) | Ok(Response::Refused(RunError::Unavailable(_))) => {}
                     // It can't be told about this run, now or later.
-                    Ok(_) => return Task::none(),
+                    Ok(answer) => {
+                        flow.lost = Some(match answer {
+                            Response::Refused(error) => error.to_string(),
+                            _ => "The background service sent an unexpected answer".into(),
+                        });
+                    }
                 }
                 flow.read_wait_soon()
             }
@@ -1611,7 +1628,7 @@ impl Cagents {
         match &flow.stage {
             Stage::Asking(_) => Some(Action::Submit),
             Stage::Running => None,
-            Stage::Done(outcome, _) => Self::open_action(outcome),
+            Stage::Done(outcome, _) => self.open_action(flow, outcome),
             Stage::Refused(error) => refusal(error, &[])
                 .2
                 .into_iter()
@@ -1622,8 +1639,13 @@ impl Cagents {
     }
 
     /// Opening the agent: a new foreground run's, or the one already
-    /// running, which is what the reader came for either way.
-    fn open_action(outcome: &RunOutcome) -> Option<Action> {
+    /// running, which is what the reader came for either way. The agent of a
+    /// run the service lost track of may be gone too, so it has to be one this
+    /// window knows.
+    fn open_action(&self, flow: &Flow, outcome: &RunOutcome) -> Option<Action> {
+        if flow.lost.is_some() && !self.knows_agent(run_of(outcome).agent) {
+            return None;
+        }
         match outcome {
             RunOutcome::AlreadyRunning(run) => Some(Action::OpenAgent(run.agent)),
             RunOutcome::Started(run) | RunOutcome::Replayed(run)
@@ -1796,8 +1818,10 @@ impl Cagents {
                 crate::interaction::key_hints([(&["Escape"][..], "close")])
             }
             Stage::Done(outcome, routing) => {
-                let subject = flow.subject_phrase();
-                let headline = done_headline(outcome, subject.as_deref());
+                let headline = match &flow.lost {
+                    Some(_) => LOST.to_owned(),
+                    None => done_headline(outcome, flow.subject_phrase().as_deref()),
+                };
                 let waiting = run_of(outcome).waits.is_some();
                 let headline_widget = if waiting || ended_short(outcome) {
                     design::body(headline)
@@ -1805,7 +1829,7 @@ impl Cagents {
                     design::body(headline).class(cosmic::theme::Text::Custom(design::success_text))
                 };
                 column.push(headline_widget.into());
-                if let Some(note) = slot_caption(outcome) {
+                if let Some(note) = flow.lost.clone().or_else(|| slot_caption(outcome)) {
                     column.push(design::caption(note).into());
                 }
                 if let Some(routing) = routing {
@@ -1818,7 +1842,9 @@ impl Cagents {
                     );
                 }
                 let mut buttons = Vec::new();
-                match Self::open_action(outcome) {
+                let open = self.open_action(flow, outcome);
+                let enter = if open.is_some() { "open" } else { "done" };
+                match open {
                     Some(open) => {
                         buttons.push(secondary("Done".into(), Action::Done));
                         buttons.push(primary("Open agent".into(), Some(open)));
@@ -1826,17 +1852,7 @@ impl Cagents {
                     None => buttons.push(primary("Done".into(), Some(Action::Done))),
                 }
                 column.push(widget::row::with_children(buttons).spacing(space::S).into());
-                crate::interaction::key_hints([
-                    (
-                        &["Enter"][..],
-                        if Self::open_action(outcome).is_some() {
-                            "open"
-                        } else {
-                            "done"
-                        },
-                    ),
-                    (&["Escape"][..], "close"),
-                ])
+                crate::interaction::key_hints([(&["Enter"][..], enter), (&["Escape"][..], "close")])
             }
             Stage::Refused(refused) => {
                 let accounts = self.automation_account_choices();

@@ -281,7 +281,7 @@ impl Registry {
                 })
             })
             .transpose()?
-            .ok_or_else(|| RunError::Unavailable("The command run is unavailable".into()))
+            .ok_or_else(|| RunError::RunUnreadable("There is no record of this command run".into()))
     }
 
     pub(in crate::host) fn command_run_history(
@@ -646,10 +646,9 @@ impl StoredSummary {
     fn decode(self) -> Result<RunSummary, RunError> {
         let waits = parse_wait(self.waits.as_deref());
         Ok(decode::<Record>(&self.record)?.summary(
-            self.id.parse().map_err(unavailable)?,
-            self.agent.parse().map_err(unavailable)?,
-            State::from_key(&self.state)
-                .ok_or_else(|| unavailable("Stored command run state is invalid"))?,
+            self.id.parse().map_err(unreadable)?,
+            self.agent.parse().map_err(unreadable)?,
+            State::from_key(&self.state).ok_or_else(|| unreadable("its state is unknown"))?,
             self.accepted_ms,
             decode(&self.origin)?,
             waits,
@@ -693,9 +692,13 @@ fn encode<T: Serialize>(value: &T) -> Result<String, RunError> {
 }
 
 fn decode<T: serde::de::DeserializeOwned>(record: &str) -> Result<T, RunError> {
-    serde_json::from_str(record).map_err(|error| {
-        RunError::Unavailable(format!("Stored command run is unreadable: {error}"))
-    })
+    serde_json::from_str(record).map_err(unreadable)
+}
+
+/// What is stored of a run makes no sense to this daemon, however often it is
+/// read.
+fn unreadable(error: impl std::fmt::Display) -> RunError {
+    RunError::RunUnreadable(format!("Stored command run is unreadable: {error}"))
 }
 
 pub(super) fn unavailable(error: impl std::fmt::Display) -> RunError {
