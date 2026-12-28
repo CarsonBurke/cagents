@@ -2470,9 +2470,17 @@ class InstalledProof(Proof):
         if self.has_desktop:
             self.verify_editor()
         if getattr(getattr(self, "options", None), "app", False):
-            self.app_parts = self.options.app.App(self, self.kill_own).carry_out()
+            self.go_through_app()
         if getattr(getattr(self, "options", None), "restart", False):
             self.restart_after_update()
+
+    def go_through_app(self):
+        """Nothing in it ends the service, not even closing the last window."""
+        before = self.service_now()
+        self.app_parts = self.options.app.App(self, self.kill_own).carry_out()
+        after = comes_true(self.service_now, 10.0)
+        if not after or after != before:
+            self.record_failure("service_gone", "startup", f"it was {before} before --app and is {after} after it")
 
     def kill_own(self, pid):
         """Kill a process of this private user's, and nobody else's."""
@@ -2581,13 +2589,17 @@ class InstalledProof(Proof):
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             self.record_failure("editor_not_opened", "editor", str(error))
 
-    def serves_again(self):
+    def service_now(self):
+        """The pid of the service that answers, or None."""
         try:
-            _, pin = torture.verify_owned_daemon(self.root, self.runtime_subdir, self.daemon_bin)
+            pid, pin = torture.verify_owned_daemon(self.root, self.runtime_subdir, self.daemon_bin)
         except (OSError, RuntimeError, ValueError):
-            return False
+            return None
         torture.close_process_pin(pin)
-        return True
+        return pid
+
+    def serves_again(self):
+        return self.service_now() is not None
 
     def report(self):
         return {**super().report(), "restarted_ms": self.restarted_ms, "draft_left": self.draft_left,

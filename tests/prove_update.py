@@ -1348,6 +1348,7 @@ class AppPass(unittest.TestCase):
     class Service:
         project = Path("/nowhere/project")
         has_desktop = False
+        windows = SimpleNamespace(now=lambda: ["cagents"])
 
         def __init__(self, **answers):
             self.answers, self.failures, self.ledger, self.tokens = answers, [], [], 0
@@ -1506,6 +1507,56 @@ class AppPass(unittest.TestCase):
                                     ("app_terminal", "windows", "after sidebar failed: no")])
         self.assertEqual(said, ["app-sidebar", "press Show Projects sidebar", "open chat-1",
                                 "app-search", "press Search projects/toggle button", "open chat-1", "app-terminal", "open chat-1"])
+
+    def test_a_window_that_went_by_itself_is_no_slip_of_a_part(self):
+        """What is recorded when each part of the walk loses the last window, and what is opened after it."""
+        def in_window(*names, pressed="the x of a tab", **does):
+            service = self.Service()
+            service.has_desktop, shown, opened = True, ["cagents"], []
+            service.picture = lambda *_: None
+            service.drive = lambda *what: shown.clear() if what[0] == "click" else None
+            service.windows = SimpleNamespace(now=lambda: list(shown), wait_for=lambda met, what: self.assertTrue(met(shown), what))
+            service.rehearse = lambda *what: (opened.append(what), shown.append("cagents"))
+            service.named = lambda: [{"text": "New tab"}] if shown else []
+            service.serves_again = lambda: True
+            for name, answer in does.items():
+                setattr(service, name, answer)
+            run = proof.app.App(service, kill=None)
+            run.PARTS, run.IN_WINDOW = (), names
+            run.find = lambda called, role=None: "1,1"
+            run.click = lambda called, role=None: shown.clear() if called == pressed else None
+            run.shown = lambda called: proof.app.expect(shown, f"no {called}")
+            run.tabs = lambda: (run.click("the x of a tab"), run.shown("Candidates"))
+            run.carry_out()
+            return [kind for kind, _, _ in service.failures], opened
+
+        launched = [("launch", "main")]
+        self.assertEqual(in_window("tabs"), (["app_tabs", "window_gone"], launched))
+        # Close was never pressed.
+        self.assertEqual(in_window("window", pressed="Maximize"), (["app_window", "window_gone"], launched))
+        self.assertEqual(in_window("window"), ([], launched))
+        # It was, and what follows went wrong before another was opened, or after.
+        self.assertEqual(in_window("window", serves_again=lambda: False), (["app_window"], launched))
+
+        def lost(_):
+            raise RuntimeError("no chat in the window")
+        self.assertEqual(in_window("window", open_chat=lost), (["app_window"], launched))
+
+    def test_a_service_that_ends_during_the_walk_is_no_slip_of_a_part(self):
+        def ended(*pids):
+            run, failures = object.__new__(proof.InstalledProof), []
+            answers = iter(pids)
+            run.service_now = lambda: next(answers)
+            run.options = SimpleNamespace(app=SimpleNamespace(App=lambda *_: SimpleNamespace(carry_out=lambda: ["parts"])))
+            run.record_failure = lambda kind, area, detail: failures.append((kind, detail))
+            with patch.object(proof, "comes_true", lambda met, seconds: met()):
+                run.go_through_app()
+            self.assertEqual(run.app_parts, ["parts"])
+            return failures
+        self.assertEqual(ended(7, 7), [])
+        # It went with the window, and nothing or the next window started another.
+        self.assertEqual(ended(7, None), [("service_gone", "it was 7 before --app and is None after it")])
+        self.assertEqual(ended(7, 9), [("service_gone", "it was 7 before --app and is 9 after it")])
 
     def test_an_entry_of_a_menu_is_found_by_the_others_where_it_cannot_be_read(self):
         def controls(*texts):

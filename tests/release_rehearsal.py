@@ -80,6 +80,12 @@ class Verdict(unittest.TestCase):
         covers = f"10.20.300 from 10.20.298 10.20.299 {BUNDLE}"
         self.assertLessEqual(len(covers), 140)
         self.assertTrue(rehearsal.COVERS.fullmatch(covers))
+        slow, tabs, search = ({"kind": kind} for kind in ("command_waited_too_long", "app_tabs", "app_search"))
+        self.assertEqual(rehearsal.in_short({}), "")
+        self.assertEqual(rehearsal.in_short({"0.2.19": [tabs], "0.2.22": [tabs]}), "; failed once: app_tabs")
+        says = COVERS + rehearsal.in_short({"0.2.19": [slow, tabs, search], "0.2.22": [slow]})
+        self.assertTrue(says.endswith("; failed once: command_waited_too_long and 2 more"))
+        self.assertLessEqual(len(says), 140)
 
     def test_people_update_from_the_offered_release_and_the_newest_nightly_before_it(self):
         self.assertEqual(rehearsal.sources("0.2.23", "0.2.19", RELEASES), ["0.2.19", "0.2.22"])
@@ -392,10 +398,12 @@ class Runner(unittest.TestCase):
         self.assertFalse(rehearsal.wants(SHA, "1"))
         self.assertTrue(self.recorded[-1][2].startswith(rehearsal.GAVE_UP))
 
-    def rehearse(self, proofs):
+    def rehearse(self, proofs, **once):
+        once = {name.strip("_").replace("_", "."): failures for name, failures in once.items()}
+
         def update_from(source, *_, walk):
             self.assertEqual(getattr(walk, "name", None), "walk.py" if source == "0.2.19" else None)  # once, after the update most people make
-            return proofs[source]
+            return proofs[source], once.get(source, [])
         with patch.object(rehearsal, "fetch_bundle", lambda *_: ("0.2.23", BUNDLE, self.state)), \
                 patch.object(rehearsal, "trusting", lambda version: version), \
                 patch.object(rehearsal, "update_from", update_from), \
@@ -414,11 +422,31 @@ class Runner(unittest.TestCase):
             self.rehearse({"0.2.19": [], "0.2.22": None})
         self.assertEqual(self.recorded[-1][1], "error")
 
+    def test_whoever_ships_is_told_what_failed_once(self):
+        tabs = {"kind": "app_tabs", "area": "windows", "detail": "the x doesn't close it"}
+        lost = {"kind": "draft_lost", "area": "windows", "detail": "gone"}
+        said = f"{COVERS}; failed once: app_tabs"
+        verdict = self.state / "reports" / SHA / "verdict.json"
+        self.assertEqual(self.rehearse({"0.2.19": [], "0.2.22": []}, _0_2_19=[tabs])[-1], (SHA, "success", said))
+        kept = json.loads(verdict.read_text())
+        self.assertEqual((kept["covers"], kept["failed"], kept["failed_once"]),
+                         (COVERS, {}, {"0.2.19": ["app_tabs: the x doesn't close it"]}))
+        with patch.object(rehearsal, "query", return_value=answer("SUCCESS", said)), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(rehearsal.main(["require", SHA, "--bundle", BUNDLE]), 0)
+        self.assertIn("; failed once: app_tabs", output.getvalue())
+        # A refusal isn't blamed on it.
+        self.assertEqual(self.rehearse({"0.2.19": [], "0.2.22": [lost]}, _0_2_19=[tabs])[-1], (SHA, "failure", COVERS))
+        kept = json.loads(verdict.read_text())
+        self.assertEqual((kept["failed"], kept["failed_once"]),
+                         ({"0.2.22": ["draft_lost: gone"]}, {"0.2.19": ["app_tabs: the x doesn't close it"]}))
+
     def test_an_update_that_only_took_too_long_is_done_once_more(self):
         slow = {"kind": "client_waited_too_long", "area": "startup", "detail": "388 ms"}
         lost = {"kind": "draft_lost", "area": "windows", "detail": "gone"}
         tab, bot = ({"kind": f"app_{part}", "area": area, "detail": "said"} for part, area in (("tabs", "windows"), ("bot", "app")))
-        for proofs, expected in (([[]], []), ([[slow], []], []), ([[slow], [slow]], [slow]), ([[slow], [lost]], [lost]),
+        crashed = {"kind": "window_gone", "area": "windows", "detail": "said"}
+        for proofs, expected in (([[]], []), ([[tab, crashed]], [tab, crashed]), ([[slow], []], []), ([[slow], [slow]], [slow]), ([[slow], [lost]], [lost]),
                                  ([[slow], None], None), ([[slow, lost]], [slow, lost]), ([None], None),
                                  # A press in the app that failed once, or always.
                                  ([[tab], []], []), ([[tab, bot], []], []), ([[tab], [tab]], [tab]), ([[tab], [bot]], [bot]),
@@ -437,7 +465,8 @@ class Runner(unittest.TestCase):
 
             with patch.object(rehearsal, "trusting", lambda version: version), patch.object(rehearsal, "prove", prove), \
                     contextlib.redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(rehearsal.update_from("0.2.19", "feed", self.state, walk="walk.py"), expected)
+                self.assertEqual(rehearsal.update_from("0.2.19", "feed", self.state, walk="walk.py"),
+                                 (expected, proofs[0] if len(proofs) == 2 and expected == [] else []))
             self.assertEqual(left, [])
             told = [f"release-rehearsal: from 0.2.19, which is done once more: {failure['kind']}: {failure['detail']}"
                     for failure in proofs[0] or ()] if len(proofs) == 2 else []
@@ -465,7 +494,7 @@ class Runner(unittest.TestCase):
             Path(f"{script}.n").unlink(missing_ok=True)
             with patch.object(rehearsal, "trusting", lambda version: version), \
                     patch.object(rehearsal, "SCRIPTS", self.state), contextlib.redirect_stdout(io.StringIO()):
-                return rehearsal.update_from("0.2.22", "feed", self.state, walk="walk.py")
+                return rehearsal.update_from("0.2.22", "feed", self.state, walk="walk.py")[0]
 
         def report(*failures, **other):
             return whole | {"failures": list(failures)} | other
@@ -487,7 +516,7 @@ class Runner(unittest.TestCase):
             def update_from(source, *_, walk):
                 if isinstance(end := ends[source.replace(".", "_")], Exception):
                     raise end
-                return end
+                return end, []
             return patch.object(rehearsal, "update_from", update_from)
         busy, lost = rehearsal.Busy("too slow, busy"), {"kind": "draft_lost", "area": "windows", "detail": "gone"}
         with patch.object(rehearsal, "fetch_bundle", lambda *_: ("0.2.23", BUNDLE, self.state)), \
