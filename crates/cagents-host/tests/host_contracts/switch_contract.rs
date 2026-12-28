@@ -428,6 +428,10 @@ fn goes_on_without_the_one_before<T>(
     let version = Version::that_waits_for(&hold);
     service.update(version.tree());
     let second = service.served_by_another_than(service.first.id());
+    // While it starts, it gives its folders their usual mode back.
+    service.eventually("version that finished its start", || {
+        service.hello().serving.then_some(())
+    });
 
     fs::write(&hold, "").unwrap();
     let spoilt = spoil(&service);

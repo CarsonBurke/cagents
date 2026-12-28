@@ -1222,6 +1222,10 @@ mod tests {
                     "core.fsmonitor=false",
                     "-c",
                     "init.templateDir=",
+                    // Its cleanup in the background takes a worktree that is
+                    // just being added for a dead one.
+                    "-c",
+                    "maintenance.auto=false",
                 ])
                 .args(args)
                 .output()
