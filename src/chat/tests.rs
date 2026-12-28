@@ -2269,3 +2269,41 @@ fn displayed_field_keys_prefer_unique_short_labels_and_fall_back_to_ids() {
         ]
     );
 }
+
+/// Of what waited, only a message known to be all another's isn't the person's.
+/// What they sent from a shell of theirs is, without the lines around it.
+#[test]
+fn a_waiting_message_is_anothers_only_when_all_of_it_is_known_to_be() {
+    use super::QueuedMessage;
+    use crate::agent_execution::mailbox::{Party, owner_frame};
+    let words = |text: String| {
+        let message = QueuedMessage::new("queued".into(), text);
+        message.persons_text().map(std::borrow::Cow::into_owned)
+    };
+    let from = |from: &Party, body: &str| format!("{}]", owner_frame(from, body));
+    let session = Party {
+        session: Some(crate::model::TerminalId::new()),
+        title: Some("you".into()),
+        ..Party::user()
+    };
+    let sent = from(&session, "Go on");
+    assert_eq!(words(sent.clone()), None);
+    assert_eq!(
+        words(from(&Party::user(), "Go on\n\nThen stop")).as_deref(),
+        Some("Go on\n\nThen stop")
+    );
+    let away = Party {
+        device: Some("laptop".into()),
+        ..Party::user()
+    };
+    assert_eq!(words(from(&away, "Go on")), None, "only its word for it");
+
+    // A paste too long to be listed whole can end in the person's question.
+    let long = from(&session, &"x".repeat(QueuedMessage::PREVIEW_BYTES));
+    let cut = QueuedMessage::new("queued".into(), format!("{long}\nWhat is this?"));
+    assert!(cut.cut_text().is_some() && !cut.sent_by_others());
+
+    let mut with_file = QueuedMessage::new("queued".into(), sent.clone());
+    with_file.attachments = vec![super::Attachment::file("/work/plan.txt")];
+    assert_eq!(with_file.persons_text().as_deref(), Some(sent.as_str()));
+}

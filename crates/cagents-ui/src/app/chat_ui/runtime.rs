@@ -1622,16 +1622,17 @@ impl Runtime {
                         }
                         chat::QueueDelivery::NextTurn => PromptMode::Queue,
                     };
+                    // Without the lines a message of theirs sent from a shell
+                    // is framed in.
+                    let text = recall
+                        .message
+                        .persons_text()
+                        .map_or_else(|| recall.message.text.clone(), Cow::into_owned);
                     match recall.batch {
-                        Some(member) => self.return_to_batch(
-                            member,
-                            &recall.message.text,
-                            recall.message.attachments,
-                            queued,
-                        ),
-                        None => {
-                            self.take_back(&recall.message.text, recall.message.attachments, queued)
+                        Some(member) => {
+                            self.return_to_batch(member, &text, recall.message.attachments, queued)
                         }
+                        None => self.take_back(&text, recall.message.attachments, queued),
                     }
                     self.taken_back.push(recall.message.id);
                 }
@@ -1715,6 +1716,9 @@ impl Runtime {
             format!("Those messages are already with {label}, so they can't be taken back.")
         } else if !waiting.is_empty() && !self.snapshot.capabilities.queue_remove {
             format!("{label} can't give queued messages back.")
+        } else if !waiting.is_empty() && waiting.iter().all(|message| message.sent_by_others()) {
+            "You didn't write those messages, so they can't be taken back; you can still remove them."
+                .into()
         } else if !waiting.is_empty() && waiting.iter().all(|message| !message.editable) {
             "Those messages are too large to edit here, so they can't be taken back.".into()
         } else if !self.followups.is_empty() {

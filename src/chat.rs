@@ -3,6 +3,7 @@
 use crate::agent::{ActivityState, Provider, background::Background};
 use crate::model::LaunchRecipe;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 pub mod acp_levels;
 pub mod asked;
 pub mod captions;
@@ -1898,18 +1899,26 @@ impl QueuedMessage {
         }
     }
 
-    /// Whether another agent or cagents itself sent this, by what its text says
-    /// of its sender. A helper from before v0.2.23 lists an agent's prompt with
-    /// the person's messages, and saved queues still hold such ones. Words that
-    /// may be the person's own beside a sender's are never taken for theirs.
-    pub fn sent_by_others(&self) -> bool {
-        match self.cut_text() {
-            // Its end is gone, and with it what would tell whether more follows.
-            Some(beginning) => {
-                crate::agent_execution::mailbox::opens_as_frame(beginning.trim_start())
-            }
-            None => asked::sent_by_others(&self.text),
+    /// What of this the person wrote, or `None` when another agent or cagents
+    /// itself sent all of it, by what its text says of its sender. A helper
+    /// from before v0.2.23 lists an agent's prompt with the person's messages,
+    /// and saved queues still hold such ones. Words that may be the person's
+    /// are never taken for another's.
+    pub fn persons_text(&self) -> Option<Cow<'_, str>> {
+        // The end of a cut message is gone, and with it what would tell whether
+        // more follows a frame. No agent's prompt is queued with files.
+        if self.cut_text().is_some()
+            || !self.attachments.is_empty()
+            || !asked::sent_by_others(&self.text)
+        {
+            return Some(Cow::Borrowed(&self.text));
         }
+        crate::agent_execution::mailbox::persons_words(&self.text).map(Cow::Owned)
+    }
+
+    /// Whether [nothing in this](Self::persons_text) is the person's.
+    pub fn sent_by_others(&self) -> bool {
+        self.persons_text().is_none()
     }
 
     /// The beginning of the message, when that is all its text holds of it.

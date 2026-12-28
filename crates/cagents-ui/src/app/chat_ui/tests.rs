@@ -26783,6 +26783,7 @@ fn a_queue_the_daemon_lost_comes_back_to_the_draft_unsent() {
         runtime.restored_waiting,
         Some(RestoredWaiting {
             count: 2,
+            cut: 0,
             others: 0,
             whole: true,
             delivery: RecoveredDelivery::Uncertain,
@@ -26816,7 +26817,7 @@ fn a_queue_the_daemon_lost_comes_back_to_the_draft_unsent() {
 
 /// An agent's prompt, as an earlier helper saved it among the person's queued
 /// messages.
-fn prompt_of_its_owner(id: &str) -> chat::QueuedMessage {
+pub(in crate::app) fn prompt_of_its_owner(id: &str) -> chat::QueuedMessage {
     let owner = crate::agent_execution::mailbox::Party {
         lineage: None,
         session: Some(TerminalId::new()),
@@ -26879,6 +26880,64 @@ fn words_written_beside_another_agents_message_come_back() {
     );
 }
 
+/// A message the person sent from a shell comes back as they wrote it, and a
+/// file is theirs whatever it came with. Of a message saved only in part, the
+/// notice doesn't say whose it is.
+#[test]
+fn the_persons_own_framed_message_and_files_come_back() {
+    let person = crate::agent_execution::mailbox::Party::user();
+    let framed = crate::agent_execution::mailbox::owner_frame(&person, "Go on without me");
+    let shell = provider_message("queued-1", &format!("{framed}]"));
+    let mut pasted = prompt_of_its_owner("queued-2");
+    pasted.attachments = vec![Attachment::file("/project/plan.txt")];
+    let long = "x".repeat(chat::QueuedMessage::PREVIEW_BYTES);
+    let cut = provider_message(
+        "queued-3",
+        &format!("{}\n{long}\nWhy?", prompt_of_its_owner("").text),
+    );
+    let queue = vec![shell.clone(), pasted.clone(), cut];
+    let (app, card) = reopen_with_saved_queue("old", queue, vec![]);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer.text().trim(),
+        format!("Go on without me\n{}\ntyped after", pasted.text)
+    );
+    assert_eq!(runtime.attachments, pasted.attachments);
+    let notice = runtime.restored_waiting.unwrap();
+    assert_eq!((notice.count, notice.cut, notice.others), (2, 1, 0));
+    assert!(notice.caption().ends_with(
+        "A long message was still queued when this chat stopped. Only part of it was saved, so it isn’t in your draft."
+    ));
+
+    // Taking it back does the same.
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = provider_queue(&mut app, vec![shell]);
+    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+    settle(&mut app, card, Ok(()));
+    provider_drops(&mut app, target, &handle, "queued-1", Some(true));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text().trim(),
+        "Go on without me"
+    );
+}
+
+/// A press that can take nothing back, as another agent sent all that waits,
+/// says so.
+#[test]
+fn taking_back_only_anothers_messages_says_why_not() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, _handle) = provider_queue(&mut app, vec![prompt_of_its_owner("queued-1")]);
+    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer_note(),
+        Some(
+            "You didn't write those messages, so they can't be taken back; you can still remove them."
+        )
+    );
+    assert!(runtime.recalling.is_empty());
+}
+
 /// The notice describes the draft, so it goes when the draft does: sent,
 /// as soon as it leaves the composer, or cleared away by hand.
 #[test]
@@ -26913,6 +26972,7 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
     assert_eq!(
         RestoredWaiting {
             count: 1,
+            cut: 0,
             others: 0,
             whole: true,
             delivery: RecoveredDelivery::Undelivered,
@@ -26923,6 +26983,7 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
     assert_eq!(
         RestoredWaiting {
             count: 1,
+            cut: 0,
             others: 0,
             whole: true,
             delivery: RecoveredDelivery::Uncertain,
@@ -26933,6 +26994,7 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
     assert_eq!(
         RestoredWaiting {
             count: 3,
+            cut: 0,
             others: 0,
             whole: false,
             delivery: RecoveredDelivery::Uncertain,
@@ -26953,6 +27015,7 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
         runtime.restored_waiting,
         Some(RestoredWaiting {
             count: 1,
+            cut: 0,
             others: 0,
             whole: false,
             delivery: RecoveredDelivery::Uncertain,
@@ -26987,6 +27050,7 @@ fn a_queue_the_new_provider_still_lists_stays_with_the_provider() {
             runtime.restored_waiting,
             Some(RestoredWaiting {
                 count: 1,
+                cut: 0,
                 others: 0,
                 whole: false,
                 delivery: RecoveredDelivery::Uncertain,

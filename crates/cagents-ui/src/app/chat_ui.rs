@@ -4431,6 +4431,9 @@ impl RecoveredDelivery {
 struct RestoredWaiting {
     /// How many of the person's messages came back.
     count: usize,
+    /// How many were saved only by their beginning, which is no message to
+    /// send and may not even be the person's.
+    cut: usize,
     /// How many another agent or cagents sent. Their words never go in the
     /// draft, from where they would be sent as the person's: the run or message
     /// they came as says to its sender how it ended.
@@ -4451,21 +4454,26 @@ impl RestoredWaiting {
         let mut attachments = Vec::new();
         let mut notice = Self {
             count: 0,
+            cut: 0,
             others: 0,
             whole: true,
             delivery,
         };
         for message in messages {
-            if message.sent_by_others() {
-                notice.others += 1;
+            if message.cut_text().is_some() {
+                notice.cut += 1;
                 continue;
             }
+            let Some(words) = message.persons_text() else {
+                notice.others += 1;
+                continue;
+            };
             notice.count += 1;
             notice.whole &= message.editable;
             if !message.editable {
                 continue;
             }
-            let body = message.text.trim_end();
+            let body = words.trim_end();
             if !body.is_empty() {
                 if !text.is_empty() {
                     text.push('\n');
@@ -4481,7 +4489,7 @@ impl RestoredWaiting {
                 }
             }
         }
-        (notice.count + notice.others != 0).then_some((text, attachments, notice))
+        (notice.count + notice.cut + notice.others != 0).then_some((text, attachments, notice))
     }
 
     fn including(self, previous: Option<Self>) -> Self {
@@ -4493,6 +4501,7 @@ impl RestoredWaiting {
             .any(|notice| notice.count != 0 && notice.delivery == RecoveredDelivery::Uncertain);
         Self {
             count: self.count + previous.count,
+            cut: self.cut + previous.cut,
             others: self.others + previous.others,
             whole: self.whole && previous.whole,
             delivery: if uncertain {
@@ -4505,7 +4514,7 @@ impl RestoredWaiting {
 
     /// What is left to say once the draft it describes is cleared away.
     fn without_draft(self) -> Option<Self> {
-        (self.others != 0).then_some(Self {
+        (self.cut + self.others != 0).then_some(Self {
             count: 0,
             whole: true,
             ..self
@@ -4513,6 +4522,16 @@ impl RestoredWaiting {
     }
 
     fn caption(self) -> String {
+        let cut = match self.cut {
+            0 => None,
+            1 => Some(
+                "A long message was still queued when this chat stopped. Only part of it was saved, so it isn’t in your draft."
+                    .to_owned(),
+            ),
+            count => Some(format!(
+                "{count} long messages were still queued when this chat stopped. Only part of each was saved, so they aren’t in your draft."
+            )),
+        };
         let others = match self.others {
             0 => None,
             1 => Some(
@@ -4523,8 +4542,9 @@ impl RestoredWaiting {
                 "{count} messages that you didn’t write were still queued when this chat stopped. They aren’t in your draft."
             )),
         };
+        let left_out: Vec<_> = cut.into_iter().chain(others).collect();
         if self.count == 0 {
-            return others.unwrap_or_default();
+            return left_out.join(" ");
         }
         let mut text = match (self.delivery, self.count) {
             (RecoveredDelivery::Undelivered, 1) =>
@@ -4541,9 +4561,9 @@ impl RestoredWaiting {
                 " Only part of what was queued could be restored; check it before sending.",
             );
         }
-        if let Some(others) = others {
+        for left_out in left_out {
             text.push(' ');
-            text.push_str(&others);
+            text.push_str(&left_out);
         }
         text
     }

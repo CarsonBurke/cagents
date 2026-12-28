@@ -7,6 +7,7 @@
 //! as a whole, even where that is that nothing is left.
 
 use super::*;
+use crate::agent_execution::mailbox;
 use crate::model::{
     ChatDraftDelivery, KeptChatDraft, ProjectChannel, RecoveredChatPrompts, SavedQueue, SentAfter,
     UpdateHeldPrompt,
@@ -125,7 +126,7 @@ pub(in crate::app) fn kept_draft_prompt(draft: &KeptChatDraft) -> Option<Prompt>
     let mut attachments = Vec::new();
     for sent in &draft.unconfirmed {
         if !sent.text.trim().is_empty() {
-            parts.push(sent.text.as_str());
+            parts.push(Cow::Borrowed(sent.text.as_str()));
         }
         for attachment in &sent.attachments {
             if !attachments.contains(attachment) {
@@ -134,8 +135,19 @@ pub(in crate::app) fn kept_draft_prompt(draft: &KeptChatDraft) -> Option<Prompt>
         }
     }
     for waiting in &draft.waiting {
-        if !waiting.text.trim().is_empty() {
-            parts.push(waiting.text.as_str());
+        // The beginning of what may be another agent's message is listed as
+        // unsent, but can't be sent as the person's.
+        if waiting
+            .cut_text()
+            .is_some_and(|text| mailbox::opens_as_frame(text.trim_start()))
+        {
+            continue;
+        }
+        let Some(text) = waiting.persons_text() else {
+            continue;
+        };
+        if !text.trim().is_empty() {
+            parts.push(text);
         }
         for attachment in &waiting.attachments {
             if !attachments.contains(attachment) {
@@ -144,7 +156,7 @@ pub(in crate::app) fn kept_draft_prompt(draft: &KeptChatDraft) -> Option<Prompt>
         }
     }
     if !draft.text.trim().is_empty() {
-        parts.push(draft.text.as_str());
+        parts.push(Cow::Borrowed(draft.text.as_str()));
     }
     for attachment in &draft.attachments {
         if !attachments.contains(attachment) {
