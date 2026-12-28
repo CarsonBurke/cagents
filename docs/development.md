@@ -3492,6 +3492,18 @@ Compile first, with one narrow check or test, only a data migration, a change th
 deletes or rewrites a person's data, one to a permission or security boundary, or
 one to shutdown or update.
 
+Before asking for that review, and after each push, the author runs the landing's
+own checks. They take seconds and need no build:
+
+```sh
+scripts/land-pr 1234 -R CarsonBurke/cagents --dry-run
+```
+
+It names everything that would stop the landing, not only the first thing, and
+works on a draft. Fix what the branch causes before the review: fixed afterwards,
+it changes the head, which then has to be reviewed again. A hold or a failing
+`main` only delays the landing.
+
 ```sh
 scripts/land-pr 1234 -R CarsonBurke/cagents --expect-head FULL_SHA
 ```
@@ -3545,10 +3557,11 @@ while GitHub works that out. The merge with the current `main` must pass
 `scripts/check-older-clients`, and `scripts/check-protocol-contract` when it
 changes what that covers: two PRs can take the same protocol number, and
 `main`'s own runs skip commits. It must also add no problem that
-`scripts/check-docs-links` finds: a link to a heading the guides don't have, or a
-section of the user guide that no page in `website/lib/docs.js` shows, stops the
-website deploying. Run that script after renaming a heading; it needs none of the
-website's packages.
+`scripts/check-docs-links` finds: a link to a heading the guides don't have, a
+section of the user guide that no page in `website/lib/docs.js` shows, or a guide
+that file has neither on a page nor in `UNPUBLISHED_DOCS`, stops the website
+deploying. Run that script after renaming a heading or adding a guide; it needs
+none of the website's packages.
 
 It must not define a Rust item twice either. Two PRs that each add the same
 method, function, type, field or enum variant merge without a conflict, are each
@@ -3676,8 +3689,9 @@ and pushes it plainly. It never rebases or force-pushes, and a push rejected
 because someone else pushed stops the landing. Pull the branch afterwards if
 you keep working on it.
 
-`--dry-run` makes the same checks, prints the
-squash message it would use, and pushes and merges nothing; when it would
+`--dry-run` makes the same checks and goes on past a refusal to report the rest.
+With nothing in the way it prints the squash message it would use. It pushes and
+merges nothing; when it would
 first push a merge with `main`, it says so rather than judge the current
 head. Exit status: 0 merged (for a dry run, nothing in the way), 3 conflicts with
 `main`, 4 the head moved, 5 refused, 2 usage, 1 anything else. Offline coverage, `python3 -I -B tests/land_pr.py

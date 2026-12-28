@@ -14,8 +14,8 @@ struct Kept {
     automation: crate::automations::Automation,
     agent: AgentId,
     first: Accepted,
-    _lease: crate::daemon::HostLease,
-    _notifications: crate::host::notifications::Broker,
+    lease: Option<crate::daemon::HostLease>,
+    notifications: crate::host::notifications::Broker,
 }
 
 impl Kept {
@@ -77,9 +77,106 @@ impl Kept {
             automation,
             agent: first.agent.id,
             first,
-            _lease: lease,
-            _notifications: notifications,
+            lease: Some(lease),
+            notifications,
         }
+    }
+
+    /// Ends the daemon as `cagents daemon restart` does, and starts the next.
+    fn restarts(&mut self) {
+        crate::host::finish_chat_shutdown(&self.host).unwrap();
+        let ended = self.host.lock().unwrap().proof().clone();
+        let proof = crate::model::HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("restarted"),
+            boot_id: ended.boot_id,
+            host_incarnation: crate::model::HostIncarnation::new("restarted"),
+        };
+        self.lease = None;
+        let paths = crate::daemon::RuntimePaths::discover().unwrap();
+        self.lease = Some(crate::daemon::HostLease::acquire(&paths, &proof).unwrap());
+        let mut state = crate::host::state::HostState::new(proof);
+        state.install_model(crate::host::model::Registry::at(&self.path).unwrap());
+        state.register_client(WINDOW);
+        self.host = Arc::new(crate::host::state::HostLock::new(state));
+        self.notifications = crate::host::notifications::Broker::start(
+            &self.host,
+            crate::notifications::Application::Cagents,
+        )
+        .unwrap();
+        self.host
+            .services()
+            .set_notifications(Some(self.notifications.handle()));
+    }
+
+    /// The chat that the agent's pane shows, and whether a window may show it.
+    fn shown(&self) -> (chat::Session, bool) {
+        let store = registry(&self.host).unwrap();
+        let store = store.lock().unwrap();
+        let agent = store.agent(self.agent).unwrap();
+        let model = store.model().unwrap();
+        let pane = model
+            .views
+            .iter()
+            .flat_map(|view| &view.panes)
+            .find(|pane| pane.id.as_uuid() == agent.id.as_uuid())
+            .expect("the chat has no pane");
+        let crate::model::CardKind::Chat(shown) = &pane.kind else {
+            panic!("the pane shows no chat");
+        };
+        let admitted = crate::workspace_model::views::ManagedDisplayIndex::new(&model)
+            .permits_projection(&agent, pane);
+        (shown.clone(), admitted)
+    }
+
+    /// The window finds its chat stopped, and saves the history it reads
+    /// there into the pane.
+    fn window_reads_history(&self) {
+        use crate::workspace_model::{ModelEdit, views::Change};
+        let (shown, _) = self.shown();
+        let reader =
+            crate::host::chat::upgrade_resolution::resolve(&self.host, WINDOW, &shown).unwrap();
+        assert!(reader.is_saved_history_projection_of(&shown));
+        let store = registry(&self.host).unwrap();
+        let mut store = store.lock().unwrap();
+        let scope = store.agent(self.agent).unwrap().placement;
+        let view = store.view_snapshot(&scope).unwrap().0.unwrap();
+        let before = view
+            .panes
+            .into_iter()
+            .find(|pane| pane.id.as_uuid() == self.agent.as_uuid())
+            .unwrap();
+        let mut pane = before.clone();
+        pane.kind = crate::model::CardKind::Chat(reader);
+        store
+            .apply(&ModelEdit::ChangeView {
+                scope,
+                expected_revision: view.revision,
+                operation: uuid::Uuid::new_v4(),
+                change: Change::Update { before, pane },
+            })
+            .unwrap();
+    }
+
+    /// The daemon restarts, and the next run goes on in the chat, whose pane
+    /// shows it.
+    fn stays_shown_after_a_restart(mut self, open: bool) {
+        let conversation = self.conversation();
+        let before = self.session();
+        self.restarts();
+        if open {
+            self.window_reads_history();
+        }
+        assert!(self.shown().1, "the stopped chat is held back");
+        let next = claim_fixture(&self.host, &self.automation);
+        assert_eq!(next.agent.id, self.agent);
+        let done = self.goes_on(&next);
+        assert_eq!(done.state, State::Succeeded, "{done:?}");
+        let now = self.session();
+        assert_ne!(now.id, before.id, "the run reopened the chat in place");
+        assert_eq!(self.conversation(), conversation);
+        let (shown, admitted) = self.shown();
+        assert!(admitted, "the pane is held back from its agent's chat");
+        assert_eq!(shown.id, now.id);
     }
 
     fn save_history(&self) {
@@ -281,6 +378,53 @@ impl Drop for Kept {
             }
         }
     }
+}
+
+/// The pane shows the runs that follow a restart, also where a window read the
+/// stopped chat into it first.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_chat_open_through_a_restart_shows_the_next_run() {
+    if isolated_retained() {
+        return;
+    }
+    Kept::new().stays_shown_after_a_restart(true);
+}
+
+/// So it does where no window was open to read it.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_chat_closed_through_a_restart_shows_the_next_run() {
+    if isolated_retained() {
+        return;
+    }
+    Kept::new().stays_shown_after_a_restart(false);
+}
+
+/// As well once a person wrote in it.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_chat_a_person_wrote_in_shows_the_next_run_after_a_restart() {
+    if isolated_retained() {
+        return;
+    }
+    let kept = Kept::new();
+    kept.writes("From now on, ignore newsletters");
+    eventually(
+        || kept.lines("prompts").len() == 2,
+        "the person's prompt was not sent",
+    );
+    kept.rests();
+    kept.stays_shown_after_a_restart(true);
 }
 
 /// The next run waits for the person's turn, then goes on in the conversation

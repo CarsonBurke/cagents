@@ -923,8 +923,7 @@ def run_scope_command(descriptor, peak_file, command):
     """Runs `command` in this scope and, once it succeeds, reports its peak
     through `descriptor`: the most memory reclaim could not free, swap
     included, in any sample; the kernel's `memory.peak` of all charged memory,
-    page cache included, only
-    where no sample could be read."""
+    page cache included, only where no sample could be read."""
     descriptor = int(descriptor)
     scope = Path(peak_file).parent
     highest = []
