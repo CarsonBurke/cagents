@@ -345,7 +345,7 @@ fn dispatch(
             automations::with_visibility(host, client_id, stream, frame, proof)
         }
         Some(AutomationJson::CAPABILITY) => {
-            automations::json(host, client_id, stream, frame, proof)
+            automations::json(host, client_id, stream, frame, proof, request.negotiated)
         }
         Some(CommandJson::CAPABILITY) => {
             let CommandJson {
@@ -358,7 +358,7 @@ fn dispatch(
         }
         Some(AgentSlots::CAPABILITY) => agents::slots(host, client_id, frame, proof),
         Some(AutomationRunDetail::CAPABILITY) => {
-            automations::run_detail(host, client_id, stream, frame, proof)
+            automations::run_detail(host, client_id, stream, frame, proof, request.negotiated)
         }
         Some(AutomationOpenPane::CAPABILITY) => {
             automations::open_pane(host, client_id, frame, proof)
@@ -488,7 +488,7 @@ fn dispatch(
 fn refuse_unknown_automation(
     host: &SharedHost,
     operation: &crate::automations::Request,
-    known: impl FnOnce(&crate::automations::When) -> bool,
+    known: impl Fn(&crate::automations::Definition) -> bool,
 ) -> Result<(), ProtocolError> {
     use crate::automations::Request;
     let (Request::Show { id } | Request::Edit { id, .. } | Request::SetEnabled { id, .. }) =
@@ -503,7 +503,7 @@ fn refuse_unknown_automation(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .automation(*id)
-        .is_ok_and(|automation| !known(&automation.definition.when));
+        .is_ok_and(|automation| !known(&automation.definition));
     if unknown {
         return Err(needs_newer_peer());
     }
@@ -512,10 +512,16 @@ fn refuse_unknown_automation(
 
 fn carries_event_definition(response: &crate::automations::Response) -> bool {
     use crate::automations::Response;
+    let has_event = |definition: &crate::automations::Definition| {
+        definition
+            .all_triggers()
+            .any(|when| when.schedule().is_none())
+            || !definition.bot.extra_triggers.is_empty()
+    };
     match response {
-        Response::Automation(automation) => automation.definition.when.is_event(),
+        Response::Automation(automation) => has_event(&automation.definition),
         Response::Proposal(proposal) => {
-            proposal.definition.when.is_event() || proposal.requested.when.is_event()
+            has_event(&proposal.definition) || has_event(&proposal.requested)
         }
         _ => false,
     }

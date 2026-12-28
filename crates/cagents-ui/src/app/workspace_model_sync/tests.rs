@@ -2501,6 +2501,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
             command: None,
             precheck: None,
             builtin: None,
+            bot: Default::default(),
         },
         firing: Firing {
             id: uuid::Uuid::new_v4(),
@@ -2526,6 +2527,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
             command: None,
             agreed_command: None,
             diagnostic: None,
+            trigger_source: None,
         },
         agent: Some(automated),
         run: None,

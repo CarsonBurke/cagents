@@ -26,6 +26,72 @@ pub const MAX_LIFECYCLE_EVENTS: usize = 256;
 pub const MAX_CONCURRENT_PRECHECKS: usize = 4;
 pub const DEFAULT_PRECHECK_SECONDS: u32 = 30;
 pub const MAX_PRECHECK_SECONDS: u32 = 300;
+pub const MIN_COMMAND_TRIGGER_INTERVAL_SECONDS: u32 = 10;
+pub const DEFAULT_COMMAND_TRIGGER_INTERVAL_SECONDS: u32 = 60;
+pub const MAX_COMMAND_TRIGGER_INTERVAL_SECONDS: u32 = 24 * 60 * 60;
+pub const MAX_TRIGGER_INPUT_BYTES: usize = 64 * 1024;
+pub const MAX_TRIGGER_SOURCE_BYTES: usize = 128;
+pub const MAX_EXTRA_TRIGGERS: usize = 16;
+
+/// Payload carried when an external caller (such as `cagents bot trigger`)
+/// fires a bot with event data.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalTrigger {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl ExternalTrigger {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(input) = &self.input {
+            if input.len() > MAX_TRIGGER_INPUT_BYTES {
+                return Err(format!(
+                    "Trigger input must fit within {MAX_TRIGGER_INPUT_BYTES} bytes"
+                ));
+            }
+            if input.contains('\0') {
+                return Err("Trigger input cannot contain NUL bytes".into());
+            }
+        }
+        if let Some(source) = &self.source
+            && (source.len() > MAX_TRIGGER_SOURCE_BYTES || source.chars().any(char::is_control))
+        {
+            return Err(format!(
+                "Trigger source must be a single line up to {MAX_TRIGGER_SOURCE_BYTES} bytes without control characters"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Additional bot presentation, workspace-scoping, and multi-trigger options
+/// flattened onto [`Definition`] in JSON.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotOptions {
+    /// Whether this bot is pinned in the sidebar's Bots section.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// Whether this bot runs in a project-agnostic workspace rather than a
+    /// single open project checkout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub project_agnostic: bool,
+    /// Additional triggers attached to this bot beyond its primary `when`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_triggers: Vec<When>,
+}
+
+impl BotOptions {
+    pub fn is_default(&self) -> bool {
+        !self.pinned && !self.project_agnostic && self.extra_triggers.is_empty()
+    }
+}
+
+/// Deterministic daemon-owned workspace directory for a project-agnostic bot.
+pub fn bot_workspace_dir(data_dir: &std::path::Path, id: Uuid) -> std::path::PathBuf {
+    data_dir.join("bots").join(id.to_string())
+}
 /// What a run's diagnostic starts with that lists what ended with its chat.
 pub const STOPPED_WITH_IT: &str =
     "What its agent had left running in the background stopped with it: ";
@@ -83,6 +149,10 @@ pub enum Request {
         /// See [`Request::shown_command`].
         #[serde(skip)]
         shown_command: Option<u64>,
+        /// Optional external trigger payload (`input` and `source` label).
+        /// Carried only by [`crate::terminal_ipc::named::AutomationJson`].
+        #[serde(skip)]
+        external: Option<ExternalTrigger>,
     },
     Cancel {
         id: Uuid,
@@ -166,6 +236,20 @@ impl Request {
             Self::SetEnabled { shown_command, .. } | Self::RunNow { shown_command, .. } => {
                 Some(shown_command)
             }
+            _ => None,
+        }
+    }
+
+    pub fn external_trigger(&self) -> Option<&ExternalTrigger> {
+        match self {
+            Self::RunNow { external, .. } => external.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn external_trigger_mut(&mut self) -> Option<&mut Option<ExternalTrigger>> {
+        match self {
+            Self::RunNow { external, .. } => Some(external),
             _ => None,
         }
     }
@@ -765,10 +849,33 @@ pub enum When {
         #[serde(default = "one")]
         at_once: u32,
     },
+    /// Triggered externally via CLI (`cagents bot trigger`), script/webhook,
+    /// or direct conversation in chat.
+    External {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    /// Runs an arbitrary shell command on an interval in the bot's workspace;
+    /// exit status 0 wakes the bot and passes stdout as the trigger payload.
+    ShellCommand {
+        command: String,
+        #[serde(default = "default_command_trigger_interval")]
+        interval_seconds: u32,
+        #[serde(default = "default_precheck_seconds")]
+        timeout_seconds: u32,
+    },
 }
 
 fn one() -> u32 {
     1
+}
+
+fn default_command_trigger_interval() -> u32 {
+    DEFAULT_COMMAND_TRIGGER_INTERVAL_SECONDS
+}
+
+fn default_precheck_seconds() -> u32 {
+    DEFAULT_PRECHECK_SECONDS
 }
 
 impl When {
@@ -777,7 +884,9 @@ impl When {
             Self::Schedule(schedule) => Some(schedule),
             Self::PermissionPrompt { .. }
             | Self::PullRequestMerged { .. }
-            | Self::StewardQueue { .. } => None,
+            | Self::StewardQueue { .. }
+            | Self::External { .. }
+            | Self::ShellCommand { .. } => None,
         }
     }
 
@@ -786,14 +895,16 @@ impl When {
             Self::Schedule(schedule) => Some(schedule),
             Self::PermissionPrompt { .. }
             | Self::PullRequestMerged { .. }
-            | Self::StewardQueue { .. } => None,
+            | Self::StewardQueue { .. }
+            | Self::External { .. }
+            | Self::ShellCommand { .. } => None,
         }
     }
 
     /// Where the event that starts it may happen, when an event does.
     pub fn scope(&self) -> Option<PromptScope> {
         match self {
-            Self::Schedule(_) => None,
+            Self::Schedule(_) | Self::External { .. } | Self::ShellCommand { .. } => None,
             Self::PermissionPrompt { scope }
             | Self::PullRequestMerged { scope }
             | Self::StewardQueue { scope, .. } => Some(*scope),
@@ -816,6 +927,16 @@ impl When {
         matches!(self, Self::StewardQueue { .. })
     }
 
+    /// Whether external CLI/push calls trigger this bot.
+    pub fn is_external(&self) -> bool {
+        matches!(self, Self::External { .. })
+    }
+
+    /// Whether a shell command trigger wakes this bot.
+    pub fn is_shell_command(&self) -> bool {
+        matches!(self, Self::ShellCommand { .. })
+    }
+
     /// How many of its runs may be under way at once.
     pub fn at_once(&self) -> usize {
         match self {
@@ -825,9 +946,84 @@ impl When {
     }
 
     /// Whether an event starts it, rather than a schedule. One an event
-    /// starts has no next occurrence and can't be run by hand.
+    /// starts has no next occurrence.
     pub fn is_event(&self) -> bool {
         !matches!(self, Self::Schedule(_))
+    }
+
+    /// Redacted copy for `Summary` list rows (which omit shell commands and
+    /// prompts).
+    pub fn list_redacted(&self) -> Self {
+        match self {
+            Self::ShellCommand {
+                interval_seconds,
+                timeout_seconds,
+                ..
+            } => Self::ShellCommand {
+                command: String::new(),
+                interval_seconds: *interval_seconds,
+                timeout_seconds: *timeout_seconds,
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// Concise human description of this trigger, suitable for bot lists and
+    /// inspector rows.
+    pub fn trigger_summary(&self) -> String {
+        match self {
+            Self::Schedule(schedule) => schedule.pattern.phrase(),
+            Self::PermissionPrompt {
+                scope: PromptScope::Everywhere,
+            } => "Agent permission prompt".into(),
+            Self::PermissionPrompt {
+                scope: PromptScope::Project,
+            } => "Permission prompt in project".into(),
+            Self::PullRequestMerged {
+                scope: PromptScope::Everywhere,
+            } => "Pull request merged".into(),
+            Self::PullRequestMerged {
+                scope: PromptScope::Project,
+            } => "PR merged in project".into(),
+            Self::StewardQueue {
+                scope: PromptScope::Everywhere,
+                ..
+            } => "Steward queue".into(),
+            Self::StewardQueue {
+                scope: PromptScope::Project,
+                ..
+            } => "Steward queue in project".into(),
+            Self::External { label: Some(label) } if !label.trim().is_empty() => {
+                label.trim().to_owned()
+            }
+            Self::External { .. } => "CLI / external trigger".into(),
+            Self::ShellCommand {
+                command,
+                interval_seconds,
+                ..
+            } => {
+                let every = if *interval_seconds > 0 && *interval_seconds % 3600 == 0 {
+                    format!("{}h", interval_seconds / 3600)
+                } else if *interval_seconds > 0 && *interval_seconds % 60 == 0 {
+                    format!("{}m", interval_seconds / 60)
+                } else {
+                    format!("{interval_seconds}s")
+                };
+                let mut lines = command.trim().lines();
+                let preview = lines.next().unwrap_or("");
+                let has_more_lines = lines.next().is_some();
+                if preview.is_empty() {
+                    format!("Shell command · every {every}")
+                } else if preview.chars().count() > 36 {
+                    let truncated: String = preview.chars().take(36).collect();
+                    format!("Every {every} · {truncated}…")
+                } else if has_more_lines {
+                    format!("Every {every} · {preview}…")
+                } else {
+                    format!("Every {every} · {preview}")
+                }
+            }
+        }
     }
 
     /// What starts an automation an event starts, as a list or editor
@@ -855,6 +1051,8 @@ impl When {
                 scope: PromptScope::Project,
                 ..
             } => Some("When the steward queue has items of this project"),
+            Self::External { .. } => Some("When triggered externally or via CLI"),
+            Self::ShellCommand { .. } => Some("When a command trigger succeeds"),
         }
     }
 }
@@ -955,6 +1153,20 @@ pub struct UnsentAutomation {
     pub precheck: bool,
     pub shell: String,
     pub timeout: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub project_agnostic: bool,
+    #[serde(default)]
+    pub extra_triggers: Vec<When>,
+    #[serde(default)]
+    pub trigger_label: String,
+    #[serde(default)]
+    pub trigger_command: String,
+    #[serde(default)]
+    pub trigger_interval: String,
+    #[serde(default)]
+    pub trigger_timeout: String,
 }
 
 fn readable_definition<'de, D: serde::Deserializer<'de>>(
@@ -1056,9 +1268,65 @@ pub struct Definition {
     /// definition it started from; see [`builtin`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin: Option<builtin::Reference>,
+    /// Bot presentation, project-agnostic scoping, and extra triggers.
+    /// Flattened into JSON so existing default definitions stay byte-identical.
+    #[serde(flatten, default)]
+    pub bot: BotOptions,
 }
 
 impl Definition {
+    /// Every trigger attached to this bot: its primary trigger followed by any
+    /// additional triggers.
+    pub fn all_triggers(&self) -> impl Iterator<Item = &When> {
+        std::iter::once(&self.when).chain(self.bot.extra_triggers.iter())
+    }
+
+    pub fn has_schedule(&self) -> bool {
+        self.all_triggers().any(|when| when.schedule().is_some())
+    }
+
+    pub fn has_permission_prompt(&self) -> bool {
+        self.all_triggers().any(When::answers_prompts)
+    }
+
+    pub fn has_pull_request_merged(&self) -> bool {
+        self.all_triggers()
+            .any(|when| matches!(when, When::PullRequestMerged { .. }))
+    }
+
+    pub fn has_steward(&self) -> bool {
+        self.all_triggers().any(When::stewards)
+    }
+
+    pub fn has_external(&self) -> bool {
+        self.all_triggers().any(When::is_external)
+    }
+
+    pub fn has_shell_command(&self) -> bool {
+        self.all_triggers().any(When::is_shell_command)
+    }
+
+    /// Whether a manual "Run now" (without an event payload) is supported for
+    /// this bot: schedules, external triggers, shell-command bots, and
+    /// permission-prompt answerers all support manual runs.
+    pub fn can_run_manually(&self) -> bool {
+        self.has_schedule()
+            || self.has_external()
+            || self.has_shell_command()
+            || self.has_permission_prompt()
+    }
+
+    /// Whether an external / CLI trigger payload (`cagents bot trigger`) may
+    /// start this bot.
+    pub fn accepts_external_trigger(&self) -> bool {
+        self.has_external() || self.has_schedule() || self.has_shell_command()
+    }
+
+    /// Whether this bot runs in a project-agnostic workspace.
+    pub fn is_project_agnostic(&self) -> bool {
+        self.bot.project_agnostic
+    }
+
     /// Which chat each run goes to, as whoever approves it reads.
     pub fn each_run(&self) -> String {
         match (self.session_mode, self.reuse_minutes) {
@@ -1071,21 +1339,33 @@ impl Definition {
         }
     }
 
-    /// Name, visibility and reuse time are presentation settings: none
+    /// Name, visibility, reuse time and pinned are presentation settings: none
     /// changes what a run may do, so changing one keeps the person's
     /// consent and the automation's schedule.
     pub fn same_execution_as(&self, other: &Self) -> bool {
         self.same_instructions_as(other)
             && self.same_launch_as(other)
             && self.when == other.when
+            && self.bot.project_agnostic == other.bot.project_agnostic
+            && self.bot.extra_triggers == other.bot.extra_triggers
             && self.precheck == other.precheck
     }
 
     /// Whether `saved` is what the daemon kept of this one: it fills in what
-    /// a saved command is called and says, and a visibility left out.
+    /// a saved command is called and says, a daemon-assigned project-agnostic
+    /// bot workspace, and a visibility left out.
     pub fn saved_as(&self, saved: &Self) -> bool {
         let mut kept = self.clone();
         kept.visibility = kept.visibility.or(saved.visibility);
+        if self.bot.project_agnostic
+            && saved.bot.project_agnostic
+            && self.agent.target.directory.as_os_str().is_empty()
+            && self.agent.target.repository.as_os_str().is_empty()
+            && self.agent.target.placement.is_none()
+            && saved.agent.target.placement.is_none()
+        {
+            kept.agent.target = saved.agent.target.clone();
+        }
         if let (Some(command), Some(other)) = (&self.command, &saved.command) {
             if !command.same_run_as(other) {
                 return false;
@@ -1169,9 +1449,14 @@ impl Definition {
                 ));
             }
         }
+        let mut spec = self.agent.clone();
+        if self.bot.project_agnostic && spec.target.directory.as_os_str().is_empty() {
+            spec.target.directory = std::path::PathBuf::from("/bot");
+            spec.target.repository = std::path::PathBuf::from("/bot");
+        }
         agent_execution::Submit {
             name: None,
-            destination: agent_execution::Destination::New(self.agent.clone()),
+            destination: agent_execution::Destination::New(spec),
             prompt: match &self.command {
                 // The daemon fills in the command's own.
                 Some(_) if self.prompt.is_empty() => self.name.clone(),
@@ -1201,52 +1486,129 @@ impl Definition {
                 ));
             }
         }
-        match &self.when {
-            When::Schedule(schedule) => {
-                schedule.pattern.expression()?;
-                if schedule.timezone.is_empty()
-                    || schedule.timezone.len() > 128
-                    || schedule.timezone.chars().any(char::is_whitespace)
-                    || schedule.timezone.chars().any(char::is_control)
-                {
-                    return Err(
-                        "Choose an explicit IANA timezone, such as America/Vancouver".into(),
-                    );
-                }
+        if self.bot.extra_triggers.len() > MAX_EXTRA_TRIGGERS {
+            return Err(format!(
+                "A bot can have at most {MAX_EXTRA_TRIGGERS} additional triggers"
+            ));
+        }
+        if !self.bot.extra_triggers.is_empty()
+            && (self.when.answers_prompts() || self.when.stewards())
+        {
+            return Err(
+                "Permission-prompt and steward-queue bots cannot combine with additional triggers"
+                    .into(),
+            );
+        }
+        for extra in &self.bot.extra_triggers {
+            if matches!(
+                extra,
+                When::PermissionPrompt { .. }
+                    | When::PullRequestMerged { .. }
+                    | When::StewardQueue { .. }
+            ) {
+                return Err(
+                    "Permission prompt, pull request merge, and steward queue triggers must be the bot's primary trigger"
+                        .into(),
+                );
             }
-            When::PermissionPrompt { .. } => {
-                // An agent is stopped until its prompt is answered; a precheck
-                // would only hold it longer.
-                if self.precheck.is_some() {
-                    return Err(
-                        "An automation that answers permission prompts runs without a precheck"
-                            .into(),
-                    );
-                }
-                prompts::check_answerer(&self.agent)?;
+        }
+        for trigger in self.all_triggers() {
+            if self.bot.project_agnostic
+                && matches!(
+                    trigger,
+                    When::PermissionPrompt {
+                        scope: PromptScope::Project
+                    } | When::PullRequestMerged {
+                        scope: PromptScope::Project
+                    } | When::StewardQueue {
+                        scope: PromptScope::Project,
+                        ..
+                    }
+                )
+            {
+                return Err(
+                    "Project-agnostic bots cannot be scoped to a single project; choose Everywhere."
+                        .into(),
+                );
             }
-            When::PullRequestMerged { .. } => {}
-            When::StewardQueue { at_once, .. } => {
-                // Each run is about other work in another folder.
-                if self.session_mode == SessionMode::Reuse {
-                    return Err(
-                        "An automation that works through the steward queue starts a new agent for each item"
-                            .into(),
-                    );
+            match trigger {
+                When::Schedule(schedule) => {
+                    schedule.pattern.expression()?;
+                    if schedule.timezone.is_empty()
+                        || schedule.timezone.len() > 128
+                        || schedule.timezone.chars().any(char::is_whitespace)
+                        || schedule.timezone.chars().any(char::is_control)
+                    {
+                        return Err(
+                            "Choose an explicit IANA timezone, such as America/Vancouver".into(),
+                        );
+                    }
                 }
-                // A precheck runs in the automation's own folder and would
-                // take the item before it is known whether anything runs.
-                if self.precheck.is_some() {
-                    return Err(
-                        "An automation that works through the steward queue runs without a precheck"
-                            .into(),
-                    );
+                When::PermissionPrompt { .. } => {
+                    if self.precheck.is_some() {
+                        return Err(
+                            "An automation that answers permission prompts runs without a precheck"
+                                .into(),
+                        );
+                    }
+                    prompts::check_answerer(&self.agent)?;
                 }
-                let most = crate::candidates::steward::MAX_AT_ONCE;
-                if !(1..=most).contains(at_once) {
-                    return Err(format!(
-                        "Between 1 and {most} steward queue items can be worked on at once"
-                    ));
+                When::PullRequestMerged { .. } => {}
+                When::StewardQueue { at_once, .. } => {
+                    if self.session_mode == SessionMode::Reuse {
+                        return Err(
+                            "An automation that works through the steward queue starts a new agent for each item"
+                                .into(),
+                        );
+                    }
+                    if self.precheck.is_some() {
+                        return Err(
+                            "An automation that works through the steward queue runs without a precheck"
+                                .into(),
+                        );
+                    }
+                    let most = crate::candidates::steward::MAX_AT_ONCE;
+                    if !(1..=most).contains(at_once) {
+                        return Err(format!(
+                            "Between 1 and {most} steward queue items can be worked on at once"
+                        ));
+                    }
+                }
+                When::External { label } => {
+                    if let Some(label) = label
+                        && (label.len() > MAX_NAME_BYTES || label.chars().any(char::is_control))
+                    {
+                        return Err(format!(
+                            "Use a trigger label up to {MAX_NAME_BYTES} bytes without control characters"
+                        ));
+                    }
+                }
+                When::ShellCommand {
+                    command,
+                    interval_seconds,
+                    timeout_seconds,
+                } => {
+                    if command.trim().is_empty()
+                        || command.len() > MAX_PRECHECK_BYTES
+                        || command.contains('\0')
+                    {
+                        return Err(format!(
+                            "A command trigger must contain 1–{MAX_PRECHECK_BYTES} bytes without NUL characters"
+                        ));
+                    }
+                    if !(MIN_COMMAND_TRIGGER_INTERVAL_SECONDS
+                        ..=MAX_COMMAND_TRIGGER_INTERVAL_SECONDS)
+                        .contains(interval_seconds)
+                    {
+                        return Err(format!(
+                            "Command trigger interval must be between {MIN_COMMAND_TRIGGER_INTERVAL_SECONDS} and {MAX_COMMAND_TRIGGER_INTERVAL_SECONDS} seconds"
+                        ));
+                    }
+                    if !(1..=MAX_PRECHECK_SECONDS).contains(timeout_seconds) {
+                        return Err(format!(
+                            "Command trigger timeout must be between 1 and {MAX_PRECHECK_SECONDS} seconds"
+                        ));
+                    }
                 }
             }
         }
@@ -1669,6 +2031,10 @@ pub struct Firing {
     /// [`Self::account`] is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agreed_command: Option<u64>,
+    /// Human-readable source label for external or command-triggered runs.
+    /// Carried only as JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_source: Option<String>,
 }
 
 /// The account a run went to, and why it was that one.
@@ -2277,6 +2643,7 @@ mod tests {
                 precheck: None,
                 visibility: Some(Visibility::Headless),
                 builtin: None,
+                bot: Default::default(),
             },
             target_identity: DirectoryIdentity {
                 device: 1,
@@ -2362,6 +2729,91 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn bot_options_and_arbitrary_triggers_roundtrip_and_validate() {
+        let mut definition = builtin::default(
+            builtin::PERMISSION_REVIEWER,
+            agent_execution::Target {
+                repository: "/bots/whatsapp".into(),
+                directory: "/bots/whatsapp".into(),
+                placement: None,
+            },
+        )
+        .unwrap();
+        definition.when = When::External {
+            label: Some("WhatsApp @ai bridge".into()),
+        };
+        definition.bot = BotOptions {
+            pinned: true,
+            project_agnostic: true,
+            extra_triggers: vec![When::ShellCommand {
+                command: "wacli-poll --unread".into(),
+                interval_seconds: 30,
+                timeout_seconds: 15,
+            }],
+        };
+        definition.validate().unwrap();
+        let json = serde_json::to_string(&definition).unwrap();
+        let decoded: Definition = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, definition);
+        assert_eq!(definition.all_triggers().count(), 2);
+
+        // Pinning is presentation-only and preserves execution identity.
+        let mut unpinned = definition.clone();
+        unpinned.bot.pinned = false;
+        assert!(definition.same_execution_as(&unpinned));
+
+        // Changing project_agnostic or extra_triggers is a material execution change.
+        let mut scoped = definition.clone();
+        scoped.bot.project_agnostic = false;
+        assert!(!definition.same_execution_as(&scoped));
+
+        // Interval below minimum is rejected.
+        let mut too_fast = definition.clone();
+        too_fast.bot.extra_triggers = vec![When::ShellCommand {
+            command: "true".into(),
+            interval_seconds: 1,
+            timeout_seconds: 5,
+        }];
+        assert!(too_fast.validate().is_err());
+
+        // ExternalTrigger::validate checks raw source length and control chars without trimming.
+        let padded_source = ExternalTrigger {
+            input: Some("ok".into()),
+            source: Some(" ".repeat(MAX_TRIGGER_SOURCE_BYTES + 1)),
+        };
+        assert!(padded_source.validate().is_err());
+        let newline_source = ExternalTrigger {
+            input: None,
+            source: Some("\nwacli-ai\n".into()),
+        };
+        assert!(newline_source.validate().is_err());
+
+        // Multi-line shell command summary appends an ellipsis and 0s does not format as 0h.
+        let multiline = When::ShellCommand {
+            command: "# check unread\nrm -rf ~".into(),
+            interval_seconds: 60,
+            timeout_seconds: 10,
+        };
+        assert_eq!(multiline.trigger_summary(), "Every 1m · # check unread…");
+        let zero = When::ShellCommand {
+            command: "true".into(),
+            interval_seconds: 0,
+            timeout_seconds: 10,
+        };
+        assert_eq!(zero.trigger_summary(), "Every 0s · true");
+
+        // saved_as matches when daemon assigns a persistent workspace dir to a project-agnostic bot.
+        let mut unsent_empty = definition.clone();
+        unsent_empty.agent.target.directory = std::path::PathBuf::new();
+        unsent_empty.agent.target.repository = std::path::PathBuf::new();
+        let mut saved = definition.clone();
+        saved.agent.target.directory =
+            std::path::PathBuf::from("/data/bots/00000000-0000-0000-0000-000000000001");
+        saved.agent.target.repository = saved.agent.target.directory.clone();
+        assert!(unsent_empty.saved_as(&saved));
+    }
 }
 
 /// List rows intentionally omit prompts and shell commands. Listing hundreds
@@ -2397,10 +2849,33 @@ pub struct Summary {
     /// The saved command it runs, if it runs one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Uuid>,
+    /// Whether this bot is pinned in the sidebar's Bots section.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// Whether this bot runs in a project-agnostic workspace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub project_agnostic: bool,
+    /// Concise summary of the primary trigger for sidebar & Bot Mode rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_label: Option<String>,
+    /// Total number of triggers attached to this bot.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub trigger_count: usize,
+    /// Active channel owned by this bot, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<ChannelId>,
+    /// Reused persistent agent owned by this bot, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_agent: Option<AgentId>,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 impl Automation {
     pub fn summary(&self, last_state: Option<FiringState>) -> Summary {
+        let redacted_when = self.definition.when.list_redacted();
         Summary {
             id: self.id,
             revision: self.revision,
@@ -2415,13 +2890,15 @@ impl Automation {
             blocked: self.blocked.clone(),
             paused_because: self.paused_because.clone(),
             visibility: self.definition.visibility.unwrap_or_default(),
-            event: self
-                .definition
-                .when
-                .is_event()
-                .then(|| self.definition.when.clone()),
+            event: redacted_when.is_event().then(|| redacted_when.clone()),
             builtin: self.definition.builtin.clone(),
             command: self.definition.command.as_ref().map(|command| command.id),
+            pinned: self.definition.bot.pinned,
+            project_agnostic: self.definition.bot.project_agnostic,
+            trigger_label: Some(redacted_when.trigger_summary()),
+            trigger_count: 1 + self.definition.bot.extra_triggers.len(),
+            channel: self.channel,
+            reuse_agent: self.reuse_agent,
         }
     }
 }

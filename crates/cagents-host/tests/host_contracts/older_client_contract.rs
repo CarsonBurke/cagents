@@ -375,6 +375,7 @@ fn older_cli_session() {
             request: uuid::Uuid::nil(),
             confirmed: true,
             shown_command: None,
+            external: None,
         },
         automations::Request::History {
             id: None,

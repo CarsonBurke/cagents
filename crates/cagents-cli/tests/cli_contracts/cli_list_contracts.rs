@@ -493,6 +493,12 @@ impl Listing {
                         event: None,
                         command: None,
                         builtin: None,
+                        pinned: false,
+                        project_agnostic: false,
+                        trigger_label: None,
+                        trigger_count: 0,
+                        channel: None,
+                        reuse_agent: None,
                     }]
                 } else {
                     vec![]
@@ -567,6 +573,7 @@ impl Listing {
                         stopped_by: None,
                         command: None,
                         agreed_command: None,
+                        trigger_source: None,
                     }]
                 } else {
                     vec![]

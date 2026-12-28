@@ -113,13 +113,13 @@ impl Draft {
             STEWARD_QUEUE
         };
         let mut schedule = widget::column::with_children(vec![form_row(
-            "Starts",
+            "Trigger",
             crate::ui_controls::field::select(
                 TRIGGERS[..triggers].to_vec(),
                 Some(self.trigger),
                 Action::Trigger,
             )
-            .name("Starts"),
+            .name("Trigger"),
         )])
         .spacing(space::S)
         .width(Length::Fill);
@@ -160,6 +160,11 @@ impl Draft {
                     .name("At once"),
                 ))
                 .push(self.placeholders());
+            if !self.extra_triggers.is_empty() {
+                schedule = schedule.push(crate::design::caption(
+                    "Saving with this trigger will remove the existing additional triggers.",
+                ));
+            }
         } else if self.answers_prompts() {
             schedule = schedule
                 .push(form_row(
@@ -173,6 +178,49 @@ impl Draft {
                 ))
                 .push(crate::design::caption(
                     "Each run is given the permission requests that are waiting. It answers each as you would, or leaves it for you, and you can always answer first. An automation for one project goes before one for every project.",
+                ));
+            if !self.extra_triggers.is_empty() {
+                schedule = schedule.push(crate::design::caption(
+                    "Saving with this trigger will remove the existing additional triggers.",
+                ));
+            }
+        } else if self.is_external() {
+            schedule = schedule
+                .push(row_input(
+                    "Trigger label",
+                    "e.g. wacli-ai, cron-bridge, script",
+                    &self.trigger_label,
+                    Field::TriggerLabel,
+                    ROW_FIELD_WIDTH,
+                ))
+                .push(crate::design::caption(
+                    "Starts whenever an external tool runs `cagents bot trigger <id>` (with optional `--input` or `--stdin`).",
+                ));
+        } else if self.is_shell_command() {
+            schedule = schedule
+                .push(row_input(
+                    "Trigger command",
+                    "e.g. wacli-ai poll --unread",
+                    &self.trigger_command,
+                    Field::TriggerCommand,
+                    ROW_FIELD_WIDTH,
+                ))
+                .push(row_input(
+                    "Check every (seconds)",
+                    "60",
+                    &self.trigger_interval,
+                    Field::TriggerInterval,
+                    SHORT_FIELD_WIDTH,
+                ))
+                .push(row_input(
+                    "Timeout (seconds)",
+                    "30",
+                    &self.trigger_timeout,
+                    Field::TriggerTimeout,
+                    SHORT_FIELD_WIDTH,
+                ))
+                .push(crate::design::caption(
+                    "Runs the command on this interval. Exit 0 wakes the bot and passes stdout as trigger context; non-zero stays idle.",
                 ));
         } else {
             schedule = schedule.push(form_row(
@@ -265,6 +313,10 @@ impl Draft {
             "A merge during a run waits for it to finish."
         } else if self.stewards() {
             "Items wait in the queue until it has room for them."
+        } else if self.is_external() {
+            "External triggers run while enabled; a trigger while busy waits or is reported."
+        } else if self.is_shell_command() {
+            "The trigger command pauses while a run is already active."
         } else {
             "A run is skipped if the one before is still going, or if it's missed by more than 15 minutes."
         };
@@ -450,8 +502,29 @@ impl Draft {
         column.into()
     }
 
-    /// The project it runs in, then which of the project's checkouts.
+    /// The project it runs in (or a project-agnostic bot workspace), then which
+    /// of the project's checkouts.
     fn place(&self) -> Element<'_, Action> {
+        let mut column = widget::column::with_children(vec![
+            crate::ui_controls::field::checkbox(self.project_agnostic)
+                .label("Project-agnostic bot (runs without an open project)")
+                .on_toggle(Action::ProjectAgnostic)
+                .into(),
+        ])
+        .spacing(space::S)
+        .width(Length::Fill);
+        if self.project_agnostic {
+            column = column.push(crate::design::caption(
+                "Runs in its own persistent bot workspace and keeps running even when no project folders are open.",
+            ));
+            return column.into();
+        }
+        if self.targets.is_empty() {
+            column = column.push(crate::design::caption(
+                "No project folders are open. Open a project folder to run this bot in a project, or keep “Project-agnostic bot” checked.",
+            ));
+            return column.into();
+        }
         let projects = self.projects();
         let checkouts = self.project_targets();
         let names = projects
@@ -477,15 +550,13 @@ impl Draft {
         let chosen = projects
             .iter()
             .position(|index| checkouts.first() == Some(index));
-        let mut column = widget::column::with_children(vec![form_row(
+        column = column.push(form_row(
             "Project",
             crate::ui_controls::field::select(names, chosen, move |choice| {
                 Action::Project(projects[choice])
             })
             .name("Project"),
-        )])
-        .spacing(space::S)
-        .width(Length::Fill);
+        ));
         if checkouts.len() > 1 {
             let labels = checkouts
                 .iter()
@@ -655,6 +726,11 @@ impl Draft {
                 .name("Start over when idle for"),
             ));
         }
+        runs = runs.push(
+            crate::ui_controls::field::checkbox(self.pinned)
+                .label("Pin in sidebar")
+                .on_toggle(Action::Pinned),
+        );
         if self.takes_precheck() {
             runs = runs.push(
                 crate::ui_controls::field::checkbox(self.precheck)

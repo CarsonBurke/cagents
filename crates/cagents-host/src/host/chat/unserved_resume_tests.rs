@@ -1946,6 +1946,7 @@ fn answer_a_finished_codex_run(continuity: chat::NativeContinuity) {
                         timezone: "UTC".into(),
                     }),
                     builtin: None,
+                    bot: Default::default(),
                     visibility: None,
                     session_mode: SessionMode::Fresh,
                     reuse_minutes: None,

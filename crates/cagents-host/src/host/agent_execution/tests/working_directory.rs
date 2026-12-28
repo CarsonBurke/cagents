@@ -422,3 +422,131 @@ fn a_spawn_targeting_a_channels_deleted_checkout_is_refused_clearly() {
     .unwrap();
     assert_eq!(overridden.spec.target.directory, checkout.main);
 }
+
+#[test]
+fn project_agnostic_bot_working_directory_opens_without_open_project_and_rejects_symlinks() {
+    use crate::agent_execution::DirectoryIdentity;
+    if isolated("host::agent_execution::tests::working_directory::project_agnostic_bot_working_directory_opens_without_open_project_and_rejects_symlinks").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap().to_path_buf();
+    let bot_dir = root.join("standalone-bot");
+    std::fs::create_dir(&bot_dir).unwrap();
+    let Destination::New(mut spec) = request.destination else {
+        unreachable!()
+    };
+    spec.target = Target {
+        repository: bot_dir.clone(),
+        directory: bot_dir.clone(),
+        placement: None,
+    };
+    let registry = registry(&host).unwrap();
+    let definition = crate::automations::Definition {
+        name: "Standalone Bot".into(),
+        prompt: "Check inbox".into(),
+        agent: spec,
+        when: crate::automations::When::External {
+            label: Some("hook".into()),
+        },
+        builtin: None,
+        bot: crate::automations::BotOptions {
+            pinned: false,
+            project_agnostic: true,
+            extra_triggers: Vec::new(),
+        },
+        visibility: Some(crate::automations::Visibility::Headless),
+        session_mode: crate::automations::SessionMode::Reuse,
+        reuse_minutes: None,
+        account_chosen: false,
+        command: None,
+        precheck: None,
+    };
+    let identity = DirectoryIdentity::from_metadata(&std::fs::metadata(&bot_dir).unwrap());
+    let automation_identity = crate::automations::DirectoryIdentity {
+        device: identity.device,
+        inode: identity.inode,
+    };
+    let agent = {
+        let mut reg = registry.lock().unwrap();
+        let created = reg
+            .create_automation(definition, now(), automation_identity)
+            .unwrap();
+        let claim = reg
+            .claim_automation(
+                created.id,
+                created.execution_revision,
+                None,
+                crate::automations::Trigger::Manual {
+                    request: uuid::Uuid::new_v4(),
+                },
+                None,
+                true,
+                None,
+                now(),
+            )
+            .unwrap();
+        claim.accepted.unwrap().agent
+    };
+
+    // Opens without TARGET_PROJECT_NOT_OPEN even though bot_dir is not an open project.
+    let opened = super::super::working_directory::open_for_start(&registry, &agent).unwrap();
+    assert_eq!(
+        DirectoryIdentity::from_metadata(&opened.directory.metadata().unwrap()),
+        identity
+    );
+    opened.started(&registry).unwrap();
+
+    // `for_launch` admits subdirectories inside the bot workspace, but refuses
+    // outside directories, `..` traversal, and symlink escapes.
+    let subdir = bot_dir.join("nested");
+    std::fs::create_dir(&subdir).unwrap();
+    let outside = root.join("outside-secret");
+    std::fs::create_dir(&outside).unwrap();
+    let link_escape = bot_dir.join("escape");
+    std::os::unix::fs::symlink(&outside, &link_escape).unwrap();
+
+    let session_id = crate::model::TerminalId::new();
+    let session = crate::chat::fresh_session(
+        agent.spec.provider,
+        session_id,
+        bot_dir.clone(),
+        &crate::account::Account::system(agent.spec.provider),
+    )
+    .unwrap();
+    registry
+        .lock()
+        .unwrap()
+        .bind_agent(agent.id, None, HostedSession::Chat(session))
+        .unwrap();
+
+    assert!(
+        super::super::working_directory::for_launch(&registry, session_id, &subdir)
+            .unwrap()
+            .is_some(),
+        "subdirectory inside bot workspace must be admitted"
+    );
+    let err = super::super::working_directory::for_launch(&registry, session_id, &outside)
+        .err()
+        .expect("directory outside bot workspace must be refused");
+    assert!(err.contains("outside this bot's workspace"), "{err}");
+    let err = super::super::working_directory::for_launch(
+        &registry,
+        session_id,
+        &bot_dir.join("..").join("outside-secret"),
+    )
+    .err()
+    .expect("parent-dir traversal out of bot workspace must be refused");
+    assert!(err.contains("outside this bot's workspace"), "{err}");
+    let err = super::super::working_directory::for_launch(&registry, session_id, &link_escape)
+        .err()
+        .expect("symlink escape inside bot workspace must be refused");
+    assert!(err.contains("symbolic link"), "{err}");
+
+    // Symlink replacement of the bot root itself is still refused.
+    let _kept = swap_for_a_link_out(&root, &bot_dir);
+    let err = super::super::working_directory::open_for_start(&registry, &agent)
+        .err()
+        .expect("symlinked bot directory must be refused");
+    assert!(err.contains("symbolic link"), "{err}");
+}

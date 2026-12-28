@@ -475,6 +475,7 @@ mod tests {
                         timezone: "UTC".into(),
                     }),
                     builtin: None,
+                    bot: Default::default(),
                     visibility: None,
                     session_mode: SessionMode::Reuse,
                     reuse_minutes: None,
@@ -563,6 +564,7 @@ mod tests {
                 stopped_by: None,
                 command: None,
                 agreed_command: None,
+                trigger_source: None,
             };
             tx.execute("INSERT OR IGNORE INTO automation_firings(id,automation,revision,occurrence_key,record,created_ms,state,run_id)
                 VALUES(?1,?2,?3,?4,?5,?6,'interrupted',NULL)",

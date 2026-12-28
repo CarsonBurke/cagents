@@ -138,6 +138,10 @@ pub enum Capability {
     CommandJson,
     AgentSlots,
     ChatResumesAfterStop,
+    /// Reads bot options, `When::External`, `When::ShellCommand`, and
+    /// `Request::RunNow { external }` over `AutomationJson`. No request of its
+    /// own.
+    BotAutomations,
 }
 
 impl Capability {
@@ -246,6 +250,7 @@ impl Capability {
         Self::CommandJson,
         Self::AgentSlots,
         Self::ChatResumesAfterStop,
+        Self::BotAutomations,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -358,6 +363,7 @@ impl Capability {
             Self::CommandJson => "command.json.v1",
             Self::AgentSlots => "agent.slots.v1",
             Self::ChatResumesAfterStop => "chat.resumes_after_stop.v1",
+            Self::BotAutomations => "automation.bots.v1",
         }
     }
 

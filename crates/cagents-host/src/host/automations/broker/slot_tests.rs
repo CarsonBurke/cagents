@@ -36,6 +36,8 @@ pub(super) fn by_hand(host: &SharedHost, root: &std::path::Path) -> Handle {
         slots: Mutex::default(),
         unsent: Mutex::default(),
         unretired: Mutex::default(),
+        command_triggers: Default::default(),
+        command_in_flight: Default::default(),
     }))
 }
 
@@ -92,6 +94,7 @@ impl SlotFixture {
                     timezone: "UTC".into(),
                 }),
                 builtin: None,
+                bot: Default::default(),
                 visibility: None,
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
@@ -112,6 +115,8 @@ impl SlotFixture {
                 Uuid::new_v4(),
                 automation.next.clone(),
                 true,
+                None,
+                None,
                 None,
                 &routed.route,
                 now,
@@ -416,6 +421,7 @@ fn an_update_defers_manual_and_scheduled_automation_admission() {
                     request,
                     confirmed: true,
                     shown_command: None,
+                    external: None,
                 },
             },
         )
@@ -575,6 +581,7 @@ fn an_update_drain_holds_new_automation_turns_until_it_ends() {
                     request,
                     confirmed: true,
                     shown_command: None,
+                    external: None,
                 },
             },
         )
@@ -657,6 +664,7 @@ fn claim_time_dispatch_refusal_fails_the_firing_and_frees_the_slot() {
             automation.execution_revision,
             Uuid::new_v4(),
             true,
+            None,
             None,
         )
         .unwrap();

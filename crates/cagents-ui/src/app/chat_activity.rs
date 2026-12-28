@@ -98,7 +98,7 @@ impl Cagents {
     }
 
     /// Gives every chat pane showing the read conversation its listing.
-    pub(super) fn chat_activity_read(&mut self, read: Read) {
+    pub(super) fn chat_activity_read(&mut self, read: Read) -> Task<Message> {
         for runtime in self.cards.values_mut() {
             if let CardRuntime::Chat(runtime) = runtime
                 && runtime.session.id == read.conversation
@@ -106,6 +106,19 @@ impl Cagents {
                 runtime.set_activity(read.listing.clone());
             }
         }
+        let owner_bot = read
+            .listing
+            .automations
+            .iter()
+            .find(|row| row.relation == crate::automations::Relation::RunsHere)
+            .map(|row| row.id);
+        if let Some(bot_id) = owner_bot {
+            self.sync_sidebar_bots();
+            if !self.bot_inspector.cache.contains_key(&bot_id) {
+                return self.ensure_bot_loaded(bot_id);
+            }
+        }
+        Task::none()
     }
 }
 

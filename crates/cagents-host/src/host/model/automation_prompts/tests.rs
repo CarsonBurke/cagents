@@ -58,6 +58,7 @@ fn scheduled(target: Target) -> Definition {
             timezone: "UTC".into(),
         }),
         builtin: None,
+        bot: Default::default(),
         visibility: Some(Visibility::Headless),
         session_mode: SessionMode::Reuse,
         reuse_minutes: None,

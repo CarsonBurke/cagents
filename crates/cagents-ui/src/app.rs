@@ -3,6 +3,7 @@ mod agent_ui;
 mod automation_approval;
 mod automation_pane;
 mod automation_ui;
+mod bot_inspector;
 mod branch_ui;
 #[cfg(target_os = "linux")]
 mod browser_clipboard;
@@ -606,6 +607,7 @@ pub struct Cagents {
     /// after every frame.
     sign_ins: account_ui::SignIns,
     automation_ui: crate::automation_ui::State,
+    bot_inspector: bot_inspector::State,
     /// The [`account_ui::Accounts`] revision the Automations pane last took
     /// its account names from.
     automation_accounts: u64,
@@ -1816,6 +1818,7 @@ impl Application for Cagents {
             account_ui: account_ui::State::installation().into(),
             sign_ins: account_ui::SignIns::default(),
             automation_ui: crate::automation_ui::State::default(),
+            bot_inspector: bot_inspector::State::default(),
             automation_accounts: 0,
             automation_reads_ahead: automation_ui::ReadsAhead::default(),
             commands: command_ui::Commands::default(),

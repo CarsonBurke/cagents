@@ -2835,7 +2835,7 @@ impl Registry {
         if !is_live_agent(&tx, id)? || agent.session.is_some() {
             return Err("Agent already has a hosted session".into());
         }
-        require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
+        require_agent_placement(&tx, &agent)?;
         if let Some(saved) = saved_conversation::of(&tx, id)? {
             saved_conversation::require_unopened(
                 &tx,
@@ -2878,7 +2878,7 @@ impl Registry {
         if !is_live_agent(&tx, agent)? || current.session.is_some() {
             return Err("Agent already has a hosted session".into());
         }
-        require_placement(&tx, &current.placement, &current.spec.target.repository)?;
+        require_agent_placement(&tx, &current)?;
         if let Some(saved) = saved_conversation::of(&tx, agent)? {
             saved_conversation::require_unopened(
                 &tx,
@@ -3219,7 +3219,7 @@ impl Registry {
             tx.commit().map_err(|error| error.to_string())?;
             return Ok(false);
         }
-        require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
+        require_agent_placement(&tx, &agent)?;
         let claimed = tx
             .execute(
                 "INSERT OR IGNORE INTO agent_dispatches(run, claimed_at) VALUES (?1, ?2)",
@@ -3321,7 +3321,7 @@ impl Registry {
             tx.commit().map_err(|error| error.to_string())?;
             return Ok(None);
         }
-        require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
+        require_agent_placement(&tx, &agent)?;
         let claimed = tx
             .execute(
                 "INSERT OR IGNORE INTO agent_dispatches(run, claimed_at) VALUES (?1, ?2)",
@@ -4188,7 +4188,7 @@ impl Registry {
 
     /// Refuses a new agent whose place was closed while it waited to start.
     pub(crate) fn require_agent_place(&self, agent: &Agent) -> Result<(), String> {
-        require_placement(&self.db, &agent.placement, &agent.spec.target.repository)
+        require_agent_placement(&self.db, agent)
     }
 
     /// Returns a claimed run to its agent's queue: its dispatcher found the
@@ -4426,7 +4426,7 @@ impl Registry {
             );
             return Err("The accepted execution changed before provider dispatch".into());
         }
-        require_placement(&self.db, &agent.placement, &agent.spec.target.repository)?;
+        require_agent_placement(&self.db, &agent)?;
         Ok(agent)
     }
 
@@ -4797,7 +4797,7 @@ impl Registry {
                 current.native_continuity = learned.native_continuity.clone();
             }
         }
-        require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
+        require_agent_placement(&tx, &agent)?;
         // A pane written from the launch before its provider named the thread
         // learns the ID with the agent, in this transaction.
         // It is a repair, so a pane that cannot be read or written leaves the
@@ -4881,7 +4881,7 @@ impl Registry {
             current.launch.session_id = learned.launch.session_id.clone();
             current.native_continuity = learned.native_continuity.clone();
         }
-        require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
+        require_agent_placement(&tx, &agent)?;
         if let HostedSession::Chat(bound) = &session {
             save_pane_identity_aside(&mut tx, bound)?;
         }
@@ -4941,7 +4941,7 @@ impl Registry {
         {
             return Err("The provider session changed before its console was attached".into());
         }
-        require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
+        require_agent_placement(&tx, &agent)?;
         super::views::switch_agent_pane(
             &tx,
             id,
@@ -6568,11 +6568,7 @@ impl Registry {
                     current.launch.session_id = learned.launch.session_id.clone();
                     current.native_continuity = learned.native_continuity.clone();
                 }
-                require_placement(
-                    &tx,
-                    &current_agent.placement,
-                    &current_agent.spec.target.repository,
-                )?;
+                require_agent_placement(&tx, &current_agent)?;
                 if let HostedSession::Chat(bound) = &bound_session {
                     save_pane_identity_aside(&mut tx, bound)?;
                 }
@@ -8425,6 +8421,31 @@ pub(super) fn require_checkout(
     }
     crate::workspace_model::canonical_checkout(repository, path)
         .map_err(|error| format!("The worktree cannot take an agent: {error}"))
+}
+
+fn is_project_agnostic_bot_agent(db: &Connection, origin: &Origin) -> Result<bool, String> {
+    let Origin::Automation { id } = origin else {
+        return Ok(false);
+    };
+    let flag: Option<i64> = db
+        .query_row(
+            "SELECT COALESCE(json_extract(record, '$.definition.project_agnostic'), 0)
+             FROM automations WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    Ok(flag.unwrap_or(0) != 0)
+}
+
+/// As [`require_placement`], allowing project-agnostic bots to run in their
+/// daemon-owned bot directory without an open project worktree view.
+pub(super) fn require_agent_placement(db: &Connection, agent: &Agent) -> Result<(), String> {
+    if is_project_agnostic_bot_agent(db, &agent.origin)? {
+        return Ok(());
+    }
+    require_placement(db, &agent.placement, &agent.spec.target.repository)
 }
 
 /// Refuses a placement that is no longer open, so a removed channel or view

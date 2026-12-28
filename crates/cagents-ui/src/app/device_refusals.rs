@@ -223,6 +223,14 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::Refresh
         | A::OpenSettings
         | A::OpenAutomations
+        | A::EnterBotMode
+        | A::ExitBotMode
+        | A::ToggleBotsSection
+        | A::BotSearchChanged(_)
+        | A::OpenBot(_)
+        | A::TogglePinBot { .. }
+        | A::NewBot
+        | A::AddBuiltinBot(_)
         | A::OpenWork
         | A::NextDecision
         | A::NextFailed

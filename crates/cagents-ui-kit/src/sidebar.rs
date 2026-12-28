@@ -56,6 +56,11 @@ pub use digest::{ChangesDigest, NextStep, changes_digest, changes_digest_for, co
 
 mod attention_inputs;
 
+mod bots;
+#[cfg(test)]
+use bots::bot_initials;
+pub use bots::{bot_search_focus_id, bots_heading_focus_id, bots_more_focus_id};
+
 mod members;
 pub use members::{
     Ground as MembersGround, Member as ChannelMember, Members as ChannelMembers,
@@ -82,14 +87,14 @@ pub use project_list::MARK_DONE_LABEL;
 use project_list::{
     CardContextCommand, ChannelContextCommand, ChannelMenuCommand, ContextCommand,
     END_CONTROLS_LEAD, GlyphTone, NEW_SLOT_HINT, PROJECT_COMPARISONS, ProjectIdentityDetails,
-    RowGrid, RowStatus, SidebarProjectsProps, StatusTooltip, WorkspaceGlyph, WorktreeIndicator,
+    RowStatus, SidebarProjectsProps, StatusTooltip, WorkspaceGlyph, WorktreeIndicator,
     attention_status, body, build_project_list, card_view, channel_ink, channel_status,
     channel_view, checkouts_toggle_tooltip, compact_project_identity, context_controls, empty,
     end_controls_width, error, file_commands, focused_row_probe, folded_contents, header,
     header_selection, in_progress_section, names_alike_at_the_start, project_channel_command_label,
-    project_header_row, project_heading_action, project_identity, project_identity_row,
-    project_menu_commands, project_scroll, project_view, rail_deletion_badges, row_open, search,
-    search_toggle_lit, titled_label, undrawn_attention, utilities, view_inner, with_new_slot_hint,
+    project_header_row, project_heading_action, project_identity_row, project_menu_commands,
+    project_scroll, project_view, rail_deletion_badges, row_open, search, search_toggle_lit,
+    titled_label, undrawn_attention, utilities, view_inner, with_new_slot_hint,
     worktree_accessible_name, worktree_glyph_tone, worktree_group_row, worktree_indicator,
     worktree_status, worktree_tooltip, worktree_view,
 };
@@ -110,6 +115,7 @@ pub use project_list::{
     push_focus_id, resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
     selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
+use project_list::{RowGrid, pane_fill, project_identity, window_gestures};
 pub use worktree_panel::{
     InspectorPanel, PanelCommand, WorktreePanel, bound_source_control, delete_focus_candidates,
     discard_cancel_id, discard_confirm_id, discard_confirmation_dialog, file_panel,
@@ -290,6 +296,30 @@ pub enum SidebarDataState {
     Error(String),
 }
 
+/// One bot presented in the sidebar's Bots section or in Bot Mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarBot {
+    pub id: uuid::Uuid,
+    pub revision: u64,
+    pub name: String,
+    pub pinned: bool,
+    pub enabled: bool,
+    pub working: bool,
+    pub attention: bool,
+    pub unread: usize,
+    pub warning: Option<String>,
+    pub trigger_summary: String,
+    pub trigger_count: usize,
+    pub builtin_key: Option<String>,
+    pub selected: bool,
+}
+
+impl SidebarBot {
+    pub fn needs_attention(&self) -> bool {
+        self.warning.is_some() || self.attention || self.unread > 0
+    }
+}
+
 /// Immutable data presented by the sidebar.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SidebarModel {
@@ -311,6 +341,9 @@ pub struct SidebarModel {
     /// Whether the daemon keeps a steward queue, which a worktree's menu then
     /// offers to put its work on.
     pub steward_queue: bool,
+    /// Daemon-owned bots shown in the Bots section above Projects (pinned)
+    /// and in full when the sidebar switches to Bot Mode.
+    pub bots: SharedRevisioned<Vec<SidebarBot>>,
     /// Revisioned and `Arc`-backed so the navigation list can snapshot and
     /// recognize an unchanged project list in O(1) on every frame.
     pub projects: SharedRevisioned<Vec<SidebarProject>>,
@@ -351,6 +384,14 @@ impl SidebarModel {
         !self.projects.is_empty() || !self.unavailable_projects.is_empty()
     }
 
+    /// Replaces the bot list only when it changed, avoiding spurious sidebar
+    /// revision bumps on unchanged snapshots.
+    pub fn set_bots(&mut self, bots: Vec<SidebarBot>) {
+        if *self.bots != bots {
+            SharedRevisioned::set(&mut self.bots, bots);
+        }
+    }
+
     /// What a list with no project shows in place of one.
     pub(crate) fn first_project_state(&self) -> &SidebarDataState {
         if self.awaiting_device && !self.has_project_rows() {
@@ -369,7 +410,6 @@ impl SidebarModel {
     pub fn has_rows(&self) -> bool {
         self.has_project_rows() || !self.other_folders.is_empty()
     }
-
     /// Apply timestamps from successful, persisted worktree creation journals.
     /// Never substitute a commit time or a discovery time for creation.
     pub fn apply_worktree_creation_times<P: AsRef<Path>>(
@@ -521,6 +561,7 @@ impl SidebarModel {
         Self {
             mode,
             data_state: SidebarDataState::Ready,
+            bots: SharedRevisioned::default(),
             projects: projects.into(),
             unavailable_projects: SharedRevisioned::default(),
             other_folders: SharedRevisioned::default(),
@@ -552,6 +593,7 @@ impl SidebarModel {
         Self {
             mode,
             data_state: SidebarDataState::Error(message.into()),
+            bots: SharedRevisioned::default(),
             projects: SharedRevisioned::default(),
             unavailable_projects: SharedRevisioned::default(),
             other_folders: SharedRevisioned::default(),
@@ -3880,6 +3922,13 @@ struct NavigationListState {
     query: String,
     filter: SidebarFilter,
     controls_expanded: bool,
+    /// Whether the main sidebar is switched into Bot Mode (replacing the
+    /// Projects list in place with the full filterable Bots list).
+    bot_mode: bool,
+    /// Whether the Bots section above Projects is collapsed in normal mode.
+    bots_collapsed: bool,
+    /// Filter query inside Bot Mode.
+    bot_query: String,
     collapsed_projects: BTreeSet<ProjectId>,
     sidebar_worktrees: crate::settings::SidebarWorktrees,
     worktree_display_overrides: BTreeMap<ProjectId, crate::settings::SidebarWorktrees>,
@@ -4818,6 +4867,25 @@ pub enum SidebarAction {
     ListHover(bool),
     /// Folds or unfolds the Attention list's "Working" section.
     ToggleInProgress,
+    /// Opens or focuses a bot's conversation pane (or its Bots view).
+    OpenBot(uuid::Uuid),
+    /// Pins or unpins a bot from the main sidebar's Bots section.
+    TogglePinBot {
+        id: uuid::Uuid,
+        pinned: bool,
+    },
+    /// Switches the main sidebar in place into Bot Mode.
+    EnterBotMode,
+    /// Returns the main sidebar from Bot Mode to Bots + Projects.
+    ExitBotMode,
+    /// Collapses or expands the Bots section in normal sidebar mode.
+    ToggleBotsSection,
+    /// Filters bots and triggers while in Bot Mode.
+    BotSearchChanged(String),
+    /// Starts creating a new bot.
+    NewBot,
+    /// Adds a built-in bot template by key.
+    AddBuiltinBot(&'static str),
     /// Shows or hides the search controls. Hiding them returns the keyboard
     /// to the search toggle.
     ToggleControls,

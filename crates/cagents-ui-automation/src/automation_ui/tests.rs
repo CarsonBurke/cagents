@@ -608,6 +608,7 @@ fn history_firing(created_ms: u64, state: crate::automations::FiringState) -> Fi
         stopped_by: None,
         command: None,
         agreed_command: None,
+        trigger_source: None,
     }
 }
 
@@ -2839,9 +2840,10 @@ fn an_empty_list_is_not_claimed_while_reading_or_after_a_failed_read() {
         ..Default::default()
     };
     assert!(says(&loaded, "No automations yet"));
-    // The built-in ones arrive with the first project.
+    // Project-agnostic bots are supported even with no open project.
     loaded.has_targets = false;
-    assert!(says(&loaded, "Open a project to use automations"));
+    assert!(says(&loaded, "No automations yet"));
+    assert!(!says(&loaded, "Open a project to use automations"));
     // An alert opening its run before any list has been read.
     let mut state = State {
         pending: Some((1, Pending::ViewRun)),
@@ -3841,7 +3843,7 @@ fn the_form_asks_what_then_when_then_where() {
     for width in [560.0, 1200.0] {
         let outline = Outline::of(&state, width, 2400.0);
         let [what, when, place] =
-            ["What the agent should do", "Starts", "Project"].map(|title| outline.text(title));
+            ["What the agent should do", "Trigger", "Project"].map(|title| outline.text(title));
         assert!(what.y < when.y && when.y < place.y, "{width}");
         assert!(what.x == when.x && when.x == place.x, "{width}");
     }
@@ -9689,4 +9691,75 @@ fn a_decision_names_what_was_asked_without_marks_or_whole_paths() {
     ] {
         assert_eq!(asked(recorded), shown);
     }
+}
+
+#[test]
+fn switching_bot_with_extra_triggers_to_prompt_or_steward_clears_extra_triggers() {
+    let mut existing = automation();
+    existing.definition.bot.extra_triggers = vec![When::External {
+        label: Some("wacli-ai".into()),
+    }];
+    let account = AccountChoice {
+        label: "Default".into(),
+        id: existing.definition.agent.account.clone().unwrap(),
+        provider: Provider::Claude,
+    };
+    let target = TargetChoice {
+        project: "Fixture".into(),
+        label: "Main checkout".into(),
+        target: existing.definition.agent.target.clone(),
+        defaults: BTreeMap::new(),
+        may_leave: Arc::default(),
+    };
+
+    for trigger_index in [PERMISSION_PROMPT, STEWARD_QUEUE] {
+        let mut state = State {
+            selected: Some(existing.clone()),
+            ..State::default()
+        };
+        state.set_choices(
+            vec![target.clone()],
+            vec![account.clone()],
+            Models::default(),
+        );
+        state.update(Action::Edit);
+        state.update(Action::Trigger(trigger_index));
+
+        // The editor warns that saving will remove the existing additional triggers.
+        let drawn = Outline::of(&state, 900.0, 2000.0);
+        assert!(
+            drawn.texts.iter().any(|(text, _)| {
+                text == "Saving with this trigger will remove the existing additional triggers."
+            }),
+            "trigger {trigger_index}: expected warning caption about removing extra triggers"
+        );
+
+        let draft = state.draft.as_ref().expect("draft open");
+        let built = draft
+            .definition(&state.models, &state.commands)
+            .expect("switching to prompt/steward must validate cleanly");
+        assert!(
+            built.bot.extra_triggers.is_empty(),
+            "trigger {trigger_index}: extra_triggers must be cleared on build"
+        );
+    }
+}
+
+#[test]
+fn blank_shell_command_trigger_does_not_expand_hidden_settings() {
+    let mut state = State::default();
+    state.set_choices(Vec::new(), Vec::new(), Models::default());
+    state.start_new_bot_draft();
+    {
+        let draft = state.draft.as_mut().expect("draft open");
+        draft.prompt = text_editor::Content::with_text("Check unread messages");
+        draft.advanced = false;
+    }
+    state.update(Action::Trigger(SHELL_COMMAND_TRIGGER));
+    assert!(state.update(Action::Save).is_none());
+    let draft = state.draft.as_ref().expect("draft still open");
+    assert!(
+        !draft.advanced,
+        "blank shell command trigger error is visible and must not expand Show more settings"
+    );
 }

@@ -159,6 +159,7 @@ fn headless_fresh_automation(
             account_chosen: false,
             command: None,
             precheck: None,
+            bot: Default::default(),
         },
     )
     .unwrap()
