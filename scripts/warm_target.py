@@ -35,7 +35,8 @@ FORMAT = 1
 ARCHIVE, RECORD = "target.tar.zst", "warm.json"
 # The runs whose output is kept: test lanes, compile checks, and release candidates.
 WORKFLOW, COMPILE_WORKFLOW = ".github/workflows/rust.yml", ".github/workflows/rust-compile.yml"
-RELEASE_WORKFLOW = ".github/workflows/release.yml"
+RELEASE_WORKFLOW, RELEASE_MACOS_WORKFLOW = ".github/workflows/release.yml", ".github/workflows/release-macos.yml"
+RELEASE_WORKFLOWS = (RELEASE_WORKFLOW, RELEASE_MACOS_WORKFLOW)
 # What no later build reads: tests' scratch space.
 LEFT_OUT = ("tmp/*", "debug/incremental")
 # Clippy's settings, which Cargo follows only once a build has read them.
@@ -55,7 +56,7 @@ class Cold(Exception):
 
 
 def artifact_name(lane, workflow=WORKFLOW):
-    if workflow == RELEASE_WORKFLOW:
+    if workflow in RELEASE_WORKFLOWS:
         return f"release-warm-{lane}"
     return f"rust-warm-{'compile-' if workflow == COMPILE_WORKFLOW else ''}{lane}"
 
@@ -123,7 +124,7 @@ class GitHub:
     def __init__(self, repository, workflow=WORKFLOW, *, events=None):
         self.repository, self.workflow = repository, workflow
         if events is None:
-            self.events = ("workflow_dispatch",) if workflow == RELEASE_WORKFLOW else ("push", "workflow_run")
+            self.events = ("workflow_dispatch",) if workflow in RELEASE_WORKFLOWS else ("push", "workflow_run")
         else:
             self.events = tuple(events)
 

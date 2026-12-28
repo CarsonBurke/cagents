@@ -291,6 +291,8 @@ PATCH
             repos/*/actions/workflows/release.yml/runs)
                 [[ -e $FIXTURE/qualified-runs ]] || exit 1
                 cat "$FIXTURE/qualified-runs" ;;
+            repos/*/actions/workflows/release-macos.yml/runs)
+                cat "$FIXTURE/macos-runs" 2>/dev/null || printf '{"workflow_runs":[]}\n' ;;
             repos/*/actions/workflows/rust.yml/runs)
                 [[ ! -e $FIXTURE/rust-runs-fail ]] || exit 1
                 if [[ -e $FIXTURE/rust-runs ]]; then
@@ -3538,6 +3540,11 @@ exec /usr/bin/git "$@"
             {"id": 904, "status": "queued", "conclusion": None, "display_title": f"Qualify {'f' * 40}", "head_sha": "f" * 40},
         ])
         (self.root / "qualified-runs").write_text(json.dumps({"workflow_runs": existing}))
+        # Their Macs work in runs of their own.
+        (self.root / "macos-runs").write_text(json.dumps({"workflow_runs": [
+            {"id": number, "status": status, "display_title": f"Apple Silicon {commit} for run {number - 10}", "head_sha": sha}
+            for number, status, commit in ((911, "in_progress", self.fix), (912, "completed", self.fix),
+                                           (913, "queued", next_sha))]}))
         result = self.release("ship", "--yes")
         self.assertEqual(result.returncode, 0, result.stderr)
         cancels = [line for line in self.log("gh.log") if line.startswith("run cancel ")]
@@ -3545,6 +3552,7 @@ exec /usr/bin/git "$@"
         self.assertIn("run cancel 902 -R CarsonBurke/cagents", cancels)
         self.assertFalse(any("run cancel 903 " in line for line in cancels))
         self.assertFalse(any("run cancel 904 " in line for line in cancels))
+        self.assertEqual([line for line in cancels if "cancel 91" in line], ["run cancel 911 -R CarsonBurke/cagents"])
 
     def test_ship_does_not_poison_cache_on_shortfall_and_falls_back_on_reruns_or_corrupt_parts(self):
         # 1. Download shortfall: API lists 2 parts, first download returns only 1.

@@ -78,7 +78,9 @@ def main(argv=None):
 
     options = parser.parse_args(argv)
     if options.command == "start":
-        github = warm_target.GitHub(options.repository, warm_target.RELEASE_WORKFLOW)
+        workflow = (warm_target.RELEASE_MACOS_WORKFLOW if options.shard.startswith("macos-")
+                    else warm_target.RELEASE_WORKFLOW)
+        github = warm_target.GitHub(options.repository, workflow)
         date_root = Path(options.date_root) if options.date_root else False
         print(warm_target.start(
             ROOT, Path(options.target), Path(options.state), options.shard, github,

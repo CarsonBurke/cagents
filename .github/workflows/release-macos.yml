@@ -1,0 +1,141 @@
+name: Release, Apple Silicon
+
+# Builds and packages the Apple Silicon release of a commit for a qualification
+# run of release.yml, which starts this and waits for the package. It is a run of
+# its own because GitHub fails every run with a job that it found no machine for,
+# as it does after about 15 minutes: often there is no Mac to give. That can fail
+# this run, and never the qualification, which looks at what the jobs did.
+#
+# Both parts are asked of both images, and once more if neither has a Mac. The
+# first to come builds; the one that finishes the last part packages both. See
+# docs/releasing.md#signing-in-github-actions.
+
+# scripts/release-actions macos-bundle finds the run by this name.
+run-name: Apple Silicon ${{ inputs.commit }} for run ${{ inputs.qualification }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: The full SHA of the commit to build
+        type: string
+        required: true
+      qualification:
+        description: The ID of the release.yml run that takes the package
+        type: string
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  ui:
+    name: ui on ${{ matrix.runner }}
+    strategy: &images
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      SHARD: ui
+      NAME: ui on
+    # The two images' jobs share these; GitHub drops an empty one, so a job that
+    # left the work to the other hides nothing.
+    outputs: &made
+      artifact_id: ${{ steps.shard.outputs.artifact_id }}
+      failed: ${{ steps.failed.outputs.failed }}
+    steps: &build
+      - name: Leave the work to the other image if its Mac came first
+        id: claim
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SELF: ${{ matrix.runner }}
+          OTHER: ${{ matrix.runner == 'macos-15' && 'macos-26' || 'macos-15' }}
+        run: |
+          # When both start within GitHub's delay in listing that, both may build:
+          # that costs a Mac's time and nothing else. So does not getting the list.
+          sleep 2
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100") \
+            || jobs='{"jobs":[]}'
+          first=$(jq -r --arg self "$NAME $SELF" --arg other "$NAME $OTHER" '
+            [.jobs[] | select(.name == $self)][0] as $self
+            | .jobs[] | select(.name == $other and (.conclusion == null or .conclusion == "success"))
+            | select(any(.steps[]?; .name == "Check out the release source"
+                  and (.status == "in_progress" or .conclusion == "success"))
+                or (.status == "in_progress" and $self != null
+                  and [.started_at, .id] < [$self.started_at, $self.id]))
+            | .name' <<< "$jobs")
+          # GitHub may not have passed on what a job made whose twin had no Mac.
+          parts=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100") \
+            || parts='{"artifacts":[]}'
+          made=$(jq -r --arg shard "$SHARD" --arg attempt "$GITHUB_RUN_ATTEMPT" '
+            [.artifacts[] | select(.expired == false and (.name | startswith("macos-shard-\($shard)-") and endswith("-\($attempt)")))
+              | .name][0] // empty' <<< "$parts")
+          if [[ -n $made ]]; then
+            echo "This run has $made already."
+          elif [[ -n $first ]]; then
+            echo "Left to \"$first\", which came first."
+          else
+            echo 'claimed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check out the release source
+        if: steps.claim.outputs.claimed == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - name: Build the part, and package the release if the other one is there
+        id: shard
+        if: steps.claim.outputs.claimed == 'true'
+        uses: ./.github/actions/release-macos-shard
+        with:
+          shard: ${{ env.SHARD }}
+          runner: ${{ matrix.runner }}
+          commit: ${{ inputs.commit }}
+          github_token: ${{ github.token }}
+      - name: Tell a failure from having had no Mac
+        id: failed
+        # One that ran out of time counts as cancelled, not failed.
+        if: ${{ !success() }}
+        shell: bash
+        run: echo 'failed=true' >> "$GITHUB_OUTPUT"
+
+  ui-again:
+    name: ui again on ${{ matrix.runner }}
+    needs: [ui]
+    if: ${{ !cancelled() && needs.ui.outputs.artifact_id == '' && needs.ui.outputs.failed != 'true' }}
+    strategy: *images
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      SHARD: ui
+      NAME: ui again on
+    outputs: *made
+    steps: *build
+
+  core:
+    name: core on ${{ matrix.runner }}
+    strategy: *images
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      SHARD: core
+      NAME: core on
+    outputs: *made
+    steps: *build
+
+  core-again:
+    name: core again on ${{ matrix.runner }}
+    needs: [core]
+    if: ${{ !cancelled() && needs.core.outputs.artifact_id == '' && needs.core.outputs.failed != 'true' }}
+    strategy: *images
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      SHARD: core
+      NAME: core again on
+    outputs: *made
+    steps: *build
