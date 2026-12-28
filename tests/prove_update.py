@@ -1110,8 +1110,11 @@ class Installed(unittest.TestCase):
 class Bot(unittest.TestCase):
     """One that goes on in one chat, which the window shows."""
 
-    def ran(self, *, pane="new", asked=2, said="", state="succeeded", agent="a", opens=True, runs=1, told=True, version="0.2.20"):
-        """What is recorded when it runs once more, after so many `runs`."""
+    def ran(self, *, pane="new", asked=2, said=(), beside=(), state="succeeded", agent="a", opens=True, runs=1, told=True, version="0.2.20"):
+        """What is recorded when it runs once more, after so many `runs`. Its chat says each of `said` in one look
+        after another, and the last of them from then on. `beside` is in the sidebar."""
+        looks = iter(said)
+        says = [next(looks, "")]
         with tempfile.TemporaryDirectory() as folder:
             run = object.__new__(proof.InstalledProof)
             run.failures, store = [], Path(folder, "workspace.sqlite3")
@@ -1137,9 +1140,13 @@ class Bot(unittest.TestCase):
             run.cli = cli
             run.conversation = lambda _: [{"kind": "user", "text": "Work [torture-sched: T-1 steps=1]"}] * asked + [
                 {"kind": "assistant", "text": "T-1 done"}, {"kind": "user", "text": "[torture-sched: T-10 steps=1]"}]
-            run.seen = lambda: {"t1": "Work of bot-1", "t2": said}
+
+            def look():
+                now, says[0] = says[0], next(looks, says[0])
+                return [{"text": now, "x": 600, "y": 400}, *({"text": text, "x": 90, "y": 400} for text in beside)]
+            run.look = look
             run.record_failure = lambda kind, area, detail: run.failures.append((kind, area, detail))
-            with patch.object(proof, "comes_true", lambda met, seconds: met()), patch.object(proof.time, "sleep"), \
+            with patch.object(proof, "comes_true", lambda met, seconds: met() or met()), patch.object(proof.time, "sleep"), \
                     patch.object(proof.InstalledProof, "workspace_db_path", store):
                 run.run_bot("after the restart")
         return run.failures, shown
@@ -1151,9 +1158,13 @@ class Bot(unittest.TestCase):
         for how, said in ((dict(pane="old"), "its pane names old, and it goes on in new"),
                           (dict(pane=None), "its pane names None, and it goes on in new"),
                           (dict(asked=1), "its conversation holds 1 of its 2 runs"),
-                          (dict(said="Can’t reconnect to this chat"), "the window says 'Can’t reconnect to this chat'")):
+                          (dict(said=["Can’t reconnect to this chat"]), "the window says 'Can’t reconnect to this chat'")):
             with self.subTest(**how):
                 self.assertEqual(self.ran(**how)[0], [("bot_left_behind", "windows", f"after the restart: {said}")])
+
+    def test_what_its_chat_says_for_a_moment_or_another_chat_says_is_no_trouble(self):
+        self.assertEqual(self.ran(said=["Claude Code isn’t connected. Send a message to continue.", ""])[0], [])
+        self.assertEqual(self.ran(beside=["Why a pane was closed"])[0], [])
 
     def test_one_that_does_not_run_in_its_chat_fails(self):
         for how in (dict(state="failed"), dict(agent="another")):
@@ -1771,10 +1782,20 @@ class AppPass(unittest.TestCase):
             self.assertTrue(report.exists())
         self.assertEqual(ended, [True])
 
+    def test_what_goes_wrong_before_the_update_is_not_the_new_versions_fault(self):
+        run = object.__new__(proof.InstalledProof)
+        run.failures, run.seed, run.version, run.legs = [], 1, "0.2.24", []
+        with patch.object(proof.InstalledProof, "desktop_ran_out", lambda _: False):
+            run.record_failure("bot_did_not_run", "schedules", "it failed")
+            run.legs.append({"leg": 1})
+            run.record_failure("bot_did_not_run", "schedules", "it failed")
+        self.assertEqual([(each["area"], each["detail"]) for each in run.failures],
+                         [("harness", "before any update, in 0.2.24: it failed"), ("schedules", "it failed")])
+
     def test_what_a_window_does_not_show_after_the_desktops_limit_is_nobodys_fault(self):
         with tempfile.TemporaryDirectory() as folder:
             run = object.__new__(proof.InstalledProof)
-            run.root, run.failures, run.seed = Path(folder), [], 1
+            run.root, run.failures, run.seed, run.legs = Path(folder), [], 1, [{"leg": 1}]
             log = Path(folder, "logs/desktop.log")
             log.parent.mkdir()
             for said in (None, "holding native slot 1\n", "holding native slot 1\ndesktop reached its 1800s limit\n"):

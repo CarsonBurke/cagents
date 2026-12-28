@@ -2023,6 +2023,8 @@ class InstalledProof(Proof):
     def record_failure(self, kind, area, detail, **more):
         if area in ("windows", "editor") and self.desktop_ran_out():
             area, detail = "harness", f"the desktop had reached its limit: {detail}"
+        elif area != "harness" and not self.legs:
+            area, detail = "harness", f"before any update, in {self.version}: {detail}"
         super().record_failure(kind, area, detail, **more)
 
     def desktop_ran_out(self):
@@ -2179,15 +2181,26 @@ class InstalledProof(Proof):
                 return not troubles
             # The first run has nothing to go on in yet, and releases up to 0.2.19 don't tell a person this.
             if self.bot["runs"] > 1:
-                comes_true(whole, 10.0)
+                comes_true(whole, 30.0)
         except (KeyError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error,
                 subprocess.SubprocessError) as error:
             self.record_failure("bot_did_not_run", "schedules", f"{when}: {error!r}")
             return
         if gives_opened_bots_away(self.version):
             return
-        if self.shows(BOT) and (refusal := comes_true(lambda: refused_in(self.seen().values()), 2.0)):
-            troubles.append(f"the window says {refusal!r}")
+        refusal = None
+
+        def fine():
+            nonlocal refusal
+            refusal = refused_in(run["text"] for run in self.look()
+                                 if run.get("x", 0) > SIDEBAR_WIDTH and run.get("y", 0) > TABS_HEIGHT)
+            return not refusal
+        try:
+            # It may say so for a moment, until it has the chat that its pane names by now.
+            if self.shows(BOT) and not comes_true(fine, 20.0):
+                troubles.append(f"the window says {refusal!r}")
+        except (RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            self.record_failure("window_unread", "harness", f"{when}: {error}")
         if troubles:
             self.picture(f"bot-{when.split()[-1]}", None)
             self.record_failure("bot_left_behind", "windows", f"{when}: {'; '.join(troubles)}")

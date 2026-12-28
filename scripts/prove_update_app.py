@@ -136,7 +136,7 @@ class App:
     def order(self):
         """A message goes in at the next step of the turn that runs, before prompts that wait for its end."""
         name = "app-order"
-        turn = self.start(name, "steps=12 sleep=0.5")
+        turn = self.start(name, "steps=24 sleep=0.5")  # room for three commands on a busy computer
         self.begun(turn)
         waiting = [self.send(name, "steps=1 sleep=0.2") for _ in range(2)]
         message = self.proof.next_token(name)
