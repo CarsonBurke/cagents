@@ -17162,6 +17162,117 @@ fn sign_in_held_queue_continue_on_refusal_mentions_sign_in_and_waiting_messages(
     );
 }
 
+impl Limited {
+    /// A Claude conversation whose login ran out in its first turn, with "P1"
+    /// queued behind it.
+    fn signed_out_with_queue() -> (Self, runtime::Handle) {
+        let chat = Self::held("0", |accounts, root| {
+            std::fs::write(root.join("takes-steers"), "").unwrap();
+            accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+        });
+        let handle = chat.handle(chat.chat.id);
+        eventually("the provider becoming ready", || handle.is_ready());
+        chat.prompt(chat.chat.id, "SIGNED_OUT SIGNED_OUT_ONCE_RELEASED");
+        eventually("turn 1 open", || chat.root.join("turn-open").is_file());
+        chat.queue_prompt(chat.chat.id, "P1");
+        std::fs::write(chat.root.join("limit-release"), "").unwrap();
+        eventually("P1 waiting for a sign-in", || {
+            handle.is_idle()
+                && super::signed_out(Provider::Claude, &handle)
+                && chat.queued_texts(&handle) == ["P1"]
+        });
+        chat.scan();
+        (chat, handle)
+    }
+
+    fn queued_texts(&self, handle: &runtime::Handle) -> Vec<String> {
+        let snapshot = handle.snapshot(None).unwrap();
+        let messages = snapshot.queued_messages.iter();
+        messages.map(|message| message.text.clone()).collect()
+    }
+
+    /// Whether the provider was asked about the login since its turn ended.
+    fn was_asked_about_login(&self, handle: &runtime::Handle) -> bool {
+        let courier = self.continuations();
+        let state = courier.continuations().state();
+        state
+            .signed_out
+            .get(&self.chat.id)
+            .is_none_or(|waits| Some(waits.since) != handle.finished_at())
+    }
+}
+
+/// No window has to show the conversation: the daemon sees the account signed
+/// in again, and what waited for that goes once.
+#[test]
+fn a_queue_held_for_a_sign_in_goes_once_the_account_is_signed_in_again() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_queue_held_for_a_sign_in_goes_once_the_account_is_signed_in_again",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (chat, handle) = Limited::signed_out_with_queue();
+    let account = &chat.accounts.default;
+    std::fs::write(chat.root.join("signed-in"), "").unwrap();
+    // It was last read before the login ran out.
+    chat.scan();
+    assert!(!chat.was_asked_about_login(&handle));
+
+    // Someone else signed in there.
+    let mut entry = crate::account::cache::Cache::installation()
+        .unwrap()
+        .load(now())
+        .remove(&account.cache_key().unwrap())
+        .unwrap();
+    entry.identity.as_mut().unwrap().email = Some("someone-else@example.invalid".into());
+    entry.snapshot.observed_at = now() + 1;
+    crate::account::cache::Cache::installation()
+        .unwrap()
+        .store_account(account, entry)
+        .unwrap();
+    chat.scan();
+    assert!(!chat.was_asked_about_login(&handle));
+    assert_eq!(chat.queued_texts(&handle), ["P1"]);
+
+    let accounts = &chat.accounts;
+    accounts.reported(account, UsageStatus::Ok, 0.1, 0.0, now() + 2);
+    chat.scan();
+    eventually("P1 going to the provider", || {
+        chat.prompt_texts().len() == 2 && handle.takes_courier()
+    });
+    accounts.reported(account, UsageStatus::Ok, 0.1, 0.0, now() + 3);
+    chat.scan();
+    chat.scan();
+    assert_eq!(
+        chat.prompt_texts(),
+        ["SIGNED_OUT SIGNED_OUT_ONCE_RELEASED", "P1"]
+    );
+}
+
+/// The person stopped the conversation, so a sign-in sends nothing of theirs.
+#[test]
+fn a_queue_stopped_while_it_waited_for_a_sign_in_stays() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_queue_stopped_while_it_waited_for_a_sign_in_stays",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (chat, handle) = Limited::signed_out_with_queue();
+    chat.command(chat.chat.id, Command::Interrupt);
+    std::fs::write(chat.root.join("signed-in"), "").unwrap();
+    let accounts = &chat.accounts;
+    accounts.reported(&accounts.default, UsageStatus::Ok, 0.1, 0.0, now() + 1);
+    chat.scan();
+    eventually("the login being accepted", || handle.failure().is_none());
+    chat.scan();
+    assert_eq!(chat.queued_texts(&handle), ["P1"]);
+    assert_eq!(chat.prompt_texts(), ["SIGNED_OUT SIGNED_OUT_ONCE_RELEASED"]);
+}
+
 /// An earlier unreturned archived prompt `[E1]` for the same Claude
 /// conversation survives a subsequent carried limit move of `[P1, P2]` without
 /// being auto-sent or overwritten, and is released onto `started` once
