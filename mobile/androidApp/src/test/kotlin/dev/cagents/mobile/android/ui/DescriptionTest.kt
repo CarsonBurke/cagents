@@ -101,4 +101,12 @@ class InlineRunsTest {
         assertFalse(isWebAddress("/etc/passwd"))
         assertFalse(isWebAddress("javascript:alert(1)"))
     }
+
+    @Test
+    fun aMessageStartsOnOneLineWithoutItsMarks() {
+        assertEquals("Suite passes All 12 tests pass, in ci.yml", openingWords("## Suite passes\n\n**All 12**\ntests pass, in `ci.yml`"))
+        assertEquals("first second", openingWords("- first\n- second"))
+        assertEquals("", openingWords("---"))
+        assertTrue(openingWords("word ".repeat(1000)).length <= 300)
+    }
 }

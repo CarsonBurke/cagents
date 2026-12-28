@@ -1324,7 +1324,7 @@ sealed interface ItemBody {
     data class Delivery(
         val delivery: DeliveryKind = DeliveryKind.Unknown,
         val from: String = "",
-        /** Tells two senders of one name apart; never shown. A message's short session ID. */
+        /** Tells two senders of one name apart; never shown. A message's short session ID, or a report's task ID. */
         val sender: String = "",
         val summary: String = "",
         val body: String = "",
@@ -1334,29 +1334,24 @@ sealed interface ItemBody {
          * The heading the desktop gives it (`delivery_heading` in src/chat.rs):
          * a named sender leads, as in `Message from tester: Suite passes`; an
          * unnamed one is described by its own summary, such as
-         * `Agent "Review" finished`, or else by a short identifier.
+         * `Agent "Review" finished`, or else as another agent. A summary that
+         * repeats the body says nothing. [agents] names those the conversation
+         * lists by their IDs, for a sender that gives no name but its address.
          */
-        val heading: String
-            get() {
-                val verb = when (delivery) {
-                    DeliveryKind.Report -> "Report from"
-                    DeliveryKind.Message -> "Message from"
-                    DeliveryKind.Notice, DeliveryKind.Unknown -> ""
-                }
-                return when {
-                    summary.isNotEmpty() && (verb.isEmpty() || from.isEmpty()) -> summary
-                    verb.isEmpty() -> "Background work changed state"
-                    summary.isNotEmpty() -> "$verb $from: $summary"
-                    else -> "$verb ${senderName()}"
-                }
+        fun heading(agents: Map<String, String> = emptyMap()): String {
+            val summary = summary.takeUnless { body.isNotBlank() && it.trim() == body.trim() }.orEmpty()
+            val named = agents[sender]?.takeIf { it.isNotEmpty() && summary.isEmpty() && (from.isEmpty() || from == sender) }
+            val from = named ?: from
+            val verb = when (delivery) {
+                DeliveryKind.Report -> "Report from"
+                DeliveryKind.Message -> "Message from"
+                DeliveryKind.Notice, DeliveryKind.Unknown -> ""
             }
-
-        private fun senderName(): String {
-            val short = sender.take(8)
             return when {
-                from.isNotEmpty() -> from
-                short.isNotEmpty() -> "agent $short"
-                else -> "another agent"
+                summary.isNotEmpty() && (verb.isEmpty() || from.isEmpty()) -> summary
+                verb.isEmpty() -> "Background work changed state"
+                summary.isNotEmpty() -> "$verb $from: $summary"
+                else -> "$verb ${from.ifEmpty { "another agent" }}"
             }
         }
     }

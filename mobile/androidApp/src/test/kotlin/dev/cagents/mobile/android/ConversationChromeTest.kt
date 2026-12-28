@@ -11,6 +11,7 @@ import dev.cagents.mobile.android.ui.chatModelLabel
 import dev.cagents.mobile.android.ui.dictationError
 import dev.cagents.mobile.android.ui.headingStatus
 import dev.cagents.mobile.android.ui.heardSoFar
+import dev.cagents.mobile.android.ui.partsShown
 import dev.cagents.mobile.android.ui.photoLimitNote
 import dev.cagents.mobile.android.ui.planProgress
 import dev.cagents.mobile.android.ui.subagentsLabel
@@ -40,13 +41,28 @@ class ConversationChromeTest {
 
     @Test
     fun theBarSaysWhatTheSessionDoesInOneLine() {
-        assertEquals("Working · opus", headingStatus("Working", emptyList(), "opus", provider = null))
+        assertEquals(listOf("Working", "opus"), headingStatus("Working", emptyList(), "opus", provider = null))
         // A provider without a mark to lead the name is named instead.
-        assertEquals("Idle · gpt-5 · Pi", headingStatus("Idle", emptyList(), "gpt-5", provider = "Pi"))
+        assertEquals(listOf("Idle", "gpt-5", "Pi"), headingStatus("Idle", emptyList(), "gpt-5", provider = "Pi"))
         assertEquals(
-            "Working · 3 subagents working · opus",
+            listOf("Working", "3 subagents working", "opus"),
             headingStatus("Working", List(3) { subagent("a$it") }, "opus", provider = null),
         )
+    }
+
+    @Test
+    fun whatDoesNotFitTheBarIsCountedRatherThanCutShort() {
+        val parts = listOf("Working", "3 subagents working", "Opus 5.6", "on desk")
+        // A character a unit: the whole line takes 50.
+        fun shown(room: Int) = partsShown(parts, room) { it.length }
+        assertEquals(4, shown(50))
+        assertEquals(3, shown(49))
+        // "Working · 3 subagents working  +2"
+        assertEquals(2, shown(33))
+        // What it does stays, however little room there is.
+        assertEquals(1, shown(32))
+        assertEquals(1, shown(3))
+        assertEquals(0, partsShown(emptyList(), 10) { it.length })
     }
 
     @Test
@@ -71,10 +87,10 @@ class ConversationChromeTest {
         val idle = Session("s", provider = "claude", title = "Find the flaky test", activity = Activity.Idle)
         val failed = SessionHeading.of(idle, worktree = null, failed = true)
         assertTrue(failed.failed)
-        assertEquals("Failed", failed.status)
+        assertEquals(listOf("Failed"), failed.status)
         val working = SessionHeading.of(idle.copy(activity = Activity.Working), worktree = null, failed = true)
         assertFalse(working.failed)
-        assertEquals("Working", working.status)
+        assertEquals(listOf("Working"), working.status)
     }
 
     @Test
@@ -86,7 +102,7 @@ class ConversationChromeTest {
             SessionHeading.of(idle, worktree = null, limit = limit),
             SessionHeading.of(view, ConversationState(activity = Activity.Idle), worktree = null, limit = limit),
         )) {
-            assertEquals(limit, heading.status)
+            assertEquals(listOf(limit), heading.status)
             assertTrue(heading.limited)
             assertFalse(heading.failed)
         }
@@ -94,7 +110,7 @@ class ConversationChromeTest {
             SessionHeading.of(idle.copy(activity = Activity.Working), worktree = null, limit = limit),
             SessionHeading.of(view, ConversationState(activity = Activity.Working), worktree = null, limit = limit),
         )) {
-            assertEquals("Working", heading.status)
+            assertEquals(listOf("Working"), heading.status)
             assertFalse(heading.limited)
         }
     }
@@ -108,7 +124,7 @@ class ConversationChromeTest {
             SessionHeading.of(listed, worktree = null, limit = limit),
             SessionHeading.of(view, ConversationState(activity = Activity.Working, busy = true), worktree = null, limit = limit, listed = AgentStanding.Limited),
         )) {
-            assertEquals(limit, heading.status)
+            assertEquals(listOf(limit), heading.status)
             assertTrue(heading.limited)
         }
     }
@@ -118,7 +134,7 @@ class ConversationChromeTest {
         val view = ConversationView.of(RemoteState(sessions = listOf(Session("s", provider = "claude"))), "desk", "s")
         for (activity in listOf(Activity.Idle, Activity.Working)) {
             val heading = SessionHeading.of(view, ConversationState(activity = activity), worktree = null, failed = true, listed = AgentStanding.NotConnected)
-            assertEquals("Not connected", heading.status)
+            assertEquals(listOf("Not connected"), heading.status)
             assertEquals(Activity.Unknown, heading.activity)
             assertFalse(heading.failed)
         }
@@ -131,11 +147,11 @@ class ConversationChromeTest {
         val says = "Decide on your computer: Save the command “Release notes”"
         val listed = Session("s", provider = "claude", activity = Activity.Waiting, waitingFor = WaitingFor.Approval, savedRequest = says)
         assertEquals(says, askText(listed))
-        assertEquals(says, SessionHeading.of(listed, worktree = null).status)
+        assertEquals(listOf(says), SessionHeading.of(listed, worktree = null).status)
         val view = ConversationView.of(RemoteState(sessions = listOf(listed)), "desk", "s")
         for (activity in listOf(Activity.Idle, Activity.Working)) {
             val heading = SessionHeading.of(view, ConversationState(activity = activity), worktree = null, failed = true)
-            assertEquals(says, heading.status)
+            assertEquals(listOf(says), heading.status)
             assertEquals(Activity.Waiting, heading.activity)
             assertTrue(heading.asksPermission)
             assertFalse(heading.failed)
@@ -144,19 +160,19 @@ class ConversationChromeTest {
         val asks = SessionHeading.of(view, ConversationState(activity = Activity.Waiting), worktree = null)
         assertFalse(says in asks.status)
         val decided = ConversationView.of(RemoteState(sessions = listOf(listed.copy(activity = Activity.Idle, waitingFor = null, savedRequest = null))), "desk", "s")
-        assertEquals("Idle", SessionHeading.of(decided, ConversationState(activity = Activity.Idle), worktree = null).status)
+        assertEquals(listOf("Idle"), SessionHeading.of(decided, ConversationState(activity = Activity.Idle), worktree = null).status)
     }
 
     @Test
     fun aConversationSaysThatItStartsStopsOrLeftSomethingRunning() {
         val view = ConversationView.of(RemoteState(sessions = listOf(Session("s", provider = "claude"))), "desk", "s")
         fun status(state: ConversationState) = SessionHeading.of(view, state, worktree = null)
-        assertEquals("Starting", status(ConversationState(activity = Activity.Idle, standing = AgentStanding.Starting)).status)
-        assertEquals("Stopping", status(ConversationState(activity = Activity.Working, busy = true, standing = AgentStanding.Stopping)).status)
+        assertEquals(listOf("Starting"), status(ConversationState(activity = Activity.Idle, standing = AgentStanding.Starting)).status)
+        assertEquals(listOf("Stopping"), status(ConversationState(activity = Activity.Working, busy = true, standing = AgentStanding.Stopping)).status)
         val left = status(ConversationState(activity = Activity.Idle, standing = AgentStanding.LeftRunning, background = "Running a dev server"))
-        assertEquals("Running a dev server", left.status)
+        assertEquals(listOf("Running a dev server"), left.status)
         assertTrue(left.background)
-        assertEquals("Idle", status(ConversationState(activity = Activity.Idle)).status)
+        assertEquals(listOf("Idle"), status(ConversationState(activity = Activity.Idle)).status)
     }
 
     @Test

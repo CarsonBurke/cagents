@@ -1,9 +1,11 @@
 package dev.cagents.mobile
 
+import dev.cagents.mobile.client.Folds
 import dev.cagents.mobile.client.StepGlyph
 import dev.cagents.mobile.client.TimelineMemo
 import dev.cagents.mobile.client.TimelineRow
 import dev.cagents.mobile.client.TranscriptRow
+import dev.cagents.mobile.client.WorkShown
 import dev.cagents.mobile.client.ago
 import dev.cagents.mobile.client.conversationTimeline
 import dev.cagents.mobile.client.elapsed
@@ -25,6 +27,7 @@ import dev.cagents.mobile.protocol.PlanStep
 import dev.cagents.mobile.protocol.Role
 import dev.cagents.mobile.protocol.StepTally
 import dev.cagents.mobile.protocol.StepTitle
+import dev.cagents.mobile.protocol.Subagent
 import dev.cagents.mobile.protocol.ToolStatus
 import dev.cagents.mobile.protocol.TurnEnd
 import dev.cagents.mobile.protocol.TurnOutcome
@@ -188,6 +191,7 @@ class TimelineTest {
         assertEquals(null, elapsed(999))
         assertEquals("12s", elapsed(12_400))
         assertEquals("1m 20s", elapsed(80_000))
+        assertEquals("1h 5m", elapsed(65 * 60_000L + 30_000))
         val now = 10_000_000L
         val clock = { _: Long -> "09:41" }
         assertEquals("just now", ago(now - 30_000, now, clock))
@@ -335,6 +339,171 @@ class TimelineTest {
         assertTrue(full.leavesBehind(leftOut = false, following = true))
         assertFalse(full.leavesBehind(leftOut = true, following = true), "asked for once, or a place that moved back")
         assertFalse(full.leavesBehind(leftOut = false, following = false), "scrolled up since")
+    }
+
+    private fun sent(text: String, from: String = "tester", kind: DeliveryKind = DeliveryKind.Message) =
+        Item(id(), Role.User, ItemBody.Delivery(kind, from = from, body = text))
+    private fun kinds(rows: List<TimelineRow>) = rows.map { it::class.simpleName }
+    private fun conversation(vararg items: Item, busy: Boolean = false, open: Boolean = false) =
+        conversationTimeline(
+            rows(*items),
+            ConversationState(busy = busy),
+            object : Folds {
+                override fun open(key: String, hide: List<TimelineRow>) = open
+                override fun settled(key: String) = false
+            },
+        )
+
+    @Test
+    fun theWorkBehindAnEarlierAnswerGoesUnderOneLine() {
+        val ask = user("Fix it").copy(at = 1_000)
+        val items = arrayOf(
+            ask, said("Looking."), run("cargo test"), read("src/lib.rs"), said("Found it."), edit("src/lib.rs"), said("Fixed.").copy(startedAt = 843_000),
+            user("And the docs?"), said("On it."), run("ls"), read("README.md"), said("Done."),
+        )
+        val folded = conversation(*items)
+        assertEquals(listOf("Prompt", "Worked", "Prose", "Prompt", "Prose", "Steps", "Prose"), kinds(folded))
+        val line = folded[1] as TimelineRow.Worked
+        assertEquals("Edited a file, ran a command, read a file", line.summary)
+        assertEquals(842_000, line.tookMs)
+        assertFalse(line.open)
+        // Open, everything it stands for follows it.
+        val shown = conversation(*items, open = true)
+        assertEquals(timeline(rows(*items)), shown.filterNot { it is TimelineRow.Worked })
+        assertTrue((shown[1] as TimelineRow.Worked).open)
+    }
+
+    @Test
+    fun whatIsNewestStillGoingOnOrOneLineAlreadyDoesNotFold() {
+        val one = arrayOf(user("Fix it"), run("a"), run("b"), said("Fixed."))
+        assertFalse(conversation(*one, user("Thanks")).any { it is TimelineRow.Worked })
+        // Edit cards are part of their group.
+        assertFalse(conversation(user("Fix it"), run("a"), edit("b"), said("Fixed."), user("Thanks")).any { it is TimelineRow.Worked })
+        val going = arrayOf(user("Fix it"), said("Looking."), run("a", ToolStatus.Running), said("Meanwhile."))
+        assertFalse(conversation(*going, user("Thanks"), busy = true).any { it is TimelineRow.Worked })
+        // Unanswered, while the agent works: the next message may have joined that work.
+        val unanswered = arrayOf(user("Fix it"), thought("Hm"), run("a"), sent("Done"), user("And the docs"))
+        assertFalse(conversation(*unanswered, busy = true).any { it is TimelineRow.Worked })
+        assertTrue(conversation(*unanswered).any { it is TimelineRow.Worked })
+    }
+
+    @Test
+    fun whatOtherAgentsSendFoldsWithTheWorkButNotTheAnswerBeforeIt() {
+        val answer = said("Fixed. The tester is still checking.")
+        val last = said("The tester agrees.")
+        val rows = conversation(
+            user("Fix it"), said("Looking."), run("a"), answer, sent("All 12 pass"), run("b"), run("c"), last, user("Thanks"),
+        )
+        assertEquals(listOf("Prompt", "Worked", "Prose", "Prose", "Prompt"), kinds(rows))
+        assertEquals(listOf(answer, last), rows.filterIsInstance<TimelineRow.Prose>().map { it.item })
+        // One that arrives after the answer stays beneath it.
+        val after = conversation(user("Fix it"), said("Looking."), run("a"), run("b"), sent("Hi"), last, sent("Bye"), user("Thanks"))
+        assertEquals(listOf("Prompt", "Worked", "Prose", "Prompt", "Prompt"), kinds(after))
+    }
+
+    @Test
+    fun aStopStaysInViewAndAFailureIsCounted() {
+        val stop = Item(id(), Role.System, ItemBody.Delivery(DeliveryKind.Notice, summary = "You stopped this turn"))
+        val rows = conversation(user("Fix it"), sent("Hi"), run("a", ToolStatus.Failed), run("b"), stop, user("Again"))
+        assertEquals(listOf("Prompt", "Worked", "Prose", "Prompt"), kinds(rows))
+        val line = rows[1] as TimelineRow.Worked
+        assertEquals("Ran 2 commands · 1 failed", line.summary)
+        assertEquals(StepGlyph.PartlyFailed, line.glyph)
+        assertEquals(TimelineRow.Prose(stop), rows[2])
+    }
+
+    @Test
+    fun workBeingReadStaysWhenAMessageFollowsIt() {
+        val items = arrayOf(user("Fix it"), said("Looking."), run("a"), run("b"), said("Fixed."))
+        val next = arrayOf(*items, user("Thanks"))
+        fun worked(rows: List<TimelineRow>) = rows.filterIsInstance<TimelineRow.Worked>().single()
+        fun after(reading: Boolean, chosen: Map<String, Boolean> = emptyMap()) = WorkShown().run {
+            timeline(rows(*items), ConversationState(), emptyMap(), reading)
+            timeline(rows(*next), ConversationState(), emptyMap(), reading)
+            // At the end again, it stays as it was.
+            worked(timeline(rows(*next), ConversationState(), chosen, reading = false))
+        }
+        assertTrue(after(reading = true).open)
+        assertFalse(after(reading = false).open)
+        // The person's own choice comes first.
+        assertFalse(after(reading = true, mapOf(after(true).key to false)).open)
+        // One only now loaded has nothing to keep.
+        assertFalse(worked(WorkShown().timeline(rows(*next), ConversationState(), emptyMap(), reading = true)).open)
+    }
+
+    @Test
+    fun aPictureTheAgentShowedIsPartOfItsAnswer() {
+        val picture = Item(id(), Role.Assistant, ItemBody.Image())
+        val words = said("Here it is.")
+        fun prose(vararg end: Item) = conversation(user("Draw an icon"), said("Drawing it now."), run("a"), run("b"), *end, user("Thanks"))
+            .also { assertEquals("Worked", it[1]::class.simpleName) }
+            .filterIsInstance<TimelineRow.Prose>().map { it.item }
+        assertEquals(listOf(picture, words), prose(picture, words))
+        assertEquals(listOf(picture), prose(picture))
+    }
+
+    @Test
+    fun workWithoutAnAnswerFoldsOnceItIsKnownToHaveEnded() {
+        val work = arrayOf(user("Fix it"), thought("Hm"), run("a"), sent("Done"))
+        fun folds(vararg items: Item) = conversation(*items, busy = true).any { it is TimelineRow.Worked }
+        // Two messages sent one after the other may both have joined it.
+        assertFalse(folds(*work, user("See this"), user("And the docs")))
+        assertFalse(folds(*work, user("See this"), user("And the docs"), run("b")))
+        assertTrue(folds(*work, user("See this"), run("b"), user("And the docs")))
+        val stop = Item(id(), Role.System, ItemBody.Delivery(DeliveryKind.Notice, summary = "You stopped this turn"))
+        val other = Item(id(), Role.System, ItemBody.Delivery(DeliveryKind.Notice, summary = "Compacted"))
+        assertTrue(folds(*work, stop, user("Again")))
+        assertTrue(folds(*work, stop, other, user("Again")))
+        assertFalse(folds(*work, other, user("Again")))
+        // Folded while the agent was idle, it stays so when something sets the agent to work again.
+        val shown = WorkShown()
+        fun after(busy: Boolean) = shown.timeline(rows(*work, user("Again")), ConversationState(busy = busy), emptyMap(), reading = false)
+        assertFalse(after(busy = true).any { it is TimelineRow.Worked })
+        assertTrue(after(busy = false).any { it is TimelineRow.Worked })
+        assertTrue(after(busy = true).any { it is TimelineRow.Worked })
+    }
+
+    @Test
+    fun workWaitsForTheHelpersItLaunchedAndCountsOnesThatFailed() {
+        val launch = tool("Agent")
+        val items = arrayOf(user("Fix it"), launch, run("a"), sent("Hi"), said("It is on the way."), user("Thanks"))
+        fun line(status: ToolStatus, id: String = launch.id) =
+            conversationTimeline(rows(*items), ConversationState(subagents = listOf(Subagent(id, status = status)))).filterIsInstance<TimelineRow.Worked>().singleOrNull()
+        assertEquals(null, line(ToolStatus.Running))
+        assertEquals(null, line(ToolStatus.Waiting))
+        assertEquals(StepGlyph.Succeeded, line(ToolStatus.Succeeded)?.glyph)
+        assertEquals(StepGlyph.PartlyFailed, line(ToolStatus.Failed)?.glyph)
+        assertTrue(line(ToolStatus.Failed)!!.summary.endsWith(" · 1 failed"))
+        // Another exchange's doesn't hold it open.
+        assertEquals(StepGlyph.Succeeded, line(ToolStatus.Running, id = "other")?.glyph)
+    }
+
+    @Test
+    fun loadingEarlierMessagesLeavesWhatIsBeingReadOpen() {
+        val ask = user("Fix it")
+        val rest = arrayOf(said("Looking."), run("a"), run("b"), said("Fixed."), user("Thanks"))
+        val earlier = arrayOf(user("Hello"), said("Hi."), run("c"), run("d"), said("Ready."))
+        val shown = WorkShown()
+        fun lines(work: WorkShown, vararg items: Item) =
+            work.timeline(rows(*items), ConversationState(), emptyMap(), reading = true).filterIsInstance<TimelineRow.Worked>().map { it.open }
+        assertEquals(emptyList(), lines(shown, *rest))
+        assertEquals(listOf(false, true), lines(shown, *earlier, ask, *rest))
+        // Coming back to the chat finds it as it was, even if its messages load after the screen shows.
+        val back = WorkShown(shown.opened)
+        assertEquals(emptyList(), lines(back))
+        assertEquals(listOf(false, true), lines(back, *earlier, ask, *rest))
+    }
+
+    @Test
+    fun workThatShowsAgainIsKeptOpenWhenItFoldsWhileBeingRead() {
+        val going = arrayOf(user("Fix it"), said("Looking."), run("a"), run("b"), said("Fixed."))
+        val resumed = arrayOf(*going, run("c", ToolStatus.Running))
+        val shown = WorkShown()
+        fun line(reading: Boolean, vararg items: Item) =
+            shown.timeline(rows(*items, user("Thanks")), ConversationState(), emptyMap(), reading).filterIsInstance<TimelineRow.Worked>().singleOrNull()?.open
+        assertEquals(false, line(reading = false, *going))
+        assertEquals(null, line(reading = true, *resumed))
+        assertEquals(true, line(reading = true, *going))
     }
 
     @Test
