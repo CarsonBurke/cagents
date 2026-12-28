@@ -609,7 +609,7 @@ impl Cagents {
                     && (newly_local || self.shared_views.retained_editor_changes.contains_key(&id))
                 {
                     self.report_retained_editor_removal(id, view.retired.contains(&id));
-                } else if newly_local {
+                } else if newly_local && !self.closes_with_its_channel(&view.scope) {
                     self.status = Some(TransientNotice::warning(
                         Raised::Background,
                         if view.retired.contains(&id) {
@@ -1572,6 +1572,14 @@ impl Cagents {
             None => self.card_display_title(state),
         };
         (!title.is_empty()).then(|| title.to_owned())
+    }
+
+    /// Whether this window is deleting the channel `scope` names, or has. That
+    /// closes the channel's panes and says what is kept from them, so none
+    /// was closed in another window and none stays to be saved.
+    fn closes_with_its_channel(&self, scope: &Scope) -> bool {
+        matches!(scope, Scope::Channel(id)
+            if self.channel_ui.is_deleting(*id) || self.channel_ui.was_deleted(*id))
     }
 
     /// What a window says when it keeps a pane its shared view dropped, naming
