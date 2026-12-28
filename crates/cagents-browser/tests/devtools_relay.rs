@@ -179,6 +179,7 @@ fn an_agent_goes_on_in_a_page_whose_neighbour_left() {
     let Notice::Target { target, .. } = daemon.notice() else {
         panic!("the host didn't say which page opened");
     };
+    assert!(daemon.discover().contains(&target));
     // It goes on as the page moves to and fro.
     first.open_known(
         "data:text/html,unused".into(),
@@ -205,6 +206,10 @@ fn an_agent_goes_on_in_a_page_whose_neighbour_left() {
     drop(daemon);
     let mut daemon = Daemon::connect(&second);
     assert!(matches!(daemon.notice(), Notice::Target { browser, .. } if browser == page));
+    assert!(
+        daemon.discover().contains(&target),
+        "the moved page is listed again"
+    );
     assert_eq!(daemon.evaluate(&target, "6 * 7"), json!(42));
 }
 

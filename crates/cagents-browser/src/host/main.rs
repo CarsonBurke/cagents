@@ -39,12 +39,13 @@ use std::{
         OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cagents_browser::{
     clients::ClientId,
     keyring::{self, PasswordStore},
+    patience::Patience,
     profile_state::ProfileState,
     protocol::{self as wire, Request},
     rendezvous::{self, Claim, Claimed, Door},
@@ -198,8 +199,9 @@ const END_TIMEOUT: Duration = Duration::from_secs(10);
 /// back to a host that hangs still waits as it ends, and starts another.
 const HUNG_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Kills the host and its subprocesses if it is still there after `timeout` and
-/// `stuck` says so. Off the message loop, which may be what is stuck.
+/// Kills the host and its subprocesses if it is still there after `timeout`, not
+/// counting time it was stopped, and `stuck` says so. Off the message loop, which
+/// may be what is stuck.
 fn end_if(timeout: Duration, stuck: impl FnOnce() -> bool + Send + 'static) {
     // Only the group the host leads is its own.
     if rustix::process::getpgrp() != rustix::process::getpid() {
@@ -208,7 +210,11 @@ fn end_if(timeout: Duration, stuck: impl FnOnce() -> bool + Send + 'static) {
     let waiting = std::thread::Builder::new()
         .name("cagents-browser-end".into())
         .spawn(move || {
-            std::thread::sleep(timeout);
+            let mut patience = Patience::new(timeout, Instant::now());
+            while let Some(step) = patience.next_look() {
+                std::thread::sleep(step);
+                patience.look(Instant::now());
+            }
             if stuck() {
                 eprintln!("cagents-browser: did not end in time");
                 let _ = rustix::process::kill_current_process_group(rustix::process::Signal::KILL);

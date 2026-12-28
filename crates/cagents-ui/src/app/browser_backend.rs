@@ -1392,6 +1392,28 @@ mod action_tests {
         }
     }
 
+    /// Unlike a browser that never served it, one that hangs takes a page with
+    /// it, which a tab that isn't shown can't say.
+    #[test]
+    fn a_hung_browser_is_said_in_its_pane_and_in_a_notice() {
+        let (mut app, card, _) = app();
+        app.browser_backend.phase = Phase::Available;
+        app.status = None;
+        let reason = cagents_browser::protocol::HUNG;
+        drop(app.handle_browser_event(
+            card,
+            crate::browser::BrowserEvent::Hung {
+                reason: reason.into(),
+            },
+        ));
+        let Some(CardRuntime::Failed(failure)) = app.cards.get(&card) else {
+            panic!("the pane has no failure to say");
+        };
+        assert_eq!(app.browser_failure_reason(failure).as_deref(), Some(reason));
+        let key = app.status.as_ref().and_then(|notice| notice.key.as_ref());
+        assert_eq!(key, Some(&NoticeKey::PaneFailure(card)));
+    }
+
     #[test]
     fn missing_protocol_latch_blocks_retry_without_rewriting_saved_descriptor() {
         let (mut app, card, parent) = app();

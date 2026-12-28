@@ -93,33 +93,42 @@ pub struct Host {
     owns_profile: bool,
 }
 
+/// No session bus, so that a test never reaches the person's keyring.
+const NO_BUS: (&str, &str) = ("unix:path=/nonexistent", "");
+
 /// The pane [`Host::open`] opens.
 pub const PANE: PaneId = PaneId(1);
 
 impl Host {
     pub fn start(name: &str) -> Self {
-        Self::start_window(name, false, false)
+        Self::start_window(name, false, false, NO_BUS)
+    }
+
+    /// Starts a host on the session bus at `bus`, whose keyring it may use as it
+    /// does on `desktop`.
+    pub fn start_on_desktop(name: &str, bus: &str, desktop: &str) -> Self {
+        Self::start_window(name, false, false, (bus, desktop))
     }
 
     /// Starts a host with a DevTools pipe, for a window that can hand it a
     /// socket to the daemon.
     pub fn start_relaying(name: &str) -> Self {
-        Self::start_window(name, true, true)
+        Self::start_window(name, true, true, NO_BUS)
     }
 
     /// As [`Host::start_relaying`], for a window that shows another device's
     /// daemon, which it can't hand the host a socket to.
     pub fn start_unrelaying(name: &str) -> Self {
-        Self::start_window(name, true, false)
+        Self::start_window(name, true, false, NO_BUS)
     }
 
-    fn start_window(name: &str, pipe: bool, relays: bool) -> Self {
+    fn start_window(name: &str, pipe: bool, relays: bool, desktop: (&str, &str)) -> Self {
         let profile = std::env::temp_dir().join(format!(
             "cagents-pane-host-test-{name}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&profile);
-        let host = Self::launch(profile, true, pipe, relays);
+        let host = Self::launch(profile, true, pipe, relays, desktop);
         host.until(|event| matches!(event, Event::Ready { .. }).then_some(()));
         host
     }
@@ -127,7 +136,7 @@ impl Host {
     /// Starts another host with this one's profile, as another window does that
     /// found none listening.
     pub fn start_beside(&self) -> Self {
-        Self::launch(self.profile.clone(), false, false, false)
+        Self::launch(self.profile.clone(), false, false, false, NO_BUS)
     }
 
     /// Connects to the running host as another window does, one that speaks
@@ -222,11 +231,17 @@ impl Host {
         self.end();
         // The old one's profile is the new one's now.
         let owns_profile = std::mem::take(&mut self.owns_profile);
-        *self = Self::launch(self.profile.clone(), owns_profile, false, false);
+        *self = Self::launch(self.profile.clone(), owns_profile, false, false, NO_BUS);
         self.until(|event| matches!(event, Event::Ready { .. }).then_some(()));
     }
 
-    fn launch(profile: PathBuf, owns_profile: bool, pipe: bool, relays: bool) -> Self {
+    fn launch(
+        profile: PathBuf,
+        owns_profile: bool,
+        pipe: bool,
+        relays: bool,
+        (bus, desktop): (&str, &str),
+    ) -> Self {
         // What the browser reads, and the host writes to it; then what the
         // browser writes, and the host reads.
         let pipes = pipe.then(|| {
@@ -251,7 +266,8 @@ impl Host {
             .env(wire::HEADLESS_ENV, "1")
             .env("HOME", profile.join("home"))
             .env_remove("WAYLAND_DISPLAY")
-            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .env("DBUS_SESSION_BUS_ADDRESS", bus)
+            .env("XDG_CURRENT_DESKTOP", desktop)
             .env_remove(wire::ROLE_ENV)
             .env_remove(wire::DEVTOOLS_ENV)
             .env(wire::SHARES_ENV, "1")

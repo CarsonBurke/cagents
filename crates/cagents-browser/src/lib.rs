@@ -27,6 +27,8 @@ pub mod frames;
 pub mod keyring;
 #[cfg(feature = "engine")]
 pub mod keys;
+#[cfg(any(feature = "engine", test))]
+pub mod patience;
 #[cfg(feature = "engine")]
 pub mod profile_state;
 pub mod protocol;

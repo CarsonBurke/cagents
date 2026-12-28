@@ -1435,6 +1435,20 @@ impl Cagents {
                 durable_changed = true;
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
+            BrowserEvent::Hung { reason } => {
+                let failure = terminal_failure::Failure::Browser(reason.clone());
+                self.fail_runtime_with(id, reason, failure);
+                durable_changed = true;
+                // A tab that isn't shown lost its page too.
+                self.status = Some(
+                    TransientNotice::error(
+                        Raised::Background,
+                        "The browser stopped responding".to_owned(),
+                    )
+                    .with_key(NoticeKey::PaneFailure(id)),
+                );
+                tasks.push(cosmic::task::message(Message::LifecycleSweep));
+            }
             BrowserEvent::ClosedByContent => {
                 tasks.push(cosmic::task::message(Message::PageClosed(id)));
             }

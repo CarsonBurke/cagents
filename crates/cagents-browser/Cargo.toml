@@ -91,6 +91,10 @@ required-features = ["engine"]
 name = "shared_host"
 required-features = ["engine"]
 
+[[test]]
+name = "locked_keyring"
+required-features = ["engine"]
+
 [build-dependencies]
 cagents-build-meta = { path = "../cagents-build-meta" }
 

@@ -2075,13 +2075,17 @@ impl Client {
         if !host.is_hung(now) {
             return;
         }
-        let reason = if host.ready {
+        let event = if host.ready {
             tracing::warn!("the browser host doesn't answer");
-            host::HUNG.to_owned()
+            BrowserEvent::Hung {
+                reason: wire::HUNG.to_owned(),
+            }
         } else {
-            could_not_start(host::UNANSWERED)
+            BrowserEvent::Unreached {
+                reason: could_not_start(host::UNANSWERED),
+            }
         };
-        self.lose_host(BrowserEvent::Unreached { reason });
+        self.lose_host(event);
     }
 
     /// Gives the host the socket to the daemon it asked for, once there is one.
@@ -2357,11 +2361,12 @@ impl Client {
                 pane: None,
                 message,
             } => {
-                tracing::warn!(message, "the browser host failed");
-                for card in self.cards.iter().filter(|card| card.pane.is_some()) {
-                    card.events
-                        .semantic(BrowserEvent::Error(BrowserError::Host(message.clone())));
-                }
+                // Its last word before it ends because it hangs, which another
+                // window noticed.
+                tracing::warn!(message, "the browser host hangs");
+                self.lose_host(BrowserEvent::Hung {
+                    reason: message.clone(),
+                });
                 return;
             }
             event => event.pane(),
@@ -4207,9 +4212,43 @@ mod tests {
         assert!(
             said.iter().any(|event| matches!(
                 event,
-                BrowserEvent::Unreached { reason } if reason == host::HUNG
+                BrowserEvent::Hung { reason } if reason == wire::HUNG
             )),
             "{said:?}"
+        );
+    }
+
+    /// Another window noticed the hang, and the host says so as it ends.
+    #[test]
+    fn a_page_whose_window_asked_nothing_hears_that_the_browser_hung() {
+        let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
+        let (mut host, peer) = host::Host::fixture();
+        host.serves();
+        client.host = Some(host);
+        peer.send(
+            &Event::Failed {
+                pane: None,
+                message: wire::HUNG.into(),
+            },
+            &[],
+        )
+        .unwrap();
+        drop(peer);
+        client.read_host();
+        assert!(client.host.is_none());
+        let ends: Vec<_> = std::iter::from_fn(|| client.cards[0].events.try_recv().ok())
+            .filter(|event| {
+                matches!(
+                    event,
+                    BrowserEvent::Hung { .. }
+                        | BrowserEvent::Crashed { .. }
+                        | BrowserEvent::Unreached { .. }
+                )
+            })
+            .collect();
+        assert!(
+            matches!(&ends[..], [BrowserEvent::Hung { reason }] if reason == wire::HUNG),
+            "{ends:?}"
         );
     }
 

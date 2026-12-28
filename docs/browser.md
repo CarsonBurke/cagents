@@ -156,8 +156,10 @@ Chromium's subprocesses.
   doesn't notice. A window gives a host that doesn't answer thirty seconds: it
   sends `Request::Ping` two seconds after a request, and once no answer comes its
   panes say so and it lets go. A message loop that hasn't noticed a window
-  leaving after twenty seconds hangs for the others too, so the host then ends,
-  every window hears of it, and **Retry** starts another.
+  leaving after twenty seconds hangs for the others too, so the host tells every
+  window that it stopped responding and ends, and **Retry** starts another. Time
+  the computer slept doesn't count, and time the host was itself stopped counts
+  as one second at most (`patience.rs`).
   The first window's compositor decides how frames are drawn, and a window on another compositor has its
   own drawn in software.
 - An agent's page runs in one window at a time, for every window opens the pages
@@ -183,7 +185,8 @@ Chromium's subprocesses.
   that prompts, which keyrings Chromium could use: the Secret Service if its
   `default` alias names a collection, locked or not, and on KDE KWallet 6
   or 5 if its network wallet exists. Unlocking a locked keyring is the
-  desktop's usual prompt. Chromium's own detection isn't used: with a
+  desktop's usual prompt. Chromium waits for it off its main thread, so the host
+  isn't taken to hang (`tests/locked_keyring.rs`). Chromium's own detection isn't used: with a
   Secret Service that has no default collection, it asks for a password for
   a new keyring and holds every cookie until it is answered.
 - A new profile takes KWallet on KDE and the Secret Service elsewhere, or

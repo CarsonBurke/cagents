@@ -27,6 +27,11 @@ use cagents_ids::BrowserId;
 /// means that an update left an older or newer one of either running.
 pub const PROTOCOL_VERSION: u32 = 32;
 
+/// What a pane says once the host that served its window hangs: the window
+/// noticed, or the host said so in an [`Event::Failed`] before it ended.
+pub const HUNG: &str =
+    "The browser stopped responding. Retry, or open the page in your system browser.";
+
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
 pub const SOCKET_ENV: &str = "CAGENTS_BROWSER_SOCKET";
