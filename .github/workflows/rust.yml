@@ -123,9 +123,10 @@ jobs:
         if: steps.plan.outputs.needed == 'true'
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --no-self-update
 
-      # The tests start services under a user manager, and sandbox processes in
-      # user namespaces, which Ubuntu otherwise refuses to unconfined programs.
-      - name: Start a user session for the tests
+      # The build runs under a user manager, which bounds its memory. The tests start
+      # services under it, and sandbox processes in user namespaces, which Ubuntu
+      # otherwise refuses to unconfined programs.
+      - name: Start a user session for the build and the tests
         if: steps.plan.outputs.needed == 'true'
         run: |
           sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0

@@ -209,6 +209,10 @@ jobs:
                   print(f"Not retrying run {run_id} attempt {attempt} ({job.get('name')} ended in {conclusion}).")
                   raise SystemExit(0)
               failed_steps = [step for step in steps if step.get("conclusion") == "failure"]
+              # GitHub gave up on a machine it no longer heard from: a step never ended,
+              # none failed, and there is no log.
+              if not failed_steps and any(step.get("conclusion") is None for step in steps):
+                  continue
               if len(failed_steps) != 1:
                   print(f"Not retrying run {run_id} attempt {attempt} ({job.get('name')} had {len(failed_steps)} failed steps).")
                   raise SystemExit(0)
