@@ -2855,6 +2855,13 @@ and their threads would get none while all of them run. So `scripts/rust-ci` set
 each workspace crate's compiler a jobserver of its own. They don't share one: a
 compiler can keep a token when it ends, and rustc 1.93 emptied a shared pool within
 minutes. `ui`'s build still swaps, and zswap keeps most of that compressed in memory.
+The swap step's log says whether zswap is on, and the build's `rust-ci: memory:`
+line the least memory available, the most swap used and the most zswap held.
+
+If GitHub loses `ui`'s machines again, first set `COMPILER_TOKENS` in
+`scripts/rust-ci` to `0`, which leaves the compilers Cargo's jobserver as before. If
+that doesn't stop it, take zswap's settings and the `sysctl` after them out of
+"Add swap for the UI build" in `.github/workflows/rust.yml`, with their test.
 
 A failed job's summary names the compiler errors and failed tests. Its
 `rust-LANE-ATTEMPT` artifact, kept for three days, holds the whole logs and

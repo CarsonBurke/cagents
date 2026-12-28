@@ -470,7 +470,8 @@ def _write_stdout(data):
 
 
 def read_meminfo(path=None):
-    """Returns (available_kib, swap_used_kib) from Linux /proc/meminfo, or None if unreadable."""
+    """Returns (available_kib, swap_used_kib, zswapped_kib, zswap_kib) from Linux /proc/meminfo, or None if
+    unreadable. The third is how much of the swap zswap holds in memory, the fourth what that takes there."""
     try:
         text = Path(MEMINFO if path is None else path).read_text(errors="replace")
     except OSError:
@@ -494,7 +495,7 @@ def read_meminfo(path=None):
     else:
         return None
     swap_used = max(0, fields["SwapTotal"] - fields["SwapFree"]) if "SwapTotal" in fields and "SwapFree" in fields else 0
-    return max(0, available), swap_used
+    return max(0, available), swap_used, fields.get("Zswapped", 0), fields.get("Zswap", 0)
 
 
 def memory_kills(path=None):
@@ -504,6 +505,11 @@ def memory_kills(path=None):
         return int(counts["oom_kill"])
     except (OSError, ValueError, KeyError):
         return None
+
+
+def in_zswap(zswapped, zswap, most=""):
+    """What a line on swap adds when zswap held some of it."""
+    return f", {most}{zswapped // 1024} MiB held by zswap in {zswap // 1024} MiB" if zswapped else ""
 
 
 class MemoryWatch:
@@ -521,6 +527,8 @@ class MemoryWatch:
         self._write = write or _write_stdout
         self.min_available_kib = None
         self.max_swap_used_kib = 0
+        # The most that zswap held, and what that took then.
+        self.max_zswap_kib = (0, 0)
         self._reported_low_kib = None
         self._summary_printed = False
         self._stop = threading.Event()
@@ -531,20 +539,22 @@ class MemoryWatch:
         reading = read_meminfo(self.path)
         if reading is None:
             return
-        available, swap_used = reading
+        available, swap_used, *zswap = reading
         line = None
         with self._lock:
             if self.min_available_kib is None or available < self.min_available_kib:
                 self.min_available_kib = available
             if swap_used > self.max_swap_used_kib:
                 self.max_swap_used_kib = swap_used
+            self.max_zswap_kib = max(self.max_zswap_kib, tuple(zswap))
             if available < self.low_kib:
                 step = self.critical_step_kib if available < self.critical_kib else self.step_kib
                 crossed_zero = (self._reported_low_kib is not None
                                 and available // 1024 == 0 and self._reported_low_kib // 1024 > 0)
                 if self._reported_low_kib is None or available <= self._reported_low_kib - step or crossed_zero:
                     self._reported_low_kib = available
-                    line = f"rust-ci: memory low: {available // 1024} MiB available, {swap_used // 1024} MiB swap used\n"
+                    line = (f"rust-ci: memory low: {available // 1024} MiB available, "
+                            f"{swap_used // 1024} MiB swap used{in_zswap(*zswap)}\n")
         if line is not None:
             self._write(line.encode())
 
@@ -553,7 +563,7 @@ class MemoryWatch:
         if min_available is None:
             return None
         return (f"rust-ci: memory: least available {min_available // 1024} MiB, "
-                f"most swap used {self.max_swap_used_kib // 1024} MiB\n")
+                f"most swap used {self.max_swap_used_kib // 1024} MiB{in_zswap(*self.max_zswap_kib, most='at most ')}\n")
 
     def emit_summary(self):
         with self._lock:

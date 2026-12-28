@@ -567,7 +567,7 @@ print("said by", os.path.basename(sys.argv[0]))
                 self.assertEqual(ci.JOBS["ui"], 2)
                 # Only where fewer compilers run than there are cores.
                 self.assertEqual([ci.lane_environment(lane).get("CAGENTS_COMPILER_TOKENS") for lane in ("ui", "host", "cli")],
-                                 ["2", "2", None])
+                                 [str(ci.COMPILER_TOKENS)] * 2 + [None])
                 self.assertLessEqual(int(ci.lane_environment("ui")["CARGO_BUILD_JOBS"]), 2)
                 self.assertEqual(environment["RUSTC_WORKSPACE_WRAPPER"], str(driver))
                 self.assertTrue(os.access(environment["RUSTC_WRAPPER"], os.X_OK))
@@ -1858,9 +1858,9 @@ class BuildMemoryWatch(unittest.TestCase):
             meminfo = Path(scratch, "meminfo")
             self.assertIsNone(ci.read_meminfo(meminfo))
             self.write_meminfo(meminfo, 2048, swap_total_mib=12288, swap_used_mib=512)
-            self.assertEqual(ci.read_meminfo(meminfo), (2048 * 1024, 512 * 1024))
+            self.assertEqual(ci.read_meminfo(meminfo), (2048 * 1024, 512 * 1024, 0, 0))
             self.write_meminfo(meminfo, 600, swap_total_mib=4096, swap_used_mib=100, omit_available=True)
-            self.assertEqual(ci.read_meminfo(meminfo), (600 * 1024, 100 * 1024))
+            self.assertEqual(ci.read_meminfo(meminfo), (600 * 1024, 100 * 1024, 0, 0))
 
     def test_logs_stepped_low_watermarks_under_1gb_and_final_summary(self):
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
@@ -1901,6 +1901,22 @@ class BuildMemoryWatch(unittest.TestCase):
                 "rust-ci: memory low: 10 MiB available, 2400 MiB swap used\n",
                 "rust-ci: memory low: 0 MiB available, 2600 MiB swap used\n",
                 "rust-ci: memory: least available 0 MiB, most swap used 2600 MiB\n",
+            ])
+
+    def test_the_lines_on_swap_say_what_zswap_held_of_it(self):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
+            meminfo = Path(scratch, "meminfo")
+            emitted = []
+            watch = ci.MemoryWatch(meminfo, interval=60.0, write=lambda data: emitted.append(data.decode()))
+            for available, swap, held, takes in ((3000, 3500, 3106, 842), (900, 2000, 1200, 300), (4000, 100, 0, 0)):
+                self.write_meminfo(meminfo, available, swap_used_mib=swap)
+                with meminfo.open("a") as more:
+                    more.write(f"Zswap: {takes * 1024} kB\nZswapped: {held * 1024} kB\n")
+                watch.sample()
+            watch.emit_summary()
+            self.assertEqual(emitted, [
+                "rust-ci: memory low: 900 MiB available, 2000 MiB swap used, 1200 MiB held by zswap in 300 MiB\n",
+                "rust-ci: memory: least available 900 MiB, most swap used 3500 MiB, at most 3106 MiB held by zswap in 842 MiB\n",
             ])
 
     def test_build_command_emits_memory_summary_at_end(self):
