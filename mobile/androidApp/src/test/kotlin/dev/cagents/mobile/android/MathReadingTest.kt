@@ -11,8 +11,10 @@ import dev.cagents.mobile.android.ui.MathSource
 import dev.cagents.mobile.android.ui.inlineRuns
 import dev.cagents.mobile.android.ui.markdownBlocks
 import dev.cagents.mobile.android.ui.wholeMarkdown
+import java.lang.management.ManagementFactory
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 /** The cases of the desktop's chat_ui/markdown/tests.rs and markdown_source/tests.rs, as the phone reads them. */
 class MathReadingTest {
@@ -129,10 +131,27 @@ class MathReadingTest {
 
     @Test
     fun manyOpenBracketsStayFast() {
-        val lines = "a \\[\n".repeat(2000)
-        markdownBlocks(lines, finished = true)
+        for (line in listOf("a \\[\n", "- a \\[\n", "\\[\n", "> a \\[\n")) {
+            val text = line.repeat(5000)
+            val markdown = IncrementalMarkdown()
+            assertEquals(markdownBlocks(text, finished = true, math = false), markdown.blocks(text, finished = true).toList(), line)
+            // Each line once, and a few times over the lines that one formula may have.
+            assertTrue(markdown.parsedLines < 5000 * 5, "$line read ${markdown.parsedLines} lines")
+        }
+        // One word, which each bracket asks about. The thread's own time, however busy the computer is.
+        val clock = ManagementFactory.getThreadMXBean()
+        val began = clock.currentThreadCpuTime
+        assertTrue(inlineRuns("\\([".repeat(100_000)).none { it.math != null })
+        assertTrue(clock.currentThreadCpuTime - began < 5_000_000_000)
         math("\\( ".repeat(20_000))
         math("\${a ".repeat(20_000))
+    }
+
+    @Test
+    fun mathStillOpensAfterAFewLinesThatOnlySeemedTo() {
+        val formula = "Then\n\\[\n- x\n\\]"
+        assertEquals(listOf("\n- x\n"), answer("a \\[\n> b\n\n".repeat(20) + formula).map { it.tex })
+        assertEquals(listOf("\n- x\n"), answer("a \\[\n}\n".repeat(3) + formula).map { it.tex })
     }
 
     @Test

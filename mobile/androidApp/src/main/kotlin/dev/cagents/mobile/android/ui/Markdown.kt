@@ -232,6 +232,9 @@ private class MathLines(val math: OpenMath, val before: Prose, val first: String
 /** A line and those before it: linked, so that a preview shares them and a further one copies none. */
 private class MathLine(val text: String, val before: MathLine?)
 
+/** After so many, lines without a blank one between them open no more math: each time, they are all read again. */
+private const val MOST_MISREAD = 8
+
 internal class ParseWork(var lines: Int = 0, var characters: Long = 0)
 
 /**
@@ -254,9 +257,11 @@ private class BlockReader private constructor(
     private val math: Boolean,
     /** Display math the open block's prose leaves open. */
     private var openMath: MathLines?,
+    /** How often such math proved to be none since the last blank line, which none of it goes past. */
+    private var misread: Int,
 ) {
     constructor(work: ParseWork? = null, math: Boolean = true) :
-        this(mutableListOf(), Leaf.None, mutableListOf(), Prose(), false, work, false, false, math, null)
+        this(mutableListOf(), Leaf.None, mutableListOf(), Prose(), false, work, false, false, math, null, 0)
 
     /** The blocks closed so far. */
     private val closed = mutableListOf<MarkdownBlock>()
@@ -276,7 +281,7 @@ private class BlockReader private constructor(
         } else {
             // Only table lines share a mutable buffer. Closing a table replaces it.
             val lineCount = lines.size
-            val rest = BlockReader(levels.toMutableList(), leaf, lines, prose, afterBlank, work, true, unfinished, math, openMath)
+            val rest = BlockReader(levels.toMutableList(), leaf, lines, prose, afterBlank, work, true, unfinished, math, openMath, misread)
             try {
                 if (last != null) rest.read(last, open, lazy)
                 rest.emit(open)
@@ -335,6 +340,7 @@ private class BlockReader private constructor(
         if (line.isBlank()) {
             close(out)
             afterBlank = true
+            misread = 0
             return
         }
         val blankBefore = afterBlank
@@ -413,7 +419,7 @@ private class BlockReader private constructor(
 
     /** Adds [line] to the prose, which may open display math. */
     private fun proseLine(line: String) {
-        val opened = if (math) OpenMath.of(line) else null
+        val opened = if (math && misread < MOST_MISREAD) OpenMath.of(line) else null
         when {
             opened != null -> {
                 openMath = MathLines(opened, prose, line)
@@ -427,6 +433,7 @@ private class BlockReader private constructor(
     /** Reads the lines of [open], which was no math, as any others. */
     private fun readAgain(open: MathLines, out: MutableList<MarkdownBlock>) {
         openMath = null
+        misread++
         prose = open.before.line(open.first, work)
         for (line in open.lines) read(line, out, lazy = false)
     }

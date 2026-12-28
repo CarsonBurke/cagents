@@ -54,7 +54,8 @@ class MathService : Service() {
     companion object {
         /** Takes TeX and whether it is display math; replies 1 and a [Formula], or 0. */
         const val TYPESET = IBinder.FIRST_CALL_TRANSACTION
-        private const val LONGEST_MS = 3_000L
+        /** The longest a formula may take before the process ends. */
+        const val LONGEST_MS = 3_000L
         private const val MOST_BYTES = 512 * 1024
     }
 }

@@ -7,6 +7,7 @@ import android.content.ServiceConnection
 import android.os.IBinder
 import android.os.Parcel
 import android.os.RemoteException
+import android.os.SystemClock
 import android.util.Log
 import android.util.LruCache
 import androidx.compose.runtime.MutableState
@@ -89,33 +90,24 @@ class Typesetter(private val context: Context, scope: CoroutineScope) {
         private var bound: CompletableDeferred<IBinder?>? = null
 
         /** What becomes of [source]; still [Typeset.Waiting] when the service can't be reached. */
-        suspend fun typeset(source: Source): Typeset {
-            // The process may have ended for want of memory, or by an earlier formula's doing: a formula gets a second one.
-            repeat(2) {
-                val binder = connected()
-                if (binder == null) {
-                    close()
-                    return Typeset.Waiting
-                }
-                try {
-                    return ask(binder, source)?.let { Typeset.Ready(it) } ?: Typeset.Failed
-                } catch (e: RemoteException) {
-                    Log.w("cagents", "Typesetting ended: ${e.javaClass.simpleName}")
-                    close()
-                }
-            }
-            return Typeset.Failed
-        }
+        suspend fun typeset(source: Source): Typeset = typesetBy(::connected, SystemClock::elapsedRealtime) { ask(it, source) }
+            .also { if (it == Typeset.Waiting) close() }
 
-        private fun ask(binder: IBinder, source: Source): Formula? {
+        /** What the process behind [binder] makes of [source]; null when it ended instead. */
+        private fun ask(binder: IBinder, source: Source): Typeset? {
             val data = Parcel.obtain()
             val reply = Parcel.obtain()
             try {
                 data.writeString(source.tex)
                 data.writeInt(if (source.display) 1 else 0)
                 binder.transact(MathService.TYPESET, data, reply, 0)
-                return if (reply.readInt() == 1) Formula.read(reply, fonts) else null
+                val formula = if (reply.readInt() == 1) Formula.read(reply, fonts) else null
+                return if (formula == null) Typeset.Failed else Typeset.Ready(formula)
             } catch (_: IllegalArgumentException) {
+                return Typeset.Failed
+            } catch (e: RemoteException) {
+                Log.w("cagents", "Typesetting ended: ${e.javaClass.simpleName}")
+                close()
                 return null
             } finally {
                 data.recycle()
@@ -155,6 +147,22 @@ class Typesetter(private val context: Context, scope: CoroutineScope) {
         const val IDLE_MS = 30_000L
         const val BIND_MS = 10_000L
     }
+}
+
+/**
+ * What a formula becomes by [ask]ing a [process], which gives null when it
+ * ended instead. That may have been for want of memory, or an earlier
+ * formula's doing, so the formula gets a second process, unless it took so
+ * long that it was ended for that: another would only keep the others waiting.
+ */
+internal suspend fun <P : Any> typesetBy(process: suspend () -> P?, now: () -> Long, ask: (P) -> Typeset?): Typeset {
+    repeat(2) {
+        val reached = process() ?: return Typeset.Waiting
+        val began = now()
+        ask(reached)?.let { return it }
+        if (now() - began >= MathService.LONGEST_MS) return Typeset.Failed
+    }
+    return Typeset.Failed
 }
 
 /** Sources longer than this show as written, as on the desktop. */

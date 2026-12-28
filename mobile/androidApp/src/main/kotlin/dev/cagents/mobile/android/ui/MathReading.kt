@@ -88,6 +88,7 @@ internal fun atomsOf(text: String, lines: Boolean = true): AtomText? {
     if (text.none { it == '\\' || it == '$' || it == '`' || it in FIRST_ATOM..LAST_ATOM }) return null
     val out = StringBuilder(text.length)
     val atoms = ArrayList<Atom>()
+    val words = Words(text)
     fun put(atom: Atom) {
         if (atoms.size <= LAST_ATOM - FIRST_ATOM) {
             out.append(FIRST_ATOM + atoms.size)
@@ -106,7 +107,7 @@ internal fun atomsOf(text: String, lines: Boolean = true): AtomText? {
         val next = text.getOrNull(at + 1)
         when {
             c == '\\' && (next == '(' || next == '[') -> {
-                val end = if (dollar) null else bracketed(text, at, lines)
+                val end = if (dollar) null else bracketed(text, at, lines, words)
                 if (end != null) {
                     put(Atom(text.substring(at, end), math = MathSource(text.substring(at + 2, end - 2), next == '[', text.substring(at, end))))
                     at = end
@@ -207,8 +208,8 @@ private fun dollars(text: String, at: Int, display: Boolean): Int? {
  * backslash only escapes: those are also how Markdown writes a bracket, as
  * around a citation or in prose about a regular expression.
  */
-private fun bracketed(text: String, at: Int, lines: Boolean): Int? {
-    if (!isFree(text, at)) return null
+private fun bracketed(text: String, at: Int, lines: Boolean, words: Words): Int? {
+    if (!isFree(text, at, words)) return null
     val end = if (text[at + 1] == '(') MathEnd.Parenthesis else MathEnd.Bracket
     val read = Tex()
     val close = read.read(text, at + 2, end)?.takeIf { read.balanced } ?: return null
@@ -226,14 +227,29 @@ private fun bracketed(text: String, at: Int, lines: Boolean): Int? {
 }
 
 /** Whether a delimiter at [at] stands apart from what is before it, and isn't in a link's address. */
-internal fun isFree(text: String, at: Int): Boolean {
+private fun isFree(text: String, at: Int, words: Words): Boolean {
     val last = text.getOrNull(at - 1) ?: return true
-    if (!last.isWhitespace() && last !in "([{\"'*“‘") return false
-    var start = at
-    while (start > 0 && !text[start - 1].isWhitespace()) start--
-    val word = text.substring(start, at)
-    return "](" !in word && "]:" !in word && "://" !in word
+    return (last.isWhitespace() || last in "([{\"'*“‘") && !words.addressed(at)
 }
+
+/** The words of [text], read once however often one is asked about. */
+private class Words(private val text: String) {
+    private var read = 0
+    private var addressed = false
+
+    /** Whether the word up to [at], which only ever goes on, has a link's address in it. */
+    fun addressed(at: Int): Boolean {
+        while (read < at) {
+            if (text[read].isWhitespace()) addressed = false
+            read++
+            if (!addressed) addressed = addressMarks.any { text.startsWith(it, read - it.length) }
+        }
+        return addressed
+    }
+}
+
+/** What a word with a link's address in it has. */
+private val addressMarks = listOf("](", "]:", "://")
 
 /** Whether [tex] is nothing but words, at least one of them longer than TeX's usual names. */
 private fun isWords(tex: String): Boolean =
@@ -312,7 +328,7 @@ internal class OpenMath private constructor(private val end: MathEnd, private va
             if (!text.endsWith("\\[")) return null
             val at = text.length - 2
             val before = text.substring(0, at)
-            val apart = isFree(text, at) && before.takeLastWhile { it == '\\' }.length % 2 == 0
+            val apart = isFree(text, at, Words(text)) && before.takeLastWhile { it == '\\' }.length % 2 == 0
             // A dollar sign or a backtick before it could pair with what is in it.
             return if (apart && '$' !in before && '`' !in before) OpenMath(MathEnd.Bracket, 0, text.length) else null
         }
@@ -320,7 +336,7 @@ internal class OpenMath private constructor(private val end: MathEnd, private va
         /** Whether [line] is display math in brackets and nothing else. */
         fun isWhole(line: String): Boolean {
             val text = line.trim()
-            return text.startsWith("\\[") && text.endsWith("\\]") && bracketed(text, 0, lines = true) == text.length
+            return text.startsWith("\\[") && text.endsWith("\\]") && bracketed(text, 0, lines = true, Words(text)) == text.length
         }
     }
 }
