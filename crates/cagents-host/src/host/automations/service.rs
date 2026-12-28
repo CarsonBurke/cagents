@@ -180,7 +180,7 @@ fn process_user(
                 .automations(after, limit)?;
             if let Ok(handle) = handle() {
                 for summary in &mut listed {
-                    summary.failing_triggers = handle.failing_triggers(summary.id);
+                    summary.trigger_notes = handle.trigger_notes(summary.id);
                 }
             }
             return Ok(Response::Listed(listed));
@@ -191,7 +191,7 @@ fn process_user(
                 .unwrap_or_else(|p| p.into_inner())
                 .shown_automation(id)?;
             if let Ok(handle) = handle() {
-                automation.failing_triggers = handle.failing_triggers(id);
+                automation.trigger_notes = handle.trigger_notes(id);
             }
             return Ok(Response::Automation(Box::new(automation)));
         }

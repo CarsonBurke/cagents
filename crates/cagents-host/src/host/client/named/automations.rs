@@ -275,7 +275,7 @@ mod tests {
             waiting: None,
             blocked: None,
             paused_because: None,
-            failing_triggers: Vec::new(),
+            trigger_notes: Vec::new(),
             visibility: Visibility::Headless,
             event: Some(event),
             builtin: None,

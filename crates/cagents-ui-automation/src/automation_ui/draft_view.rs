@@ -220,7 +220,7 @@ impl Draft {
                     SHORT_FIELD_WIDTH,
                 ))
                 .push(crate::design::caption(
-                    "Runs the command on this interval. When it exits with 0, a run starts and is given its output, unless that is the same as what last started one.",
+                    "Runs the command on this interval. When it exits with 0, a run starts and is given its output. Output that hasn't changed since the last run starts another only after 5 minutes or more.",
                 ));
         } else {
             schedule = schedule.push(form_row(

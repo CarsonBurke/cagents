@@ -222,12 +222,6 @@ fn edit_bot_on_client(
     }
 }
 
-/// What is said under a trigger whose command keeps failing. A command also
-/// fails to say that there is nothing to do, so this only states it.
-fn failing_label(why: &str) -> String {
-    format!("Hasn't succeeded lately: {why}.")
-}
-
 /// Formats a bot's prompt for the collapsible Instructions preview, preserving
 /// line breaks while writing out hidden characters and capping very long
 /// prompts cleanly.
@@ -426,7 +420,7 @@ impl Cagents {
                             || summary.enabled != cached.enabled
                             || summary.blocked != cached.blocked
                             || summary.paused_because != cached.paused_because
-                            || summary.failing_triggers != cached.failing_triggers
+                            || summary.trigger_notes != cached.trigger_notes
                     })
             })
             .map(|summary| summary.id)
@@ -1023,12 +1017,12 @@ impl Cagents {
                     );
                 }
                 column = column.push(row);
-                if let Some(failing) = automation
-                    .failing_triggers
+                if let Some(note) = automation
+                    .trigger_notes
                     .iter()
-                    .find(|failing| failing.index == index)
+                    .find(|note| note.index == index)
                 {
-                    column = column.push(design::caption(failing_label(&failing.why)));
+                    column = column.push(design::caption(note.said.as_str()));
                 }
             }
         } else if let Some(summary) = summary {
@@ -1358,7 +1352,7 @@ mod tests {
             waiting: None,
             blocked: None,
             paused_because: None,
-            failing_triggers: Vec::new(),
+            trigger_notes: Vec::new(),
             visibility: crate::automations::Visibility::Headfull,
             event: Some(When::External {
                 label: Some("wacli-ai".into()),
@@ -1485,7 +1479,7 @@ mod tests {
             waiting: None,
             blocked: None,
             paused_because: None,
-            failing_triggers: Vec::new(),
+            trigger_notes: Vec::new(),
             visibility: crate::automations::Visibility::Headfull,
             event: Some(When::External { label: None }),
             builtin: None,
@@ -1652,14 +1646,6 @@ mod tests {
             .expect("the review opens once the bot is read");
         let (_, question) = app.automation_ui.question().unwrap();
         assert_eq!(question, crate::question::Question::RunAutomationNow);
-    }
-
-    #[test]
-    fn a_trigger_command_that_keeps_failing_is_told_apart() {
-        assert_eq!(
-            failing_label("it exits with code 1"),
-            "Hasn't succeeded lately: it exits with code 1."
-        );
     }
 
     #[test]

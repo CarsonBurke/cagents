@@ -48,7 +48,7 @@ struct BaselineSummary {
     #[serde(skip)]
     paused_because: Option<String>,
     #[serde(skip)]
-    failing_triggers: Vec<FailingTrigger>,
+    trigger_notes: Vec<TriggerNote>,
     #[serde(skip, default = "baseline_visibility")]
     visibility: Visibility,
     #[serde(skip)]
@@ -144,7 +144,7 @@ struct BaselineAutomation {
     #[serde(skip)]
     paused_because: Option<String>,
     #[serde(skip)]
-    failing_triggers: Vec<FailingTrigger>,
+    trigger_notes: Vec<TriggerNote>,
 }
 
 impl Serialize for Automation {

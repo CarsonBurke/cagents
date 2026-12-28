@@ -706,7 +706,7 @@ mod tests {
                 waiting: None,
                 blocked: Some("example".into()),
                 paused_because: None,
-                failing_triggers: Vec::new(),
+                trigger_notes: Vec::new(),
                 visibility: Visibility::Headless,
                 event: None,
                 command: None,

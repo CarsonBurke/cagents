@@ -5287,7 +5287,11 @@ impl State {
                             ),
                             self.accounts.iter().chain(&self.archived_accounts),
                             calendar,
-                            question == Question::RunAutomationNow,
+                            if question == Question::RunAutomationNow {
+                                SettingsIn::Running
+                            } else {
+                                SettingsIn::Enabling
+                            },
                         )
                     },
                     crate::design::body(if remove {
@@ -5694,13 +5698,12 @@ impl State {
                             if let Some(purpose) = purpose.filter(|_| selected.enabled) {
                                 content = content.push(crate::design::body(purpose));
                             }
-                            // What starts it is said above.
                             content = content.push(launch_description(
                                 selected,
                                 self.main_checkout(&selected.definition.agent.target.repository),
                                 self.accounts.iter().chain(&self.archived_accounts),
                                 calendar,
-                                true,
+                                SettingsIn::Page,
                             ));
                         }
                     }
@@ -6154,7 +6157,7 @@ pub mod test_support {
             active_firing: None,
             also_active: Vec::new(),
             paused_because: None,
-            failing_triggers: Vec::new(),
+            trigger_notes: Vec::new(),
             reuse_agent: None,
             channel: None,
             blocked: None,

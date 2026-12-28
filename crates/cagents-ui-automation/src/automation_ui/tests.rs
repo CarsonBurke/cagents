@@ -9797,6 +9797,28 @@ fn enabling_shows_every_trigger_command_in_full() {
     assert!(!outline.says("15 minutes"));
 }
 
+/// The line at the top of a bot's page has only the start of a command, and the
+/// number of its other triggers. Its settings have the rest.
+#[test]
+fn a_bots_settings_have_all_of_its_trigger_commands() {
+    let long = format!("echo {}; reboot\u{a0}now", "a".repeat(80));
+    let mut bot = automation();
+    bot.definition.bot.extra_triggers = vec![shell_trigger(&long)];
+    let mut state = State {
+        selected: Some(bot),
+        ..State::default()
+    };
+    assert!(!Outline::of(&state, 900.0, 4000.0).says("reboot"));
+    state.update(Action::ToggleLaunchSettings);
+    let outline = Outline::of(&state, 900.0, 4000.0);
+    assert!(outline.says("; reboot\\u{a0}now"));
+    assert!(outline.says(crate::hidden_text::NOTE));
+    assert!(
+        !outline.texts.iter().any(|(text, _)| text == "Trigger"),
+        "its schedule is said above"
+    );
+}
+
 /// A command without a place to break goes on over more lines, rather than past
 /// the edge of the review.
 #[test]

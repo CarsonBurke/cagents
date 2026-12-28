@@ -119,18 +119,46 @@ struct Inner {
 
 type CommandTriggerKey = (Uuid, u64, usize);
 
-/// How many checks in a row a trigger command fails before its bot says so.
-/// Failing once is also how a command says that there is nothing to do.
-const FAILURES_TOLD: u32 = 3;
+/// How long after a run ended the same output starts another: what it lists may
+/// have come during that run, or the run may have failed. Doubles with each run
+/// that changed nothing, up to [`UNCHANGED_WAIT_MOST`].
+const UNCHANGED_WAIT: Duration = Duration::from_secs(5 * 60);
+const UNCHANGED_WAIT_MOST: Duration = Duration::from_secs(60 * 60);
+
+/// How many runs a command starts one after another, without a check between
+/// them that found nothing new, before it rests for [`REST`] after each.
+const RUNS_IN_A_ROW: u32 = 5;
+const REST: Duration = Duration::from_secs(5 * 60);
 
 /// A shell command trigger between its checks.
 struct CommandTrigger {
     due: Instant,
-    /// The last run it started, and the digest of the output that did.
-    started: Option<(Uuid, blake3::Hash)>,
-    /// How many checks in a row have failed, and why the last one did.
-    failures: u32,
-    why: Option<String>,
+    started: Option<StartedRun>,
+    in_a_row: u32,
+    /// Why it starts nothing, for its bot to say.
+    note: Option<String>,
+}
+
+/// The last run that a trigger command started.
+struct StartedRun {
+    run: Uuid,
+    /// Of the output that started it.
+    digest: blake3::Hash,
+    /// How many runs before it the same output started.
+    repeats: u32,
+    /// When it was first seen to be over.
+    ended: Option<Instant>,
+}
+
+impl StartedRun {
+    /// Whether its output may start another run, though it hasn't changed.
+    fn may_repeat(&self, now: Instant) -> bool {
+        let wait = UNCHANGED_WAIT
+            .saturating_mul(2_u32.saturating_pow(self.repeats))
+            .min(UNCHANGED_WAIT_MOST);
+        self.ended
+            .is_some_and(|ended| now.saturating_duration_since(ended) >= wait)
+    }
 }
 
 impl CommandTrigger {
@@ -138,41 +166,90 @@ impl CommandTrigger {
         Self {
             due,
             started: None,
-            failures: 0,
-            why: None,
+            in_a_row: 0,
+            note: None,
         }
     }
 
-    /// Why it keeps failing, once it has for long enough to say so.
-    fn failing(&self) -> Option<&str> {
-        self.why
-            .as_deref()
-            .filter(|_| self.failures >= FAILURES_TOLD)
+    /// Takes up which run its bot has under way, if any.
+    fn seen_with(&mut self, active: Option<Uuid>, now: Instant) {
+        let Some(started) = &mut self.started else {
+            return;
+        };
+        if active == Some(started.run) {
+            // Its bot was read before it began.
+            started.ended = None;
+        } else if active.is_none() && started.ended.is_none() {
+            started.ended = Some(now);
+            // The command isn't even run while it rests, so that one that takes
+            // what it prints from somewhere loses nothing.
+            if self.in_a_row >= RUNS_IN_A_ROW {
+                self.due = self.due.max(now + REST);
+            }
+        }
     }
 
-    /// Takes up what a check found. The run that the same output already
-    /// started is returned: unless that one was skipped, there is nothing new.
-    fn checked(&mut self, found: &Result<TriggerOutput, TriggerFailure>) -> Option<Uuid> {
+    /// The run that `output` started already.
+    fn started_by(&self, output: &TriggerOutput) -> Option<Uuid> {
+        self.started
+            .as_ref()
+            .filter(|started| started.digest == output.digest)
+            .map(|started| started.run)
+    }
+
+    /// Takes up what a check found, and says whether to start a run. `skipped`
+    /// is whether the run that the same output started was skipped, which
+    /// leaves the output as new as it was.
+    fn checked(
+        &mut self,
+        found: &Result<TriggerOutput, TriggerFailure>,
+        skipped: bool,
+        now: Instant,
+    ) -> bool {
+        self.note = None;
+        if skipped {
+            // It was no run, so nothing waits or rests on its account.
+            self.started = None;
+            self.in_a_row = self.in_a_row.saturating_sub(1);
+        }
         match found {
             Ok(output) => {
-                self.failures = 0;
-                self.why = None;
-                self.started
-                    .as_ref()
-                    .filter(|(_, before)| *before == output.digest)
-                    .map(|(run, _)| *run)
+                let waits = self.started.as_ref().is_some_and(|started| {
+                    started.digest == output.digest && !started.may_repeat(now)
+                });
+                if waits {
+                    self.in_a_row = 0;
+                    self.note = Some("Its output hasn't changed since the last run.".into());
+                }
+                !waits
             }
             Err(failure) => {
-                self.failures = self.failures.saturating_add(1);
-                self.why = Some(failure.to_string());
-                // What it looked for has passed, so the same output is news
-                // again. A check that couldn't be made doesn't tell.
-                if matches!(failure, TriggerFailure::Exited(_)) {
+                self.note = failure.fault();
+                // It says that there is nothing to do, so the same output is
+                // news again. A check that couldn't be made doesn't tell.
+                if self.note.is_none() && matches!(failure, TriggerFailure::Exited(_)) {
                     self.started = None;
+                    self.in_a_row = 0;
                 }
-                None
+                false
             }
         }
+    }
+
+    /// `output` started `run`.
+    fn started(&mut self, run: Uuid, digest: blake3::Hash) {
+        let repeats = self
+            .started
+            .as_ref()
+            .filter(|before| before.digest == digest)
+            .map_or(0, |before| before.repeats.saturating_add(1));
+        self.in_a_row = self.in_a_row.saturating_add(1);
+        self.started = Some(StartedRun {
+            run,
+            digest,
+            repeats,
+            ended: None,
+        });
     }
 }
 
@@ -185,23 +262,35 @@ struct TriggerOutput {
     digest: blake3::Hash,
 }
 
-/// Why a trigger command didn't succeed, as its bot says it.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+/// Why a trigger command didn't succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum TriggerFailure {
-    /// It said no.
-    #[error("it exits with code {0}")]
+    /// Mostly how it says that there is nothing to do.
     Exited(i32),
-    #[error("it was ended by a signal")]
     Killed,
-    #[error("it runs longer than {0} seconds")]
     TimedOut(u64),
-    #[error("its folder can't be opened, or was replaced")]
     Folder,
-    #[error("it couldn't be run")]
     NotRun,
     /// The daemon is stopping, or the bot was paused or changed.
-    #[error("it was stopped")]
     Stopped,
+}
+
+impl TriggerFailure {
+    /// What is wrong, as its bot says it, unless nothing clearly is.
+    fn fault(&self) -> Option<String> {
+        Some(match self {
+            Self::Exited(126) => "Its command can't be run (exit code 126).".into(),
+            Self::Exited(127) => "Its command wasn't found (exit code 127).".into(),
+            // How a shell says that a signal ended what it ran.
+            Self::Killed | Self::Exited(129..=192) => "Its command was ended by a signal.".into(),
+            Self::TimedOut(seconds) => {
+                format!("Its command took longer than {seconds} seconds.")
+            }
+            Self::Folder => "Its folder can't be opened, or was replaced.".into(),
+            Self::NotRun => "Its command couldn't be started.".into(),
+            Self::Exited(_) | Self::Stopped => return None,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -967,10 +1056,10 @@ impl Handle {
 
     /// Polls enabled bots with `When::ShellCommand` triggers on their configured
     /// intervals. Each due command runs in a bounded background thread with a
-    /// strict timeout; exit 0 wakes the bot with stdout as its trigger payload,
-    /// unless the same output already started the run before. Without that, a
-    /// command that always succeeds would start runs without end; one whose
-    /// output is always new still starts one after another.
+    /// strict timeout; exit 0 wakes the bot with stdout as its trigger payload.
+    /// Output that hasn't changed waits before it does so again, and a command
+    /// whose output is always new rests after several runs, so that one that
+    /// always succeeds doesn't start runs back to back without end.
     fn poll_command_triggers(&self, host: &SharedHost) -> Option<Duration> {
         struct DueTrigger {
             key: CommandTriggerKey,
@@ -1020,10 +1109,11 @@ impl Handle {
                     let key = (bot.id, bot.execution_revision, index);
                     live_keys.insert(key);
                     let interval = Duration::from_secs(u64::from(*interval_seconds));
-                    let due = timers
+                    let timer = timers
                         .entry(key)
-                        .or_insert_with(|| CommandTrigger::new(now))
-                        .due;
+                        .or_insert_with(|| CommandTrigger::new(now));
+                    timer.seen_with(bot.active_firing, now);
+                    let due = timer.due;
                     if bot.active_firing.is_some() {
                         // Keep the timer entry alive while a firing is in progress
                         // so completing a run does not cause an immediate re-poll.
@@ -1141,7 +1231,19 @@ impl Handle {
                         timeout,
                         is_stopped,
                     );
-                    let mut before = None;
+                    // Read apart from the timers, whose lock is never held
+                    // over the registry's.
+                    let before = found.as_ref().ok().and_then(|output| {
+                        handle
+                            .0
+                            .command_triggers
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&key)?
+                            .started_by(output)
+                    });
+                    let skipped = before.is_some_and(|run| handle.was_skipped(run));
+                    let mut starts = false;
                     let mut told = false;
                     if !is_stopped() {
                         let next_due = Instant::now() + interval;
@@ -1152,9 +1254,9 @@ impl Handle {
                             .unwrap_or_else(|p| p.into_inner());
                         if let Some(trigger) = timers.get_mut(&key) {
                             trigger.due = trigger.due.max(next_due);
-                            let failing = trigger.failing().map(str::to_owned);
-                            before = trigger.checked(&found);
-                            told = trigger.failing() != failing.as_deref();
+                            let noted = trigger.note.clone();
+                            starts = trigger.checked(&found, skipped, Instant::now());
+                            told = trigger.note != noted;
                         }
                     }
                     if told {
@@ -1163,8 +1265,8 @@ impl Handle {
                             .notify_window_watchers(crate::terminal_ipc::ServerMessage::AutomationsChanged);
                     }
                     if !is_stopped()
+                        && starts
                         && let Ok(output) = found
-                        && !before.is_some_and(|run| handle.took_up(run))
                     {
                         let control = Arc::clone(host.control_gate());
                         if let Some(_control) = control.try_shared() {
@@ -1196,7 +1298,7 @@ impl Handle {
                                         .lock()
                                         .unwrap_or_else(|p| p.into_inner());
                                     if let Some(trigger) = timers.get_mut(&key) {
-                                        trigger.started = Some((firing.id, output.digest));
+                                        trigger.started(firing.id, output.digest);
                                     }
                                 }
                                 Err(error) => {
@@ -1227,20 +1329,20 @@ impl Handle {
         next_delay
     }
 
-    /// Whether `run` took up what started it, rather than being skipped, as
-    /// one is during another run or by its own first command.
-    /// One that can't be read did, so that nothing starts again over that.
-    fn took_up(&self, run: Uuid) -> bool {
+    /// Whether `run` was skipped, as one is during another run or by its own
+    /// first command, and so left what started it.
+    /// One that can't be read wasn't, so that nothing starts again over that.
+    fn was_skipped(&self, run: Uuid) -> bool {
         self.0
             .registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .automation_firing(run)
-            .map_or(true, |firing| firing.state != FiringState::Skipped)
+            .is_ok_and(|firing| firing.state == FiringState::Skipped)
     }
 
-    /// The trigger commands of `bot` that keep failing, and why.
-    pub(super) fn failing_triggers(&self, bot: Uuid) -> Vec<crate::automations::FailingTrigger> {
+    /// Why trigger commands of `bot` start nothing, where that isn't plain.
+    pub(super) fn trigger_notes(&self, bot: Uuid) -> Vec<crate::automations::TriggerNote> {
         self.0
             .command_triggers
             .lock()
@@ -1248,9 +1350,9 @@ impl Handle {
             .iter()
             .filter(|((id, ..), _)| *id == bot)
             .filter_map(|((.., index), trigger)| {
-                Some(crate::automations::FailingTrigger {
+                Some(crate::automations::TriggerNote {
                     index: *index,
-                    why: trigger.failing()?.to_owned(),
+                    said: trigger.note.clone()?,
                 })
             })
             .collect()

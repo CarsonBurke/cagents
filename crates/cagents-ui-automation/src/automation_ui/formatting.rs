@@ -64,15 +64,26 @@ pub(super) fn standing(
     facts.join(" · ")
 }
 
-/// `automation`'s settings. `now` leaves out what starts it, which goes without
-/// saying for one started by hand and where the page says it already.
+/// Where an automation's settings are read, which decides how much is said of
+/// what starts it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettingsIn {
+    /// Before it is turned on: all of it.
+    Enabling,
+    /// Before a run by hand, where it goes without saying.
+    Running,
+    /// On its page: only what the line at its top leaves out.
+    Page,
+}
+
+/// `automation`'s settings, as `shown_in` has them.
 /// `checkout` is the main checkout of the project `automation` runs in.
 pub(super) fn launch_description<'a>(
     automation: &'a Automation,
     checkout: &std::path::Path,
     mut accounts: impl Iterator<Item = &'a AccountChoice>,
     calendar: &Calendar,
-    now: bool,
+    shown_in: SettingsIn,
 ) -> Element<'a, Action> {
     let definition = &automation.definition;
     let account = match &definition.agent.account {
@@ -91,7 +102,14 @@ pub(super) fn launch_description<'a>(
         format!("{directory}, a worktree of {}", folder_name(checkout)).into()
     };
     let mut facts: Vec<(&'static str, String)> = Vec::new();
-    if !now {
+    let starts = match shown_in {
+        SettingsIn::Enabling => true,
+        SettingsIn::Running => false,
+        SettingsIn::Page => {
+            definition.when.is_shell_command() || definition.when.labeled_external().is_some()
+        }
+    };
+    if starts {
         facts.push((
             "Trigger",
             match &definition.when {
@@ -107,6 +125,8 @@ pub(super) fn launch_description<'a>(
                 ),
             },
         ));
+    }
+    if shown_in != SettingsIn::Running {
         // Each has a place of its own, so that no line of a command can pass
         // for another trigger.
         facts.extend(
@@ -211,7 +231,7 @@ pub(super) fn launch_description<'a>(
             .precheck
             .as_ref()
             .is_some_and(|precheck| hides(&precheck.command))
-        || !now
+        || shown_in != SettingsIn::Running
             && definition
                 .all_triggers()
                 .any(|when| matches!(when, When::ShellCommand { command, .. } if hides(command)))
@@ -262,12 +282,9 @@ fn trigger_in_full(when: &When, calendar: &Calendar) -> String {
             "Every {interval_seconds} seconds, for up to {timeout_seconds} seconds:\n{}",
             command_in_full(command)
         ),
-        // Its label is free text, which could read as another kind of trigger.
-        When::External { label: Some(label) } if !label.trim().is_empty() => format!(
-            "`cagents bot trigger`, labeled “{}”",
-            crate::hidden_text::shown_line(label.trim())
-        ),
-        _ => crate::hidden_text::shown_line(&when_description(when, calendar)).into_owned(),
+        _ => when.labeled_external().unwrap_or_else(|| {
+            crate::hidden_text::shown_line(&when_description(when, calendar)).into_owned()
+        }),
     }
 }
 
@@ -295,7 +312,7 @@ pub(super) fn enabling_question(definition: &Definition) -> &'static str {
 pub(super) fn enabling_effect(definition: &Definition) -> String {
     let mut said = Vec::with_capacity(3);
     if definition.has_shell_command() {
-        said.push("The command runs as you, outside the agent's permissions. A run starts when it exits with 0, unless its output is the same as what last started one.");
+        said.push("The command runs as you, outside the agent's permissions. A run starts when it exits with 0. If its output hasn't changed since the last run, another starts only after 5 minutes or more.");
     }
     if definition.has_external() {
         said.push("A trigger that arrives during a run is skipped.");

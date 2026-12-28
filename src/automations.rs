@@ -1002,7 +1002,7 @@ impl When {
                 ..
             } => "Steward queue in project".into(),
             Self::External { label: Some(label) } if !label.trim().is_empty() => {
-                label.trim().to_owned()
+                crate::hidden_text::shown_line(label.trim()).into_owned()
             }
             Self::External { .. } => "CLI / external trigger".into(),
             Self::ShellCommand {
@@ -1020,17 +1020,32 @@ impl When {
                 let mut lines = command.trim().lines();
                 let preview = lines.next().unwrap_or("");
                 let has_more_lines = lines.next().is_some();
+                let cut: String = preview.chars().take(36).collect();
+                let more = if has_more_lines || cut.len() < preview.len() {
+                    "…"
+                } else {
+                    ""
+                };
+                let cut = crate::hidden_text::reveal_command(&cut).unwrap_or(cut);
                 if preview.is_empty() {
                     format!("Shell command · every {every}")
-                } else if preview.chars().count() > 36 {
-                    let truncated: String = preview.chars().take(36).collect();
-                    format!("Every {every} · {truncated}…")
-                } else if has_more_lines {
-                    format!("Every {every} · {preview}…")
                 } else {
-                    format!("Every {every} · {preview}")
+                    format!("Every {every} · {cut}{more}")
                 }
             }
+        }
+    }
+
+    /// An external trigger with its label said to be one, for where a person
+    /// agrees to it: the label is free text, which could read as another kind
+    /// of trigger. `None` for one without a label, and for any other trigger.
+    pub fn labeled_external(&self) -> Option<String> {
+        match self {
+            Self::External { label: Some(label) } if !label.trim().is_empty() => Some(format!(
+                "`cagents bot trigger`, labeled “{}”",
+                crate::hidden_text::shown_line(label.trim())
+            )),
+            _ => None,
         }
     }
 
@@ -1688,10 +1703,10 @@ pub struct Automation {
     /// [`Self::requested_by`] is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_because: Option<String>,
-    /// Its trigger commands that keep failing. Known to the running daemon
+    /// What to know of its trigger commands. Known to the running daemon
     /// alone, and carried as [`Self::paused_because`] is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub failing_triggers: Vec<FailingTrigger>,
+    pub trigger_notes: Vec<TriggerNote>,
     /// The conversation whose proposal the person approved to create this
     /// automation; `None` for one the person made, or saved before it was
     /// recorded. Saved records carry it; the positional IPC layout does not,
@@ -1700,13 +1715,13 @@ pub struct Automation {
     pub requested_by: Option<agent_execution::Lineage>,
 }
 
-/// A trigger command that hasn't succeeded for several checks in a row.
+/// Why a trigger command starts nothing, where its bot being on doesn't say.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FailingTrigger {
+pub struct TriggerNote {
     /// Its place among [`Definition::all_triggers`].
     pub index: usize,
-    /// Why, going on from what "it" does.
-    pub why: String,
+    /// The sentence that a person reads under it.
+    pub said: String,
 }
 
 impl Automation {
@@ -2687,7 +2702,7 @@ mod tests {
             requested_by: None,
             also_active: Vec::new(),
             paused_because: None,
-            failing_triggers: Vec::new(),
+            trigger_notes: Vec::new(),
         };
         let requested = Automation {
             requested_by: Some(agent_execution::Lineage(crate::model::TerminalId::new())),
@@ -2831,6 +2846,12 @@ mod tests {
             timeout_seconds: 10,
         };
         assert_eq!(zero.trigger_summary(), "Every 0s · true");
+        let hiding = When::ShellCommand {
+            command: "true\u{a0}\u{202e}".into(),
+            interval_seconds: 60,
+            timeout_seconds: 10,
+        };
+        assert_eq!(hiding.trigger_summary(), "Every 1m · true\\u{a0}\\u{202e}");
 
         // saved_as matches when daemon assigns a persistent workspace dir to a project-agnostic bot.
         let mut unsent_empty = definition.clone();
@@ -2866,9 +2887,9 @@ pub struct Summary {
     /// As [`Automation::paused_because`] has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_because: Option<String>,
-    /// As [`Automation::failing_triggers`] has it.
+    /// As [`Automation::trigger_notes`] has it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub failing_triggers: Vec<FailingTrigger>,
+    pub trigger_notes: Vec<TriggerNote>,
     #[serde(default)]
     pub visibility: Visibility,
     /// What starts it, when an event does rather than a schedule.
@@ -2920,7 +2941,7 @@ impl Automation {
             waiting: None,
             blocked: self.blocked.clone(),
             paused_because: self.paused_because.clone(),
-            failing_triggers: self.failing_triggers.clone(),
+            trigger_notes: self.trigger_notes.clone(),
             visibility: self.definition.visibility.unwrap_or_default(),
             event: redacted_when.is_event().then(|| redacted_when.clone()),
             builtin: self.definition.builtin.clone(),

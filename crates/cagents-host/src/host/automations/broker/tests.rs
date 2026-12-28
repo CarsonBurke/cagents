@@ -4807,7 +4807,7 @@ fn a_trigger_command_starts_a_run_again_only_for_something_new() {
 
     // Output whose run was skipped is still new.
     for trigger in handle.0.command_triggers.lock().unwrap().values_mut() {
-        trigger.started = Some((skipped.id, blake3::hash(b"two")));
+        trigger.started(skipped.id, blake3::hash(b"two"));
     }
     assert_eq!(check_command(&handle, &host, bot.id), 6);
     end_runs(&handle, bot.id);
@@ -4863,29 +4863,160 @@ fn only_a_bot_with_an_external_trigger_takes_text_from_outside() {
     assert!(bot.definition.accepts_external_trigger(&carries));
 }
 
+/// Lets `time` pass since the last run of each trigger was seen to be over.
+fn let_pass(handle: &Handle, time: Duration) {
+    for trigger in handle.0.command_triggers.lock().unwrap().values_mut() {
+        let ended = trigger.started.as_mut().unwrap().ended.as_mut().unwrap();
+        *ended = ended.checked_sub(time).unwrap();
+    }
+}
+
+fn notes(handle: &Handle, bot: Uuid) -> Vec<String> {
+    handle
+        .trigger_notes(bot)
+        .into_iter()
+        .map(|note| note.said)
+        .collect()
+}
+
+const UNCHANGED: &str = "Its output hasn't changed since the last run.";
+
+/// Every run here fails to start, and what it was for is still there after it.
 #[test]
-fn a_trigger_command_that_keeps_failing_says_why() {
+fn unchanged_output_starts_a_run_again_after_a_growing_wait() {
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let (bot, _) = command_bot(
+        directory.path(),
+        &handle,
+        automation.definition,
+        "echo work",
+    );
+    assert_eq!(check_command(&handle, &host, bot.id), 1);
+    assert_eq!(runs_of(&handle, bot.id)[0].state, FiringState::Failed);
+    assert!(notes(&handle, bot.id).is_empty());
+
+    let mut runs = 1;
+    for minutes in [5, 10, 20, 40, 60, 60] {
+        assert_eq!(check_command(&handle, &host, bot.id), runs);
+        assert_eq!(notes(&handle, bot.id), [UNCHANGED]);
+        let_pass(&handle, Duration::from_secs(minutes * 60 - 30));
+        assert_eq!(check_command(&handle, &host, bot.id), runs, "{minutes}");
+        let_pass(&handle, Duration::from_secs(30));
+        runs += 1;
+        assert_eq!(check_command(&handle, &host, bot.id), runs, "{minutes}");
+        assert!(notes(&handle, bot.id).is_empty());
+    }
+}
+
+/// The command prints nothing, so what came during a run looks like what
+/// started it.
+#[test]
+fn what_arrives_during_a_run_gets_one_of_its_own() {
     let (directory, host, handle, automation) = manual_precheck_fixture();
     let (bot, folder) = command_bot(
         directory.path(),
         &handle,
         automation.definition,
-        "test -e ready || exit 3",
+        "test -n \"$(ls inbox)\"",
     );
-    check_command(&handle, &host, bot.id);
-    check_command(&handle, &host, bot.id);
-    assert_eq!(handle.failing_triggers(bot.id), []);
-    check_command(&handle, &host, bot.id);
-    assert_eq!(
-        handle.failing_triggers(bot.id),
-        [crate::automations::FailingTrigger {
-            index: 0,
-            why: "it exits with code 3".into(),
-        }]
-    );
-    std::fs::write(folder.join("ready"), "").unwrap();
+    let inbox = folder.join("inbox");
+    std::fs::create_dir(&inbox).unwrap();
+    std::fs::write(inbox.join("a"), "").unwrap();
     assert_eq!(check_command(&handle, &host, bot.id), 1);
-    assert_eq!(handle.failing_triggers(bot.id), []);
+
+    // That run is still going when the next item comes.
+    let (held, launching) = handle
+        .claim_manual(
+            bot.id,
+            bot.execution_revision,
+            Uuid::new_v4(),
+            None,
+            true,
+            None,
+            None,
+            None,
+            &AccountRoute::Saved,
+            200,
+        )
+        .unwrap();
+    for trigger in handle.0.command_triggers.lock().unwrap().values_mut() {
+        trigger.started.as_mut().unwrap().run = held.firing.id;
+    }
+    std::fs::remove_file(inbox.join("a")).unwrap();
+    std::fs::write(inbox.join("b"), "").unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 2);
+    drop(launching);
+    end_runs(&handle, bot.id);
+
+    assert_eq!(check_command(&handle, &host, bot.id), 2);
+    assert_eq!(notes(&handle, bot.id), [UNCHANGED]);
+    let_pass(&handle, UNCHANGED_WAIT);
+    assert_eq!(check_command(&handle, &host, bot.id), 3);
+}
+
+#[test]
+fn a_command_whose_output_always_changes_rests_after_several_runs() {
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let (bot, folder) = command_bot(directory.path(), &handle, automation.definition, "cat news");
+    let news = folder.join("news");
+    let rests = || {
+        let timers = handle.0.command_triggers.lock().unwrap();
+        timers.values().next().unwrap().due > Instant::now() + REST / 2
+    };
+    for run in 1..=RUNS_IN_A_ROW as usize {
+        std::fs::write(&news, run.to_string()).unwrap();
+        assert_eq!(check_command(&handle, &host, bot.id), run);
+    }
+    std::fs::write(&news, "more").unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 5);
+    assert!(rests());
+    // As if the rest were over; the next run is followed by one too.
+    assert_eq!(check_command(&handle, &host, bot.id), 6);
+    assert_eq!(check_command(&handle, &host, bot.id), 6);
+    assert!(rests());
+
+    // A check that finds nothing new ends the row.
+    assert_eq!(check_command(&handle, &host, bot.id), 6);
+    std::fs::write(&news, "still more").unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 7);
+    std::fs::write(&news, "and more").unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 8);
+}
+
+#[test]
+fn only_a_trigger_command_that_is_clearly_broken_says_so() {
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let (bot, folder) = command_bot(
+        directory.path(),
+        &handle,
+        automation.definition,
+        "exit $(cat code)",
+    );
+    for (code, said) in [
+        ("1", None),
+        ("3", None),
+        ("126", Some("Its command can't be run (exit code 126).")),
+        ("127", Some("Its command wasn't found (exit code 127).")),
+        ("137", Some("Its command was ended by a signal.")),
+        ("1", None),
+    ] {
+        std::fs::write(folder.join("code"), code).unwrap();
+        for _ in 0..4 {
+            assert_eq!(check_command(&handle, &host, bot.id), 0);
+        }
+        assert_eq!(notes(&handle, bot.id), Vec::from_iter(said), "{code}");
+    }
+    assert_eq!(
+        TriggerFailure::TimedOut(30).fault().unwrap(),
+        "Its command took longer than 30 seconds."
+    );
+    for failure in [
+        TriggerFailure::Killed,
+        TriggerFailure::Folder,
+        TriggerFailure::NotRun,
+    ] {
+        assert!(failure.fault().is_some());
+    }
 }
 
 #[test]
