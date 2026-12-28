@@ -6887,10 +6887,7 @@ fn an_agents_prompt_lost_with_the_power_goes_again_under_its_name() {
         keeps_conversation: true,
         keeps_file: true,
     });
-    assert!(
-        prompt.contains("[cagents message from session "),
-        "{prompt}"
-    );
+    assert!(prompt.contains("[cagents task from session "), "{prompt}");
     assert!(prompt.contains(chat::GIVEN_AGAIN), "{prompt}");
     let shown = agent.shows_asked();
     assert!(

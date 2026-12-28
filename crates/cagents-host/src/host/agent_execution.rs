@@ -3975,11 +3975,12 @@ fn owner_run_prompt(
         _ => None,
     };
     let linked = linked_owner(session, lineage);
+    let frame = handle.task_frame();
     let framed = handle
         .accepts_owner_frames()
         .then(|| match linked {
-            Some(linked) => mailbox::linked_run_prompt(host, linked, &request.prompt),
-            None => mailbox::owner_run_prompt(host, session, lineage, &request.prompt),
+            Some(linked) => mailbox::linked_run_prompt(host, linked, &request.prompt, frame),
+            None => mailbox::owner_run_prompt(host, session, lineage, &request.prompt, frame),
         })
         .flatten();
     framed_or_bare(linked.is_some(), framed)

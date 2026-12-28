@@ -98,6 +98,8 @@ const BUNDLED: &[&str] = &[
     "8d5358c03b297639f9b576e009b472d3a743b4ffb5c92907f95159f1351fc487",
     // Agents set up the worktrees they make.
     "ceeba458c8a05c6cd4a1aa7413d3143dc6fa41f57423c08f47cc30e1eb492ddd",
+    // The session that started an agent heads what it sends it as a task.
+    "d387bad01665f66b1f184be1818c4371ab6085d7e1ee086c1cd9b42d51c20f7b",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its

@@ -601,7 +601,7 @@ impl Runtime {
     /// The restored-messages notice describes the draft; once the reader
     /// has cleared the draft away, there is nothing left for it to describe.
     pub(in crate::app) fn settle_restored_notice(&mut self) {
-        if let Some(notice) = self.restored_waiting
+        if self.restored_waiting.is_some()
             && self.attachments.is_empty()
             && self.composer.quotes().is_empty()
             && (0..self.composer.line_count()).all(|index| {
@@ -610,7 +610,10 @@ impl Runtime {
                     == Some(true)
             })
         {
-            self.restored_waiting = notice.without_draft();
+            self.restored_waiting = self
+                .restored_waiting
+                .take()
+                .and_then(RestoredWaiting::without_draft);
         }
     }
 
@@ -748,12 +751,16 @@ impl Runtime {
     }
 
     /// The draft's attachments leave with the draft, when it is sent or held,
-    /// and so does what the restored-messages notice said about it.
+    /// and so does what the restored-messages notice said about it. What the
+    /// notice says stayed out of the draft hasn't gone anywhere, so that stays.
     /// Their previews stay: the message they leave with shows them until
     /// the conversation has it, and the next sync lets them go.
     pub(in crate::app) fn take_attachments(&mut self) -> Vec<Attachment> {
         self.clear_composer_notes();
-        self.restored_waiting = None;
+        self.restored_waiting = self
+            .restored_waiting
+            .take()
+            .and_then(RestoredWaiting::without_draft);
         self.opening_attachment = None;
         let attachments = std::mem::take(&mut self.attachments);
         self.forget_unused_reference_counts();
@@ -1039,7 +1046,7 @@ impl Runtime {
         let changed = receipt_changed || !restored.is_empty();
         if let Some((text, attachments, notice)) = RestoredWaiting::collect(&restored, delivery) {
             self.insert_recovered_queue(&text, attachments);
-            self.restored_waiting = Some(notice.including(self.restored_waiting));
+            self.restored_waiting = Some(notice.including(self.restored_waiting.take()));
         }
         changed
     }
@@ -1129,7 +1136,7 @@ impl Runtime {
             if !text.is_empty() || !attachments.is_empty() {
                 self.prepend_to_draft_with_selection(&text, attachments, true);
             }
-            self.restored_waiting = Some(notice.including(self.restored_waiting));
+            self.restored_waiting = Some(notice.including(self.restored_waiting.take()));
         }
     }
 
@@ -1717,7 +1724,7 @@ impl Runtime {
         } else if !waiting.is_empty() && !self.snapshot.capabilities.queue_remove {
             format!("{label} can't give queued messages back.")
         } else if !waiting.is_empty() && waiting.iter().all(|message| message.sent_by_others()) {
-            "You didn't write those messages, so they can't be taken back; you can still remove them."
+            "Those messages are marked as sent by another agent or cagents, so they can't be taken back; you can still remove them."
                 .into()
         } else if !waiting.is_empty() && waiting.iter().all(|message| !message.editable) {
             "Those messages are too large to edit here, so they can't be taken back.".into()

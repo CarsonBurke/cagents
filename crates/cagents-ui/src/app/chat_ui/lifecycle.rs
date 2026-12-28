@@ -2014,7 +2014,7 @@ impl Cagents {
             }
             *draft = attachments;
         }
-        let previous = self.chat_ui.restored_draft_queues.get(&card).copied();
+        let previous = self.chat_ui.restored_draft_queues.remove(&card);
         self.chat_ui
             .restored_draft_queues
             .insert(card, notice.including(previous));
@@ -2573,8 +2573,10 @@ impl Cagents {
             if let Some(receipt) = &runtime.restored_queue {
                 self.chat_ui.restored_queues.insert(card, receipt.clone());
             }
-            if let Some(notice) = runtime.restored_waiting {
-                self.chat_ui.restored_draft_queues.insert(card, notice);
+            if let Some(notice) = &runtime.restored_waiting {
+                self.chat_ui
+                    .restored_draft_queues
+                    .insert(card, notice.clone());
             } else {
                 self.chat_ui.restored_draft_queues.remove(&card);
             }

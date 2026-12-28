@@ -699,6 +699,15 @@ impl Handle {
             Owner::Remote(remote) => remote.accepts_owner_frames(),
         }
     }
+    /// How to word that frame so that the conversation shows it as that.
+    pub fn task_frame(&self) -> crate::agent_execution::mailbox::TaskFrame {
+        use crate::agent_execution::mailbox::TaskFrame;
+        match &self.0 {
+            Owner::Local(_) => TaskFrame::Short,
+            Owner::Remote(remote) if remote.accepts_task_frames() => TaskFrame::Short,
+            Owner::Remote(_) => TaskFrame::Earlier,
+        }
+    }
     /// Whether the conversation shows what cagents itself sends it as a
     /// message from cagents ([`crate::agent_execution::mailbox::Party::cagents`]).
     pub fn accepts_cagents_frames(&self) -> bool {

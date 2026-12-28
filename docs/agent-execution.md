@@ -942,6 +942,20 @@ I am refactoring src/auth.rs; hold edits there until I report back
 [Reply in a shell: cagents reply 9a41c2e7 "…"]
 ```
 
+What the session that started an agent asks of it is headed `task` instead, and
+ends by saying who reads the answer:
+
+```text
+[cagents task from session 3e81d0aa "Fix flaky login test"]
+Check whether the token refresh test still fails
+[Your final answer goes to them]
+```
+
+These lines stay in the agent's context with every prompt, so they are short.
+Each prompt still carries all of them, since a compaction may have dropped the
+one before. A chat whose helper predates this wording gets the earlier, longer one
+until it is reopened.
+
 Before submitting a courier prompt, the daemon records a keyed digest of its text
 and recipient session ID, with the message boundaries for a batch. The app and
 `cagents transcript` use that record to show the sender and body when the provider
