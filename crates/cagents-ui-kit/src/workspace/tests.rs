@@ -1680,6 +1680,66 @@ fn focus_never_rests_on_part_of_a_wide_pane_beside_a_narrow_pair() {
     }
 }
 
+/// Panes someone sized rarely tile the strip. A pane that is already whole in
+/// view then keeps the view where it is, however it takes the focus: tidying
+/// what is cut beside it would throw the pane to the other side.
+#[test]
+fn focusing_a_pane_whole_in_view_never_moves_the_strip() {
+    // Three panes and part of the fourth are in view. The third with the two
+    // after it would fill the strip exactly.
+    let widths = [600.0, 600.0, 720.0, 640.0, 640.0].map(CardWidth::Fixed);
+    let ways: [fn(&mut Workspace, CardId); 3] = [
+        |workspace, id| drop(workspace.focus(id).unwrap()),
+        |workspace, id| drop(workspace.focus_pressed(id).unwrap()),
+        |workspace, id| {
+            let first = workspace.order().nth(1).unwrap();
+            workspace.focus(first).unwrap();
+            workspace.focus_adjacent(FocusDirection::Right).unwrap();
+            assert_eq!(workspace.focused(), Some(id));
+        },
+    ];
+    for way in ways {
+        let mut workspace = workspace_with_widths(&widths, 2_000.0);
+        let third = workspace.order().nth(2).unwrap();
+        assert_eq!(workspace.camera().target(), 0.0);
+        assert!(workspace.rests_in_view(third));
+        way(&mut workspace, third);
+        assert_eq!(workspace.focused(), Some(third));
+        assert_eq!(workspace.camera().target(), 0.0);
+    }
+}
+
+/// A press in a pane that is partly out of view shows the rest of it and
+/// moves no further, so what was pressed stays near the pointer.
+#[test]
+fn a_press_in_a_cut_pane_shows_only_the_rest_of_it() {
+    let widths = [600.0, 600.0, 920.0, 580.0, 500.0].map(CardWidth::Fixed);
+    let mut workspace = workspace_with_widths(&widths, 2_000.0);
+    let ids: Vec<_> = workspace.order().collect();
+    workspace.focus_pressed(ids[2]).unwrap();
+    assert_eq!(workspace.camera().target(), 120.0);
+    // Its keyboard request arriving after the press asks for no more.
+    workspace.focus(ids[2]).unwrap();
+    assert_eq!(workspace.camera().target(), 120.0);
+    workspace.focus_pressed(ids[0]).unwrap();
+    assert_eq!(workspace.camera().target(), 0.0);
+}
+
+/// A pane wider than the strip stays where it was scrolled to when pressed,
+/// rather than going back to its leading edge.
+#[test]
+fn a_press_in_a_pane_wider_than_the_view_leaves_it_where_it_was_scrolled() {
+    let widths = [600.0, 1_500.0, 600.0].map(CardWidth::Fixed);
+    let mut workspace = workspace_with_widths(&widths, 1_000.0);
+    let wide = workspace.order().nth(1).unwrap();
+    let card = workspace.geometry().card(wide).unwrap();
+    for (from, to) in [(200.0, 200.0), (-100.0, 0.0), (700.0, 500.0)] {
+        workspace.native_scroll(card.start + from, 1_000.0);
+        workspace.focus_pressed(wide).unwrap();
+        assert_eq!(workspace.camera().target(), card.start + to);
+    }
+}
+
 #[test]
 fn a_drag_through_a_tiling_width_leaves_the_camera_where_it_was() {
     // Three 500px panes overflow 800px, so focusing the middle one rests
