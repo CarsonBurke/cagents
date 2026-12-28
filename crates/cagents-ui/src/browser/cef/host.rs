@@ -52,10 +52,6 @@ const HELD: &str = "another copy of cagents has it. Close your other cagents win
 const STOPPED: &str = "it stopped unexpectedly. Retry, or open the page in your system browser";
 const KEPT_CLOSING: &str = "it kept closing before it answered. Retry in a moment";
 
-/// What a pane says once the host that served it answers nothing.
-pub(super) const HUNG: &str =
-    "The browser isn't responding. Retry, or open the page in your system browser.";
-
 type Outbox = VecDeque<(Request, Vec<OwnedFd>)>;
 
 pub(super) struct Host {

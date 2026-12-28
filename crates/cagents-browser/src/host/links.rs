@@ -20,7 +20,7 @@ use std::{
 use cagents_browser::{
     agent::Profile,
     clients::{ClientId, Clients, Left},
-    protocol::{Event, PaneId, PdfFetchState, Request},
+    protocol::{Event, HUNG, PaneId, PdfFetchState, Request},
     rendezvous::{self, Door},
     transport::Channel,
 };
@@ -173,7 +173,35 @@ pub fn close_if_idle() -> bool {
 pub fn parted(client: ClientId) {
     clients().parted(client);
     crate::end_if(crate::END_TIMEOUT, move || clients().is_stuck(client));
-    crate::end_if(crate::HUNG_TIMEOUT, move || clients().is_hung(client));
+    crate::end_if(crate::HUNG_TIMEOUT, move || {
+        let hung = clients().is_hung(client);
+        if hung {
+            say_hung();
+        }
+        hung
+    });
+}
+
+/// Tells the windows still served that the host hangs, which one that asked
+/// nothing of it can't know, before it is killed.
+fn say_hung() {
+    let links = {
+        let mut clients = clients();
+        for (_, link) in clients.served() {
+            let event = Event::Failed {
+                pane: None,
+                message: HUNG.to_owned(),
+            };
+            let _ = link.outbox.send((event, Vec::new()));
+        }
+        clients.take()
+    };
+    // Each writer ends once it has sent what is queued.
+    let writers: Vec<_> = links.into_iter().map(|link| link.writer).collect();
+    let deadline = Instant::now() + LAST_WORDS;
+    while writers.iter().any(|writer| !writer.is_finished()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// See [`Clients::greeted`].

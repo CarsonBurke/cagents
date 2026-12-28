@@ -469,7 +469,9 @@ fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
             DelegateRequest::ClipboardClear | DelegateRequest::ClipboardWrite { .. },
         ) => Some(EventKind::ClipboardMutation),
         BrowserEvent::Ready { .. } => Some(EventKind::Ready),
-        BrowserEvent::Crashed { .. } | BrowserEvent::Unreached { .. } => Some(EventKind::Crashed),
+        BrowserEvent::Crashed { .. }
+        | BrowserEvent::Unreached { .. }
+        | BrowserEvent::Hung { .. } => Some(EventKind::Crashed),
         BrowserEvent::Waiting(_) => Some(EventKind::Waiting),
         BrowserEvent::Followed => Some(EventKind::Followed),
         BrowserEvent::Elsewhere(_) => Some(EventKind::Elsewhere),
@@ -496,6 +498,7 @@ fn is_critical(event: &BrowserEvent) -> bool {
             | BrowserEvent::CookiesWithoutKeyring
             | BrowserEvent::Crashed { .. }
             | BrowserEvent::Unreached { .. }
+            | BrowserEvent::Hung { .. }
             | BrowserEvent::Waiting(_)
             | BrowserEvent::Followed
             | BrowserEvent::Elsewhere(_)
