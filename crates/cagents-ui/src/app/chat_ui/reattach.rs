@@ -3840,6 +3840,42 @@ pub(super) mod tests {
         }
     }
 
+    /// Keys pressed as the chat comes back are still addressed to it as it was
+    /// drawn before. They land in the message, and Enter sends nothing yet
+    /// (#11793).
+    #[test]
+    fn what_is_typed_in_the_moment_a_chat_comes_back_is_kept() {
+        use cosmic::iced::widget::text_editor::{Action as Editing, Edit, Motion};
+        let mut app = test_app();
+        let card = working_chat_quietly_lost(&mut app, Instant::now());
+        type_on(&mut app, card, "Dont");
+        make_attempt(&mut app, card);
+        let drawn = chat_runtime(&app, card).target;
+        reconnect(&mut app, card);
+        assert_ne!(chat_runtime(&app, card).target, drawn);
+
+        for editing in [
+            Editing::Edit(Edit::Insert('!')),
+            Editing::Move(Motion::DocumentStart),
+            Editing::Edit(Edit::Insert('>')),
+        ] {
+            drop(app.update(Message::ChatUi(Action::Composer(drawn, editing))));
+        }
+        let text = |app: &Cagents| {
+            chat_runtime(app, card)
+                .composer
+                .text()
+                .trim_end()
+                .to_owned()
+        };
+        assert_eq!(text(&app), ">Dont!");
+        drop(app.update(Message::ChatUi(Action::Submit(
+            drawn,
+            chat::PromptMode::Send,
+        ))));
+        assert_eq!(text(&app), ">Dont!");
+    }
+
     /// A chat whose helper ended with its daemon is resumed by Reopen chat. To
     /// repeat its start is refused for such a chat, so it never opened, and the
     /// line that was there before stayed as if the agent still ran (#11793).

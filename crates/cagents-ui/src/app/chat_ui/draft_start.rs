@@ -4154,7 +4154,27 @@ impl Cagents {
         }
     }
 
+    /// `action` for the chat as it is now, where it was typed just as its chat
+    /// came back. Dropped, the next Enter would send the message without it.
+    /// A caret move goes along, so that what follows it lands where it was
+    /// typed. A Send doesn't: it was for the connection it was pressed under.
+    fn follow_typing(&self, action: Action) -> Action {
+        match action {
+            Action::Composer(target, edit) => {
+                let target = match self.cards.get(&target.card) {
+                    Some(CardRuntime::Chat(runtime)) if runtime.typed_as == Some(target) => {
+                        runtime.target
+                    }
+                    _ => target,
+                };
+                Action::Composer(target, edit)
+            }
+            action => action,
+        }
+    }
+
     pub(in crate::app) fn handle_chat_ui(&mut self, action: Action) -> Task<Message> {
+        let action = self.follow_typing(action);
         if let Some(sent) = self.send_quick_chat(&action) {
             return sent;
         }

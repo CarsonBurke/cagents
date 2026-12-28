@@ -4905,6 +4905,9 @@ pub(super) struct Runtime {
     /// Whether the queue docked on the composer is folded to its heading.
     queue_collapsed: bool,
     restored_queue: Option<RestoredQueue>,
+    /// The target this runtime had until its chat came back. What was typed in
+    /// the same moment, before the window was drawn again, still names it.
+    typed_as: Option<Target>,
     complete_exit_queue: bool,
     /// How the draft was queued before it was taken back, which is how
     /// sending it again queues it unless the reader chooses otherwise.

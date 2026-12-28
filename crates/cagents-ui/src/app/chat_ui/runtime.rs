@@ -2436,6 +2436,7 @@ impl Runtime {
             queue_collapsed: false,
             taken_back: Vec::new(),
             restored_queue: None,
+            typed_as: None,
             complete_exit_queue: false,
             resend: None,
             restored_waiting: None,
