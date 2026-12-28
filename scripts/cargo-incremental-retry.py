@@ -21,6 +21,9 @@ import time
 BUILD_DIR = "CAGENTS_BUILD_OFFLOAD_BUILD_DIR"
 WORKSPACE_DIRS = "CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS"
 FRONTEND_THREADS = "CAGENTS_FRONTEND_THREADS"
+# How many threads each workspace crate's compiler may run beside its first,
+# in place of what Cargo's jobserver would give it. scripts/rust-ci sets it.
+COMPILER_TOKENS = "CAGENTS_COMPILER_TOKENS"
 DEFAULT_FRONTEND_THREADS = 8
 # Far more than our large crates have (the daemon has 2,370), so rustc merges none.
 MODULE_UNITS = 8192
@@ -111,6 +114,26 @@ def parallel_frontend(arguments):
     # it runs start another compiler.
     os.environ["RUSTC_BOOTSTRAP"] = crate
     return [*arguments, f"-Zthreads={threads}", "-Zallow-features="]
+
+
+def own_tokens():
+    """Give this compiler a jobserver of its own, if the build asks for that.
+
+    Cargo's has a token for each compiler it may start and no more, so a build
+    held to few compilers, for their memory, is held to as few threads. More
+    tokens there would start more compilers. The compilers can't share a second
+    pool either: one that ends while a thread waits for a token can take it
+    along, and the pool soon ran dry.
+    """
+    setting = os.environ.get(COMPILER_TOKENS, "")
+    if not setting.isdecimal() or not int(setting):
+        return
+    reader, writer = os.pipe()
+    for end in (reader, writer):
+        os.set_inheritable(end, True)
+    os.write(writer, b"+" * int(setting))
+    # Rustc looks here before it looks in MAKEFLAGS.
+    os.environ["CARGO_MAKEFLAGS"] = f"-j --jobserver-auth={reader},{writer}"
 
 
 def module_units(arguments):
@@ -428,6 +451,8 @@ def main(arguments):
     target = invocation(arguments)
     if target is None and not parallel and unit is None and not recorded(arguments):
         os.execvp(arguments[0], arguments)
+    if parallel:
+        own_tokens()
 
     # Normally Cargo reads JSON diagnostics from rustc's stderr. Pass warnings
     # through promptly, holding only a possible failed link and its summary.

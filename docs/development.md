@@ -2848,6 +2848,14 @@ test still skipped, found by what it printed; the job's summary and
 `verdict.json` name it. A requested run only names it. When you write such a test, have it
 print `skipped: ` and the reason, and add its tool to the workflow.
 
+The machines have four cores, and memory for only two of `ui`'s compilers or
+three of `host`'s. Cargo's jobserver has a token for each compiler it may start,
+and their threads would get none while all of them run. So `scripts/rust-ci` sets
+`CAGENTS_COMPILER_TOKENS`, with which `scripts/cargo-incremental-retry.py` gives
+each workspace crate's compiler a jobserver of its own. They don't share one: a
+compiler can keep a token when it ends, and rustc 1.93 emptied a shared pool within
+minutes. `ui`'s build still swaps, and zswap keeps most of that compressed in memory.
+
 A failed job's summary names the compiler errors and failed tests. Its
 `rust-LANE-ATTEMPT` artifact, kept for three days, holds the whole logs and
 `verdict.json`, whose fields `scripts/rust-ci --help` describes. The jobs have a

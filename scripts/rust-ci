@@ -121,6 +121,10 @@ FEATURES = {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture",
 # >6 GiB into swap when root `cagents` and `cagents-ui` build together; two
 # cut swap by >60% and finish ~3.5 min faster on 16 GiB GitHub runners.
 JOBS = {"ui": 2, "host": 3}
+# The threads each of those compilers may add to its first, as Cargo would let them
+# have none while they all run. On GitHub's four cores two took a quarter off the
+# time `ui` builds in, one a little less, and a third gained nothing.
+COMPILER_TOKENS = 2
 # What the build gate compiles through: the frontend of the workspace's crates on
 # several threads, and on one again after a crash.
 COMPILER = "scripts/cargo-incremental-retry.py"
@@ -445,7 +449,8 @@ def lane_environment(lane):
     driver = Path(sysroot, "bin/clippy-driver")
     if not os.access(driver, os.X_OK):
         raise Refused(f"{driver} is missing, so nothing would be linted")
-    return {**os.environ, "RUSTC_WORKSPACE_WRAPPER": str(driver), "RUSTC_WRAPPER": str(ROOT / COMPILER),
+    threads = {"CAGENTS_COMPILER_TOKENS": str(COMPILER_TOKENS)} if lane in JOBS else {}
+    return {**os.environ, **threads, "RUSTC_WORKSPACE_WRAPPER": str(driver), "RUSTC_WRAPPER": str(ROOT / COMPILER),
             "CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS": json.dumps(members(ROOT)), "CARGO_INCREMENTAL": "0", "CARGO_NET_OFFLINE": "true",
             "CARGO_BUILD_JOBS": str(min(len(os.sched_getaffinity(0)), JOBS.get(lane, os.cpu_count()))),
             "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0",

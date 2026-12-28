@@ -319,6 +319,13 @@ jobs:
           sudo mkswap "$swapfile"
           sudo swapon "$swapfile"
           trap - EXIT
+          # What a compiler has swapped shrinks to about a quarter, so most of it
+          # waits compressed in memory instead of on this slow disk.
+          for setting in compressor=zstd max_pool_percent=40 enabled=Y; do
+            printf '%s\n' "${setting#*=}" | sudo tee "/sys/module/zswap/parameters/${setting%%=*}" > /dev/null || :
+          done
+          # Nothing is gained by reading ahead there, or by dropping files first.
+          sudo sysctl vm.page-cluster=0 vm.swappiness=100 || :
           if ! sudo swapon --show; then :; fi
           if ! free -h; then :; fi
 
