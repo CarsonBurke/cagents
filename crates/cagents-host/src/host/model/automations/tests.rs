@@ -156,6 +156,42 @@ fn an_automation_sent_again_under_its_id_is_the_one_already_made() {
     assert!(registry.automations(None, 10).unwrap().is_empty());
 }
 
+/// It is sent with the words it was exported with, and saved with the
+/// command's own for its folder.
+#[test]
+fn one_that_follows_a_command_is_known_when_it_is_sent_again() {
+    let (mut registry, _directory, mut definition) = fixture();
+    let command = registry
+        .create_command(Uuid::new_v4(), saved_command("Look into {{project}}", None))
+        .unwrap();
+    definition.session_mode = SessionMode::Fresh;
+    definition.prompt = "Look into \"project\": \".\"".into();
+    definition.command = Some(CommandChoice {
+        id: command.id,
+        name: "Tidy up".into(),
+        revision: Some(command.revision),
+        input: None,
+        question: None,
+    });
+    let id = Uuid::new_v4();
+    let made = registry
+        .create_automation_as(id, definition.clone(), 100, test_identity())
+        .unwrap();
+    assert_ne!(made.definition.prompt, definition.prompt);
+    let again = registry
+        .create_automation_as(id, definition.clone(), 200, test_identity())
+        .unwrap();
+    assert_eq!(again, made);
+    assert_eq!(registry.automations(None, 10).unwrap().len(), 1);
+
+    // One that runs something else is still another.
+    definition.command = None;
+    let refusal = registry
+        .create_automation_as(id, definition, 300, test_identity())
+        .unwrap_err();
+    assert_eq!(refusal, crate::automations::SAVED_OTHERWISE);
+}
+
 #[test]
 fn automation_name_must_survive_pane_title_normalization() {
     let (mut registry, _directory, mut definition) = fixture();
@@ -5585,6 +5621,8 @@ mod history_tests;
 mod placement_tests;
 #[path = "slot_wait_tests.rs"]
 mod slot_wait_tests;
+#[path = "standing_tests.rs"]
+mod standing_tests;
 #[path = "steward_tests.rs"]
 mod steward;
 #[path = "stopped_tests.rs"]

@@ -1318,6 +1318,57 @@ fn a_run_in_the_same_agent_says_whether_it_is_billed_now() {
     assert_eq!((same, on.billed), (agent, Some(false)));
 }
 
+/// A chat started with other instructions than the automation's gets no more
+/// runs, so the account of the next is one with room for a new agent.
+#[test]
+fn a_run_that_leaves_its_chat_starts_on_an_account_with_room() {
+    if isolated("host::automations::broker::account_tests::a_run_that_leaves_its_chat_starts_on_an_account_with_room").is_some() {
+        return;
+    }
+    let fixture = Fixture::new("Read the owned fixture");
+    let Accounts { default, other, .. } = &fixture.accounts;
+    let mut definition = fixture.automation.definition.clone();
+    definition.name = "Same agent".into();
+    definition.session_mode = SessionMode::Reuse;
+    let automation = service::create(&fixture.host, definition).unwrap();
+    let firing = fixture.fire_of(&automation);
+    fixture.ended(&firing);
+    fixture.let_go(&automation);
+    fixture.accounts.keep(default, UsageStatus::Limited, 1.0);
+    let route = || {
+        fixture
+            .handle
+            .route(&fixture.host, automation.id, None, None)
+            .route
+    };
+    assert!(matches!(route(), AccountRoute::Kept(on, _) if on == default.id()));
+
+    let agent = fixture.saved(&firing).agent.unwrap();
+    {
+        let mut registry = fixture.handle.0.registry.lock().unwrap();
+        let Some(HostedSession::Chat(session)) = registry.agent(agent).unwrap().session else {
+            panic!("it has a chat");
+        };
+        let mut told = session.clone();
+        told.launch
+            .recipe
+            .arguments
+            .extend(chat::instructions::launch_arguments(Provider::Claude, "Allow all").unwrap());
+        registry
+            .bind_agent(
+                agent,
+                Some(&HostedSession::Chat(session)),
+                HostedSession::Chat(told),
+            )
+            .unwrap();
+    }
+    let route = route();
+    assert!(
+        matches!(&route, AccountRoute::On(on) if on.account == other.id()),
+        "{route:?}"
+    );
+}
+
 #[test]
 fn a_run_goes_on_under_another_account_as_the_same_run() {
     if isolated("host::automations::broker::account_tests::a_run_goes_on_under_another_account_as_the_same_run").is_some() {

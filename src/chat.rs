@@ -21,6 +21,7 @@ pub mod failure;
 pub mod find;
 pub mod fresh;
 pub mod harness;
+pub mod instructions;
 pub mod latest;
 pub mod launch_permission;
 pub mod managed_permission;

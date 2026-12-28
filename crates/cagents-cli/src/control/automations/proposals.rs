@@ -1,13 +1,11 @@
 //! What agents have asked to schedule, for the person to read and answer.
+use super::facts::Facts;
 use super::*;
 use cagents::{
     account::AccountId,
-    agent_execution::{
-        Lineage, Operation, Origin, Placement, Reply, Surface, directory::Scope as Sessions,
-    },
-    automations::{MAX_HISTORY_PAGE, Proposal, ProposalState, When, cadence},
-    chat::permission_mode,
-    hidden_text::{NOTE, reveal, reveal_command, reveal_line},
+    agent_execution::{Lineage, Operation, Origin, Placement, Reply, directory::Scope as Sessions},
+    automations::{MAX_HISTORY_PAGE, Proposal, ProposalState},
+    hidden_text::{NOTE, reveal_line},
 };
 use std::cell::Cell;
 use uuid::Uuid;
@@ -322,28 +320,15 @@ struct View {
     width: usize,
 }
 
-/// All that approving `proposal` would allow. An agent wrote most of it, so
-/// what could redraw the terminal is written out rather than dropped, and no
-/// line of it wraps to where a fact begins.
+/// All that approving `proposal` would allow.
 fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) -> String {
     let definition = &proposal.definition;
     let agent = &definition.agent;
-    let written_out = Cell::new(false);
-    let fact = |label: &str, value: &str| {
-        super::super::budget::folded(
-            &format!("{label}: {}", one_line(value, &written_out)),
-            view.width,
-        )
-    };
     let state = match proposal.state {
         ProposalState::Pending if view.by_agent => "Waiting for the user's answer".to_owned(),
         ProposalState::Pending => "Waiting for your answer".into(),
         ProposalState::Approved { target, .. } => format!("Approved as automation {target}"),
         ProposalState::Declined => "Declined".into(),
-    };
-    let surface = match agent.surface {
-        Surface::Chat => "a chat",
-        Surface::Terminal => "a terminal",
     };
     let place = match &agent.target.placement {
         Some(Placement::Worktree { path, .. }) => {
@@ -355,80 +340,32 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) 
         },
         None => "A new channel named after it".into(),
     };
-    let default = "The agent's default";
-    let permissions = agent.permission_mode.as_deref().map_or_else(
-        || default.to_owned(),
-        |mode| {
-            format!(
-                "{} ({})",
-                permission_mode::spec_label(agent.provider, mode),
-                permission_mode::spec_description(agent.provider, mode)
-            )
-        },
-    );
-    let mut lines = vec![
+    let mut facts = Facts::new(
         format!("{} · revision {} · {state}", proposal.id, proposal.revision),
-        fact("Name", &definition.name),
-        fact(
-            "Asked by",
-            &format!(
-                "{asker}, {}",
-                super::super::format::relative_time(proposal.created_ms, view.now_ms)
-            ),
-        ),
-        fact("Runs", &when_human(&definition.when)),
-        fact("Each run", &definition.each_run()),
-        fact(
-            "Agent",
-            &format!("{}, in {surface}", agent.provider.label()),
-        ),
-        fact("Account", account),
-        fact("Model", agent.model.as_deref().unwrap_or(default)),
-        fact(
-            "Reasoning effort",
-            agent.reasoning_effort.as_deref().unwrap_or(default),
-        ),
-        fact("Permissions", &permissions),
-        fact(
-            "Project",
-            &super::super::format::project_location(&agent.target.repository),
-        ),
-        fact(
-            "Directory",
-            &super::super::format::location(&agent.target.directory, None),
-        ),
-        fact("Shown in", &place),
-    ];
-    let mut quote = |heading: String, text: &str, shown: Option<String>| {
-        lines.push(heading);
-        written_out.set(written_out.get() || shown.is_some());
-        lines.extend(
-            shown
-                .as_deref()
-                .unwrap_or(text)
-                .lines()
-                .map(|line| super::super::budget::folded(&format!("  {line}"), view.width)),
-        );
-    };
-    // Above the instructions, whose free text could pass for a command.
-    if let Some(precheck) = &definition.precheck {
-        quote(
-            format!(
-                "Command to run first (up to {} seconds):",
-                precheck.timeout_seconds
-            ),
-            &precheck.command,
-            reveal_command(&precheck.command),
-        );
-    }
-    quote(
-        "Instructions:".into(),
-        &definition.prompt,
-        reveal(&definition.prompt),
+        view.width,
     );
-    if written_out.get() {
-        lines.insert(1, super::super::budget::folded(NOTE, view.width));
-    }
+    facts.fact("Name", &definition.name);
+    facts.fact(
+        "Asked by",
+        &format!(
+            "{asker}, {}",
+            super::super::format::relative_time(proposal.created_ms, view.now_ms)
+        ),
+    );
+    facts.starts(definition);
+    facts.agent(agent);
+    facts.fact("Account", account);
+    facts.settings(agent);
+    facts.fact(
+        "Project",
+        &super::super::format::project_location(&agent.target.repository),
+    );
+    facts.fact(
+        "Directory",
+        &super::super::format::location(&agent.target.directory, None),
+    );
+    facts.fact("Shown in", &place);
+    facts.runs(definition);
     if proposal.state.is_pending() && !view.by_agent {
         let answer = |verb: &str| {
             format!(
@@ -437,7 +374,7 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) 
                 proposal.revision
             )
         };
-        lines.push(super::super::budget::hint(
+        facts.say(super::super::budget::hint(
             &[
                 (answer("approve"), "schedules it"),
                 (answer("decline"), "declines it"),
@@ -445,36 +382,7 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) 
             view.width,
         ));
     }
-    lines.join("\n")
-}
-
-/// What starts the runs, a schedule with the timezone it is read in.
-fn when_human(when: &When) -> String {
-    match when {
-        When::Schedule(schedule) => {
-            let zone = &schedule.timezone;
-            if matches!(
-                schedule.pattern,
-                cagents::automations::SchedulePattern::Cron { .. }
-            ) {
-                let Ok(cron) = schedule.pattern.expression() else {
-                    return "Invalid schedule".into();
-                };
-                return match cadence(&cron) {
-                    Some(words) => format!("{words} ({zone}), cron {cron}"),
-                    None => format!("Cron {cron} ({zone})"),
-                };
-            }
-            format!("{} ({zone})", schedule.pattern.phrase())
-        }
-        event => {
-            let summary = event.event_summary().unwrap_or_default();
-            match event.at_once() {
-                1 => summary.into(),
-                runs => format!("{summary}, up to {runs} at once"),
-            }
-        }
-    }
+    facts.finish()
 }
 
 #[cfg(test)]

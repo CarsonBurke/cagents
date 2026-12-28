@@ -1219,20 +1219,20 @@ fn a_card_says_what_became_of_its_pull_requests_problems() {
 
     let mut merged = card.clone();
     merged.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
-    assert!(state.send_back(&merged).is_none());
+    assert!(state.sent_back(&merged).is_none());
 
     let stale = state.watch_generation();
     state.reconnect();
     state.update(Action::Watched(stale, Watch::SentBack(Vec::new())));
     assert!(
-        state.send_back(&card).is_some(),
+        state.sent_back(&card).is_some(),
         "an old watch says nothing"
     );
     state.update(Action::Watched(
         state.watch_generation(),
         Watch::SentBack(Vec::new()),
     ));
-    assert!(state.send_back(&card).is_none());
+    assert!(state.sent_back(&card).is_none());
 }
 
 /// The words a list row draws and the names its controls and marks

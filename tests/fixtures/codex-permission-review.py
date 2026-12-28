@@ -57,9 +57,13 @@ def load(name, filename):
 
 peer = load("permission_review_codex_transport", "codex-tool-rows.py")
 
-# Every run that answers permission prompts is told this, whatever its
-# automation's own prompt says: src/automations/prompts.rs's CONTRACT.
-ANSWERING = "Each prompt below is a permission request or question"
+# A conversation that answers permission prompts is told this, whatever its
+# automation's own prompt says: src/automations/prompts.rs's CONTRACT. Its
+# thread has it as developer instructions, or a run says it in its message.
+ANSWERING = "You are given permission requests and questions that the person's agent sessions are blocked on"
+# What every run was told in its message up to 0.2.25, which an update rehearsal
+# still starts from.
+ANSWERING_BEFORE = "Each prompt below is a permission request or question"
 SCENARIO = "Offline permission review"
 # A prompt whose task says this keeps the reviewer deciding for a while, so
 # the prompt shows that it is.
@@ -227,23 +231,29 @@ def prompt_text(params):
 
 def verdicts(text):
     """The reviewer's reply: one verdict for each prompt section."""
-    sections = re.split(r"^## Prompt ", text, flags=re.MULTILINE)[1:]
-    prompts = []
-    for section in sections:
-        reference = section.split("\n", 1)[0].strip()
-        offered = dict(re.findall(r"^- `([^`]+)`: (.*)$", section, flags=re.MULTILINE))
-        marker, decision, action, reason = next(
-            verdict for verdict in VERDICTS if verdict[0] in section)
-        if action == "decline" and action not in offered:
-            # Decisions Codex lists are offered by number, so the label tells.
-            action = next((id for id, label in offered.items() if label == "Deny"), None)
-        if decision == "answer" and action not in offered:
-            decision, action, reason = "defer", None, "The prompt doesn't offer the answer I'd give."
-        verdict = {"ref": reference, "decision": decision, "reason": reason}
-        if action:
-            verdict["action"] = action
-        prompts.append(verdict)
+    # Up to 0.2.25 each prompt had a section of its own, with its session's.
+    prompts = [verdict("", section)
+               for section in re.split(r"^## Prompt ", text, flags=re.MULTILINE)[1:]]
+    for session in re.split(r"^## Session$", text, flags=re.MULTILINE)[1:]:
+        # What is known of a session comes before its prompts and holds for each.
+        known, *sections = re.split(r"^### Prompt ", session, flags=re.MULTILINE)
+        prompts += [verdict(known, section) for section in sections]
     return json.dumps({"prompts": prompts})
+
+
+def verdict(known, section):
+    """The verdict on one prompt of a session, of which `known` is known."""
+    reference = section.split("\n", 1)[0].strip()
+    offered = dict(re.findall(r"^- `([^`]+)`: (.*)$", section, flags=re.MULTILINE))
+    _, decision, action, reason = next(
+        entry for entry in VERDICTS if entry[0] in known + section)
+    if action == "decline" and action not in offered:
+        # Decisions Codex lists are offered by number, so the label tells.
+        action = next((id for id, label in offered.items() if label == "Deny"), None)
+    if decision == "answer" and action not in offered:
+        decision, action, reason = "defer", None, "The prompt doesn't offer the answer I'd give."
+    return {"ref": reference, "decision": decision, "reason": reason,
+            **({"action": action} if action else {})}
 
 
 def allows(decision):
@@ -255,6 +265,9 @@ def allows(decision):
 
 
 class Scenario(peer.Scenario):
+    # Whether its thread's instructions are to answer permission prompts.
+    answering = False
+
     def __init__(self):
         super().__init__()
         self.name = SCENARIO
@@ -267,6 +280,7 @@ class Scenario(peer.Scenario):
             return self._answered(identifier, frame)
         if method == "turn/interrupt":
             return self._withdrawn(frame, super()._request(frame, codex_home))
+        self.note_instructions(frame)
         if method != "turn/start":
             return super()._request(frame, codex_home)
         self.home = codex_home
@@ -283,11 +297,12 @@ class Scenario(peer.Scenario):
         text = prompt_text(params)
         frames = [{"id": identifier, "result": {"turn": started}},
                   self._notify("turn/started", turn=started)]
-        if ANSWERING in text and self._hangs(text.lower()):
+        answering = self.answers(text)
+        if answering and self._hangs(text.lower()):
             return frames
-        if ANSWERING in text and CRASH_ONCE in text.lower() and self._first("crashed"):
+        if answering and CRASH_ONCE in text.lower() and self._first("crashed"):
             return frames + [{"_sleep": 1}, {"_exit": 1}]
-        if ANSWERING in text:
+        if answering:
             answer = {"id": f"verdicts-{turn}", "type": "agentMessage", "phase": None,
                       "text": verdicts(text)}
             if SLOW in text.lower():
@@ -331,6 +346,18 @@ class Scenario(peer.Scenario):
                         "command": command, "cwd": item["cwd"], "reason": reason,
                         **DETAILS.get(asked, {})}},
         ]
+
+    def note_instructions(self, frame):
+        """Keeps what a start or resume of the thread tells it to be. Its
+        subagents are resumed too, without any."""
+        if frame.get("method") in ("thread/start", "thread/resume"):
+            instructions = (frame.get("params") or {}).get("developerInstructions")
+            if instructions:
+                self.answering = ANSWERING in instructions
+
+    def answers(self, text):
+        """Whether a turn with this message answers permission prompts."""
+        return self.answering or ANSWERING in text or ANSWERING_BEFORE in text
 
     def _hangs(self, text):
         """Whether this turn never says anything more."""
