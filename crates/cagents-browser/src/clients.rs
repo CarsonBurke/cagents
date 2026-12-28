@@ -135,13 +135,20 @@ impl<L> Clients<L> {
         }
     }
 
-    /// Whether the host never acted on `client` closing its end, and none that
-    /// it serves is still there to lose anything.
+    /// Whether the host never acted on `client` closing its end, and no window
+    /// that it serves, or that waits for its answer, is still there.
     pub fn is_stuck(&self, client: ClientId) -> bool {
         self.links.contains_key(&client)
-            && self
-                .served()
-                .all(|(client, _)| self.parted.contains(&client))
+            && self.links.iter().all(|(client, (standing, _))| {
+                *standing == Standing::Waiting || self.parted.contains(client)
+            })
+    }
+
+    /// Whether the host never acted on `client` closing its end. After long
+    /// enough it hangs, for those still there too. Windows are let in only once
+    /// CEF has started, so one that starts slowly isn't taken for it.
+    pub fn is_hung(&self, client: ClientId) -> bool {
+        self.links.contains_key(&client)
     }
 
     pub fn link(&self, client: ClientId) -> Option<&L> {
@@ -460,9 +467,8 @@ mod tests {
         assert!(clients.is_idle());
     }
 
-    /// One that only arrived has nothing to lose, and starts over.
     #[test]
-    fn a_host_is_stuck_once_no_window_it_serves_is_there_and_it_does_not_notice() {
+    fn a_host_is_stuck_once_no_window_is_there_and_it_does_not_notice() {
         let mut clients = Clients::default();
         let (one, two, late) = (clients.join(()), clients.join(()), clients.join(()));
         assert!(clients.greeted(one, true));
@@ -470,10 +476,26 @@ mod tests {
         clients.parted(one);
         assert!(!clients.is_stuck(one), "two is still there");
         clients.parted(two);
+        assert!(!clients.is_stuck(one), "one waits for its answer");
+        clients.parted(late);
         assert!(clients.is_stuck(one));
         clients.leave(one);
         assert!(!clients.is_stuck(one), "it noticed");
         assert!(clients.is_stuck(two));
-        assert!(clients.link(late).is_some());
+    }
+
+    /// The window that started the host may still wait for its answer as another
+    /// comes and goes.
+    #[test]
+    fn a_host_that_a_window_waits_for_is_not_stuck_but_may_hang() {
+        let mut clients = Clients::default();
+        let (starter, visitor) = (clients.join(()), clients.join(()));
+        clients.parted(visitor);
+        assert!(!clients.is_stuck(visitor));
+        assert!(clients.is_hung(visitor), "it didn't notice");
+        assert!(clients.greeted(starter, true));
+        assert!(!clients.is_stuck(visitor));
+        clients.leave(visitor);
+        assert!(!clients.is_hung(visitor));
     }
 }

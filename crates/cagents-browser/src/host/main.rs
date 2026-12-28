@@ -193,6 +193,11 @@ fn knows_shared() -> bool {
 /// once no window has it. Chromium's own shutdown gives up after three seconds.
 const END_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long the message loop may take to act on a window's leaving while others
+/// are there. Shorter than a window waits for an answer, so that one that comes
+/// back to a host that hangs still waits as it ends, and starts another.
+const HUNG_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Kills the host and its subprocesses if it is still there after `timeout` and
 /// `stuck` says so. Off the message loop, which may be what is stuck.
 fn end_if(timeout: Duration, stuck: impl FnOnce() -> bool + Send + 'static) {

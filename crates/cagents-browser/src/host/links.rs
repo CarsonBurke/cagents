@@ -167,12 +167,13 @@ pub fn close_if_idle() -> bool {
     true
 }
 
-/// `client` closed its end. The message loop is to act on it; if it doesn't, and
-/// no window is there to miss the host, the host ends, since one that starts
-/// would find the profile taken.
+/// `client` closed its end, on which the message loop is to act. If it doesn't,
+/// it hangs, and the host ends: one that starts would find the profile taken, and
+/// the pages of the windows still there are frozen. Those get longer.
 pub fn parted(client: ClientId) {
     clients().parted(client);
     crate::end_if(crate::END_TIMEOUT, move || clients().is_stuck(client));
+    crate::end_if(crate::HUNG_TIMEOUT, move || clients().is_hung(client));
 }
 
 /// See [`Clients::greeted`].
