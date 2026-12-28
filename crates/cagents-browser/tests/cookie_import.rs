@@ -70,6 +70,7 @@ impl Host {
             protocol: wire::PROTOCOL_VERSION,
             // Frames, which nothing here looks at, in shared memory.
             display: None,
+            relays: false,
         });
         match host.next(Duration::from_secs(30)) {
             Event::Ready { protocol, .. } => assert_eq!(protocol, wire::PROTOCOL_VERSION),
@@ -331,6 +332,7 @@ fn a_lax_or_strict_login_survives_a_restart_and_the_offer_is_made_once() {
         hidden: false,
         focused: true,
         profile: None,
+        browser: None,
         driven: false,
         software: true,
         scroll: None,

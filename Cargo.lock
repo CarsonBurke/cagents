@@ -1005,6 +1005,8 @@ dependencies = [
  "ash",
  "base64 0.22.1",
  "cagents-build-meta",
+ "cagents-ids",
+ "cagents-os",
  "cef",
  "cef-dll-sys",
  "directories",

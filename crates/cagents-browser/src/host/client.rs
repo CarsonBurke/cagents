@@ -11,6 +11,7 @@ use cagents_browser::{
     keyring::PasswordStore,
     protocol::{self as wire, Event, PaneId, Request},
 };
+use cagents_ids::BrowserId;
 use cef::*;
 
 use crate::{host, render};
@@ -61,7 +62,7 @@ wrap_app! {
             let browser = process_type.is_none_or(|kind| kind.to_string().is_empty());
             // A snapshot host never serves DevTools: its pages are no
             // agent's to drive.
-            if browser && !crate::snapshot::role() && crate::devtools::take_pipe() {
+            if browser && !crate::snapshot::role() && crate::devtools::served() {
                 command_line.append_switch(Some(&CefString::from(crate::devtools::SWITCH)));
             }
             let switches = if crate::snapshot::role() { crate::snapshot::SWITCHES } else { SWITCHES };
@@ -138,6 +139,8 @@ pub fn app() -> App {
 enum HostTask {
     /// A window's request, or `None` once it closed its end.
     Request(ClientId, Option<Request>),
+    /// The panes an agent is connected to now.
+    Connected(Vec<BrowserId>),
     /// Stops the message loop.
     Quit,
     /// Releases a pane's keys held for a paste, at the hold's generation.
@@ -165,6 +168,7 @@ wrap_task! {
         fn execute(&self) {
             match &self.task {
                 HostTask::Request(client, request) => host::received(*client, request.clone()),
+                HostTask::Connected(browsers) => host::set_connected(browsers),
                 HostTask::Quit => quit_message_loop(),
                 HostTask::Release(pane, generation) => host::release_held(*pane, Some(*generation)),
                 HostTask::Forget(profile, generation) => host::forget_profile(profile, *generation),
@@ -186,6 +190,11 @@ wrap_task! {
 /// closing its end.
 pub fn task(client: ClientId, request: Option<Request>) -> Task {
     TaskBuilder::new(HostTask::Request(client, request))
+}
+
+/// Says which panes an agent is connected to: see [`host::set_connected`].
+pub fn connected_task(browsers: Vec<BrowserId>) -> Task {
+    TaskBuilder::new(HostTask::Connected(browsers))
 }
 
 /// Closes `browser`, by force: see `host::close_browser`.

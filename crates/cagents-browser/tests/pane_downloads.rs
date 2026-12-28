@@ -216,6 +216,7 @@ impl Host {
         host.send(Request::Hello {
             protocol: wire::PROTOCOL_VERSION,
             display: None,
+            relays: false,
         });
         match host.next(Duration::from_secs(30)) {
             Event::Ready { protocol, .. } => assert_eq!(protocol, wire::PROTOCOL_VERSION),
@@ -229,6 +230,7 @@ impl Host {
             hidden: true,
             focused: false,
             profile: None,
+            browser: None,
             driven: false,
             software: true,
             scroll: None,
@@ -494,6 +496,7 @@ fn a_download_retry_sent_before_pane_creation_completes_once_created() {
         hidden: false,
         focused: false,
         profile: None,
+        browser: None,
         driven: false,
         software: true,
         scroll: None,
@@ -644,6 +647,7 @@ fn a_pane_closed_as_it_opens_answers_its_retry_once_and_the_host_goes_on() {
             hidden: true,
             focused: false,
             profile: None,
+            browser: None,
             driven: false,
             software: true,
             scroll: None,
@@ -940,6 +944,7 @@ fn a_retired_pane_keeps_its_download_until_it_finishes_then_closes() {
         hidden: true,
         focused: false,
         profile: None,
+        browser: None,
         driven: false,
         software: true,
         scroll: None,
@@ -973,6 +978,7 @@ fn a_retired_pane_keeps_its_download_until_it_finishes_then_closes() {
         hidden: true,
         focused: false,
         profile: None,
+        browser: None,
         driven: false,
         software: true,
         scroll: None,

@@ -103,6 +103,7 @@ impl Host {
                 &Request::Hello {
                     protocol: wire::PROTOCOL_VERSION,
                     display: None,
+                    relays: false,
                 },
                 &[],
             )
@@ -178,6 +179,7 @@ impl Host {
                     hidden: false,
                     focused: true,
                     profile: None,
+                    browser: None,
                     driven: false,
                     software: true,
                     scroll: None,

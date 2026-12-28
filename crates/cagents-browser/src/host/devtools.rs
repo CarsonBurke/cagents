@@ -1,56 +1,179 @@
 //! The DevTools pipe agents drive their panes through, and which DevTools
 //! target each agent pane is.
 //!
-//! The UI starts the host with the pipe on file descriptors 3 and 4 and says
-//! so in [`wire::DEVTOOLS_ENV`]; the browser process then takes
-//! `--remote-debugging-pipe`, and Chromium serves the whole browser's
-//! DevTools endpoint on it. The UI relays it to the daemon, which confines
-//! each agent to its own panes. This module only names those panes: once an
-//! agent pane's browser exists, its own DevTools session is asked for the
-//! target it is, and the answer goes to the UI as [`Event::Target`]. A
-//! fresh load of a page the person took over from its agent asks that
-//! session, too, to forget the origin's service workers first, and while
-//! the person has the pane, the session keeps every service worker from
+//! The UI starts the host with the pipe on file descriptors 3 and 4, and its
+//! other ends on those [`wire::DEVTOOLS_ENV`] names. The browser process takes
+//! `--remote-debugging-pipe`, and Chromium serves the whole browser's DevTools
+//! endpoint on it; the host's [`Relay`] passes that on to the daemon, which
+//! confines each agent to its own panes. This module names those panes: once
+//! an agent pane's browser exists, its own DevTools session is asked for the
+//! target it is. A fresh load of a page the person took over from its agent
+//! asks that session, too, to forget the origin's service workers first, and
+//! while the person has the pane, the session keeps every service worker from
 //! its pages.
 
-use std::sync::{
-    OnceLock,
-    atomic::{AtomicI32, Ordering},
+use std::{
+    collections::VecDeque,
+    os::{
+        fd::{FromRawFd, OwnedFd, RawFd},
+        unix::net::UnixStream,
+    },
+    sync::{
+        Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicI32, Ordering},
+    },
 };
 
-use cagents_browser::protocol::{self as wire, Event, PaneId};
+use cagents_browser::{
+    clients::ClientId,
+    protocol::{self as wire, Event, PaneId},
+};
+use cagents_os::browser_devtools::Notice;
 use cef::*;
 
-/// Whether the UI gave this host a DevTools pipe. Read once, before CEF
-/// starts any thread, and the variable removed so no subprocess sees it.
-pub fn take_pipe() -> bool {
-    static PIPE: OnceLock<bool> = OnceLock::new();
-    *PIPE.get_or_init(|| {
-        let pipe = std::env::var_os(wire::DEVTOOLS_ENV).is_some_and(|value| value == "pipe");
-        // SAFETY: called on the main thread before CEF initializes, when no
-        // other thread reads the environment.
-        unsafe { std::env::remove_var(wire::DEVTOOLS_ENV) };
-        pipe && pipe_open()
-    })
+use crate::{
+    links,
+    relay::{self, Relay},
+};
+
+/// The host's own ends of its DevTools pipe: what the browser writes, and
+/// where to write to it.
+pub struct Pipe {
+    pub from_browser: OwnedFd,
+    pub to_browser: OwnedFd,
 }
 
-/// Whether descriptors 3 and 4 are a pipe's read and write ends, as the UI
-/// passes them. Without them Chromium would fail on the switch.
-fn pipe_open() -> bool {
-    let mode = |fd: i32| {
-        // SAFETY: querying the flags of a descriptor number.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: `stat` is written by fstat before it is read.
-        let is_pipe = unsafe { libc::fstat(fd, stat.as_mut_ptr()) } == 0
-            && unsafe { stat.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFIFO;
-        (flags >= 0 && is_pipe).then_some(flags & libc::O_ACCMODE)
+/// Whether Chromium is to serve DevTools on descriptors 3 and 4.
+static SERVED: OnceLock<bool> = OnceLock::new();
+
+pub fn served() -> bool {
+    SERVED.get().copied().unwrap_or(false)
+}
+
+/// The DevTools pipe the UI gave this host, if it did. Called once, before CEF
+/// starts any thread, and the variable removed so no subprocess sees it.
+pub fn take_pipe() -> Option<Pipe> {
+    let ends = std::env::var(wire::DEVTOOLS_ENV).ok();
+    // SAFETY: called on the main thread before CEF initializes, when no
+    // other thread reads the environment.
+    unsafe { std::env::remove_var(wire::DEVTOOLS_ENV) };
+    let pipe = ends.and_then(|ends| {
+        let (from, to) = ends.split_once(',')?;
+        let (from, to) = (from.parse().ok()?, to.parse().ok()?);
+        // Without its own two, Chromium would fail on the switch.
+        let given = from != to
+            && [(3, libc::O_RDONLY), (4, libc::O_WRONLY)]
+                .into_iter()
+                .chain([(from, libc::O_RDONLY), (to, libc::O_WRONLY)])
+                .all(|(fd, mode)| fd > 2 && pipe_end(fd) == Some(mode))
+            && from > 4
+            && to > 4;
+        if !given {
+            eprintln!(
+                "cagents-browser: {} names no DevTools pipe",
+                wire::DEVTOOLS_ENV
+            );
+            return None;
+        }
+        // SAFETY: open pipe ends, as just shown, that the UI passed for this
+        // and nothing else in this process owns.
+        let [from_browser, to_browser] =
+            [from, to].map(|fd: RawFd| unsafe { OwnedFd::from_raw_fd(fd) });
+        for fd in [&from_browser, &to_browser] {
+            // A subprocess that inherited one could drive every page.
+            rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC).ok()?;
+        }
+        Some(Pipe {
+            from_browser,
+            to_browser,
+        })
+    });
+    let _ = SERVED.set(pipe.is_some());
+    pipe
+}
+
+/// The access mode of descriptor `fd`, if it is an end of a pipe.
+fn pipe_end(fd: RawFd) -> Option<i32> {
+    // SAFETY: querying the flags of a descriptor number.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `stat` is written by fstat before it is read.
+    let is_pipe = unsafe { libc::fstat(fd, stat.as_mut_ptr()) } == 0
+        && unsafe { stat.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFIFO;
+    (flags >= 0 && is_pipe).then_some(flags & libc::O_ACCMODE)
+}
+
+static RELAY: OnceLock<Relay> = OnceLock::new();
+
+/// The windows that can hand the daemon a socket, the next to ask first.
+static WINDOWS: Mutex<VecDeque<ClientId>> = Mutex::new(VecDeque::new());
+
+fn windows() -> MutexGuard<'static, VecDeque<ClientId>> {
+    WINDOWS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Relays `pipe` to the daemon for as long as the browser runs.
+pub fn start_relay(pipe: Pipe) {
+    let host = relay::Host {
+        ask: Box::new(|| {
+            let mut windows = windows();
+            if let Some(window) = windows.pop_front() {
+                windows.push_back(window);
+                links::tell(window, Event::RelayWanted, Vec::new());
+            }
+        }),
+        connected: Box::new(crate::host::post_connected),
     };
-    mode(3) == Some(libc::O_RDONLY) && mode(4) == Some(libc::O_WRONLY)
+    match Relay::start(pipe, host) {
+        Ok(relay) => drop(RELAY.set(relay)),
+        Err(error) => eprintln!(
+            "cagents-browser: could not start the DevTools relay; agents can't drive panes: {error}"
+        ),
+    }
+}
+
+/// Ends the relay, whose thread posts to the message loop, before CEF ends.
+pub fn stop_relay() {
+    if let Some(relay) = RELAY.get() {
+        relay.stop();
+    }
+}
+
+/// `client`'s window can hand the daemon a socket.
+pub fn joined(client: ClientId) {
+    let mut windows = windows();
+    if !windows.contains(&client) {
+        windows.push_front(client);
+    }
+    drop(windows);
+    if let Some(relay) = RELAY.get() {
+        relay.joined();
+    }
+}
+
+pub fn left(client: ClientId) {
+    windows().retain(|window| *window != client);
+}
+
+/// Takes the socket to the daemon `client` answered with.
+pub fn link(client: ClientId, socket: Option<OwnedFd>) {
+    if let (true, Some(relay), Some(socket)) = (windows().contains(&client), RELAY.get(), socket) {
+        relay.link(UnixStream::from(socket));
+    }
+}
+
+/// Tells the daemon what became of an agent's pane.
+pub fn notice(notice: Notice) {
+    if let Some(relay) = RELAY.get() {
+        relay.notice(notice);
+    }
 }
 
 /// The switch the browser process takes for the pipe.
 pub const SWITCH: &str = "remote-debugging-pipe";
+
+/// The longest DevTools target identifier taken.
+const MAX_TARGET_ID: usize = 128;
 
 /// The method id of the one call each observer makes.
 const TARGET_INFO: i32 = 1;
@@ -76,11 +199,10 @@ wrap_dev_tools_message_observer! {
             }
             let pane = self.asked.0;
             let target = (success == 1).then_some(result).flatten().and_then(target_id);
-            match target {
-                Some(target) => crate::host::send(Event::Target { pane, target }, Vec::new()),
-                None => eprintln!("cagents-browser: could not tell which DevTools target pane {} is", pane.0),
+            if target.is_none() {
+                eprintln!("cagents-browser: could not tell which DevTools target pane {} is", pane.0);
             }
-            crate::host::target_known(pane);
+            crate::host::target_known(pane, target);
         }
     }
 }
@@ -89,7 +211,7 @@ wrap_dev_tools_message_observer! {
 fn target_id(result: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(result).ok()?;
     let target = value.pointer("/targetInfo/targetId")?.as_str()?;
-    (!target.is_empty() && target.len() <= wire::MAX_TARGET_ID).then(|| target.to_owned())
+    (!target.is_empty() && target.len() <= MAX_TARGET_ID).then(|| target.to_owned())
 }
 
 /// Asks `browser`'s own DevTools session which target it is. The answer
