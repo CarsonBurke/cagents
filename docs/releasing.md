@@ -1003,12 +1003,13 @@ then. What failed only the first time is named at the end of a pass (`; failed o
 app_tabs`), which `require` and `ship` print, and in full in `verdict.json`: a control
 that fails now and then isn't refused, but whoever ships is told. That report and its
 pictures are kept as `from-VERSION-first.*`. An app or a service that ended meanwhile
-(`window_gone`, `service_gone`) is refused without a second try. If both were too slow, it failed, unless both got to the end and other people's work on the host
-explains every failure in both ([`too_busy`](development.md#proving-updates)): then the
-status says "Can't tell" with the shares, which is no pass, and counts as one of the
-three tries. A commit that qualified again has another bundle. `ask` with the digest of
-its archive has that one rehearsed, as `ship` does. `ship` first checks with `ready`,
-before it asks for confirmation or waits for builds. Reports and output are in
+(`window_gone`, `service_gone`) is refused without a second try. If both were too slow,
+it failed, unless both got to the end and other people's work on the host explains every
+failure in both ([`too_busy`](development.md#proving-updates)): then the status says
+"Can't tell" with the shares, which is no pass, and counts as one of the three tries. A
+commit that qualified again has another bundle. `ask` with the digest of its archive has
+that one rehearsed, as `ship` does. `ship` first checks with `ready`, before it asks for
+confirmation or waits for builds. Reports and output are in
 `~/.local/state/cagents-release-rehearsal/reports/SHA/` on fw16.
 
 One rehearsal runs at a time, for two hours at most, and it takes one native slot. It

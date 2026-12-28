@@ -150,8 +150,5 @@
   "provider credential guard": 2,
   "cli-only library tests": 3,
   "update rehearsal": 30,
-  "update rehearsal staging": 2,
-  "update rehearsal retry": 1,
-  "update rehearsal startup bind fixture": 1,
   "update rehearsal Codex peer": 1
 }
