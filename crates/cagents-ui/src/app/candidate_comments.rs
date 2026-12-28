@@ -28,12 +28,96 @@ const ACTIVITY: Activity = Activity::SendComment;
 const STARTS_WITHIN: Duration = Duration::from_secs(40);
 const LOOKS_EVERY: Duration = Duration::from_millis(300);
 
-/// The keys that chats were started under with a comment, because nobody was
-/// known to have made its pull request, by address. The background service
-/// knows the agent from the key, also where its answer was lost, and what is
-/// written there next goes to the same one. Held while one is started, so
-/// that two comments sent together don't start two.
-pub(super) type Chats = HashMap<String, Arc<Mutex<Option<String>>>>;
+/// The chats that were started with a comment, because nobody was known to
+/// have made its pull request, by address. What is written there next goes to
+/// the same one, also after the window was closed, which saves their keys.
+#[derive(Debug, Default)]
+pub(super) struct Chats(HashMap<String, Arc<StartedChat>>);
+
+/// The chat started for one pull request, if any.
+#[derive(Debug, Default)]
+struct StartedChat {
+    /// Held while one is started, so that two comments sent together don't
+    /// start two.
+    starting: Mutex<()>,
+    /// The key it was started under. The background service knows the agent
+    /// from it, also where its answer was lost. Several, the likeliest first,
+    /// where a window ended before it knew whether it started another. Never
+    /// held for long, for the window reads them as it saves.
+    keys: Mutex<Vec<String>>,
+}
+
+impl StartedChat {
+    fn keys(&self) -> Vec<String> {
+        (self.keys.lock().unwrap_or_else(PoisonError::into_inner)).clone()
+    }
+
+    fn set_key(&self, key: Option<String>) {
+        *self.keys.lock().unwrap_or_else(PoisonError::into_inner) = key.into_iter().collect();
+    }
+}
+
+impl Chats {
+    /// Takes the `keys` a window saved. One that ended while a comment was
+    /// being sent didn't save what that started: the background service knows
+    /// the comment's key if it did start a chat, which it does only where
+    /// there was none by an earlier key.
+    pub(super) fn restore(
+        mut keys: BTreeMap<String, Vec<String>>,
+        comments: &[crate::candidates::SentComment],
+    ) -> Self {
+        for comment in comments {
+            if comment.outcome == CommentOutcome::Sending {
+                keys.entry(comment.pull_request.clone())
+                    .or_default()
+                    .insert(0, comment_key(comment.id));
+            }
+        }
+        let started = |keys| {
+            Arc::new(StartedChat {
+                keys: Mutex::new(keys),
+                ..StartedChat::default()
+            })
+        };
+        Self(
+            keys.into_iter()
+                .map(|(address, keys)| (address, started(keys)))
+                .collect(),
+        )
+    }
+
+    /// The keys by pull request, for the window to save.
+    pub(super) fn keys(&self) -> BTreeMap<String, Vec<String>> {
+        (self.0.iter())
+            .map(|(address, chat)| (address.clone(), chat.keys()))
+            .filter(|(_, keys)| !keys.is_empty())
+            .collect()
+    }
+
+    /// Lets go of the chats for pull requests that `seen` has merged or
+    /// closed, but for one a comment is on its way to. Whether there was any.
+    pub(super) fn forget_finished(
+        &mut self,
+        seen: &crate::pull_request_observations::Observations,
+    ) -> bool {
+        let kept = self.0.len();
+        self.0.retain(|address, chat| {
+            Arc::strong_count(chat) > 1
+                || !crate::github::PullRequestKey::from_url(address)
+                    .is_ok_and(|key| seen.has_finished(&key))
+        });
+        self.0.len() < kept
+    }
+
+    fn of(&mut self, address: &str) -> Arc<StartedChat> {
+        Arc::clone(self.0.entry(address.to_owned()).or_default())
+    }
+}
+
+/// The key the background service takes `comment` under, at most once.
+fn comment_key(comment: uuid::Uuid) -> String {
+    format!("cagents-pull-request-comment:{comment}")
+}
 
 /// Where a comment arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +164,7 @@ impl Cagents {
         let AgentAsk { target, text } = ask;
         let address = target.pull_request.url.to_string();
         let body = format!("{address}\n\n{}", text.trim());
-        let started = Arc::clone(self.comment_chats.entry(address.clone()).or_default());
+        let started = self.comment_chats.of(&address);
         let comment = self.candidates_ui.send_comment(address, text);
         self.persist();
         let asked = chat_ui::ask_about_pull_request::whose_work(&target);
@@ -89,7 +173,7 @@ impl Cagents {
             permission_mode: (self.new_chat_defaults().chosen_permission_mode(provider))
                 .map(|mode| crate::chat::permission_mode::spec_mode(provider, mode).to_owned()),
         });
-        let key = format!("cagents-pull-request-comment:{comment}");
+        let key = comment_key(comment);
         let number = target.pull_request.number;
         let context = Context::capture();
         cosmic::task::future(async move {
@@ -268,7 +352,7 @@ fn deliver(
     body: String,
     new_chat: Option<NewChat>,
     key: String,
-    started: &Mutex<Option<String>>,
+    started: &StartedChat,
     number: u64,
 ) -> Result<Arrival, CommentOutcome> {
     use CommentOutcome::NotSent;
@@ -286,10 +370,16 @@ fn deliver(
         }
         whose = CLOSED;
     }
-    let mut started = started.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(earlier) = started.as_deref()
-        && let Some(agent) = started_under(context, &mut connect()?, earlier)?
-    {
+    let _starting = (started.starting.lock()).unwrap_or_else(PoisonError::into_inner);
+    let mut earlier = None;
+    for key in started.keys() {
+        earlier = started_under(context, &mut connect()?, &key)?;
+        if earlier.is_some() {
+            started.set_key(Some(key));
+            break;
+        }
+    }
+    if let Some(agent) = earlier {
         // The person went on with it in a terminal.
         if matches!(agent.session, Some(HostedSession::Terminal(_))) {
             let mut client = connect()?;
@@ -309,7 +399,7 @@ fn deliver(
     let request = first_message(shown, whose, body, new_chat, key.clone()).map_err(NotSent)?;
     let outcome = ask(context, connect, request);
     // One whose start isn't known may still have the comment.
-    *started = (!matches!(outcome, Err(NotSent(_)))).then_some(key);
+    started.set_key((!matches!(outcome, Err(NotSent(_)))).then_some(key));
     outcome.map(|waits| Arrival::NewChat { number, waits })
 }
 
@@ -621,6 +711,55 @@ mod tests {
             }),
             worktree: Some("/atlas/.worktrees/login".into()),
             ..Shown::default()
+        }
+    }
+
+    /// The next comment on a pull request goes to the chat that an earlier one
+    /// started, also once the window was closed and opened again.
+    #[test]
+    fn a_window_that_comes_back_knows_the_chats_its_comments_started() {
+        const ONE: &str = "https://github.com/o/r/pull/1";
+        const TWO: &str = "https://github.com/o/r/pull/2";
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.comment_chats.of(ONE).set_key(Some("first".into()));
+        // Nothing was started for this one yet, as far as anybody was told.
+        let sent = app
+            .candidates_ui
+            .send_comment(TWO.into(), "Split it".into());
+        let again = (app.candidates_ui).send_comment(ONE.into(), "And this".into());
+        drop(app.comment_chats.of(TWO));
+        let saved = app.unsent_text();
+        assert_eq!(
+            saved.comment_chats,
+            [(ONE.into(), vec!["first".into()])].into()
+        );
+
+        let mut back = crate::app::tests::context_inspector_test_app(false);
+        back.restore_unsent_text(saved);
+        assert_eq!(
+            back.unsent_text().comment_chats,
+            [
+                // It may have started another, had the first been closed.
+                (ONE.into(), vec![comment_key(again), "first".into()]),
+                (TWO.into(), vec![comment_key(sent)]),
+            ]
+            .into()
+        );
+    }
+
+    /// Nobody comments there to have more done, so nothing is kept for good.
+    #[test]
+    fn the_chat_of_a_finished_pull_request_is_forgotten() {
+        for (state, kept) in [("OPEN", true), ("CLOSED", false), ("MERGED", false)] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let mut found = crate::pull_request_review::test_support::pull_request(1);
+            found.state = crate::github::RemoteValue(state.into());
+            let chat = app.comment_chats.of(found.url.as_str());
+            chat.set_key(Some("first".into()));
+            drop(chat);
+            let read = Some(crate::work::Read::new("me", 1));
+            app.observe_pull_requests(|seen| seen.take_listed([(&found, read)]));
+            assert_eq!(!app.comment_chats.keys().is_empty(), kept, "{state}");
         }
     }
 

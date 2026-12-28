@@ -2487,8 +2487,13 @@ impl Cagents {
         source_token: Option<String>,
     ) -> Task<Message> {
         let reason = self.device_switch_blocker().or_else(|| {
-            self.changes_lost_by_switch()
-                .map(|_| "Choose there whether to switch before your changes are saved.")
+            self.changes_lost_by_switch().map(|_| {
+                if self.loses_only_deletions(LeavingBy::SwitchDevice) {
+                    "Choose there whether to switch before everything is deleted."
+                } else {
+                    "Choose there whether to switch before your changes are saved."
+                }
+            })
         });
         match reason {
             // The banner says what it waits for.
@@ -4579,9 +4584,7 @@ impl Cagents {
             None if self.device_ui.ready_switch.is_some() => {
                 Cow::Borrowed("Finish switching to close this window.")
             }
-            None => {
-                Cow::Borrowed("Nothing is waiting to be saved now. You can go on with the switch.")
-            }
+            None => Cow::Borrowed("Nothing is in the way now. You can go on with the switch."),
         }
     }
 

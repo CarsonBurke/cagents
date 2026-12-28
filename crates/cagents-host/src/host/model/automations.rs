@@ -3294,6 +3294,7 @@ pub(super) fn create_automation_with_id(
         requested_by,
         also_active: Vec::new(),
         paused_because: None,
+        trigger_notes: Vec::new(),
     };
     require_one_builtin(tx, &automation)?;
     tx.execute(

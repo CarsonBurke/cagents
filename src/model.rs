@@ -787,6 +787,24 @@ impl KeptChatDraft {
             && !self.unsent_attachments
     }
 
+    /// Those of the person's messages that were still queued, less what another
+    /// agent or cagents sent, which is kept too.
+    pub fn persons_waiting(&self) -> impl Iterator<Item = &crate::chat::QueuedMessage> {
+        self.waiting
+            .iter()
+            .filter(|message| !message.sent_by_others())
+    }
+
+    /// Whether any of it is the person's unsent work, for what is said and
+    /// offered to them. [`Self::is_empty`] is about what is stored.
+    pub fn holds_unsent_work(&self) -> bool {
+        !self.text.is_empty()
+            || !self.attachments.is_empty()
+            || !self.unconfirmed.is_empty()
+            || self.unsent_attachments
+            || self.persons_waiting().next().is_some()
+    }
+
     pub fn has_saved_data(&self) -> bool {
         !self.is_empty() || self.restored_queue.is_some()
     }
@@ -2298,6 +2316,12 @@ pub struct UnsentText {
     /// that nobody has said did.
     #[serde(default)]
     pub comments: Vec<crate::candidates::SentComment>,
+    /// The keys that chats were started under for comments on pull requests
+    /// nobody was known to have made, by the pull request's address, the
+    /// likeliest first. They are no text of the person's: the next comment
+    /// goes to the same chat.
+    #[serde(default)]
+    pub comment_chats: BTreeMap<String, Vec<String>>,
     /// What saved commands were to run on and with, by the command.
     #[serde(default)]
     pub runs: BTreeMap<Uuid, crate::commands::UnsentRun>,

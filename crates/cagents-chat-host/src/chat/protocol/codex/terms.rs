@@ -7,9 +7,9 @@
 use super::*;
 use serde::Deserialize;
 
-/// The most characters of a remembered rule its label shows. The terms under
-/// the answers have all of it.
-const NAMED_RULE_CHARS: usize = 40;
+/// The longest remembered rule a label names, which is the longest a host name
+/// can be. The terms under the answers have every rule, however long.
+const NAMED_RULE_CHARS: usize = 253;
 
 /// What a request asks for, which says what its lasting answers cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,8 +168,8 @@ pub(super) fn choices<'a>(
             description: decision_terms(asked, id, value),
         })
         .collect();
-    // Two long rules can share both the ends their labels show, and a rule
-    // this version can't read has no name to show.
+    // A rule too long for a label, or that this version can't read, has no
+    // name to show.
     let labels: Vec<_> = choices.iter().map(|choice| choice.label.clone()).collect();
     for (index, choice) in choices.iter_mut().enumerate() {
         let same = |labels: &[String]| {
@@ -226,13 +226,7 @@ fn decision_label(asked: Asked, id: &str, value: &Value) -> String {
         "submit" => "Submit answers",
         "acceptWithExecpolicyAmendment" => {
             return match command_rule(value) {
-                Some(command) => {
-                    format!(
-                        "{} \u{201c}{}\u{201d}",
-                        chat::ALLOW_AND_REMEMBER,
-                        shortened_middle(&command)
-                    )
-                }
+                Some(command) => remembers(chat::ALLOW_AND_REMEMBER, &command, true),
                 None => chat::ALLOW_AND_REMEMBER.into(),
             };
         }
@@ -243,7 +237,7 @@ fn decision_label(asked: Asked, id: &str, value: &Value) -> String {
                         NetworkAction::Allow => chat::ALLOW_AND_REMEMBER,
                         NetworkAction::Deny => chat::DENY_AND_REMEMBER,
                     };
-                    format!("{remember} {}", shortened_start(&host))
+                    remembers(remember, &host, false)
                 }
                 None => words(name),
             };
@@ -256,30 +250,17 @@ fn decision_label(asked: Asked, id: &str, value: &Value) -> String {
     .into()
 }
 
-/// `text` with its middle left out where it is long: a command's program is at
-/// its start, and what it acts on is usually at its end.
-fn shortened_middle(text: &str) -> String {
-    let count = text.chars().count();
-    if count <= NAMED_RULE_CHARS {
-        return text.into();
+/// What a label calls an answer that remembers `rule`: whole or not at all,
+/// so that nobody agrees to part of a command or a host. The terms name one
+/// too long for a label.
+fn remembers(what: &str, rule: &str, quoted: bool) -> String {
+    if rule.chars().count() > NAMED_RULE_CHARS {
+        what.into()
+    } else if quoted {
+        format!("{what} \u{201c}{rule}\u{201d}")
+    } else {
+        format!("{what} {rule}")
     }
-    let tail = (NAMED_RULE_CHARS - 1) / 2;
-    text.chars()
-        .take(NAMED_RULE_CHARS - 1 - tail)
-        .chain(std::iter::once('…'))
-        .chain(text.chars().skip(count - tail))
-        .collect()
-}
-
-/// `host` with its start left out where it is long: its end says whose it is.
-fn shortened_start(host: &str) -> String {
-    let count = host.chars().count();
-    if count <= NAMED_RULE_CHARS {
-        return host.into();
-    }
-    std::iter::once('…')
-        .chain(host.chars().skip(count - (NAMED_RULE_CHARS - 1)))
-        .collect()
 }
 
 /// Whether a decision is one Codex offered, known here by its place among

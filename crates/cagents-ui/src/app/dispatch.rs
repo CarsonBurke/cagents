@@ -1782,6 +1782,7 @@ impl Cagents {
             Message::CancelTransientWorkClose => {
                 self.dialogs.transient_work_close = None;
                 self.dialogs.update_losing_changes = None;
+                self.keep_unsent_changes(LeavingBy::Close);
                 if self.dialogs.close_save_error.take().is_some() {
                     return self.focus_after_dialog();
                 }

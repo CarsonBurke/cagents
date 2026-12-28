@@ -58,6 +58,8 @@ pub struct Button<'a, Message> {
     /// The most characters of its label it shows, fading out the last of
     /// them where there are more.
     limit: Option<usize>,
+    /// The most lines its label takes; see [`Button::lines`].
+    lines: usize,
 }
 
 /// The one action a surface exists to offer. At most one per surface.
@@ -139,6 +141,7 @@ impl<'a, Message> Button<'a, Message> {
             width: Length::Shrink,
             id: None,
             limit: None,
+            lines: 1,
         }
     }
 
@@ -147,6 +150,15 @@ impl<'a, Message> Button<'a, Message> {
     /// length, such as a branch; it is still named whole.
     pub fn limit(mut self, chars: usize) -> Self {
         self.limit = Some(chars);
+        self
+    }
+
+    /// Lets the label wrap over at most `lines` lines where the button has no
+    /// room for it on one, and the button grow with it, for a label that has
+    /// to be read whole before it is pressed. A label that fits on one line
+    /// looks as it does on any other button.
+    pub fn lines(mut self, lines: usize) -> Self {
+        self.lines = lines.max(1);
         self
     }
 
@@ -279,6 +291,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             width,
             id,
             limit,
+            lines,
         } = button;
         // A button given a reason keeps the reason's tooltip wrapper while
         // it can be pressed too, so turning disabled doesn't rebuild it and
@@ -309,7 +322,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             content
                 // A label longer than the button is wide fades at its end.
                 .push({
-                    let label = super::FadeText::heading(label);
+                    let label = super::FadeText::heading(label).lines(lines);
                     match limit {
                         Some(limit) => label.limit(limit),
                         None => label,
@@ -332,21 +345,31 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
                 align,
             )
         };
-        let mut button = widget::button::custom(
-            widget::container(content)
-                // COSMIC's transparent container resets the inherited ink.
-                // This wrapper only aligns, so it must pass the button's
-                // status colors through to the label and glyph.
-                .class(design::transparent())
-                .center_x(width)
-                .center_y(Length::Fill),
-        )
-        .class(style(weight))
-        .padding([0.0, padding])
-        .width(width)
-        .height(design::DENSE_ROW_HEIGHT)
-        .on_press_maybe(on_press)
-        .focus_stop(focus_stop);
+        let content = widget::container(content)
+            // COSMIC's transparent container resets the inherited ink.
+            // This wrapper only aligns, so it must pass the button's
+            // status colors through to the label and glyph.
+            .class(design::transparent())
+            .center_x(width);
+        // One that wraps is as tall as its lines, and with one line as tall
+        // as any other.
+        let (content, height, above) = if lines > 1 {
+            let above = (design::DENSE_ROW_HEIGHT - design::line_body()) / 2.0;
+            (content, Length::Shrink, above.max(0.0))
+        } else {
+            (
+                content.center_y(Length::Fill),
+                design::DENSE_ROW_HEIGHT.into(),
+                0.0,
+            )
+        };
+        let mut button = widget::button::custom(content)
+            .class(style(weight))
+            .padding([above, padding])
+            .width(width)
+            .height(height)
+            .on_press_maybe(on_press)
+            .focus_stop(focus_stop);
         if let Some(id) = id {
             button = button.id(id);
         }
@@ -722,6 +745,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A label that may wrap makes its button taller where it has no room on
+    /// one line, never wider than its room, and changes nothing where it has.
+    #[test]
+    fn a_label_that_may_wrap_grows_its_button_only_where_it_has_to() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{layout, widget::Tree};
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let size = |button: Button<'static, ()>, width: f32| {
+            let mut element: Element<'_, ()> = button.on_press(()).into();
+            let mut tree = Tree::new(element.as_widget());
+            element
+                .as_widget_mut()
+                .layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(width, 900.0)),
+                )
+                .size()
+        };
+        let label = "Always allow registry.npmjs.org.packages.mirror.example.com";
+        assert_eq!(
+            size(secondary(label).lines(8), 900.0),
+            size(secondary(label), 900.0)
+        );
+        let wrapped = size(secondary(label).lines(8), 200.0);
+        assert!(wrapped.width <= 200.0, "{wrapped:?}");
+        assert!(
+            wrapped.height >= design::DENSE_ROW_HEIGHT + design::line_body() - 0.5,
+            "{wrapped:?}"
+        );
+        assert_eq!(
+            size(secondary(label), 200.0).height,
+            design::DENSE_ROW_HEIGHT
+        );
     }
 
     /// The first label shown wins, as in an `if`/`else if`; one kept for

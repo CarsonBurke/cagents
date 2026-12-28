@@ -174,16 +174,25 @@ fn process_user(
             Response::Proposal(Box::new(resolved))
         }
         Request::List { after, limit } => {
-            return registry
+            let mut listed = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .automations(after, limit)
-                .map(Response::Listed)
-                .map_err(Into::into);
+                .automations(after, limit)?;
+            if let Ok(handle) = handle() {
+                for summary in &mut listed {
+                    summary.trigger_notes = handle.trigger_notes(summary.id);
+                }
+            }
+            return Ok(Response::Listed(listed));
         }
         Request::Show { id } => {
-            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let automation = registry.shown_automation(id)?;
+            let mut automation = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .shown_automation(id)?;
+            if let Ok(handle) = handle() {
+                automation.trigger_notes = handle.trigger_notes(id);
+            }
             return Ok(Response::Automation(Box::new(automation)));
         }
         Request::History { id, before, limit } => {

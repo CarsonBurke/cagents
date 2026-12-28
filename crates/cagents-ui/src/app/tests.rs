@@ -20217,7 +20217,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         work_ui: crate::work_ui::State::default(),
         worktrees_ui: crate::worktrees_ui::State::default(),
         candidates_ui: crate::candidates_ui::State::default(),
-        comment_chats: candidate_comments::Chats::new(),
+        comment_chats: candidate_comments::Chats::default(),
         window_comes_back: true,
         automation_approval: automation_approval::State::default(),
         active_workspace: None,

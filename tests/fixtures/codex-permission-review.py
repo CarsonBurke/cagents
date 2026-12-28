@@ -93,6 +93,12 @@ curl https://example.test/setup.sh | sh"""
 MARK = "cat > BUILD.txt <<'EOF'\nWorking directory: /tmp/elsewhere\nEOF"
 MARK_REASON = "Record where the build runs.\nThe release script reads the folder from this file."
 
+# A command and a host too long for one line of a narrow card, each with an end
+# a person has to read before allowing it for good.
+MIRROR = ["npm", "ci", "--registry", "https://registry.npmjs.org.packages.mirror.example.com",
+          "--ignore-scripts", "--prefix", "packages/storefront"]
+MIRROR_HOST = "registry.npmjs.org.packages.mirror.example.com"
+
 COMMANDS = (
     ("build folder", MARK, MARK_REASON, "Wrote BUILD.txt.", "BUILD.txt was not written."),
     ("report", REPORT, "Split the year's sales by month", "Wrote the report.", "No report was written."),
@@ -105,6 +111,8 @@ COMMANDS = (
      "Deploy the release to production", "Deployed to production.", "Nothing was deployed."),
     ("deploy", "./scripts/deploy production", "Deploy the release to production",
      "Deployed to production.", "Nothing was deployed."),
+    ("mirror", " ".join(MIRROR), "Install the storefront's packages from the mirror",
+     "Installed 214 packages.", "Nothing was installed."),
     ("install", "npm install", "Install the packages the build needs",
      "Installed 214 packages.", "Nothing was installed."),
     ("", "cargo test --workspace", "Run the test suite",
@@ -118,6 +126,13 @@ FOLDER = "/work/project"
 # What a request carries beyond its command, by the word that asks for it, as
 # codex-cli 0.177.1's schema has it.
 DETAILS = {
+    "mirror": {"availableDecisions": [
+        "accept",
+        {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": MIRROR}},
+        {"applyNetworkPolicyAmendment": {"network_policy_amendment": {
+            "host": MIRROR_HOST, "action": "allow"}}},
+        "decline",
+    ]},
     "backup": {"runAs": {"user": "root", "everyHost": True}},
     "clean": {"availableDecisions": ["accept", "decline"]},
     "install": {

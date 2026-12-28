@@ -68,7 +68,7 @@ fn lines(fates: Vec<Fate>, checking: bool, loses: impl Fn(usize) -> bool) -> Vec
     }
     let parts = [
         ("These take something with them", losing),
-        ("These lose nothing", going),
+        ("These can go", going),
         ("These stay", staying),
     ];
     let alone = parts.iter().filter(|(_, part)| !part.is_empty()).count() == 1;
@@ -392,7 +392,7 @@ mod tests {
             [
                 "These take something with them",
                 "2",
-                "These lose nothing",
+                "These can go",
                 "1",
                 "These stay",
                 "0"

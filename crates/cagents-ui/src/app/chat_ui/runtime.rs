@@ -601,7 +601,7 @@ impl Runtime {
     /// The restored-messages notice describes the draft; once the reader
     /// has cleared the draft away, there is nothing left for it to describe.
     pub(in crate::app) fn settle_restored_notice(&mut self) {
-        if self.restored_waiting.is_some()
+        if let Some(notice) = self.restored_waiting
             && self.attachments.is_empty()
             && self.composer.quotes().is_empty()
             && (0..self.composer.line_count()).all(|index| {
@@ -610,7 +610,7 @@ impl Runtime {
                     == Some(true)
             })
         {
-            self.restored_waiting = None;
+            self.restored_waiting = notice.without_draft();
         }
     }
 
@@ -1126,7 +1126,9 @@ impl Runtime {
         if let Some((text, attachments, notice)) =
             RestoredWaiting::collect(&messages, RecoveredDelivery::Uncertain)
         {
-            self.prepend_to_draft_with_selection(&text, attachments, true);
+            if !text.is_empty() || !attachments.is_empty() {
+                self.prepend_to_draft_with_selection(&text, attachments, true);
+            }
             self.restored_waiting = Some(notice.including(self.restored_waiting));
         }
     }
@@ -1473,7 +1475,8 @@ impl Runtime {
     }
 
     /// Whether `message`, held by the provider, can return to the composer.
-    /// One already with the agent cannot be withdrawn.
+    /// One already with the agent cannot be withdrawn, and one another agent
+    /// or cagents sent is not the person's to send.
     pub(in crate::app) fn provider_take_back(&self, message: &chat::QueuedMessage) -> bool {
         message.delivery != chat::QueueDelivery::WithAgent
             && !self.provider_stopped()
@@ -1481,6 +1484,7 @@ impl Runtime {
             && message.editable
             && !self.taken_back.contains(&message.id)
             && !self.is_recalling(&message.id)
+            && !message.sent_by_others()
     }
 
     /// The messages asked back or removed whose answer is still to come.
@@ -1618,16 +1622,17 @@ impl Runtime {
                         }
                         chat::QueueDelivery::NextTurn => PromptMode::Queue,
                     };
+                    // Without the lines a message of theirs sent from a shell
+                    // is framed in.
+                    let text = recall
+                        .message
+                        .persons_text()
+                        .map_or_else(|| recall.message.text.clone(), Cow::into_owned);
                     match recall.batch {
-                        Some(member) => self.return_to_batch(
-                            member,
-                            &recall.message.text,
-                            recall.message.attachments,
-                            queued,
-                        ),
-                        None => {
-                            self.take_back(&recall.message.text, recall.message.attachments, queued)
+                        Some(member) => {
+                            self.return_to_batch(member, &text, recall.message.attachments, queued)
                         }
+                        None => self.take_back(&text, recall.message.attachments, queued),
                     }
                     self.taken_back.push(recall.message.id);
                 }
@@ -1711,6 +1716,9 @@ impl Runtime {
             format!("Those messages are already with {label}, so they can't be taken back.")
         } else if !waiting.is_empty() && !self.snapshot.capabilities.queue_remove {
             format!("{label} can't give queued messages back.")
+        } else if !waiting.is_empty() && waiting.iter().all(|message| message.sent_by_others()) {
+            "You didn't write those messages, so they can't be taken back; you can still remove them."
+                .into()
         } else if !waiting.is_empty() && waiting.iter().all(|message| !message.editable) {
             "Those messages are too large to edit here, so they can't be taken back.".into()
         } else if !self.followups.is_empty() {
