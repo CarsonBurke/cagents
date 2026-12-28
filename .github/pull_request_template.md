@@ -8,7 +8,7 @@
 
 ## Before and after
 
-<!-- For visible changes, embed the native screenshot pairs required by AGENTS.md, with revision and state labels, now or soon after landing. Remove this section for changes with no visible effect. -->
+<!-- For visible changes, embed the native screenshot pairs described in docs/design.md, with revision and state labels, now or soon after landing. Remove this section for changes with no visible effect. -->
 
 ## Independent review
 
