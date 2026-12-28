@@ -559,6 +559,9 @@ pub enum Action {
     /// Puts away the notice that messages a provider was holding when it
     /// stopped are back in the composer.
     DismissRestoredWaiting(Target),
+    /// Copies the messages that notice says stayed out of the composer, as
+    /// they were queued.
+    CopyLeftOutMessages(Target),
     /// Puts away the composer's note of something that didn't happen.
     DismissComposerNote(Target),
     /// What the person decides about a conversation that waits for usage.
@@ -1299,6 +1302,7 @@ impl Action {
             Self::SendQueuedNow(..) => "SendQueuedNow",
             Self::SendQueueByKey(..) => "SendQueueByKey",
             Self::DismissRestoredWaiting(..) => "DismissRestoredWaiting",
+            Self::CopyLeftOutMessages(..) => "CopyLeftOutMessages",
             Self::DismissComposerNote(..) => "DismissComposerNote",
             Self::ChangeLimitWait(..) => "ChangeLimitWait",
             Self::LimitWaitRead(..) => "LimitWaitRead",
@@ -1585,6 +1589,7 @@ impl Action {
             | Self::SendQueuedNow(..)
             | Self::SendQueueByKey(..)
             | Self::DismissRestoredWaiting(..)
+            | Self::CopyLeftOutMessages(..)
             | Self::DismissComposerNote(..)
             | Self::ChangeLimitWait(..)
             | Self::DismissSideQuestion(..)

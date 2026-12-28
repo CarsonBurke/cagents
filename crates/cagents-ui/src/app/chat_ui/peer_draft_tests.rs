@@ -679,6 +679,7 @@ fn a_message_on_its_way_back_follows_its_chat_to_a_successor() {
         assert_eq!(
             runtime
                 .restored_waiting
+                .as_ref()
                 .map(|notice| (notice.count, notice.delivery)),
             doubted.then_some((1, RecoveredDelivery::Uncertain)),
             "{case}"

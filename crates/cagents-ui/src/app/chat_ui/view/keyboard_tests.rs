@@ -14,7 +14,7 @@ fn shift_tab_from_the_composer_reaches_a_notice_dismiss() {
             runtime.restored_waiting = Some(RestoredWaiting {
                 count: 1,
                 cut: 0,
-                others: 0,
+                others: Vec::new(),
                 whole: true,
                 delivery: RecoveredDelivery::Uncertain,
             });

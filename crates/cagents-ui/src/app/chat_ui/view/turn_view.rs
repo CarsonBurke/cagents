@@ -1627,21 +1627,34 @@ impl Runtime {
     /// Says, where the queue was, that what a provider which did not come
     /// back was holding is now the reader's draft, and was not sent again.
     pub(super) fn restored_waiting_notice(&self) -> Option<Element<'_, Message>> {
-        let restored = self.restored_waiting?;
+        let restored = self.restored_waiting.as_ref()?;
         let text = restored.caption();
+        let mut parts = vec![
+            crate::ui_controls::passive_icon(Icon::History, design::COMPACT_ICON_SIZE),
+            design::caption(text).width(Length::Fill).into(),
+        ];
+        // Whoever pasted one has it nowhere else.
+        if !restored.others.is_empty() {
+            parts.push(small_icon(
+                Icon::Copy,
+                if restored.others.len() == 1 {
+                    "Copy the message that isn’t in your draft"
+                } else {
+                    "Copy the messages that aren’t in your draft"
+                },
+                Action::CopyLeftOutMessages(self.target),
+            ));
+        }
+        parts.push(small_icon(
+            Icon::Close,
+            "Dismiss",
+            Action::DismissRestoredWaiting(self.target),
+        ));
         Some(
             widget::container(
-                widget::row::with_children(vec![
-                    crate::ui_controls::passive_icon(Icon::History, design::COMPACT_ICON_SIZE),
-                    design::caption(text).width(Length::Fill).into(),
-                    small_icon(
-                        Icon::Close,
-                        "Dismiss",
-                        Action::DismissRestoredWaiting(self.target),
-                    ),
-                ])
-                .spacing(step::GAP_S)
-                .align_y(Alignment::Center),
+                widget::row::with_children(parts)
+                    .spacing(step::GAP_S)
+                    .align_y(Alignment::Center),
             )
             .width(Length::Fill)
             .padding(step::GAP_S)
@@ -1742,7 +1755,7 @@ impl Runtime {
                 let from_others = queued.sent_by_others();
                 controls.push(QueueControl {
                     disabled_reason: if from_others {
-                        Some("You didn't write this, so you can't edit it; you can still remove it")
+                        Some("Marked as sent by another agent or cagents, so you can't edit it; you can still remove it")
                     } else {
                         (!queued.editable).then_some(
                             "Too large or too rich to edit here; it can still be removed",

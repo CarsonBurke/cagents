@@ -601,7 +601,7 @@ impl Runtime {
     /// The restored-messages notice describes the draft; once the reader
     /// has cleared the draft away, there is nothing left for it to describe.
     pub(in crate::app) fn settle_restored_notice(&mut self) {
-        if let Some(notice) = self.restored_waiting
+        if self.restored_waiting.is_some()
             && self.attachments.is_empty()
             && self.composer.quotes().is_empty()
             && (0..self.composer.line_count()).all(|index| {
@@ -610,7 +610,10 @@ impl Runtime {
                     == Some(true)
             })
         {
-            self.restored_waiting = notice.without_draft();
+            self.restored_waiting = self
+                .restored_waiting
+                .take()
+                .and_then(RestoredWaiting::without_draft);
         }
     }
 
@@ -1039,7 +1042,7 @@ impl Runtime {
         let changed = receipt_changed || !restored.is_empty();
         if let Some((text, attachments, notice)) = RestoredWaiting::collect(&restored, delivery) {
             self.insert_recovered_queue(&text, attachments);
-            self.restored_waiting = Some(notice.including(self.restored_waiting));
+            self.restored_waiting = Some(notice.including(self.restored_waiting.take()));
         }
         changed
     }
@@ -1129,7 +1132,7 @@ impl Runtime {
             if !text.is_empty() || !attachments.is_empty() {
                 self.prepend_to_draft_with_selection(&text, attachments, true);
             }
-            self.restored_waiting = Some(notice.including(self.restored_waiting));
+            self.restored_waiting = Some(notice.including(self.restored_waiting.take()));
         }
     }
 
@@ -1717,7 +1720,7 @@ impl Runtime {
         } else if !waiting.is_empty() && !self.snapshot.capabilities.queue_remove {
             format!("{label} can't give queued messages back.")
         } else if !waiting.is_empty() && waiting.iter().all(|message| message.sent_by_others()) {
-            "You didn't write those messages, so they can't be taken back; you can still remove them."
+            "Those messages are marked as sent by another agent or cagents, so they can't be taken back; you can still remove them."
                 .into()
         } else if !waiting.is_empty() && waiting.iter().all(|message| !message.editable) {
             "Those messages are too large to edit here, so they can't be taken back.".into()

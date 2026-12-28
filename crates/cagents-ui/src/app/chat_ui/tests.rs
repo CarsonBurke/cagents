@@ -27516,7 +27516,7 @@ fn a_queue_the_daemon_lost_comes_back_to_the_draft_unsent() {
         Some(RestoredWaiting {
             count: 2,
             cut: 0,
-            others: 0,
+            others: Vec::new(),
             whole: true,
             delivery: RecoveredDelivery::Uncertain,
         })
@@ -27580,22 +27580,33 @@ fn a_message_another_agent_sent_stays_out_of_the_draft() {
         runtime.composer.text().trim(),
         "Then run the tests\nAnd summarize\ntyped after"
     );
-    let notice = runtime.restored_waiting.unwrap();
-    assert_eq!((notice.count, notice.others), (2, 2));
+    let notice = runtime.restored_waiting.as_ref().unwrap();
+    assert_eq!((notice.count, notice.others.len()), (2, 2));
     assert!(notice.caption().ends_with(
-        "2 messages that you didn’t write were still queued when this chat stopped. They aren’t in your draft."
+        "2 messages marked as sent by another agent or cagents were still queued when this chat stopped. They aren’t in your draft."
     ));
     assert!(!app.chat_ui.waiting.contains_key(&card));
 
-    let (mut app, card) =
-        reopen_with_saved_queue("old", vec![prompt_of_its_owner("queued-1")], vec![]);
+    let sent = prompt_of_its_owner("queued-1");
+    let (mut app, card) = reopen_with_saved_queue("old", vec![sent.clone()], vec![]);
     let target = chat_runtime(&app, card).target;
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(runtime.composer.text().trim(), "typed after");
     assert_eq!(
-        runtime.restored_waiting.unwrap().caption(),
-        "A message that you didn’t write was still queued when this chat stopped. It isn’t in your draft."
+        runtime.restored_waiting.as_ref().unwrap().caption(),
+        "A message marked as sent by another agent or cagents was still queued when this chat stopped. It isn’t in your draft."
     );
+    // The person can have pasted it, so it can be copied as it was.
+    let copy = app.handle_chat_ui(Action::CopyLeftOutMessages(target));
+    let mut effects = iced::runtime::task::into_stream(copy).unwrap();
+    assert!(matches!(
+        cosmic::iced::futures::executor::block_on(cosmic::iced::futures::StreamExt::next(
+            &mut effects
+        )),
+        Some(iced::runtime::Action::Clipboard(iced::runtime::clipboard::Action::Write { contents, .. }))
+            if contents == sent.text
+    ));
+    let runtime = app.chat_runtime_mut(target).unwrap();
     // It says nothing of the draft, so it stays when that is cleared.
     runtime.composer_action(text_editor::Action::SelectAll);
     runtime.composer_action(text_editor::Action::Edit(text_editor::Edit::Backspace));
@@ -27615,7 +27626,10 @@ fn words_written_beside_another_agents_message_come_back() {
         format!("{}\ntyped after", quoted.text)
     );
     assert_eq!(
-        runtime.restored_waiting.map(|notice| notice.others),
+        runtime
+            .restored_waiting
+            .as_ref()
+            .map(|notice| notice.others.len()),
         Some(0)
     );
 }
@@ -27644,8 +27658,8 @@ fn the_persons_own_framed_message_and_files_come_back() {
         format!("Go on without me\n{}\ntyped after", pasted.text)
     );
     assert_eq!(runtime.attachments, pasted.attachments);
-    let notice = runtime.restored_waiting.unwrap();
-    assert_eq!((notice.count, notice.cut, notice.others), (2, 1, 0));
+    let notice = runtime.restored_waiting.as_ref().unwrap();
+    assert_eq!((notice.count, notice.cut, notice.others.len()), (2, 1, 0));
     assert!(notice.caption().ends_with(
         "A long message was still queued when this chat stopped. Only part of it was saved, so it isn’t in your draft."
     ));
@@ -27673,7 +27687,7 @@ fn taking_back_only_anothers_messages_says_why_not() {
     assert_eq!(
         runtime.composer_note(),
         Some(
-            "You didn't write those messages, so they can't be taken back; you can still remove them."
+            "Those messages are marked as sent by another agent or cagents, so they can't be taken back; you can still remove them."
         )
     );
     assert!(runtime.recalling.is_empty());
@@ -27714,7 +27728,7 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
         RestoredWaiting {
             count: 1,
             cut: 0,
-            others: 0,
+            others: Vec::new(),
             whole: true,
             delivery: RecoveredDelivery::Undelivered,
         }
@@ -27725,7 +27739,7 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
         RestoredWaiting {
             count: 1,
             cut: 0,
-            others: 0,
+            others: Vec::new(),
             whole: true,
             delivery: RecoveredDelivery::Uncertain,
         }
@@ -27736,7 +27750,7 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
         RestoredWaiting {
             count: 3,
             cut: 0,
-            others: 0,
+            others: Vec::new(),
             whole: false,
             delivery: RecoveredDelivery::Uncertain,
         }
@@ -27757,7 +27771,7 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
         Some(RestoredWaiting {
             count: 1,
             cut: 0,
-            others: 0,
+            others: Vec::new(),
             whole: false,
             delivery: RecoveredDelivery::Uncertain,
         })
@@ -27792,7 +27806,7 @@ fn a_queue_the_new_provider_still_lists_stays_with_the_provider() {
             Some(RestoredWaiting {
                 count: 1,
                 cut: 0,
-                others: 0,
+                others: Vec::new(),
                 whole: false,
                 delivery: RecoveredDelivery::Uncertain,
             })
@@ -27824,7 +27838,10 @@ fn a_message_the_history_shows_delivered_is_not_restored() {
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.composer.text().trim(), "And summarize\ntyped after");
     assert!(runtime.attachments.is_empty());
-    assert_eq!(runtime.restored_waiting.map(|notice| notice.count), Some(1));
+    assert_eq!(
+        runtime.restored_waiting.as_ref().map(|notice| notice.count),
+        Some(1)
+    );
 }
 
 /// Each message the new provider lists stands for one saved message, so
@@ -28118,7 +28135,10 @@ fn an_open_conversation_reconnecting_gets_back_what_its_lost_provider_held() {
                 runtime.attachments,
                 [Attachment::file("/project/notes.txt")]
             );
-            assert_eq!(runtime.restored_waiting.map(|notice| notice.count), Some(2));
+            assert_eq!(
+                runtime.restored_waiting.as_ref().map(|notice| notice.count),
+                Some(2)
+            );
         } else {
             assert_eq!(runtime.composer.text().trim(), "typed after");
             assert_eq!(runtime.restored_waiting, None);
@@ -46543,7 +46563,10 @@ fn ended_acp_queue_returns_to_the_existing_draft_once() {
             runtime.attachments,
             [Attachment::file("/project/notes.txt")]
         );
-        assert_eq!(runtime.restored_waiting.map(|notice| notice.count), Some(2));
+        assert_eq!(
+            runtime.restored_waiting.as_ref().map(|notice| notice.count),
+            Some(2)
+        );
         assert!(runtime.commands.outgoing().next().is_none());
     }
 }
@@ -46559,7 +46582,10 @@ fn reopening_a_direct_provider_does_not_return_the_same_exit_queue_again() {
     handle.publish_snapshot_for_test(exit);
     drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
     let runtime = app.chat_runtime_mut(target).unwrap();
-    assert_eq!(runtime.restored_waiting.map(|notice| notice.count), Some(2));
+    assert_eq!(
+        runtime.restored_waiting.as_ref().map(|notice| notice.count),
+        Some(2)
+    );
     runtime.replace_draft(text_editor::Content::with_text("edited after exit"));
     runtime.replace_attachments(Vec::new());
     let saved = app.persistent_workspace();
@@ -46609,7 +46635,10 @@ fn a_retained_provider_exit_returns_the_queue_but_a_disconnected_attachment_does
         "Then run the tests
 And summarize"
     );
-    assert_eq!(runtime.restored_waiting.map(|notice| notice.count), Some(2));
+    assert_eq!(
+        runtime.restored_waiting.as_ref().map(|notice| notice.count),
+        Some(2)
+    );
 }
 
 /// A message the conversation shows as one that may not have gone still comes
@@ -46643,7 +46672,10 @@ fn an_ended_chat_returns_a_message_that_may_not_have_gone() {
         if doubted {
             assert_eq!(runtime.composer.text().trim(), "Check the figures");
             assert_eq!(
-                runtime.restored_waiting.map(|notice| notice.delivery),
+                runtime
+                    .restored_waiting
+                    .as_ref()
+                    .map(|notice| notice.delivery),
                 Some(RecoveredDelivery::Uncertain)
             );
             // Once is enough.
@@ -46737,7 +46769,10 @@ fn retained_exit_queue_replay_restores_only_unseen_messages_after_reopen() {
         )));
         if residency == Residency::Hot {
             let runtime = chat_runtime(&app, card);
-            assert_eq!(runtime.restored_waiting.map(|notice| notice.count), Some(1));
+            assert_eq!(
+                runtime.restored_waiting.as_ref().map(|notice| notice.count),
+                Some(1)
+            );
         }
         let saved = app.persistent_workspace();
         let text = &saved.chat_drafts[&card];
@@ -46887,6 +46922,7 @@ fn an_ended_sessions_queue_leaves_a_message_asked_back_to_return() {
         assert_eq!(
             runtime
                 .restored_waiting
+                .as_ref()
                 .map(|notice| (notice.count, notice.delivery)),
             Some((1, RecoveredDelivery::Uncertain))
         );
@@ -47071,7 +47107,7 @@ fn early_completed_queues_recover_in_delivery_order() {
                     .any(|incident| incident.summary == warning)
             );
             assert_eq!(
-                runtime.restored_waiting.unwrap().caption(),
+                runtime.restored_waiting.as_ref().unwrap().caption(),
                 "The agent didn’t receive 2 queued messages. They’re back in your draft."
             );
         }

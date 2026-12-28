@@ -4267,6 +4267,24 @@ impl Cagents {
                         .with_key(NoticeKey::ClipboardWrite),
                 );
             }
+            Action::CopyLeftOutMessages(target) => {
+                let Some(notice) = self
+                    .chat_runtime(target)
+                    .and_then(|runtime| runtime.restored_waiting.as_ref())
+                    .filter(|notice| !notice.others.is_empty())
+                else {
+                    return Task::none();
+                };
+                let text = notice.others.join("\n\n");
+                let said = if notice.others.len() == 1 {
+                    "Copied message"
+                } else {
+                    "Copied messages"
+                };
+                text_copy::invalidate();
+                self.status = Some(TransientNotice::success(Raised::Asked, said));
+                return iced::clipboard::write(text).map(cosmic::Action::App);
+            }
             Action::DismissRestoredWaiting(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.restored_waiting = None;

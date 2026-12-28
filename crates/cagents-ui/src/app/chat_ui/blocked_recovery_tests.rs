@@ -708,10 +708,12 @@ fn messages_on_their_way_back_open_in_the_conversation_that_replaces_theirs() {
 
     publish_peer_fresh(&mut app, card);
     let (kept, doubted) = match app.cards.get(&card) {
-        Some(CardRuntime::Chat(runtime)) => (runtime.composer.text(), runtime.restored_waiting),
+        Some(CardRuntime::Chat(runtime)) => {
+            (runtime.composer.text(), runtime.restored_waiting.clone())
+        }
         _ => (
             app.chat_ui.drafts[&card].clone(),
-            app.chat_ui.restored_draft_queues.get(&card).copied(),
+            app.chat_ui.restored_draft_queues.get(&card).cloned(),
         ),
     };
     assert_eq!(kept.trim_end(), "one\ntwo\nKeep this unsent note.");

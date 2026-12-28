@@ -2206,7 +2206,7 @@ pub(in crate::app) mod tests {
             Some(RestoredWaiting {
                 count: 1,
                 cut: 0,
-                others: 0,
+                others: Vec::new(),
                 whole: true,
                 delivery: RecoveredDelivery::Uncertain,
             }),

@@ -4440,17 +4440,18 @@ impl RecoveredDelivery {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RestoredWaiting {
     /// How many of the person's messages came back.
     count: usize,
     /// How many were saved only by their beginning, which is no message to
     /// send and may not even be the person's.
     cut: usize,
-    /// How many another agent or cagents sent. Their words never go in the
-    /// draft, from where they would be sent as the person's: the run or message
-    /// they came as says to its sender how it ended.
-    others: usize,
+    /// What is marked as sent by another agent or cagents. It never goes in the
+    /// draft, from where it would be sent as the person's: the run or message
+    /// it came as says to its sender how it ended. The notice offers a copy, as
+    /// a person can have pasted such a message.
+    others: Vec<String>,
     /// Whether every message came back whole; a provider lists only a
     /// preview of a long message or of input the composer cannot hold, and
     /// may list an attachment without a file it can name.
@@ -4468,7 +4469,7 @@ impl RestoredWaiting {
         let mut notice = Self {
             count: 0,
             cut: 0,
-            others: 0,
+            others: Vec::new(),
             whole: true,
             delivery,
         };
@@ -4478,7 +4479,7 @@ impl RestoredWaiting {
                 continue;
             }
             let Some(words) = message.persons_text() else {
-                notice.others += 1;
+                notice.others.push(message.text.clone());
                 continue;
             };
             notice.count += 1;
@@ -4502,20 +4503,24 @@ impl RestoredWaiting {
                 }
             }
         }
-        (notice.count + notice.cut + notice.others != 0).then_some((text, attachments, notice))
+        (notice.count + notice.cut + notice.others.len() != 0).then_some((
+            text,
+            attachments,
+            notice,
+        ))
     }
 
     fn including(self, previous: Option<Self>) -> Self {
         let Some(previous) = previous else {
             return self;
         };
-        let uncertain = [self, previous]
+        let uncertain = [&self, &previous]
             .iter()
             .any(|notice| notice.count != 0 && notice.delivery == RecoveredDelivery::Uncertain);
         Self {
             count: self.count + previous.count,
             cut: self.cut + previous.cut,
-            others: self.others + previous.others,
+            others: [previous.others, self.others].concat(),
             whole: self.whole && previous.whole,
             delivery: if uncertain {
                 RecoveredDelivery::Uncertain
@@ -4527,14 +4532,14 @@ impl RestoredWaiting {
 
     /// What is left to say once the draft it describes is cleared away.
     fn without_draft(self) -> Option<Self> {
-        (self.cut + self.others != 0).then_some(Self {
+        (self.cut + self.others.len() != 0).then_some(Self {
             count: 0,
             whole: true,
             ..self
         })
     }
 
-    fn caption(self) -> String {
+    fn caption(&self) -> String {
         let cut = match self.cut {
             0 => None,
             1 => Some(
@@ -4545,14 +4550,14 @@ impl RestoredWaiting {
                 "{count} long messages were still queued when this chat stopped. Only part of each was saved, so they aren’t in your draft."
             )),
         };
-        let others = match self.others {
+        let others = match self.others.len() {
             0 => None,
             1 => Some(
-                "A message that you didn’t write was still queued when this chat stopped. It isn’t in your draft."
+                "A message marked as sent by another agent or cagents was still queued when this chat stopped. It isn’t in your draft."
                     .to_owned(),
             ),
             count => Some(format!(
-                "{count} messages that you didn’t write were still queued when this chat stopped. They aren’t in your draft."
+                "{count} messages marked as sent by another agent or cagents were still queued when this chat stopped. They aren’t in your draft."
             )),
         };
         let left_out: Vec<_> = cut.into_iter().chain(others).collect();
