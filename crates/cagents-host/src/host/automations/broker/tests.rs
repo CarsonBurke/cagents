@@ -4897,7 +4897,8 @@ fn only_a_bot_with_an_external_trigger_takes_text_from_outside() {
         assert!(error.contains("no external trigger"), "{error}");
     }
     assert_eq!(runs_of(&handle, bot.id).len(), 0);
-    trigger(&bot, None, None).unwrap();
+    let run = trigger(&bot, None, None).unwrap();
+    assert_eq!(run.trigger_source.as_deref(), Some("cagents bot trigger"));
     end_runs(&handle, bot.id);
 
     bot.definition.when = schedule;

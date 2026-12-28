@@ -318,10 +318,10 @@ fn run_label(firing: &Firing, named: bool, calendar: &Calendar) -> String {
         Trigger::Scheduled { occurrence } => {
             format!("{} · Scheduled", ago(calendar, occurrence.due_ms))
         }
-        trigger => format!(
+        _ => format!(
             "{} · {}",
             ago(calendar, firing.created_ms),
-            event_label(trigger)
+            started_by(firing)
         ),
     };
     format!(
@@ -340,8 +340,20 @@ fn run_label(firing: &Firing, named: bool, calendar: &Calendar) -> String {
     )
 }
 
+/// What started `firing`, without when: for one that a command or another
+/// program triggered, which.
+pub(super) fn started_by(firing: &Firing) -> String {
+    use crate::automations::Trigger;
+    match (&firing.trigger, firing.trigger_source.as_deref()) {
+        (Trigger::Manual { .. }, Some(source)) if !source.trim().is_empty() => {
+            format!("Triggered ({})", crate::hidden_text::shown_line(source))
+        }
+        (trigger, _) => event_label(trigger),
+    }
+}
+
 /// What started a run, without when: the event, for one that an event did.
-pub(super) fn event_label(trigger: &crate::automations::Trigger) -> String {
+fn event_label(trigger: &crate::automations::Trigger) -> String {
     use crate::automations::Trigger;
     match trigger {
         Trigger::Scheduled { .. } => "Scheduled".into(),
@@ -564,6 +576,16 @@ mod tests {
             agreed_command: None,
             trigger_source: None,
         }
+    }
+
+    /// A run that a command or another program started was not started by hand.
+    #[test]
+    fn a_triggered_run_says_what_triggered_it() {
+        let mut run = firing(&owner(0), 0);
+        assert_eq!(started_by(&run), "Started by hand");
+        run.trigger_source = Some("cat news".into());
+        assert_eq!(started_by(&run), "Triggered (cat news)");
+        assert!(run_label(&run, false, &Calendar::now()).contains("Triggered (cat news)"));
     }
 
     fn history(owner: &Automation) -> HistoryPage {

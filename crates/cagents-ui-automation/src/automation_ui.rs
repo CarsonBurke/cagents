@@ -1791,9 +1791,9 @@ pub struct State {
     manual_requests: std::collections::BTreeMap<Uuid, (u64, Uuid)>,
     sequence: u64,
     pending: Option<(u64, Pending)>,
-    /// The read of an automation that asks, once it is back, whether to run it
-    /// now. A read that takes its place asks nothing.
-    asks_to_run: Option<u64>,
+    /// The read of an automation that asks something, once it is back. A read
+    /// that takes its place asks nothing.
+    asks: Option<(u64, Question)>,
     rows: Tracked<Vec<Summary>>,
     /// Pending automation proposals waiting for user approval, mirrored into
     /// the top of the Automations list and delegating review to the shared
@@ -2366,8 +2366,18 @@ impl State {
     /// read that [`Action::Select`] just began is back. What is asked about is
     /// then what the daemon has. Opens it alone where a draft holds that back.
     pub fn ask_to_run(&mut self, id: Uuid) {
-        self.asks_to_run = self.pending.and_then(|(sequence, pending)| match pending {
-            Pending::Show { id: read } if read == id => Some(sequence),
+        self.ask_once_read(id, Question::RunAutomationNow);
+    }
+
+    /// As [`Self::ask_to_run`], whether to turn automation `id` on, as Enable…
+    /// here does.
+    pub fn ask_to_enable(&mut self, id: Uuid) {
+        self.ask_once_read(id, Question::EnableAutomation);
+    }
+
+    fn ask_once_read(&mut self, id: Uuid, question: Question) {
+        self.asks = self.pending.and_then(|(sequence, pending)| match pending {
+            Pending::Show { id: read } if read == id => Some((sequence, question)),
             _ => None,
         });
     }
@@ -3712,7 +3722,11 @@ impl State {
             if expected != sequence {
                 return None;
             }
-            let asks_to_run = self.asks_to_run.take() == Some(sequence);
+            let asks = self
+                .asks
+                .take()
+                .filter(|(read, _)| *read == sequence)
+                .map(|(_, question)| question);
             self.pending = None;
             let result =
                 std::sync::Arc::try_unwrap(result).unwrap_or_else(|result| (*result).clone());
@@ -4012,18 +4026,25 @@ impl State {
                         self.changed = true;
                         return None;
                     }
-                    if asks_to_run
-                        && let Some(read) = &self.selected
-                        && read.blocked.is_none()
-                        && if read.definition.when.answers_prompts() {
-                            read.enabled
+                    let ask = asks.zip(self.selected.as_ref()).and_then(|(asks, read)| {
+                        let allowed = read.blocked.is_none()
+                            && if asks == Question::EnableAutomation {
+                                !read.enabled
+                            } else if read.definition.when.answers_prompts() {
+                                read.enabled
+                            } else {
+                                read.active_firing.is_none()
+                            };
+                        allowed.then_some(if asks == Question::EnableAutomation {
+                            Action::Enable
                         } else {
-                            read.active_firing.is_none()
-                        }
-                    {
+                            Action::RunNow
+                        })
+                    });
+                    if let Some(ask) = ask {
                         // Its history is read once the question is answered.
                         self.changed = true;
-                        return self.apply(Action::RunNow);
+                        return self.apply(ask);
                     }
                     // The loaded page stays until this read succeeds, so a
                     // failed reload leaves the poll refreshing it in place.
@@ -5132,7 +5153,7 @@ impl State {
                     if draft.base.is_some() {
                         "Edit automation"
                     } else {
-                        "New automation"
+                        "New bot"
                     },
                     None,
                     busy,
@@ -5166,12 +5187,12 @@ impl State {
             // A narrow pane keeps one row by using a compact + icon matching
             // the compact tabs and trimming outer horizontal padding.
             let button: Element<'_, Action> = if compact {
-                crate::ui_controls::icon_button(crate::ui_controls::Icon::Plus, "New automation")
+                crate::ui_controls::icon_button(crate::ui_controls::Icon::Plus, "New bot")
                     .compact()
                     .on_press_maybe(new)
                     .into()
             } else {
-                crate::ui_controls::button::primary("New automation")
+                crate::ui_controls::button::primary("New bot")
                     .on_press_maybe(new)
                     .into()
             };
