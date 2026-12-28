@@ -952,6 +952,46 @@ impl Registry {
         Ok(previous)
     }
 
+    /// The run of `id` claimed with the manual `request`, at whatever revision.
+    /// Unlike [`Self::previous_manual_automation_firing`], this only tells what
+    /// became of it, and so refuses no other revision.
+    pub(crate) fn requested_firing(
+        &self,
+        id: Uuid,
+        request: Uuid,
+    ) -> Result<RequestedFiring, String> {
+        let key = occurrence_key(0, &crate::automations::Trigger::Manual { request });
+        let firing: Option<String> = self
+            .db
+            .query_row(
+                "SELECT record FROM automation_firings WHERE automation=?1 AND occurrence_key=?2",
+                params![id.to_string(), key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some(firing) = firing else {
+            return Ok(if history::manual_key_retired(&self.db, id, &key)? {
+                RequestedFiring::Expired
+            } else {
+                RequestedFiring::None
+            });
+        };
+        let firing: Firing = decode(&firing)?;
+        let sent = firing.started_ms.is_some()
+            || match firing.run {
+                Some(run) => self.agent_run(run)?.started_ms.is_some(),
+                None => false,
+            };
+        let current = find_automation(&self.db, id)?
+            .is_some_and(|automation| automation.execution_revision == firing.revision);
+        Ok(RequestedFiring::Found {
+            firing: Box::new(firing),
+            sent,
+            current,
+        })
+    }
+
     pub(crate) fn automation_firing(&self, id: Uuid) -> Result<Firing, String> {
         read_firing(&self.db, id)
     }
@@ -5175,6 +5215,20 @@ fn read_firing(db: &Connection, id: Uuid) -> Result<Firing, String> {
         .map_err(|error| error.to_string())?;
     decode(&record)
 }
+/// What [`Registry::requested_firing`] found.
+pub(crate) enum RequestedFiring {
+    None,
+    /// It ended, and has left the history since.
+    Expired,
+    Found {
+        firing: Box<Firing>,
+        /// Whether its agent was sent anything.
+        sent: bool,
+        /// Whether its automation still is what the run was claimed for.
+        current: bool,
+    },
+}
+
 fn read_firing_key(
     db: &Connection,
     id: Uuid,

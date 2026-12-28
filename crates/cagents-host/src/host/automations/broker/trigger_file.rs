@@ -2,25 +2,32 @@
 //! due, and what it found that no run has taken up yet.
 //!
 //! A file of the daemon's own beside its database, whole at every write. One
-//! that can't be read only means that every command is checked at once.
+//! that can't be read is set aside, for a person to look at, and every command
+//! is checked at once.
 
 use std::{
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{CommandTrigger, CommandTriggers, Held, TriggerCommand, TriggerOutput};
+use super::{
+    CommandTrigger, CommandTriggerKey, CommandTriggers, Held, TriggerCommand, TriggerOutput,
+};
 
 pub(super) const NAME: &str = "automation-triggers.json";
 
+/// More than any set of bots holds: what one trigger does is a few hundred KiB
+/// at most.
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
 #[derive(Serialize, Deserialize)]
-struct Saved {
+struct Saved<Trigger> {
     saved_ms: u64,
-    triggers: Vec<SavedTrigger>,
+    triggers: Vec<Trigger>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,42 +87,81 @@ pub(super) fn encode(triggers: &CommandTriggers, now: Instant, now_ms: u64) -> i
     .map_err(Into::into)
 }
 
-pub(super) fn read(path: &Path, now: Instant, now_ms: u64) -> io::Result<CommandTriggers> {
-    let mut file = match crate::secure_file::open_existing_private_file(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
+/// What `path` has. A file with anything that can't be read is set aside whole
+/// first, since the next write leaves that out.
+pub(super) fn read_or_set_aside(path: &Path, now: Instant, now_ms: u64) -> CommandTriggers {
+    let (triggers, whole) = read(path, now, now_ms).unwrap_or_else(|error| {
+        tracing::warn!(%error, "cannot read when bots' trigger commands last ran");
+        (CommandTriggers::new(), false)
+    });
+    if !whole && let Err(error) = std::fs::rename(path, set_aside(path)) {
+        tracing::warn!(%error, "cannot set aside what bots' trigger commands found");
+    }
+    triggers
+}
+
+pub(super) fn set_aside(path: &Path) -> PathBuf {
+    path.with_extension("unreadable.json")
+}
+
+/// The triggers of `path` that can be read, and whether that is all of them.
+pub(super) fn read(path: &Path, now: Instant, now_ms: u64) -> io::Result<(CommandTriggers, bool)> {
+    let file = match crate::secure_file::open_existing_private_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((CommandTriggers::new(), true));
+        }
         file => file?,
     };
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let saved: Saved = serde_json::from_slice(&bytes)?;
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "too large"));
+    }
+    let saved: Saved<serde_json::Value> = serde_json::from_slice(&bytes)?;
     // A clock that was turned back only makes a command wait its time again.
     let passed = now_ms.saturating_sub(saved.saved_ms);
-    saved
-        .triggers
-        .into_iter()
-        .map(|saved| {
-            let wait = Duration::from_millis(saved.wait_ms.saturating_sub(passed));
-            let mut trigger = CommandTrigger::new(now.checked_add(wait).unwrap_or(now));
-            trigger.note = saved.note;
-            if let Some(held) = saved.held {
-                let digest = blake3::Hash::from_hex(held.digest)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                trigger.held = Some(Held {
-                    // The same request as before, so that a run which took it
-                    // up just before the daemon ended isn't started twice.
-                    request: held.request,
-                    ..Held::new(
-                        TriggerOutput {
-                            text: held.text,
-                            digest,
-                        },
-                        held.from,
-                        held.source,
-                        now,
-                    )
-                });
+    let mut whole = true;
+    let mut triggers = CommandTriggers::new();
+    for saved in saved.triggers {
+        match read_trigger(saved, now, passed) {
+            Ok((key, trigger)) => {
+                triggers.insert(key, trigger);
             }
-            Ok(((saved.bot, saved.execution_revision, saved.index), trigger))
-        })
-        .collect()
+            Err(error) => {
+                tracing::warn!(%error, "cannot read what a bot's trigger command found");
+                whole = false;
+            }
+        }
+    }
+    Ok((triggers, whole))
+}
+
+fn read_trigger(
+    saved: serde_json::Value,
+    now: Instant,
+    passed: u64,
+) -> io::Result<(CommandTriggerKey, CommandTrigger)> {
+    let saved: SavedTrigger = serde_json::from_value(saved)?;
+    let wait = Duration::from_millis(saved.wait_ms.saturating_sub(passed));
+    let mut trigger = CommandTrigger::new(now.checked_add(wait).unwrap_or(now));
+    trigger.note = saved.note;
+    if let Some(held) = saved.held {
+        let digest = blake3::Hash::from_hex(held.digest)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        trigger.held = Some(Held {
+            // The same request as before, so that a run which took it up just
+            // before the daemon ended isn't started twice.
+            request: held.request,
+            ..Held::new(
+                TriggerOutput {
+                    text: held.text,
+                    digest,
+                },
+                held.from,
+                held.source,
+                now,
+            )
+        });
+    }
+    Ok(((saved.bot, saved.execution_revision, saved.index), trigger))
 }

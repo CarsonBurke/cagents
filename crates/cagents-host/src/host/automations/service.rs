@@ -180,7 +180,7 @@ fn process_user(
                 .automations(after, limit)?;
             if let Ok(handle) = handle() {
                 for summary in &mut listed {
-                    summary.trigger_notes = handle.trigger_notes(summary.id);
+                    summary.trigger_notes = handle.trigger_notes(summary.id, summary.enabled);
                 }
             }
             return Ok(Response::Listed(listed));
@@ -191,7 +191,7 @@ fn process_user(
                 .unwrap_or_else(|p| p.into_inner())
                 .shown_automation(id)?;
             if let Ok(handle) = handle() {
-                automation.trigger_notes = handle.trigger_notes(id);
+                automation.trigger_notes = handle.trigger_notes(id, automation.enabled);
             }
             return Ok(Response::Automation(Box::new(automation)));
         }
@@ -284,6 +284,15 @@ fn process_user(
             handle()?.cancel(id, firing)?;
             Response::CancellationRequested
         }
+        Request::DiscardFound { id, found } => {
+            let handle = handle()?;
+            handle.discard_found(host, id, &found);
+            let automation = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .automation(id)?;
+            Response::Automation(Box::new(automation))
+        }
         request @ (Request::PromptAnswering
         | Request::SetSessionPrompts { .. }
         | Request::PromptDecisions { .. }) => {
@@ -298,6 +307,9 @@ fn process_user(
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .explain_pause(automation);
+        if let Ok(handle) = handle() {
+            automation.trigger_notes = handle.trigger_notes(automation.id, automation.enabled);
+        }
     }
     super::wake(host);
     Ok(response)

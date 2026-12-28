@@ -4923,7 +4923,7 @@ fn let_pass(handle: &Handle, time: Duration) {
 
 fn notes(handle: &Handle, bot: Uuid) -> Vec<String> {
     handle
-        .trigger_notes(bot)
+        .trigger_notes(bot, true)
         .into_iter()
         .map(|note| note.said)
         .collect()
@@ -5119,7 +5119,6 @@ fn what_a_trigger_brings_goes_into_the_prompt_as_data() {
     assert_eq!(format_external_trigger(None), (None, None));
 }
 
-/// Asks again for a run for what each trigger holds, as if its wait were over.
 /// The command of the first trigger of `bot`.
 fn command_of(bot: &crate::automations::Automation) -> TriggerCommand {
     let Some(crate::automations::When::ShellCommand { command, .. }) =
@@ -5133,6 +5132,7 @@ fn command_of(bot: &crate::automations::Automation) -> TriggerCommand {
     }
 }
 
+/// Asks again for a run for what each trigger holds, as if its wait were over.
 fn ask_again(handle: &Handle, host: &SharedHost, bot: Uuid) -> usize {
     for trigger in handle.0.command_triggers.lock().unwrap().values_mut() {
         if let Some(held) = &mut trigger.held {
@@ -5293,6 +5293,159 @@ fn what_a_trigger_command_took_is_held_until_a_run_starts() {
     assert!(handle.0.command_triggers.lock().unwrap().is_empty());
 }
 
+/// Whether a run has what a trigger found is told by that run, whatever became
+/// of its bot since: a daemon can end between claiming it and writing that down.
+#[test]
+fn a_run_claimed_before_its_bot_was_paused_settles_what_the_trigger_holds() {
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let (bot, folder) = command_bot(
+        directory.path(),
+        &handle,
+        automation.definition,
+        "echo checked >> checks; exit 1",
+    );
+    let database = {
+        let registry = handle.0.registry.lock().unwrap();
+        rusqlite::Connection::open(registry.path()).unwrap()
+    };
+    let revision = || {
+        let registry = handle.0.registry.lock().unwrap();
+        registry.automation(bot.id).unwrap().execution_revision
+    };
+    let switch = |enabled| {
+        let mut registry = handle.0.registry.lock().unwrap();
+        let revision = registry.automation(bot.id).unwrap().revision;
+        registry
+            .set_event_automation_enabled(bot.id, revision, enabled, true, 300)
+            .unwrap();
+    };
+    let request = || {
+        let timers = handle.0.command_triggers.lock().unwrap();
+        timers
+            .values()
+            .find_map(|trigger| Some(trigger.held.as_ref()?.request))
+    };
+    // Leaves output held whose run ended as `state`, with something sent at
+    // `started`, and returns the request it was claimed with.
+    let claimed = |text: &str, state: FiringState, started: Option<u64>, paused: bool| {
+        let output = TriggerOutput {
+            text: text.into(),
+            digest: blake3::hash(text.as_bytes()),
+        };
+        let key = (bot.id, revision(), 0);
+        handle.take_up_check(&host, key, Duration::ZERO, command_of(&bot), Ok(output));
+        let request = request().unwrap();
+        let (claim, launching) = handle
+            .claim_manual(
+                bot.id,
+                revision(),
+                request,
+                None,
+                true,
+                None,
+                None,
+                None,
+                &AccountRoute::Saved,
+                200,
+            )
+            .unwrap();
+        drop(launching);
+        end_runs(&handle, bot.id);
+        let changed = database
+            .execute(
+                "UPDATE automation_firings SET state=?2, record=json_set(record,
+                   '$.state', json(?2), '$.started_ms', ?3) WHERE id=?1",
+                rusqlite::params![
+                    claim.firing.id.to_string(),
+                    serde_json::to_string(&state).unwrap(),
+                    started
+                ],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        if paused {
+            switch(false);
+            switch(true);
+        }
+        let _ = handle.settle_held();
+        handle.carry_held();
+        request
+    };
+
+    // An agent had it, so no other run gets it, and the command is run again.
+    claimed("one", FiringState::Succeeded, Some(210), true);
+    assert_eq!(request(), None);
+    assert_eq!(check_command(&handle, &host, bot.id), 1);
+    let checks = std::fs::read_to_string(folder.join("checks")).unwrap();
+    assert_eq!(checks.lines().count(), 1);
+
+    // The pause cancelled a run that hadn't begun, so another is asked for.
+    let spent = claimed("two", FiringState::Cancelled, None, true);
+    assert!(request().is_some_and(|request| request != spent));
+    handle.0.command_triggers.lock().unwrap().clear();
+
+    // So is one after a run that gave up starting its agent.
+    let spent = claimed("three", FiringState::Failed, None, false);
+    assert!(request().is_some_and(|request| request != spent));
+    handle.0.command_triggers.lock().unwrap().clear();
+
+    // A person who cancelled it wanted no run.
+    claimed("four", FiringState::Cancelled, None, false);
+    assert_eq!(request(), None);
+}
+
+#[test]
+fn what_a_trigger_holds_follows_its_place_and_can_be_discarded() {
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let (bot, _) = command_bot(directory.path(), &handle, automation.definition, "exit 1");
+    let trigger = |command: &str| crate::automations::When::ShellCommand {
+        command: command.into(),
+        interval_seconds: 3600,
+        timeout_seconds: 5,
+    };
+    let edit = |extra: Vec<crate::automations::When>| {
+        let mut registry = handle.0.registry.lock().unwrap();
+        let now = registry.automation(bot.id).unwrap();
+        let mut definition = now.definition.clone();
+        definition.bot.extra_triggers = extra;
+        registry
+            .edit_automation(bot.id, now.revision, definition, 400, now.target_identity)
+            .unwrap()
+    };
+    let edited = edit(vec![trigger("exit 2"), trigger("exit 3")]);
+    let from = TriggerCommand {
+        command: "exit 3".into(),
+        ..command_of(&bot)
+    };
+    let output = TriggerOutput {
+        text: "work".into(),
+        digest: blake3::hash(b"work"),
+    };
+    let key = (bot.id, edited.execution_revision, 2);
+    handle.take_up_check(&host, key, Duration::from_secs(3600), from, Ok(output));
+
+    // The trigger before it is removed.
+    let edited = edit(vec![trigger("exit 3")]);
+    handle.carry_held();
+    let held = |handle: &Handle| -> Vec<_> {
+        let timers = handle.0.command_triggers.lock().unwrap();
+        timers
+            .iter()
+            .filter(|(_, trigger)| trigger.held.is_some())
+            .map(|(key, _)| *key)
+            .collect()
+    };
+    assert_eq!(held(&handle), [(bot.id, edited.execution_revision, 1)]);
+
+    let note = handle.trigger_notes(bot.id, false).pop().unwrap();
+    assert_eq!((note.index, note.said.as_str()), (1, WAITS_FOR_BOT));
+    handle.discard_found(&host, bot.id, "something else");
+    assert_eq!(held(&handle).len(), 1);
+    handle.discard_found(&host, bot.id, &note.holds.unwrap());
+    assert!(held(&handle).is_empty());
+    assert!(handle.trigger_notes(bot.id, false).is_empty());
+}
+
 #[test]
 fn a_daemon_that_restarts_goes_on_from_the_last_check_of_each_trigger() {
     let (directory, host, handle, automation) = manual_precheck_fixture();
@@ -5308,7 +5461,7 @@ fn a_daemon_that_restarts_goes_on_from_the_last_check_of_each_trigger() {
     let restart = |later: u64| {
         let now = service::now().unwrap() + later;
         *handle.0.command_triggers.lock().unwrap() =
-            trigger_file::read(&path, Instant::now(), now).unwrap();
+            trigger_file::read(&path, Instant::now(), now).unwrap().0;
         poll_triggers(&handle, &host, bot.id);
         handle.save_triggers();
         let checks = std::fs::read_to_string(folder.join("checks")).unwrap();
@@ -5337,7 +5490,9 @@ fn a_daemon_that_restarts_goes_on_from_the_last_check_of_each_trigger() {
     checking(true);
     handle.save_triggers();
     checking(false);
-    let read = trigger_file::read(&path, Instant::now(), service::now().unwrap()).unwrap();
+    let read = trigger_file::read(&path, Instant::now(), service::now().unwrap())
+        .unwrap()
+        .0;
     assert!(read[&key].due <= Instant::now());
 
     // A check that the daemon's end cut short is made again.
@@ -5355,15 +5510,37 @@ fn a_daemon_that_restarts_goes_on_from_the_last_check_of_each_trigger() {
         timers[&key].held.as_ref().map(|held| held.request)
     };
     let before = request(&handle).unwrap();
-    let read = trigger_file::read(&path, Instant::now(), 0).unwrap();
+    let read = trigger_file::read(&path, Instant::now(), 0).unwrap().0;
     assert_eq!(read[&key].held.as_ref().unwrap().request, before);
     assert_eq!(restart(0), 3);
     assert_eq!(runs_of(&handle, bot.id).len(), 1);
     assert_eq!(restart(0), 3);
     assert_eq!(runs_of(&handle, bot.id).len(), 1);
 
+    // One that can't be read costs no other bot what it holds.
+    let output = TriggerOutput {
+        text: "more".into(),
+        digest: blake3::hash(b"more"),
+    };
+    handle.take_up_check(&host, key, hour * 24, from(), Ok(output));
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut other = saved["triggers"][0].clone();
+    other["bot"] = serde_json::json!(Uuid::new_v4());
+    other["held"]["digest"] = "no digest".into();
+    saved["triggers"].as_array_mut().unwrap().insert(0, other);
+    let broken = serde_json::to_vec(&saved).unwrap();
+    std::fs::write(&path, &broken).unwrap();
+    let read = trigger_file::read_or_set_aside(&path, Instant::now(), 0);
+    assert!(read.len() == 1 && read[&key].held.is_some());
+    let aside = trigger_file::set_aside(&path);
+    assert_eq!(std::fs::read(&aside).unwrap(), broken);
+
+    std::fs::copy(&aside, &path).unwrap();
     std::fs::write(&path, "{").unwrap();
-    assert!(trigger_file::read(&path, Instant::now(), 0).is_err());
+    assert!(trigger_file::read_or_set_aside(&path, Instant::now(), 0).is_empty());
+    assert_eq!(std::fs::read(&aside).unwrap(), b"{");
+    assert!(!path.exists());
 }
 
 #[test]
