@@ -5,7 +5,7 @@ use super::super::budget::folded;
 use super::*;
 use cagents::{
     agent_execution::{Spec, Surface},
-    automations::{When, cadence},
+    automations::{PromptScope, When, cadence},
     chat::permission_mode,
     hidden_text::{NOTE, reveal, reveal_command, reveal_line},
 };
@@ -55,7 +55,11 @@ impl Facts {
     /// What starts `definition`, and how each run goes on.
     pub(super) fn starts(&mut self, definition: &Definition) {
         for when in definition.all_triggers() {
-            self.fact("Runs", &when_human(when));
+            let mut runs = when_human(when);
+            if when.scope() == Some(PromptScope::Everywhere) {
+                runs.push_str(", in every project");
+            }
+            self.fact("Runs", &runs);
         }
         self.fact("Each run", &definition.each_run());
     }
