@@ -396,6 +396,12 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
                     operation,
                 );
             }
+            // A pointer inside the actions is over the row, which shows them.
+            // Said among the children, so that it follows the title's handle
+            // also in a region that asks for a row's own calls first.
+            if self.reveal.is_some() {
+                crate::reorder::cover_handle(operation, nth(layout, ACTIONS));
+            }
         });
     }
 
