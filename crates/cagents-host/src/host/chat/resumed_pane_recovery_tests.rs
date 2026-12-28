@@ -575,6 +575,32 @@ fn restart_with_initializing_named_successor_settles_on_confirmation_or_exit() {
 }
 
 #[test]
+fn a_successor_whose_close_is_finishing_leaves_the_pane_to_the_person() {
+    let fixture = RecoveryFixture::new();
+    let (host, proof) = fixture.restart("closing-successor");
+    let (successor, handle) =
+        fixture.install_recovered(&host, &proof, vec!["-c".into(), "exec cat".into()], None);
+    let closing = capacity::Reservation::removing(
+        &host,
+        &mut host.lock().unwrap(),
+        &successor,
+        successor.clone(),
+    )
+    .unwrap();
+
+    // Its close can still fail, and it would go on in this pane.
+    let remove = || crate::host::workspace::edit(&host, 1, fixture.remove_edit(&host));
+    assert!(remove().is_err());
+
+    handle.close_for_resume().unwrap();
+    let record = remove_closed_chat(&mut host.lock().unwrap(), successor.id);
+    drop(record);
+    assert!(closing.holds(&host.lock().unwrap(), successor.id));
+    remove().unwrap();
+    assert!(fixture.model(&host).views[0].panes.is_empty());
+}
+
+#[test]
 fn restart_leaves_managed_agent_pane_to_follow_restart() {
     use crate::agent_execution::{
         Destination, HostedSession, Origin, Spec, Submit, Surface, Target,
