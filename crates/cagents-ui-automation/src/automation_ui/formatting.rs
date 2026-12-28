@@ -22,9 +22,7 @@ pub(super) fn standing(
             if let Some(next) = &automation.next {
                 facts.push(format!("Next: {}", next_moment(calendar, next, zone)).into());
             }
-            if definition.bot.project_agnostic {
-                facts.push("Project-agnostic".into());
-            } else {
+            if !definition.bot.project_agnostic {
                 facts.push(crate::ui_controls::display_path(directory));
             }
         }
@@ -46,9 +44,7 @@ pub(super) fn standing(
         }
         When::External { .. } | When::ShellCommand { .. } => {
             facts.push(definition.when.trigger_summary().into());
-            if definition.bot.project_agnostic {
-                facts.push("Project-agnostic".into());
-            } else if !directory.as_os_str().is_empty() {
+            if !definition.bot.project_agnostic && !directory.as_os_str().is_empty() {
                 facts.push(crate::ui_controls::display_path(directory));
             }
         }
@@ -235,7 +231,7 @@ fn command_in_full(command: &str) -> Cow<'_, str> {
 
 /// [`when_description`] for where a person agrees to it, with all of the
 /// command that a trigger runs.
-fn trigger_in_full(when: &When, calendar: &Calendar) -> String {
+pub(super) fn trigger_in_full(when: &When, calendar: &Calendar) -> String {
     match when {
         When::ShellCommand {
             command,
@@ -339,7 +335,7 @@ pub(super) fn permission_effect(provider: Provider, mode: Option<&str>, meanwhil
     if mode.is_some_and(|mode| permission_mode::never_asks(provider, mode)) {
         format!("{allows}. A run never stops for approval.")
     } else {
-        format!("{allows}. A run that has to ask stops until you answer it, {meanwhile}.")
+        format!("{allows}. A run that has to ask waits for your answer, {meanwhile}.")
     }
 }
 
@@ -382,7 +378,8 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
         Pending::List { .. } => "Loading automations…",
         Pending::Show { .. } => "Loading automation…",
         Pending::Reload => "Loading automation…",
-        Pending::Save | Pending::Resave => "Saving automation…",
+        Pending::Save | Pending::Resave | Pending::CheckSave => "Saving automation…",
+        Pending::EnableSaved { .. } => "Enabling automation…",
         Pending::Mutate
         | Pending::CheckFolder(_)
         | Pending::SaveFolder(_)
@@ -593,28 +590,12 @@ pub fn draft_dialog_discard_id() -> widget::Id {
 pub fn draft_editor_focus_id() -> widget::Id {
     widget::Id::new("automation-draft.instructions")
 }
-/// A field under its `label`, showing `example` while it is empty.
-pub(super) fn input<'a>(
-    label: &'static str,
-    example: impl Into<std::borrow::Cow<'a, str>>,
-    value: &'a str,
-    field: Field,
-) -> Element<'a, Action> {
-    let input = crate::ui_controls::field::text(example, value)
-        .name(label)
-        .on_input(move |value| Action::Field(field, value));
-    widget::column::with_children(vec![crate::design::caption(label).into(), input.into()])
-        .spacing(space::XS)
-        .into()
-}
 /// Which project a list row's automation belongs to. One an event in every
 /// project starts belongs to none: its agent runs in whichever is open.
 pub(super) fn scope_label(row: &Summary) -> std::borrow::Cow<'_, str> {
-    if row.project_agnostic {
-        return "Project-agnostic".into();
-    }
     match row.event.as_ref().and_then(When::scope) {
         Some(PromptScope::Everywhere) => "Every project".into(),
+        _ if row.project_agnostic => "No project".into(),
         _ => crate::ui_controls::display_path(&row.directory),
     }
 }

@@ -40,8 +40,6 @@ impl Draft {
             draft.unlisted_account = copied.agent.account;
         }
         draft.refresh_timezone_matches();
-        // Its name is there, to be told from the original's.
-        draft.advanced = true;
         draft.baseline = Some(draft.values());
         draft
     }

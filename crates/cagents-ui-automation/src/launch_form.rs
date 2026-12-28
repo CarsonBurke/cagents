@@ -7,6 +7,7 @@ use crate::{
     agent::Provider,
     chat::{Model, permission_mode},
     design::space,
+    ui_controls::select::Select,
 };
 use cosmic::{Element, iced::Length, widget};
 use std::collections::BTreeMap;
@@ -114,7 +115,10 @@ pub fn row<'a, Message: 'a>(
 const ROW_LABEL_MIN: f32 = 96.0;
 
 /// The width of a field typed into at the end of a [`row`].
-pub const ROW_FIELD_WIDTH: f32 = 240.0;
+const ROW_FIELD_WIDTH: f32 = crate::settings_widgets::TEXT_INPUT_WIDTH;
+
+/// What is chosen while the agent's own default is.
+pub const DEFAULT: &str = "Default";
 
 /// The model and reasoning effort chosen for one provider. The model is the
 /// provider's default while empty.
@@ -208,32 +212,22 @@ impl ModelSelection {
         }
     }
 
-    /// The listed models, as the composer offers them, or a typed
-    /// ID for one it does not list. Before a provider has listed any, the
-    /// model is typed.
-    pub fn model_picker<'a, Message: Clone + 'static>(
-        &'a self,
-        models: &'a [Model],
+    /// Chooses among the listed models, as the composer offers them, or a typed
+    /// ID for one it does not list. Nothing is offered before a provider has
+    /// listed any: the model is typed.
+    pub fn model_select<'a, Message: Clone + 'static>(
+        &self,
+        models: &[Model],
         choose: impl Fn(ModelChoice) -> Message + Send + Sync + 'static,
-        typed: impl Fn(String) -> Message + 'static,
-    ) -> Element<'a, Message> {
+    ) -> Option<Select<'a, String, Message>> {
         if models.is_empty() {
-            return row(
-                "Model",
-                widget::container(
-                    crate::ui_controls::field::text("The agent's default", &self.model)
-                        .name("Model")
-                        .on_input(typed),
-                )
-                .width(ROW_FIELD_WIDTH),
-            );
+            return None;
         }
-        let custom = self.is_custom(models);
-        let labels = std::iter::once("The agent's default".to_owned())
+        let labels = std::iter::once(DEFAULT.to_owned())
             .chain(models.iter().map(|model| model.label.clone()))
             .chain(std::iter::once("Another model…".to_owned()))
             .collect::<Vec<_>>();
-        let selected = if custom {
+        let selected = if self.is_custom(models) {
             labels.len() - 1
         } else {
             self.listed(models)
@@ -244,8 +238,7 @@ impl ModelSelection {
             .iter()
             .map(|model| model.id.clone())
             .collect::<Vec<_>>();
-        let mut column = widget::column::with_children(vec![row(
-            "Model",
+        Some(
             crate::ui_controls::field::select(labels, Some(selected), move |index| {
                 choose(match index {
                     0 => ModelChoice::Default,
@@ -256,24 +249,17 @@ impl ModelSelection {
                 })
             })
             .name("Model"),
-        )])
-        .spacing(space::XS);
-        if custom {
-            column = column.push(
-                crate::ui_controls::field::text("The model's ID", &self.model).on_input(typed),
-            );
-        }
-        column.into()
+        )
     }
 
-    /// The efforts the chosen model advertises. The provider default, or a
-    /// model that advertises none, runs at the provider's default effort, and
-    /// leaves nothing to choose.
-    pub fn effort_picker<'a, Message: Clone + 'static>(
-        &'a self,
-        models: &'a [Model],
+    /// Chooses among the efforts the chosen model advertises. The provider
+    /// default, or a model that advertises none, runs at the provider's
+    /// default effort, and leaves nothing to choose.
+    pub fn effort_select<'a, Message: Clone + 'static>(
+        &self,
+        models: &[Model],
         choose: impl Fn(Option<String>) -> Message + Send + Sync + 'static,
-    ) -> Option<Element<'a, Message>> {
+    ) -> Option<Select<'a, String, Message>> {
         let efforts = self.efforts(models);
         if efforts.is_empty() {
             return None;
@@ -283,11 +269,10 @@ impl ModelSelection {
             .as_ref()
             .and_then(|effort| efforts.iter().position(|entry| entry == effort))
             .map_or(0, |index| index + 1);
-        let labels = std::iter::once("The agent's default".to_owned())
+        let labels = std::iter::once(DEFAULT.to_owned())
             .chain(efforts.iter().cloned())
             .collect::<Vec<_>>();
-        Some(row(
-            "Reasoning effort",
+        Some(
             crate::ui_controls::field::select(labels, Some(selected), move |index| {
                 choose(
                     index
@@ -296,6 +281,44 @@ impl ModelSelection {
                 )
             })
             .name("Reasoning effort"),
-        ))
+        )
+    }
+
+    /// [`Self::model_select`] as a form's row, with the field a model is typed
+    /// into where it is typed.
+    pub fn model_picker<'a, Message: Clone + 'static>(
+        &'a self,
+        models: &'a [Model],
+        choose: impl Fn(ModelChoice) -> Message + Send + Sync + 'static,
+        typed: impl Fn(String) -> Message + 'static,
+    ) -> Element<'a, Message> {
+        let Some(select) = self.model_select(models, choose) else {
+            return row(
+                "Model",
+                widget::container(
+                    crate::ui_controls::field::text(DEFAULT, &self.model)
+                        .name("Model")
+                        .on_input(typed),
+                )
+                .width(ROW_FIELD_WIDTH),
+            );
+        };
+        let mut column =
+            widget::column::with_children(vec![row("Model", select)]).spacing(space::XS);
+        if self.is_custom(models) {
+            column = column.push(
+                crate::ui_controls::field::text("The model's ID", &self.model).on_input(typed),
+            );
+        }
+        column.into()
+    }
+
+    /// [`Self::effort_select`] as a form's row.
+    pub fn effort_picker<'a, Message: Clone + 'static>(
+        &'a self,
+        models: &'a [Model],
+        choose: impl Fn(Option<String>) -> Message + Send + Sync + 'static,
+    ) -> Option<Element<'a, Message>> {
+        Some(row("Reasoning effort", self.effort_select(models, choose)?))
     }
 }

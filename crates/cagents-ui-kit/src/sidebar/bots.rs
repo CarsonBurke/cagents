@@ -40,7 +40,7 @@ pub(super) fn bot_initials(name: &str) -> String {
 
 /// Circular identity chip for a bot: initials on a deterministic dark color,
 /// contrasting with projects' rounded-square chips.
-fn bot_chip<'a, Message: 'a>(name: &str, size: f32, muted: bool) -> Element<'a, Message> {
+pub fn bot_chip<'a, Message: 'a>(name: &str, size: f32, muted: bool) -> Element<'a, Message> {
     let (_, color) = project_identity(name);
     let initials = bot_initials(name);
     let opacity = if muted { 0.5 } else { 1.0 };
