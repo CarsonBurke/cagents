@@ -23,7 +23,7 @@ use cosmic::{
 use super::{
     Close, Icon, Shedding, at_level,
     button::secondary_fill,
-    culled_column, fade_text, field, footed, keep_in_place, listbox, option_row,
+    culled_column, fade_text, field, keep_in_place, listbox, option_row,
     option_row::Tick,
     popover::parted_popover,
     return_focus,
@@ -1043,7 +1043,7 @@ where
         let footer = widget::container(design::description(footer))
             .padding([space::S, design::list::icon_x()])
             .class(design::transparent());
-        parts = footed(
+        parts = interaction::footed(
             parts,
             widget::column::with_children([design::horizontal_rule(), footer.into()]),
         );

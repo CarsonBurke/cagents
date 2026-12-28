@@ -27,6 +27,8 @@ struct Window {
     /// Where the control's row begins, and how wide it is.
     row: Rectangle,
     footer: bool,
+    /// Whether the row is in a page that scrolls, with room to spare under it.
+    scrolls: bool,
     size: Size,
     changes: usize,
     cache: Option<Cache>,
@@ -63,6 +65,7 @@ impl Window {
             state: MultiSelectState::default(),
             row: Rectangle::new(Point::new(400.0, 100.0), Size::new(400.0, 28.0)),
             footer: false,
+            scrolls: false,
             size: WINDOW,
             changes: 0,
             cache: Some(Cache::new()),
@@ -96,8 +99,16 @@ impl Window {
                 .into(),
         ]))
         .padding(iced::Padding::ZERO.left(self.row.x).top(self.row.y))
-        .width(Length::Fill)
-        .height(Length::Fill);
+        .width(Length::Fill);
+        let page: Element<'_, _> = if self.scrolls {
+            let under = widget::Space::new().height(2.0 * self.size.height);
+            widget::scrollable(widget::column::with_children([page.into(), under.into()]))
+                .id(widget::Id::new("page"))
+                .height(Length::Fill)
+                .into()
+        } else {
+            page.height(Length::Fill).into()
+        };
         let mut ui = UserInterface::build(
             interaction::notes_input(page),
             self.size,
@@ -191,6 +202,16 @@ impl Window {
 
     fn focus(&mut self, name: &'static str) {
         self.run(operation::focus(widget::Id::new(name)));
+    }
+
+    /// Scrolls the page so that the row is `y` down the window.
+    fn scroll_row_to(&mut self, y: f32) {
+        let offset = operation::AbsoluteOffset {
+            x: 0.0,
+            y: self.row.y - y,
+        };
+        self.run(operation::scroll_to(widget::Id::new("page"), offset));
+        assert_eq!(self.get("devices.value").bounds().y, y);
     }
 
     /// Opens the list from the keyboard.
@@ -427,6 +448,7 @@ fn a_short_list_has_the_keyboard_and_a_longer_one_a_search() {
     let mut window = Window::new(devices(SEEN_WHOLE + 1), these([]));
     window.open();
     assert!(window.focused("devices.search"));
+    assert!(window.get("devices.list").node.is_multiselectable());
 }
 
 #[test]
@@ -678,6 +700,28 @@ fn it_opens_under_the_value_at_its_right_and_above_where_there_is_no_room() {
             window.write("device 11");
             let popup = window.popup();
             assert!(popup.y + popup.height <= value.y, "{popup:?} {value:?}");
+        }
+    }
+}
+
+/// The page can scroll under an open list, by the wheel or a scrollbar.
+#[test]
+fn the_list_stays_in_the_window_when_its_value_is_scrolled_out() {
+    for count in [3, 12] {
+        let mut window = Window::new(devices(count), these([1]));
+        window.footer = true;
+        window.scrolls = true;
+        window.row.y = 2.0 * WINDOW.height;
+        window.scroll_row_to(100.0);
+        window.open();
+        let whole = window.footnote().height;
+        for y in [WINDOW.height + 40.0, -200.0, WINDOW.height - 10.0, -10.0] {
+            window.scroll_row_to(y);
+            let (popup, footer) = (window.popup(), window.footnote());
+            assert!(popup.y >= 0.0, "{count} from {y}: {popup:?}");
+            assert_eq!(footer.height, whole, "{count} from {y}");
+            let end = footer.y + footer.height + space::S;
+            assert!(end <= WINDOW.height - 8.0, "{count} from {y}: {footer:?}");
         }
     }
 }
