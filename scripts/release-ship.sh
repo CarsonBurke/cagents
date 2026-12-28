@@ -211,7 +211,7 @@ print_missing() {
     case $TESTS in
         passed) ;;
         testing) printf 'its tests, which are running (%s)\n' "$TESTS_URL" ;;
-        compiling) printf 'its tests, which start once it compiles (%s)\n' "$TESTS_URL" ;;
+        compiling) printf 'its tests, which have not started while it compiles, and never do if a newer commit takes its turn (%s)\n' "$TESTS_URL" ;;
         waiting) printf 'its tests, which wait for those of another commit (%s)\n' "$TESTS_URL" ;;
         *) printf 'its tests, which GitHub has not started\n' ;;
     esac

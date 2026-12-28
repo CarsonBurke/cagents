@@ -3486,7 +3486,7 @@ mv "$next"/* "$FIXTURE" && rmdir "$next"
             self.assertFalse((self.root / "stuck").exists())
             self.assertIn(f"{sha} cannot be released, as it does not compile or has a lint error: "
                           "https://github.com/CarsonBurke/cagents/actions/runs/800/job/2.", refused.stderr)
-            self.assertIn("Waiting for its tests, which start once it compiles", refused.stdout)
+            self.assertIn("Waiting for its tests, which have not started while it compiles, and never do if a newer commit takes its turn (", refused.stdout)
             # Its files are of no use then.
             self.assertEqual([line.split()[2] for line in self.log("gh.log") if line.startswith("run cancel")], ["201", "301"])
             # Once the run ended, it is no different, though the lanes that compile are tested.
