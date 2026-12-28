@@ -19,7 +19,7 @@ PAGES = 'one: { file: "user-guide.md", sections: ["Work"] }, two: { file: "other
 class DocsLinks(unittest.TestCase):
     def problems(self, guide, other="# Other\n\n## There\n", pages=PAGES, tasks=""):
         files = {"docs/user-guide.md": guide, "docs/other.md": other, checker.PAGES: pages, checker.TASKS: tasks}
-        return checker.problems(files.get)
+        return checker.problems(files.get, files)
 
     def test_the_guides_have_no_broken_link(self):
         result = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT)], capture_output=True, text=True)
@@ -52,6 +52,16 @@ class DocsLinks(unittest.TestCase):
         # Another guide's page may leave sections out.
         some = PAGES.replace('"other.md"', '"other.md", sections: ["There"]')
         self.assertEqual(self.problems("# Guide\n\n## Work\n", other="# Other\n\n## There\n\n## Left out\n", pages=some), [])
+
+    def test_a_guide_is_on_a_page_or_left_out(self):
+        guide, left = "# Guide\n\n## Work\n", "{}, export const UNPUBLISHED_DOCS = [\n  {}\n];".format
+        self.assertEqual(self.problems(guide, pages=left(PAGES, '"notes.md",')), [])
+        self.assertEqual(self.problems(guide, pages=left(PAGES, '"notes.md", "other.md",')), [
+            f"docs/other.md: put it on a page or in UNPUBLISHED_DOCS in {checker.PAGES}, which has it in both"])
+        alone = PAGES.partition(", two:")[0]
+        self.assertEqual(self.problems(guide, pages=left(alone, '"notes.md",')), [
+            f"docs/other.md: put it on a page or in UNPUBLISHED_DOCS in {checker.PAGES}, which has it in neither"])
+        self.assertEqual(self.problems(guide, pages=left(alone, '"other.md"')), [])
 
     def test_the_tasks_must_lead_to_headings(self):
         tasks = '{ to: "other.md#there" }, { to: "other.md#gone" }'

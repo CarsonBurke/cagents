@@ -3579,10 +3579,11 @@ while GitHub works that out. The merge with the current `main` must pass
 `scripts/check-older-clients`, and `scripts/check-protocol-contract` when it
 changes what that covers: two PRs can take the same protocol number, and
 `main`'s own runs skip commits. It must also add no problem that
-`scripts/check-docs-links` finds: a link to a heading the guides don't have, or a
-section of the user guide that no page in `website/lib/docs.js` shows, stops the
-website deploying. Run that script after renaming a heading; it needs none of the
-website's packages.
+`scripts/check-docs-links` finds: a link to a heading the guides don't have, a
+section of the user guide that no page in `website/lib/docs.js` shows, or a guide
+that file has neither on a page nor in `UNPUBLISHED_DOCS`, stops the website
+deploying. Run that script after renaming a heading or adding a guide; it needs
+none of the website's packages.
 
 It must not define a Rust item twice either. Two PRs that each add the same
 method, function, type, field or enum variant merge without a conflict, are each
