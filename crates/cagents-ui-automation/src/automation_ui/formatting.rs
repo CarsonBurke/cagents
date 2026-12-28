@@ -127,25 +127,7 @@ pub(super) fn launch_description<'a>(
                     .collect::<String>(),
             ),
         ),
-        (
-            "Permissions",
-            format!(
-                "{}. {}",
-                permission_label(agent.provider, agent.permission_mode.as_deref()),
-                if definition.when.answers_prompts() {
-                    "It can read files but change nothing.".to_owned()
-                } else {
-                    permission_effect(
-                        agent.provider,
-                        agent.permission_mode.as_deref(),
-                        while_asking(
-                            definition.when.stewards(),
-                            matches!(definition.when, When::PullRequestMerged { .. }),
-                        ),
-                    )
-                }
-            ),
-        ),
+        ("Permissions", permissions_in_full(definition)),
     ]);
     if definition.session_mode == SessionMode::Reuse {
         facts.push((
@@ -159,16 +141,7 @@ pub(super) fn launch_description<'a>(
             },
         ));
     }
-    if let Some(precheck) = &definition.precheck {
-        facts.push((
-            "First runs",
-            format!(
-                "For up to {} seconds:\n{}",
-                precheck.timeout_seconds,
-                command_in_full(&precheck.command)
-            ),
-        ));
-    }
+    facts.extend(precheck_in_full(definition).map(|first| ("First runs", first)));
     if let Some(command) = &definition.command {
         facts.push((
             "Command",
@@ -185,22 +158,20 @@ pub(super) fn launch_description<'a>(
     }
     // An agent may have written them.
     let shown = crate::hidden_text::reveal(&definition.prompt);
-    let hides = |command: &str| crate::hidden_text::reveal_command(command).is_some();
-    if shown.is_some()
-        || definition
-            .precheck
-            .as_ref()
-            .is_some_and(|precheck| hides(&precheck.command))
-        || definition
-            .all_triggers()
-            .any(|when| matches!(when, When::ShellCommand { command, .. } if hides(command)))
-    {
+    if shown.is_some() || hides_in_command(definition) {
         facts.push(("Note", crate::hidden_text::NOTE.to_owned()));
     }
     facts.push((
         "Instructions",
         shown.unwrap_or_else(|| definition.prompt.clone()),
     ));
+    fact_rows(facts)
+}
+
+/// What there is to know of a bot, each under its name.
+pub(super) fn fact_rows<'a, Message: 'a>(
+    facts: Vec<(&'static str, String)>,
+) -> Element<'a, Message> {
     widget::column::with_children(facts.into_iter().map(|(name, value)| {
         widget::row::with_children(vec![
             widget::container(
@@ -222,6 +193,49 @@ pub(super) fn launch_description<'a>(
     .spacing(space::S)
     .width(Length::Fill)
     .into()
+}
+
+/// What the agent of `definition` may do, and what becomes of a run that asks.
+pub(super) fn permissions_in_full(definition: &Definition) -> String {
+    let agent = &definition.agent;
+    format!(
+        "{}. {}",
+        permission_label(agent.provider, agent.permission_mode.as_deref()),
+        if definition.when.answers_prompts() {
+            "It can read files but change nothing.".to_owned()
+        } else {
+            permission_effect(
+                agent.provider,
+                agent.permission_mode.as_deref(),
+                while_asking(
+                    definition.when.stewards(),
+                    matches!(definition.when, When::PullRequestMerged { .. }),
+                ),
+            )
+        }
+    )
+}
+
+/// The command it runs before each run, all of it.
+pub(super) fn precheck_in_full(definition: &Definition) -> Option<String> {
+    let precheck = definition.precheck.as_ref()?;
+    Some(format!(
+        "For up to {} seconds:\n{}",
+        precheck.timeout_seconds,
+        command_in_full(&precheck.command)
+    ))
+}
+
+/// Whether a command that `definition` runs holds what draws nothing.
+pub(super) fn hides_in_command(definition: &Definition) -> bool {
+    let hides = |command: &str| crate::hidden_text::reveal_command(command).is_some();
+    definition
+        .precheck
+        .as_ref()
+        .is_some_and(|precheck| hides(&precheck.command))
+        || definition
+            .all_triggers()
+            .any(|when| matches!(when, When::ShellCommand { command, .. } if hides(command)))
 }
 
 /// A command as a person agrees to it: every line, with nothing hidden.

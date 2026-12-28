@@ -34,6 +34,7 @@ mod bot_action;
 mod draft_view;
 mod duplicate;
 mod formatting;
+pub mod import_review;
 mod more_menu;
 mod page;
 mod rows;
