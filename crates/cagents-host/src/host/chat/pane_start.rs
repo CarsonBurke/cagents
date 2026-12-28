@@ -297,26 +297,30 @@ pub(in crate::host) fn guard_predecessor_removal(
             && (same_conversation(&source.launch, &session.launch)
                 || (unnamed_retained && session.launch.provider == source.launch.provider))
     };
-    // A Close keeps its chat reserved until the ended actor is retired. Once
-    // the chat itself is gone it takes nothing over from the pane any more.
+    // A chat that is closed, or whose start failed, stays reserved until its
+    // ended actor is retired. Once the chat itself is gone it takes nothing
+    // over from the pane any more.
     let closed = |session: &Session| {
-        !state.chats.contains_key(&session.id)
-            && state
-                .chat_close_reservations
-                .get(&session.id)
-                .is_some_and(|removal| removal.source == *session)
+        let removed = state
+            .chat_close_reservations
+            .get(&session.id)
+            .is_some_and(|removal| removal.source == *session);
+        let failed = state
+            .native_actor_startups
+            .get(&session.id)
+            .is_some_and(|startup| startup.failed_close.is_some());
+        !state.chats.contains_key(&session.id) && (removed || failed)
     };
     let starting = state
         .chat_spawning
         .owners()
-        .filter(|session| !closed(session))
         .chain(
             state
                 .native_actor_startups
                 .values()
                 .map(|startup| &startup.requested),
         )
-        .filter(|session| possible_successor(session))
+        .filter(|session| possible_successor(session) && !closed(session))
         .map(|session| session.id);
     let resident = state.chats.values().filter_map(|record| {
         let session = record.session();
