@@ -2200,6 +2200,8 @@ impl Kept {
             for command in commands {
                 handle.try_command(command).map_err(String::from)?;
             }
+            #[cfg(test)]
+            tests::while_settings_are_held();
             until(confirm, handle, |snapshot| {
                 self.commands(&Self::of(snapshot)).is_empty()
             })
@@ -5178,7 +5180,7 @@ impl Carried {
     /// Gives `chat`, which runs in `handle`, the settings, as far as its
     /// provider takes them within `patience`. Mail and messages wait there
     /// until then. A mode it doesn't take stays owed, and the window says
-    /// which setting to look at.
+    /// which setting to look at. One chosen there meanwhile stands.
     pub(in crate::host) fn give(
         &self,
         host: &SharedHost,
@@ -5202,11 +5204,13 @@ impl Carried {
                 continue;
             }
             let given = kept.give(handle, left(READY), left(CONFIRM), |shown| {
-                opened_in(host, chat, shown);
-                Ok(true)
+                // What was chosen there while it was given the model is newer
+                // than the mode, and counts from the next look on.
+                Ok(opened_in(host, chat, shown) || kept.permission_mode.is_none())
             });
             match given {
-                Ok(_) => {
+                Ok(false) => {}
+                Ok(true) => {
                     if let Some(mode) = &kept.permission_mode {
                         self.given(host, chat, mode);
                     }
@@ -6005,12 +6009,14 @@ pub(in crate::host) fn copy_is_to_have(
 
 /// The process a conversation arrived in as `chat` is ready with the settings
 /// `shown`, and about to be told those it had. A mode it changes to meanwhile, as
-/// in a terminal that shares it, is a choice.
-fn opened_in(host: &SharedHost, chat: TerminalId, shown: &Kept) {
-    if let (Some(place), Some(mode)) = (place(host, chat), &shown.permission_mode) {
-        let modes = host.services().owed_modes();
-        modes.opened_in(&place.name, place.instance, mode);
-    }
+/// in a terminal that shares it, is a choice. False where it did already.
+fn opened_in(host: &SharedHost, chat: TerminalId, shown: &Kept) -> bool {
+    let (Some(place), Some(mode)) = (place(host, chat), &shown.permission_mode) else {
+        return true;
+    };
+    let modes = host.services().owed_modes();
+    let opened = modes.opened_in(&place.name, place.instance, mode);
+    opened.is_none_or(|opened| place.same(&opened, mode))
 }
 
 /// Has `chat` go on at rest in the mode its process has, where that allows less
