@@ -264,6 +264,12 @@ fn bot_row(
                 "Pin to sidebar"
             },
         )
+        .name(format!(
+            "{} {} {} sidebar",
+            if bot.pinned { "Unpin" } else { "Pin" },
+            bot.name,
+            if bot.pinned { "from" } else { "to" },
+        ))
         .dense()
         .pressed(bot.pinned)
         .id(entity_id("bot.pin", bot.id))

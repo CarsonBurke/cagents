@@ -1664,7 +1664,7 @@ fn automation_list_reads_views_then_search_then_rows_at_every_width() {
 }
 
 /// #7962: in a pane beside a chat, the view tabs keep their room, and
-/// New automation moves beneath them rather than run past the pane's
+/// New bot moves beneath them rather than run past the pane's
 /// edge.
 #[test]
 fn every_header_control_stays_whole_inside_a_narrow_pane() {
@@ -1678,7 +1678,7 @@ fn every_header_control_stays_whole_inside_a_narrow_pane() {
         "Automations and their schedules",
         "Runs of every automation",
         "Saved commands",
-        "New automation",
+        "New bot",
     ] {
         assert!(
             names.iter().any(|name| name.starts_with(expected)),
@@ -2998,7 +2998,7 @@ fn a_narrow_header_draws_its_tabs_compact_ahead_of_its_commands() {
             tab.height < wide.height,
             "at {width} px the tabs use caption text: {tab:?} {wide:?}"
         );
-        // New automation, an icon, follows the tabs.
+        // New bot, an icon, follows the tabs.
         let commands = crate::design::PRIMARY_CONTROL_SIZE + space::S;
         assert!(
             tab.x + tab.width <= width - space::L - commands,
@@ -3009,7 +3009,7 @@ fn a_narrow_header_draws_its_tabs_compact_ahead_of_its_commands() {
 
 /// The pane reads what it shows by itself, so its header offers no
 /// refresh; a foreground read in flight shows as progress, not as a
-/// control, and New automation waits for it.
+/// control, and New bot waits for it.
 #[test]
 fn the_header_offers_no_refresh_and_shows_a_read_in_flight_as_progress() {
     let state = |pending| State {
@@ -3028,14 +3028,8 @@ fn the_header_offers_no_refresh_and_shows_a_read_in_flight_as_progress() {
             "{buttons:?}"
         );
     }
-    assert!(
-        idle.contains(&("New automation".to_owned(), true)),
-        "{idle:?}"
-    );
-    assert!(
-        busy.contains(&("New automation".to_owned(), false)),
-        "{busy:?}"
-    );
+    assert!(idle.contains(&("New bot".to_owned(), true)), "{idle:?}");
+    assert!(busy.contains(&("New bot".to_owned(), false)), "{busy:?}");
 }
 
 #[test]
@@ -9895,6 +9889,30 @@ fn the_form_says_a_trigger_during_a_run_is_skipped() {
     state.update(Action::Trigger(EXTERNAL_TRIGGER));
     let outline = Outline::of(&state, 900.0, 1600.0);
     assert!(outline.says("A trigger that arrives during a run is skipped"));
+}
+
+/// Resume in a bot's inspector asks what Enable… here asks, and nothing of a
+/// bot that was turned on meanwhile or can't be.
+#[test]
+fn enabling_from_elsewhere_asks_first_about_the_automation_as_read() {
+    let mut off = automation();
+    off.enabled = false;
+    let after_read = |read: &Automation| {
+        let mut state = State::default();
+        state.update(Action::Select(read.id));
+        state.ask_to_enable(read.id);
+        let sequence = state.sequence;
+        state.update(Action::Received {
+            sequence,
+            result: Arc::new(Ok(Response::Automation(Box::new(read.clone())))),
+        });
+        state.confirmation.as_ref().map(|asked| asked.question)
+    };
+    assert_eq!(after_read(&off), Some(Question::EnableAutomation));
+
+    let mut on = off.clone();
+    on.enabled = true;
+    assert_eq!(after_read(&on), None);
 }
 
 /// Run now from a bot's inspector asks what Run now… here asks, about what the

@@ -754,6 +754,9 @@ impl Handle {
         self.retire_expired_reuse(&host, Some(id));
         let routed = self.route(&host, id, None, None);
         let (trigger_input, trigger_source) = format_external_trigger(external.as_ref());
+        // One that names no source still wasn't started by hand.
+        let trigger_source =
+            trigger_source.or_else(|| external.is_some().then(|| "cagents bot trigger".into()));
         let (claim, launching) = self.claim_manual_with(
             id,
             revision,

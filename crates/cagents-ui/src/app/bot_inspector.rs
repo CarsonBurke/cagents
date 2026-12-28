@@ -513,9 +513,10 @@ impl Cagents {
                     })
                     .unwrap_or(false);
                 if !currently_enabled {
-                    // Enabling a bot requires explicit user confirmation (and
-                    // saved-command review when applicable) in the Bots pane.
-                    return self.open_automation(id);
+                    // What it runs with is reviewed where every bot is turned on.
+                    let open = self.open_automation(id);
+                    self.automation_ui.ask_to_enable(id);
+                    return open;
                 }
                 self.bot_inspector.mutating.insert(id);
                 self.bot_inspector.errors.remove(&id);
@@ -1170,6 +1171,12 @@ impl Cagents {
             }
             field.into()
         };
+        let captioned = |caption: &'static str, field: Element<'a, Message>| {
+            widget::column::with_children(vec![design::caption(caption).into(), field])
+                .spacing(space::XXS)
+                .width(Length::Fill)
+                .into()
+        };
         match draft.kind {
             TriggerKind::ShellCommand => {
                 form = form
@@ -1184,17 +1191,23 @@ impl Cagents {
                     ))
                     .push(
                         widget::row::with_children(vec![
-                            wire_field(
-                                crate::ui_controls::field::text("Interval (s)", &draft.interval)
-                                    .name("Check interval"),
-                                "bot.inspector.trigger.interval",
-                                Action::SetTriggerInterval,
+                            captioned(
+                                "Check every (seconds)",
+                                wire_field(
+                                    crate::ui_controls::field::text("60", &draft.interval)
+                                        .name("Check every (seconds)"),
+                                    "bot.inspector.trigger.interval",
+                                    Action::SetTriggerInterval,
+                                ),
                             ),
-                            wire_field(
-                                crate::ui_controls::field::text("Timeout (s)", &draft.timeout)
-                                    .name("Command timeout"),
-                                "bot.inspector.trigger.timeout",
-                                Action::SetTriggerTimeout,
+                            captioned(
+                                "Timeout (seconds)",
+                                wire_field(
+                                    crate::ui_controls::field::text("30", &draft.timeout)
+                                        .name("Timeout (seconds)"),
+                                    "bot.inspector.trigger.timeout",
+                                    Action::SetTriggerTimeout,
+                                ),
                             ),
                         ])
                         .spacing(space::XS)
@@ -1653,6 +1666,33 @@ mod tests {
             .expect("the review opens once the bot is read");
         let (_, question) = app.automation_ui.question().unwrap();
         assert_eq!(question, crate::question::Question::RunAutomationNow);
+    }
+
+    /// Resume opens the review that turning a bot on takes, rather than a page
+    /// on which nothing seems to have happened.
+    #[test]
+    fn resuming_a_bot_from_its_inspector_asks_first() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let mut bot = crate::automation_ui::test_support::automation();
+        bot.enabled = false;
+        app.bot_inspector.cache.insert(bot.id, bot.clone());
+        drop(app.handle_bot_inspector(Action::ToggleEnabled { id: bot.id }));
+        assert!(app.bot_inspector.mutating.is_empty(), "nothing is changed");
+        assert!(app.automation_ui.showing_for_test());
+
+        (1..100)
+            .find(|sequence| {
+                drop(app.update(Message::AutomationReceived {
+                    sequence: *sequence,
+                    result: Arc::new(Ok(Response::Automation(Box::new(bot.clone())))),
+                    receipt_source: None,
+                    open_from: None,
+                }));
+                app.automation_ui.question().is_some()
+            })
+            .expect("the review opens once the bot is read");
+        let (_, question) = app.automation_ui.question().unwrap();
+        assert_eq!(question, crate::question::Question::EnableAutomation);
     }
 
     /// What the daemon says of a bot arrives above its "Add trigger" form at

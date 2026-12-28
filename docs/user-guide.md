@@ -1694,7 +1694,7 @@ browser; once the first window is closed, **Retry** shows it.
 ## Scheduled automations
 
 Open **Automations** from the clock button at the top of the sidebar. Choose
-**New automation**, say what the agent should do, when, and in which project or
+**New bot**, say what the agent should do, when, and in which project or
 worktree, then choose **Save**. It stays paused until you enable it. It can
 start every hour, day, weekday or week, or on a cron expression. A time can be
 typed as `9`, `9:30`, `21:30` or `9:30 pm`. The timezone starts as the system's,

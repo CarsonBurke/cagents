@@ -25663,6 +25663,23 @@ fn bots_section_renders_pinned_bots_and_switches_into_bot_mode() {
         "{bot_mode_text:?}"
     );
 
+    let names = accessible_names(
+        &headless_renderer(),
+        view(
+            &model,
+            &state,
+            SidebarMode::Expanded,
+            DEFAULT_EXPANDED_WIDTH,
+            false,
+        ),
+    );
+    for name in [
+        "Unpin WhatsApp Bot from sidebar",
+        "Pin Nightly Triage to sidebar",
+    ] {
+        assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
+    }
+
     // Filtering in Bot Mode narrows by bot name and trigger summary.
     state.apply(&SidebarAction::BotSearchChanged("wacli".into()));
     let filtered_text = texts_of(&state);
