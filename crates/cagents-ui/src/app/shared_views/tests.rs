@@ -10032,6 +10032,10 @@ fn only_a_canonical_removal_reports_a_pane_closed_in_another_client() {
                     retired,
                     "{notice}"
                 );
+                assert!(
+                    notice.contains("Your unsent message is still here."),
+                    "{notice}"
+                );
             } else {
                 assert!(app.status.is_none(), "the notice is not repeated");
             }
@@ -10044,6 +10048,63 @@ fn only_a_canonical_removal_reports_a_pane_closed_in_another_client() {
 /// saved, so all that is said is where the unsent message went.
 #[test]
 fn deleting_a_channel_does_not_report_its_panes_closed_in_another_client() {
+    let (mut app, channel, card) = deleting_with_its_pane_dropped();
+    let deleted = test_server::channel_deleted(&app.workspace_model, channel);
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(deleted))));
+    assert!(app.channel_ui.was_deleted(channel));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+
+    let said = everything_said(&app);
+    assert!(
+        said.contains(&"Your unsent message is kept. Find it in Resume chat."),
+        "{said:?}"
+    );
+    assert!(
+        !said.iter().any(|text| text.contains("another window")),
+        "{said:?}"
+    );
+}
+
+/// When the deletion fails, the channel and the pane stay, and the pane is
+/// only in this window from then on. That was held back while it was being
+/// deleted, so it is said now.
+#[test]
+fn a_failed_deletion_tells_of_the_panes_it_left_in_this_window() {
+    let (mut app, channel, card) = deleting_with_its_pane_dropped();
+    let here = |app: &Cagents| {
+        (everything_said(app).iter())
+            .filter(|text| text.contains("is open only in this window"))
+            .count()
+    };
+    assert_eq!(here(&app), 0);
+    for refused in test_server::refused(ModelEdit::DeleteChannel { id: channel }, "refused") {
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(refused))));
+    }
+    assert!(!app.channel_ui.is_deleting(channel));
+    assert!(app.card_state(card).unwrap().existence.is_open());
+    let said = everything_said(&app);
+    assert!(
+        said.iter().any(|text| text.starts_with("Could not delete")),
+        "{said:?}"
+    );
+    assert_eq!(here(&app), 1, "{said:?}");
+    assert!(
+        said.iter()
+            .any(|text| text.ends_with("Your unsent message is still here.")),
+        "{said:?}"
+    );
+}
+
+fn everything_said(app: &Cagents) -> Vec<&str> {
+    (app.status.iter())
+        .chain(app.notices.recent().map(|entry| &entry.notice))
+        .map(|notice| notice.message.as_str())
+        .collect()
+}
+
+/// A window deleting a channel, after the registry dropped its chat, which
+/// holds an unsent message.
+fn deleting_with_its_pane_dropped() -> (Cagents, ChannelId, CardId) {
     let (mut app, channel, card, target, receiver) = unpublished_default_chat();
     compose_default_chat(&mut app, target);
     drop(app.reconcile_shared_views());
@@ -10078,23 +10139,7 @@ fn deleting_a_channel_does_not_report_its_panes_closed_in_another_client() {
     view.apply(&Change::Remove { id: card }).unwrap();
     view.revision += 1;
     drop(app.reconcile_shared_views());
-    let deleted = test_server::channel_deleted(&app.workspace_model, channel);
-    drop(app.update(Message::WorkspaceModelObserved(Box::new(deleted))));
-    assert!(app.channel_ui.was_deleted(channel));
-    assert!(!app.card_state(card).unwrap().existence.is_open());
-
-    let said: Vec<_> = (app.status.iter())
-        .chain(app.notices.recent().map(|entry| &entry.notice))
-        .map(|notice| notice.message.as_str())
-        .collect();
-    assert!(
-        said.contains(&"Your unsent message is kept. Find it in Resume chat."),
-        "{said:?}"
-    );
-    assert!(
-        !said.iter().any(|text| text.contains("another window")),
-        "{said:?}"
-    );
+    (app, channel, card)
 }
 
 #[test]

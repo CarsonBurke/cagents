@@ -3880,6 +3880,27 @@ pub(super) mod tests {
         assert_eq!(text(&app), ">Dont!");
     }
 
+    /// Reopen chat waits for a file that is being chosen or read, and says so
+    /// rather than doing nothing.
+    #[test]
+    fn reopening_says_that_it_waits_for_an_attachment() {
+        let mut app = test_app();
+        let card = working_chat_quietly_lost(&mut app, Instant::now());
+        make_attempt(&mut app, card);
+        end_the_silence(&mut app);
+        refuse(&mut app, card, chat::Recovery::DaemonLost);
+        crate::app::chat_ui::with_attachment_chooser_open_for_test(&mut app, card, |app| {
+            drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
+            assert!(!app.chat_start_pending(card));
+            assert_eq!(
+                crate::app::chat_ui::chat_composer_note_for_test(app, card),
+                Some("Finish or cancel the file chooser before reconnecting the chat.")
+            );
+        });
+        drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
+        assert!(app.chat_start_pending(card));
+    }
+
     /// A chat whose helper ended with its daemon is resumed by Reopen chat. To
     /// repeat its start is refused for such a chat, so it never opened, and the
     /// line that was there before stayed as if the agent still ran (#11793).

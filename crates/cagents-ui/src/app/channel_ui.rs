@@ -1137,6 +1137,9 @@ struct PendingDeletion {
     /// The [ways](LeavingBy::mark) of leaving the person chose although this
     /// may not happen then.
     given_up: u8,
+    /// Panes a view dropped meanwhile that hold something unsent. Nobody was
+    /// told, as the deletion closes them and says what it keeps.
+    kept_here: Vec<CardId>,
     /// The registry that deleted it, and at which sequence.
     accepted: Option<(uuid::Uuid, u64)>,
 }
@@ -2212,7 +2215,7 @@ impl Cagents {
                         self.channel_ui.deleting.get_mut(&id).unwrap().deadline = deadline;
                         tasks.push(self.poll_channel_deletion(id, deadline, now));
                     } else {
-                        self.channel_ui.deleting.remove(&id);
+                        self.give_up_channel_deletion(id);
                         self.channel_ui.failed.insert(id, changed.into());
                         self.status = Some(TransientNotice::warning(Raised::Asked, changed));
                         self.refresh_sidebar_channels();
@@ -3377,6 +3380,7 @@ impl Cagents {
                     requested_here: requested_here || self.project_cleanup_requested_here(project),
                     asked: false,
                     given_up: 0,
+                    kept_here: Vec::new(),
                     accepted: None,
                 },
             );
@@ -3553,7 +3557,7 @@ impl Cagents {
                 "A chat or terminal in this channel did not finish starting. Check its pane, then retry deletion.",
             )
         }) {
-            self.channel_ui.deleting.remove(&id);
+            self.give_up_channel_deletion(id);
             self.channel_ui.failed.insert(id, reason.into());
             self.status =
                 Some(TransientNotice::warning(Raised::Asked, reason).with_key(NoticeKey::ChannelDelete(id)));
@@ -3897,13 +3901,33 @@ impl Cagents {
         Task::none()
     }
 
+    /// Ends the deletion of channel `id`, which stays, and tells of the panes
+    /// that are now only in this window. Whether the person asked for it here.
+    fn give_up_channel_deletion(&mut self, id: ChannelId) -> bool {
+        let Some(deletion) = self.channel_ui.deleting.remove(&id) else {
+            return false;
+        };
+        for card in deletion.kept_here {
+            self.report_chat_kept_here(card);
+        }
+        deletion.requested_here
+    }
+
+    /// Notes that `card`, which a view dropped, stays while its channel `id`
+    /// is being deleted. Whether such a deletion is under way.
+    pub(super) fn keep_during_deletion(&mut self, id: ChannelId, card: CardId) -> bool {
+        let Some(deletion) = self.channel_ui.deleting.get_mut(&id) else {
+            return false;
+        };
+        if !deletion.kept_here.contains(&card) {
+            deletion.kept_here.push(card);
+        }
+        true
+    }
+
     /// Ends the deletion of channel `id`, which stays, and says why.
     fn fail_channel_deletion(&mut self, id: ChannelId, error: String) {
-        let requested_here = self
-            .channel_ui
-            .deleting
-            .remove(&id)
-            .is_some_and(|deletion| deletion.requested_here);
+        let requested_here = self.give_up_channel_deletion(id);
         let title = self
             .durable
             .channels

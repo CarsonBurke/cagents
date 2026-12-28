@@ -609,13 +609,14 @@ impl Cagents {
                     && (newly_local || self.shared_views.retained_editor_changes.contains_key(&id))
                 {
                     self.report_retained_editor_removal(id, view.retired.contains(&id));
-                } else if newly_local && !self.closes_with_its_channel(&view.scope) {
+                } else if newly_local && !self.closes_with_its_channel(&view.scope, id) {
+                    let kept = self.kept_chat_work(id);
                     self.status = Some(TransientNotice::warning(
                         Raised::Background,
                         if view.retired.contains(&id) {
-                            "A pane was closed in another window. Your unsaved edits are still here; save or discard them before closing it.".to_owned()
+                            format!("This chat was closed in another window. {kept}")
                         } else {
-                            self.kept_here_notice(id, "Its unsaved edits stay here.")
+                            self.kept_here_notice(id, kept)
                         },
                     ));
                 }
@@ -1581,11 +1582,35 @@ impl Cagents {
     }
 
     /// Whether this window is deleting the channel `scope` names, or has. That
-    /// closes the channel's panes and says what is kept from them, so none
-    /// was closed in another window and none stays to be saved.
-    fn closes_with_its_channel(&self, scope: &Scope) -> bool {
+    /// closes `card` with it and says what is kept, so it wasn't closed in
+    /// another window and doesn't stay to be saved. A deletion that fails
+    /// tells of it after all.
+    fn closes_with_its_channel(&mut self, scope: &Scope, card: CardId) -> bool {
         matches!(scope, Scope::Channel(id)
-            if self.channel_ui.is_deleting(*id) || self.channel_ui.was_deleted(*id))
+            if self.keep_during_deletion(*id, card) || self.channel_ui.was_deleted(*id))
+    }
+
+    /// Tells that chat `card` is only in this window now, if it still is.
+    pub(in crate::app) fn report_chat_kept_here(&mut self, card: CardId) {
+        if !self.shared_views.retained.contains(&card)
+            || !self
+                .card_state(card)
+                .is_some_and(|card| card.existence.is_open())
+        {
+            return;
+        }
+        let notice = self.kept_here_notice(card, self.kept_chat_work(card));
+        self.report_notice(TransientNotice::warning(Raised::Background, notice));
+    }
+
+    /// What of chat `card` stays in this window when its pane is gone from
+    /// the others.
+    fn kept_chat_work(&self, card: CardId) -> &'static str {
+        if self.chat_has_unsent_message(card) {
+            "Your unsent message is still here."
+        } else {
+            "What was unfinished in it is still here."
+        }
     }
 
     /// What a window says when it keeps a pane its shared view dropped, naming

@@ -2445,7 +2445,7 @@ pub(in crate::app) mod tests {
             let draft = if with_own { "Then the tests" } else { "" };
             assert_eq!(runtime.composer.text().trim_end(), draft);
             let notice = runtime.restored_waiting.as_ref();
-            let mut said = "A message marked as sent by another agent or cagents was still queued when this chat stopped. It isn’t in your draft.".to_owned();
+            let mut said = "A message from “Land the open changes” was still queued when this chat stopped. Copy it if you still want the agent to have it.".to_owned();
             // Read only from what is kept, the person's own is told of too.
             if with_own && !told {
                 said.insert_str(0, "Back in your draft: a message that was still queued when this chat stopped. It has not been resent; the agent may already have received it. ");

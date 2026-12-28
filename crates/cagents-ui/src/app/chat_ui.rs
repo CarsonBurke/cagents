@@ -4555,16 +4555,23 @@ impl RestoredWaiting {
                 "{count} long messages were still queued when this chat stopped. Only part of each was saved, so they aren’t in your draft."
             )),
         };
-        let others = match self.others.len() {
-            0 => None,
-            1 => Some(
-                "A message marked as sent by another agent or cagents was still queued when this chat stopped. It isn’t in your draft."
-                    .to_owned(),
-            ),
-            count => Some(format!(
-                "{count} messages marked as sent by another agent or cagents were still queued when this chat stopped. They aren’t in your draft."
-            )),
-        };
+        let others = (!self.others.is_empty()).then(|| {
+            let mut senders = self.others.iter().map(chat::QueuedMessage::named_sender);
+            let sender = senders
+                .next()
+                .flatten()
+                .filter(|first| senders.all(|other| other.as_ref() == Some(first)));
+            match (self.others.len(), sender) {
+                (1, sender) => format!(
+                    "A message from {} was still queued when this chat stopped. Copy it if you still want the agent to have it.",
+                    sender.as_deref().unwrap_or("another agent or cagents")
+                ),
+                (count, sender) => format!(
+                    "{count} messages from {} were still queued when this chat stopped. Copy them if you still want the agent to have them.",
+                    sender.as_deref().unwrap_or("other agents or cagents")
+                ),
+            }
+        });
         let left_out: Vec<_> = cut.into_iter().chain(others).collect();
         if self.count == 0 {
             return left_out.join(" ");
