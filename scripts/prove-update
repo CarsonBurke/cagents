@@ -997,12 +997,19 @@ class CpuTime:
     def __init__(self, root):
         self.root = os.fsencode(Path(root).name)
         self.ours = set()
-        self.before = self.read()
+        self.before, self.began = self.read(), time.monotonic()
 
     @staticmethod
     def file(name):
         try:
             return Path("/proc", name).read_bytes()
+        except OSError:
+            return b""
+
+    @staticmethod
+    def link(name):
+        try:
+            return os.fsencode(os.readlink(f"/proc/{name}"))
         except OSError:
             return b""
 
@@ -1018,8 +1025,9 @@ class CpuTime:
                 # Not what its children used: whoever reaps the old service would have used all that it ever did.
                 parents[pid], used[pid, fields[19]] = int(fields[1]), int(fields[11]) + int(fields[12])
                 # One that is ending no longer says whose it is.
-                if ((pid, fields[19]) in self.ours or self.root in self.file(f"{pid}/environ")
-                        or self.root in self.file(f"{pid}/cmdline")):
+                if ((pid, fields[19]) in self.ours
+                        or any(self.root in self.file(f"{pid}/{name}") for name in ("environ", "cmdline"))
+                        or any(self.root in self.link(f"{pid}/{name}") for name in ("exe", "cwd"))):
                     ours.add(pid)
         while more := {pid for pid, parent in parents.items() if parent in ours} - ours:
             ours |= more
@@ -1029,14 +1037,15 @@ class CpuTime:
             process: spent for process, spent in used.items() if process not in self.ours}
 
     def since(self):
-        """What everybody and what others used since this was made."""
-        now = self.read()
+        """What everybody and what others used since this was made, and how long that is."""
+        took, now = time.monotonic() - self.began, self.read()
         if not now or not self.before:
             return {}
         everybody = now[0] - self.before[0]
         others = sum(spent - self.before[1].get(process, 0) for process, spent in now[1].items())
         ticks = os.sysconf("SC_CLK_TCK")
-        return {"cpu_s": round(everybody / ticks, 2), "others_cpu_s": round(min(others, everybody) / ticks, 2)}
+        return {"measured_ms": round(took * 1000.0), "cpu_s": round(everybody / ticks, 2),
+                "others_cpu_s": round(min(others, everybody) / ticks, 2)}
 
 
 def stalled_by_others(leg):
@@ -1046,8 +1055,11 @@ def stalled_by_others(leg):
 
 
 def only_too_busy(leg, waited_ms, limit_ms):
-    """Whether what took too long would have met its limit but for the time others' work can have cost it."""
-    return waited_ms is not None and waited_ms * (1.0 - stalled_by_others(leg)) <= limit_ms
+    """Whether what took too long would have met its limit but for the time others' work can have cost it, of which
+    nothing is known from after the switch."""
+    if waited_ms is None:
+        return False
+    return waited_ms - min(waited_ms, leg.get("measured_ms", 0.0)) * stalled_by_others(leg) <= limit_ms
 
 
 def wait_for_quiet(patience):
