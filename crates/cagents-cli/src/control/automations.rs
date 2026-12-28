@@ -3390,7 +3390,10 @@ mod tests {
         let ext = When::External {
             label: Some("wacli-ai".into()),
         };
-        assert_eq!(when_human(&ext), "wacli-ai");
+        assert_eq!(
+            when_human(&ext),
+            "`cagents bot trigger`, labeled “wacli-ai”"
+        );
         let cmd = When::ShellCommand {
             command: "wacli-ai poll".into(),
             interval_seconds: 30,
