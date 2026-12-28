@@ -2815,8 +2815,8 @@ such as `"scripts/cef-dist"`, with what they import. Each lane runs without the
 scripts it isn't known to use, so a test that needs one of those fails. Write the
 path as one literal, or name it in that file's `OTHERS`.
 
-To run lanes on a branch before it lands, which nothing requires, ask with a pull
-request's number or a branch:
+To run lanes on a branch before it lands, ask with a pull request's number or a
+branch. It uses none of `fw16`, and [a large change is worth it](#landing-a-pull-request):
 
 ```sh
 scripts/rust-ci request NUMBER
@@ -2830,7 +2830,7 @@ be a fork's. A lane that already ran at that head, or is running or queued, isn'
 started again: the command names the run and how it ended, with the
 `gh run rerun` command for a failed one. The branch's requests for older heads
 are cancelled if none of their lanes had started and the new request names them
-all. Read the result from the run; `scripts/land-pr` doesn't look at it.
+all. `scripts/land-pr` names what failed.
 
 The jobs branches ask for take turns on 12 of the account's 20 runners. GitHub
 gives a free one to any job that waits, not to the one that has waited longest, so
@@ -3502,6 +3502,10 @@ works on a draft. Fix what the branch causes before the review: fixed afterwards
 it changes the head, which then has to be reviewed again. A hold or a failing
 `main` only delays the landing.
 
+For a change of 200 lines or more to what a lane builds, it also gives the
+`scripts/rust-ci request` command for the lanes no run has tested. Start them then:
+they take GitHub up to 20 minutes, beside the review. Nothing waits for them.
+
 ```sh
 scripts/land-pr 1234 -R CarsonBurke/cagents --expect-head FULL_SHA
 ```
@@ -3637,6 +3641,19 @@ the fix. `--allow-red-main` lands a change that cannot make those failures
 worse. A sentinel that cannot be read, a report last read more than a day ago,
 or no merge base with `main` does not block the landing; the script says so. A
 snapshot kept from an earlier read still applies while a refresh fails.
+
+It then looks at the runs `scripts/rust-ci request` started for the branch, and
+names the tests or errors that failed in each lane the PR touches. The newest verdict
+counts, for later heads too, until the PR's change to that lane, or the lines around
+it, differ: merging `main` in or editing a guide keeps the result. A job whose machine
+GitHub lost or shut down says nothing, and a rerun changes nothing until it ends.
+
+This never stops a landing. Of 76 landed PRs with such a verdict, 33 had failed. For
+14 of those, `main` failed the same that day; of the other 19, `main` went on to fail
+the same after 5 at most. Nor is a run required. In 25 hours of December 2026, 172
+landings touched a lane. Had each waited for its lanes, that would have added 16
+hours, against 78 minutes a day in which `main` was red for a change of the kind a
+run finds.
 
 Only the sentinel closes its issues (this one, **Main Rust build sentinel:
 compilation failure**, **Main Rust build sentinel: watcher error** and the

@@ -117,7 +117,7 @@ CARGO_GATE = ("scripts/cargo-gate", "scripts/cargo-gate-command.py", "scripts/ca
 SENTINEL = ("mise.toml", "scripts/main-build-sentinel", "scripts/cargo_warnings.py", "scripts/git_fetch.py",
             "scripts/github_runs.py", "scripts/lane_manifest.py", "scripts/script_loader.py")
 LANDING = ("scripts/land-pr", "scripts/landing_checks.py", "scripts/rust_items.py", "scripts/script_reads.py",
-           "scripts/check-older-clients",
+           "scripts/rust-ci", "scripts/warm_target.py", "scripts/check-older-clients",
            "scripts/check-docs-links", "scripts/check-protocol-contract", "scripts/gh-pr-status", "scripts/cargo_artifacts.py",
            "crates/cagents-repository/src/github/merging/ai_credit.txt", *SENTINEL)
 # The tool rows' Codex peer, which other fixtures build on:
@@ -480,7 +480,7 @@ JOBS = (
               sources=("scripts/gh-observe", "scripts/script_loader.py")),
         Suite("GitHub request coordination", "tests/gh-coordinate.py", sources=("scripts/gh-coordinate.py",)),
         Suite("pull request landing", "tests/land_pr.py",
-              sources=(*LANDING, "scripts/rust-ci", ".github/workflows/rust.yml", "scripts/script-contracts",
+              sources=(*LANDING, ".github/workflows/rust.yml", "scripts/script-contracts",
                        "scripts/script-contracts-durations.json", "scripts/protocol_contract_source.py",
                        "scripts/native-evidence-remote", "scripts/git-ancestry.sh", "scripts/cargo-gate-command.py",
                        "scripts/offload_client.py", "scripts/native_slots.py"),
@@ -491,12 +491,12 @@ JOBS = (
               scans=("scripts/**",)),
         Suite("Rust items a file defines", "tests/rust_items.py", sources=("scripts/rust_items.py",)),
         Suite("Rust lanes in CI", "tests/rust_ci.py",
-              sources=(*LANDING, "scripts/rust-ci", "scripts/warm_target.py", ".github/workflows/rust.yml",
+              sources=(*LANDING, ".github/workflows/rust.yml",
                        ".github/workflows/rust-compile.yml", "scripts/cargo-lane", "scripts/cargo-incremental-retry.py",
                        "scripts/package-linux.sh")),
         Suite("fetches beside others", "tests/git_fetch.py", sources=(*LANDING, "scripts/merge-train")),
         Suite("merge train", "tests/merge_train.py",
-              sources=(*LANDING, "scripts/merge-train", "scripts/rust-ci", ".github/workflows/rust.yml",
+              sources=(*LANDING, "scripts/merge-train", ".github/workflows/rust.yml",
                        "scripts/cargo-offload", "scripts/cargo_build_layout.py", "scripts/cargo_lease_timing.py",
                        "scripts/git_ancestry.py", "scripts/native_slots.py", "scripts/offload_client.py")),
         Suite("main test sentinel reads", "tests/gh_test_sentinel.py",
