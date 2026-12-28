@@ -326,6 +326,7 @@ jobs:
           done
           # Nothing is gained by reading ahead there, or by dropping files first.
           sudo sysctl vm.page-cluster=0 vm.swappiness=100 || :
+          if ! grep -H . /sys/module/zswap/parameters/enabled; then :; fi
           if ! sudo swapon --show; then :; fi
           if ! free -h; then :; fi
 
