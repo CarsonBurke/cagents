@@ -636,9 +636,6 @@ pub(super) struct ProjectionInputs {
     activity: Option<crate::agent::Activity>,
     /// What the pane's agent is doing, which also follows its connection.
     standing: Option<(Provider, crate::agent::standing::Standing)>,
-    /// Whether its turn was asked to stop, which the standing leaves out of an
-    /// agent that isn't reported at work.
-    stopping: bool,
     attention: sidebar::AttentionSummary,
     decisions: sidebar::DecisionSummary,
     /// The revision of what panes' agents will run by themselves and left
@@ -682,8 +679,6 @@ impl ProjectionInputs {
             }),
             activity: card.and_then(|card| app.sidebar_state.card_activity(card)),
             standing: scope.card(app).and_then(|state| app.card_agent(state)),
-            stopping: card
-                .is_some_and(|card| app.cards.get(&card).is_some_and(super::standing::stopping)),
             attention: card.map_or_else(Default::default, |card| {
                 app.sidebar_state.card_attention(card)
             }),
@@ -1167,6 +1162,9 @@ impl PendingCompletedChatQueues {
 
 pub(super) struct State {
     channel_names: HashMap<Target, ChannelNameObservation>,
+    /// What the full projection last read of each chat for the rows that
+    /// speak for it.
+    pub(super) projected_readings: HashMap<CardId, super::standing::ChatReading>,
     /// Opening-name reads belonging to each pane's conversation.
     opening_names: HashMap<(CardId, String), opening_name::ReadState>,
     /// The Muse conversations whose saved titles were checked.
@@ -1401,6 +1399,7 @@ impl Default for State {
         Self {
             image_dialog: None,
             channel_names: HashMap::new(),
+            projected_readings: HashMap::new(),
             opening_names: HashMap::new(),
             checked_titles: HashSet::new(),
             sender,
@@ -1644,6 +1643,8 @@ impl State {
             filed_turn: _,
             // Each goes with its answer.
             session_links_sought: _,
+            // Each full projection notes them anew, without the card.
+            projected_readings: _,
         } = self;
 
         channel_names.retain(|target, _| target.card != card);

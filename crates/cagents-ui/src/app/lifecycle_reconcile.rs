@@ -243,7 +243,7 @@ impl Cagents {
         tasks.push(self.flush_settings_on_blur());
         let mut schedule_delayed_sweep = false;
         let mut reconcile_now = focus_changed;
-        let mut starts_changed = false;
+        let mut rows_outdated = false;
         for transition in update.transitions {
             tracing::debug!(target: "cagents::pane_open", stage = "visibility", card = ?transition.id, to = ?transition.to);
             self.set_exposure(transition.id, transition.to.into());
@@ -267,7 +267,7 @@ impl Cagents {
                 .is_some_and(|card| matches!(&card.kind, CardKind::Browser(_)));
             if let Some(runtime) = self.cards.get_mut(&transition.id) {
                 let visible = transition.to == VisibilityClass::Visible;
-                starts_changed |= runtime.show_changes_start(visible);
+                let _ = runtime.set_visible(visible);
                 // A chat's Files changed panel resumes what it couldn't read
                 // out of view, and a permissions picker left open shows the
                 // settings as they are now.
@@ -276,6 +276,7 @@ impl Cagents {
                     tasks.push(self.follow_chat_changes(target, chat_ui::FollowChanges::Shown));
                     tasks.push(self.reread_permission_settings(target));
                 }
+                rows_outdated |= self.chat_row_outdated(transition.id);
             }
             match transition.to {
                 VisibilityClass::Offscreen => {
@@ -292,9 +293,10 @@ impl Cagents {
                 VisibilityClass::Visible | VisibilityClass::Overscan => reconcile_now = true,
             }
         }
-        // A chat's row says that it is starting only while it is on screen,
-        // and moving the camera alone doesn't refresh the rows.
-        if starts_changed {
+        // Some of what a chat's row says, such as that it is starting or
+        // stopping, is known only while it is on screen, and moving the
+        // camera alone doesn't refresh the rows.
+        if rows_outdated {
             self.owe_projection(OwedProjection::full());
         }
         self.trim_warm_chats();

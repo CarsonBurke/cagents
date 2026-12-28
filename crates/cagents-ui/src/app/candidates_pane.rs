@@ -259,7 +259,6 @@ impl Cagents {
         }
         self.refresh_candidates_pane();
         self.show_candidates_board();
-        self.refresh_candidate_halts();
         let mut effects = self.candidates_ui.set_theme(self.settings.syntax_theme());
         effects.extend(
             self.candidates_ui
@@ -335,6 +334,7 @@ impl Cagents {
         let revision = sidebar::SharedRevisioned::revision(&self.sidebar_model.projects);
         self.candidates_ui
             .refresh(revision, &self.sidebar_model.projects);
+        self.refresh_candidate_halts();
     }
 
     /// Reads the list again when it is older than the view's own poll, for

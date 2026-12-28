@@ -248,6 +248,7 @@ impl Cagents {
     /// the state as it now stands. This is the `Full` projection, which every
     /// narrower one must agree with.
     pub(super) fn project_workspace(&mut self, reconcile_row_selection: bool) -> Task<Message> {
+        self.note_chat_readings();
         let protections =
             projection_stage!("worktree_protections", self.sync_worktree_protections());
         projection_stage!("sidebar_selection", self.synchronize_sidebar_selection());
