@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
+import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings as AndroidSettings
 import android.util.Log
@@ -23,6 +24,7 @@ import dev.cagents.mobile.android.lock.AppLock
 import dev.cagents.mobile.android.lock.Gate
 import dev.cagents.mobile.android.lock.StoredLockPreferences
 import dev.cagents.mobile.android.lock.hasScreenLock
+import dev.cagents.mobile.android.math.Typesetter
 import dev.cagents.mobile.android.push.AgentNotifications
 import dev.cagents.mobile.android.push.LockScreenContent
 import dev.cagents.mobile.android.push.PushStore
@@ -55,6 +57,8 @@ class CagentsApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // MathService's process has no use for the rest of the app, nor may it read the app's files.
+        if (Process.isIsolated()) return
         installBouncyCastle()
         graph = AppGraph(this)
     }
@@ -89,6 +93,9 @@ class AppGraph(private val app: Application) {
 
     /** What the New chat sheets' starts hold, on any computer. */
     val starts = StartsUnderWay(PreferencesStartStore(app.getSharedPreferences("starts", Context.MODE_PRIVATE)))
+
+    /** The formulas in agents' answers. */
+    val typesetter by lazy { Typesetter(app, scope) }
 
     /** Conversations the app's own notifications ask to open. */
     val conversationLinks = ConversationLinks { computers.byId(it) != null }

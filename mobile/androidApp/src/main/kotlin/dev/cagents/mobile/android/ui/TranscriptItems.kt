@@ -465,12 +465,14 @@ private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Col
             copyable = true,
             whole = whole,
         )
-        is MarkdownBlock.Heading -> Text(
-            inlineMarkdown(block.text, whole),
+        is MarkdownBlock.Heading -> Prose(
+            block.text,
+            whole,
             style = if (block.level <= 2) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
             color = color,
+            blocks = false,
         )
-        is MarkdownBlock.Paragraph -> Text(inlineMarkdown(block.text, whole), style = style, color = color)
+        is MarkdownBlock.Paragraph -> Prose(block.text, whole, style, color)
         is MarkdownBlock.ListItem -> Row(Modifier.padding(start = step * block.depth)) {
             Text(
                 when (val marker = block.marker) {
@@ -485,7 +487,7 @@ private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Col
                 modifier = Modifier.widthIn(min = markerWidth),
             )
             Spacer(Modifier.width(MARKER_GAP))
-            Text(inlineMarkdown(block.text, whole), style = style, color = color, modifier = Modifier.weight(1f))
+            Prose(block.text, whole, style, color, Modifier.weight(1f))
         }
         is MarkdownBlock.Quote -> {
             // The bar drawn rather than laid out, so the quote measures no
@@ -528,10 +530,11 @@ private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier, whole:
     val horizontal = rememberScrollState()
     val rule = colors.outlineVariant
     val cell = @Composable { text: String, column: Int, header: Boolean ->
-        Text(
-            inlineMarkdown(text, whole),
-            style = style,
-            fontWeight = if (header) FontWeight.SemiBold else null,
+        CellText(
+            text,
+            whole,
+            style = if (header) style.copy(fontWeight = FontWeight.SemiBold) else style,
+            room = TABLE_COLUMN_LIMIT - CELL_MARGIN * 2,
             textAlign = when (table.alignments[column]) {
                 CellAlignment.Start -> TextAlign.Start
                 CellAlignment.Center -> TextAlign.Center
@@ -540,7 +543,7 @@ private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier, whole:
             modifier = Modifier
                 .then(if (header) Modifier.background(colors.surfaceContainerHigh) else Modifier)
                 .drawBehind { drawLine(rule, Offset(0f, size.height), Offset(size.width, size.height), 1.dp.toPx()) }
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+                .padding(horizontal = CELL_MARGIN, vertical = 6.dp),
         )
     }
     BoxWithConstraints(modifier.fillMaxWidth()) {
@@ -595,6 +598,7 @@ private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier, whole:
 }
 
 private val TABLE_COLUMN_LIMIT = 240.dp
+private val CELL_MARGIN = 10.dp
 
 private val QUOTE_BAR = 3.dp
 
@@ -827,7 +831,7 @@ private val THUMB_HEIGHT = 3.dp
  * them into [background], and draws a [thumb] along the bottom. Drawn from
  * the scroll position alone, so scrolling never recomposes.
  */
-private fun Modifier.sidewaysScrollAffordance(state: ScrollState, background: Color, thumb: Color) = drawWithContent {
+internal fun Modifier.sidewaysScrollAffordance(state: ScrollState, background: Color, thumb: Color) = drawWithContent {
     drawContent()
     val max = state.maxValue
     if (max <= 0 || max == Int.MAX_VALUE) return@drawWithContent
@@ -856,29 +860,6 @@ private fun Modifier.sidewaysScrollAffordance(state: ScrollState, background: Co
         size = Size(length, height),
         cornerRadius = CornerRadius(height / 2),
     )
-}
-
-/** [text] set as [inlineRuns] reads it, a link to the web opening in the browser; others, as to a file, are only words here. [whole], the stars of bold and emphasis stay: they may be a glob's. */
-@Composable
-private fun inlineMarkdown(text: String, whole: Boolean): AnnotatedString {
-    val codeBackground = MaterialTheme.colorScheme.surfaceContainerHigh
-    val linkColor = MaterialTheme.colorScheme.primary
-    return remember(text, whole, codeBackground, linkColor) {
-        val links = TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
-        buildAnnotatedString {
-            for (run in inlineRuns(text, stars = whole)) {
-                val style = SpanStyle(
-                    fontFamily = FontFamily.Monospace.takeIf { run.code },
-                    background = if (run.code) codeBackground else Color.Unspecified,
-                    fontWeight = FontWeight.SemiBold.takeIf { run.bold },
-                    fontStyle = FontStyle.Italic.takeIf { run.emphasis },
-                )
-                val address = run.link?.takeIf(::isWebAddress)
-                if (address == null) withStyle(style) { append(run.text) }
-                else withLink(LinkAnnotation.Url(address, links)) { withStyle(style) { append(run.text) } }
-            }
-        }
-    }
 }
 
 /** [text] as written, the web addresses in it opening in the browser. */
