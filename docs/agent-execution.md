@@ -1240,12 +1240,15 @@ resumes reading that chat's request.
 
 `cagents automation export` prints a [shared file](user-guide.md#share-automations-as-a-file),
 which `import` reads back; `--json` has it as `data.file`, and with `--output`
-`data.exported` lists the IDs written. The file has a `format`, a `version` and
+`data.exported` lists the IDs written. What to know of the file before sharing it
+goes to standard error when the file itself is the output. `data.failed` has the
+`name` and `error` of each that couldn't be exported, and it then exits 4. The file has a `format`, a `version` and
 `automations`; `import` refuses a version or a field it doesn't know. With
 `--json`, `import` gives the added ones as `data.automations`, the rest as
 `data.failed` with a `name` and `error` each, and `data.request_id`. It exits 4
 if any failed. Repeat it with that `--request-id` and the unchanged file to add
-only what is missing.
+only what is missing; `data.imported_before` has the `name` of each the person has
+since `changed` or `removed`, which is left as it is.
 
 `cagents automation audit` returns one receipt for each committed change:
 

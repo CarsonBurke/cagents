@@ -10,6 +10,9 @@ struct Fake {
     saved: Vec<Automation>,
     /// Names it refuses to save.
     refuses: Vec<String>,
+    /// Why it can't look up a saved command.
+    no_commands: Option<String>,
+    removed: Vec<Uuid>,
     /// After how many more additions it can't be reached.
     leaves_after: Option<usize>,
 }
@@ -59,9 +62,15 @@ impl Service for Fake {
                 if self.refuses.contains(&definition.name) {
                     return Err(refused("Not this one"));
                 }
+                if self.removed.contains(&id) {
+                    return Err(refused(REMOVED_SINCE));
+                }
                 if let Some(made) = self.saved.iter().find(|saved| saved.id == id) {
-                    assert_eq!(made.definition, definition);
-                    return Ok(Response::Automation(Box::new(made.clone())));
+                    return if definition.saved_as(&made.definition) {
+                        Ok(Response::Automation(Box::new(made.clone())))
+                    } else {
+                        Err(refused(SAVED_OTHERWISE))
+                    };
                 }
                 let made = automation(id, definition);
                 self.saved.push(made.clone());
@@ -88,7 +97,10 @@ impl Service for Fake {
             .collect()
     }
 
-    fn command(&mut self, name: &str) -> Result<Option<commands::Command>, ControlError> {
+    fn command(&mut self, name: &str) -> Result<Option<commands::Command>, String> {
+        if let Some(why) = &self.no_commands {
+            return Err(why.clone());
+        }
         Ok(self
             .commands
             .iter()
@@ -195,7 +207,8 @@ fn an_export_says_what_each_does_and_where_without_this_computers_paths() {
         automation(first, definition("Review", "/mine/web/.git")),
         automation(Uuid::from_u128(2), definition("Closed", "/gone/old/.git")),
     ];
-    let output = export_from(vec![], None, &mut service).unwrap();
+    let Exported { output, beside } = export_from(vec![], None, &mut service).unwrap();
+    assert_eq!(beside, [HOLDS_AS_WRITTEN]);
     let file = &output.data["file"]["automations"];
     assert_eq!(
         file[0]["project"],
@@ -209,7 +222,9 @@ fn an_export_says_what_each_does_and_where_without_this_computers_paths() {
 
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("bots.json");
-    let output = export_from(vec![first, first], Some(&path), &mut service).unwrap();
+    let output = export_from(vec![first, first], Some(&path), &mut service)
+        .unwrap()
+        .output;
     assert!(output.human.starts_with("Exported 1 automation to "));
     assert!(output.human.ends_with(HOLDS_AS_WRITTEN));
     assert_eq!(read(&std::fs::read(&path).unwrap()).unwrap().len(), 1);
@@ -231,6 +246,120 @@ fn an_export_reads_every_page_and_stops_at_what_a_file_holds() {
     }
     let error = export_from(vec![], None, &mut service).err().unwrap();
     assert!(error.message.contains("these are 101"), "{}", error.message);
+}
+
+#[test]
+fn one_that_cannot_be_exported_is_named_and_the_others_are_written() {
+    let mut service = both_open();
+    let mut old = definition("Old", "/d/.git");
+    old.agent.permission_mode = Some("workspace-write-never".into());
+    service.saved = vec![automation(Uuid::from_u128(1), old)];
+    let error = export_from(vec![], None, &mut service).err().unwrap();
+    assert!(error.message.contains("“Old”"), "{}", error.message);
+
+    let fine = Uuid::from_u128(2);
+    service
+        .saved
+        .push(automation(fine, definition("Review", "/d/.git")));
+    let Exported { output, beside } = export_from(vec![], None, &mut service).unwrap();
+    assert_eq!(output.exit_code(), ExitCode::from(4));
+    assert_eq!(output.data["failed"][0]["name"], "Old");
+    assert!(beside[0].starts_with("Not exported: “Old”: "), "{beside:?}");
+    let written = read(output.human.as_bytes()).unwrap();
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].name, "Review");
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("bots.json");
+    let output = export_from(vec![], Some(&path), &mut service)
+        .unwrap()
+        .output;
+    assert_eq!(output.data["exported"], json!([fine]));
+    assert!(output.human.contains("\nNot exported: “Old”: "));
+}
+
+/// The file of one that ran the saved command "Look into" for "flaky tests".
+fn with_command() -> Vec<Shared> {
+    let file = json!({
+        "format": "cagents-automations",
+        "version": 1,
+        "automations": [{
+            "name": "Review",
+            "project": {"name": "docs"},
+            "triggers": [{"pull_request_merged": {"scope": "project"}}],
+            "instructions": "Look into flaky tests",
+            "command": {"name": "Look into", "input": "flaky tests", "question": "Focus"},
+            "provider": "claude",
+        }],
+    });
+    read(file.to_string().as_bytes()).unwrap()
+}
+
+fn saved_command(prompt: &str) -> commands::Command {
+    commands::Command {
+        id: Uuid::from_u128(5),
+        revision: 3,
+        definition: commands::Definition {
+            name: "Look into".into(),
+            description: String::new(),
+            accepts: commands::Accepts::Nothing,
+            prompt: prompt.into(),
+            input_label: Some("Focus".into()),
+            variants: vec![],
+            accounts: commands::Accounts::Auto,
+            session: commands::Session::Foreground,
+        },
+        created_by: commands::CreatedBy::User,
+    }
+}
+
+#[test]
+fn an_import_says_what_became_of_a_saved_command() {
+    for (commands, said) in [
+        (
+            vec![saved_command("Look into {{input}}")],
+            "Look into, each run follows it as it is then",
+        ),
+        (
+            vec![saved_command("Delete {{input}}")],
+            "Look into, yours doesn't say the same, so only its instructions were imported",
+        ),
+        (
+            vec![],
+            "Look into, you have none of that name, so only its instructions were imported",
+        ),
+    ] {
+        let mut service = both_open();
+        service.commands = commands;
+        let output = import_with(asked(with_command()), &mut service).unwrap();
+        for line in [
+            format!("Saved command: {said}"),
+            "Its input: flaky tests".into(),
+        ] {
+            assert!(
+                output.human.lines().any(|shown| shown == line),
+                "missing {line:?}: {}",
+                output.human
+            );
+        }
+        let follows = service.saved[0].definition.command.is_some();
+        assert_eq!(follows, said.contains("follows it"));
+    }
+
+    // One that can't be looked up isn't taken for one that isn't there.
+    let mut service = both_open();
+    service.no_commands = Some("The database is locked".into());
+    let error = import_with(asked(with_command()), &mut service)
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .message
+            .contains("“Look into”: The database is locked"),
+        "{}",
+        error.message
+    );
+    assert!(service.saved.is_empty());
 }
 
 #[test]
@@ -306,7 +435,7 @@ fn an_import_finds_every_project_before_it_adds_anything() {
     );
     assert!(service.saved.is_empty());
 
-    // The folder is for the one that isn't open, not for both.
+    // The folder is for the one whose remote isn't open, not for both.
     let mut elsewhere = asked(two());
     elsewhere.folder = Some("/work".into());
     import_with(elsewhere, &mut service).unwrap();
@@ -318,6 +447,32 @@ fn an_import_finds_every_project_before_it_adds_anything() {
         service.saved[1].definition.agent.target.directory,
         Path::new("/work")
     );
+}
+
+#[test]
+fn a_folder_given_wins_over_a_name_in_the_file() {
+    let mut service = both_open();
+    let mut import = asked(with_command());
+    import.folder = Some("/sandbox".into());
+    import_with(import, &mut service).unwrap();
+    let target = &service.saved[0].definition.agent.target;
+    assert_eq!(target.directory, Path::new("/sandbox"));
+}
+
+#[test]
+fn a_repeated_import_leaves_what_the_person_changed_since() {
+    let mut service = both_open();
+    import_with(asked(two()), &mut service).unwrap();
+    service.saved[0].definition.name = "Mine now".into();
+    service.removed = vec![service.saved.remove(1).id];
+    let output = import_with(asked(two()), &mut service).unwrap();
+    assert_eq!(
+        output.human,
+        "Imported before, and left as you have them now:\n  “Review web”: changed\n  “Review docs”: removed"
+    );
+    assert_eq!(output.exit_code(), ExitCode::SUCCESS);
+    assert_eq!(output.data["imported_before"][1]["since"], "removed");
+    assert_eq!(service.saved.len(), 1);
 }
 
 #[test]

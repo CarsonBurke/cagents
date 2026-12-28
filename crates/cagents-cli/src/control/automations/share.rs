@@ -4,7 +4,7 @@ use super::*;
 use cagents::{
     agent_execution::Target,
     automations::{
-        MAX_HISTORY_PAGE,
+        MAX_HISTORY_PAGE, REMOVED_SINCE, SAVED_OTHERWISE,
         share::{
             HOLDS_AS_WRITTEN, MAX_AUTOMATIONS, MAX_FILE_BYTES, OpenProject, Project, Shared, read,
             remote_identity, write,
@@ -29,8 +29,9 @@ trait Service {
     /// first.
     fn remotes(&self, project: &ModelProject) -> Vec<String>;
 
-    /// The saved command called `name`, if there is one.
-    fn command(&mut self, name: &str) -> Result<Option<commands::Command>, ControlError>;
+    /// The saved command called `name`, if there is one, or why that can't be
+    /// told.
+    fn command(&mut self, name: &str) -> Result<Option<commands::Command>, String>;
 }
 
 struct Connection {
@@ -83,16 +84,19 @@ impl Service for Connection {
             .collect()
     }
 
-    fn command(&mut self, name: &str) -> Result<Option<commands::Command>, ControlError> {
+    fn command(&mut self, name: &str) -> Result<Option<commands::Command>, String> {
         let request = commands::Request::Find { name: name.into() };
         match self
             .client
             .command_before(self.authority.clone(), request, None)
         {
             Ok(commands::Response::Command(command)) => Ok(Some(*command)),
-            // Refused for want of one.
-            Ok(_) | Err(ControlError::Remote { .. }) => Ok(None),
-            Err(error) => Err(error),
+            Ok(commands::Response::Refused(commands::RunError::CommandUnavailable { .. })) => {
+                Ok(None)
+            }
+            Ok(commands::Response::Refused(refusal)) => Err(refusal.to_string()),
+            Ok(_) => Err(unexpected().message),
+            Err(error) => Err(protocol_error(error).message),
         }
     }
 }
@@ -102,7 +106,15 @@ pub(super) fn export(
     output: Option<&Path>,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
-    export_from(ids, output, &mut Connection::open(context)?)
+    let output = output.filter(|path| !cagents::control::grammar::standard_input(path));
+    let exported = export_from(ids, output, &mut Connection::open(context)?)?;
+    if output.is_none() {
+        // Beside the file rather than in it.
+        for line in &exported.beside {
+            eprintln!("{line}");
+        }
+    }
+    Ok(exported.output)
 }
 
 pub(super) fn import(
@@ -192,11 +204,31 @@ fn count(automations: usize) -> String {
     }
 }
 
+struct Exported {
+    output: CommandOutput,
+    /// What there is to say of a file that is itself the output.
+    beside: Vec<String>,
+}
+
+/// "“Review”: why".
+fn named(name: &str, why: &str) -> String {
+    format!("“{}”: {}", shown_line(name), shown_line(why))
+}
+
+fn failures(failed: &[(String, String)]) -> Value {
+    failed
+        .iter()
+        .map(|(name, error)| json!({ "name": name, "error": error }))
+        .collect()
+}
+
+/// Writes those of `ids` that can be written, or all there are, to `output` or
+/// as the output itself.
 fn export_from(
     mut ids: Vec<Uuid>,
     output: Option<&Path>,
     service: &mut impl Service,
-) -> Result<CommandOutput, AppError> {
+) -> Result<Exported, AppError> {
     let failed = |error: String| AppError::new("automation_export", error);
     if ids.is_empty() {
         ids = all(service)?.into_iter().map(|(id, _)| id).collect();
@@ -225,40 +257,64 @@ fn export_from(
     };
     // Git is asked once for a project, however many work in it.
     let mut known = std::collections::HashMap::new();
-    let shared = definitions
-        .iter()
-        .map(|definition| {
-            let repository = &definition.agent.target.repository;
-            let project = known.entry(repository).or_insert_with(|| {
-                let open = projects
-                    .iter()
-                    .find(|open| open.repository == *repository)?;
-                Some(Project {
-                    name: open.name.clone(),
-                    remote: service.remotes(open).into_iter().next(),
-                })
-            });
-            Shared::new(definition, project.clone())
-        })
-        .collect();
-    let text = write(shared).map_err(failed)?;
-    let Some(path) = output.filter(|path| !cagents::control::grammar::standard_input(path)) else {
-        let file: Value = serde_json::from_str(&text).map_err(|error| failed(error.to_string()))?;
-        return Ok(CommandOutput {
-            command: "automation.export",
-            data: json!({ "file": file }),
-            human: text.trim_end().into(),
+    let (mut shared, mut exported, mut left_out) = (Vec::new(), Vec::new(), Vec::new());
+    for (id, definition) in ids.into_iter().zip(&definitions) {
+        let repository = &definition.agent.target.repository;
+        let project = known.entry(repository).or_insert_with(|| {
+            let open = projects
+                .iter()
+                .find(|open| open.repository == *repository)?;
+            Some(Project {
+                name: open.name.clone(),
+                remote: service.remotes(open).into_iter().next(),
+            })
         });
+        let one = Shared::new(definition, project.clone());
+        // Such as one saved before what it asks for was checked.
+        match one.check() {
+            Ok(()) => {
+                shared.push(one);
+                exported.push(id);
+            }
+            Err(why) => left_out.push((one.name, why)),
+        }
+    }
+    let mut beside: Vec<_> = left_out
+        .iter()
+        .map(|(name, why)| format!("Not exported: {}", named(name, why)))
+        .collect();
+    if shared.is_empty() {
+        return Err(failed(beside.join("\n")));
+    }
+    let text = write(shared).map_err(failed)?;
+    beside.push(HOLDS_AS_WRITTEN.to_owned());
+    let (mut data, human) = if let Some(path) = output {
+        std::fs::write(path, &text)
+            .map_err(|error| in_definition(path, AppError::new("io", error)))?;
+        let path_shown = super::super::format::plain(&path.to_string_lossy());
+        (
+            json!({ "exported": exported, "output": path }),
+            format!(
+                "Exported {} to {path_shown}\n{}",
+                count(exported.len()),
+                beside.join("\n")
+            ),
+        )
+    } else {
+        let file: Value = serde_json::from_str(&text).map_err(|error| failed(error.to_string()))?;
+        (json!({ "file": file }), text.trim_end().into())
     };
-    std::fs::write(path, &text).map_err(|error| in_definition(path, AppError::new("io", error)))?;
-    Ok(CommandOutput {
-        command: "automation.export",
-        data: json!({ "exported": ids, "output": path }),
-        human: format!(
-            "Exported {} to {}\n{HOLDS_AS_WRITTEN}",
-            count(ids.len()),
-            super::super::format::plain(&path.to_string_lossy())
-        ),
+    if !left_out.is_empty() {
+        data["failed"] = failures(&left_out);
+        data["outcome"] = json!(WaitOutcome::Failed);
+    }
+    Ok(Exported {
+        output: CommandOutput {
+            command: "automation.export",
+            data,
+            human,
+        },
+        beside,
     })
 }
 
@@ -297,7 +353,7 @@ fn again(file: &Path, project: Option<&Path>) -> String {
 
 struct Import {
     shared: Vec<Shared>,
-    /// Where those work whose project isn't open.
+    /// Where those work whose Git remote no open project has.
     folder: Option<PathBuf>,
     /// Which import this is: one repeated finds what it already added.
     request: Uuid,
@@ -343,7 +399,13 @@ fn places(
             found.push(at(PathBuf::new(), PathBuf::new()));
             continue;
         };
-        if let Some(index) = project.find(&open) {
+        // A folder the person gave wins over a name, which anyone may have
+        // put in the file.
+        let open = match folder {
+            Some(_) => project.find_by_remote(&open),
+            None => project.find(&open),
+        };
+        if let Some(index) = open {
             let repository = &projects[index].repository;
             found.push(at(
                 repository.clone(),
@@ -384,18 +446,29 @@ fn import_with(asked: Import, service: &mut impl Service) -> Result<CommandOutpu
     } = asked;
     let places = places(&shared, folder.as_deref(), service)?;
     let mut definitions = Vec::with_capacity(shared.len());
+    // Whether there is a command of the name each one's has.
+    let mut has_command = Vec::with_capacity(shared.len());
     for (shared, place) in shared.iter().zip(places) {
         let mut definition = shared.definition(place);
-        if let Some(command) = &shared.command
-            && let Some(saved) = service.command(&command.name).map_err(protocol_error)?
-        {
-            definition.command = shared.follows(&saved);
+        let mut found = None;
+        if let Some(command) = &shared.command {
+            found = service.command(&command.name).map_err(|why| {
+                let why = named(&command.name, &why);
+                AppError::new(
+                    "automation_import",
+                    format!("Nothing was imported: couldn't look up your saved command {why}"),
+                )
+            })?;
         }
+        has_command.push(found.is_some());
+        definition.command = found.and_then(|command| shared.follows(&command));
         definitions.push(definition);
     }
     let total = definitions.len();
     let mut saved: Vec<(usize, Box<Automation>)> = Vec::new();
     let mut failed = Vec::new();
+    // Added by the import this one repeats, and the person's own since.
+    let mut before = Vec::new();
     let mut lost = false;
     for (index, definition) in definitions.into_iter().enumerate() {
         let name = shared[index].name.clone();
@@ -410,6 +483,12 @@ fn import_with(asked: Import, service: &mut impl Service) -> Result<CommandOutpu
         match service.send_again(create) {
             Ok(Response::Automation(automation)) => saved.push((index, automation)),
             Ok(_) => failed.push((name, unexpected().message)),
+            Err(ControlError::Remote { message, .. }) if message.contains(SAVED_OTHERWISE) => {
+                before.push((name, "changed"));
+            }
+            Err(ControlError::Remote { message, .. }) if message.contains(REMOVED_SINCE) => {
+                before.push((name, "removed"));
+            }
             Err(error) => {
                 // One refusal says nothing of the others; no answer does.
                 lost = !matches!(error, ControlError::Remote { .. });
@@ -427,7 +506,7 @@ fn import_with(asked: Import, service: &mut impl Service) -> Result<CommandOutpu
         } else {
             ", paused until you turn them on"
         };
-        let of = if failed.is_empty() {
+        let of = if saved.len() == total {
             count(total)
         } else {
             format!("{} of {}", saved.len(), count(total))
@@ -435,16 +514,24 @@ fn import_with(asked: Import, service: &mut impl Service) -> Result<CommandOutpu
         parts.push(format!("Imported {of}{paused}."));
     }
     for (index, automation) in &saved {
-        parts.push(added(&shared[*index], automation, width));
+        parts.push(added(
+            &shared[*index],
+            has_command[*index],
+            automation,
+            width,
+        ));
+    }
+    let listed = |name: &str, why: &str| {
+        super::super::budget::folded(&format!("  {}", named(name, why)), width)
+    };
+    if !before.is_empty() {
+        let mut lines = vec!["Imported before, and left as you have them now:".to_owned()];
+        lines.extend(before.iter().map(|(name, since)| listed(name, since)));
+        parts.push(lines.join("\n"));
     }
     if !failed.is_empty() {
         let mut lines = vec!["Not imported:".to_owned()];
-        lines.extend(failed.iter().map(|(name, why)| {
-            super::super::budget::folded(
-                &format!("  “{}”: {}", shown_line(name), shown_line(why)),
-                width,
-            )
-        }));
+        lines.extend(failed.iter().map(|(name, why)| listed(name, why)));
         lines.push(super::super::format::hint(&[(
             format!("{again} --request-id {request}"),
             "tries again and adds nothing twice",
@@ -454,9 +541,10 @@ fn import_with(asked: Import, service: &mut impl Service) -> Result<CommandOutpu
     let mut data = json!({
         "request_id": request,
         "automations": saved.iter().map(|(_, automation)| automation).collect::<Vec<_>>(),
-        "failed": failed
+        "failed": failures(&failed),
+        "imported_before": before
             .iter()
-            .map(|(name, error)| json!({ "name": name, "error": error }))
+            .map(|(name, since)| json!({ "name": name, "since": since }))
             .collect::<Vec<_>>(),
     });
     if !failed.is_empty() {
@@ -470,7 +558,8 @@ fn import_with(asked: Import, service: &mut impl Service) -> Result<CommandOutpu
 }
 
 /// All that `automation`, just added as `shared` has it, does once it is on.
-fn added(shared: &Shared, automation: &Automation, width: usize) -> String {
+/// `has_command` says whether there is a saved command of its command's name.
+fn added(shared: &Shared, has_command: bool, automation: &Automation, width: usize) -> String {
     let definition = &automation.definition;
     let agent = &definition.agent;
     let state = if automation.enabled { "on" } else { "paused" };
@@ -490,10 +579,15 @@ fn added(shared: &Shared, automation: &Automation, width: usize) -> String {
     if let Some(command) = &shared.command {
         let follows = if definition.command.is_some() {
             "each run follows it as it is then"
-        } else {
+        } else if has_command {
             "yours doesn't say the same, so only its instructions were imported"
+        } else {
+            "you have none of that name, so only its instructions were imported"
         };
         facts.fact("Saved command", &format!("{}, {follows}", command.name));
+        if let Some(input) = &command.input {
+            facts.fact("Its input", input);
+        }
     }
     facts.runs(definition);
     if !automation.enabled {
