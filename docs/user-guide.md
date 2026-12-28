@@ -683,7 +683,10 @@ it twice.
 
 In the **Worktrees** pane, a GitHub project's heading has a pull requests
 button (its tooltip reads "Pull requests in" and the project's name). It
-opens that project's open PRs, including those with no local worktree. The
+opens that project's open PRs, including those with no local worktree. **Pull
+requests** in the project's menu in the sidebar, which says how many wait for
+your review, and **Pull requests in** the project in the command palette open the
+same list. The
 **pull request pane** shows open pull requests on the left, and the selected
 one's changed files with their GitHub **viewed** marks under a header that shows
 progress and links to GitHub. To open one that has merged or closed, search for
@@ -1353,20 +1356,26 @@ out first.
 The Work pane's fourth view is one list of the work there is to go through: your
 open pull requests, drafts too, and every branch with commits of its own or
 uncommitted changes, in every open project. It opens on the pull requests, or on
-the branches of a project that has no pull request. The two buttons at the right
-above the list, each with a count, show branches that have none yet or pull
-requests; press the one that is on for both. Your choice is remembered. The
+the branches of a project that has no pull request. **Branches** above the list
+shows only those that have no pull request yet, and **Open** only open pull
+requests and what an agent is on or stopped on; press the one that is on for
+both. Your choice is remembered. An agent that waits for you is listed wherever
+it is. One in a worktree of its own is listed before it has changed anything,
+while it is at work, or if it failed or ran out of usage. Where others ask for
+your review, a button above the list says how many pull requests wait, and opens
+them. The
 **Candidates** button at the top right of the tab bar, `Ctrl+Shift+K`
 (`Cmd+Shift+K` on macOS) and the command palette's **Open candidates** open the
 pane on it.
 
 Each row names the work as its card on the board does and says when it last
 changed. Beneath are the first sentence of its description, the lines it adds
-and removes, how many files it changes and how its checks went. When an agent
-there waits for you, or something keeps the work from landing, such as a failing
-check, a merge conflict or changes a reviewer asked for, that takes the
-description's place, as do commits in its worktree that its pull request lacks
-and feedback you wrote and didn't send. A branch counts its commits since it
+and removes, how many files it changes and how its checks went. After the
+description comes what most needs a look: an agent there that waits for you, what
+became of [problems sent back to its agent](#problems-go-back-to-the-agent), what
+keeps the work from landing, such as a failing check, a merge conflict or changes
+a reviewer asked for, or commits in its worktree that its pull request lacks.
+Feedback you wrote and didn't send takes the description's place. A branch counts its commits since it
 left the default branch; hover its marks to see how much is not committed yet,
 or that GitHub is still checking for merge conflicts. Work nobody touched for as
 long as makes a card **Stale** waits behind one line at the end of the list.
@@ -1381,7 +1390,7 @@ To have an automation look after work, press `S` on its row, or right-click it;
 `S` again takes it back while it still waits. The row then says where it is in
 the [steward queue](#automations-that-work-through-the-steward-queue).
 
-Right-click a row, or press `Shift+F10` on it, to open its worktree, its pull
+Right-click a row, or press `Shift+F10` on it, to open its agent's chat, its worktree, its pull
 request on GitHub or its Linear issue, or to copy the name of its branch.
 
 A **dot** beside a title marks work you haven't opened since it last changed.
@@ -1390,7 +1399,8 @@ that couldn't be marked stay selected, to try again.
 
 `↑` and `↓` move through the list, `Page Up` and `Page Down` by a screenful, and
 `Enter` opens a row: its pull request, or for a branch without one, what the
-branch changes. That page lists its commits and the diff of each file against
+branch changes, or its agent's chat while there is nothing to read yet. The
+branch's page lists its commits and the diff of each file against
 the branch it started from, followed by the files that aren't committed yet,
 marked "Uncommitted". `↓` and `↑` there open the next and the previous branch,
 and `Escape` goes back to the list. **Open worktree** is on the page and in the
@@ -1429,13 +1439,13 @@ their places while you go through them, and are put in order when you come back
 to the view.
 
 The filter finds rows that have every word you type in their title, description,
-project, branch, pull request number, Linear ticket or the agents working
-there. **Working** keeps only what an agent is on. Where nothing is listed, a
+project, branch, worktree folder, pull request number, Linear ticket or the agents
+working there. **Working** keeps only what an agent is on. Where nothing is listed, a
 button shows the work your choices leave out, or what your other projects have.
 
 An agent can file its branch for review with `cagents candidates create`, which
 gives the row a title and description of its own and a page to read them on.
-Until it has a pull request, press the branches button to list it. A worktree
+Until it has a pull request, it is among the **Branches**. A worktree
 or chat whose work was filed links to that page. A selection of filed
 work can be dismissed together, and its worktrees deleted with it. A worktree
 that another open candidate was filed from stays. To delete it anyway, choose

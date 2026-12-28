@@ -40,6 +40,7 @@ pub fn trailing_keeping<'a, Message: 'a>(
         children: [lead.into(), trail.into()],
         spacing,
         keep,
+        least: 0.0,
         apart: false,
     })
 }
@@ -57,7 +58,26 @@ pub fn trailing_apart<'a, Message: 'a>(
         children: [lead.into(), trail.into()],
         spacing,
         keep,
+        least: 0.0,
         apart: true,
+    })
+}
+
+/// [`trailing`], where `lead` is left out if `trail` leaves it less than
+/// `least`, or than its whole width where that is less, since what would show
+/// of it says nothing.
+pub fn trailing_yielding<'a, Message: 'a>(
+    lead: impl Into<Element<'a, Message>>,
+    trail: impl Into<Element<'a, Message>>,
+    spacing: f32,
+    least: f32,
+) -> Element<'a, Message> {
+    Element::new(Trailing {
+        children: [lead.into(), trail.into()],
+        spacing,
+        keep: 0.0,
+        least,
+        apart: false,
     })
 }
 
@@ -66,6 +86,8 @@ struct Trailing<'a, Message> {
     spacing: f32,
     /// The least room the lead keeps from the trail.
     keep: f32,
+    /// With less room than this, or than its own width, the lead is left out.
+    least: f32,
     /// Whether the pair fills its row, the trail at the far edge.
     apart: bool,
 }
@@ -103,8 +125,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Trailing<'_, Message> {
         let compression = limits.compression();
         // A lead narrower than the room kept for it keeps only its own
         // width, so a short name leaves the rest to the trail.
-        let trail_room = if self.keep > 0.0 {
-            let natural = self.children[0]
+        let natural = if self.keep > 0.0 || self.least > 0.0 {
+            self.children[0]
                 .as_widget_mut()
                 .layout(
                     &mut tree.children[0],
@@ -112,7 +134,11 @@ impl<Message> Widget<Message, Theme, Renderer> for Trailing<'_, Message> {
                     &layout::Limits::with_compression(Size::ZERO, max, compression),
                 )
                 .size()
-                .width;
+                .width
+        } else {
+            0.0
+        };
+        let trail_room = if self.keep > 0.0 {
             let keep = self.keep.min(natural);
             Size::new((max.width - keep - self.spacing).max(0.0), max.height)
         } else {
@@ -123,7 +149,10 @@ impl<Message> Widget<Message, Theme, Renderer> for Trailing<'_, Message> {
             renderer,
             &layout::Limits::with_compression(Size::ZERO, trail_room, compression),
         );
-        let room = (max.width - trail.size().width - self.spacing).max(0.0);
+        let mut room = (max.width - trail.size().width - self.spacing).max(0.0);
+        if room < self.least.min(natural) {
+            room = 0.0;
+        }
         let lead = self.children[0].as_widget_mut().layout(
             &mut tree.children[0],
             renderer,
@@ -371,6 +400,36 @@ mod tests {
         assert_eq!(lead.width, 60.0);
         assert_eq!(trail.x, lead.x + 60.0 + 8.0);
         assert!(trail.x + trail.width < 200.0);
+    }
+
+    /// A lead with too little room to say anything is left out, and its trail
+    /// starts the line; one that is short in itself stays.
+    #[test]
+    fn a_lead_yields_rather_than_show_a_sliver() {
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        for (lead, available, shown) in [
+            (5000.0, 200.0, 0.0),
+            (5000.0, 300.0, 192.0),
+            (60.0, 200.0, 60.0),
+        ] {
+            let mut element: Element<'_, ()> = trailing_yielding(
+                widget::container(fixed(lead, 16.0)).clip(true),
+                fixed(100.0, 16.0),
+                8.0,
+                120.0,
+            );
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(available, 600.0)),
+            );
+            let mut parts = Layout::new(&node).children().map(|part| part.bounds());
+            let (lead, trail) = (parts.next().unwrap(), parts.next().unwrap());
+            assert_eq!(lead.width, shown, "{available}");
+            let after = if shown > 0.0 { shown + 8.0 } else { 0.0 };
+            assert_eq!(trail.x, after, "{available}");
+        }
     }
 
     /// A trail that keeps room for its lead gives way to it: however long,
