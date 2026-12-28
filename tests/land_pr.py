@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -156,6 +157,10 @@ for name in sorted(listed ^ found):
 sys.exit(2 if listed ^ found else 0)
 '''
 LISTS_TWO = FAKE_CONTRACTS.replace("one\n", "one\ntwo\n")
+
+
+# How long a GitHub that does not answer keeps a request, in seconds.
+HANGS = 60
 
 
 class LandTests(unittest.TestCase):
@@ -1550,7 +1555,13 @@ unittest.main()
         self.assertEqual(self.run_land(), 0, self.output)
         self.assertIn("#7 says it repairs that", self.output)
         self.assertIn("\n\nRepairs #9099", self.merged()["commit_message"])
+        # So it does where the plan has every suite, as #11867's had.
+        (self.root / "merged.json").unlink()
+        self.selects("update rehearsal", every=True)
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("\n\nRepairs #9099", self.merged()["commit_message"])
         # The next one finds it on main, whose run of it hasn't ended.
+        self.selects("update rehearsal")
         self.pr()
         self.git(self.repo, "switch", "-q", "main")
         self.commit("fix: mend the rehearsal\n\nRepairs #9099")
@@ -1558,11 +1569,40 @@ unittest.main()
         self.git(self.repo, "switch", "-q", "feature")
         self.assertEqual(self.run_land(), 0, self.output)
         self.assertIn("on main says it repairs that, and awaits a run", self.output)
+        # A second repair says so on main too, in case the first did not do.
+        (self.root / "merged.json").unlink()
+        self.pr(body="Repairs #9099")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("\n\nRepairs #9099", self.merged()["commit_message"])
+
+    def test_a_github_that_does_not_answer_holds_no_landing_up(self):
+        self.red_scripts()
+        self.selects("update rehearsal", persons=["update rehearsal"])
+        daily = land.rust_ci.NamedScriptRequests.WORKFLOW
+        self.push_feature(**{daily.replace("/", "__"): (land.ROOT / daily).read_text()})
+        answered = threading.Event()
+        self.addCleanup(answered.set)
+        with patch.object(land, "SCRIPTS_SECONDS", 0.2), \
+                patch.object(land.rust_ci.Requests, "runs", lambda *_, **__: answered.wait(HANGS) and []):
+            started = time.monotonic()
+            self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertLess(time.monotonic() - started, HANGS / 2)
+        self.assertIn("whether main's script contracts pass could not be read: GitHub took over 0.2 s", self.output)
+        self.assertIn("GitHub could not be asked about them: it took over 0.2 s", self.output)
+        # Nor does the thread that still waits for it keep the process.
+        self.assertTrue(all(thread.daemon for thread in threading.enumerate() if thread is not threading.main_thread()))
+        # Main's failure is still told where only the issue can't be read in time.
+        reader = self.repo / "scripts/gh-test-sentinel"
+        reader.write_text(f"#!/usr/bin/python3\nimport time\ntime.sleep({HANGS})\n")
+        with patch.object(land, "SCRIPTS_SECONDS", 3):
+            self.assertEqual(self.run_land("--allow-red-main"), 0, self.output)
+        self.assertRegex(self.output, r"main's script contracts fail since \w+ feat: break the rehearsal \(#5\), last at")
 
     def test_a_dry_run_says_which_suites_an_agents_session_does_not_run_whole(self):
         self.tree_checks()
         daily = land.rust_ci.NamedScriptRequests.WORKFLOW
         self.assertIn(f"format('{land.rust_ci.NamedScriptRequests.TITLE}{{0}}', inputs.suites)", (land.ROOT / daily).read_text())
+        self.assertEqual(land.sentinel.github_runs.PARTIAL[daily], land.rust_ci.NamedScriptRequests.TITLE)
         self.selects("doctor", "update rehearsal", persons=["update rehearsal"])
         # Before the workflow took names, it had a job called `suites`.
         for workflow in (None, "on:\n  workflow_dispatch:\njobs:\n  suites:\n    name: Every suite\n"):

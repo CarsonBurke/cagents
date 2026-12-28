@@ -782,6 +782,15 @@ Post job cleanup."""))
         self.job(3, name="macOS behavior")
         self.assertEqual(self.read()[0][MAC]["detail"], failed[MAC]["detail"])
 
+    def test_a_run_of_named_script_suites_is_no_daily_run_of_main(self):
+        daily = ".github/workflows/script-contracts-daily.yml"
+        self.now = 1_800_000_000
+        run = {"path": daily, "run_number": 5, "event": "workflow_dispatch", "head_branch": "main",
+               "head_repository": {"full_name": REPOSITORY}, "created_at": self.stamp()}
+        for title, counts in (("Script suites: doctor", False), ("Daily script contracts", True), (None, True)):
+            with self.subTest(title=title):
+                self.assertEqual(github_runs.created_since(REPOSITORY, [run | {"display_title": title}], daily, 0, 0), counts)
+
     def test_a_daily_run_no_machine_took_hides_no_failure(self):
         self.run_at(1, "success", path=MAC, event="schedule")
         self.run_at(2, "failure", path=MAC, event="schedule")
