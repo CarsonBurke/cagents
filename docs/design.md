@@ -49,5 +49,6 @@ shrink the images, and describe the state beneath each pair. Use the same viewpo
 scale, theme, data and state on both sides, and only the states the change affects.
 [Native evidence](development.md#native-evidence) covers capturing them and
 [Publishing screenshots](development.md#publishing-screenshots) covers the PR.
-Use fixture data, so that no secret or private conversation is published. Label a
+Use fixture data, so that no secret or private conversation is published, and look
+at every image first: the publishing check finds identities, not secrets. Label a
 mockup as one; it doesn't show that the app works.
