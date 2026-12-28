@@ -20,6 +20,19 @@ use cosmic::iced::{
 use cosmic::{Element, Renderer, Theme};
 
 const THRESHOLD: f32 = 6.0;
+/// The accent's share of the ground under the channel a drop would land in.
+const CHANNEL_TARGET_WASH: f32 = 0.2;
+
+/// The channel a drop would land in is shown by its fill; only a high-contrast
+/// theme draws an edge around it, in ink.
+fn channel_target_edge(theme: &Theme) -> cosmic::iced::Border {
+    let high_contrast = theme.cosmic().is_high_contrast;
+    cosmic::iced::Border {
+        color: design::focused_edge(theme, cosmic::iced::Color::TRANSPARENT),
+        width: if high_contrast { 1.0 } else { 0.0 },
+        radius: theme.cosmic().corner_radii.radius_s.into(),
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Item {
@@ -890,14 +903,10 @@ impl<Message> Widget<Message, Theme, Renderer> for Reorder<'_, Message> {
             renderer.fill_quad(
                 renderer::Quad {
                     bounds,
-                    border: cosmic::iced::Border {
-                        color: design::accent_color(theme),
-                        width: 1.0,
-                        radius: theme.cosmic().corner_radii.radius_s.into(),
-                    },
+                    border: channel_target_edge(theme),
                     ..Default::default()
                 },
-                design::accent_color(theme).scale_alpha(0.12),
+                design::accent_color(theme).scale_alpha(CHANNEL_TARGET_WASH),
             );
         }
         if let Kind::Strip { items, .. } = &self.kind
@@ -990,6 +999,27 @@ impl<Message> Widget<Message, Theme, Renderer> for Reorder<'_, Message> {
 
 #[cfg(test)]
 mod tests {
+    /// Fills mark a drop's channel and the current find match. Neither is
+    /// outlined, except in ink where the theme asks for high contrast.
+    #[test]
+    fn a_marked_place_has_no_accent_outline() {
+        for (theme, high_contrast) in [
+            (super::Theme::dark(), false),
+            (super::Theme::light(), false),
+            (super::Theme::dark_hc(), true),
+            (super::Theme::light_hc(), true),
+        ] {
+            let accent = crate::design::accent_color(&theme);
+            for edge in [
+                super::channel_target_edge(&theme),
+                crate::text_selection::find_mark(&theme, true).1,
+            ] {
+                assert_eq!(edge.width > 0.0, high_contrast);
+                assert_ne!(edge.color, accent);
+            }
+        }
+    }
+
     use super::*;
     use cosmic::{
         iced::{

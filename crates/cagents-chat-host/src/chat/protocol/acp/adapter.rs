@@ -562,19 +562,11 @@ impl Adapter for Acp {
         &self,
         _process: &ProcessSpec,
     ) -> Vec<crate::agent_execution::permission::Restriction> {
-        self.permission_settings
-            .as_ref()
-            .map(|settings| settings.delegation_restrictions.clone())
-            .filter(|restrictions| !restrictions.is_empty())
-            .unwrap_or_else(|| self.bypass_restrictions.clone())
+        self.restrictions().to_vec()
     }
 
     fn place_private_files(&mut self, arguments: &mut Vec<String>) -> Result<(), String> {
-        if let Some(settings) = &mut self.permission_settings {
-            let placed = settings.place()?;
-            arguments.extend(placed.iter().cloned());
-            self.permission_arguments = placed;
-        }
+        arguments.extend(self.place_permission_settings()?);
         Ok(())
     }
 
@@ -582,6 +574,10 @@ impl Adapter for Acp {
         // ACP's queue lives here. A successor prompt cannot reach the
         // provider before this actor processes the current turn's result.
         self.command(Command::Interrupt)
+    }
+
+    fn timer_pending(&self) -> bool {
+        self.timers.pending(std::time::Instant::now())
     }
 
     fn queued_turn_pending(&self) -> bool {
@@ -708,7 +704,19 @@ impl Adapter for Acp {
     }
 
     fn can_reopen_after_idle_retirement(&self) -> bool {
-        self.load_session && self.stopped_policy().is_some()
+        // One that bypasses permissions is opened again in the mode that goes
+        // with the switch, so it has to have said that it is in that one.
+        let keeps_mode = !self.bypass
+            || self
+                .config
+                .current_mode()
+                .is_some_and(|mode| mode == crate::agent::antigravity::BYPASS_SESSION_MODE);
+        let keeps_rules = !self.bypass
+            || self
+                .permission_settings
+                .as_ref()
+                .is_some_and(|settings| settings.complete);
+        self.load_session && keeps_mode && keeps_rules && self.stopped_policy().is_some()
     }
 
     fn control_pending(&self) -> bool {

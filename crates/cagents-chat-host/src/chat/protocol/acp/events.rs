@@ -822,6 +822,15 @@ impl Acp {
                 }
             }
             "tool_call" | "tool_call_update" => {
+                // What a subagent sets, or a turn that began by itself, counts
+                // as well. What a reopened conversation repeats of an earlier
+                // process ended with that.
+                if self.stage == Stage::Ready
+                    && self.replay.is_none()
+                    && self.profile.provider == crate::agent::Provider::Antigravity
+                {
+                    self.timers.observe(update, std::time::Instant::now());
+                }
                 let questions = self
                     .antigravity_records
                     .as_ref()

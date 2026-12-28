@@ -151,13 +151,14 @@ const DETAILS: [Detail; 9] = [
     },
 ];
 
-/// Quiet text for healthy/stale bar figures; warning/destructive ink when low
-/// or spent.
+/// The bar's words are quiet: a low figure's ring already carries the warning,
+/// and "Signed out" says what is wrong. Only a spent allowance is colored.
 fn bar_figure_class(tone: ChipTone) -> cosmic::theme::Text {
     match tone {
-        ChipTone::Low | ChipTone::Attention => cosmic::theme::Text::Custom(design::warning_text),
         ChipTone::Exhausted => cosmic::theme::Text::Custom(design::destructive_text),
-        ChipTone::Current | ChipTone::Stale => cosmic::theme::Text::Custom(design::muted_text),
+        ChipTone::Current | ChipTone::Stale | ChipTone::Low | ChipTone::Attention => {
+            cosmic::theme::Text::Custom(design::muted_text)
+        }
     }
 }
 
@@ -289,7 +290,7 @@ impl Segment {
         if self.more > 0 && detail.more {
             items.push(
                 one_line(format!("+{} more", self.more))
-                    .class(ChipTone::Low.alert_class())
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into(),
             );
         }
