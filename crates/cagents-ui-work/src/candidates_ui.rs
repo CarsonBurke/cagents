@@ -891,6 +891,11 @@ impl State {
         self.halts = halts;
     }
 
+    /// What keeps each chat's agent from finishing, as last handed over.
+    pub fn halted(&self) -> &HashMap<TerminalId, Halt> {
+        &self.halts
+    }
+
     /// Takes which worktrees are being deleted or couldn't be, by path. Work
     /// whose worktree goes is no longer among what is selected.
     pub fn set_deletions(&mut self, deletions: HashMap<PathBuf, RowDeletion>) {

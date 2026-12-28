@@ -3996,7 +3996,8 @@ impl Runtime {
         self.prepare_again();
     }
 
-    /// Whether a turn runs, as the provider last said.
+    /// Whether a turn runs in the snapshot shown, which only a chat on screen
+    /// keeps up to date: see [`Cagents::turn_runs`].
     pub(in crate::app) fn turn_runs(&self) -> bool {
         self.snapshot.busy
     }

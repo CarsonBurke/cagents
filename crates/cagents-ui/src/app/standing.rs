@@ -42,17 +42,46 @@ fn stopping(runtime: &CardRuntime) -> bool {
 
 impl Cagents {
     /// Has the sidebar count the agents that are stopping as such.
+    ///
+    /// Every refresh of the rows does so, also one that projects nothing else.
+    /// Where that reads something else of a chat than the last full projection
+    /// did, the views no longer agree on it, so nothing the chat says next
+    /// counts as projected until they are all projected again, not even what
+    /// it said before.
     pub(super) fn mark_stopping(&mut self) {
-        let cards = self
-            .cards
-            .iter()
-            .filter(|(_, runtime)| stopping(runtime))
-            .map(|(card, _)| *card)
+        let readings: HashMap<_, _> = self.chat_readings().collect();
+        for (card, projected) in &mut self.chat_ui.projected_readings {
+            if projected.as_ref() != readings.get(card) {
+                *projected = None;
+            }
+        }
+        let stopping = readings
+            .into_iter()
+            .filter_map(|(card, reading)| reading.stopping.then_some(card))
             .collect();
-        self.sidebar_state.set_stopping(cards);
+        self.sidebar_state.set_stopping(stopping);
     }
 
-    fn chat_reading(&self, runtime: &CardRuntime) -> Option<ChatReading> {
+    /// Whether a turn runs in the `chat` in `card`, as its provider last said.
+    /// Only a chat on screen is sent its turns. Of another the window hears
+    /// just what its agent does, and its snapshot stays as it was when it left.
+    pub(super) fn turn_runs(&self, card: CardId, chat: &chat_ui::Runtime) -> bool {
+        if chat.is_hydrated_live() {
+            chat.turn_runs()
+        } else {
+            self.sidebar_state
+                .card_activity(card)
+                .is_some_and(|activity| activity.state.is_unfinished())
+        }
+    }
+
+    fn chat_readings(&self) -> impl Iterator<Item = (CardId, ChatReading)> + '_ {
+        self.cards
+            .iter()
+            .filter_map(|(card, runtime)| Some((*card, self.chat_reading(*card, runtime)?)))
+    }
+
+    fn chat_reading(&self, card: CardId, runtime: &CardRuntime) -> Option<ChatReading> {
         let CardRuntime::Chat(chat) = runtime else {
             return None;
         };
@@ -61,7 +90,8 @@ impl Cagents {
             exited: chat.latest_snapshot().exited,
             coming_up: chat.first_start_unfinished(),
             stopping: stopping(runtime),
-            hides_wait: chat.turn_runs() && self.daemon_continues_after_limit(chat.session.id),
+            hides_wait: self.turn_runs(card, chat)
+                && self.daemon_continues_after_limit(chat.session.id),
         })
     }
 
@@ -72,9 +102,8 @@ impl Cagents {
         let mut readings = std::mem::take(&mut self.chat_ui.projected_readings);
         readings.clear();
         readings.extend(
-            self.cards
-                .iter()
-                .filter_map(|(card, runtime)| Some((*card, self.chat_reading(runtime)?))),
+            self.chat_readings()
+                .map(|(card, reading)| (card, Some(reading))),
         );
         self.chat_ui.projected_readings = readings;
     }
@@ -85,8 +114,8 @@ impl Cagents {
         let now = self
             .cards
             .get(&card)
-            .and_then(|runtime| self.chat_reading(runtime));
-        self.chat_ui.projected_readings.get(&card) != now.as_ref()
+            .and_then(|runtime| self.chat_reading(card, runtime));
+        self.chat_ui.projected_readings.get(&card).copied() != now.map(Some)
     }
 
     /// The agent in `card` and what it is doing, or `None` for a pane that
@@ -97,7 +126,7 @@ impl Cagents {
         let (provider, evidence) = match &card.kind {
             CardKind::Chat(session) => {
                 let runtime = self.cards.get(&card.id);
-                let reading = runtime.and_then(|runtime| self.chat_reading(runtime));
+                let reading = runtime.and_then(|runtime| self.chat_reading(card.id, runtime));
                 // An automatic attempt to reconnect starts nothing: until it
                 // succeeds, nobody can say what the agent does. For the moment
                 // that it takes as a rule, what it did last stands.
