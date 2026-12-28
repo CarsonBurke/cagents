@@ -6668,25 +6668,33 @@ fn the_list_says_why_the_last_run_failed() {
         (listed[0].last_state, listed[0].failed_because.clone())
     };
     assert_eq!(because(&registry), (None, None));
-    let claim = registry
-        .claim_automation(
-            created.id,
-            created.execution_revision,
-            None,
-            crate::automations::Trigger::Manual {
-                request: Uuid::new_v4(),
-            },
-            None,
-            true,
-            None,
-            200,
-        )
-        .unwrap();
+    let run = |registry: &mut Registry, now| {
+        registry
+            .claim_automation(
+                created.id,
+                created.execution_revision,
+                None,
+                crate::automations::Trigger::Manual {
+                    request: Uuid::new_v4(),
+                },
+                None,
+                true,
+                None,
+                now,
+            )
+            .unwrap()
+            .firing
+    };
+    let failing = run(&mut registry, 200);
     registry
-        .fail_automation_start(claim.firing.id, "No such folder".into(), 300, None)
+        .fail_automation_start(failing.id, "No such folder".into(), 300, None)
         .unwrap();
     assert_eq!(
         because(&registry),
         (Some(FiringState::Failed), Some("No such folder".into()))
     );
+    // The next one under way is what the list tells of, from its start.
+    let next = run(&mut registry, 400);
+    assert!(next.state.is_active());
+    assert_eq!(because(&registry), (Some(next.state), None));
 }

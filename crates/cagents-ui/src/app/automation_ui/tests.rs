@@ -981,6 +981,7 @@ fn automation_draft_prompt_behind_higher_modal_preserves_covering_focus() {
 #[test]
 fn a_bot_whose_last_run_failed_says_so_in_its_row() {
     let mut row = automation().summary(Some(FiringState::Succeeded));
+    row.enabled = true;
     assert_eq!(super::bot_warning(&row), None);
     let failed = |row: &crate::automations::Summary| {
         let warning = super::bot_warning(row).unwrap();
@@ -993,6 +994,12 @@ fn a_bot_whose_last_run_failed_says_so_in_its_row() {
     assert_eq!(failed(&row), "Last run failed: No such folder");
     row.failed_because = Some("a".repeat(300));
     assert!(failed(&row).ends_with("aa…"));
+    // A run under way is what the row tells of, before the one that failed.
+    row.last_state = Some(FiringState::Running);
+    assert_eq!(super::bot_warning(&row), None);
+    row.last_state = Some(FiringState::Failed);
+    row.enabled = false;
+    assert_eq!(super::bot_warning(&row), None, "the person paused it");
     row.paused_because = Some("Its project was closed.".into());
     let paused = super::bot_warning(&row).unwrap();
     assert_eq!(paused.reason, "Its project was closed.");

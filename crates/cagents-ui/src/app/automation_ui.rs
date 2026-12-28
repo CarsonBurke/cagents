@@ -24,7 +24,10 @@ fn bot_warning(row: &crate::automations::Summary) -> Option<crate::sidebar::BotW
         .or(row.blocked.as_ref())
         .or(row.waiting.as_ref());
     let failed = held_up.is_none();
-    let reason = held_up.cloned().or_else(|| last_failure(row))?;
+    // One the person paused reads as paused, however its last run went.
+    let reason = held_up
+        .cloned()
+        .or_else(|| last_failure(row).filter(|_| row.enabled))?;
     Some(crate::sidebar::BotWarning { reason, failed })
 }
 

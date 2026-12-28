@@ -297,7 +297,9 @@ impl ControlClient {
 fn service_too_old(to: &str) -> ControlError {
     ControlError::Remote {
         code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
-        message: format!("The running background service is too old to {to}. Update it first."),
+        message: format!(
+            "The running background service is too old to {to}. Update cagents there first."
+        ),
         retryable: false,
     }
 }
