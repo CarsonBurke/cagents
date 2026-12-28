@@ -481,7 +481,12 @@ def lacks_change(root, base, head, path, history):
     """The newest commit in HISTORY with a hunk that BASE has and HEAD lacks.
 
     Check hunks independently so a retained change cannot mask a dropped one.
+    One line lost or put back, of a commit that changed the file in several
+    places, is no old copy: an edit of the new text can arrive at the line that
+    was there. A branch that merged is still asked about it, as a conflict
+    resolved to the wrong side can cost a single line.
     """
+    merged = bool(git(root, "rev-list", "--merges", "--max-count=1", f"{base}..{head}").stdout)
     with tempfile.TemporaryDirectory(prefix="land-pr-") as directory:
         trees = {}
         # Each copy is a plain directory: apply checks it, not some repository above it.
@@ -512,6 +517,7 @@ def lacks_change(root, base, head, path, history):
                 if whole_applies and not applies("base", patch):
                     return commit, subject
             parent_to_base = None
+            undone = 0  # lines
             for hunk in hunks:
                 single = header + hunk
                 head_applies = (whole_applies if len(hunks) == 1 and whole_applies is not None
@@ -532,7 +538,8 @@ def lacks_change(root, base, head, path, history):
                         if parent_to_base is None:
                             parent_to_base = list(diff_edits(file_patch(root, path, parent, base, 0)))
                         if restores_lines(removed, parent_to_base, pr_edits):
-                            return commit, subject
+                            undone += max(len(removed), len(added))
+                            continue
                     if not added:
                         continue
                     before = [line[1:] for line in hunk.split(b"\n")[1:] if line.startswith(b"-")]
@@ -543,7 +550,7 @@ def lacks_change(root, base, head, path, history):
                     if deleted is None:
                         deleted = deleted_by(root, base, path, pr_patch)
                     if restores_replacement(added, before, pr_edits, deleted.get(commit, {})):
-                        return commit, subject
+                        undone += max(len(removed), len(added))
                 else:
                     # Repeated context can make a retained addition apply
                     # again. Require a deletion blamed on this hunk's lines.
@@ -551,8 +558,9 @@ def lacks_change(root, base, head, path, history):
                         continue
                     if deleted is None:
                         deleted = deleted_by(root, base, path, pr_patch)
-                    if not added.isdisjoint(deleted.get(commit, {})):
-                        return commit, subject
+                    undone += len(added & deleted.get(commit, {}).keys())
+            if undone > 1 or undone and (merged or len(hunks) == 1):
+                return commit, subject
     return None
 
 
@@ -682,8 +690,9 @@ def check_restorations(root, number, head, main):
     found = restorations(root, head, main)
     if found:
         raise Stop(REFUSED, f"#{number} would undo work already on {BASE}, as a branch built from an "
-                   f"older {BASE} does: {listing(found, 6)}. Check `git diff --stat origin/{BASE}...HEAD` "
-                   "lists only your files and push the fix, or pass --allow-restore if the revert is intended")
+                   f"older {BASE} or a conflict resolved to the older side does: {listing(found, 6)}. "
+                   f"Check `git diff --stat origin/{BASE}...HEAD` lists only your files and push the fix, "
+                   "or pass --allow-restore if the revert is intended")
 
 
 # ---- Main's test sentinel ----------------------------------------------------

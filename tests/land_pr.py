@@ -430,16 +430,18 @@ class LandTests(unittest.TestCase):
         self.assertEqual(self.run_land(), 0, self.output)
 
     def test_a_later_edit_does_not_hide_a_dropped_replacement_hunk(self):
-        self.squash_stale("long.txt", self.lines(), self.lines({2: "first replacement\n", 11: "retained\n"}),
+        first = {2: "first replacement\n", 3: "first again\n", 11: "retained\n"}
+        self.squash_stale("long.txt", self.lines(), self.lines(first),
                           self.lines({10: "feature edit\n", 11: "retained\n"}),
-                          later=self.lines({2: "second replacement\n", 11: "retained\n"}))
+                          later=self.lines({**first, 2: "second replacement\n", 3: "second again\n"}))
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("long.txt lacks", self.output)
 
     def test_restoring_a_hunk_and_a_later_adjacent_edit_is_refused(self):
-        self.squash_stale("long.txt", self.lines(), self.lines({2: "first replacement\n", 11: "retained\n"}),
+        first = {2: "first replacement\n", 3: "first again\n", 11: "retained\n"}
+        self.squash_stale("long.txt", self.lines(), self.lines(first),
                           self.lines({10: "feature edit\n", 11: "retained\n"}),
-                          later=self.lines({2: "second replacement\n", 3: "new line 3\n", 11: "retained\n"}))
+                          later=self.lines({**first, 2: "second replacement\n", 3: "second again\n", 4: "new line 4\n"}))
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("long.txt lacks", self.output)
 
@@ -488,11 +490,39 @@ class LandTests(unittest.TestCase):
 
     def test_a_branch_that_keeps_one_hunk_and_drops_another_is_refused(self):
         self.squash_stale("long.txt", self.lines(),
-                          self.lines({2: "line 2\nmain's addition\n", 11: "main's line 11\n"}),
+                          self.lines({2: "line 2\nmain's addition\nand more\n", 11: "main's line 11\n"}),
                           self.lines({10: "feature's line 10\n", 11: "main's line 11\n"}))
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("long.txt lacks", self.output)
         self.assertIsNone(self.merged())
+
+    def test_an_edit_that_puts_one_line_of_a_larger_change_back_lands(self):
+        # Reworking main's new code can arrive at a line it replaced (#11741).
+        self.squash_stale("long.txt", self.lines(),
+                          self.lines({2: "main's line 2\n", 11: "main's line 11\n"}),
+                          self.lines({10: "feature's line 10\n", 11: "main's line 11\n"}))
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_one_line_put_back_for_a_block_is_refused(self):
+        guards = "".join(f"main's guard {n}\n" for n in range(10))
+        self.squash_stale("long.txt", self.lines(),
+                          self.lines({2: guards, 11: "main's line 11\n"}),
+                          self.lines({10: "feature's line 10\n", 11: "main's line 11\n"}))
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("long.txt lacks", self.output)
+
+    def test_a_conflict_resolved_to_the_older_side_is_refused_for_one_line(self):
+        self.advance_main("long.txt", self.lines())
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
+        (self.repo / "long.txt").write_text(self.lines({3: "feature's line 3\n"}))
+        self.commit("feat: edit the file")
+        self.advance_main("long.txt", self.lines({2: "main's line 2\n", 11: "main's line 11\n"}))
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.git(self.repo, "merge", "-q", "--no-edit", "-X", "ours", "origin/main")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("long.txt lacks", self.output)
 
     def test_removing_lines_from_another_hunk_does_not_implicate_a_retained_addition(self):
         before = self.TOP + self.BOTTOM + self.lines()
@@ -503,7 +533,7 @@ class LandTests(unittest.TestCase):
 
     def test_a_branch_that_restores_a_deletion_but_keeps_another_hunk_is_refused(self):
         self.squash_stale("long.txt", self.lines(),
-                          self.lines({2: "", 11: "main's line 11\n"}),
+                          self.lines({2: "", 3: "", 11: "main's line 11\n"}),
                           self.lines({10: "feature's line 10\n", 11: "main's line 11\n"}))
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("long.txt lacks", self.output)
@@ -553,10 +583,10 @@ class LandTests(unittest.TestCase):
         self.assertEqual(self.run_land(), 0, self.output)
 
     def test_a_repeated_old_block_on_main_does_not_hide_a_partial_restore(self):
-        block = "shared a\nshared b\nshared c\nold\nshared d\nshared e\nshared f\n"
+        block = "shared a\nshared b\nshared c\nold\nolder\nshared d\nshared e\nshared f\n"
         before = "first block\n" + block + "second block\n" + block + self.lines()
-        after = before.replace("old\n", "current\n", 1).replace("line 5\n", "retained\n")
-        self.squash_stale("long.txt", before, after, after.replace("current\n", "old\n", 1))
+        after = before.replace("old\nolder\n", "current\nnewer\n", 1).replace("line 5\n", "retained\n")
+        self.squash_stale("long.txt", before, after, after.replace("current\nnewer\n", "old\nolder\n", 1))
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("long.txt lacks", self.output)
 
