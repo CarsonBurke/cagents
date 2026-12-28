@@ -349,7 +349,7 @@ impl Inbox {
 mod tests {
     use super::*;
     use crate::agent::Provider;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn terminal_socket_wakes_for_authenticated_lifecycle_reports() {
@@ -427,6 +427,20 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"replacement");
     }
 
+    /// Sweeps the one dead socket in `directory`. A process that another test
+    /// is just starting holds a copy of every open socket until its program
+    /// runs, so the socket can live a moment longer than its holder.
+    fn sweep_one(directory: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match sweep_stale_in(directory).unwrap() {
+                0 => assert!(Instant::now() < deadline, "the dead socket stays"),
+                swept => return assert_eq!(swept, 1),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn sweep_removes_only_dead_report_sockets_without_waking_live_receivers() {
         let temp = tempfile::tempdir().unwrap();
@@ -467,7 +481,7 @@ mod tests {
         let short_socket = UnixDatagram::bind(&short_name_socket_path).unwrap();
         drop(short_socket);
 
-        assert_eq!(sweep_stale_in(temp.path()).unwrap(), 1);
+        sweep_one(temp.path());
         assert!(!dead_path.exists(), "dead report socket must be swept");
         assert!(live_path.exists(), "live report socket must remain");
         assert!(regular_path.exists(), "regular file must remain");
@@ -514,7 +528,7 @@ mod tests {
         drop(dead_endpoint);
         assert!(dead_path.exists());
 
-        assert_eq!(sweep_stale_in(&deep).unwrap(), 1);
+        sweep_one(&deep);
         assert!(!dead_path.exists());
     }
 }

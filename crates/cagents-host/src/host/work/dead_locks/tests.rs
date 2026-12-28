@@ -25,6 +25,10 @@ impl Fixture {
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&processes).unwrap();
         git(&root, &["init", "-q", "-b", "main"]);
+        // Only the maintenance that a test asks for runs, and it is over by
+        // then. Any other holds and removes the lock these tests put there.
+        git(&root, &["config", "maintenance.auto", "false"]);
+        git(&root, &["config", "maintenance.autoDetach", "false"]);
         git(
             &root,
             &["commit", "-q", "--allow-empty", "-m", "Begin the project"],
@@ -158,9 +162,6 @@ enum Kept {
 fn lost_commit(kept: Kept) -> (Fixture, String, PathBuf) {
     let fixture = Fixture::new();
     let root = &fixture.root;
-    // Only the maintenance that a test asks for runs, and it is over by then.
-    git(root, &["config", "maintenance.auto", "false"]);
-    git(root, &["config", "maintenance.autoDetach", "false"]);
     git(root, &["checkout", "-q", "-b", "lost"]);
     fs::write(root.join("lost.txt"), "keep this commit").unwrap();
     git(root, &["add", "lost.txt"]);
@@ -613,7 +614,6 @@ fn a_clock_set_while_packing_keeps_the_lock() {
 fn a_repository_that_borrows_objects_is_not_packed() {
     let fixture = Fixture::new();
     let root = &fixture.root;
-    git(root, &["config", "maintenance.auto", "false"]);
     git(root, &["commit", "-q", "--allow-empty", "-m", "Shared"]);
     git(root, &["repack", "-q", "-a", "-d"]);
     let lender = fixture.directory.path().join("lender");
