@@ -33,6 +33,7 @@ use uuid::Uuid;
 mod draft_view;
 mod formatting;
 mod more_menu;
+mod page;
 mod rows;
 mod run_page;
 mod run_result;
@@ -225,8 +226,9 @@ pub enum Action {
     DiscardDraft(u64),
     Save,
     Field(Field, String),
-    Provider(usize),
-    Account(usize),
+    /// Chooses the agent its runs use, as an index into the providers, and the
+    /// account it works on; see [`Draft::agent_choices`].
+    Agent(usize, DraftAccount),
     Model(ModelChoice),
     Effort(Option<String>),
     /// Chooses whose events start it and where it runs, from
@@ -246,13 +248,10 @@ pub enum Action {
     AtOnce(usize),
     Schedule(usize),
     Weekday(usize),
-    Reuse(bool),
-    Pinned(bool),
-    /// Chooses how long its agent stays for the next run, from
-    /// [`Draft::reuse_times`].
-    ReuseTime(usize),
+    /// Chooses how long one chat serves its runs: only the run it was made
+    /// for, or, one further on, one of [`Draft::reuse_times`].
+    Keep(usize),
     Precheck(bool),
-    ToggleAdvanced,
     /// Shows or hides the selected automation's instructions and launch
     /// settings, which fold beneath its actions.
     ToggleLaunchSettings,
@@ -683,7 +682,7 @@ struct Confirmation {
 
 /// The account a draft's runs use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DraftAccount {
+pub enum DraftAccount {
     /// Each run is routed as it starts, as new chats are.
     Auto,
     /// One of the draft's accounts, by its index there.
@@ -812,7 +811,6 @@ pub struct Draft {
     /// How long its agent stays for the next run, when it reuses one.
     reuse_minutes: Option<u32>,
     precheck: bool,
-    advanced: bool,
     /// The built-in it began as, which saving keeps.
     builtin: Option<builtin::Reference>,
     prompt: text_editor::Content<cosmic::Renderer>,
@@ -892,7 +890,6 @@ impl Draft {
             reuse: false,
             reuse_minutes: None,
             precheck: false,
-            advanced: false,
             prompt: text_editor::Content::new(),
             command: None,
             command_name: String::new(),
@@ -911,7 +908,6 @@ impl Draft {
             value.blocked = automation.blocked.is_some();
             value.fill(&automation.definition);
         }
-        value.reveal_hidden_settings();
         value.refresh_timezone_matches();
         value.baseline = Some(value.values());
         value
@@ -1107,7 +1103,6 @@ impl Draft {
     fn start_on(&mut self, index: usize, models: &Models) {
         self.provider = index;
         self.choose_model(ModelChoice::Default, models);
-        self.reveal_hidden_settings();
         self.baseline = Some(self.values());
     }
 
@@ -1162,7 +1157,8 @@ impl Draft {
             schedule: self.schedule,
             weekday: self.weekday,
             reuse: self.reuse,
-            reuse_minutes: self.reuse_minutes,
+            // One left from another choice is not saved without it.
+            reuse_minutes: self.reuse_minutes.filter(|_| self.reuse),
             precheck: self.precheck,
             prompt: self.prompt.text(),
             command: self.command,
@@ -1172,7 +1168,7 @@ impl Draft {
         }
     }
     /// The reuse times offered: [`REUSE_TIMES`], with the saved and chosen
-    /// times when neither is among them, shortest first after "Never".
+    /// times when neither is among them, shortest first and no limit last.
     fn reuse_times(&self) -> Vec<Option<u32>> {
         let mut times = REUSE_TIMES.to_vec();
         let saved = self
@@ -1184,7 +1180,7 @@ impl Draft {
                 times.push(time);
             }
         }
-        times.sort();
+        times.sort_by_key(|time| (time.is_none(), *time));
         times
     }
 
@@ -1503,7 +1499,6 @@ impl Draft {
         let mut draft = Self::new(targets, accounts, None);
         let target = targets.first()?.target.clone();
         draft.fill(&builtin::default(key, target)?);
-        draft.reveal_hidden_settings();
         draft.baseline = Some(draft.values());
         Some(draft)
     }
@@ -1546,7 +1541,6 @@ impl Draft {
         {
             self.reuse_minutes = minutes;
         }
-        self.reveal_hidden_settings();
         true
     }
 
@@ -1606,17 +1600,6 @@ impl Draft {
                 .is_some_and(|(target, account)| target.may_leave.contains(&account.id))
     }
 
-    /// Whether it names an account that somebody chose for it, as far as can
-    /// be told: an older automation on its target's default was only saved with
-    /// it.
-    fn names_chosen_account(&self) -> bool {
-        let DraftAccount::Listed(account) = self.account else {
-            return false;
-        };
-        self.account_chosen
-            || self.accounts.get(account).map(|account| &account.id) != self.default_account()
-    }
-
     /// The account its target starts the chosen provider's work on.
     fn default_account(&self) -> Option<&AccountId> {
         self.targets[self.working_target()?]
@@ -1635,35 +1618,38 @@ impl Draft {
         models.of(provider(self.provider), account)
     }
 
-    /// The accounts offered for the chosen provider, after Auto.
-    fn account_choices(&self) -> Vec<DraftAccount> {
-        let listed = self
-            .accounts
-            .iter()
-            .enumerate()
-            .filter(|(_, account)| account.provider == provider(self.provider))
-            .map(|(index, _)| DraftAccount::Listed(index));
-        std::iter::once(DraftAccount::Auto).chain(listed).collect()
-    }
-
-    /// Whether it can't be saved until something under "Show more settings"
-    /// is chosen.
-    fn needs_hidden_choice(&self) -> bool {
-        self.account == DraftAccount::Gone
-            || (self.answers_prompts()
-                && crate::automations::prompts::read_only_mode(provider(self.provider)).is_none())
-    }
-
-    /// Opens "Show more settings" when something there was chosen, so that it
-    /// is seen, or has to be. A saved automation's name is above it.
-    fn reveal_hidden_settings(&mut self) {
-        self.advanced = self.needs_hidden_choice()
-            || self.provider != 0
-            || self.names_chosen_account()
-            || !self.launch.model.is_empty()
-            || self.launch.effort.is_some()
-            || self.precheck
-            || self.reuse;
+    /// The agents offered with their accounts, by what each is called: any
+    /// account first, then each of its own.
+    fn agent_choices(
+        &self,
+        turned_off: &BTreeSet<Provider>,
+    ) -> Vec<(String, (usize, DraftAccount))> {
+        let mut choices = Vec::new();
+        for index in self.offered_providers(turned_off) {
+            let provider = provider(index);
+            let agent = provider.label();
+            let listed = self
+                .accounts
+                .iter()
+                .enumerate()
+                .filter(|(_, account)| account.provider == provider)
+                .collect::<Vec<_>>();
+            choices.push((
+                if listed.is_empty() {
+                    agent.to_owned()
+                } else {
+                    format!("{agent} · any account")
+                },
+                (index, DraftAccount::Auto),
+            ));
+            choices.extend(listed.into_iter().map(|(account, choice)| {
+                (
+                    format!("{agent} · {}", choice.label),
+                    (index, DraftAccount::Listed(account)),
+                )
+            }));
+        }
+        choices
     }
 
     /// Validates the shell-command trigger fields as entered.
@@ -1712,21 +1698,6 @@ impl Draft {
             interval_seconds,
             timeout_seconds,
         })
-    }
-
-    /// Whether a refusal to save is about something under "Show more
-    /// settings": a model's effort, or anything once what, when and where are
-    /// filled in.
-    fn refused_for_hidden_setting(&self, models: &Models) -> bool {
-        let visible_trigger_valid = match self.trigger {
-            0 => self.schedule().is_ok(),
-            SHELL_COMMAND_TRIGGER => self.shell_command_when().is_ok(),
-            _ => true,
-        };
-        self.launch.check(self.models(models)).is_err()
-            || ((self.runs_command().is_some() || !self.prompt.text().trim().is_empty())
-                && (self.has_own_folder() || self.working_target().is_some())
-                && visible_trigger_valid)
     }
 
     #[cfg(test)]
@@ -1819,8 +1790,7 @@ impl Draft {
             DraftAccount::Listed(index) => self.accounts.get(index).map(|account| &account.id),
             DraftAccount::Gone => {
                 return Err(
-                    "The account it was saved with is no longer listed. Choose Auto or another account"
-                        .into(),
+                    "The account it was saved with is no longer listed. Choose another".into(),
                 );
             }
         };
@@ -2792,20 +2762,16 @@ impl State {
             | Action::Save
             | Action::SaveAndEnable
             | Action::Field(..)
-            | Action::Account(..)
             | Action::Model(..)
             | Action::Effort(..)
-            | Action::Reuse(..)
             | Action::Command(..)
             | Action::CommandInput(..)
             | Action::Precheck(..) => self.draft.is_some(),
-            Action::ReuseTime(index) => self
+            Action::Keep(index) => self
                 .draft
                 .as_ref()
-                .is_some_and(|draft| *index < draft.reuse_times().len()),
-            Action::Provider(index) => self.draft.as_ref().is_some_and(|draft| {
-                *index < AUTOMATION_PROVIDERS.len() && *index != draft.provider
-            }),
+                .is_some_and(|draft| *index <= draft.reuse_times().len()),
+            Action::Agent(index, _) => self.draft.is_some() && *index < AUTOMATION_PROVIDERS.len(),
             Action::Target(index) => self
                 .draft
                 .as_ref()
@@ -2906,9 +2872,6 @@ impl State {
                 self.request(Pending::Save, request)
             }
             Err(error) => {
-                if draft.refused_for_hidden_setting(&self.models) {
-                    draft.advanced = true;
-                }
                 self.set_error(error, true);
                 None
             }
@@ -3077,12 +3040,7 @@ impl State {
                 let why = crate::design::failure_cause(&refusal);
                 self.set_error(format!("{SAVE_UNKNOWN}\n{why}"), true);
             }
-            None => {
-                // The daemon doesn't say which field it refused, and the
-                // visible ones passed here: show the rest beside it.
-                draft.advanced = true;
-                self.set_error(refusal, true);
-            }
+            None => self.set_error(refusal, true),
         }
         None
     }
@@ -4999,10 +4957,7 @@ impl State {
                         draft.choose_account(DraftAccount::Auto);
                         draft.choose_model(ModelChoice::Default, &self.models);
                         draft.permission.clear();
-                        // Its agent was changed for it, which is to be seen.
-                        draft.advanced = true;
                     }
-                    draft.advanced |= draft.needs_hidden_choice();
                 }
             }
             Action::Place(place) => {
@@ -5093,17 +5048,28 @@ impl State {
                     }
                 }
             }
-            Action::Provider(index) if index < AUTOMATION_PROVIDERS.len() => {
-                if let Some(draft) = &mut self.draft
-                    && draft.provider != index
-                {
-                    draft.provider = index;
+            Action::Agent(index, account) if index < AUTOMATION_PROVIDERS.len() => {
+                if let Some(draft) = &mut self.draft {
+                    if draft.provider != index {
+                        draft.provider = index;
+                        // Model IDs, effort names and permissions belong to
+                        // one provider.
+                        draft.choose_account(DraftAccount::Auto);
+                        draft.choose_model(ModelChoice::Default, &self.models);
+                        draft.permission.clear();
+                    }
                     // An account belongs to one provider.
-                    draft.choose_account(DraftAccount::Auto);
-                    // Model IDs, effort names and permissions belong to one
-                    // provider.
-                    draft.choose_model(ModelChoice::Default, &self.models);
-                    draft.permission.clear();
+                    let offered = match account {
+                        DraftAccount::Auto => true,
+                        DraftAccount::Listed(listed) => draft
+                            .accounts
+                            .get(listed)
+                            .is_some_and(|account| account.provider == provider(index)),
+                        DraftAccount::Gone => false,
+                    };
+                    if offered {
+                        draft.choose_account(account);
+                    }
                 }
             }
             Action::Model(choice) => {
@@ -5114,13 +5080,6 @@ impl State {
             Action::Effort(effort) => {
                 if let Some(draft) = &mut self.draft {
                     draft.launch.effort = effort;
-                }
-            }
-            Action::Account(index) => {
-                if let Some(draft) = &mut self.draft
-                    && let Some(choice) = draft.account_choices().get(index)
-                {
-                    draft.choose_account(*choice);
                 }
             }
             Action::Target(index) => {
@@ -5188,31 +5147,22 @@ impl State {
                     draft.weekday = index;
                 }
             }
-            Action::Reuse(value) => {
+            Action::Keep(index) => {
                 if let Some(draft) = &mut self.draft {
-                    draft.reuse = value;
-                }
-            }
-            Action::Pinned(value) => {
-                if let Some(draft) = &mut self.draft {
-                    draft.pinned = value;
-                }
-            }
-            Action::ReuseTime(index) => {
-                if let Some(draft) = &mut self.draft
-                    && let Some(time) = draft.reuse_times().get(index).copied()
-                {
-                    draft.reuse_minutes = time;
+                    match index.checked_sub(1) {
+                        None => draft.reuse = false,
+                        Some(index) => {
+                            if let Some(time) = draft.reuse_times().get(index).copied() {
+                                draft.reuse = true;
+                                draft.reuse_minutes = time;
+                            }
+                        }
+                    }
                 }
             }
             Action::Precheck(value) => {
                 if let Some(draft) = &mut self.draft {
                     draft.precheck = value;
-                }
-            }
-            Action::ToggleAdvanced => {
-                if let Some(draft) = &mut self.draft {
-                    draft.advanced = !draft.advanced;
                 }
             }
             Action::ToggleLaunchSettings => {
@@ -5582,55 +5532,24 @@ impl State {
             .spacing(space::S)
             .align_y(Alignment::Center)
             .height(Length::Fixed(crate::design::PRIMARY_CONTROL_SIZE));
-        let opened = |id: Uuid| {
-            self.selected
-                .as_ref()
-                .filter(|selected| selected.id == id)
-                .map(|selected| crate::hidden_text::shown_line(&selected.definition.name))
-        };
-        let trail = if let Some(draft) = &self.draft {
-            // An edit returns to the automation it changes; a new draft to
-            // the view it was started from.
-            Some(match draft.base.and_then(|(id, _)| opened(id)) {
-                Some(name) => breadcrumb(
-                    [(view.into(), None), (name, Some(Action::CancelEdit))],
-                    "Edit",
-                    Some(1),
-                    busy,
-                ),
-                None => breadcrumb(
-                    [(view.into(), Some(Action::CancelEdit))],
-                    if draft.base.is_some() {
-                        "Edit automation"
-                    } else {
-                        "New bot"
-                    },
-                    None,
-                    busy,
-                ),
-            })
-        } else {
-            self.confirmation.as_ref().map(|confirmation| {
-                breadcrumb(
-                    [
-                        (view.into(), None),
-                        (
-                            crate::hidden_text::shown_line(
-                                &confirmation.automation.definition.name,
-                            ),
-                            Some(Action::CancelConfirmation),
-                        ),
-                    ],
-                    match confirmation.request {
-                        Request::SetEnabled { .. } => "Enable",
-                        Request::RunNow { .. } => "Run now",
-                        _ => "Remove",
-                    },
-                    Some(1),
-                    busy,
-                )
-            })
-        };
+        let trail = self.confirmation.as_ref().map(|confirmation| {
+            breadcrumb(
+                [
+                    (view.into(), None),
+                    (
+                        crate::hidden_text::shown_line(&confirmation.automation.definition.name),
+                        Some(Action::CancelConfirmation),
+                    ),
+                ],
+                match confirmation.request {
+                    Request::SetEnabled { .. } => "Enable",
+                    Request::RunNow { .. } => "Run now",
+                    _ => "Remove",
+                },
+                Some(1),
+                busy,
+            )
+        });
         let progress = self.header_progress(busy);
         let Some(trail) = trail else {
             let new = (!busy).then_some(Action::New);
@@ -5671,38 +5590,44 @@ impl State {
         if let Some(progress) = progress {
             row = row.push(progress_indicator(progress));
         }
-        // However long the form, saving it is always in reach. The trail
-        // leads back without saving, so a narrow pane needs no Cancel.
-        if let Some(draft) = &self.draft {
-            let unread = draft
-                .shown_command(&self.commands)
-                .is_err()
-                .then_some("What its command says has to show first");
-            if draft.offers_enable() {
-                row = row
-                    .push(button("Save", Action::Save, !busy))
-                    .push(explained(
-                        crate::ui_controls::button::primary("Save and enable").on_press_maybe(
-                            (!busy && unread.is_none()).then_some(Action::SaveAndEnable),
-                        ),
-                        unread,
-                    ));
-            } else {
-                if !compact {
-                    row = row.push(button("Cancel", Action::CancelEdit, !busy));
-                }
-                // It is read in a moment, and staying on goes by it.
-                let reading = draft.enabled && draft.reads_command();
-                row = row.push(
-                    crate::ui_controls::button::primary("Save")
-                        .on_press_maybe((!busy && !reading).then_some(Action::Save)),
-                );
-            }
-        }
         widget::container(row)
             .padding([space::S, space::L])
             .width(Length::Fill)
             .into()
+    }
+
+    /// The form's header: the bot's name, and leaving or saving. It stays put
+    /// over the form, so that saving is in reach however long that is.
+    fn draft_header<'a>(&'a self, draft: &'a Draft, busy: bool, width: f32) -> Element<'a, Action> {
+        let mut controls = Vec::with_capacity(4);
+        controls.extend(self.header_progress(busy).map(progress_indicator));
+        controls.push(button("Cancel", Action::CancelEdit, !busy));
+        if draft.offers_enable() {
+            let unread = draft
+                .shown_command(&self.commands)
+                .is_err()
+                .then_some("What its command says has to show first");
+            controls.push(button("Save", Action::Save, !busy));
+            controls.push(explained(
+                crate::ui_controls::button::primary("Save and enable")
+                    .on_press_maybe((!busy && unread.is_none()).then_some(Action::SaveAndEnable)),
+                unread,
+            ));
+        } else {
+            // It is read in a moment, and staying on goes by it.
+            let reading = draft.enabled && draft.reads_command();
+            controls.push(
+                crate::ui_controls::button::primary("Save")
+                    .on_press_maybe((!busy && !reading).then_some(Action::Save))
+                    .into(),
+            );
+        }
+        let top = if width < COMPACT_HEADER_WIDTH {
+            space::M
+        } else {
+            space::XL
+        };
+        page::column(page::title_row(draft.title(), controls), width, top, 0.0).into()
     }
 
     /// What the header says it waits for: the request that keeps the pane
@@ -6402,7 +6327,21 @@ impl State {
         }
         let vertical =
             || cosmic::iced::widget::scrollable::Direction::Vertical(crate::design::scrollbar());
-        let content: Element<'_, Action> = if scrolls {
+        let editing = self.draft.as_ref().filter(|_| self.confirmation.is_none());
+        let content: Element<'_, Action> = if editing.is_some() {
+            // A field Tab reaches below the fold scrolls into view.
+            crate::interaction::overflow_fade_y(
+                crate::interaction::reveal_focus(
+                    widget::scrollable(page::column(content, width, space::L, space::XL))
+                        .id(widget::Id::new("automations.form"))
+                        .direction(vertical())
+                        .class(cosmic::style::iced::Scrollable::Minimal)
+                        .height(Length::Fill)
+                        .width(Length::Fill),
+                ),
+                crate::design::base,
+            )
+        } else if scrolls {
             crate::interaction::overflow_fade_y(
                 widget::scrollable(content.padding(crate::design::with_vertical_rail(
                     cosmic::iced::Padding::from(space::L),
@@ -6503,22 +6442,16 @@ impl State {
         // Its place is kept while there is none: a field typed into beneath it
         // stays the same field as the reason comes and goes.
         let refusal = widget::container(
-            self.draft
-                .as_ref()
-                .filter(|_| self.confirmation.is_none())
+            editing
                 .and_then(|draft| draft.refusal(self.error.as_deref()))
                 .map_or_else(
                     || widget::Space::new().into(),
                     |refusal| {
                         crate::interaction::overflow_fade_y(
-                            widget::scrollable(
-                                widget::container(refusal)
-                                    .padding([space::S, space::L])
-                                    .width(Length::Fill),
-                            )
-                            .direction(vertical())
-                            .class(cosmic::style::iced::Scrollable::Minimal)
-                            .width(Length::Fill),
+                            widget::scrollable(page::column(refusal, width, space::S, 0.0))
+                                .direction(vertical())
+                                .class(cosmic::style::iced::Scrollable::Minimal)
+                                .width(Length::Fill),
                             crate::design::base,
                         )
                     },
@@ -6527,8 +6460,16 @@ impl State {
         .max_height(size.height * STACKED_LIST_SHARE)
         .width(Length::Fill);
         widget::column::with_children(vec![
-            self.header(busy, width),
-            crate::design::horizontal_rule(),
+            match editing {
+                Some(draft) => self.draft_header(draft, busy, width),
+                None => self.header(busy, width),
+            },
+            // The form scrolls away under its header, as a page of Settings
+            // does.
+            match editing {
+                Some(_) => widget::Space::new().into(),
+                None => crate::design::horizontal_rule(),
+            },
             refusal.into(),
             body,
         ])

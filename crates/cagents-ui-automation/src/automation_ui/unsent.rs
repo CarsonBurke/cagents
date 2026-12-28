@@ -176,9 +176,6 @@ impl Draft {
         self.trigger_command = unsent.trigger_command;
         self.trigger_interval = unsent.trigger_interval;
         self.trigger_timeout = unsent.trigger_timeout;
-        self.reveal_hidden_settings();
-        // A new one's name is there too.
-        self.advanced |= self.base.is_none() && !self.name.is_empty();
         self.refresh_timezone_matches();
     }
 }

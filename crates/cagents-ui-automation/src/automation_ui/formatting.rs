@@ -361,7 +361,7 @@ pub(super) fn permission_effect(provider: Provider, mode: Option<&str>, meanwhil
     if mode.is_some_and(|mode| permission_mode::never_asks(provider, mode)) {
         format!("{allows}. A run never stops for approval.")
     } else {
-        format!("{allows}. A run that has to ask stops until you answer it, {meanwhile}.")
+        format!("{allows}. A run that has to ask waits for your answer, {meanwhile}.")
     }
 }
 
@@ -609,20 +609,6 @@ pub fn draft_dialog_discard_id() -> widget::Id {
 /// The editor's first field: what the agent should do.
 pub fn draft_editor_focus_id() -> widget::Id {
     widget::Id::new("automation-draft.instructions")
-}
-/// A field under its `label`, showing `example` while it is empty.
-pub(super) fn input<'a>(
-    label: &'static str,
-    example: impl Into<std::borrow::Cow<'a, str>>,
-    value: &'a str,
-    field: Field,
-) -> Element<'a, Action> {
-    let input = crate::ui_controls::field::text(example, value)
-        .name(label)
-        .on_input(move |value| Action::Field(field, value));
-    widget::column::with_children(vec![crate::design::caption(label).into(), input.into()])
-        .spacing(space::XS)
-        .into()
 }
 /// Which project a list row's automation belongs to. One an event in every
 /// project starts belongs to none: its agent runs in whichever is open.
