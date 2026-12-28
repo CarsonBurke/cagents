@@ -56,7 +56,9 @@ pub(in crate::host) fn install_console(root: &Path) {
 }
 
 /// The offline Codex as `bin/codex` in the fixture `root`, where what it says
-/// on its error output is kept.
+/// on its error output is kept. It ends each turn at once, without the pause
+/// that lets a person watch one: a test that needs a turn under way asks for it
+/// with `running` in `fixture-turn.json`, or with `fixture-turn-pause`.
 #[cfg(target_os = "linux")]
 pub(in crate::host) fn install_codex(root: &Path) {
     std::fs::write(root.join(".cagents-fixture-root"), "").unwrap();
@@ -69,6 +71,7 @@ pub(in crate::host) fn install_codex(root: &Path) {
             r#"#!/bin/sh
 set -eu
 export CODEX_HOME=${{CODEX_HOME:-"$HOME/.codex"}}
+export CAGENTS_TOOL_ROWS_PAUSE=0
 export CAGENTS_TOOL_ROWS_FIXTURE_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.stderr"
 "#,
