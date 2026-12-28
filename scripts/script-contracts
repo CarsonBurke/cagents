@@ -879,7 +879,16 @@ def undefined_names(text, name="<script>"):
                and symbol.get_name() not in defined and not re.fullmatch("__.*__", symbol.get_name())]
     if not unknown:
         return []
-    nodes, lines = [node for node in ast.walk(ast.parse(text)) if hasattr(node, "lineno")], text.split("\n")
+    tree = ast.parse(text)
+    # From Python 3.12 symtable doesn't say that := in a module's own comprehension defines a name of the module.
+    running = [tree]
+    for node in running:  # Grows as it goes.
+        if isinstance(node, ast.NamedExpr):
+            defined.add(node.target.id)
+        running += [child for child in ast.iter_child_nodes(node)
+                    if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))]
+    unknown = [entry for entry in unknown if entry[0] not in defined]
+    nodes, lines = [node for node in ast.walk(tree) if hasattr(node, "lineno")], text.split("\n")
     if any(isinstance(node, ast.ImportFrom) and node.names[0].name == "*" for node in nodes):
         return []
     found = []
@@ -898,7 +907,8 @@ def name_problems(root):
         relative = path.relative_to(root).as_posix()
         try:
             # Without a line number: scripts/land-pr compares these with main's, where the line may be another.
-            problems += [f"{relative}: {f'{inside} uses' if inside else 'uses'} `{name}`, which nothing defines or imports"
+            problems += [f"{relative}: {f'{inside} uses' if inside else 'uses'} `{name}`, which nothing defines or imports; "
+                         "if code run by exec does, mark the line `# noqa: F821`"
                          for name, inside in undefined_names(path.read_text(encoding="utf-8"), relative)]
         except (SyntaxError, ValueError) as error:
             problems.append(f"{relative}: Python can't read it: {error}")
