@@ -532,7 +532,8 @@ looks about once a minute and says so when what it waits for changes.
 - GitHub tests a waiting commit only if no newer one lands before its turn. If
   one did, `ship` says so: release a newer commit, which has the change too.
 - Once `scripts/release-rehearsal` is on main, it has the update to those files
-  [rehearsed](#rehearsing) and tags only a commit that passed.
+  [rehearsed](#rehearsing) and tags only a commit that passed. It asks again for the
+  draft's own archive before it publishes that, also for a tag you pushed by hand.
 
 Without `--commit`, it prefers a commit that is being built, then one whose tests
 have passed. That may not be the newest, so read what it leaves out.

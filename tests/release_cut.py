@@ -3540,6 +3540,7 @@ exit "$status"
         (self.root / "complete-metadata.json").write_text(json.dumps(
             {"assets": {f"cagents-0.2.4-{TARGET}.tar.gz": {"size": 1, "sha256": archive}}}))
         require = f"require {sha} --bundle {archive}"
+        (self.root / f"drafts/v0.2.4/cagents-0.2.4-{TARGET}.tar.gz").write_bytes(b"the draft")
 
         def ship(*verdicts):
             (self.root / "verdicts").write_text("".join(f"{line}\n" for line in verdicts))
@@ -3560,11 +3561,33 @@ exit "$status"
         self.assertIn("cannot tell whether the update to", refused.stderr)
         self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
         result, asked = ship("2 HTTP 502", "3 nobody has rehearsed it", "3 its rehearsal is going on",
-                             "3 its rehearsal is going on", "0")
+                             "3 its rehearsal is going on", "0", "0")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(asked, [require, require, f"ask {sha}", require, require, require])
+        # The last is for the draft's own archive, just before that is published.
+        drafted = f"require {sha} --bundle {hashlib.sha256(b'the draft').hexdigest()}"
+        self.assertEqual(asked, [require, require, f"ask {sha}", require, require, require, drafted])
         self.assertEqual(result.stdout.count("Waiting for the rehearsal of the update: its rehearsal is going on.\n"), 1)
         self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}", cwd=self.origin), sha)
+
+    def test_ship_publishes_no_draft_whose_update_was_not_rehearsed(self):
+        self.tool(self.repo / "scripts/release-rehearsal", """#!/bin/bash
+echo "$*" >> "$FIXTURE/rehearsal.log"
+echo "the draft was gone after the restart" >&2
+exit 1
+""")
+        sha, _ = self.shippable()
+        # Pushed by hand, so nothing looked for a verdict before.
+        self.git("tag", "-a", "v0.2.4", "-m", "v0.2.4", sha)
+        self.git("push", "-q", "origin", "v0.2.4")
+        self.state("draft")
+        refused = self.release("ship")
+        self.assertIn("cannot read the digest of the Linux archive in the draft of v0.2.4", refused.stderr)
+        (self.root / f"drafts/v0.2.4/cagents-0.2.4-{TARGET}.tar.gz").write_bytes(b"the draft")
+        refused = self.release("ship")
+        self.assertIn("failed: the draft was gone after the restart. Give v0.2.4 up, and ship releases the next version: "
+                      "scripts/release abandon 0.2.4 --reason TEXT", refused.stderr)
+        self.assertEqual(self.log("rehearsal.log"), [f"require {sha} --bundle {hashlib.sha256(b'the draft').hexdigest()}"])
+        self.assertEqual(self.publications(), [])
 
     def test_ship_goes_on_from_where_the_release_stands(self):
         sha, digest = self.shippable()

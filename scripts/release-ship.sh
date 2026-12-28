@@ -339,7 +339,7 @@ require_unreleased() {
 
 # Waits until the update to SHA was rehearsed, which it asks for if nobody has.
 await_rehearsal() {
-    local sha=$1 archive digest reason status failures=0 asked=false said=''
+    local sha=$1 archive digest
     if [[ ! -e $REHEARSAL ]]; then
         printf 'No rehearsal of the update to it was looked for: main has none to run yet.\n'
         return 0
@@ -351,12 +351,30 @@ await_rehearsal() {
     gh run download "$BUILD_RUN" -R "$GITHUB_REPOSITORY" -n "qualified-release-metadata-$BUILD_DETAIL" -D "$SHIP_DIR/metadata" >/dev/null \
         && digest=$(jq -er --arg name "$archive" '.assets[$name].sha256' "$SHIP_DIR/metadata/release-metadata.json") \
         || fail "cannot read the digest of $archive in $(run_url "$BUILD_RUN"); run $AGAIN again to go on"
+    require_rehearsal "$sha" "$digest" 'Release a commit with the repair: scripts/release ship'
+}
+
+# The same for the files of TAG's draft. They are those of the qualification that
+# was newest when they were signed, and a tag pushed by hand had none looked for.
+await_draft_rehearsal() {
+    local digest
+    [[ -e $REHEARSAL ]] || return 0
+    digest=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '
+        .assets[] | select(.name == "cagents-'"$VERSION"'-x86_64-unknown-linux-gnu.tar.gz").digest // "" | ltrimstr("sha256:")') || digest=
+    [[ $digest =~ ^[0-9a-f]{64}$ ]] || fail "cannot read the digest of the Linux archive in the draft of $TAG; run $AGAIN again to go on"
+    require_rehearsal "$1" "$digest" "Give $TAG up, and ship releases the next version: scripts/release abandon $VERSION --reason TEXT"
+}
+
+# Waits until the update to the Linux archive DIGEST of SHA was rehearsed. INSTEAD
+# is what to do once it failed.
+require_rehearsal() {
+    local sha=$1 digest=$2 instead=$3 reason status failures=0 asked=false said=''
     while :; do
         status=0
         reason=$("$REHEARSAL" require "$sha" --bundle "$digest" 2>&1 >/dev/null) || status=$?
         case $status in
             0) step 'The update to it was rehearsed'; return 0 ;;
-            1) fail "$TAG is not released, as rehearsing the update to $sha failed: $reason. Release a commit with the repair: scripts/release ship" ;;
+            1) fail "$TAG is not released, as rehearsing the update to $sha failed: ${reason%.}. $instead" ;;
             3)
                 failures=0
                 if [[ $asked == false ]]; then
@@ -520,7 +538,7 @@ read_draft() {
     done
 }
 
-# Waits for the workflow's signed draft, whose jobs it runs again once,
+# Waits for the workflow's signed draft of SHA, whose jobs it runs again once,
 # and publishes it as a nightly, which nobody is offered until its canaries passed.
 ship_draft() {
     local digest
@@ -536,6 +554,7 @@ ship_draft() {
         [[ -z $DRAFT_REASON ]] || fail "$DRAFT_REASON. If the fault is in $TAG itself, give it up, and ship releases the next version: scripts/release abandon $VERSION --reason TEXT"
     fi
     step "Signed $TAG and left it as a draft"
+    await_draft_rehearsal "$1"
     digest=$(published_metadata) || exit 1
     summaries_arguments
     "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --promote "$digest" --summaries "$SUMMARIES_FILE" >/dev/null \
@@ -994,7 +1013,7 @@ ship() {
     fi
     if [[ $state == none || $state == draft ]]; then
         prepare_canaries
-        ship_draft
+        ship_draft "$sha"
         state=prerelease
     fi
     if [[ $state == prerelease ]]; then
