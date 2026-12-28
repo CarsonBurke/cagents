@@ -349,7 +349,8 @@ pub(super) fn view_inner<'a>(
     } else {
         // Keep a stable child slot above Projects so hiding the Bots section
         // during search/attention never shifts the search input's widget index
-        // and drops keyboard focus.
+        // and drops what is typed next. A column leaves out a child of fixed
+        // zero size, so the empty slot shrinks to nothing instead.
         let bots_slot: Element<'_, SidebarAction> = match bots::section(
             &model.bots,
             &state.nav,
@@ -365,7 +366,7 @@ pub(super) fn view_inner<'a>(
                 })
                 .width(Length::Fill)
                 .into(),
-            None => cosmic::iced::widget::Space::new().height(0.0).into(),
+            None => cosmic::iced::widget::Space::new().into(),
         };
         content = content.push(bots_slot);
         content = content.push(
