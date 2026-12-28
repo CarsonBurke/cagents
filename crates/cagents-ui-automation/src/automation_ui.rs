@@ -1782,6 +1782,15 @@ pub fn section_tabs<A: Clone>(
 /// at, in the words the Automations control counts it in.
 const UNSEEN_PAUSE: &str = "Paused until you act";
 
+/// What the person chose over unsaved changes, which waits for whether to
+/// discard them.
+struct HeldBack {
+    generation: u64,
+    action: Action,
+    /// What is asked of the automation it opens, once that is read.
+    asks: Option<(Uuid, Question)>,
+}
+
 #[derive(Default)]
 pub struct State {
     /// The clock and zone a test reads the pane against, in place of the
@@ -1818,7 +1827,7 @@ pub struct State {
     unsent: Vec<crate::automations::UnsentAutomation>,
     /// What it showed in the window's last process, until it shows that.
     returning: Option<Returning>,
-    discard_draft: Option<(u64, Action)>,
+    discard_draft: Option<HeldBack>,
     /// The automation asked for while a command was under way, which opens
     /// once that is done. One that fails stays on screen with why instead.
     open_after_command: Option<Uuid>,
@@ -2290,10 +2299,10 @@ impl State {
     pub fn keep_draft_action(&self) -> Option<Action> {
         self.discard_draft
             .as_ref()
-            .map(|(generation, _)| Action::KeepDraft(*generation))
+            .map(|held| Action::KeepDraft(held.generation))
     }
     pub fn draft_dialog(&self) -> Option<Element<'_, Action>> {
-        let (generation, _) = self.discard_draft.as_ref()?;
+        let generation = self.discard_draft.as_ref()?.generation;
         Some(crate::question::confirmation_surface(
             crate::question::Question::DiscardAutomationDraft,
             widget::column::with_children(vec![
@@ -2304,11 +2313,11 @@ impl State {
             widget::row::with_children(vec![
                 crate::ui_controls::button::secondary("Keep editing")
                     .id(draft_dialog_keep_id())
-                    .on_press(Action::KeepDraft(*generation))
+                    .on_press(Action::KeepDraft(generation))
                     .into(),
                 crate::ui_controls::button::destructive("Discard changes")
                     .id(draft_dialog_discard_id())
-                    .on_press(Action::DiscardDraft(*generation))
+                    .on_press(Action::DiscardDraft(generation))
                     .into(),
             ])
             .spacing(space::S),
@@ -2364,7 +2373,8 @@ impl State {
 
     /// Asks whether to run automation `id` now, as Run now… here does, once the
     /// read that [`Action::Select`] just began is back. What is asked about is
-    /// then what the daemon has. Opens it alone where a draft holds that back.
+    /// then what the daemon has. Where unsaved changes hold that back, it is
+    /// asked once they are discarded.
     pub fn ask_to_run(&mut self, id: Uuid) {
         self.ask_once_read(id, Question::RunAutomationNow);
     }
@@ -2376,6 +2386,11 @@ impl State {
     }
 
     fn ask_once_read(&mut self, id: Uuid, question: Question) {
+        if let Some(held) = &mut self.discard_draft {
+            held.asks =
+                matches!(held.action, Action::Select(next) if next == id).then_some((id, question));
+            return;
+        }
         self.asks = self.pending.and_then(|(sequence, pending)| match pending {
             Pending::Show { id: read } if read == id => Some((sequence, question)),
             _ => None,
@@ -2406,10 +2421,9 @@ impl State {
     pub fn starts_draft(&self, action: &Action) -> bool {
         match action {
             Action::New | Action::Edit | Action::AddBuiltin(_) | Action::RestoreDefault => true,
-            Action::DiscardDraft(generation) => self
-                .discard_draft
-                .as_ref()
-                .is_some_and(|(asked, next)| asked == generation && self.starts_draft(next)),
+            Action::DiscardDraft(generation) => self.discard_draft.as_ref().is_some_and(|held| {
+                held.generation == *generation && self.starts_draft(&held.action)
+            }),
             _ => false,
         }
     }
@@ -2452,6 +2466,20 @@ impl State {
     fn clear_error(&mut self) {
         self.error = None;
         self.error_is_command = false;
+    }
+
+    /// Whether a run or the run history of every automation is shown in the
+    /// list's place.
+    fn covers_list(&self) -> bool {
+        self.run.is_some() || self.is_all_history()
+    }
+
+    /// The list couldn't be read. What covers it was, so says nothing of it.
+    fn list_failed(&mut self, error: String) {
+        self.list_status = ListStatus::Failed(error.clone());
+        if !self.covers_list() {
+            self.set_error(error, false);
+        }
     }
 
     fn set_error(&mut self, error: String, command: bool) {
@@ -2770,9 +2798,7 @@ impl State {
                 .is_some_and(|row| refresh.after.is_some_and(|after| row.id <= after))
             || rows.windows(2).any(|pair| pair[0].id >= pair[1].id)
         {
-            self.list_status =
-                ListStatus::Failed("The automation list reply was inconsistent".into());
-            self.set_error("The automation list reply was inconsistent".into(), false);
+            self.list_failed("The automation list reply was inconsistent".into());
             return;
         }
         let last = rows.last().map(|row| row.id);
@@ -3706,14 +3732,18 @@ impl State {
             if self
                 .discard_draft
                 .as_ref()
-                .is_none_or(|(expected, _)| expected != generation)
+                .is_none_or(|held| held.generation != *generation)
             {
                 return None;
             }
-            let (_, next) = self.discard_draft.take().expect("checked draft intent");
+            let held = self.discard_draft.take().expect("checked draft intent");
             if matches!(action, Action::DiscardDraft(_)) {
                 self.draft = None;
-                return self.apply(next);
+                let effect = self.apply(held.action);
+                if let Some((id, question)) = held.asks {
+                    self.ask_once_read(id, question);
+                }
+                return effect;
             }
             return None;
         }
@@ -3835,8 +3865,7 @@ impl State {
                         let error = result
                             .err()
                             .unwrap_or_else(|| "The automation list reply was inconsistent".into());
-                        self.list_status = ListStatus::Failed(error.clone());
-                        self.set_error(error, false);
+                        self.list_failed(error);
                     }
                 }
                 return None;
@@ -3875,7 +3904,8 @@ impl State {
                         pending,
                         Pending::List { append: false } | Pending::RefreshList
                     ) {
-                        self.list_status = ListStatus::Failed(error.clone());
+                        self.list_failed(error);
+                        return None;
                     }
                     // That there is nothing to do is no failure, though it
                     // comes as one, beneath what couldn't be done.
@@ -4327,7 +4357,7 @@ impl State {
                 return self.read_list();
             }
             // What covers the list is read first, then the list, in turns.
-            let covered = self.run.is_some() || self.is_all_history();
+            let covered = self.covers_list();
             if self.list_changed && (!self.page_owed() || (covered && self.list_next)) {
                 self.list_next = false;
                 self.list_changed = false;
@@ -4418,7 +4448,11 @@ impl State {
         ) && self.draft_dirty()
         {
             self.discard_generation = self.discard_generation.wrapping_add(1);
-            self.discard_draft = Some((self.discard_generation, action));
+            self.discard_draft = Some(HeldBack {
+                generation: self.discard_generation,
+                action,
+                asks: None,
+            });
             return None;
         }
         // Reading more context or moving an editor cursor is not an

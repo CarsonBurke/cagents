@@ -1827,6 +1827,7 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                self.resolve_draft_notice();
                 self.dialogs.transient_work_close = None;
                 cosmic::task::message(Message::WindowCloseRequested(window))
             }

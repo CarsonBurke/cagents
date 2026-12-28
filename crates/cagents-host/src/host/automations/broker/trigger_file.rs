@@ -3,7 +3,9 @@
 //!
 //! A file of the daemon's own beside its database, whole at every write. One
 //! that makes no sense is set aside, for a person to look at, and every command
-//! is checked at once. One that can't be read just now stays, and is read later.
+//! is checked at once. One that can't be read just now stays, and is read later;
+//! one that still can't be after a while is set aside too, since nothing new
+//! could be kept otherwise.
 
 use std::{
     io::{self, Read},
@@ -24,14 +26,14 @@ pub(super) const NAME: &str = "automation-triggers.json";
 pub(super) struct TriggerFile {
     pub(super) path: PathBuf,
     /// What the last daemon kept there couldn't be read yet, so it must not be
-    /// written over.
-    pub(super) unread: bool,
+    /// written over. From this time on it is set aside instead.
+    pub(super) unread: Option<Instant>,
 }
 
 impl TriggerFile {
     pub(super) fn open(path: PathBuf, now: Instant, now_ms: u64) -> (Self, CommandTriggers) {
         let read = read_or_set_aside(&path, now, now_ms);
-        let unread = read.is_err();
+        let unread = read.is_err().then(|| now + KEEP_TRYING);
         let triggers = read.unwrap_or_else(|error| {
             tracing::warn!(%error, "cannot read when bots' trigger commands last ran");
             CommandTriggers::new()
@@ -39,6 +41,9 @@ impl TriggerFile {
         (Self { path, unread }, triggers)
     }
 }
+
+/// How long a file that can't be read is left where it is.
+pub(super) const KEEP_TRYING: Duration = Duration::from_secs(5 * 60);
 
 /// More than any set of bots holds: what one trigger does is a few hundred KiB
 /// at most.

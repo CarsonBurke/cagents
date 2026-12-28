@@ -5503,7 +5503,7 @@ fn a_daemon_that_restarts_goes_on_from_the_last_check_of_each_trigger() {
     let path = directory.path().join(trigger_file::NAME);
     *handle.0.trigger_file.lock().unwrap() = Some(TriggerFile {
         path: path.clone(),
-        unread: false,
+        unread: None,
     });
     let restart = |later: u64| {
         let now = service::now().unwrap() + later;
@@ -5606,7 +5606,7 @@ fn a_trigger_file_that_cannot_be_read_yet_is_not_written_over() {
     };
     *handle.0.trigger_file.lock().unwrap() = Some(TriggerFile {
         path: path.clone(),
-        unread: false,
+        unread: None,
     });
     hold("kept");
     let kept = std::fs::read(&path).unwrap();
@@ -5615,7 +5615,7 @@ fn a_trigger_file_that_cannot_be_read_yet_is_not_written_over() {
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
     let (file, read) = TriggerFile::open(path.clone(), Instant::now(), 0);
-    assert!(file.unread && read.is_empty());
+    assert!(file.unread.is_some() && read.is_empty());
     *handle.0.trigger_file.lock().unwrap() = Some(file);
     *handle.0.command_triggers.lock().unwrap() = read;
     hold("new");
@@ -5634,6 +5634,37 @@ fn a_trigger_file_that_cannot_be_read_yet_is_not_written_over() {
     assert_eq!(texts(&handle.0.command_triggers.lock().unwrap()), both);
     let read = trigger_file::read(&path, Instant::now(), 0).unwrap().0;
     assert_eq!(texts(&read), both);
+}
+
+/// Otherwise nothing found from then on would outlast the daemon.
+#[test]
+fn a_trigger_file_that_never_can_be_read_is_set_aside_after_a_while() {
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let (bot, _) = command_bot(directory.path(), &handle, automation.definition, "exit 1");
+    let path = directory.path().join(trigger_file::NAME);
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("inside"), "a person's").unwrap();
+    let (mut file, _) = TriggerFile::open(path.clone(), Instant::now(), 0);
+    let give_up = file.unread.unwrap();
+    assert!(give_up > Instant::now() + trigger_file::KEEP_TRYING / 2);
+    file.unread = Some(Instant::now());
+    *handle.0.trigger_file.lock().unwrap() = Some(file);
+
+    let output = TriggerOutput {
+        text: "new".into(),
+        digest: blake3::hash(b"new"),
+    };
+    let key = (bot.id, bot.execution_revision, 0);
+    let hour = Duration::from_secs(60 * 60);
+    handle.take_up_check(&host, key, hour, command_of(&bot), Ok(output));
+    let read = trigger_file::read(&path, Instant::now(), 0).unwrap().0;
+    assert_eq!(read[&key].held.as_ref().unwrap().output.text, "new");
+    let aside = std::fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("inside"))
+        .find(|inside| inside.exists())
+        .expect("what was in its place is kept");
+    assert_eq!(std::fs::read_to_string(aside).unwrap(), "a person's");
 }
 
 #[test]

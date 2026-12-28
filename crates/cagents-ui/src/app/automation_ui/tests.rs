@@ -982,15 +982,19 @@ fn automation_draft_prompt_behind_higher_modal_preserves_covering_focus() {
 fn a_bot_whose_last_run_failed_says_so_in_its_row() {
     let mut row = automation().summary(Some(FiringState::Succeeded));
     assert_eq!(super::bot_warning(&row), None);
+    let failed = |row: &crate::automations::Summary| {
+        let warning = super::bot_warning(row).unwrap();
+        assert!(warning.failed);
+        warning.reason
+    };
     row.last_state = Some(FiringState::Failed);
-    assert_eq!(super::bot_warning(&row).unwrap(), "Last run failed");
+    assert_eq!(failed(&row), "Last run failed");
     row.failed_because = Some("\nNo such folder\nat line 3".into());
-    assert_eq!(
-        super::bot_warning(&row).unwrap(),
-        "Last run failed: No such folder"
-    );
+    assert_eq!(failed(&row), "Last run failed: No such folder");
     row.failed_because = Some("a".repeat(300));
-    assert!(super::bot_warning(&row).unwrap().ends_with("aa…"));
+    assert!(failed(&row).ends_with("aa…"));
     row.paused_because = Some("Its project was closed.".into());
-    assert_eq!(super::bot_warning(&row).unwrap(), "Its project was closed.");
+    let paused = super::bot_warning(&row).unwrap();
+    assert_eq!(paused.reason, "Its project was closed.");
+    assert!(!paused.failed);
 }

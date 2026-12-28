@@ -25725,6 +25725,36 @@ fn bot_initials_uses_first_two_words_with_single_word_fallback() {
     assert_eq!(bot_initials("   "), "?");
 }
 
+/// As its chat is marked under its project. What holds a bot up is not that.
+#[test]
+fn a_bot_whose_last_run_failed_is_marked_as_a_failed_agent_is() {
+    let mut bot = SidebarBot {
+        id: uuid::Uuid::from_u128(30),
+        revision: 1,
+        name: "Nightly Triage".into(),
+        pinned: true,
+        enabled: true,
+        working: false,
+        attention: true,
+        unread: 0,
+        warning: None,
+        trigger_summary: "Daily at 09:00".into(),
+        trigger_count: 1,
+        builtin_key: None,
+        selected: false,
+    };
+    for (failed, news) in [
+        (true, rail::News::Agent(AttentionState::Failed)),
+        (false, rail::News::Warning),
+    ] {
+        bot.warning = Some(BotWarning {
+            reason: "Last run failed".into(),
+            failed,
+        });
+        assert_eq!(bots::bot_rail_badges(&bot).news, Some(news));
+    }
+}
+
 #[test]
 fn normal_sidebar_search_filters_bots_and_hides_section_when_zero_match() {
     let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);

@@ -298,6 +298,15 @@ pub enum SidebarDataState {
     Error(String),
 }
 
+/// Why a bot needs a look.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotWarning {
+    pub reason: String,
+    /// Whether that is only that its last run failed, which is marked as a
+    /// failed agent is, rather than something that holds the bot up.
+    pub failed: bool,
+}
+
 /// One bot presented in the sidebar's Bots section or in Bot Mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarBot {
@@ -309,7 +318,7 @@ pub struct SidebarBot {
     pub working: bool,
     pub attention: bool,
     pub unread: usize,
-    pub warning: Option<String>,
+    pub warning: Option<BotWarning>,
     pub trigger_summary: String,
     pub trigger_count: usize,
     pub builtin_key: Option<String>,
