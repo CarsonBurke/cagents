@@ -1717,7 +1717,8 @@ unittest.main()
                     self.assertEqual(self.run_land(*options), land.REFUSED, self.output)
                     self.assertIn("#7 does not compile for a Mac, https://runs/500:\n"
                                   "  src/lib.rs:3: error: no `Ordering` in the root\n", self.output)
-                    self.assertIn("If this isn't yours, merge main.", self.output)
+                    self.assertIn("If this isn't yours, merge main. If you are mending main, its error may have hidden this one: "
+                                  "--allow-red-main lands your PR", self.output)
         self.assertIsNone(self.merged())
         self.assertEqual((self.mac_starts(), self.sleeps), ([], []))
         self.assertEqual(self.run_land("--allow-red-main"), 0, self.output)

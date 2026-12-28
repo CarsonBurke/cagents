@@ -2904,7 +2904,7 @@ lints, warnings and tests' code, which stop no release, to the main build sentin
 one of those lanes, and says on its next run what came of it. From what `main`'s last
 run built, compiling takes half a minute for a change to the app or the daemon alone and
 four minutes for one to the crate they share, after about a minute of setup; from nothing
-it takes nine. The branch needs this version of the workflow, so merge `main` into an
+it takes six. The branch needs this version of the workflow, so merge `main` into an
 older one. A newer head's run replaces an older one's. What was found, and when it stops
 the landing, is under [Landing a pull request](#landing-a-pull-request).
 
@@ -3566,11 +3566,15 @@ For a change of any size to what the `cli`, `host` or `ui` lane builds, it start
 later for the answer. The landing refuses a change with an error there, unless `main`
 failed before the branch left it with an error the branch still has, or a run of `main`
 since found all of the branch's errors. It also lands while the first run of `main` that
-has the branch's base is still going. If the error isn't yours, merge `main` in. A pass holds for later heads until the change to
-those lanes differs; an error only for the head that has it. The landing doesn't start
-the check. It waits a minute at most for one that is running, and without an answer it
-says so and lands: the sentinel then finds what slipped through. `--allow-red-main`
-lands without asking.
+has the branch's base is still going.
+
+If the error isn't yours, merge `main` in. A PR that mends `main` may uncover an error
+that the first one hid: `--allow-red-main`, which skips the check, lands it.
+
+A pass holds for later heads until the change to those lanes differs; an error only for
+the head that has it. The landing doesn't start the check. It waits a minute at most for
+one that is running, and without an answer it says so and lands: the sentinel then finds
+what slipped through.
 
 ```sh
 scripts/land-pr 1234 -R CarsonBurke/cagents --expect-head FULL_SHA

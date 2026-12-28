@@ -1276,7 +1276,8 @@ def check_macos(root, repository, number, branch, change, dry_run):
         say(f"{found}\nThis stops no landing, as nothing says yet whether {BASE} fails too")
     else:
         raise Stop(REFUSED, f"{found}\nNo release could be made with it. Mend it and push; `mise run check:macos:LANE` finds the "
-                   f"same. If this isn't yours, merge {BASE}. --allow-red-main lands it anyway")
+                   f"same. If this isn't yours, merge {BASE}. If you are mending {BASE}, its error may have hidden this one: "
+                   "--allow-red-main lands your PR all the same")
 
 
 def tell_lane_runs(root, repository, number, branch, change):
