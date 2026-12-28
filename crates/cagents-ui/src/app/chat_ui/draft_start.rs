@@ -3312,10 +3312,40 @@ impl Cagents {
                 }
                 self.chat_send(target, Command::SetPermissionMode { mode }, false)
             }
+            IdleResumeAction::AllowEdits => {
+                // The chat may be back in another mode than it was left in.
+                if !self.edits_still_offered(target) {
+                    return Task::none();
+                }
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.mode_to_remember = None;
+                }
+                let mode = EDITING_MODE.to_owned();
+                self.chat_send(target, Command::SetPermissionMode { mode }, false)
+            }
             IdleResumeAction::Command(command) => {
                 self.handle_chat_ui(Action::Command(target, command))
             }
         }
+    }
+
+    /// Whether "Allow edits", drawn or pressed a while ago, still changes
+    /// nothing else about `target`'s permissions. The composer says so if not.
+    pub(super) fn edits_still_offered(&mut self, target: Target) -> bool {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return false;
+        };
+        let offered = runtime.offers_edits();
+        // Pressed twice, it has done its work.
+        if !offered && runtime.chosen_permission_mode() != Some(EDITING_MODE) {
+            // Closed, so the note shows.
+            runtime.permission_picker = false;
+            runtime.composer_actions = false;
+            runtime.note_attempt(
+                "Allow edits no longer fits this chat's permissions, so they didn't change. Choose them in the permissions menu.",
+            );
+        }
+        offered
     }
 
     /// Sends a model or permission `command` chosen in `target`'s pane, or

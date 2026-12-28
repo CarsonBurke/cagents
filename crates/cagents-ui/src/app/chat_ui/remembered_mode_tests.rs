@@ -157,7 +157,7 @@ fn a_mode_a_running_conversation_takes_starts_new_drafts() {
 fn allow_edits(app: &mut Cagents, card: CardId) {
     let runtime = chat_runtime(app, card);
     assert!(runtime.offers_edits());
-    let action = Action::PermissionMode(runtime.target, EDITING_MODE.into(), false);
+    let action = Action::AllowEdits(runtime.target);
     drop(app.update(Message::ChatUi(action)));
 }
 
@@ -260,6 +260,77 @@ fn allowing_edits_during_a_turn_changes_nothing() {
     assert_eq!(runtime.mode_to_remember, None);
     assert_eq!(runtime.chosen_permission_mode(), Some("readOnly"));
     assert_eq!(app.settings.chat_permission_mode(Provider::Codex), None);
+}
+
+/// A button that was drawn for one mode may be pressed in the next, where it
+/// would change more than edits.
+#[test]
+fn allowing_edits_checks_the_mode_it_is_pressed_in() {
+    for (mode, says) in [
+        ("untrusted/read-only", true),
+        ("never/read-only", true),
+        (EDITING_MODE, false),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_codex(&mut app, "late-edits", "readOnly");
+        let target = chat_runtime(&app, card).target;
+        assert!(chat_runtime(&app, card).offers_edits());
+        Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).permission_mode =
+            Some(mode.into());
+        drop(app.update(Message::ChatUi(Action::AllowEdits(target))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle(), "{mode}");
+        assert_eq!(runtime.chosen_permission_mode(), Some(mode));
+        assert_eq!(runtime.composer_note().is_some(), says, "{mode}");
+    }
+}
+
+/// A press that wakes a parked chat goes once its provider is back, by when
+/// the chat may be in another mode.
+#[test]
+fn allowing_edits_checks_the_mode_a_parked_chat_wakes_in() {
+    for (mode, goes) in [
+        ("readOnly", true),
+        ("untrusted/read-only", false),
+        ("never/read-only", false),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_codex(&mut app, "parked-edits", "readOnly");
+        let runtime = chat_runtime(&app, card);
+        let target = runtime.target;
+        let handle = runtime.handle().unwrap().clone();
+        let mut snapshot = (*runtime.snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.ready = false;
+        snapshot.exited = true;
+        snapshot.provider_parked = true;
+        handle.publish_snapshot_for_test(snapshot.clone());
+        drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+        assert!(chat_runtime(&app, card).can_send_after_idle_resume());
+
+        allow_edits(&mut app, card);
+        let held = chat_runtime(&app, card).idle_resume.clone();
+        assert!(matches!(held, Some((_, IdleResumeAction::AllowEdits))));
+        assert!(chat_runtime(&app, card).commands.is_idle());
+
+        let attempt = app.chat_ui.attempt(card).expect("the parked chat wakes");
+        let (attempted, session) = (attempt.target, attempt.session.clone());
+        snapshot.generation += 1;
+        snapshot.ready = true;
+        snapshot.exited = false;
+        snapshot.provider_parked = false;
+        snapshot.permission_mode = Some(mode.into());
+        let handle = Arc::new(ClientHandle::fixture(session, snapshot));
+        super::tests::answer_start(&mut app, attempted, Ok(handle));
+
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.idle_resume.is_none(), "{mode}");
+        assert_eq!(!runtime.commands.is_idle(), goes, "{mode}");
+        let expected = if goes { EDITING_MODE } else { mode };
+        assert_eq!(runtime.chosen_permission_mode(), Some(expected));
+        assert_eq!(runtime.composer_note().is_none(), goes, "{mode}");
+        assert_eq!(runtime.mode_to_remember, None);
+    }
 }
 
 /// Someone who made "Read only" the default isn't asked to leave it, and

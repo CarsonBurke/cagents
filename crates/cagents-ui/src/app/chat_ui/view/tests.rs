@@ -9225,7 +9225,7 @@ fn permissions_codex_does_not_name_are_said_to_be_its_own() {
     assert_eq!(says(&runtime), (false, true));
 }
 
-/// One press asks for "Workspace write" in this chat only.
+/// One press asks for edits in this chat only.
 /// During a turn, which Codex takes no change in, a press sends nothing.
 #[test]
 fn allow_edits_takes_one_press_and_only_between_turns() {
@@ -9255,8 +9255,7 @@ fn allow_edits_takes_one_press_and_only_between_turns() {
         let asked = messages.iter().any(|message| {
             matches!(
                 message,
-                Message::ChatUi(Action::PermissionMode(target, mode, false))
-                    if *target == runtime.target && mode == EDITING_MODE
+                Message::ChatUi(Action::AllowEdits(target)) if *target == runtime.target
             )
         });
         assert_eq!(asked, !busy);

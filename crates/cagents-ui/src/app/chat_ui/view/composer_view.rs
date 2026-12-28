@@ -1337,13 +1337,7 @@ impl Runtime {
         .id(card_control_id(self.target.card, ALLOW_EDITS_CONTROL))
         .class(crate::ui_controls::control_style(false, None))
         .padding(CONTROL_PADDING)
-        .on_press_maybe(enabled.then(|| {
-            action(Action::PermissionMode(
-                self.target,
-                EDITING_MODE.to_owned(),
-                false,
-            ))
-        }));
+        .on_press_maybe(enabled.then(|| action(Action::AllowEdits(self.target))));
         crate::interaction::tooltip_above(button, tip)
     }
 

@@ -4591,6 +4591,9 @@ pub(super) enum IdleResumeAction {
     RetrySideQuestion,
     /// Apply a permission mode chosen from the mode picker or `+` menu Plan toggle.
     PermissionMode { mode: String, remember: bool },
+    /// Let a read-only Codex chat edit files, if its mode is still one that
+    /// this changes nothing else about.
+    AllowEdits,
     /// Send a provider command once the resumed provider is live and ready.
     Command(Command),
 }

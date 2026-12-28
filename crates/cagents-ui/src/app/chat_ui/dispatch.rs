@@ -87,16 +87,16 @@ impl Cagents {
             | Action::DraftModel(target, _, _)
             | Action::Model(target, _)
             | Action::Reasoning(target, _, _)
-            | Action::PermissionMode(target, ..) => {
-                // "Allow edits" is gone once it is pressed.
-                let button = matches!(&action,
-                    Action::PermissionMode(_, mode, false) if mode == EDITING_MODE);
+            | Action::PermissionMode(target, ..)
+            | Action::AllowEdits(target) => {
+                // The button is gone once it is pressed.
+                let button = matches!(&action, Action::AllowEdits(_));
                 self.cards.get(&target.card).and_then(|card| match card {
                     CardRuntime::Chat(runtime)
                         if runtime.target == *target
                             && (runtime.picker_keyboard
                                 || runtime.model_picker.is_some()
-                                || button && !runtime.composer_actions) =>
+                                || button) =>
                     {
                         Some(*target)
                     }
@@ -728,7 +728,7 @@ impl Cagents {
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 match action {
                     Action::ChooseAccount(..) => runtime.close_account_picker(),
-                    Action::PermissionMode(..) => {
+                    Action::PermissionMode(..) | Action::AllowEdits(..) => {
                         runtime.permission_picker = false;
                         runtime.composer_actions = false;
                     }
@@ -4791,6 +4791,29 @@ impl Cagents {
                     self.chat_send(target, command, false)
                 };
                 return Task::batch([sent, refocus]);
+            }
+            Action::AllowEdits(target) => {
+                if !self.edits_still_offered(target) {
+                    return Task::none();
+                }
+                let command = Command::SetPermissionMode {
+                    mode: EDITING_MODE.into(),
+                };
+                let refused = self.chat_choice_refusal(target, &command).is_some();
+                if let Some(runtime) = self.chat_runtime_mut(target)
+                    && !refused
+                    && !runtime.is_draft()
+                    && runtime.can_send_after_idle_resume()
+                {
+                    runtime.permission_picker = false;
+                    runtime.composer_actions = false;
+                    return self.wake_parked_chat(target, IdleResumeAction::AllowEdits);
+                }
+                return self.handle_chat_ui(Action::PermissionMode(
+                    target,
+                    EDITING_MODE.into(),
+                    false,
+                ));
             }
             Action::PermissionMode(target, mode, remember) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
