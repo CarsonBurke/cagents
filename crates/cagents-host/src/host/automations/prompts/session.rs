@@ -4,9 +4,9 @@
 //! automation decides, or how it came to its answer.
 
 use super::{
-    ANSWER_DELIVERY_MS, By, failed, handle,
+    ANSWER_DELIVERY_MS, By, failed, handle, keep_settled,
     ledger::Key,
-    now, superseded,
+    now, superseded, withdrawn,
     written::{Known, Look, Mark, Shown, Since},
 };
 use crate::{
@@ -246,15 +246,9 @@ pub(super) fn context(
         look.show(&snapshot.items, asked, before)
             .map_err(Undescribed::MovedOn)?
     };
-    let mut request = request.clone();
-    // A secret's prefilled value is never shown to anyone, the automation
-    // included.
-    for field in request.fields.iter_mut().filter(|field| field.secret) {
-        field.initial.clear();
-    }
     let described = shared::PromptContext {
         reference,
-        request,
+        request: shared::without_secrets(request),
         provider: launch.provider,
         off: crate::host::chat::off_notice(host, &hosted),
         directory: launch.recipe.working_directory.clone(),
@@ -275,7 +269,7 @@ pub(super) fn context(
 
 /// Sends the automation's answer to `session`'s actor, which applies it only
 /// while the prompt it decided still waits.
-pub(super) fn answer_session(
+fn answer_session(
     host: &SharedHost,
     session: TerminalId,
     review: chat::ReviewedAnswer,
@@ -313,22 +307,87 @@ pub(super) fn answer_session(
     result
 }
 
-/// Gives the session of `key` the `answer` that `decision` came to, by the
-/// automation called `name`, or only its note without one. Returns the
-/// decision as it ended, and whether the session refused it so that the
+/// Says in the session of `decision` that `expected`, which nothing could
+/// decide, is left for the person, and why, while it still waits. A session
+/// that can't take the note loses only the note.
+pub(super) fn say(host: &SharedHost, expected: chat::Request, decision: &Decision, name: &str) {
+    let Some(sent) = chat::now_ms() else {
+        return;
+    };
+    let said = answer_session(
+        host,
+        decision.session,
+        chat::ReviewedAnswer {
+            expected,
+            answer: None,
+            declines: false,
+            note: shared::note(decision, name),
+            expires_at_ms: sent.saturating_add(ANSWER_DELIVERY_MS),
+        },
+    );
+    if let Err(error) = said {
+        let error = String::from(error);
+        tracing::debug!(%error, session = %decision.session, "a session wasn't told that its prompt couldn't be decided");
+    }
+}
+
+/// A prompt the store keeps as settled, so that no automation takes it up
+/// again, also after a restart. Only recording that makes one.
+pub(super) struct Kept {
+    key: Key,
+    expected: chat::Request,
+}
+
+impl Kept {
+    pub(super) fn record(
+        registry: &agent_execution::SharedRegistry,
+        key: &Key,
+        expected: &chat::Request,
+        now: u64,
+    ) -> Result<Self, String> {
+        let prompt = (key.clone(), expected.clone());
+        keep_settled(registry, std::slice::from_ref(&prompt), now)?;
+        let (key, expected) = prompt;
+        Ok(Self { key, expected })
+    }
+
+    pub(super) fn key(&self) -> &Key {
+        &self.key
+    }
+
+    pub(super) fn expected(&self) -> &chat::Request {
+        &self.expected
+    }
+}
+
+/// Gives the session of the prompt `kept` the `answer` that `decision` came
+/// to, by the automation called `name`, or only its note without one. Returns
+/// the decision as it ended, and whether the session refused it so that the
 /// prompt is left for the person, which its session is still to say.
 ///
-/// No lock is held over the send. It lands within [`ANSWER_DELIVERY_MS`] or
-/// is refused by the session.
+/// Two things have to hold before an answer is given, whoever decided it:
+/// - The prompt is recorded as settled. Otherwise a daemon that restarts just
+///   after the answer could have it decided again. [`Kept`] is the proof.
+/// - The automation is still on, and answering isn't turned off for the
+///   session. `still_on` says so, asked here right before the send. An answer
+///   it stops is withdrawn.
+///
+/// No lock is held over the send, so a switch acknowledged before that check
+/// stops the answer and one that lands during the send can't. That answer
+/// lands within [`ANSWER_DELIVERY_MS`] or is refused by the session.
 pub(super) fn give(
     host: &SharedHost,
-    key: &Key,
-    expected: &chat::Request,
+    kept: Kept,
+    still_on: impl FnOnce(&Key) -> bool,
     answer: Option<chat::Command>,
     decision: Decision,
     name: &str,
 ) -> (Decision, bool) {
+    let Kept { key, expected } = &kept;
     let by = By::decided(&decision);
+    if !still_on(key) {
+        return (withdrawn(key, expected, by, decision.at_ms), false);
+    }
     let Some(sent) = chat::now_ms() else {
         let error = "The system clock is outside the supported range";
         return (failed(key, expected, error, by, decision.at_ms), false);

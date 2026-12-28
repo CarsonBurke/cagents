@@ -477,6 +477,20 @@ pub(super) fn admit_relay(
     admit_access(host, access, false)
 }
 
+/// [`admit`] for what a linked computer asks about the prompts here: an answer
+/// gives its session work, as a reply does, while the rest reads or records.
+pub(super) fn admit_device_prompts(
+    host: &SharedHost,
+    request: &crate::automations::prompts::remote::Request,
+) -> Result<(), ProtocolError> {
+    use crate::automations::prompts::remote::Request as R;
+    let access = match request {
+        R::SetAllowed { .. } | R::Watch { .. } | R::Look { .. } => Access::Open,
+        R::Answer(_) | R::Leave { .. } | R::TakeWaiting { .. } => Access::Held,
+    };
+    admit_access(host, access, false)
+}
+
 /// [`admit`] for a named operation that acts on the conversation or terminal
 /// `id`, as a baseline request classified [`Access::Target`] does.
 pub(super) fn admit_target(host: &SharedHost, id: TerminalId) -> Result<(), ProtocolError> {

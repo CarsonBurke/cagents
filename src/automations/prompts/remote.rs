@@ -1,0 +1,161 @@
+//! How a linked computer's automations answer prompts waiting on this device,
+//! through the `device.prompts.v1` capability.
+//!
+//! The computer's daemon asks over a connection it proved with a
+//! [`Relay::Authenticate`](crate::device_trust::Relay::Authenticate), as it
+//! does to carry its sessions' mail. It [`Request::Watch`]es for the prompts
+//! no automation here covers and, as a run is about to decide one, asks for
+//! what the run is told about it ([`Request::Look`]). It sends each decision
+//! back as a [`Request::Answer`]. The device holds that to what it holds one
+//! of its own automations' to: the prompt itself, whether it still waits, and
+//! what the person wrote since the look.
+//!
+//! A device gives prompts only to an automation its own record names, which a
+//! link alone doesn't. A person's [`Request::SetAllowed`] writes that record.
+//! It says whom the person allowed. It is no protection from a compromised
+//! computer, since a link already runs over the person's SSH login.
+//!
+//! Both computers may be of different releases, so this travels as JSON, where
+//! a field added later is ignored by whoever doesn't know it. The device
+//! checks an answer itself, against the prompt as it knows it.
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::{Outcome, PromptContext, Verdict};
+use crate::{chat, model::TerminalId};
+
+/// The most automations of one computer a device's prompts go to.
+pub const MAX_DECIDERS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Request {
+    /// The linked computer this device knows as `peer` may answer the prompts
+    /// here with exactly `deciders`, so none stops it. It is the person's, so
+    /// it comes over a connection of their own, never one that proved a relay.
+    SetAllowed { peer: Uuid, deciders: Vec<Decider> },
+    /// The prompts waiting here for automation `by`, as soon as they are no
+    /// longer those the reply `seen` named, or [`Reply::Unchanged`] after
+    /// [`crate::device_trust::RELAY_WATCH`].
+    Watch { by: Uuid, seen: Option<String> },
+    /// What a run of `by` is told about one prompt, read now.
+    Look { by: Uuid, prompt: Named },
+    /// What an automation decided about one prompt.
+    Answer(Answer),
+    /// No automation will decide this prompt: it stays the person's, and isn't
+    /// offered again. Its session says `why`, if that is given.
+    Leave {
+        by: Uuid,
+        prompt: Named,
+        why: Option<String>,
+    },
+    /// Gives `by` the prompts waiting now that were left for the person, who
+    /// asked for that.
+    TakeWaiting { by: Uuid },
+}
+
+/// An automation on a linked computer that may decide a device's prompts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decider {
+    pub automation: Uuid,
+    /// What the notes on the device call it.
+    pub name: String,
+}
+
+/// One prompt on the device, by its session and its [`digest`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Named {
+    pub session: TerminalId,
+    pub digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reply {
+    /// The device recorded a [`Request::SetAllowed`].
+    Set,
+    /// The device's record doesn't name that automation, as once someone
+    /// stopped it there. Nothing was sent or done.
+    NotAllowed,
+    Waiting(Waiting),
+    Unchanged,
+    Look(Box<Look>),
+    /// The prompt no longer waits for an automation elsewhere.
+    Gone,
+    /// The prompt's session can't be read now, so it is to be looked at later.
+    Unread,
+    Answered(Answered),
+    /// Nothing became of the answer: something was written in the session since
+    /// the look, or the device no longer knows that look. The prompt still
+    /// waits, to be looked at and decided again.
+    DecideAgain,
+    Left,
+    /// How many prompts [`Request::TakeWaiting`] gave.
+    Taken(usize),
+}
+
+/// The prompts waiting on a device for an automation elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waiting {
+    /// Names exactly these prompts, for the next watch.
+    pub seen: String,
+    #[serde(deserialize_with = "readable")]
+    pub prompts: Vec<Waits>,
+}
+
+/// One prompt a session on a device waits on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waits {
+    pub prompt: Named,
+    pub request: chat::Request,
+}
+
+/// What a run is told about one prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Look {
+    /// Names this look, for the answer made on it.
+    pub id: Uuid,
+    pub context: PromptContext,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    /// The decision's own ID. One sent again, as when its reply was lost, is
+    /// applied once and answered as before.
+    pub id: Uuid,
+    pub by: Uuid,
+    pub prompt: Named,
+    /// The [`Look`] it was decided on.
+    pub look: Uuid,
+    pub verdict: Verdict,
+}
+
+/// What became of an [`Answer`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answered {
+    pub outcome: Outcome,
+    /// The label of the action it chose.
+    pub action: Option<String>,
+    pub reason: String,
+}
+
+/// Names `request` for as long as it is the same prompt, never telling a
+/// secret it is filled in with. Only the device it waits on makes one.
+pub fn digest(request: &chat::Request) -> String {
+    let shown = super::without_secrets(request);
+    crate::digest::sha256_hex(serde_json::to_vec(&shown).expect("a request is plain data"))
+}
+
+/// The prompts this computer can read. One of a kind only a newer cagents
+/// knows is left for the person, and holds up no other.
+fn readable<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Waits>, D::Error> {
+    Ok(Vec::<serde_json::Value>::deserialize(deserializer)?
+        .into_iter()
+        .filter_map(|waits| {
+            Waits::deserialize(waits)
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "a linked device's prompt can't be read here");
+                })
+                .ok()
+        })
+        .collect())
+}

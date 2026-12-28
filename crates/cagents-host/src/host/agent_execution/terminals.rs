@@ -106,6 +106,9 @@ pub(in crate::host) enum Guardrail {
     Names,
     /// Which projects chats trust, so that they start with what those bring.
     ProjectTrust,
+    /// Which linked computers' automations may answer the prompts here, and
+    /// which devices' prompts the automations here may.
+    LinkedAnswerers,
 }
 
 impl Guardrail {
@@ -146,6 +149,10 @@ impl Guardrail {
             Self::ProjectTrust => (
                 "Only the person says which projects chats trust",
                 "Ask the person to change it in Settings, under Projects.",
+            ),
+            Self::LinkedAnswerers => (
+                "Only the person lets a bot on one computer answer the permission prompts of another",
+                "Ask the person to change it in cagents.",
             ),
         };
         format!("{what}. This is a consent guardrail, not a security boundary. {instead}")

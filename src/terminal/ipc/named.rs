@@ -1375,6 +1375,31 @@ impl Operation for crate::device_trust::Relay {
     type Reply = crate::device_trust::RelayReply;
 }
 
+/// Answers a device's waiting prompts with a linked computer's automations:
+/// see [`crate::automations::prompts::remote`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevicePrompts(
+    #[serde(with = "automation_reply_json")] pub crate::automations::prompts::remote::Request,
+);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevicePromptsReply(
+    #[serde(with = "automation_reply_json")] pub crate::automations::prompts::remote::Reply,
+);
+
+impl Operation for DevicePrompts {
+    const CAPABILITY: Capability = Capability::DevicePrompts;
+    type Reply = DevicePromptsReply;
+
+    fn asked(&self) -> Asked {
+        use crate::automations::prompts::remote::Request;
+        Asked::reading(matches!(
+            self.0,
+            Request::Watch { .. } | Request::Look { .. }
+        ))
+    }
+}
+
 /// Lists this computer's current mail-relay link states for linked devices:
 /// see [`crate::device_trust::RelayStatuses`].
 impl Operation for crate::device_trust::RelayStatuses {
@@ -2740,6 +2765,175 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn device_prompts_frames_match_the_recording() {
+        use crate::automations::prompts::{
+            Mail, Outcome, PromptContext, Task, Verdict, VerdictKind,
+            remote::{Answer, Answered, Decider, Look, Named, Reply, Request, Waiting, Waits},
+        };
+
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. The payload is JSON, so
+        // a field added later must be one an older peer can go without.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/device.prompts.v1.json");
+        let id = uuid::Uuid::from_u128;
+        let by = id(3);
+        let request = crate::chat::Request {
+            kind: crate::chat::RequestKind::Approval,
+            id: "permission-1".into(),
+            title: "Run a command".into(),
+            description: "cargo test".into(),
+            fields: Vec::new(),
+            actions: vec![crate::chat::Choice {
+                id: "allow".into(),
+                label: "Allow".into(),
+                description: String::new(),
+            }],
+            subject: None,
+        };
+        let prompt = Named {
+            session: TerminalId::from_uuid(id(1)),
+            digest: "digest".into(),
+        };
+        let context = PromptContext {
+            reference: String::new(),
+            request: request.clone(),
+            provider: crate::agent::Provider::Claude,
+            directory: "/work/parser".into(),
+            permission_mode: Some("default".into()),
+            off: None,
+            title: Some("Fix the parser".into()),
+            person: crate::chat::asked::Asked::default(),
+            person_unclear: true,
+            task: Some(Task {
+                text: "Fix the parser".into(),
+                by_automation: false,
+            }),
+            mail: vec![Mail {
+                from: "reviewer".into(),
+                text: "Run the tests".into(),
+                unread: true,
+            }],
+            transcript: "ran: git status".into(),
+        };
+        let requests = vec![
+            Request::SetAllowed {
+                peer: id(4),
+                deciders: vec![Decider {
+                    automation: by,
+                    name: "Permission reviewer".into(),
+                }],
+            },
+            Request::Watch {
+                by,
+                seen: Some("seen".into()),
+            },
+            Request::Look {
+                by,
+                prompt: prompt.clone(),
+            },
+            Request::Answer(Answer {
+                id: id(2),
+                by,
+                prompt: prompt.clone(),
+                look: id(5),
+                verdict: Verdict {
+                    reference: String::new(),
+                    decision: VerdictKind::Answer,
+                    action: Some("allow".into()),
+                    answers: Vec::new(),
+                    reason: "It only runs the tests".into(),
+                },
+            }),
+            Request::Leave {
+                by,
+                prompt: prompt.clone(),
+                why: Some("Its run failed".into()),
+            },
+            Request::TakeWaiting { by },
+        ];
+        let waits = Waits { prompt, request };
+        let waiting = Reply::Waiting(Waiting {
+            seen: "seen".into(),
+            prompts: vec![waits.clone()],
+        });
+        let replies = vec![
+            Reply::Set,
+            Reply::NotAllowed,
+            waiting.clone(),
+            Reply::Unchanged,
+            Reply::Look(Box::new(Look { id: id(5), context })),
+            Reply::Gone,
+            Reply::Unread,
+            Reply::Answered(Answered {
+                outcome: Outcome::Deferred,
+                action: None,
+                reason: "Unsure".into(),
+            }),
+            Reply::DecideAgain,
+            Reply::Left,
+            Reply::Taken(2),
+        ];
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = DevicePrompts::CAPABILITY;
+        let framed = |envelope: &NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let requests: Vec<String> = requests
+            .into_iter()
+            .map(|request| {
+                let payload = DevicePrompts(request.clone());
+                let sent = NamedEnvelope::new(311, 42, proof.clone(), feature, payload).unwrap();
+                assert_eq!(sent.decode_payload::<DevicePrompts>().unwrap().0, request);
+                framed(&sent)
+            })
+            .collect();
+        let responses: Vec<String> = replies
+            .into_iter()
+            .map(|reply| {
+                let payload = DevicePromptsReply(reply.clone());
+                let sent = NamedEnvelope::new(311, 42, proof.clone(), feature, payload).unwrap();
+                assert_eq!(
+                    sent.decode_payload::<DevicePromptsReply>().unwrap().0,
+                    reply
+                );
+                framed(&sent)
+            })
+            .collect();
+        let current = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests,
+            "responses": responses,
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+
+        // A prompt of a kind only a newer cagents knows holds up no other, nor
+        // does what a newer one says beside it.
+        let mut newer = serde_json::to_value(&waiting).unwrap();
+        let prompts = newer["Waiting"]["prompts"].as_array_mut().unwrap();
+        let mut unknown = prompts[0].clone();
+        unknown["request"]["kind"] = "Telepathy".into();
+        prompts.insert(0, unknown);
+        prompts[1]["added_later"] = true.into();
+        let Reply::Waiting(read) = serde_json::from_value(newer).unwrap() else {
+            panic!("a waiting reply");
+        };
+        assert_eq!(read.prompts, [waits]);
     }
 
     #[test]

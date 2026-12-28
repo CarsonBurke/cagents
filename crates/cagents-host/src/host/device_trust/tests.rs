@@ -236,6 +236,50 @@ fn a_store_key_round_trips_as_hex_and_rejects_other_text() {
     assert!(Store::load(&path).is_err());
 }
 
+/// Whom a person let answer the prompts here is gone, never someone else, once
+/// a cagents that doesn't know of it wrote the store or the computer was linked
+/// again.
+#[test]
+fn whom_a_person_let_answer_prompts_is_forgotten_rather_than_guessed() {
+    let (_directory, path) = store();
+    let peer = uuid::Uuid::new_v4();
+    register(&path, peer, key(5));
+    let before = std::fs::read_to_string(&path).unwrap();
+    // A store nobody was allowed in is written as it always was.
+    assert!(!before.contains("prompt_deciders"));
+
+    let decider = Decider {
+        automation: uuid::Uuid::from_u128(3),
+        name: "Permission reviewer".into(),
+    };
+    let allow = || {
+        let mut store = Store::load(&path).unwrap();
+        store.peers[0].prompt_deciders = vec![decider.clone()];
+        store.save(&path).unwrap();
+    };
+    let deciders = || Store::load(&path).unwrap().peers[0].prompt_deciders.clone();
+    allow();
+    assert_eq!(deciders(), [decider.clone()]);
+    // A cagents from before this reads the store and writes what it knows.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Older {
+        peer: uuid::Uuid,
+        label: String,
+        key: String,
+        linked_at: u64,
+    }
+    let mut written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let older: Older = serde_json::from_value(written["peers"][0].clone()).unwrap();
+    written["peers"][0] = serde_json::to_value(older).unwrap();
+    std::fs::write(&path, written.to_string()).unwrap();
+    assert!(deciders().is_empty());
+
+    allow();
+    register(&path, peer, key(6));
+    assert!(deciders().is_empty());
+}
+
 #[test]
 fn a_proof_answers_one_challenge_and_its_capability_ends_with_the_connection() {
     let (_directory, path) = store();

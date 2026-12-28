@@ -19,18 +19,19 @@ use crate::terminal_ipc::named::{
     ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop,
     ChatStopReply, ChatTaskStop, ChatTaskStopReply, ChatUnfinished, ChatUnfinishedReply,
     ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel, CommandJson, CommandJsonReply,
-    DaemonShutdownWaiting, DaemonShutdownWaitingReply, HostedChat, InterruptAgent, LimitWaitChange,
-    LimitWaits, MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions,
-    MobileSessionsV2, ModelCatalog, ModelCatalogReply, NamedEnvelope, Operation,
-    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
-    PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
-    ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
-    StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
-    UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport, UsageReportReply,
-    WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
-    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
+    DaemonShutdownWaiting, DaemonShutdownWaitingReply, DevicePrompts, DevicePromptsReply,
+    HostedChat, InterruptAgent, LimitWaitChange, LimitWaits, MergePullRequest,
+    MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, ModelCatalog,
+    ModelCatalogReply, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded,
+    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
+    ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
+    StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
+    TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
+    UsageReportReply, WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack,
+    WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
+    WorktreeCreation,
 };
 
 mod accounts;
@@ -87,7 +88,7 @@ pub(super) fn serve(
             frame.request_id,
             ProtocolError::new(
                 ProtocolErrorCode::PermissionDenied,
-                "This connection relays a linked computer's mail and may do nothing else",
+                "This connection relays a linked computer's mail and answers to prompts, and may do nothing else",
                 false,
             ),
         )
@@ -226,9 +227,18 @@ fn relays(
     frame: &NamedEnvelope,
     capability: Option<crate::terminal_ipc::capabilities::Capability>,
 ) -> bool {
-    use crate::device_trust::{Relay, Sessions};
+    use crate::{
+        automations::prompts::remote,
+        device_trust::{Relay, Sessions},
+    };
     match capability {
         Some(Relay::CAPABILITY) => true,
+        // Whom the person allows is theirs to say.
+        Some(DevicePrompts::CAPABILITY) => {
+            frame.decode_payload().is_ok_and(|DevicePrompts(request)| {
+                !matches!(request, remote::Request::SetAllowed { .. })
+            })
+        }
         Some(Sessions::CAPABILITY) => {
             matches!(frame.decode_payload(), Ok(Sessions::Watch(_)))
         }
@@ -317,6 +327,7 @@ fn dispatch(
         Some(crate::device_trust::Relay::CAPABILITY) => {
             device::relay(host, client_id, frame, proof)
         }
+        Some(DevicePrompts::CAPABILITY) => device::prompts(host, client_id, frame, proof),
         Some(AgentSchedule::CAPABILITY) => agents::schedule(host, client_id, frame, proof),
         Some(AgentSettings::CAPABILITY) => agents::settings(host, client_id, frame, proof),
         Some(InterruptAgent::CAPABILITY) => agents::interrupt(host, client_id, frame, proof),
@@ -1054,6 +1065,34 @@ fn answer_pending(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A linked computer's daemon asks for the prompts it was let answer over
+    /// the connection it relays mail with, but never lets itself.
+    #[test]
+    fn a_relay_may_ask_for_prompts_but_not_to_be_allowed_them() {
+        use crate::automations::prompts::remote::Request;
+        let proof = HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("session"),
+            boot_id: crate::model::BootId::new("boot"),
+            host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+        };
+        let capability = DevicePrompts::CAPABILITY;
+        let id = uuid::Uuid::from_u128;
+        let may = |request| {
+            let request = DevicePrompts(request);
+            let frame = NamedEnvelope::new(PROTOCOL_VERSION, 1, proof.clone(), capability, request);
+            relays(&frame.unwrap(), Some(capability))
+        };
+        assert!(may(Request::Watch {
+            by: id(3),
+            seen: None
+        }));
+        assert!(may(Request::TakeWaiting { by: id(3) }));
+        assert!(!may(Request::SetAllowed {
+            peer: id(1),
+            deciders: Vec::new()
+        }));
+    }
 
     #[test]
     fn typing_waits_only_for_its_own_terminal() {

@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     agent_execution::{Authority, Lineage, Origin, permission::Ceiling},
+    automations::prompts::remote::Decider,
     device_trust::{
         CAPABILITY_LIFETIME, Claim, LinkId, LinkKey, LinkStatus, Reply, Request, SECRET_BYTES,
     },
@@ -622,6 +623,11 @@ struct StoredPeer {
     label: String,
     key: StoredKey,
     linked_at: u64,
+    /// Its automations that a person lets answer the prompts here. Linking it
+    /// again starts over with none. So does a cagents from before this, which
+    /// leaves it out when it next writes the store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prompt_deciders: Vec<Decider>,
 }
 
 /// A key written as hexadecimal.
@@ -771,6 +777,7 @@ impl Store {
                     label,
                     key: StoredKey(key),
                     linked_at: now(),
+                    prompt_deciders: Vec::new(),
                 });
                 (Reply::Registered, true)
             }
@@ -853,6 +860,7 @@ pub(in crate::host) fn process_with(
     // relays follow its links once they change.
     if ended.is_some() {
         host.mail_posted().notify();
+        host.services().prompt_offers().changed();
     }
     if relinked {
         super::agent_execution::mailbox::links_changed(host);
@@ -1051,6 +1059,62 @@ pub(in crate::host) fn computer_at(path: &Path, peer: uuid::Uuid) -> String {
         .and_then(|store| store.peer(peer).map(|stored| stored.label.clone()))
         .filter(|label| label.chars().any(char::is_alphanumeric))
         .unwrap_or_else(|| ANOTHER_COMPUTER.to_owned())
+}
+
+/// The automation `automation` of the linked computer `peer`, while the record
+/// here lets it answer prompts.
+pub(in crate::host) fn prompt_decider(
+    peer: uuid::Uuid,
+    automation: uuid::Uuid,
+) -> Result<Option<Decider>, ProtocolError> {
+    let store = read()?;
+    Ok(store.peer(peer).and_then(|stored| {
+        let mut deciders = stored.prompt_deciders.iter();
+        deciders
+            .find(|decider| decider.automation == automation)
+            .cloned()
+    }))
+}
+
+/// Whether the record here lets any linked computer answer prompts.
+pub(in crate::host) fn prompts_decided_elsewhere() -> Result<bool, ProtocolError> {
+    let store = read()?;
+    Ok(store
+        .peers
+        .iter()
+        .any(|stored| !stored.prompt_deciders.is_empty()))
+}
+
+/// Records that `peer` may answer the prompts here with exactly `deciders`,
+/// as the person asked. Only a linked computer can be allowed; any other
+/// already may not.
+pub(in crate::host) fn set_prompt_deciders(
+    peer: uuid::Uuid,
+    deciders: Vec<Decider>,
+) -> Result<(), ProtocolError> {
+    let path = trust_path()?;
+    let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut store = Store::load(&path).map_err(store_failed)?;
+    let Some(stored) = store.peers.iter_mut().find(|stored| stored.peer == peer) else {
+        return if deciders.is_empty() {
+            Ok(())
+        } else {
+            Err(denied(
+                "This computer is not linked to this device; link it again with `cagents device link`",
+            ))
+        };
+    };
+    if stored.prompt_deciders == deciders {
+        return Ok(());
+    }
+    stored.prompt_deciders = deciders;
+    store.save(&path).map_err(store_failed)
+}
+
+fn read() -> Result<Store, ProtocolError> {
+    let path = trust_path()?;
+    let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
+    Store::load(&path).map_err(store_failed)
 }
 
 /// The linked computer a message here names for a sender of the peer lineage
