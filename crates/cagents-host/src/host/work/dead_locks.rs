@@ -163,9 +163,12 @@ impl Clocks {
 
 #[derive(Default)]
 pub(super) struct Held {
-    /// The repositories to look at again: a process may hold their locks, or the
-    /// one on their maintenance stayed.
+    /// The repositories to look at again, and when: a process may hold their
+    /// locks, or the one on their maintenance stayed.
     kept: Arc<Mutex<HashMap<PathBuf, Instant>>>,
+    /// The earliest that the computer was reckoned to have started. A clock set
+    /// ahead since makes that later, and what is running now look dead.
+    started: Mutex<Option<SystemTime>>,
     /// When the locks on single branches were last looked for.
     walked: Mutex<HashMap<PathBuf, Instant>>,
     /// Common directories currently running a background non-pruning repack
@@ -209,12 +212,29 @@ impl Packed {
             })
             .map(|attempt| attempt.succeeded)
     }
+
+    /// How long another look at a repository can do nothing for its lock: until
+    /// it may be packed again, if that failed.
+    fn rests(&self, pending: &PendingMaintenance) -> Duration {
+        self.entries()
+            .get(&pending.common)
+            .filter(|attempt| attempt.lock == pending.lock.revision && !attempt.succeeded)
+            .and_then(|attempt| PACKED_FOR.checked_sub(attempt.at.elapsed().ok()?))
+            .map_or(AGAIN, |left| left.max(AGAIN))
+    }
+}
+
+/// When the computer started, by what its clock says now.
+fn started_by_the_clock() -> Option<SystemTime> {
+    let uptime = crate::process::clock::since_boot().ok()?;
+    SystemTime::now().checked_sub(uptime)
 }
 
 impl Held {
     pub(super) fn with_cancellation(cancellation: CancellationToken) -> Self {
         Self {
             cancellation,
+            started: Mutex::new(started_by_the_clock()),
             ..Self::default()
         }
     }
@@ -238,10 +258,9 @@ impl Held {
         if !first && !self.is_due(checkout) {
             return;
         }
-        let started = crate::process::clock::since_boot()
-            .ok()
-            .and_then(|uptime| SystemTime::now().checked_sub(uptime));
-        let Some(started) = started else { return };
+        let Some(started) = started_by_the_clock() else {
+            return;
+        };
         let processes = Path::new("/proc");
         if !is_procfs(processes) {
             tracing::warn!("Git lock files were kept: /proc is not procfs");
@@ -253,23 +272,38 @@ impl Held {
     /// Whether to look again at a repository some of whose locks were kept.
     fn is_due(&self, checkout: &Path) -> bool {
         let kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
-        kept.get(checkout)
-            .is_some_and(|kept| kept.elapsed() >= AGAIN)
+        kept.get(checkout).is_some_and(|due| *due <= Instant::now())
+    }
+
+    fn look_again(&self, checkout: &Path) {
+        self.kept
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(checkout.to_owned(), Instant::now() + AGAIN);
+    }
+
+    /// The earliest start of the computer known so far, `started` included.
+    fn earliest(&self, started: SystemTime) -> SystemTime {
+        let mut known = self.started.lock().unwrap_or_else(|p| p.into_inner());
+        let earliest = known.map_or(started, |known| known.min(started));
+        *known = Some(earliest);
+        earliest
     }
 
     /// Removes the locks from before the computer `started` that none of its
     /// `processes` may hold.
     fn clear_older(&self, checkout: &Path, started: SystemTime, processes: &Path) {
+        let started = self.earliest(started);
         let computer = Computer::real(started, processes);
         let step = clear_step(&computer, checkout);
-        let kept = matches!(step.outcome, Outcome::Held(_));
-        let mut held = self.kept.lock().unwrap_or_else(|p| p.into_inner());
-        if kept {
-            held.insert(checkout.to_owned(), Instant::now());
+        if matches!(step.outcome, Outcome::Held(_)) || step.maintenance_kept {
+            self.look_again(checkout);
         } else {
-            held.remove(checkout);
+            self.kept
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(checkout);
         }
-        drop(held);
         if let Some(pending) = step.maintenance {
             self.spawn_maintenance_repack(
                 checkout.to_owned(),
@@ -290,6 +324,8 @@ impl Held {
         {
             let mut repacking = self.repacking.lock().unwrap_or_else(|p| p.into_inner());
             if !repacking.insert(pending.common.clone()) {
+                drop(repacking);
+                self.look_again(&checkout);
                 return;
             }
         }
@@ -299,6 +335,7 @@ impl Held {
         let packed = Arc::clone(&self.packed);
         let cancellation = self.cancellation.clone();
         let common_for_err = pending.common.clone();
+        let checkout_for_err = checkout.clone();
         let spawn = std::thread::Builder::new()
             .name("cagents-repack".to_owned())
             .spawn(move || {
@@ -314,7 +351,7 @@ impl Held {
                 if outcome != MaintenanceOutcome::Removed {
                     kept.lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .insert(checkout, Instant::now());
+                        .insert(checkout, Instant::now() + packed.rests(&pending));
                 }
             });
         match spawn {
@@ -328,6 +365,7 @@ impl Held {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&common_for_err);
+                self.look_again(&checkout_for_err);
                 tracing::warn!(
                     repository = %common_for_err.display(),
                     %error,
@@ -400,6 +438,8 @@ struct PendingMaintenance {
 struct ClearStep {
     outcome: Outcome,
     maintenance: Option<PendingMaintenance>,
+    /// Whether a dead maintenance lock was found that can't be removed now.
+    maintenance_kept: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -430,6 +470,7 @@ fn clear_step(computer: &Computer<'_>, checkout: &Path) -> ClearStep {
     let empty = || ClearStep {
         outcome: Outcome::Removed(Vec::new()),
         maintenance: None,
+        maintenance_kept: false,
     };
     let Some(common) = project_location::find_common_directory(checkout) else {
         return empty();
@@ -456,6 +497,7 @@ fn clear_step(computer: &Computer<'_>, checkout: &Path) -> ClearStep {
     if dead.is_empty() {
         return empty();
     }
+    let found_maintenance = dead.iter().any(|candidate| candidate.maintenance);
     // The clock may have been set far ahead since the computer started, as
     // when it started without knowing the time. A lock made in between then
     // looks older than the start, so what runs now is asked too.
@@ -470,6 +512,7 @@ fn clear_step(computer: &Computer<'_>, checkout: &Path) -> ClearStep {
             return ClearStep {
                 outcome: Outcome::Held(pid),
                 maintenance: None,
+                maintenance_kept: found_maintenance,
             };
         }
         Err(error) => {
@@ -478,7 +521,10 @@ fn clear_step(computer: &Computer<'_>, checkout: &Path) -> ClearStep {
                 %error,
                 "Git lock files were kept: the running processes cannot be read"
             );
-            return empty();
+            return ClearStep {
+                maintenance_kept: found_maintenance,
+                ..empty()
+            };
         }
     }
     let mut removed = Vec::new();
@@ -521,6 +567,7 @@ fn clear_step(computer: &Computer<'_>, checkout: &Path) -> ClearStep {
     }
     ClearStep {
         outcome: Outcome::Removed(removed),
+        maintenance_kept: found_maintenance && pending_maintenance.is_none(),
         maintenance: pending_maintenance,
     }
 }

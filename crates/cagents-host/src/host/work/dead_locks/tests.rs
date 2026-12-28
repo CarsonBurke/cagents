@@ -466,8 +466,11 @@ fn a_repository_that_could_not_be_packed_is_looked_at_again() {
     };
     let come_back = || {
         let mut kept = held.kept.lock().unwrap();
-        let at = kept.get_mut(&fixture.root).expect("it is remembered");
-        *at = Instant::now().checked_sub(AGAIN).unwrap();
+        let due = kept.get_mut(&fixture.root).expect("it is remembered");
+        // A look before that would find the lock and leave it.
+        let left = due.duration_since(Instant::now());
+        assert!(left > PACKED_FOR - AGAIN && left <= PACKED_FOR, "{left:?}");
+        *due = Instant::now();
         drop(kept);
         assert!(held.is_due(&fixture.root));
     };
@@ -487,6 +490,66 @@ fn a_repository_that_could_not_be_packed_is_looked_at_again() {
     scan();
     assert!(!lock.exists());
     assert!(held.kept.lock().unwrap().is_empty());
+}
+
+/// Each of these can be over a moment later, and the lock would stay for good.
+#[test]
+fn a_maintenance_lock_that_is_kept_is_looked_at_again() {
+    let fixture = Fixture::new();
+    let lock = fixture.empty_lock(fixture.common.join(MAINTENANCE_LOCK));
+    let started = SystemTime::now() + Duration::from_secs(3600);
+    let held = Held::default();
+    let scan = |processes: &Path| {
+        held.kept.lock().unwrap().clear();
+        held.clear_older(&fixture.root, started, processes);
+        held.stop();
+        let kept = held.kept.lock().unwrap();
+        kept.get(&fixture.root)
+            .map(|due| due.duration_since(Instant::now()) <= AGAIN)
+    };
+
+    assert_eq!(scan(&fixture.directory.path().join("no-proc")), Some(true));
+
+    let other = fs::File::open(&lock).unwrap();
+    // SAFETY: the descriptor is open for the whole call.
+    let flock = |how| unsafe { libc::flock(other.as_raw_fd(), how) };
+    assert_eq!(flock(libc::LOCK_EX | libc::LOCK_NB), 0);
+    assert_eq!(scan(&fixture.processes), Some(true));
+    assert_eq!(flock(libc::LOCK_UN), 0);
+
+    let packs = fixture.common.canonicalize().unwrap();
+    held.repacking.lock().unwrap().insert(packs.clone());
+    assert_eq!(scan(&fixture.processes), Some(true));
+    held.repacking.lock().unwrap().remove(&packs);
+    assert!(lock.exists());
+
+    assert_eq!(scan(&fixture.processes), None);
+    assert!(!lock.exists());
+}
+
+/// Git may hold a lock with nothing open and work from another directory, so
+/// that only its time tells that it is in use.
+#[test]
+fn a_clock_set_ahead_between_two_looks_makes_no_lock_older() {
+    let fixture = Fixture::new();
+    let started = SystemTime::now() - Duration::from_secs(3600);
+    let held = Held::default();
+    held.clear_older(&fixture.root, started, &fixture.processes);
+
+    let locks = [
+        fixture.lock(fixture.common.join("index.lock")),
+        fixture.empty_lock(fixture.common.join(MAINTENANCE_LOCK)),
+    ];
+    let later = SystemTime::now() + Duration::from_secs(3600);
+    held.clear_older(&fixture.root, later, &fixture.processes);
+    held.stop();
+    assert!(locks.iter().all(|lock| lock.exists()));
+
+    // Whoever looks for the first time has only the clock to go by.
+    let fresh = Held::default();
+    fresh.clear_older(&fixture.root, later, &fixture.processes);
+    fresh.stop();
+    assert!(!locks.iter().any(|lock| lock.exists()));
 }
 
 /// Network time corrects the clock of a computer that started without knowing
@@ -886,17 +949,16 @@ fn a_repository_whose_locks_were_kept_is_looked_at_again() {
     let known = |held: &Held| held.kept.lock().unwrap().contains_key(&fixture.root);
     held.clear(&fixture.root, false);
     assert!(!known(&held), "only a first look finds locks to keep");
-    let long_ago = Instant::now().checked_sub(AGAIN).unwrap();
     held.kept
         .lock()
         .unwrap()
-        .insert(fixture.root.clone(), long_ago);
+        .insert(fixture.root.clone(), Instant::now());
     held.clear(&fixture.root, false);
     assert!(!known(&held), "nothing is left to come back for");
     held.kept
         .lock()
         .unwrap()
-        .insert(fixture.root.clone(), Instant::now());
+        .insert(fixture.root.clone(), Instant::now() + AGAIN);
     held.clear(&fixture.root, false);
     assert!(known(&held), "not again so soon");
 }
