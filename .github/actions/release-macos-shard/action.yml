@@ -19,6 +19,9 @@ outputs:
   artifact_id:
     description: Uploaded shard artifact ID
     value: ${{ steps.upload.outputs.artifact-id }}
+  broken:
+    description: "'true' if the compiler rejected the code, so that no other Mac can build it either"
+    value: ${{ steps.build.outputs.broken }}
 
 runs:
   using: composite
@@ -159,9 +162,10 @@ runs:
         ui_artifact_id: ${{ steps.parts.outputs.ui }}
         core_artifact_id: ${{ steps.parts.outputs.core }}
 
+    # Not of code that does not compile: whoever waits learns of that once this ends.
     - name: Pack the build output for later runs
       id: warm-keep
-      if: always() && steps.build.outcome != 'skipped' && github.ref == 'refs/heads/main' && !cancelled()
+      if: always() && steps.build.outcome != 'skipped' && steps.build.outputs.broken != 'true' && github.ref == 'refs/heads/main' && !cancelled()
       shell: bash
       continue-on-error: true
       env:

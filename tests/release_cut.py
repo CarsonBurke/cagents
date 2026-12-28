@@ -327,6 +327,10 @@ PATCH
                 else
                     cat "$FIXTURE/qualified-artifacts-$run"
                 fi ;;
+            repos/*/commits/*/status)
+                [[ ! -e $FIXTURE/checks-fail ]] || exit 1
+                sha=${4%/status}
+                cat "$FIXTURE/check-${sha##*/}" 2>/dev/null || printf '{"statuses":[]}\n' ;;
             repos/*/actions/runs/*/jobs)
                 run=${4%/jobs}
                 run=${run%/attempts/1}
@@ -3108,7 +3112,7 @@ exec /usr/bin/git "$@"
         lacking = self.release("ship", "--dry-run", "--commit", self.fix)
         self.assertEqual(lacking.returncode, 0, lacking.stderr)
         self.assertIn("its qualification run made no Apple Silicon bundle", lacking.stdout)
-        self.assertIn("It still needs:\n  its files, which GitHub is not building yet\n\n", lacking.stdout)
+        self.assertIn("It still needs:\n  its files, which GitHub is not building yet\nMain's sentinel has not said yet whether it compiles.", lacking.stdout)
         lacking = self.release("ship", "--dry-run", "--commit", self.feature)
         self.assertIn("  its tests, which GitHub has not started\n  its files, which GitHub is not building yet\n", lacking.stdout)
         # What an earlier release left without a bundle has nothing to do with this one.
@@ -3180,7 +3184,7 @@ exec /usr/bin/git "$@"
 
     def timeline(self, *changes):
         """GitHub shows what the first of `changes` makes of it, and that of the next each time ship has waited."""
-        files = ("qualified-*", "run-jobs-*", "rust-runs", "compile-runs")
+        files = ("qualified-*", "run-jobs-*", "rust-runs", "compile-runs", "check-*", "macos-runs")
         shutil.rmtree(self.root / "moments", ignore_errors=True)
         for idx, change in enumerate(changes):
             for made in [change] if callable(change) else change:
@@ -3192,7 +3196,7 @@ exec /usr/bin/git "$@"
         self.tool(self.bin / "sleep", """#!/bin/bash
 next=$(ls -d "$FIXTURE"/moments/* 2>/dev/null | head -n1)
 [[ -n $next ]] || { echo "nothing more happens" >> "$FIXTURE/stuck"; (($(wc -l < "$FIXTURE/stuck") < 60)) || kill $PPID; exit 0; }
-rm -f "$FIXTURE"/qualified-* "$FIXTURE"/run-jobs-* "$FIXTURE/rust-runs" "$FIXTURE/compile-runs"
+rm -f "$FIXTURE"/qualified-* "$FIXTURE"/run-jobs-* "$FIXTURE/rust-runs" "$FIXTURE/compile-runs" "$FIXTURE"/check-* "$FIXTURE/macos-runs"
 mv "$next"/* "$FIXTURE" && rmdir "$next"
 """)
         subprocess.run([self.bin / "sleep"], check=True, env=self.env)
@@ -3409,6 +3413,111 @@ mv "$next"/* "$FIXTURE" && rmdir "$next"
             # They can have failed by chance, and its files are good then.
             self.assertFalse(any(line.startswith("run cancel") for line in self.log("gh.log")))
         self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
+
+    def checked(self, sha, state, text="Compiles as it ships"):
+        """main's sentinel wrote what it found of `sha`."""
+        (self.root / f"check-{sha}").write_text(json.dumps({"statuses": [
+            {"context": "cagents/fw16-tests", "state": "success", "target_url": None, "description": "Another check"},
+            {"context": "cagents/main-build", "state": state, "description": text,
+             "target_url": "https://github.com/the-issue" if state == "failure" else None}]}))
+
+    ERROR = "macos-ui: error[E0433]: failed to resolve: use of undeclared type `Ordering`"
+
+    def test_ship_stops_at_what_mains_sentinel_found(self):
+        sha, _ = self.shippable()
+        refusal = (f"as main's sentinel found that it does not compile or has a lint error ({self.ERROR}): "
+                   "https://github.com/the-issue. Release a commit with the repair")
+        cancelled = lambda: [line.split()[2] for line in self.log("gh.log") if line.startswith("run cancel")]
+        (self.root / "qualified-runs").write_text('{"workflow_runs": []}')
+        testing = lambda: self.rust_tests(sha, "in_progress")
+        with self.subTest("an answer while it waits"):
+            (self.root / "macos-runs").write_text(json.dumps({"workflow_runs": [
+                {"id": 301, "status": "in_progress", "display_title": f"Apple Silicon {sha} for run 201", "head_sha": sha}]}))
+            self.timeline(testing, lambda: self.build(201, sha, "in_progress"), lambda: None,
+                          lambda: self.checked(sha, "failure", self.ERROR))
+            refused = self.release("ship", "--yes", "--commit", sha)
+            self.assertFalse((self.root / "stuck").exists())
+            self.assertIn(f"{sha} cannot be released, {refusal}", refused.stderr)
+            # Said once, and waited for by nothing.
+            self.assertEqual(refused.stdout.count("sentinel has not said yet whether it compiles"), 1)
+            self.assertEqual(len(self.dispatched()), 1)
+            self.assertEqual(cancelled(), ["201", "301"])
+        with self.subTest("an answer from before"):
+            (self.root / "gh.log").unlink()
+            for how in ("--yes", "--dry-run"):
+                self.assertIn(refusal, self.release("ship", how, "--commit", sha).stderr)
+            self.assertEqual(self.dispatched(), [])
+            # Of its own accord it takes another.
+            self.rust_tests(self.fix, "in_progress")
+            self.github_rust_run(sha, status="in_progress", conclusion="")
+            other = self.release("ship", "--dry-run")
+            self.assertIn(f"v0.2.4 would be {self.fix}", other.stdout)
+            self.assertIn(f"feat(chat): ask before closing, as it does not compile or has a lint error ({self.ERROR}).", other.stderr)
+        with self.subTest("a build that is complete has proved it"):
+            self.qualified({sha: True})
+            self.assertIn(f"v0.2.4 would be {sha}", self.release("ship", "--dry-run").stdout)
+
+    def test_ship_takes_the_sentinels_answer_for_what_rust_does_not_read(self):
+        code, _ = self.shippable()
+        (self.repo / "docs").mkdir(exist_ok=True)
+        (self.repo / "docs/notes.md").write_text("Notes.\n")
+        noted = self.commit("docs: only words")
+        self.git("push", "-q", "origin", "main")
+        (self.root / "qualified-runs").write_text('{"workflow_runs": []}')
+        self.rust_tests(code, "in_progress")
+        ship = lambda: self.release("ship", "--dry-run", "--commit", noted)
+        self.assertIn("sentinel has not said yet whether it compiles", ship().stdout)
+        self.checked(code, "failure", self.ERROR)
+        self.assertIn(f"{noted} cannot be released, as main's sentinel found", ship().stderr)
+        self.checked(code, "success")
+        passed = ship()
+        self.assertEqual(passed.returncode, 0, passed.stderr)
+        self.assertNotIn("sentinel", passed.stdout)
+        # One that changes code may have the repair, so that is only said.
+        (self.root / f"check-{code}").unlink()
+        self.checked(self.fix, "failure", self.ERROR)
+        suspect = ship()
+        self.assertEqual(suspect.returncode, 0, suspect.stderr)
+        self.assertIn(f"the last commit before it that main's sentinel checked, does not ({self.ERROR}): https://github.com/the-issue.", suspect.stdout)
+        # Another commit's answer that it compiles says nothing of this one.
+        self.checked(self.fix, "success")
+        self.assertIn("sentinel has not said yet whether it compiles", ship().stdout)
+        # Nor does a GitHub that does not answer hold a release up.
+        (self.root / "checks-fail").touch()
+        unread = ship()
+        self.assertEqual(unread.returncode, 0, unread.stderr)
+        self.assertIn("sentinel has not said yet whether it compiles", unread.stdout)
+
+    def test_ship_stops_as_soon_as_a_mac_could_not_compile_it(self):
+        sha, _ = self.shippable()
+        (self.root / "qualified-runs").write_text('{"workflow_runs": []}')
+        page = "https://github.com/CarsonBurke/cagents/actions/runs/301/job/1"
+
+        def macs(status, *steps):
+            (self.root / "macos-runs").write_text(json.dumps({"workflow_runs": [
+                {"id": 301, "status": status, "display_title": f"Apple Silicon {sha} for run 201", "head_sha": sha,
+                 "path": ".github/workflows/release-macos.yml", "event": "workflow_dispatch", "head_branch": "main",
+                 "repository": {"id": 94}, "head_repository": {"id": 94}}]}))
+            (self.root / "run-jobs-301").write_text(json.dumps({"jobs": [
+                {"name": "core on macos-15", "conclusion": None, "html_url": f"{page}0", "steps": []},
+                {"name": "ui on macos-26", "conclusion": "failure", "html_url": page,
+                 "steps": [{"name": name, "conclusion": ended} for name, ended in steps]}]}))
+        part = "Build the part, and package the release if the other one is there"
+        broken = "The code does not compile for Apple Silicon"
+        self.timeline((lambda: self.rust_tests(sha, "in_progress"), lambda: self.build(201, sha, "in_progress", starter="Bot"),
+                       lambda: macs("in_progress", (part, "failure"), (broken, "skipped"))),
+                      lambda: None,
+                      lambda: macs("in_progress", (part, "failure"), (broken, "success")))
+        refused = self.release("ship", "--yes", "--commit", sha)
+        self.assertFalse((self.root / "stuck").exists())
+        self.assertIn("Waiting for its tests", refused.stdout)
+        self.assertIn(f"{sha} cannot be released, as it does not compile for Apple Silicon: {page}.", refused.stderr)
+        # Its other Mac stops. The run that waits for them is left to fail, as one cancelled would be built again.
+        self.assertEqual([line.split()[2] for line in self.log("gh.log") if line.startswith("run cancel")], ["301"])
+        self.build(201, sha, "completed", "failure", starter="Bot")
+        macs("completed", (part, "failure"), (broken, "success"))
+        self.assertIn(f"does not compile for Apple Silicon: {page}.", self.release("ship", "--yes", "--commit", sha).stderr)
+        self.assertEqual(self.dispatched(), [])
 
     def test_ship_does_not_build_a_commit_whose_tests_were_cancelled_at_work(self):
         sha, _ = self.shippable()

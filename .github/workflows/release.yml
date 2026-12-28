@@ -556,7 +556,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     permissions:
-      actions: read
+      # To end the Apple Silicon build once a part of it cannot compile.
+      actions: write
       contents: read
     steps:
       - name: Check out the release source

@@ -531,6 +531,13 @@ looks about once a minute and says so when what it waits for changes.
 - A lint error, a failed test or a failed build ends it at the next look, while the
   other lanes still run, with a link. Nothing is tagged then. If the commit doesn't
   compile, the build `ship` started for it is cancelled too.
+- It also reads what [main's sentinel](development.md#watching-main-after-merges) found, minutes
+  after a commit landed: whether the code compiles as it ships, for Linux and Apple
+  Silicon. If not, `ship` ends with the lane and its first error. A commit that differs
+  only in paths Rust ignores has the answer of the one before it. If neither has one, `ship` says
+  so and doesn't wait for it, and names the last commit before them that failed.
+- As soon as a Mac could not compile the code, it ends too, and cancels what the other
+  Macs still build of it.
 - GitHub tests a waiting commit only if no newer one lands before its turn. If
   one did, `ship` says so: release a newer commit, which has the change too.
 - Once `scripts/release-rehearsal` is on main, it has the update to those files
@@ -1300,7 +1307,8 @@ a qualification runs the other jobs:
   pieces](#file-lists-and-pieces) of both platforms, then joins them and both
   platforms' files into the complete bundle a tag signs and publishes, and keeps it
   for three days. It waits for the Apple Silicon run, and fails if a job there that
-  had a Mac failed. To go on, rerun that run's failed jobs, then those of the
+  had a Mac failed. If the compiler rejected the code there, it fails at once and
+  cancels the rest of that run. After any other failure, rerun that run's failed jobs, then those of the
   qualification. If there was no Mac to give, it warns, checks the files of the Linux
   archive alone, and keeps nothing: the run succeeds without a complete bundle, and
   the commit needs another. If you cancel a qualification, cancel its Apple Silicon

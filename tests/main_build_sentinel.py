@@ -206,6 +206,13 @@ if arguments[:3] == ['api', '--include', '--allow-escape-sequences']:
         record('comments since', since)
         posted = map(json.loads, open(comments)) if os.path.exists(comments) else ()
         answer(200, [{'body': said} for at, said in posted if at >= since])
+    elif method == 'POST' and path.startswith('repos/fixture/repository/statuses/'):
+        # Kept apart from the calls on issues, which tests count.
+        does = 'status'
+        with open(os.environ['SENTINEL_CALLS'] + '.statuses', 'a') as out:
+            out.write(json.dumps([path.rsplit('/', 1)[1], fields]) + '\\n')
+        if os.environ.get('SENTINEL_STATUS_FAIL'):
+            sys.exit(1)
     elif method == 'POST' and where and where[2]:
         does = 'comment'
         record('issue', does, where[1], '--body', fields['body'])
@@ -512,6 +519,8 @@ if Path('warning-' + lane).exists():
             if method == "GET":
                 self.assertIn("author%3A%40me", where)
                 return {"items": []}
+            if where == f"repos/o/r/statuses/{self.first}":
+                return {}
             self.assertEqual((method, where), ("POST", "issues"))
             bodies.append(fields["body"])
             return {"number": 42}
@@ -635,6 +644,59 @@ if Path('warning-' + lane).exists():
         state = json.loads((self.state / "state.json").read_text())
         self.assertFalse(state["failing"])
         self.assertNotIn("build_recovery", state)
+
+    def statuses(self):
+        path = Path(f"{self.calls}.statuses")
+        said = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        path.unlink(missing_ok=True)
+        self.assertEqual({fields["context"] for _, fields in said} - {"cagents/main-build"}, set())
+        return [(sha, fields["state"], fields["description"], fields.get("target_url")) for sha, fields in said]
+
+    def test_a_release_learns_what_a_commit_does_not_compile_in_as_soon_as_the_lane_fails(self):
+        self.tick()
+        tick = self.enable_macos()
+        tick()
+        passes = "Compiles as it ships"
+        tip = self.command("git", "-C", str(self.origin), "rev-parse", "HEAD")
+        self.assertEqual(self.statuses(), [(self.first, "success", passes, None), (tip, "success", passes, None)])
+        broken = self.commit("a Mac's compile error", broken="macos-ui")
+        told, lane = [], sentinel.check_lane
+
+        def checked(command, *rest):
+            told.append((command[-2:], len(self.statuses())))
+            return lane(command, *rest)
+        with patch.object(sentinel, "check_lane", checked):
+            tick()
+        # The first of the lanes after it finds it told already.
+        self.assertEqual([count for _, count in told], [0] * 6 + [1, 0, 0])
+        said = "macos-ui: error: Apple Silicon type error"
+        issue = "https://github.com/fixture/repository/issues/42"
+        self.assertEqual(self.statuses(), [(broken, "failure", said, issue)])
+        # What only stops tests, or warns, stops no release.
+        (self.origin / "broken-macos-ui").unlink()
+        (self.origin / "broken-macos-ui-tests").touch()
+        tests = self.commit("a test that a Mac cannot compile", warning="daemon")
+        tick()
+        self.assertEqual([entry for entry in self.statuses() if entry[0] == tests], [(tests, "success", passes, None)])
+
+    def test_a_status_github_does_not_take_costs_no_result(self):
+        with patch.dict(os.environ, SENTINEL_STATUS_FAIL="1"), contextlib.redirect_stderr(io.StringIO()) as said:
+            self.tick()
+            self.assertIn(f"cannot write the status of {self.first}", said.getvalue())
+            self.assertEqual(self.saved()["last_good"], self.first)
+            self.assertNotIn("retry_after", self.saved())
+            broken = self.commit("incompatible merge", broken="daemon")
+            self.now += 120
+            # A failure is told until GitHub has it, without checking the commit again.
+            with self.assertRaises(sentinel.GitHubNotificationError):
+                self.tick()
+        self.statuses()
+        checks = [entry for entry in self.recorded() if len(entry) == 4]
+        self.now += 121
+        self.tick()
+        self.assertEqual([entry for entry in self.recorded() if len(entry) == 4], checks)
+        self.assertEqual([entry[:2] for entry in self.statuses()], [(broken, "failure")])
+        self.assertEqual(self.saved()["checked"], broken)
 
     def test_the_commits_that_changed_what_fails_come_first(self):
         self.tick()

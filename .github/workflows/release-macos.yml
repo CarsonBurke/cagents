@@ -96,6 +96,11 @@ jobs:
           runner: ${{ matrix.runner }}
           commit: ${{ inputs.commit }}
           github_token: ${{ github.token }}
+      # Seen by scripts/release-actions while other jobs of this run go on.
+      - name: The code does not compile for Apple Silicon
+        if: ${{ failure() && steps.shard.outputs.broken == 'true' }}
+        shell: bash
+        run: echo '::error::The code does not compile, so no other Mac can build it either.'
       - name: Tell a failure from having had no Mac
         id: failed
         # One that ran out of time counts as cancelled, not failed.

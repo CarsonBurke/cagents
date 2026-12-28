@@ -1393,7 +1393,11 @@ failure**, reopens it if closed, and includes the SHA, parents, last passing SHA
 lane statuses with their warning counts, and diagnostic tails. The first passing
 commit after a failure adds a recovery comment, replaces the body with the
 passing SHA and closes the issue, so an open issue means main failed at the
-sentinel's last report. Other successful commits need no GitHub API call.
+sentinel's last report. Each commit it checks also gets the commit status
+`cagents/main-build`, which says whether every lane a release ships compiles, with
+the first error if not. It is written as soon as such a lane fails, so that
+[`release ship`](releasing.md#waiting-for-a-commit) stops waiting for that commit. Test
+lanes, isolation and warnings don't fail it. A lost `success` is not written again.
 Notification failures retain the completed result for retry without rebuilding;
 rate limits defer attempts until the reset from `gh api rate_limit`. Other
 notification attempts wait at least two minutes. A main force-push resets the

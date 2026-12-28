@@ -82,6 +82,9 @@ CHECKS = [*LANES, *MACOS_CHECKS, ISOLATION]
 # Darwin test code, which nothing here links or runs. They still fail the
 # commit, open the issue and are bisected.
 NOT_COMPILE_GATES = {ISOLATION, *MACOS_TEST_LANES}
+# The commit status that says whether a commit compiles as a release ships it. A
+# release that waits for its files reads it, with scripts/release-actions build-check.
+RELEASE_CONTEXT = "cagents/main-build"
 # GitHub refuses an issue body over 65,536 characters. The failing lanes'
 # diagnostics share what the rest of the body leaves of this, each up to
 # DIAGNOSTICS_TAIL characters.
@@ -557,6 +560,40 @@ def checkout_commit(repository, sha, name="main-build-sentinel"):
     return checkout
 
 
+def release_status(directory, state, sha, statuses):
+    """The path and fields of the commit status that says whether SHA compiles as a release ships it, by its lanes'
+    STATUSES, or None while no lane says it does not and one has no answer."""
+    shipped = {lane: status for lane, status in statuses.items() if lane not in NOT_COMPILE_GATES}
+    if broken := [lane for lane, status in shipped.items() if status == CODE_FAILURE]:
+        log = ""
+        with contextlib.suppress(OSError):
+            log = shown_log(directory, sha, broken[0], CODE_FAILURE).read_text(errors="replace")
+        error = re.search(r"^error(?:\[E\d+\])?: (?!could not compile).*", log, re.MULTILINE)
+        fields = {"state": "failure", "description": ", ".join(broken) + (f": {error[0]}" if error else " fails")}
+    elif unjudged(shipped):
+        return None
+    else:
+        fields = {"state": "success", "description": "Compiles as it ships"}
+    fields = {**fields, "context": RELEASE_CONTEXT, "description": fields["description"][:140]}
+    if state.get("issue") and fields["state"] == "failure":
+        fields["target_url"] = f"https://github.com/{state['github_repository']}/issues/{state['issue']}"
+    return f"repos/{state['github_repository']}/statuses/{sha}", fields
+
+
+def try_release_status(directory, sha, statuses):
+    """Writes that status if GitHub takes it now. One that is lost holds nothing up, neither the checks nor a release."""
+    state = github_runs.load(directory / "state.json")
+    if not state.get("github_repository") or not (request := release_status(directory, state, sha, statuses)):
+        return
+    path, fields = request
+    try:
+        answer = github_runs.ask(path, "--method", "POST", "--input", "-", input=json.dumps(fields).encode())[0]
+    except (github_runs.Refused, OSError) as error:
+        answer = repr(error)
+    if answer != 201:
+        print(f"main-build-sentinel: cannot write the status of {sha}: {answer}", file=sys.stderr, flush=True)
+
+
 def check_commit(repository, directory, sha, lanes, completed=None, *, yielding=True):
     """Checks out `sha` in the sentinel's worktree and checks each of `lanes`
     the commit has, up to one that is deferred; returns their exit statuses
@@ -602,6 +639,10 @@ def check_commit(repository, directory, sha, lanes, completed=None, *, yielding=
                                                        log, warnings_log, packages)
         if statuses[lane] == DEFERRED:
             break
+        # At once, as a release may be waiting for this commit's files, and the
+        # lanes that are left take minutes.
+        if statuses[lane] == CODE_FAILURE and lane not in NOT_COMPILE_GATES:
+            try_release_status(directory, sha, statuses)
     return statuses, warnings
 
 
@@ -697,6 +738,7 @@ def report(repository, directory, state):
     warnings = pending.get("warnings", {})
     failed = failed_lanes(pending)
     if not failed:
+        try_release_status(directory, pending["sha"], pending["lanes"])
         if state.get("failing"):
             # Agents read an open issue as a broken main, so a recovered one
             # closes, and its body no longer describes the failure. Each step
@@ -750,6 +792,8 @@ def report(repository, directory, state):
     else:
         # Also when it is open already.
         gh("PATCH", f"issues/{state['issue']}", body=body, state="open")
+    if request := release_status(directory, state, sha, pending["lanes"]):
+        gh("POST", request[0], **request[1])
     state["failing"] = True
 
 
