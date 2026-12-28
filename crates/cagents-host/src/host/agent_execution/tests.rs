@@ -2224,7 +2224,7 @@ fn exercise_automation_takeover(deferred: bool) {
         dispatch_accepted(&host, next.clone()).unwrap();
         let why = taken_back(&host, &next.run);
         assert!(why.contains("automatic dispatch was cancelled"), "{why}");
-        super::super::chat::reconcile_reopened_authority(&host).unwrap();
+        reopened_authority_reconciles(&host);
         // Its scheduler tries it again, which ends it now that the takeover
         // is recorded.
         dispatch_accepted(&host, next.clone()).unwrap();
@@ -11481,6 +11481,24 @@ pub(in crate::host) fn eventually(mut condition: impl FnMut() -> bool, reason: &
         assert!(Instant::now() < deadline, "{reason}");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Reconciles the authority of reopened chats, trying again while it is busy, as
+/// another thread can hold an agent's control just then. The app does so after
+/// any error, but another one can leave part of the work done for the next try to
+/// go on from, so it fails at once here.
+#[cfg(target_os = "linux")]
+fn reopened_authority_reconciles(host: &SharedHost) {
+    eventually(
+        || match crate::host::chat::reconcile_reopened_authority(host) {
+            Ok(()) => true,
+            Err(error) => {
+                assert!(error.contains("is busy"), "{error}");
+                false
+            }
+        },
+        "the authority of the reopened chats stayed busy",
+    );
 }
 
 fn deliver(host: &SharedHost, to: String, body: &str) -> crate::agent_execution::mailbox::Handed {

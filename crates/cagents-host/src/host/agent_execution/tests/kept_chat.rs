@@ -605,7 +605,7 @@ fn a_lasting_answer_right_after_a_restart_ends_with_its_process() {
         action: "allow_session".into(),
         answers: Vec::new(),
     });
-    crate::host::chat::reconcile_reopened_authority(&kept.host).unwrap();
+    reopened_authority_reconciles(&kept.host);
     kept.opens_again();
 }
 
@@ -674,7 +674,7 @@ fn a_one_time_answer_leaves_an_acp_automation_its_chat() {
         action: "proceed_once".into(),
         answers: Vec::new(),
     });
-    crate::host::chat::reconcile_reopened_authority(&kept.host).unwrap();
+    reopened_authority_reconciles(&kept.host);
     let next = kept.asks_again();
     kept.answers(kept.asked(), "proceed_once");
     assert_eq!(settled(&kept.host, next.id).state, State::Succeeded);
@@ -710,7 +710,7 @@ fn a_mode_chosen_right_after_a_restart_is_not_for_runs() {
         || handle.permission_mode().as_deref() == Some("bypassPermissions"),
         "the person's mode was never confirmed",
     );
-    crate::host::chat::reconcile_reopened_authority(&kept.host).unwrap();
+    reopened_authority_reconciles(&kept.host);
     kept.opens_again();
     assert_eq!(
         kept.handle().permission_mode().as_deref(),
