@@ -17,6 +17,7 @@ default = []
 engine = [
     "dep:ash",
     "dep:base64",
+    "dep:cagents-os",
     "dep:cef",
     "dep:cef-dll-sys",
     "dep:directories",
@@ -84,6 +85,10 @@ name = "titles"
 required-features = ["engine"]
 
 [[test]]
+name = "devtools_relay"
+required-features = ["engine"]
+
+[[test]]
 name = "second_host"
 required-features = ["engine"]
 [build-dependencies]
@@ -91,6 +96,9 @@ cagents-build-meta = { path = "../cagents-build-meta" }
 
 [dependencies]
 cagents-build-meta = { path = "../cagents-build-meta" }
+cagents-ids = { path = "../cagents-ids" }
+# The frames the DevTools relay speaks to the daemon.
+cagents-os = { path = "../cagents-os", optional = true }
 rustix = { workspace = true, features = ["fs", "net", "process"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
@@ -118,4 +126,4 @@ zbus = { workspace = true, features = ["tokio"], optional = true }
 # A development server with a certificate of its own.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tempfile.workspace = true
-rustix = { workspace = true, features = ["fs", "net"] }
+rustix = { workspace = true, features = ["fs", "net", "pipe"] }

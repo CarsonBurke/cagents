@@ -34,54 +34,46 @@ pub(super) struct Host {
     pub(super) ready: bool,
 }
 
-/// This side's ends of the DevTools pipe a host was started with: what the
-/// browser writes, and where to write to it.
-pub(super) struct DevtoolsPipe {
-    pub(super) from_browser: OwnedFd,
-    pub(super) to_browser: OwnedFd,
+/// Both sides of a pipe for the host's DevTools endpoint: Chromium's, which go
+/// on descriptors 3 and 4, and the host's own, which it relays to the daemon.
+/// All are numbered 10 or above, so that moving Chromium's clobbers none, and
+/// close on exec.
+struct DevtoolsPipe {
+    browser_reads: OwnedFd,
+    browser_writes: OwnedFd,
+    from_browser: OwnedFd,
+    to_browser: OwnedFd,
 }
 
-/// The host's ends of its DevTools pipe, numbered 10 or above so that
-/// moving them onto 3 and 4 clobbers neither them nor the channel.
-struct HostEnds {
-    reads: OwnedFd,
-    writes: OwnedFd,
-}
-
-/// A new pipe for the host's DevTools endpoint, both its ends close-on-exec.
-fn devtools_pipe() -> io::Result<(DevtoolsPipe, HostEnds)> {
-    let pipe = || -> io::Result<(OwnedFd, OwnedFd)> {
-        let mut ends = [0; 2];
-        // SAFETY: pipe2 writes two descriptors into the array or fails.
-        if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: both descriptors were just created and nothing else owns
-        // them.
-        Ok(unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) })
-    };
-    let (browser_reads, to_browser) = pipe()?;
-    let (from_browser, browser_writes) = pipe()?;
-    Ok((
-        DevtoolsPipe {
+impl DevtoolsPipe {
+    fn new() -> io::Result<Self> {
+        let pipe = || -> io::Result<(OwnedFd, OwnedFd)> {
+            let mut ends = [0; 2];
+            // SAFETY: pipe2 writes two descriptors into the array or fails.
+            if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: both descriptors were just created and nothing else owns
+            // them.
+            let (reads, writes) =
+                unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+            Ok((above_stdio(reads)?, above_stdio(writes)?))
+        };
+        let (browser_reads, to_browser) = pipe()?;
+        let (from_browser, browser_writes) = pipe()?;
+        Ok(Self {
+            browser_reads,
+            browser_writes,
             from_browser,
             to_browser,
-        },
-        HostEnds {
-            reads: above_stdio(browser_reads)?,
-            writes: above_stdio(browser_writes)?,
-        },
-    ))
+        })
+    }
 }
 
 impl Host {
-    /// Starts the host and greets it. Its answer arrives as an event.
-    /// The DevTools pipe is given only when agents may drive the host's
-    /// panes; without it the browser serves no DevTools at all.
-    pub(super) fn spawn(
-        display: Option<wire::Display>,
-        devtools: bool,
-    ) -> Result<(Self, Option<DevtoolsPipe>), String> {
+    /// Starts the host and greets it. Its answer arrives as an event. This
+    /// window can hand the host a socket to the daemon if it `relays`.
+    pub(super) fn spawn(display: Option<wire::Display>, relays: bool) -> Result<Self, String> {
         let program = Product::Browser
             .beside_current()
             .map_err(|error| format!("could not find the browser host: {error}"))?;
@@ -93,19 +85,22 @@ impl Host {
         // Above 3 and 4, where the DevTools pipe goes.
         let theirs = above_stdio(theirs.into()).map_err(|error| error.to_string())?;
         let inherited = theirs.as_raw_fd();
-        let (pipe, ends) = match devtools {
-            true => match devtools_pipe() {
-                Ok((pipe, ends)) => (Some(pipe), Some(ends)),
-                Err(error) => {
-                    tracing::warn!(%error, "could not make the browser's DevTools pipe; agents can't drive its panes");
-                    (None, None)
-                }
-            },
-            false => (None, None),
-        };
-        let numbers: Option<(RawFd, RawFd)> = ends
-            .as_ref()
-            .map(|ends| (ends.reads.as_raw_fd(), ends.writes.as_raw_fd()));
+        // Pages can tell a browser that serves DevTools, so one no agent can
+        // reach doesn't.
+        let pipe = relays.then(DevtoolsPipe::new).and_then(|pipe| {
+            pipe.inspect_err(|error| {
+                tracing::warn!(%error, "could not make the browser's DevTools pipe; agents can't drive its panes");
+            })
+            .ok()
+        });
+        let numbers: Option<[RawFd; 4]> = pipe.as_ref().map(|pipe| {
+            [
+                pipe.browser_reads.as_raw_fd(),
+                pipe.browser_writes.as_raw_fd(),
+                pipe.from_browser.as_raw_fd(),
+                pipe.to_browser.as_raw_fd(),
+            ]
+        });
         let mut command = Command::new(&program);
         command
             .env(wire::SOCKET_ENV, inherited.to_string())
@@ -113,11 +108,10 @@ impl Host {
             .stdin(Stdio::null())
             // Chromium's processes are one group, so stopping can reach all.
             .process_group(0);
-        if numbers.is_some() {
-            command.env(wire::DEVTOOLS_ENV, "pipe");
-        } else {
-            command.env_remove(wire::DEVTOOLS_ENV);
-        }
+        match numbers {
+            Some([.., from, to]) => command.env(wire::DEVTOOLS_ENV, format!("{from},{to}")),
+            None => command.env_remove(wire::DEVTOOLS_ENV),
+        };
         // SAFETY: between fork and exec this only makes async-signal-safe
         // calls on descriptors the child inherited.
         unsafe {
@@ -130,8 +124,11 @@ impl Host {
                 // Chromium's pipe is the browser reading 3 and writing 4;
                 // dup2 leaves them open across exec, and the originals
                 // close.
-                if let Some((reads, writes)) = numbers
-                    && (libc::dup2(reads, 3) != 3 || libc::dup2(writes, 4) != 4)
+                if let Some([reads, writes, from, to]) = numbers
+                    && (libc::dup2(reads, 3) != 3
+                        || libc::dup2(writes, 4) != 4
+                        || libc::fcntl(from, libc::F_SETFD, 0) == -1
+                        || libc::fcntl(to, libc::F_SETFD, 0) == -1)
                 {
                     return Err(io::Error::last_os_error());
                 }
@@ -147,7 +144,7 @@ impl Host {
             .spawn()
             .map_err(|error| format!("could not start {}: {error}", program.display()))?;
         drop(theirs);
-        drop(ends);
+        drop(pipe);
         let mut host = Self {
             channel: ours,
             child,
@@ -157,8 +154,9 @@ impl Host {
         host.send(Request::Hello {
             protocol: wire::PROTOCOL_VERSION,
             display,
+            relays,
         });
-        Ok((host, pipe))
+        Ok(host)
     }
 
     pub(super) fn socket(&self) -> BorrowedFd<'_> {

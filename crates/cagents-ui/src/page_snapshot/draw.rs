@@ -334,6 +334,7 @@ impl Host {
         let hello = Request::Hello {
             protocol: wire::PROTOCOL_VERSION,
             display: None,
+            relays: false,
         };
         let greeted = host
             .channel

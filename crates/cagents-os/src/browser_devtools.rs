@@ -1,28 +1,28 @@
-//! The link between a window's browser host and the daemon that agents drive
-//! its panes through.
+//! The link between the browser host and the daemon that agents drive its
+//! panes through.
 //!
-//! The window starts its CEF host with a DevTools pipe on the host's file
-//! descriptors 3 and 4, and keeps the pipe for the host's lifetime: closing
-//! it once ends DevTools in that host for good. A thread of the window relays
-//! the pipe's messages, whole, over a socket whose other end it hands the
-//! daemon with a `Request::Relay`. So DevTools traffic never passes
-//! through the window's event loop, and a daemon that restarts finds the
-//! same browser behind a new socket, never half a message.
+//! The CEF host runs with a DevTools pipe on its file descriptors 3 and 4,
+//! and keeps the pipe's other ends for its lifetime: closing them once ends
+//! DevTools in it for good. A thread of the host relays the pipe's messages,
+//! whole, over a socket whose other end a window handed the daemon with a
+//! `Request::Relay`. So DevTools traffic never passes through a window, and
+//! a daemon that restarts finds the same browser behind a new socket, never
+//! half a message.
 //!
 //! Every frame on the socket is a little-endian `u32` length, then a kind
 //! byte and its body:
 //!
 //! - [`Kind::Cdp`]: one DevTools message, in either direction, as the pipe
 //!   carries it without its NUL terminator.
-//! - [`Kind::Notice`]: from the window only, a [`Notice`] in JSON: which
+//! - [`Kind::Notice`]: from the host only, a [`Notice`] in JSON: which
 //!   DevTools target an agent's pane is.
 //! - [`Kind::Report`]: from the daemon only, a [`Report`] in JSON: which
-//!   panes an agent is connected to. The daemon sends none until the window
-//!   asks with [`Notice::Reports`], so a window that predates them, which
+//!   panes an agent is connected to. The daemon sends none until the host
+//!   asks with [`Notice::Reports`], so a relay that predates them, which
 //!   would end the relay at a frame of a kind it doesn't know, gets none;
 //!   a daemon that predates them ignores the notice.
 //!
-//! The daemon alone decides what an agent may reach; the window passes every
+//! The daemon alone decides what an agent may reach; the host passes every
 //! message through and reports only the panes that run in an agent's profile.
 
 use std::io::{self, Read, Write};
@@ -62,7 +62,7 @@ impl Kind {
     }
 }
 
-/// What the window tells the daemon about its agents' panes.
+/// What the browser host tells the daemon about its agents' panes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "notice")]
 pub enum Notice {
@@ -72,17 +72,17 @@ pub enum Notice {
     Target { browser: BrowserId, target: String },
     /// Pane `browser` has no browser in the host any more.
     Gone { browser: BrowserId },
-    /// The window reads [`Report`]s: send them.
+    /// The host reads [`Report`]s: send them.
     Reports,
 }
 
-/// What the daemon tells a window about its agents' panes.
+/// What the daemon tells the browser host about its agents' panes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "report")]
 pub enum Report {
-    /// The window's panes on which an agent's DevTools connection has a
+    /// The host's panes on which an agent's DevTools connection has a
     /// session now: every one, replacing what the last report said. A
-    /// window whose relay ends has none.
+    /// host whose relay ends has none.
     Connected { browsers: Vec<BrowserId> },
 }
 

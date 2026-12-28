@@ -228,6 +228,7 @@ mod tests {
             hidden: false,
             focused: false,
             profile: None,
+            browser: None,
             driven: false,
             software: false,
             scroll: None,

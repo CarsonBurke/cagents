@@ -4,7 +4,10 @@
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    os::{fd::AsRawFd, unix::process::CommandExt},
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::{net::UnixStream, process::CommandExt},
+    },
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::Arc,
@@ -16,6 +19,8 @@ use cagents_browser::{
     protocol::{self as wire, Event, PaneId, Request, Size},
     transport::{self, Channel},
 };
+
+use cagents_ids::BrowserId;
 
 /// Serves the page `page` gives for each path, at the address returned, which
 /// ends in a slash.
@@ -91,19 +96,29 @@ pub const PANE: PaneId = PaneId(1);
 
 impl Host {
     pub fn start(name: &str) -> Self {
+        Self::start_window(name, false)
+    }
+
+    /// Starts a host with a DevTools pipe, for a window that can hand it a
+    /// socket to the daemon.
+    pub fn start_relaying(name: &str) -> Self {
+        Self::start_window(name, true)
+    }
+
+    fn start_window(name: &str, relays: bool) -> Self {
         let profile = std::env::temp_dir().join(format!(
             "cagents-pane-host-test-{name}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&profile);
-        let host = Self::launch(profile, true);
+        let host = Self::launch(profile, true, relays);
         host.until(|event| matches!(event, Event::Ready { .. }).then_some(()));
         host
     }
 
     /// Starts another host with this one's profile, as another window does.
     pub fn start_beside(&self) -> Self {
-        Self::launch(self.profile.clone(), false)
+        Self::launch(self.profile.clone(), false, false)
     }
 
     /// Ends the host and starts it again on the same profile.
@@ -111,11 +126,24 @@ impl Host {
         self.end();
         // The old one's profile is the new one's now.
         let owns_profile = std::mem::take(&mut self.owns_profile);
-        *self = Self::launch(self.profile.clone(), owns_profile);
+        *self = Self::launch(self.profile.clone(), owns_profile, false);
         self.until(|event| matches!(event, Event::Ready { .. }).then_some(()));
     }
 
-    fn launch(profile: PathBuf, owns_profile: bool) -> Self {
+    fn launch(profile: PathBuf, owns_profile: bool, relays: bool) -> Self {
+        // What the browser reads, and the host writes to it; then what the
+        // browser writes, and the host reads.
+        let pipes = relays.then(|| {
+            let end = |fd| transport::above_stdio(fd).unwrap();
+            [(); 2].map(|()| {
+                let (reads, writes) =
+                    rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+                (end(reads), end(writes))
+            })
+        });
+        let numbers = pipes.as_ref().map(|[to, from]| {
+            [&to.0, &from.1, &from.0, &to.1].map(std::os::fd::AsRawFd::as_raw_fd)
+        });
         let (ours, theirs) = Channel::pair().unwrap();
         let theirs = transport::above_stdio(theirs.into()).unwrap();
         let number = theirs.as_raw_fd();
@@ -132,11 +160,23 @@ impl Host {
             .env_remove(wire::DEVTOOLS_ENV)
             .stdin(Stdio::null())
             .process_group(0);
-        // SAFETY: only clears close-on-exec on the inherited socket.
+        if let Some([.., from, to]) = numbers {
+            command.env(wire::DEVTOOLS_ENV, format!("{from},{to}"));
+        }
+        // SAFETY: only async-signal-safe calls on descriptors the child
+        // inherited.
         unsafe {
             command.pre_exec(move || {
                 let fd = std::os::fd::BorrowedFd::borrow_raw(number);
                 rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::empty())?;
+                if let Some([reads, writes, from, to]) = numbers
+                    && (libc::dup2(reads, 3) != 3
+                        || libc::dup2(writes, 4) != 4
+                        || libc::fcntl(from, libc::F_SETFD, 0) == -1
+                        || libc::fcntl(to, libc::F_SETFD, 0) == -1)
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
@@ -151,6 +191,7 @@ impl Host {
         host.send(Request::Hello {
             protocol: wire::PROTOCOL_VERSION,
             display: None,
+            relays,
         });
         host
     }
@@ -177,7 +218,25 @@ impl Host {
             hidden: false,
             focused: false,
             profile,
+            browser: None,
             driven,
+            software: true,
+            scroll: None,
+        });
+    }
+
+    /// Opens the page the daemon knows as `browser`, driven by its agent.
+    pub fn open_known(&self, url: String, profile: agent::Profile, browser: BrowserId) {
+        self.send(Request::Open {
+            pane: PANE,
+            url,
+            size: Size::new(400, 300),
+            scale: 1.0,
+            hidden: false,
+            focused: false,
+            profile: Some(profile),
+            browser: Some(browser),
+            driven: true,
             software: true,
             scroll: None,
         });
@@ -185,6 +244,13 @@ impl Host {
 
     pub fn send(&self, request: Request) {
         self.channel.send(&request, &[]).unwrap();
+    }
+
+    /// Hands the host a socket to the daemon.
+    pub fn send_relay(&self, socket: &UnixStream) {
+        self.channel
+            .send(&Request::Relay, &[socket.as_fd()])
+            .unwrap();
     }
 
     /// The first event from now that `wanted` picks something from.

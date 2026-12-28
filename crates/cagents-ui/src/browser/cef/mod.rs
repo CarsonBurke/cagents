@@ -46,7 +46,7 @@ use cosmic::iced::mouse::Interaction;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use url::Url;
 
-use crate::{browser_agent::devtools::Notice, model::BrowserId};
+use crate::model::BrowserId;
 
 use super::{
     AgentPane, BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserLifecycle,
@@ -343,8 +343,8 @@ struct Card {
     placement: SurfacePlacement,
     /// The agent profile its browsers run in; `None` for the person's.
     profile: Option<Profile>,
-    /// The agent's pane it is, which the daemon learns the DevTools target
-    /// of; `None` for the person's.
+    /// The agent's pane it is, by which its agent drives it; `None` for the
+    /// person's.
     browser: Option<BrowserId>,
     /// An agent's DevTools connection has a session on it.
     connected: bool,
@@ -413,18 +413,12 @@ impl Card {
         self.closed = true;
     }
 
-    /// Says whether an agent is connected to it, when that changed, and
-    /// returns whether it did.
-    fn set_connected(&mut self, connected: &HashSet<BrowserId>) -> bool {
-        let now = self
-            .browser
-            .is_some_and(|browser| connected.contains(&browser));
-        let changed = now != self.connected;
-        if changed {
-            self.connected = now;
-            self.events.semantic(BrowserEvent::AgentConnected(now));
+    /// Says whether an agent is connected to it, when that changed.
+    fn set_connected(&mut self, connected: bool) {
+        if std::mem::replace(&mut self.connected, connected) != connected {
+            self.events
+                .semantic(BrowserEvent::AgentConnected(connected));
         }
-        changed
     }
 
     /// Its active PDF fetch ends, `reason` being why its browser stopped.
@@ -554,14 +548,9 @@ struct Client {
     wake: Arc<Wake>,
     cards: Vec<Card>,
     host: Option<host::Host>,
-    /// The host's DevTools relay to the daemon, while the host runs.
-    relay: Option<devtools::Relay>,
-    /// The panes an agent is connected to, as the running host's relay last
-    /// said, until this thread takes them. Each host's relay gets its own,
-    /// so one that is ending can't speak for the next.
-    reported: Arc<std::sync::Mutex<Option<Vec<BrowserId>>>>,
-    /// The panes an agent is connected to.
-    connected: HashSet<BrowserId>,
+    /// The sockets to the daemon this window makes for the host's DevTools
+    /// relay.
+    handoff: devtools::Handoff,
     presenter: Option<surface::Presenter>,
     /// A GPU-frame check DMA-BUF is in flight with the compositor, so the
     /// presenter must stay alive until the compositor answers.
@@ -611,9 +600,7 @@ impl Client {
             wake,
             cards: Vec::new(),
             host: None,
-            relay: None,
-            reported: Arc::default(),
-            connected: HashSet::new(),
+            handoff: devtools::Handoff::default(),
             presenter: None,
             checking_frames: false,
             panes: 0,
@@ -633,7 +620,7 @@ impl Client {
             client.wake.clear();
             client.accept_registrations();
             client.close_abandoned_windows();
-            client.take_connected();
+            client.pass_on_relay();
             client.serve_cards();
             client.serve_downloads();
             client.read_host();
@@ -726,7 +713,6 @@ impl Client {
             closed: false,
         });
         let last = self.cards.len() - 1;
-        self.cards[last].set_connected(&self.connected);
         if let Some(waiting) = window.and_then(|window| self.windows.take(&window)) {
             self.adopt(last, waiting);
         } else if self.cards[last].wants_browser() {
@@ -854,6 +840,9 @@ impl Client {
                 hidden: card.hidden(),
                 focused: card.focused,
                 profile: card.profile.clone(),
+                // Another device's daemon knows its agents' panes, and no
+                // agent there reaches this host.
+                browser: card.browser.filter(|_| !crate::device::is_remote()),
                 driven: card.driven,
                 software: self.software,
                 scroll,
@@ -861,12 +850,6 @@ impl Client {
             fds,
         );
         card.software = self.software;
-        if card.connected {
-            host.send(Request::SetConnected {
-                pane,
-                connected: true,
-            });
-        }
         self.opened(index, pane, surface);
         Ok(())
     }
@@ -903,23 +886,9 @@ impl Client {
         let presenter = self.presenter.as_ref().ok_or("no presenter")?;
         if self.host.is_none() {
             // A window that shows another device's daemon can't hand it a
-            // socket, so its agents drive no pane of this one.
-            let devtools = !crate::device::is_remote();
-            let (host, pipe) = host::Host::spawn(presenter.display(), devtools)?;
-            self.host = Some(host);
-            self.reported = Arc::default();
-            let (reported, wake) = (self.reported.clone(), self.wake.clone());
-            self.relay = pipe.and_then(|pipe| {
-                devtools::Relay::start(
-                    pipe,
-                    Box::new(move |browsers| {
-                        *reported
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(browsers);
-                        wake.wake();
-                    }),
-                )
-            });
+            // socket.
+            let relays = !crate::device::is_remote();
+            self.host = Some(host::Host::spawn(presenter.display(), relays)?);
         }
         Ok(shared)
     }
@@ -946,7 +915,7 @@ impl Client {
             opener = card.opener.take();
             card.parted = None;
             if pane.is_some() {
-                gone(self.relay.as_ref(), card);
+                card.set_connected(false);
                 card.pdf_fetch_lost(downloads);
                 // A closed browser has no text field for an input method, and
                 // its pointer shape goes with it.
@@ -1963,30 +1932,12 @@ impl Client {
         }
     }
 
-    /// Tells each agent's pane whether an agent is connected to it now, when
-    /// the relay said anything new.
-    fn take_connected(&mut self) {
-        let Some(browsers) = self
-            .reported
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        else {
-            return;
-        };
-        self.set_connected(browsers.into_iter().collect());
-    }
-
-    /// Tells each card, and the host its pane is in, whether an agent is
-    /// connected to it now. The host holds a driven page's dialogs for the
-    /// agent only while one is.
-    fn set_connected(&mut self, connected: HashSet<BrowserId>) {
-        self.connected = connected;
-        for index in 0..self.cards.len() {
-            if self.cards[index].set_connected(&self.connected) {
-                let connected = self.cards[index].connected;
-                self.send(index, |pane| Request::SetConnected { pane, connected });
-            }
+    /// Gives the host the socket to the daemon it asked for, once there is one.
+    fn pass_on_relay(&mut self) {
+        if let Some(socket) = self.handoff.take()
+            && let Some(host) = &mut self.host
+        {
+            host.send_with(Request::Relay, vec![socket.into()]);
         }
     }
 
@@ -2007,10 +1958,6 @@ impl Client {
         self.software = false;
         self.checking_frames = false;
         set_frame_mode(None);
-        // The daemon sees the relay end, and every target with it.
-        self.relay = None;
-        self.reported = Arc::default();
-        self.set_connected(HashSet::new());
         if let Some(import) = self.import.take() {
             let _ = import.result.send(Err(if matches!(event, BrowserEvent::InUse) {
                 "Another cagents window is showing web pages, so sign-ins can't be imported from this one. Import them there, or close that window and retry."
@@ -2025,6 +1972,7 @@ impl Client {
         for card in &mut self.cards {
             if card.pane.take().is_some() {
                 card.surface = None;
+                card.set_connected(false);
                 card.pdf_fetch_lost(DOWNLOAD_HOST_GONE);
                 card.ended(event.clone());
             }
@@ -2083,6 +2031,10 @@ impl Client {
                 return;
             }
             Event::Pong { .. } => return,
+            Event::RelayWanted => {
+                self.handoff.begin(self.wake.clone());
+                return;
+            }
             Event::CookiesImported { job, outcome } => {
                 if let Some(import) = self.import.take_if(|import| import.job == *job) {
                     let _ = import.result.send(match outcome {
@@ -2265,7 +2217,7 @@ impl Client {
                         if let Some(pane) = close {
                             lost_downloads = Some((pane, DOWNLOAD_PAGE_STOPPED));
                         }
-                        gone(self.relay.as_ref(), card);
+                        card.set_connected(false);
                         card.surface = None;
                         card.pdf_fetch_lost(DOWNLOAD_PAGE_STOPPED);
                         card.fault("The desktop can't show this browser's frames.".to_owned());
@@ -2485,11 +2437,7 @@ impl Client {
                         window,
                     }));
             }
-            Event::Target { target, .. } => {
-                if let (Some(relay), Some(browser)) = (&self.relay, card.browser) {
-                    relay.notice(Notice::Target { browser, target });
-                }
-            }
+            Event::Connected { connected, .. } => card.set_connected(connected),
             Event::SoftwareNeeded { reason, .. } if !card.software => {
                 reopen = Some(reason);
             }
@@ -2500,7 +2448,7 @@ impl Client {
                     lost_downloads = Some((pane, DOWNLOAD_PAGE_STOPPED));
                 }
                 card.history.close(&mut card.restore);
-                gone(self.relay.as_ref(), card);
+                card.set_connected(false);
                 card.surface = None;
                 card.pdf_fetch_lost(DOWNLOAD_PAGE_STOPPED);
                 card.fault(reason);
@@ -2514,7 +2462,7 @@ impl Client {
                 parted = card.opener.take();
                 lost_downloads = Some((pane, DOWNLOAD_CLOSED_BY_PAGE));
                 card.history.close(&mut card.restore);
-                gone(self.relay.as_ref(), card);
+                card.set_connected(false);
                 card.surface = None;
                 let change = card.loading.closed();
                 card.emit_loading(change);
@@ -2551,6 +2499,7 @@ impl Client {
             Event::Download { .. }
             | Event::DownloadRetry { .. }
             | Event::Ready { .. }
+            | Event::RelayWanted
             | Event::FrameMode { .. }
             | Event::FrameCheck { .. }
             | Event::Pong { .. }
@@ -2843,13 +2792,6 @@ impl Client {
     }
 }
 
-/// Tells the daemon that agent pane `card` has no browser in the host now.
-fn gone(relay: Option<&devtools::Relay>, card: &Card) {
-    if let (Some(relay), Some(browser)) = (relay, card.browser) {
-        relay.notice(Notice::Gone { browser });
-    }
-}
-
 /// The PDF an agent's pane says it loaded at `url`, which the UI shows for
 /// it: only the whole web address of the page the pane is showing, as
 /// `current`, the address it last reported, is.
@@ -3139,9 +3081,7 @@ mod tests {
             wake: Arc::new(Wake::new().unwrap()),
             cards: Vec::new(),
             host: None,
-            relay: None,
-            reported: Arc::default(),
-            connected: HashSet::new(),
+            handoff: devtools::Handoff::default(),
             presenter: None,
             checking_frames: false,
             panes: 0,
@@ -3325,9 +3265,7 @@ mod tests {
             wake: Arc::new(Wake::new().unwrap()),
             cards: vec![card],
             host: None,
-            relay: None,
-            reported: Arc::default(),
-            connected: HashSet::new(),
+            handoff: devtools::Handoff::default(),
             presenter: None,
             checking_frames: false,
             panes: pane.0,

@@ -19,9 +19,11 @@
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use cagents_ids::BrowserId;
+
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 29;
+pub const PROTOCOL_VERSION: u32 = 30;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -53,17 +55,16 @@ pub const SANDBOX_ENV: &str = "CAGENTS_BROWSER_SANDBOX";
 /// [`SANDBOX_ENV`]'s value that turns the pane host's sandbox off.
 pub const SANDBOX_OFF: &str = "off";
 
-/// Set to `pipe` when the UI started the host with a DevTools pipe on file
-/// descriptors 3 (the host reads) and 4 (the host writes), for agents to
-/// drive their panes through. See `cagents::browser_agent::devtools`.
+/// Set when the UI started the host with a DevTools pipe on file descriptors 3
+/// (Chromium reads) and 4 (Chromium writes), for agents to drive their panes
+/// through. It names the pipe's other ends, which the host relays to the
+/// daemon: the descriptor numbers to read from and to write to, as `10,11`. See
+/// `cagents_os::browser_devtools`.
 pub const DEVTOOLS_ENV: &str = "CAGENTS_BROWSER_DEVTOOLS";
 
 /// Set, for tests only, to run the pane host with no compositor and no GPU:
 /// its panes load pages and paint nothing.
 pub const HEADLESS_ENV: &str = "CAGENTS_BROWSER_HEADLESS";
-
-/// The longest DevTools target identifier [`Event::Target`] carries.
-pub const MAX_TARGET_ID: usize = 128;
 
 /// The largest message either side sends or accepts.
 pub const MAX_MESSAGE: usize = 64 * 1024;
@@ -366,7 +367,13 @@ pub enum Request {
     Hello {
         protocol: u32,
         display: Option<Display>,
+        /// Whether this window can answer [`Event::RelayWanted`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        relays: bool,
     },
+    /// A socket whose other end the window handed the daemon, attached, for
+    /// the host's DevTools relay: see [`Event::RelayWanted`].
+    Relay,
     /// Opens a browser for a pane at `url`, `size` physical pixels at
     /// `scale` physical pixels per CSS pixel.
     Open {
@@ -380,6 +387,11 @@ pub enum Request {
         /// person's. See [`crate::agent`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<crate::agent::Profile>,
+        /// The agent's pane it is to the daemon, which confines each agent to
+        /// its own; `None` for the person's, and for one the daemon of
+        /// another device knows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        browser: Option<BrowserId>,
         /// Whether its agent drives it from the start, as
         /// [`Request::SetDriven`] says later; only a pane in an agent's
         /// profile is. Known before the browser exists, so its first page
@@ -563,17 +575,6 @@ pub enum Request {
     SetDriven {
         pane: PaneId,
         driven: bool,
-    },
-    /// Whether an agent's DevTools connection has a session on the pane now.
-    /// While one has and the pane is driven, a page's `alert`, `confirm`,
-    /// `prompt` or `beforeunload` waits, with nothing shown, for the agent to
-    /// answer it with `Page.handleJavaScriptDialog`. One still waiting when
-    /// the agent goes or the person takes over is dismissed, as it is in a
-    /// pane no agent is connected to: a `beforeunload` lets the page go and
-    /// the others answer as cancelled.
-    SetConnected {
-        pane: PaneId,
-        connected: bool,
     },
     /// The system clipboard's text, answering [`Event::ClipboardRead`] or,
     /// once the person allows it, [`Event::ClipboardPermission`]; `None`
@@ -1058,6 +1059,11 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frames: Option<FrameMode>,
     },
+    /// The host's DevTools relay has no socket to the daemon, as at first and
+    /// after the daemon restarts. A window hands the daemon one end of a new
+    /// pair and answers with [`Request::Relay`] and the other; the host asks
+    /// again, perhaps another window, if none comes.
+    RelayWanted,
     /// How the pane host draws frames, sent once decided after the startup
     /// GPU check or if Chromium switches to software frames in place.
     FrameMode {
@@ -1272,12 +1278,11 @@ pub enum Event {
         /// The user agent a fetch of it should give, the pane's own.
         user_agent: String,
     },
-    /// The DevTools target the pane's browser is, which an agent's pane
-    /// reports once its browser exists, for the DevTools pipe. Its page
-    /// keeps the target across navigations.
-    Target {
+    /// Whether an agent's DevTools connection has a session on the pane, when
+    /// that changed. A new pane has none.
+    Connected {
         pane: PaneId,
-        target: String,
+        connected: bool,
     },
     /// The pane can't go on: its page's process ended, or its frames can't
     /// be shown. `reason` is for the person using the app.
@@ -1493,7 +1498,6 @@ impl Request {
             | Self::Key { pane, .. }
             | Self::Ime { pane, .. }
             | Self::SetDriven { pane, .. }
-            | Self::SetConnected { pane, .. }
             | Self::Paste { pane, .. }
             | Self::ContextMenu { pane, .. }
             | Self::AnswerDialog { pane, .. }
@@ -1503,6 +1507,7 @@ impl Request {
             | Self::FetchPdf { pane, .. }
             | Self::CancelPdfFetch { pane, .. } => Some(pane),
             Self::Hello { .. }
+            | Self::Relay
             | Self::FrameChecked { .. }
             | Self::ReleaseProfile { .. }
             | Self::Ping { .. }
@@ -1541,7 +1546,7 @@ macro_rules! event_pane {
             | Event::ClipboardRead { pane, .. }
             | Event::ClipboardPermission { pane, .. }
             | Event::Dialog { pane, .. }
-            | Event::Target { pane, .. }
+            | Event::Connected { pane, .. }
             | Event::Terminated { pane, .. }
             | Event::SoftwareNeeded { pane, .. }
             | Event::Download { pane, .. }
@@ -1550,6 +1555,7 @@ macro_rules! event_pane {
             | Event::Closed { pane } => Some(pane),
             Event::Failed { pane, .. } => pane.$as(),
             Event::Ready { .. }
+            | Event::RelayWanted
             | Event::FrameMode { .. }
             | Event::FrameCheck { .. }
             | Event::Pong { .. }
@@ -1638,7 +1644,6 @@ impl Event {
                 }
             }
             Self::Refused { scheme: text, .. } => clip(text, MAX_SCHEME),
-            Self::Target { target, .. } => clip(target, MAX_TARGET_ID),
             Self::Download { state, .. } => match state {
                 DownloadState::Started {
                     name, url, mime, ..
@@ -1715,6 +1720,7 @@ mod tests {
             scale: 1.5,
             hidden: false,
             focused: true,
+            browser: None,
             profile: Some(
                 crate::agent::Profile::new("0b8f3a52-5f0c-4a8e-9d7e-2c1f6a3b4d5e").unwrap(),
             ),
@@ -1774,6 +1780,7 @@ mod tests {
         let hello = Request::Hello {
             protocol: PROTOCOL_VERSION,
             display: None,
+            relays: false,
         };
         let text = serde_json::to_string(&hello).unwrap();
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), hello);
@@ -1840,16 +1847,13 @@ mod tests {
         let printed = format!("{sign_in:?}");
         assert!(!printed.contains("ada") && !printed.contains("engine"));
 
-        let connected = Request::SetConnected {
+        let connected = Event::Connected {
             pane: PaneId(7),
             connected: true,
         };
         let text = serde_json::to_string(&connected).unwrap();
-        assert_eq!(
-            text,
-            r#"{"type":"set_connected","pane":7,"connected":true}"#
-        );
-        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), connected);
+        assert_eq!(text, r#"{"type":"connected","pane":7,"connected":true}"#);
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), connected);
 
         let pdf = Event::Pdf {
             pane: PaneId(7),
@@ -2394,6 +2398,7 @@ mod tests {
             hidden: false,
             focused: false,
             profile: None,
+            browser: None,
             driven: false,
             software: false,
             scroll: Some(Scroll {

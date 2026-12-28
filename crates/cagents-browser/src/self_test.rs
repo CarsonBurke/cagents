@@ -104,6 +104,7 @@ impl Host {
             &Request::Hello {
                 protocol: wire::PROTOCOL_VERSION,
                 display: None,
+                relays: false,
             },
             &[],
         );

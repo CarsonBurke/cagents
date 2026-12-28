@@ -15,6 +15,7 @@ mod import;
 mod links;
 mod pdf_fetch;
 mod profiles;
+mod relay;
 mod render;
 mod shm;
 mod snapshot;
@@ -100,9 +101,9 @@ fn main() -> ExitCode {
         }
     };
     // Before CEF starts: its command line asks for the pipe.
-    devtools::take_pipe();
+    let pipe = devtools::take_pipe();
     match start(&args, &mut app) {
-        Ok(()) => match serve(channel) {
+        Ok(()) => match serve(channel, pipe) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("cagents-browser: could not serve the UI: {error}");
@@ -237,7 +238,10 @@ fn start(args: &Args, app: &mut App) -> Result<(), NotStarted> {
 
 /// Serves the UI at the other end of `channel` until it closes its end, then
 /// ends CEF.
-fn serve(channel: Channel) -> std::io::Result<()> {
+fn serve(channel: Channel, pipe: Option<devtools::Pipe>) -> std::io::Result<()> {
+    if let Some(pipe) = pipe {
+        devtools::start_relay(pipe);
+    }
     let joined = if snapshot::role() {
         links::join(channel, read_snapshot_requests)
     } else {
@@ -247,6 +251,7 @@ fn serve(channel: Channel) -> std::io::Result<()> {
         run_message_loop();
         host::stop();
     }
+    devtools::stop_relay();
     shutdown();
     links::finish();
     joined.map(drop)
@@ -362,7 +367,14 @@ fn runtime_directory() -> PathBuf {
 /// The request with the text it carries in a memfd, if it does, or with
 /// the cookies it carries set aside.
 fn with_attachment(client: ClientId, received: Received<Request>) -> Option<Request> {
-    let Received { mut message, fds } = received;
+    let Received {
+        mut message,
+        mut fds,
+    } = received;
+    if message == Request::Relay {
+        devtools::link(client, fds.pop());
+        return None;
+    }
     // An import's cookies are read here, off the message loop, and kept
     // apart from the request, which never holds a value.
     if let Request::ImportCookies { job } = message {

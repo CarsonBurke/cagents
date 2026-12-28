@@ -28,6 +28,8 @@ use cagents_browser::{
     touch::{Finger, Fingers, Heard},
     transport, zoom,
 };
+use cagents_ids::BrowserId;
+use cagents_os::browser_devtools::Notice;
 use cef::*;
 
 use crate::{client, links, shm, vk};
@@ -157,8 +159,15 @@ struct Pane {
     profile: Option<Profile>,
     /// An agent drives it: see [`Request::SetDriven`].
     driven: bool,
-    /// An agent's DevTools connection has a session on it: see
-    /// [`Request::SetConnected`].
+    /// The agent's pane it is to the daemon: see [`Request::Open`].
+    id: Option<BrowserId>,
+    /// An agent's DevTools connection has a session on it. While one has and
+    /// the pane is driven, a page's `alert`, `confirm`, `prompt` or
+    /// `beforeunload` waits, with nothing shown, for the agent to answer it
+    /// with `Page.handleJavaScriptDialog`. One still waiting when the agent
+    /// goes or the person takes over is dismissed, as it is in a pane no agent
+    /// is connected to: a `beforeunload` lets the page go and the others
+    /// answer as cancelled.
     connected: bool,
     /// The page's JavaScript dialog waiting for the agent or the person to
     /// answer it.
@@ -317,6 +326,7 @@ impl Pane {
             guarded: HashSet::new(),
             profile: None,
             driven: false,
+            id: None,
             connected: false,
             dialog: None,
             stands_at: None,
@@ -597,6 +607,10 @@ struct Host {
     contexts: HashMap<Profile, RequestContext>,
     /// The profiles the UI released, which go once their grace ends.
     releases: Releases,
+    /// The pane whose DevTools target the daemon knows each agent's pane by.
+    targets: HashMap<BrowserId, PaneId>,
+    /// The agents' panes an agent is connected to, as the daemon last said.
+    connected: HashSet<BrowserId>,
     /// The last id given a paste the UI answers.
     last_request: u64,
     /// The last window closed its end: close every browser, then quit the
@@ -719,6 +733,7 @@ fn left(client: ClientId) {
     let Some(Left { panes, profiles }) = links::leave(client) else {
         return;
     };
+    crate::devtools::left(client);
     crate::import::left(client);
     if links::none_left() {
         quit();
@@ -772,7 +787,6 @@ fn handle(client: ClientId, request: Request) {
         | Request::AnswerDialog { pane, .. }
         | Request::SignIn { pane, .. }
         | Request::SetDriven { pane, .. }
-        | Request::SetConnected { pane, .. }
         | Request::FetchPdf { pane, .. }
         | Request::CancelPdfFetch { pane, .. }
             if is_retiring(*pane) =>
@@ -878,7 +892,11 @@ fn handle(client: ClientId, request: Request) {
         });
     }
     match request {
-        Request::Hello { protocol, display } => {
+        Request::Hello {
+            protocol,
+            display,
+            relays,
+        } => {
             if protocol != wire::PROTOCOL_VERSION {
                 // Every version answers Hello with Ready, so the UI can tell
                 // which protocol this host speaks and say what to do.
@@ -915,6 +933,9 @@ fn handle(client: ClientId, request: Request) {
                 Vec::new(),
             );
             crate::import::offer(client);
+            if relays {
+                crate::devtools::joined(client);
+            }
             if check {
                 check_frames_here();
             }
@@ -927,6 +948,7 @@ fn handle(client: ClientId, request: Request) {
             hidden,
             focused,
             profile,
+            browser,
             driven,
             software,
             scroll,
@@ -935,7 +957,7 @@ fn handle(client: ClientId, request: Request) {
                 links::hold(client, profile);
             }
             open(
-                pane, url, size, scale, hidden, focused, profile, driven, software, scroll,
+                pane, url, size, scale, hidden, focused, profile, browser, driven, software, scroll,
             );
         }
         Request::Navigate { pane, url, fresh } => {
@@ -1271,17 +1293,6 @@ fn handle(client: ClientId, request: Request) {
                 guard_workers(pane);
             }
         }
-        Request::SetConnected { pane, connected } => {
-            with_host(|host| {
-                if let Some(state) = host.panes.get_mut(&pane) {
-                    state.connected = connected;
-                }
-            });
-            // The person answers a pane its agent doesn't drive.
-            if !connected && driven(pane) {
-                dismiss_dialog(pane, false);
-            }
-        }
         Request::DownloadDecision { pane, id, decision } => {
             crate::downloads::decide(pane, id, decision);
         }
@@ -1350,6 +1361,8 @@ fn handle(client: ClientId, request: Request) {
         Request::CancelPdfFetch { pane, job } => {
             crate::pdf_fetch::cancel(pane, job);
         }
+        // Its socket is taken as it is read: see `main::with_attachment`.
+        Request::Relay => {}
         // Only the snapshot host draws pages offscreen; see `snapshot`.
         Request::Snapshot { job, .. } => links::tell(
             client,
@@ -2483,11 +2496,69 @@ wrap_completion_callback! {
     }
 }
 
-/// The pane's DevTools target was reported, or couldn't be.
-pub fn target_known(pane: PaneId) {
+/// The pane's DevTools target is `target`, or couldn't be told. The daemon
+/// learns it, and its page keeps it across navigations.
+pub fn target_known(pane: PaneId, target: Option<String>) {
+    let (registration, browser) = with_host(|host| {
+        let Some(state) = host.panes.get_mut(&pane) else {
+            return (None, None);
+        };
+        let browser = state
+            .id
+            .filter(|_| target.is_some() && !state.closing && !state.retiring);
+        if let Some(browser) = browser {
+            host.targets.insert(browser, pane);
+        }
+        (state.devtools.take(), browser)
+    });
     // Dropped outside the borrow: unregistering calls into CEF.
-    let registration = with_host(|host| host.panes.get_mut(&pane)?.devtools.take());
     drop(registration);
+    if let (Some(browser), Some(target)) = (browser, target) {
+        crate::devtools::notice(Notice::Target { browser, target });
+    }
+}
+
+/// `pane` is on its way out: if the daemon knows an agent's pane by it, that
+/// has no browser any more.
+fn target_gone(pane: PaneId) {
+    let gone = with_host(|host| {
+        let browser = host.panes.get(&pane)?.id?;
+        (host.targets.get(&browser) == Some(&pane)).then(|| {
+            host.targets.remove(&browser);
+            browser
+        })
+    });
+    if let Some(browser) = gone {
+        crate::devtools::notice(Notice::Gone { browser });
+    }
+}
+
+/// Has the message loop take the panes an agent is connected to.
+pub fn post_connected(browsers: Vec<BrowserId>) {
+    let mut task = client::connected_task(browsers);
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+/// Agents are connected to `browsers` and no other pane, as the daemon says.
+pub fn set_connected(browsers: &[BrowserId]) {
+    let changed: Vec<_> = with_host(|host| {
+        host.connected = browsers.iter().copied().collect();
+        let connected = &host.connected;
+        host.panes
+            .iter_mut()
+            .filter_map(|(pane, state)| {
+                let now = state.id.is_some_and(|id| connected.contains(&id));
+                (std::mem::replace(&mut state.connected, now) != now).then_some((*pane, now))
+            })
+            .collect()
+    });
+    for (pane, connected) in changed {
+        send(Event::Connected { pane, connected }, Vec::new());
+        // The person answers a pane its agent doesn't drive.
+        if !connected && driven(pane) {
+            dismiss_dialog(pane, false);
+        }
+    }
 }
 
 /// Keeps `forgetting`, the latest fresh load asked of `pane`, in place of
@@ -3221,15 +3292,19 @@ fn open(
     hidden: bool,
     focused: bool,
     profile: Option<Profile>,
+    id: Option<BrowserId>,
     driven: bool,
     software: bool,
     scroll: Option<wire::Scroll>,
 ) {
-    let software = with_host(|host| {
+    // Only a pane in an agent's profile is ever an agent's.
+    let id = id.filter(|_| profile.is_some());
+    let opened = with_host(|host| {
         if host.quitting || host.panes.contains_key(&pane) {
             return None;
         }
         let software = software || host.software.is_some();
+        let connected = id.is_some_and(|id| host.connected.contains(&id));
         host.panes.insert(
             pane,
             Pane {
@@ -3238,15 +3313,20 @@ fn open(
                 restore_scroll: scroll.filter(|scroll| !scroll.is_origin()),
                 software,
                 driven: driven && profile.is_some(),
+                id,
+                connected,
                 profile: profile.clone(),
                 ..Pane::new(size, scale)
             },
         );
-        Some(software)
+        Some((software, connected))
     });
-    let Some(software) = software else {
+    let Some((software, connected)) = opened else {
         return;
     };
+    if connected {
+        send(Event::Connected { pane, connected }, Vec::new());
+    }
     let fail = |message: &str| {
         let pending_downloads = with_host(|host| {
             host.panes
@@ -3415,6 +3495,7 @@ fn close_browser(browser: Browser) {
 }
 
 pub fn close(pane: PaneId) {
+    target_gone(pane);
     cancel_drag(pane, false);
     stop_dropping(pane);
     let (browser, pending_downloads) = with_host(|host| match host.panes.get_mut(&pane) {
@@ -3450,6 +3531,7 @@ fn retire(pane: PaneId) {
         close(pane);
         return;
     }
+    target_gone(pane);
     cancel_drag(pane, false);
     stop_dropping(pane);
     crate::pdf_fetch::pane_closing(pane);
@@ -4603,7 +4685,7 @@ pub fn created(pane: PaneId, created: Browser) {
             .get(&pane)
             .is_some_and(|state| state.profile.is_some())
     });
-    if agents && crate::devtools::take_pipe() {
+    if agents && crate::devtools::served() {
         match crate::devtools::ask_target(pane, &browser) {
             Some(registration) => with_host(|host| {
                 if let Some(state) = host.panes.get_mut(&pane) {
@@ -4711,6 +4793,7 @@ pub fn closed(pane: PaneId) {
     for pane in opening {
         closed(pane);
     }
+    target_gone(pane);
     dialog_gone(pane);
     forget_sign_in(pane);
     let (last, retired, pending_downloads) = with_host(|host| {
@@ -6386,6 +6469,7 @@ mod tests {
                 hidden: false,
                 focused: false,
                 profile: None,
+                browser: None,
                 driven: false,
                 software: false,
                 scroll: None,
