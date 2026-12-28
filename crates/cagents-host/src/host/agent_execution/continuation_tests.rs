@@ -16886,7 +16886,8 @@ fn retained_carried_queue_mid_failure_clears_retired_receipt_and_surfaces_on_suc
 
 /// A move left [P3] in the conversation's receipt, and no window has taken it
 /// when the conversation's helper ends with [P2] queued. Reopening the chat
-/// brings back both.
+/// brings back both: [P2] as it is prepared, and [P3] once it has started,
+/// without waiting for a window to attach.
 #[test]
 fn a_reopened_chat_gets_its_helpers_queue_beside_an_untaken_receipt() {
     if isolated_retained() {
@@ -16930,14 +16931,21 @@ fn a_reopened_chat_gets_its_helpers_queue_beside_an_untaken_receipt() {
         (ServerResponse::ChatClosed { .. }, _, _)
     ));
 
-    let (ServerResponse::ChatResumePreparedWithQueue { queued, .. }, _, _) = process_request(
+    let (
+        ServerResponse::ChatResumePreparedWithQueue {
+            queued, prepared, ..
+        },
+        _,
+        _,
+    ) = process_request(
         &chat.host,
         WINDOW,
         ClientRequest::ChatPrepareResumeWithQueue {
             source: source.clone(),
         },
     )
-    .unwrap() else {
+    .unwrap()
+    else {
         panic!("expected ChatResumePreparedWithQueue response");
     };
     let texts = |queue: chat::ExitedQueue| {
@@ -16949,10 +16957,69 @@ fn a_reopened_chat_gets_its_helpers_queue_beside_an_untaken_receipt() {
     };
     let queued = queued.expect("the helper's own queue must come back");
     assert_eq!(texts(postcard::from_bytes(&queued.bytes).unwrap()), ["P2"]);
-    // Attaching announces the receipt, which still holds the other one.
-    assert_eq!(
-        chat.read_exited_queue(&source).map(texts),
-        Some(vec!["P3".to_owned()])
+
+    // The start announces the receipt, which still holds the other one.
+    let reopened = 9_201;
+    let announced = chat.watch_queue_ended(reopened);
+    let (
+        ServerResponse::ChatAttached {
+            session: started, ..
+        },
+        _,
+        _,
+    ) = process_request(
+        &chat.host,
+        reopened,
+        ClientRequest::ChatStart {
+            session: prepared.unwrap(),
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    )
+    .unwrap()
+    else {
+        panic!("expected ChatAttached for the reopened chat");
+    };
+    let (announced_on, execution, current) = announced
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the start must announce the untaken receipt");
+    assert_eq!(announced_on.id, started.id);
+    assert!(!current);
+
+    // A window attaching before it is taken hears of the same receipt, which
+    // is what a window tells a repeat by.
+    let attach = |client| {
+        let heard = chat.watch_queue_ended(client);
+        let (ServerResponse::ChatAttached { .. }, _, _) = process_request(
+            &chat.host,
+            client,
+            ClientRequest::ChatAttach {
+                session: chat.session(started.id),
+            },
+        )
+        .unwrap() else {
+            panic!("expected ChatAttached");
+        };
+        heard
+    };
+    let (_, again, _) = attach(9_202)
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the receipt is still untaken");
+    assert_eq!(again, execution);
+
+    let queue = chat
+        .read_exited_queue(&announced_on)
+        .expect("the receipt can be read as the reopened chat");
+    let ids = queue.messages.iter().map(|it| it.id.clone()).collect();
+    assert_eq!(texts(queue), ["P3"]);
+    chat.commit_exited_queue(&announced_on, ids);
+    assert!(chat.read_exited_queue(&announced_on).is_none());
+    // Once taken, nothing is announced again.
+    assert!(
+        attach(9_203)
+            .recv_timeout(Duration::from_millis(200))
+            .is_err()
     );
 }
 
