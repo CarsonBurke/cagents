@@ -924,15 +924,19 @@ Neither 0.2.19, which reads schema 65, nor 0.2.22, which needs no conversion,
 knows what 0.2.23 added to bots and pull requests:
 
 - A bot started from outside or by a command doesn't run, and isn't listed. Once
-  you update again it is back as it was, on if it was on.
-- 0.2.22 can't close a project that such a bot belongs to. Remove the bot, or
-  move it to another project, before you go back.
-- A bot on a schedule runs on that schedule alone. 0.2.19 forgets that it is
-  pinned, that it belongs to no project and its other triggers the first time it
-  runs or you edit it; 0.2.22 keeps them.
-- Both turn off a scheduled bot of no project when it comes due. After 0.2.22,
-  turn it on again once you update; after 0.2.19, edit it to belong to no
-  project first.
+  you update again it is back with its settings, and on if it was on, unless its
+  project was closed meanwhile. A run of it that hadn't started when you went
+  back to 0.2.19 doesn't start later. After 30 days on 0.2.19, the history of its
+  runs is deleted.
+- 0.2.22 can't close a project that such a bot belongs to. While such a bot has
+  a run under way, 0.2.22 can't remove any worktree either. Let its runs end,
+  then remove the bot or move it to another project, before you go back.
+- A bot on a schedule runs on that schedule alone. Once it runs on 0.2.19, or
+  you change it there, it is no longer pinned. If you edit more than its name
+  there, or turn it on or off, it also forgets its other triggers and that it
+  belongs to no project. 0.2.22 keeps all of these.
+- Both turn off a scheduled bot of no project when it comes due. Turn it on
+  again once you update.
 - Both forget comments on a pull request that weren't sent. Copy those you want
   to keep.
 

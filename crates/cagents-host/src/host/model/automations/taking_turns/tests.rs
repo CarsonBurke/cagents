@@ -278,6 +278,113 @@ fn a_bots_run_that_was_never_sent_fails_and_leaves_the_bot_free() {
     assert_eq!((bot.active_firing, bot.blocked), (None, None));
 }
 
+/// Leaves `firing` in `state` without the run it had.
+fn without_a_run(registry: &Registry, firing: &Firing, state: FiringState) {
+    let mut firing = firing.clone();
+    (firing.state, firing.agent, firing.run) = (state, None, None);
+    let changed = registry
+        .db
+        .execute(
+            "UPDATE automation_firings SET state=?2, record=?3, run_id=NULL WHERE id=?1",
+            params![
+                firing.id.to_string(),
+                encode(&state).unwrap(),
+                encode(&firing).unwrap()
+            ],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+#[test]
+fn a_bots_run_that_waited_to_start_fails_rather_than_start_once_updated() {
+    let (registry, _directory, bot, firing) = went_and_returned(
+        |registry, firing| without_a_run(registry, firing, FiringState::Accepted),
+        |_| {},
+    );
+    assert_eq!(firing.state, FiringState::Failed);
+    assert!(firing.diagnostic.unwrap().contains("older version"));
+    let bot = registry.automation(bot).unwrap();
+    assert!(bot.enabled);
+    assert_eq!((bot.active_firing, bot.blocked), (None, None));
+    assert!(registry.active_automation_firings().unwrap().is_empty());
+}
+
+#[test]
+fn a_bots_run_in_its_first_command_is_held_until_that_ends_and_never_starts() {
+    let (mut registry, _directory, bot, firing) = went_and_returned(
+        |registry, firing| without_a_run(registry, firing, FiringState::Prechecking),
+        |_| {},
+    );
+    // Its command may still be at work, which the hold has the daemon look for.
+    assert_eq!(firing.state, FiringState::Prechecking);
+    assert_eq!(
+        registry.automation(bot).unwrap().active_firing,
+        Some(firing.id)
+    );
+    assert!(matches!(
+        registry
+            .recover_unlaunched_automation_precheck(firing.id, 400)
+            .unwrap(),
+        crate::host::model::automations::UnlaunchedPrecheck::Settled
+    ));
+    let ended = registry.automation_run_detail(firing.id).unwrap().firing;
+    assert_eq!((ended.state, ended.run), (FiringState::Cancelled, None));
+    assert_eq!(registry.automation(bot).unwrap().active_firing, None);
+}
+
+#[test]
+fn a_bot_whose_project_closed_meanwhile_comes_back_off() {
+    let (registry, _directory, bot, firing) = went_and_returned(
+        |_, _| {},
+        |db| {
+            db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            assert_eq!(db.execute("DELETE FROM projects", []).unwrap(), 1);
+        },
+    );
+    let bot = registry.automation(bot).unwrap();
+    assert!(!bot.enabled);
+    assert_eq!((&bot.next, bot.channel), (&None, None));
+    assert!(bot.execution_revision > firing.revision);
+    assert_eq!(
+        read_definition(&registry.db, bot.id, bot.execution_revision).unwrap(),
+        bot.definition
+    );
+    let latest = &registry.automation_audit(bot.id, None, 1).unwrap().events[0];
+    assert_eq!(
+        latest.cause,
+        crate::automations::LifecycleCause::ProjectClosed
+    );
+}
+
+#[test]
+fn the_command_of_a_bot_in_a_closed_project_does_not_run() {
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.when = When::ShellCommand {
+        command: "true".into(),
+        interval_seconds: 30,
+        timeout_seconds: 5,
+    };
+    let bot = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    registry
+        .set_event_automation_enabled(bot.id, 1, true, true, 150)
+        .unwrap();
+    let polled = |registry: &Registry| {
+        registry
+            .enabled_command_trigger_automations()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(polled(&registry), 1);
+    registry
+        .db
+        .execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM projects;")
+        .unwrap();
+    assert_eq!(polled(&registry), 0);
+}
+
 #[test]
 fn a_bot_holds_the_run_it_had_under_way_again() {
     let (mut registry, _directory, bot, firing) = went_and_returned(
@@ -349,6 +456,46 @@ fn a_request_for_a_bot_is_not_offered_as_a_schedule_and_is_offered_again() {
     assert_eq!(
         registry.automation_proposal(proposal.id, None).unwrap(),
         Some(proposal)
+    );
+}
+
+/// 0.2.19 rewrote this bot's record, as it does once the bot comes due, which
+/// leaves out what it doesn't know. The revision it is at still says.
+#[test]
+fn a_bot_that_0_2_19_wrote_belongs_to_no_project_and_has_its_triggers_again() {
+    let (registry, directory, _) = fixture();
+    let bot = insert(
+        &registry,
+        &record(
+            EXTERNAL,
+            r#","pinned":true,"project_agnostic":true,"extra_triggers":[{"external":{}}]"#,
+            r#""schedule":{"pattern":{"daily":{"hour":9,"minute":0}},"timezone":"UTC"}"#,
+        ),
+    );
+    let path = directory.path().join("model.sqlite3");
+    drop(registry);
+    Registry::downgrade_at(&path, 65).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "UPDATE automations SET enabled = 0,
+             record = json_remove(json_set(record, '$.enabled', json('false')),
+                 '$.definition.pinned', '$.definition.project_agnostic',
+                 '$.definition.extra_triggers'),
+             summary = json_remove(json_set(summary, '$.enabled', json('false')), '$.pinned',
+                 '$.trigger_label', '$.project_agnostic', '$.trigger_count');",
+    )
+    .unwrap();
+    drop(db);
+
+    let registry = Registry::at(&path).unwrap();
+    let mut expected = bot;
+    expected.enabled = false;
+    // Pinning it made no revision, so what that says may be out of date.
+    expected.definition.bot.pinned = false;
+    assert_eq!(registry.automation(expected.id).unwrap(), expected);
+    assert_eq!(
+        registry.automations(None, 10).unwrap(),
+        [expected.summary(None)]
     );
 }
 

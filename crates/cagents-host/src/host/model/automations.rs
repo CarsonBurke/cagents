@@ -18,7 +18,7 @@ mod history;
 mod taking_turns;
 mod unsent;
 
-pub(super) use going_back::{settle_subagents, settle_unsent};
+pub(super) use going_back::{settle_subagents, settle_unsent, settle_unstarted};
 pub(super) use taking_turns::{TRIGGERED, resume, set_aside};
 pub(crate) use unsent::Unsent as UnsentRun;
 
@@ -192,25 +192,35 @@ pub(super) fn close_project(
             write_automation(tx, &automation)?;
             continue;
         }
-        let was_enabled = automation.enabled;
-        let target_identity =
-            read_target_identity(tx, automation.id, automation.execution_revision)?;
-        automation.revision = automation
-            .revision
-            .checked_add(1)
-            .ok_or("Automation revision overflow")?;
-        automation.execution_revision = automation.revision;
-        automation.enabled = false;
-        automation.next = None;
-        automation.channel = None;
-        automation.updated_ms = now_ms;
-        write_revision(tx, &automation, &target_identity)?;
-        write_automation(tx, &automation)?;
-        automation_merges::disarm(tx, automation.id)?;
-        automation_audit::record(tx, &automation, LifecycleCause::ProjectClosed, None)?;
-        if was_enabled {
-            automation_notifications::queue(tx, &automation, LifecycleCause::ProjectClosed, None)?;
-        }
+        stop_with_project(tx, &mut automation, now_ms)?;
+    }
+    Ok(())
+}
+
+/// Turns off `automation`, whose project closed. Turning it on again takes the
+/// person, once the project is open.
+fn stop_with_project(
+    tx: &Transaction<'_>,
+    automation: &mut Automation,
+    now_ms: u64,
+) -> Result<(), String> {
+    let was_enabled = automation.enabled;
+    let target_identity = read_target_identity(tx, automation.id, automation.execution_revision)?;
+    automation.revision = automation
+        .revision
+        .checked_add(1)
+        .ok_or("Automation revision overflow")?;
+    automation.execution_revision = automation.revision;
+    automation.enabled = false;
+    automation.next = None;
+    automation.channel = None;
+    automation.updated_ms = now_ms;
+    write_revision(tx, automation, &target_identity)?;
+    write_automation(tx, automation)?;
+    automation_merges::disarm(tx, automation.id)?;
+    automation_audit::record(tx, automation, LifecycleCause::ProjectClosed, None)?;
+    if was_enabled {
+        automation_notifications::queue(tx, automation, LifecycleCause::ProjectClosed, None)?;
     }
     Ok(())
 }
@@ -2606,7 +2616,8 @@ impl Registry {
 
     /// Enabled bots that declare at least one `When::ShellCommand` trigger,
     /// along with their captured target identity. Includes bots with an active
-    /// firing so the broker preserves their poll timers across runs.
+    /// firing so the broker preserves their poll timers across runs. The command
+    /// of one whose project isn't open doesn't run, as nothing could start.
     pub(crate) fn enabled_command_trigger_automations(
         &self,
     ) -> Result<Vec<(Automation, crate::host::automations::target::Identity)>, String> {
@@ -2615,7 +2626,9 @@ impl Registry {
             .prepare_cached(
                 "SELECT id, record FROM automations
                  WHERE deleted_ms IS NULL
-                   AND enabled = 1",
+                   AND enabled = 1
+                   AND (COALESCE(json_extract(record, '$.definition.project_agnostic'), 0) = 1
+                        OR repository IN (SELECT repository FROM projects))",
             )
             .map_err(|error| error.to_string())?;
         let mut rows = Vec::new();

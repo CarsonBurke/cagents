@@ -6,8 +6,8 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::Value;
 
 use super::{
-    DEFINITIONS, NEVER, decode, encode, keep_execution_revision, last_state, require_one_builtin,
-    row_exists, write_automation,
+    DEFINITIONS, NEVER, channel_in_project, decode, encode, keep_execution_revision, last_state,
+    project_is_open, require_one_builtin, row_exists, stop_with_project, write_automation,
 };
 use crate::{
     automations::{Automation, Definition, Summary},
@@ -78,7 +78,8 @@ pub(in crate::host::model) fn resume(tx: &Transaction<'_>) -> Result<(), String>
 }
 
 /// Undoes [`set_aside`]. An automation is again on or off and holds the runs it
-/// held, which are then settled as after any restart.
+/// held, which are then settled as after any restart. The older daemon didn't
+/// see it to turn it off with its project, so that is done here.
 fn bring_back(tx: &Transaction<'_>) -> Result<(), String> {
     let mut batch = String::from(
         "UPDATE automation_proposals SET pending = 1
@@ -143,12 +144,25 @@ fn bring_back(tx: &Transaction<'_>) -> Result<(), String> {
         {
             automation.reuse_agent = None;
         }
+        let repository = automation.definition.agent.target.repository.clone();
+        if let Some(channel) = automation.channel
+            && !channel_in_project(tx, channel, &repository)?
+        {
+            automation.channel = None;
+        }
         // The person may have added the built-in again meanwhile.
         if require_one_builtin(tx, &automation).is_err() {
             automation.definition.builtin = None;
         }
         keep_execution_revision(tx, &automation)?;
         write_automation(tx, &automation)?;
+        if automation.enabled
+            && !automation.definition.is_project_agnostic()
+            && !project_is_open(tx, &repository)?
+        {
+            let now_ms = crate::chat::now_ms().unwrap_or(automation.updated_ms);
+            stop_with_project(tx, &mut automation, now_ms)?;
+        }
     }
     Ok(())
 }
@@ -166,9 +180,9 @@ fn as_it_was(record: &str) -> Result<(String, Automation), String> {
 }
 
 /// A release from before bots keeps what it doesn't know in an automation's
-/// record alone. It writes the summary that lists read, and the revision that a
-/// run which waited starts from, without: a bot would look unpinned, and such a
-/// run take it for one of a project.
+/// record alone, or, before 0.2.22, not even there. It writes the summary that
+/// lists read, and the revision that a run which waited starts from, without: a
+/// bot would look unpinned, and such a run take it for one of a project.
 fn refresh(tx: &Transaction<'_>) -> Result<(), String> {
     let saved = tx
         .prepare("SELECT id, record, summary FROM automations WHERE deleted_ms IS NULL")
@@ -186,10 +200,16 @@ fn refresh(tx: &Transaction<'_>) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     for (id, record, summary) in saved {
         // Lists say which can't be read.
-        let Ok(automation) = decode::<Automation>(&record) else {
+        let Ok(mut automation) = decode::<Automation>(&record) else {
             continue;
         };
-        refresh_execution_revision(tx, &automation)?;
+        if agree_with_execution_revision(tx, &mut automation)? {
+            tx.execute(
+                "UPDATE automations SET record = ?2 WHERE id = ?1",
+                params![id, keep_unknown(&record, &automation)?],
+            )
+            .map_err(|error| error.to_string())?;
+        }
         let stored = decode::<Summary>(&summary).ok();
         let state = match &stored {
             Some(stored) => stored.last_state,
@@ -208,34 +228,40 @@ fn refresh(tx: &Transaction<'_>) -> Result<(), String> {
 }
 
 /// Every change of where a bot runs or what starts it makes an execution
-/// revision, so the one it is at says of both what the bot does.
-fn refresh_execution_revision(tx: &Transaction<'_>, automation: &Automation) -> Result<(), String> {
-    let bot = &automation.definition.bot;
-    if !bot.project_agnostic && bot.extra_triggers.is_empty() {
-        return Ok(());
-    }
-    let key = params![automation.id.to_string(), automation.execution_revision];
+/// revision, so the record and the revision it is at say the same of both. One
+/// that says neither was written by a release that doesn't know them, and is
+/// told by the other: the revision here, and `automation` for its record to be
+/// written, which this returns. Whether it is pinned makes no such revision.
+fn agree_with_execution_revision(
+    tx: &Transaction<'_>,
+    automation: &mut Automation,
+) -> Result<bool, String> {
     let stored: Option<String> = tx
         .query_row(
             "SELECT definition FROM automation_revisions WHERE automation=?1 AND revision=?2",
-            key,
+            params![automation.id.to_string(), automation.execution_revision],
             |row| row.get(0),
         )
         .optional()
         .map_err(|error| error.to_string())?;
     let Some(stored) = stored else {
-        return Ok(());
+        return Ok(false);
     };
     let Ok(mut definition) = decode::<Definition>(&stored) else {
-        return Ok(());
+        return Ok(false);
     };
-    if definition.bot.project_agnostic == bot.project_agnostic
-        && definition.bot.extra_triggers == bot.extra_triggers
+    let (bot, saved) = (&mut automation.definition.bot, &mut definition.bot);
+    if saved.project_agnostic == bot.project_agnostic && saved.extra_triggers == bot.extra_triggers
     {
-        return Ok(());
+        return Ok(false);
     }
-    definition.bot.project_agnostic = bot.project_agnostic;
-    definition.bot.extra_triggers = bot.extra_triggers.clone();
+    if !bot.project_agnostic && bot.extra_triggers.is_empty() {
+        bot.project_agnostic = saved.project_agnostic;
+        bot.extra_triggers = std::mem::take(&mut saved.extra_triggers);
+        return Ok(true);
+    }
+    saved.project_agnostic = bot.project_agnostic;
+    saved.extra_triggers = bot.extra_triggers.clone();
     tx.execute(
         "UPDATE automation_revisions SET definition=?3 WHERE automation=?1 AND revision=?2",
         params![
@@ -245,7 +271,7 @@ fn refresh_execution_revision(tx: &Transaction<'_>, automation: &Automation) -> 
         ],
     )
     .map_err(|error| error.to_string())?;
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]

@@ -375,6 +375,7 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
                 additions::add(&tx)?;
                 super::execution::holds::downgrade(&tx)?;
                 super::automations::settle_unsent(&tx, super::automations::TRIGGERED)?;
+                super::automations::settle_unstarted(&tx, super::automations::TRIGGERED)?;
                 super::automations::set_aside(&tx)?;
                 additions::remove(&tx)?;
             }
