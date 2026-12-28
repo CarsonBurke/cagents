@@ -3390,7 +3390,7 @@ fn concurrent_store_connections_only_accept_one_identity_lease() {
 /// Runs the creation and cancels it once Git is in its checkout hook, when the
 /// files are there.
 fn run_cancelled_in_its_checkout_hook(fixture: &Fixture) -> WorktreeOperationReport {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::{fd::AsFd, unix::fs::OpenOptionsExt};
     let marker = fixture.directory.path().join("hook-running");
     let name = std::ffi::CString::new(marker.as_os_str().as_encoded_bytes()).unwrap();
     // SAFETY: name is NUL-terminated and belongs to this isolated test fixture.
@@ -3413,17 +3413,16 @@ fn run_cancelled_in_its_checkout_hook(fixture: &Fixture) -> WorktreeOperationRep
     .unwrap();
     let cancellation = CancellationToken::new();
     let cancel = cancellation.clone();
-    let limit = i32::try_from(crate::test_timing::EVENTUALLY.as_millis()).unwrap();
     let waiter = thread::spawn(move || {
-        let mut descriptor = libc::pollfd {
-            fd: ready.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: descriptor points to one initialized entry; ready owns its fd.
-        let signalled = unsafe { libc::poll(&mut descriptor, 1, limit) };
+        // Other tests' children end while this waits. Where Tokio watches for
+        // that with a signal, it interrupts a bare `poll`.
+        let entered = crate::descriptor::wait_for_activity(
+            ready.as_fd(),
+            libc::POLLIN,
+            Some(Instant::now() + crate::test_timing::EVENTUALLY),
+        );
         cancel.cancel();
-        signalled > 0 && descriptor.revents & libc::POLLIN != 0
+        entered
     });
     let report = fixture.run(&cancellation);
     assert!(
@@ -3431,7 +3430,7 @@ fn run_cancelled_in_its_checkout_hook(fixture: &Fixture) -> WorktreeOperationRep
         "the creation ended without its checkout hook: {report:?}"
     );
     assert!(
-        waiter.join().unwrap(),
+        waiter.join().unwrap().unwrap(),
         "Git never entered its checkout hook: {report:?}"
     );
     report
