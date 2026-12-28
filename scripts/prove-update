@@ -671,8 +671,13 @@ class Traffic:
     def fail(self, kind, detail, **more):
         self.proof.record_failure(kind, "switch", detail, kill_index=self.kill_index, **more)
 
-    def check_waits(self, pressed, limit_ms, leg):
-        """No command may take much longer than such commands took before the switch: twice that and `limit_ms`."""
+    def check_waits(self, pressed, limit_ms, leg, measured):
+        """No command may take much longer than such commands took before the switch: twice that and `limit_ms`.
+        `measured` is from when until when it is known in `leg` what others' work can have cost."""
+        def explained(took, began):
+            began += pressed
+            known = max(min(began + took / 1000.0, measured[1]) - max(began, measured[0]), 0.0)
+            return only_too_busy(leg, took, limit, known * 1000.0)
         for what in self.KINDS:
             before, since = [], []
             for kind, started, ended, *_ in self.done:
@@ -685,7 +690,7 @@ class Traffic:
                 self.fail("command_waited_too_long",
                           f"one {what} took {took:.0f} ms, and {max(before)[0]:.0f} ms before the switch; "
                           f"it began {began * 1000.0:+.0f} ms from the press",
-                          too_busy=only_too_busy(leg, took, limit))
+                          too_busy=all(explained(*command) for command in since if command[0] > limit))
 
     def first_success(self, after):
         """When a command that began after `after` was first answered well."""
@@ -998,6 +1003,7 @@ class CpuTime:
         self.root = os.fsencode(Path(root).name)
         self.ours = set()
         self.before, self.began = self.read(), time.monotonic()
+        self.until = self.began
 
     @staticmethod
     def file(name):
@@ -1038,13 +1044,14 @@ class CpuTime:
 
     def since(self):
         """What everybody and what others used since this was made, and how long that is."""
-        took, now = time.monotonic() - self.began, self.read()
+        self.until = time.monotonic()
+        now = self.read()
         if not now or not self.before:
             return {}
         everybody = now[0] - self.before[0]
         others = sum(spent - self.before[1].get(process, 0) for process, spent in now[1].items())
         ticks = os.sysconf("SC_CLK_TCK")
-        return {"measured_ms": round(took * 1000.0), "cpu_s": round(everybody / ticks, 2),
+        return {"measured_ms": round((self.until - self.began) * 1000.0), "cpu_s": round(everybody / ticks, 2),
                 "others_cpu_s": round(min(others, everybody) / ticks, 2)}
 
 
@@ -1054,12 +1061,14 @@ def stalled_by_others(leg):
     return leg.get("cpu_stalled", 0.0) * leg.get("others_cpu_s", 0.0) / leg["cpu_s"] if leg.get("cpu_s") else 0.0
 
 
-def only_too_busy(leg, waited_ms, limit_ms):
-    """Whether what took too long would have met its limit but for the time others' work can have cost it, of which
-    nothing is known from after the switch."""
+def only_too_busy(leg, waited_ms, limit_ms, measured_ms=None):
+    """Whether what took too long would have met its limit but for the time others' work can have cost it. That is
+    known only of the part of the wait that was measured: `measured_ms`, or up to as much as the switch took."""
     if waited_ms is None:
         return False
-    return waited_ms - min(waited_ms, leg.get("measured_ms", 0.0)) * stalled_by_others(leg) <= limit_ms
+    if measured_ms is None:
+        measured_ms = min(waited_ms, leg.get("measured_ms", 0.0))
+    return waited_ms - measured_ms * stalled_by_others(leg) <= limit_ms
 
 
 def wait_for_quiet(patience):
@@ -1618,7 +1627,7 @@ class Proof(torture.TortureRun):
                                 f"{leg['longest_wait_ms']} ms without a serving service, not {limit}",
                                 kill_index=leg["leg"], too_busy=only_too_busy(leg, leg["longest_wait_ms"], limit))
         if traffic and not trace:
-            traffic.check_waits(pressed, limit, leg)
+            traffic.check_waits(pressed, limit, leg, (cpu_time.began, cpu_time.until))
         leg["press_to_serving_ms"] = round((usable - pressed) * 1000.0, 1)
         self.run_on(self.version_of(pid, target))
         leg["ended_on"] = self.version

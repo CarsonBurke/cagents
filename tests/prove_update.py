@@ -213,6 +213,7 @@ class Commands(unittest.TestCase):
     def test_a_command_may_not_wait_much_longer_than_before_the_switch(self):
         traffic, leg = proof.Traffic(None, 1), {
             "measured_ms": 1000, "cpu_stalled": 0.5, "cpu_s": 10.0, "others_cpu_s": 8.0}
+        measured = (9.9, 10.9)
         traffic.fail = lambda kind, detail, **more: failures.append((kind, detail, more))
         before = [("look", at, at + took) for at, took in ((0.0, 0.1), (1.0, 0.15))]
         for since, expected in (([("look", 9.9, 10.45)], []), ([("look", 9.9, 10.65)], ["command_waited_too_long"]),
@@ -220,20 +221,24 @@ class Commands(unittest.TestCase):
             failures = []
             traffic.done = [(*command, 0, "") for command in (*before, *since)]
             with patch.object(proof.Traffic, "KINDS", ("look",)):
-                traffic.check_waits(10.0, 300, leg)
+                traffic.check_waits(10.0, 300, leg, measured)
             self.assertEqual([kind for kind, *_ in failures], expected)
         self.assertEqual(failures[0][1], "one look took 20100 ms, and 150 ms before the switch; "
                                          "it began -100 ms from the press")
         self.assertEqual(failures[0][2], {"too_busy": False})
-        for ended, excused in ((10.65, True), (11.0, False)):  # the limit is 600 ms, and others can have cost 400
-            failures, traffic.done = [], [(*command, 0, "") for command in (*before, ("look", 9.9, ended))]
+        # The limit is 600 ms, and others can have cost 400 of the measured second.
+        for since, excused in (([(9.9, 10.65)], True), ([(9.9, 11.0)], False),
+                               ([(10.95, 11.65)], False), ([(9.0, 10.1)], False),  # after it, and mostly before
+                               ([(9.9, 10.85), (10.95, 11.6)], False)):  # the longest is explained, but not the other
+            failures, traffic.done = [], [(*command, 0, "") for command in
+                                          (*before, *(("look", *times) for times in since))]
             with patch.object(proof.Traffic, "KINDS", ("look",)):
-                traffic.check_waits(10.0, 300, leg)
+                traffic.check_waits(10.0, 300, leg, measured)
             self.assertEqual(failures[0][2], {"too_busy": excused})
         failures = []
         traffic.done = [("look", 9.9, 30.0, 0, "")]
         with patch.object(proof.Traffic, "KINDS", ("look",)):
-            traffic.check_waits(10.0, 300, leg)
+            traffic.check_waits(10.0, 300, leg, measured)
         self.assertEqual([kind for kind, *_ in failures], ["nothing_asked"])
 
 
@@ -1264,12 +1269,12 @@ class Busy(unittest.TestCase):
                     patch.object(proof, "Family", lambda _: proof.nullcontext(SimpleNamespace(summary=lambda _: {}))), \
                     patch.object(proof, "Stalls", lambda: SimpleNamespace(shares=lambda: {"cpu_stalled": stalled})), \
                     patch.object(proof, "CpuTime", lambda _: SimpleNamespace(
-                        since=lambda: {"measured_ms": 400, "cpu_s": 10.0, "others_cpu_s": others})), \
+                        began=99.9, until=100.3, since=lambda: {"measured_ms": 400, "cpu_s": 10.0, "others_cpu_s": others})), \
                     patch.object(proof.torture, "close_process_pin", lambda _: None), \
                     self.assertRaises(InterruptedError):
                 run.update(leg, "next", 5, None)
             self.assertEqual(failures, [("client_waited_too_long", excused)])
-            self.assertEqual(checked, [(100.0, 300, leg)])
+            self.assertEqual(checked, [(100.0, 300, leg, (99.9, 100.3))])
             self.assertEqual((leg["measured_ms"], leg["others_cpu_s"]), (400, others))
 
     def test_the_cpu_time_of_the_proof_and_its_private_user_is_not_others(self):
