@@ -1152,6 +1152,45 @@ fn an_answer_is_confirmed_when_its_chat_gains_its_identity_before_any_owner_chec
     assert!(checks >= 6, "only {checks} owner checks");
 }
 
+/// A daemon that just started publishes each chat it took over while the chat's
+/// provider can name the conversation. The chat reopens with that conversation.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_chat_reopens_when_it_gains_its_identity_meanwhile() {
+    let fixture = ScriptedActors::new(1);
+    let actor = &fixture.actors[0];
+    let conversation = uuid::Uuid::new_v4().to_string();
+    let target = SemanticTarget {
+        handle: actor.handle.clone(),
+        source: actor.source.clone(),
+        identity: actor.identity.clone(),
+        notifications: None,
+    };
+    let reopen = || publish_reopened_authority(&actor.handle, &actor.source, &fixture.registry);
+    owner_check_fence::arm(0, {
+        let (host, registry) = (fixture.host.clone(), fixture.registry.clone());
+        let (script, conversation) = (actor.helper.script.clone(), conversation.clone());
+        move || confirm_and_publish(&host, &registry, &target, &script, &conversation)
+    });
+    // Before it publishes, and then before it starts.
+    for _ in 0..2 {
+        reopen().unwrap();
+        assert!(!owner_check_fence::disarm());
+        assert_eq!(fixture.census_session(actor), Some(conversation.clone()));
+        let agent = fixture
+            .registry
+            .lock()
+            .unwrap()
+            .agent_for_session(actor.source.id)
+            .unwrap()
+            .unwrap();
+        let Some(HostedSession::Chat(bound)) = agent.session else {
+            panic!("the agent lost its chat");
+        };
+        assert_eq!(bound.launch.session_id, Some(conversation.clone()));
+    }
+}
+
 /// The same moment gives no other process, account or conversation a pass,
 /// even one that arrives together with the confirmed conversation.
 #[test]

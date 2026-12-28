@@ -5201,56 +5201,70 @@ pub(super) fn publish_reopened_authority(
         .actor_identity()
         .ok_or("Retained adoption lost its authenticated helper")?;
     let scope = handle.launch_account_scope();
-    let (registered, mut retained) = {
-        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let registered = registry
-            .native_actor_ownership(identity.instance)?
-            .filter(|registered| {
-                !registered.is_pending()
-                    && registered.owner().same_holder(&identity.record)
-                    && registered.scope() == scope
-            })
-            .ok_or("The installed workspace ownership changed during reopen")?;
-        if registry
-            .native_actor_retirement(identity.instance)?
-            .is_some()
-        {
-            return Err("The helper retired before the workspace reopened".into());
-        }
-        (registered, registry.retained_agent_sources(source.id)?)
-    };
-    retained.push(HostedSession::Chat(registered.source().clone()));
-    let issued = retained
-        .iter()
-        .map(|retained| match retained {
-            HostedSession::Chat(chat) => Ok(chat.clone()),
-            _ => Err("The retained agent changed its execution surface"),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     let until = Instant::now() + Duration::from_secs(2);
-    // A managed agent contributes both its issuing authority and its saved
-    // binding in addition to the actor census. The helper accepts at most
-    // two exact sources per request.
-    for sources in issued.chunks(2) {
-        handle.recognize_retained_sources_until(sources, until)?;
+    loop {
+        let (registered, mut retained) = {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let registered = registry
+                .native_actor_ownership(identity.instance)?
+                .filter(|registered| {
+                    !registered.is_pending()
+                        && registered.owner().same_holder(&identity.record)
+                        && registered.scope() == scope
+                })
+                .ok_or("The installed workspace ownership changed during reopen")?;
+            if registry
+                .native_actor_retirement(identity.instance)?
+                .is_some()
+            {
+                return Err("The helper retired before the workspace reopened".into());
+            }
+            (registered, registry.retained_agent_sources(source.id)?)
+        };
+        // `persist_identity` may have published this attachment already, with
+        // the conversation its helper confirmed. Keep that conversation.
+        let confirmed = confirmed_projection(handle, source)
+            .filter(|confirmed| registered.source() == confirmed);
+        let source = confirmed.as_ref().unwrap_or(source);
+        retained.push(HostedSession::Chat(registered.source().clone()));
+        let issued = retained
+            .iter()
+            .map(|retained| match retained {
+                HostedSession::Chat(chat) => Ok(chat.clone()),
+                _ => Err("The retained agent changed its execution surface"),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // A managed agent contributes both its issuing authority and its saved
+        // binding in addition to the actor census. The helper accepts at most
+        // two exact sources per request.
+        for sources in issued.chunks(2) {
+            handle.recognize_retained_sources_until(sources, until)?;
+        }
+        if handle.is_completed() || !handle.owns_work() {
+            return Err("The helper stopped before the workspace reopened".into());
+        }
+        let prepared = super::super::model::PreparedNativeActorOwnership::prepare_installed(
+            identity.instance,
+            &identity.record,
+            source,
+            scope,
+        )?;
+        let mut registry = lock_for_owner_check(registry);
+        if registry.native_actor_ownership(identity.instance)?.as_ref() != Some(&registered) {
+            // Whatever replaced the row is authenticated from the start, as
+            // the conversation can be confirmed at any time.
+            if Instant::now() < until {
+                continue;
+            }
+            return Err("The installed workspace ownership changed before publication".into());
+        }
+        // Update the census under its original physical account before moving
+        // the agent binding. Any disagreement preserves the old issuing
+        // authority.
+        registry.register_prepared_native_actor_ownership(&prepared)?;
+        return registry
+            .adopt_authenticated_agent_session(&retained, &HostedSession::Chat(source.clone()));
     }
-    if handle.is_completed() || !handle.owns_work() {
-        return Err("The helper stopped before the workspace reopened".into());
-    }
-    let prepared = super::super::model::PreparedNativeActorOwnership::prepare_installed(
-        identity.instance,
-        &identity.record,
-        source,
-        scope,
-    )?;
-    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    if registry.native_actor_ownership(identity.instance)?.as_ref() != Some(&registered) {
-        return Err("The installed workspace ownership changed before publication".into());
-    }
-    // Update the census under its original physical account before moving the
-    // agent binding. Any disagreement preserves the old issuing authority.
-    registry.register_prepared_native_actor_ownership(&prepared)?;
-    registry.adopt_authenticated_agent_session(&retained, &HostedSession::Chat(source.clone()))
 }
 
 #[cfg(test)]
