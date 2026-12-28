@@ -855,7 +855,8 @@ impl Cagents {
     /// session, `saved`, becomes `shared`, where another window went with the
     /// tab. Opening the page again there would lose what the person typed in
     /// it, and two windows whose page changes its address as it loads would
-    /// send each other on without end. Answers whether the pane has a page.
+    /// send each other on without end. A pane whose page isn't open, such as
+    /// one that hibernated, follows. Answers whether the pane has a browser.
     #[cfg(target_os = "linux")]
     pub(super) fn keep_browser_page(
         &mut self,
@@ -877,8 +878,35 @@ impl Cagents {
                     || kept.history != shared.history
                     || kept.history_index != shared.history_index
             });
+            browser.follow_page(shared);
         }
         true
+    }
+
+    /// Browser pane `card` no longer has its page open, so if another window
+    /// went on with its tab meanwhile, it opens there next.
+    #[cfg(target_os = "linux")]
+    pub(super) fn follow_kept_page(&self, card: CardId) {
+        if let Some(CardKind::Browser(saved)) = self.card_state(card).map(|state| &state.kind)
+            && let Some(CardRuntime::Browser(browser)) = self.cards.get(&card)
+            && browser.kept.is_some()
+        {
+            browser.follow_page(saved);
+        }
+    }
+
+    /// Browser pane `card` has no page of its own any more, and opens where
+    /// its tab is.
+    #[cfg(target_os = "linux")]
+    pub(super) fn browser_followed(&mut self, card: CardId) {
+        let Some(CardKind::Browser(saved)) = self.card_state(card).map(|state| &state.kind) else {
+            return;
+        };
+        let url = saved.current_url.clone();
+        if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
+            browser.kept = None;
+            browser.address.report_location(&url);
+        }
     }
 
     /// The page of browser pane `card` went somewhere in this window, which

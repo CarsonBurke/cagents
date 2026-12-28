@@ -587,6 +587,9 @@ pub enum BrowserEvent {
     /// Whether the page waits for another version of cagents to let go of the
     /// browser, which only windows of one version share.
     Waiting(bool),
+    /// The pane has no page open, and opens the one its window last said to
+    /// follow: see [`BrowserHandle::follow_page`](super::BrowserHandle::follow_page).
+    Followed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

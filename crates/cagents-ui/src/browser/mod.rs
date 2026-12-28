@@ -28,6 +28,8 @@ pub use downloads::BrowserDownloadsHandle;
 pub use engine::ProcessShutdown;
 pub use file::{Placement, ReceivedFile, Reserved, display_name, save_into};
 pub use handle::BrowserHandle;
+#[cfg(test)]
+pub(crate) use handle::Command;
 pub use import::{ImportOffer, ImportReport, ImportRequest};
 pub use subsurface::{CapabilityProbe, RawWaylandSubsurfaceFactory, WaylandSubsurfaceFactory};
 pub use types::{

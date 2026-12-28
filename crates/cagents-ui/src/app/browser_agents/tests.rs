@@ -1764,6 +1764,20 @@ fn goes_elsewhere_in_another_window(app: &mut Cagents, card: CardId, url: &Url) 
     drop(app.project_shared_view(&view, &HashSet::from([card])));
 }
 
+/// Where the engine was told since the last look that `card`'s tab went.
+#[cfg(target_os = "linux")]
+fn follows(app: &Cagents, card: CardId) -> Vec<Url> {
+    let Some(CardRuntime::Browser(browser)) = app.cards.get(&card) else {
+        panic!("the pane must not open its page again");
+    };
+    std::iter::from_fn(|| browser.handle.mailbox.try_recv())
+        .filter_map(|command| match command {
+            crate::browser::Command::Follow { url, .. } => Some(url),
+            _ => None,
+        })
+        .collect()
+}
+
 #[cfg(target_os = "linux")]
 fn saved_url(app: &Cagents, card: CardId) -> Url {
     match &app.card_state(card).unwrap().kind {
@@ -1793,6 +1807,25 @@ fn a_page_stays_where_it_is_while_another_window_goes_on_with_its_tab() {
     // The page says again where it is, which sends no window back there.
     report(&mut app, card, BrowserEvent::UrlChanged(here.clone()));
     assert_eq!(saved_url(&app, card), there);
+
+    // Once it hibernates, it follows the tab, which its engine did not while
+    // the page was open.
+    assert_eq!(follows(&app, card), [there.clone()]);
+    report(
+        &mut app,
+        card,
+        BrowserEvent::LifecycleChanged(crate::browser::BrowserLifecycle::Hibernated),
+    );
+    assert_eq!(follows(&app, card), [there.clone()]);
+    let CardKind::Browser(shared) = app.card_state(card).unwrap().kind.clone() else {
+        unreachable!()
+    };
+    report(&mut app, card, BrowserEvent::Followed);
+    assert_eq!(app.browser_session(card), Some(&shared));
+    let Some(CardRuntime::Browser(browser)) = app.cards.get(&card) else {
+        unreachable!()
+    };
+    assert_eq!(browser.address.editable_str(true), there.as_str());
 
     // The person goes on in this window, and the tab with them.
     let next = Url::parse("https://example.test/next").unwrap();

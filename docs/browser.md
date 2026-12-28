@@ -149,7 +149,8 @@ Chromium's subprocesses.
 - A tab open in several windows has a page of its own in each. Going somewhere in
   one leaves the others' pages, and what was typed in them, where they are
   (`BrowserRuntime::kept`). The tab's saved session is where a window last went
-  with it, and where a window that opens it later starts.
+  with it, and where a window that opens it later starts, or whose own page has
+  hibernated (`BrowserHandle::follow_page`).
 - The host ends when the last window closes its socket, and kills its own
   process group if that takes ten seconds, or if its message loop is stuck and
   doesn't notice. A window gives a host that doesn't answer thirty seconds.

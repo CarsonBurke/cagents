@@ -1337,6 +1337,18 @@ impl Client {
                     past_cache,
                 })
             }
+            Command::Follow {
+                url,
+                history,
+                current,
+            } => {
+                let card = &mut self.cards[index];
+                if card.pane.is_none() {
+                    card.history
+                        .follow(&mut card.restore, url, history, current);
+                    card.events.semantic(BrowserEvent::Followed);
+                }
+            }
             Command::Stop => self.send(index, |pane| Request::Stop { pane }),
             Command::Find {
                 text,
@@ -4034,6 +4046,35 @@ mod tests {
             )),
             "{said:?}"
         );
+    }
+
+    /// Another window went on with the tab. A pane that hibernated opens where
+    /// it went, and one whose page is open keeps it.
+    #[test]
+    fn a_pane_without_a_page_follows_its_tab() {
+        let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
+        let before = client.cards[0].restore.url.clone();
+        let next: Url = "https://next.test/".parse().unwrap();
+        let follow = || Command::Follow {
+            url: next.clone(),
+            history: vec![before.clone(), next.clone()],
+            current: 1,
+        };
+        let followed = |client: &Client| {
+            std::iter::from_fn(|| client.cards[0].events.try_recv().ok())
+                .any(|event| matches!(event, BrowserEvent::Followed))
+        };
+        client.command(0, follow());
+        assert_eq!(client.cards[0].restore.url, before);
+        assert!(!followed(&client));
+
+        client.close_browser(0, false, "hibernated");
+        client.command(0, follow());
+        let restore = &client.cards[0].restore;
+        assert_eq!(restore.url, next);
+        assert_eq!(restore.history, [before.clone(), next.clone()]);
+        assert_eq!(restore.history_index, 1);
+        assert!(followed(&client));
     }
 
     /// A page and the window it opened, both off screen, and what the host is

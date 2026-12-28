@@ -86,6 +86,21 @@ impl PaneHistory {
         self.keep_scroll.then_some(scroll)
     }
 
+    /// Another window went to `url` with the tab, entry `current` of `history`,
+    /// which is where the pane opens next.
+    pub(super) fn follow(
+        &mut self,
+        restore: &mut BrowserRestoreState,
+        url: Url,
+        history: Vec<Url>,
+        current: usize,
+    ) {
+        let there = NavigationState::restored(&url, &history, current);
+        store(Some(&there), restore);
+        (restore.scroll_x, restore.scroll_y) = (0.0, 0.0);
+        self.live = self.live.take().map(|_| there);
+    }
+
     /// Keeps where the pane's browser was, now that it closes.
     pub(super) fn close(&mut self, restore: &mut BrowserRestoreState) {
         store(self.live.take().as_ref(), restore);

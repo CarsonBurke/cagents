@@ -1401,6 +1401,7 @@ impl Cagents {
                     browser.lifecycle = lifecycle;
                 }
                 if lifecycle == crate::browser::BrowserLifecycle::Hibernated {
+                    self.follow_kept_page(id);
                     self.browser_document_slept(id);
                     // So is the page that asked, which nothing else says.
                     self.refuse_browser_clipboard_read(id);
@@ -1492,6 +1493,7 @@ impl Cagents {
                     browser.waiting = waiting;
                 }
             }
+            BrowserEvent::Followed => self.browser_followed(id),
             BrowserEvent::CutOff(cut_off) => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
                     browser.cut_off = cut_off;
@@ -1567,6 +1569,8 @@ impl Cagents {
                     })
             }),
             CardKind::Browser(session) => self.sidebar_model.projects.iter().find_map(|project| {
+                #[cfg(target_os = "linux")]
+                let session = self.browser_own_session(card.id).unwrap_or(session);
                 project
                     .display_pull_requests()
                     .iter()

@@ -158,6 +158,19 @@ pub(super) struct BrowserRuntime {
     pub(super) kept: Option<Box<crate::model::BrowserSession>>,
 }
 
+#[cfg(target_os = "linux")]
+impl BrowserRuntime {
+    /// Tells the engine that another window went to `session` with the tab.
+    pub(super) fn follow_page(&self, session: &crate::model::BrowserSession) {
+        // An engine that is gone says so itself.
+        let _ = self.handle.follow_page(
+            session.current_url.clone(),
+            session.history.clone(),
+            session.history_index,
+        );
+    }
+}
+
 /// A control of a browser pane's toolbar or find bar.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
