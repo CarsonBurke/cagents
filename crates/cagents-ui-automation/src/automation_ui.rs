@@ -2213,10 +2213,14 @@ impl State {
         }
     }
 
-    /// The bot whose page, form or run the pane shows, by name.
+    /// The bot whose page, form or run the pane shows, by name; one being made
+    /// is called what its form is until it is saved.
     pub fn shown_bot(&self) -> Option<&str> {
         if self.shows_commands() || self.reviews_import() {
             return None;
+        }
+        if self.draft.as_ref().is_some_and(|draft| draft.base.is_none()) {
+            return Some("New bot");
         }
         let name = match (&self.selected, self.opening()) {
             (Some(selected), None) => &selected.definition.name,
@@ -2238,9 +2242,7 @@ impl State {
             "Import bots"
         } else if let Some(bot) = self.shown_bot() {
             bot
-        } else if self.draft.is_some() {
-            "New bot"
-        } else if self.selected.is_some() || self.opening().is_some() {
+        } else if self.draft.is_some() || self.selected.is_some() || self.opening().is_some() {
             "Bot"
         } else {
             "Run history"
