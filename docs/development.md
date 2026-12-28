@@ -3564,9 +3564,9 @@ they take GitHub up to 20 minutes, beside the review. Nothing waits for them.
 For a change of any size to what the `cli`, `host` or `ui` lane builds, it starts
 [the check for a Mac](#whether-a-change-compiles-for-a-mac). Run it again a few minutes
 later for the answer. The landing refuses a change with an error there, unless `main`
-failed before the branch left it, or a run of `main` since found the same errors. It
-also lands while the first run of `main` that has the branch's base is still going. If the
-error isn't yours, merge `main` in. A pass holds for later heads until the change to
+failed before the branch left it with an error the branch still has, or a run of `main`
+since found all of the branch's errors. It also lands while the first run of `main` that
+has the branch's base is still going. If the error isn't yours, merge `main` in. A pass holds for later heads until the change to
 those lanes differs; an error only for the head that has it. The landing doesn't start
 the check. It waits a minute at most for one that is running, and without an answer it
 says so and lands: the sentinel then finds what slipped through. `--allow-red-main`

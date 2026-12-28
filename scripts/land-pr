@@ -1205,9 +1205,10 @@ def main_for_a_mac(root, ask, base, errors):
         found = errors_for_a_mac(ask, run) if run["conclusion"] == "failure" else None
         if not found and run["conclusion"] != "success":
             continue
-        # What main had before the branch left it broke the branch too, whatever that shows of it.
+        # An error main had before the branch left it can hide or bring others in the branch, so one
+        # in common will do. With none, main's was mended by then.
         before = reaches(commit, base) == 0
-        if found and (before or errors <= found[1]):
+        if found and (errors & found[1] if before else errors <= found[1]):
             return "failed"
         covered |= has_base
         if before:
