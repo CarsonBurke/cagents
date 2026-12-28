@@ -373,11 +373,13 @@ impl ControlError {
     /// Whether the daemon refused before it did anything because it is still
     /// taking up the sessions an earlier one left. The same daemon does what
     /// was asked once it is done with them.
+    ///
+    /// [`Self::ConnectionRejected`] answers no request in particular, so it
+    /// doesn't say that of one.
     pub fn is_taking_over(&self) -> bool {
         matches!(
             self,
             Self::Remote { code, message, retryable: true }
-                | Self::ConnectionRejected { code, message, retryable: true }
                 if is_daemon_taking_over(*code, message)
         )
     }

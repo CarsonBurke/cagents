@@ -768,12 +768,11 @@ mod tests {
     #[test]
     fn a_stop_that_stays_refused_ends_with_the_daemon_s_refusal() {
         let (mut client, daemon) = stopping(vec![taking_up(); 100]);
+        let patience = Duration::from_millis(500);
         let started = Instant::now();
-        let refused = until_taken_up(Duration::from_millis(60), || {
-            client.shutdown_with_policy(true, None)
-        })
-        .unwrap_err();
-        assert!(started.elapsed() >= Duration::from_millis(60));
+        let refused =
+            until_taken_up(patience, || client.shutdown_with_policy(true, None)).unwrap_err();
+        assert!(started.elapsed() >= patience);
         let error = protocol_error(refused);
         assert_eq!(error.kind, "protocol");
         assert_eq!(error.message, cagents::terminal::ipc::DAEMON_TAKING_OVER);
@@ -802,13 +801,36 @@ mod tests {
         ] {
             let said = format!("{answer:?}");
             let (mut client, daemon) = stopping(answer.into_iter().collect());
+            let mut asked = 0;
             let refused = until_taken_up(Duration::from_secs(30), || {
+                asked += 1;
                 client.shutdown_with_policy(true, None)
             });
             assert!(refused.is_err(), "{said}");
+            // The daemon hangs up after its last answer, so only this counts
+            // an attempt that didn't reach it.
+            assert_eq!(asked, 1, "{said}");
             drop(client);
             assert_eq!(daemon.join().unwrap(), 1, "{said}");
         }
+    }
+
+    /// A session's own command can be refused as it connects, which answers
+    /// its request. An error that answers none says nothing of a stop.
+    #[test]
+    fn only_a_refusal_that_answers_the_request_is_asked_again() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let daemon = thread::spawn(move || respond(&mut server, taking_up()));
+        let refused = ControlClient::from_stream(client).err().unwrap();
+        daemon.join().unwrap();
+        assert!(refused.is_taking_over(), "{refused:?}");
+
+        let unasked = ControlError::ConnectionRejected {
+            code: ProtocolErrorCode::TerminalUnavailable,
+            message: cagents::terminal::ipc::DAEMON_TAKING_OVER.into(),
+            retryable: true,
+        };
+        assert!(!unasked.is_taking_over());
     }
 
     #[test]
