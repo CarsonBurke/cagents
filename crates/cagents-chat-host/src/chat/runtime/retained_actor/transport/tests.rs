@@ -628,6 +628,15 @@ struct Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
+        // No turn runs behind a state that a test left busy, so closing would
+        // wait for one that never ends.
+        self.server
+            .actor
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .busy = false;
         let _ = self.server.actor.close();
     }
 }

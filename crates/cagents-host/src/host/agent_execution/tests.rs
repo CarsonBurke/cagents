@@ -268,6 +268,8 @@ if [ -e "$HOME/../hold-start-once" ]; then
 fi
 n=0
 held=0
+# The question the open turn waits on, if any.
+asked=
 taking=0
 lifecycles=0
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
@@ -317,6 +319,11 @@ while IFS= read -r frame; do
           if [ "$held" = 1 ]; then
             held=0
             taking=0
+            # It takes back what it asked, which would keep the chat at work.
+            if [ -n "$asked" ]; then
+              printf '{"type":"control_cancel_request","request_id":"%s"}\n' "$asked"
+              asked=
+            fi
             printf '{"type":"result","uuid":"interrupted-%s","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming","session_id":"%s"}\n' "$n" "$session"
           fi
           ;;
@@ -416,6 +423,7 @@ while IFS= read -r frame; do
         *) printf 'deny\n' >> "$HOME/../decisions" ;;
       esac
       held=0
+      asked=
       printf '{"type":"assistant","uuid":"message-%s","message":{"id":"message-%s","role":"assistant","content":[{"type":"text","text":"SERVICE_RESULT_%s"}],"usage":{"input_tokens":7,"output_tokens":3}}}\n' "$n" "$n" "$n"
       printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":false,"session_id":"%s","usage":{"input_tokens":7,"output_tokens":3}}\n' "$n" "$session"
       ;;
@@ -659,18 +667,21 @@ while IFS= read -r frame; do
       case "$frame" in
         *ASK_PERMISSION*)
           held=1
-          printf '{"type":"control_request","request_id":"permission-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"}}}\n' "$n" "$n"
+          asked=permission-$n
+          printf '{"type":"control_request","request_id":"%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"}}}\n' "$asked" "$n"
           continue
           ;;
         # One that can be answered for the rest of the session.
         *ASK_LASTING*)
           held=1
-          printf '{"type":"control_request","request_id":"lasting-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"},"permission_suggestions":[{"type":"addRules","behavior":"allow","destination":"localSettings","rules":[{"toolName":"Bash","ruleContent":"true"}]}]}}\n' "$n" "$n"
+          asked=lasting-$n
+          printf '{"type":"control_request","request_id":"%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"},"permission_suggestions":[{"type":"addRules","behavior":"allow","destination":"localSettings","rules":[{"toolName":"Bash","ruleContent":"true"}]}]}}\n' "$asked" "$n"
           continue
           ;;
         *ASK_PLAN*)
           held=1
-          printf '{"type":"control_request","request_id":"plan-%s","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"tool-%s","requires_user_interaction":true,"input":{"plan":"1. Edit"}}}\n' "$n" "$n"
+          asked=plan-$n
+          printf '{"type":"control_request","request_id":"%s","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"tool-%s","requires_user_interaction":true,"input":{"plan":"1. Edit"}}}\n' "$asked" "$n"
           continue
           ;;
       esac
