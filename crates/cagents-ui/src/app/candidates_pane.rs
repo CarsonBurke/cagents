@@ -77,7 +77,12 @@ impl Cagents {
     }
 
     pub(super) fn update_candidates_ui(&mut self, action: Action) -> Task<Message> {
+        let answered: Vec<_> = match &action {
+            Action::Dismissed { results, .. } => results.iter().map(|(id, _)| *id).collect(),
+            _ => Vec::new(),
+        };
         let task = self.apply_candidates_action(action);
+        self.candidates_selection_ui.settle(&answered);
         Task::batch([task, self.save_unsent_text_soon()])
     }
 

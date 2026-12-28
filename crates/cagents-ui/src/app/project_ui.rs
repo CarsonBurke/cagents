@@ -510,6 +510,14 @@ impl State {
         }
     }
 
+    /// The deletion of `worktree` was given up in these `ways` while it waited
+    /// to begin.
+    pub(super) fn deletion_given_up(&mut self, worktree: WorktreeId, ways: u8) {
+        if let Some(deletion) = self.deletions.get_mut(&worktree) {
+            deletion.given_up |= ways;
+        }
+    }
+
     pub(super) fn keep_deletions(&mut self, leaving: LeavingBy) {
         for deletion in self.deletions.values_mut() {
             deletion.given_up &= !leaving.mark();

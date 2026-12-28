@@ -1390,6 +1390,7 @@ impl Cagents {
 
         if self.other_modal_is_open()
             || self.project_ui.deletion_running()
+            || self.candidates_selection_ui.deletions_wait()
             || self.channel_ui.deletion_running()
             || self
                 .sidebar_model
