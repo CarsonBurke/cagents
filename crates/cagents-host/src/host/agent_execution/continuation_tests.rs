@@ -13000,29 +13000,105 @@ fn a_mode_read_before_another_was_chosen_never_takes_its_place() {
     let handle = chat.handle(id);
     let conversation = place(&chat.host, id).unwrap().name;
     let modes = chat.host.services().owed_modes();
-    owed_modes::owe(&chat.host, &conversation, Some("acceptEdits")).unwrap();
-    chat.choose_mode(id, "acceptEdits");
-    assert_eq!(owed_mode(&chat.host, id, &handle), None);
-    let (host, name, process) = (Arc::clone(&chat.host), conversation.clone(), handle.clone());
-    BEFORE_A_SHOWN_MODE_COUNTS.set(Some(Box::new(move || {
-        let held = host.services().owed_modes().hold(&name, CONFIRM).unwrap();
-        process
-            .try_command(Command::SetPermissionMode {
-                mode: "plan".into(),
-            })
-            .map_err(String::from)
-            .unwrap();
-        eventually("the mode changing", || {
-            process.permission_mode().as_deref() == Some("plan")
+    // Who chooses one here holds it. Nobody does where it changes in the process.
+    for is_held in [true, false] {
+        owed_modes::owe(&chat.host, &conversation, Some("acceptEdits")).unwrap();
+        chat.choose_mode(id, "acceptEdits");
+        assert_eq!(owed_mode(&chat.host, id, &handle), None);
+        let (host, name, process) = (Arc::clone(&chat.host), conversation.clone(), handle.clone());
+        BEFORE_A_SHOWN_MODE_COUNTS.set(Some(Box::new(move || {
+            let modes = host.services().owed_modes();
+            let held = is_held.then(|| modes.hold(&name, CONFIRM).unwrap());
+            changes_mode(&process, "plan");
+            drop(held);
+            assert_eq!(owed_mode(&host, id, &process), None);
+            assert_eq!(modes.kept(&name).as_deref(), Some("plan"));
+        })));
+        assert_eq!(owed_mode(&chat.host, id, &handle), None);
+        assert!(BEFORE_A_SHOWN_MODE_COUNTS.take().is_none());
+        assert_eq!(modes.kept(&conversation).as_deref(), Some("plan"));
+    }
+}
+
+/// The process changes to `mode` by itself, as from a terminal that shares it.
+fn changes_mode(process: &runtime::Handle, mode: &str) {
+    process
+        .try_command(Command::SetPermissionMode { mode: mode.into() })
+        .map_err(String::from)
+        .unwrap();
+    eventually("the mode changing", || {
+        process.permission_mode().as_deref() == Some(mode)
+    });
+}
+
+/// The move waits a while for the next process to take the older mode, and the
+/// person can choose there meanwhile.
+#[test]
+fn a_mode_chosen_while_a_move_waits_for_an_older_one_counts() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_chosen_while_a_move_waits_for_an_older_one_counts").is_some() {
+        return;
+    }
+    let chat = Limited::held("1", |_, _| {});
+    let refusal = refuse_modes(&chat.accounts.other);
+    chat.choose_mode(chat.chat.id, "acceptEdits");
+    chat.run_out();
+    eventually("the next process refusing the older mode", || {
+        chat.scan_unless_moving();
+        chat.root.join("setting-refused").exists()
+    });
+    std::fs::remove_file(refusal).unwrap();
+    let successor = chat.arrived();
+    changes_mode(&chat.handle(successor), "plan");
+    assert!(chat.continuations().continuations().moving());
+    assert_eq!(chat.assert_moved(), successor);
+    chat.assert_chose_plan(successor);
+}
+
+/// Nor is it undone where the person picks the account. The mode not taken in
+/// time stays owed there, and is given again.
+#[test]
+fn a_mode_chosen_while_a_picked_account_is_given_an_older_one_counts() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_chosen_while_a_picked_account_is_given_an_older_one_counts").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    let refusal = refuse_modes(&chat.accounts.other);
+    chat.choose_mode(chat.chat.id, "acceptEdits");
+    chat.hold(true);
+    chat.run_out();
+    let successor = std::thread::scope(|scope| {
+        let switching = scope.spawn(|| chat.switch().unwrap());
+        eventually("the next process refusing the older mode", || {
+            chat.root.join("setting-refused").exists()
         });
-        drop(held);
-        assert_eq!(owed_mode(&host, id, &process), None);
-        let modes = host.services().owed_modes();
-        assert_eq!(modes.kept(&name).as_deref(), Some("plan"));
-    })));
-    assert_eq!(owed_mode(&chat.host, id, &handle), None);
-    assert!(BEFORE_A_SHOWN_MODE_COUNTS.take().is_none());
-    assert_eq!(modes.kept(&conversation).as_deref(), Some("plan"));
+        std::fs::remove_file(refusal).unwrap();
+        changes_mode(&chat.handle(chat.arrived()), "plan");
+        assert!(!switching.is_finished());
+        switching.join().unwrap()
+    });
+    chat.assert_chose_plan(successor);
+}
+
+impl Limited {
+    /// The process the conversation went to, also before its move ended.
+    fn arrived(&self) -> TerminalId {
+        let mut running = self.running().into_iter().map(|(chat, _)| chat);
+        running.find(|chat| *chat != self.chat.id).unwrap()
+    }
+
+    /// The person chose plan mode in the process `chat`, which nothing undoes.
+    fn assert_chose_plan(&self, chat: TerminalId) {
+        let handle = self.handle(chat);
+        super::super::admit_chat_input(&self.host, chat, &handle)
+            .map_err(String::from)
+            .unwrap()
+            .finish(false);
+        assert_eq!(handle.permission_mode().as_deref(), Some("plan"));
+        let modes = self.host.services().owed_modes();
+        let conversation = place(&self.host, chat).unwrap().name;
+        assert_eq!(modes.kept(&conversation).as_deref(), Some("plan"));
+        assert_eq!(self.modes_given(), ["acceptEdits", "plan"]);
+    }
 }
 
 /// The choice counts for the next account too, though only the daemon before
