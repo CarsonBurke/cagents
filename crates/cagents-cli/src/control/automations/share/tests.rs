@@ -482,6 +482,49 @@ fn a_repeated_import_leaves_what_the_person_changed_since() {
 }
 
 #[test]
+fn a_request_id_is_for_one_file_and_folder() {
+    let mut service = both_open();
+    import_with(asked(two()), &mut service).unwrap();
+    // What was changed or removed since doesn't pass for another file.
+    service.saved[1].definition.name = "Mine now".into();
+    service.saved.remove(0);
+    let mut other = two();
+    other[1].instructions.push_str(" Then push.");
+    let mut elsewhere = asked(two());
+    elsewhere.folder = Some("/work".into());
+    for import in [asked(other), elsewhere] {
+        let error = import_with(import, &mut service).err().unwrap();
+        assert!(
+            error.message.contains("imported another file"),
+            "{}",
+            error.message
+        );
+        assert_eq!(service.saved.len(), 1);
+    }
+}
+
+#[test]
+fn an_import_says_what_folder_it_runs_in_and_that_it_answers_prompts() {
+    let mut reviewer = definition("Answer", "/d/.git");
+    reviewer.when = When::PermissionPrompt {
+        scope: PromptScope::Everywhere,
+    };
+    let shared = Shared::new(&reviewer, None);
+    let mut saved = automation(Uuid::from_u128(1), reviewer);
+    let shown = |saved: &Automation| added(&shared, false, saved, 200);
+    let answers =
+        "\nRuns: When an agent asks for permission, in every project, and answers for you\n";
+    assert!(shown(&saved).contains(answers), "{}", shown(&saved));
+    assert!(!shown(&saved).contains("\nDirectory: "));
+    saved.definition.agent.target.directory = "/d/api".into();
+    assert!(
+        shown(&saved).contains("\nProject: /d\nDirectory: /d/api\n"),
+        "{}",
+        shown(&saved)
+    );
+}
+
+#[test]
 fn an_import_that_fails_in_part_says_which_and_repeats_without_doubles() {
     let mut service = both_open();
     service.refuses = vec!["Review web".into()];
