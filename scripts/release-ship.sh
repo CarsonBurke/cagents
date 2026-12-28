@@ -30,6 +30,8 @@ NIGHTLY_UPLOADING=cagents-nightly.uploading.json
 REHEARSAL=$ROOT_DIR/scripts/release-rehearsal
 # Whether the chosen commit has all it needs, and what is known of one that has not.
 SHIP_READY=true TESTS='' TESTS_URL='' OLDER_TESTS_READ=false BUILD='' BUILD_RUN='' BUILD_DETAIL=''
+# What main's sentinel found of it, of which commit, where, and the first error.
+CHECK='' CHECK_COMMIT='' CHECK_URL='' CHECK_TEXT=''
 # The runs of the automatic builds it named as those it would cancel.
 DISPLACED=''
 
@@ -93,6 +95,9 @@ print_passed_over() {
                             broken) reason='it does not compile or has a lint error' ;;
                             failed) reason='its tests failed or could not run' ;;
                         esac
+                        BUILD=''
+                        read_check "$sha"
+                        [[ $CHECK != failed ]] || reason="it does not compile or has a lint error ($CHECK_TEXT)"
                         ;;
                 esac
                 ;;
@@ -143,6 +148,12 @@ soonest_ready() {
         [[ -n $sha ]] || continue
         read_build "$sha" || return 1
         [[ $BUILD != failed ]] || continue
+        read_check "$sha"
+        if [[ $CHECK == failed ]]; then
+            printf 'Not taken: %s, as it does not compile or has a lint error (%s).\n' \
+                "$(repository_git log -1 --format='%h %s' "$sha")" "$CHECK_TEXT" >&2
+            continue
+        fi
         printf '%s\n' "$sha"
         return 0
     done <<< "$ranked"
@@ -168,6 +179,27 @@ read_build() {
     IFS=$'\t' read -r BUILD BUILD_RUN BUILD_DETAIL <<< "$row"
 }
 
+# Sets CHECK and what goes with it to what main's sentinel found of SHA. A complete
+# build has proved more than that. An answer that cannot be read is as good as
+# none, as nothing waits for one.
+read_check() {
+    local row
+    if [[ $BUILD == complete ]]; then CHECK=''; return 0; fi
+    row=$(actions build-check "$1" 2>/dev/null) || row=$'none\t-\t-\t-'
+    IFS=$'\t' read -r CHECK CHECK_COMMIT CHECK_URL CHECK_TEXT <<< "$row"
+    [[ $CHECK_URL != - ]] || CHECK_URL=https://github.com/$GITHUB_REPOSITORY/commit/$CHECK_COMMIT
+}
+
+# What to know of a commit that main's sentinel has not found to compile.
+print_check() {
+    case $CHECK in
+        none) printf 'Main'\''s sentinel has not said yet whether it compiles. Nothing waits for that, and ship stops if it does not.\n' ;;
+        suspect)
+            printf 'It may not compile: %s, the last commit before it that main'\''s sentinel checked, does not (%s): %s. Unless a later commit repaired that, ship will stop.\n' \
+                "$(repository_git log -1 --format='%h %s' "$CHECK_COMMIT")" "$CHECK_TEXT" "$CHECK_URL" ;;
+    esac
+}
+
 # Sets TESTS and TESTS_URL to how SHA's tests stand, and the above. Those that
 # passed are not asked about again.
 read_progress() {
@@ -188,15 +220,20 @@ read_progress() {
             esac
         fi
     fi
-    read_build "$1"
+    read_build "$1" || return 1
+    [[ $CHECK == passed ]] || read_check "$1"
 }
 
 # Ends ship if SHA cannot become ready.
 require_progress() {
     if [[ $TESTS == broken ]]; then
         fail "$1 cannot be released, as it does not compile or has a lint error: $TESTS_URL. Release a commit with the repair: scripts/release ship"
+    elif [[ $CHECK == failed ]]; then
+        fail "$1 cannot be released, as main's sentinel found that it does not compile or has a lint error ($CHECK_TEXT): $CHECK_URL. Release a commit with the repair: scripts/release ship. If the cause is not in the code, a complete build counts instead: gh workflow run release.yml -R $GITHUB_REPOSITORY --ref main -f commit=$1 -f verify_macos=true, and once that has ended, run ship again"
     elif [[ $TESTS == failed ]]; then
         fail "$1 cannot be released, as its tests failed or could not run: $TESTS_URL. Release a commit with the repair. If that was only by chance, have GitHub run them again once that run has ended (gh run rerun ID --failed), then: scripts/release ship --commit $1"
+    elif [[ $BUILD == failed && $BUILD_DETAIL == https://* ]]; then
+        fail "$1 cannot be released, as it does not compile for Apple Silicon: $BUILD_DETAIL. Release a commit with the repair: scripts/release ship. If the cause is not in the code, start another build, then run ship again: gh workflow run release.yml -R $GITHUB_REPOSITORY --ref main -f commit=$1 -f verify_macos=true"
     elif [[ $BUILD == failed ]]; then
         fail "GitHub could not build $1: $(run_url "$BUILD_RUN"). If the cause is not in the commit, start another build, then run ship again: gh workflow run release.yml -R $GITHUB_REPOSITORY --ref main -f commit=$1 -f verify_macos=true"
     fi
@@ -332,16 +369,24 @@ start_build() {
 # Waits until SHA has passed its tests and its files are complete, having GitHub
 # build those that nothing builds.
 await_ready() {
-    local sha=$1 failures=0 absent=0 builds=0 own='' said='' missing asked=false
+    local sha=$1 failures=0 absent=0 builds=0 own='' said='' checked=$CHECK missing asked=false macs mac status
     while :; do
         if read_progress "$sha"; then
             failures=0
             # Its files are of no use then. Tests that failed may have by chance.
-            if [[ $TESTS == broken && -n $own && $BUILD_RUN == "$own" && $BUILD == building ]] \
+            if [[ ( $TESTS == broken || $CHECK == failed ) && -n $own && $BUILD_RUN == "$own" && $BUILD == building ]] \
                 && cancel_build "$own" "$(build_runs release-macos.yml)"; then
                 printf 'Cancelled the build of it: %s\n' "$(run_url "$own")"
             fi
+            # Only its Macs: the run itself then fails, and says why.
+            if [[ $BUILD == failed && $BUILD_DETAIL == https://* ]]; then
+                macs=$(build_runs release-macos.yml)
+                IFS=$'\t' read -r mac status < <(mac_run_of "$BUILD_RUN" "$macs")
+                [[ -z $mac || $status == completed ]] || gh run cancel "$mac" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || :
+            fi
             require_progress "$sha"
+            [[ $CHECK == "$checked" ]] || print_check
+            checked=$CHECK
             # GitHub takes a moment to list a run after what it follows.
             if [[ $TESTS != none ]]; then
                 absent=0
@@ -413,7 +458,7 @@ await_draft_rehearsal() {
     local digest
     [[ -e $REHEARSAL ]] || return 0
     digest=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '
-        .assets[] | select(.name == "cagents-'"$VERSION"'-x86_64-unknown-linux-gnu.tar.gz").digest // "" | ltrimstr("sha256:")') || digest=
+        .assets[] | select(.name == "cagents-'"$VERSION"'-x86_64-unknown-linux-gnu.tar.gz") | .digest // "" | ltrimstr("sha256:")') || digest=
     [[ $digest =~ ^[0-9a-f]{64}$ ]] || fail "cannot read the digest of the Linux archive in the draft of $TAG; run $AGAIN again to go on"
     require_rehearsal "$1" "$digest" "Give $TAG up, and ship releases the next version: scripts/release abandon $VERSION --reason TEXT"
 }
@@ -495,6 +540,7 @@ choose_shipped() {
         require_progress "$SHIP_SHA"
         printf 'It still needs:\n'
         print_missing | sed 's/^/  /'
+        print_check
     elif [[ -z $only ]]; then
         print_passed_over "$rows" "$verdicts" "$SHIP_SHA"
     fi

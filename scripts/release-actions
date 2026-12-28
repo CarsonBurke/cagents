@@ -51,6 +51,11 @@
 #                 Print how far the qualification runs of COMMIT are with its
 #                 complete bundle: complete, building, waiting for their turn,
 #                 failed, ended without one or none, with the newest run.
+#   build-check COMMIT
+#                 Print whether main's sentinel found that COMMIT compiles as it
+#                 ships for Linux and Apple Silicon: passed, failed, suspect (the
+#                 last commit before it that has an answer failed) or none, with
+#                 the commit the answer is about, a page and the first error.
 #   require-qualifiable COMMIT
 #                 In a run of the release workflow on main, require that a
 #                 release could use bundles of COMMIT built there: it is on
@@ -68,7 +73,8 @@
 #                 run RUN asked for (release-macos.yml), and write run_id= and
 #                 artifact_id= of its package to $GITHUB_OUTPUT when set. Writes
 #                 neither, and succeeds, when GitHub had no Mac to give. Fails
-#                 when a job of it that had one failed.
+#                 when a job of it that had one failed: as soon as one could not
+#                 compile the code, whose other jobs it then cancels.
 #   qualified-commits [COMMIT]
 #                 List recent main commits (newest first), or COMMIT alone, that
 #                 GitHub Actions has built bundles of, as tab-separated
@@ -108,6 +114,12 @@ REPOSITORY=${CAGENTS_RELEASE_GITHUB_REPOSITORY:-CarsonBurke/cagents}
 source "$ROOT_DIR/scripts/release-github-tags.sh"
 VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 FW16_TESTS_CONTEXT=cagents/fw16-tests
+# The commit status scripts/main-build-sentinel writes on what it compiled.
+BUILD_CHECK_CONTEXT=cagents/main-build
+# How far back an answer is looked for: the sentinel checks main's tip every few minutes.
+BUILD_CHECK_WALK_LIMIT=8
+# The step of release-macos.yml that runs only when the compiler rejected the code.
+MACOS_BROKEN_STEP='The code does not compile for Apple Silicon'
 RUST_TEST_LANES=(cli editor ui host dictate cef)
 RUST_RUNS_CHECKED=5
 RUST_RUN_PAGES=10
@@ -763,6 +775,36 @@ test_progress() {
     done
 }
 
+# What main's sentinel found of COMMIT, as tab-separated `STATE CHECKED URL TEXT`,
+# with - for nothing: passed or failed, if CHECKED is COMMIT or differs from it only
+# in paths Rust does not read; suspect, if neither has an answer and the commit
+# before them that was last checked failed; or none.
+build_check() {
+    local commit=$1 current=$1 tested same=true steps statuses row state url text
+    [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail 'build-check needs a full commit SHA'
+    tested=$(resolve_rust_tested_commit "$commit") || exit 1
+    for ((steps = 0; steps < BUILD_CHECK_WALK_LIMIT; steps++)); do
+        statuses=$(gh api --method GET "repos/$REPOSITORY/commits/$current/status" -F per_page=100) \
+            || fail "cannot read the statuses of $current from GitHub"
+        row=$(jq -r --arg context "$BUILD_CHECK_CONTEXT" 'first(.statuses[] | select(.context == $context))
+            | [.state, .target_url // "", .description // ""] | map(gsub("[[:cntrl:]]"; " ") | if . == "" then "-" else . end)
+            | join("\t")' <<< "$statuses") || fail "cannot inspect the statuses of $current from GitHub"
+        IFS=$'\t' read -r state url text <<< "$row"
+        case $state in
+            success)
+                [[ $same == false ]] || { printf 'passed\t%s\t%s\t%s\n' "$current" "$url" "$text"; return; }
+                break ;;
+            failure)
+                [[ $same == true ]] && state=failed || state=suspect
+                printf '%s\t%s\t%s\t%s\n' "$state" "$current" "$url" "$text"
+                return ;;
+        esac
+        [[ $current != "$tested" ]] || same=false
+        current=$(repository_git rev-parse --verify --quiet "$current^1") || break
+    done
+    printf 'none\t-\t-\t-\n'
+}
+
 require_qualifiable() {
     local commit=$1 running=${GITHUB_SHA:-} path newest
     [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail 'require-qualifiable needs a full commit SHA'
@@ -914,17 +956,18 @@ complete_bundle() {
 # How far GitHub is with the files of COMMIT, as tab-separated `STATE RUN DETAIL`,
 # with - for nothing: complete, with the attempt that kept the bundle; building,
 # with `linux` once those files are kept; waiting for other runs, with `automatic`
-# if no person started any that waits; failed; ended, for a run that broke off, was
-# cancelled or got no Mac; or none.
+# if no person started any that waits; failed, with the page of the job if a Mac
+# could not compile it, which counts while the run still goes on; ended, for a run
+# that broke off, was cancelled or got no Mac; or none.
 build_progress() {
-    local commit=$1 repository_id runs run attempts status head conclusion starter state=none number=- detail=-
+    local commit=$1 repository_id runs run attempts status head conclusion starter state=none number=- detail=- mac broken=
     [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail 'build-progress needs a full commit SHA'
     repository_id=$(github_repository_id) || exit 1
     runs=$(qualification_runs "$commit" "$repository_id" true) || exit 1
     while IFS=$'\t' read -r run attempts status _ head conclusion starter; do
         [[ -n $run ]] && ran_on_main "$head" || continue
         if [[ $status == pending ]]; then
-            [[ $state != building ]] || continue
+            [[ $state != building && -z $broken ]] || continue
             if [[ $starter != Bot && ( $state != waiting || $detail == automatic ) ]]; then
                 state=waiting number=$run detail=-
             elif [[ $state != waiting ]]; then
@@ -936,8 +979,13 @@ build_progress() {
         if [[ $QUALIFICATION == complete ]]; then
             state=complete number=$run detail=$BUNDLE_ATTEMPT
             break
+        elif [[ $state == none && ( $status != completed || $conclusion == failure ) ]] \
+            && mac=$(macos_run "Apple Silicon $commit for run $run") && [[ -n $mac ]] \
+            && broken=$(macos_jobs "${mac%%$'\t'*}" | macos_broken_job) && [[ -n $broken ]]; then
+            # Only a complete bundle from an older run says otherwise.
+            state=failed number=$run detail=$broken
         elif [[ $status != completed ]]; then
-            [[ $state != building ]] || continue
+            [[ $state != building && -z $broken ]] || continue
             state=building number=$run detail=-
             # It has nothing else until it is complete.
             [[ -z $QUALIFICATION ]] || detail=linux
@@ -949,23 +997,40 @@ build_progress() {
     printf '%s\t%s\t%s\n' "$state" "$number" "$detail"
 }
 
+# The newest Apple Silicon build named TITLE, as tab-separated `RUN STATUS HEAD`;
+# nothing if it has not started.
+macos_run() {
+    local branch=${GITHUB_REF_NAME:-main}
+    gh api --method GET "repos/$REPOSITORY/actions/workflows/release-macos.yml/runs" \
+        -f branch="$branch" -f event=workflow_dispatch -F per_page=50 \
+        | jq -r --arg title "$1" --arg branch "$branch" --argjson repo "${GITHUB_REPOSITORY_ID:-null}" '
+            [.workflow_runs[]
+                | select(.display_title == $title and .path == ".github/workflows/release-macos.yml"
+                    and .event == "workflow_dispatch" and .head_branch == $branch
+                    and .repository.id == .head_repository.id and ($repo == null or .repository.id == $repo))]
+            | max_by(.id) // empty | [.id, .status, .head_sha // "-"] | @tsv'
+}
+
+macos_jobs() {
+    gh api --method GET "repos/$REPOSITORY/actions/runs/$1/jobs" -F per_page=100
+}
+
+# The page of the job, of those read from standard input, whose Mac could not
+# compile the code; nothing without one.
+macos_broken_job() {
+    jq -r --arg step "$MACOS_BROKEN_STEP" 'first(.jobs[] | select(any(.steps[]?; .name == $step and .conclusion == "success")) | .html_url)'
+}
+
 # Where the newest Apple Silicon build named TITLE is, as tab-separated `RUN
 # STATUS ARTIFACT RELATION`: nothing if it has not started, and artifact 0 while it
 # has kept no package. RELATION is that of the branch to the commit it ran from,
 # `ahead` or `identical` if the branch has it. Its status is read first, so that one that ended has kept all
 # it ever will.
 macos_build() {
-    local title=$1 branch=${GITHUB_REF_NAME:-main} run status head tip artifact relation=-
-    IFS=$'\t' read -r run status head < <(
-        gh api --method GET "repos/$REPOSITORY/actions/workflows/release-macos.yml/runs" \
-            -f branch="$branch" -f event=workflow_dispatch -F per_page=50 \
-            | jq -r --arg title "$title" --arg branch "$branch" --argjson repo "${GITHUB_REPOSITORY_ID:-null}" '
-                [.workflow_runs[]
-                    | select(.display_title == $title and .path == ".github/workflows/release-macos.yml"
-                        and .event == "workflow_dispatch" and .head_branch == $branch
-                        and .repository.id == .head_repository.id and ($repo == null or .repository.id == $repo))]
-                | max_by(.id) // {status: "none"} | [.id // 0, .status, .head_sha // "-"] | @tsv') || return 1
-    [[ $status != none ]] || return 0
+    local branch=${GITHUB_REF_NAME:-main} row run status head tip artifact relation=-
+    row=$(macos_run "$1") || return 1
+    [[ -n $row ]] || return 0
+    IFS=$'\t' read -r run status head <<< "$row"
     artifact=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/artifacts" -F per_page=100 \
         | jq -r '[.artifacts[] | select(.expired == false and (.name | startswith("qualified-macos-")))]
             | max_by([.created_at, .id]).id // 0') || return 1
@@ -978,7 +1043,7 @@ macos_build() {
 }
 
 macos_bundle() {
-    local commit=$2 title="Apple Silicon $2 for run $1" build run status artifact relation failed
+    local commit=$2 title="Apple Silicon $2 for run $1" build run status artifact relation jobs broken failed
     local said='' misses=0 seconds=${CAGENTS_RELEASE_POLL_SECONDS:-30} url="https://github.com/$REPOSITORY/actions/runs"
     [[ $1 =~ ^[1-9][0-9]*$ && $commit =~ ^[0-9a-f]{40}$ ]] || fail 'macos-bundle needs a run ID and a full commit SHA'
     while :; do
@@ -993,6 +1058,17 @@ macos_bundle() {
                 notice "The Apple Silicon package of $commit is from $url/$run."
                 return
             fi
+            if jobs=$(macos_jobs "$run"); then
+                broken=$(macos_broken_job <<< "$jobs") || fail "cannot inspect the jobs of $url/$run"
+                if [[ -n $broken ]]; then
+                    # Its other jobs would build what nobody can use.
+                    [[ $status == completed ]] || gh run cancel "$run" -R "$REPOSITORY" >/dev/null 2>&1 \
+                        || echo "::warning::Cannot cancel the rest of the Apple Silicon build: $url/$run"
+                    fail "$commit does not compile for Apple Silicon: $broken"
+                fi
+            elif [[ $status == completed ]]; then
+                fail "cannot list the jobs of $url/$run"
+            fi
             [[ $status != completed ]] || break
             [[ -n $said ]] || { said=1; echo "Waiting for the Apple Silicon build: $url/$run"; }
         else
@@ -1001,10 +1077,9 @@ macos_bundle() {
         sleep "$seconds"
     done
     # A job that got no Mac was cancelled before its first step.
-    failed=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/jobs" -F per_page=100 \
-        | jq -r '[.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out"
-            or (.conclusion == "cancelled" and (.steps | length) > 0)) | .name] | join(", ")') \
-        || fail "cannot list the jobs of $url/$run"
+    failed=$(jq -r '[.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out"
+            or (.conclusion == "cancelled" and (.steps | length) > 0)) | .name] | join(", ")' <<< "$jobs") \
+        || fail "cannot inspect the jobs of $url/$run"
     [[ -z $failed ]] || fail "the Apple Silicon build failed ($failed): $url/$run"
     printf '::warning::GitHub had no Mac to give the Apple Silicon build (%s), so this run makes no complete bundle. Start another: gh workflow run release.yml -R %s --ref main -f commit=%s -f verify_macos=true\n' \
         "$url/$run" "$REPOSITORY" "$commit"
@@ -1151,6 +1226,7 @@ case ${1:-} in
     require-tests) (($# == 2)) || fail 'usage: require-tests COMMIT'; require_tests "$2" ;;
     test-verdicts) (($# >= 2)) || fail 'usage: test-verdicts COMMIT...'; shift; test_verdicts "$@" ;;
     test-progress) (($# >= 2)) || fail 'usage: test-progress COMMIT...'; shift; test_progress "$@" ;;
+    build-check) (($# == 2)) || fail 'usage: build-check COMMIT'; build_check "$2" ;;
     build-progress) (($# == 2)) || fail 'usage: build-progress COMMIT'; build_progress "$2" ;;
     require-qualifiable) (($# == 2)) || fail 'usage: require-qualifiable COMMIT'; require_qualifiable "$2" ;;
     complete-bundle) (($# == 2)) || fail 'usage: complete-bundle COMMIT'; complete_bundle "$2" ;;

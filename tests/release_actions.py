@@ -698,15 +698,75 @@ printf '%s\\n' "$answer"
                                   run(number + 4, "completed", head_repository={"id": 95}),
                                   run(number, status), run(number - 1, "completed")]}
 
+    BROKEN = "The code does not compile for Apple Silicon"
+
+    def mac_job(self, broken, name="ui on macos-26"):
+        return {"name": name, "conclusion": "failure", "html_url": "https://github.com/the-mac-job",
+                "steps": [{"name": "Set up job", "conclusion": "success"}, {"name": self.BROKEN, "conclusion": broken}]}
+
+    def test_a_qualification_ends_once_a_mac_could_not_compile_the_code(self):
+        nothing = self.artifacts((3, "macos-shard-core-macos-15-1", 1))
+        core = {"name": "core on macos-15", "conclusion": None, "steps": [{"name": "Set up job"}]}
+        for status in ("in_progress", "completed"):
+            with self.subTest(status):
+                result, outputs = self.await_bundle(self.build(status), nothing, {"jobs": [core, self.mac_job("success")]}, "")
+                self.assertEqual((result.returncode, outputs), (1, {}))
+                self.assertIn(f"{self.COMMIT} does not compile for Apple Silicon: https://github.com/the-mac-job", result.stderr)
+                cancelled = "run cancel 9 -R CarsonBurke/cagents" in (self.root / "gh.log").read_text().splitlines()
+                self.assertEqual(cancelled, status == "in_progress")
+        # The step runs only then, and that job of release.yml may cancel.
+        self.assertIn(f"- name: {self.BROKEN}\n        if: ${{{{ failure() && steps.shard.outputs.broken == 'true' }}}}\n", macos_workflow())
+        self.assertIn("    value: ${{ steps.build.outputs.broken }}\n", macos_shard_action())
+        self.assertIn("      actions: write\n", jobs()["files"])
+        self.assertIn(f"MACOS_BROKEN_STEP='{self.BROKEN}'\n", (ROOT / "scripts/release-actions").read_text())
+
+    def test_a_part_says_whether_the_compiler_rejected_the_code(self):
+        source = self.root / "source"
+        (source / "scripts").mkdir(parents=True)
+        (source / ".github").mkdir()
+        shutil.copy2(ROOT / ".github/release-macos-steps", source / ".github")
+        (source / "Cargo.toml").write_text('[workspace.package]\nversion = "0.2.5"\n[package]\nname = "cagents"\nversion = "0.2.5"\n')
+        package = source / "scripts/package-macos"
+        package.write_text('#!/bin/bash\ncat "$FIXTURE/said" >&2\nexit "$STATUS"\n')
+        package.chmod(0o755)
+        git = lambda *args: subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+                                           cwd=source, check=True, text=True, capture_output=True).stdout.strip()
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-qm", "source")
+        rejected = "error[E0433]: failed to resolve: use of undeclared type `Ordering`\n"
+        ended = "error: could not compile `cagents-ui` (lib) due to 1 previous error\n"
+        for said, status, broken in (
+            (rejected + ended, 101, True), (rejected + ended, 0, False),
+            *((f"error[{code}]: about a crate built before\n" + rejected + ended, 101, False) for code in ("E0460", "E0463", "E0514", "E0786")),
+            ("error: linking with `cc` failed: exit status: 1\n" + ended, 101, False),
+            ("error: failed to write a.rmeta: No space left on device\n" + ended, 101, False),
+            ("error: could not compile `cagents` (lib)\n\nCaused by:\n  (signal: 9, SIGKILL: kill)\n", 101, False),
+        ):
+            with self.subTest(said=said, status=status):
+                (self.root / "said").write_text(said)
+                output = self.root / "output"
+                output.write_text("")
+                result = subprocess.run([str(source / ".github/release-macos-steps"), "build-shard"], cwd=source, text=True,
+                                        capture_output=True, timeout=HANG_GUARD, env={
+                                            "PATH": f"{self.root}:{os.environ['PATH']}", "FIXTURE": str(self.root), "HOME": str(self.root),
+                                            "STATUS": str(status), "SHARD": "ui", "COMMIT": git("rev-parse", "HEAD"),
+                                            "RUNNER_TEMP": str(self.root), "GITHUB_OUTPUT": str(output)})
+                self.assertEqual(result.returncode != 0, status != 0, result.stderr)
+                self.assertIn(said, result.stdout)
+                self.assertEqual(output.read_text(), "broken=true\n" if broken else "")
+
     def test_a_qualification_waits_for_the_mac_build_it_asked_for(self):
         self.assertIn("\nrun-name: Apple Silicon ${{ inputs.commit }} for run ${{ inputs.qualification }}\n", macos_workflow())
         nothing = self.artifacts((3, "macos-shard-ui-macos-15-1", 1))
         package = self.artifacts((5, "qualified-macos-ui-macos-15-1", 1), (4, "qualified-macos-core-macos-26-1", 2),
                                  (6, "release-warm-macos-15-ui", 3))
         # Not listed yet, no answer, still queued, building, and then there, before the run has ended.
-        result, outputs = self.await_bundle({"workflow_runs": []}, "fails", self.build("queued"), nothing,
+        result, outputs = self.await_bundle({"workflow_runs": []}, "fails", self.build("queued"), nothing, {"jobs": []},
                                             self.build("in_progress"), "fails",
-                                            self.build("in_progress"), nothing, self.build("in_progress"), package,
+                                            # A failure of any other kind may be the Mac's, and its twin may still come.
+                                            self.build("in_progress"), nothing, {"jobs": [self.mac_job("skipped")]},
+                                            self.build("in_progress"), nothing, "fails", self.build("in_progress"), package,
                                             self.TIP, {"status": "ahead"})
         self.assertEqual((result.returncode, outputs), (0, {"run_id": "9", "artifact_id": "4"}), result.stderr)
         self.assertEqual(result.stdout.count("Waiting for"), 1)
