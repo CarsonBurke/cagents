@@ -874,7 +874,11 @@ impl Cagents {
         let ends = unsent.ends(now).map(|day| format!("Kept until {day}"));
         // The row says that it was not sent. This tells it from the
         // conversation below it.
-        let wrote = (!row.never_started()).then(|| "You wrote".to_owned());
+        let wrote = if unsent.cut {
+            Some("Only part was saved".to_owned())
+        } else {
+            (!row.never_started()).then(|| "You wrote".to_owned())
+        };
         let about: Vec<_> = wrote.into_iter().chain(ends).collect();
         let mut parts: Vec<Element<'a, Message>> = Vec::new();
         if !about.is_empty() {

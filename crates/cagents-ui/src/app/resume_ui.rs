@@ -1609,23 +1609,18 @@ impl Cagents {
                 if unsent::expired(draft) {
                     return None;
                 }
-                if let Some(proof) = draft.confirmed_waiting.as_ref() {
-                    let key = proof.receipt_key();
-                    if !draft.waiting.is_empty()
-                        && !key.is_some_and(|key| self.returned_chat_queue(*id, key))
-                    {
-                        let entry = SavedConversation {
-                            card: *id,
-                            title: self.card_state(*id).map_or_else(
-                                || "Recovered queued messages".into(),
-                                |card| format!("Queued draft · {}", self.card_display_title(card)),
-                            ),
-                            session: proof.source.clone(),
-                            open: false,
-                            updated_at_unix_ms: draft.closed_at_unix_ms,
-                        };
-                        return Some((entry, key));
-                    }
+                if let Some(proof) = self.kept_queue_to_return(*id, draft) {
+                    let entry = SavedConversation {
+                        card: *id,
+                        title: self.card_state(*id).map_or_else(
+                            || "Recovered queued messages".into(),
+                            |card| format!("Queued draft · {}", self.card_display_title(card)),
+                        ),
+                        session: proof.source.clone(),
+                        open: false,
+                        updated_at_unix_ms: draft.closed_at_unix_ms,
+                    };
+                    return Some((entry, proof.receipt_key()));
                 }
                 let entry = self.kept_chat_entry(*id)?;
                 self.offers_unsent_work(&entry).then_some((entry, None))
@@ -3051,7 +3046,7 @@ impl Cagents {
             .kept_chat_drafts
             .get(&card)
             .or_else(|| self.carried.aside_kept_draft(card))?;
-        if draft.is_empty()
+        if !draft.holds_unsent_work()
             || unix_millis().saturating_sub(draft.closed_at_unix_ms)
                 > crate::model::KeptChatDraft::RETENTION_MS
         {
@@ -3271,13 +3266,8 @@ impl Cagents {
 
     fn recoverable_queued_draft(&self, entry: &SavedConversation) -> Option<&ConfirmedQueueSource> {
         let draft = self.durable.kept_chat_drafts.get(&entry.card)?;
-        let proof = draft.confirmed_waiting.as_ref()?;
-        (!draft.waiting.is_empty()
-            && proof.source == entry.session
-            && !proof
-                .receipt_key()
-                .is_some_and(|key| self.returned_chat_queue(entry.card, key)))
-        .then_some(proof)
+        self.kept_queue_to_return(entry.card, draft)
+            .filter(|proof| proof.source == entry.session)
     }
 
     /// Whether what the closed chat `entry` kept has to be settled before it

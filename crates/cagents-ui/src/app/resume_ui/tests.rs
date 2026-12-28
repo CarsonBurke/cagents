@@ -6547,6 +6547,73 @@ fn unsent_work_counts_the_queue_and_files_and_says_when_it_may_have_gone() {
     assert!(unsent::Unsent::of(&[&Default::default()], false, Vec::new()).is_none());
 }
 
+/// What another agent sent a chat is kept with it, but is no unsent work of the
+/// person's: no row offers it, unless words of theirs were kept beside it.
+#[test]
+fn a_queue_of_only_anothers_messages_is_no_unsent_work() {
+    let directory = tempfile::tempdir().unwrap();
+    let sent = super::super::chat_ui::tests::prompt_of_its_owner("sent");
+    for confirmed in [true, false] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let entry = retained(directory.path());
+        closed_with(&mut app, &entry, "words");
+        let draft = Arc::make_mut(&mut app.durable)
+            .kept_chat_drafts
+            .get_mut(&entry.card)
+            .unwrap();
+        draft.text.clear();
+        draft.waiting = vec![sent.clone()];
+        draft.confirmed_waiting = confirmed.then(|| {
+            Box::new(ConfirmedQueueSource {
+                source: entry.session.clone(),
+                account_scope: None,
+                confirmed_session: entry.session.launch.session_id.clone(),
+                fingerprint: Some(chat::exited_queue_fingerprint(["sent"])),
+                direct_queue_ids: None,
+            })
+        });
+        assert!(!draft.holds_unsent_work() && !draft.is_empty());
+        assert!(app.kept_chat_entry(entry.card).is_none());
+        assert!(app.recoverable_queued_draft(&entry).is_none());
+        assert!(!app.offers_unsent_work(&entry));
+        list_kept(&mut app);
+        // Its conversation is listed as any other is.
+        let rows = &app.resume_ui.rows;
+        let listed: Vec<_> = rows.iter().map(|row| (row.card, &row.title)).collect();
+        assert_eq!(listed, [(entry.card, &entry.title)]);
+        assert!(rows[0].unsent.is_none(), "confirmed: {confirmed}");
+        assert_eq!(row_label(&app, entry.card), None);
+
+        let drafts = &mut Arc::make_mut(&mut app.durable).kept_chat_drafts;
+        drafts.get_mut(&entry.card).unwrap().text = "And the pier".into();
+        assert!(app.recoverable_queued_draft(&entry).is_none());
+        list_kept(&mut app);
+        assert_eq!(app.resume_ui.rows.len(), 1);
+        let unsent = app.resume_ui.rows[0].unsent.as_ref().unwrap();
+        assert_eq!(unsent.messages, ["And the pier"]);
+        assert_eq!(unsent.label(), "Unsent message");
+        assert_eq!(app.durable.kept_chat_drafts[&entry.card].waiting.len(), 1);
+    }
+}
+
+/// A message saved only by its beginning is listed even where it opens as
+/// another agent's, as the person may have pasted that, but not as theirs.
+#[test]
+fn unsent_work_lists_a_cut_message_without_saying_whose_it_is() {
+    let sent = super::super::chat_ui::tests::prompt_of_its_owner("sent").text;
+    let long = "x".repeat(chat::QueuedMessage::PREVIEW_BYTES);
+    let draft = crate::model::KeptChatDraft {
+        waiting: vec![chat::QueuedMessage::new(
+            "cut".into(),
+            format!("{sent}\n{long}\nWhat is this?"),
+        )],
+        ..Default::default()
+    };
+    let work = unsent::Unsent::of(&[&draft], false, Vec::new()).unwrap();
+    assert!(work.cut);
+    assert!(work.messages[0].starts_with(&sent));
+}
+
 #[test]
 fn preview_heading_abbreviates_home_directory_paths() {
     let app = crate::app::tests::context_inspector_test_app(false);

@@ -1560,6 +1560,22 @@ pub fn is_only_frames(text: &str) -> bool {
     ended > 0 && ended == opened
 }
 
+/// What the person on this computer wrote in `text`, when it is
+/// [only frames](is_only_frames): sent with `cagents send` from a shell of
+/// theirs, their own words are framed like any other sender's.
+pub fn persons_words(text: &str) -> Option<String> {
+    let text = text.trim();
+    let frames = open_all(text, &SealShaped)
+        .or_else(|| parse(text.strip_suffix(']')?).map(|frame| vec![frame]))?;
+    let words: Vec<_> = frames
+        .into_iter()
+        // A session named so is told from the person by its ID.
+        .filter(|frame| frame.from == "you" && frame.sender.is_empty())
+        .map(|frame| frame.body)
+        .collect();
+    (!words.is_empty()).then(|| words.join("\n\n"))
+}
+
 #[cfg(feature = "host")]
 fn frame_text(item: &crate::chat::Item) -> Option<&str> {
     match &item.content {

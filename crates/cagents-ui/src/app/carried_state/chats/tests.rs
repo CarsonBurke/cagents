@@ -1271,3 +1271,24 @@ fn quick_chat_aside_is_offered_in_quick_chat_composer_history() {
         );
     }
 }
+
+/// What another agent sent isn't among the prompts Up brings to the composer,
+/// nor is the beginning of what may be another's.
+#[test]
+fn a_kept_draft_is_recalled_without_another_agents_messages() {
+    let sent = chat_ui::tests::prompt_of_its_owner("sent");
+    let long = "x".repeat(crate::chat::QueuedMessage::PREVIEW_BYTES);
+    let cut = crate::chat::QueuedMessage::new("cut".into(), format!("{}{long}", sent.text));
+    assert!(cut.cut_text().is_some());
+    let mut draft = KeptChatDraft {
+        waiting: vec![sent, cut],
+        ..KeptChatDraft::default()
+    };
+    assert!(kept_draft_prompt(&draft).is_none());
+    draft.waiting.push(queued("mine", "Then the tests"));
+    draft.text = "And the docs".into();
+    assert_eq!(
+        kept_draft_prompt(&draft).unwrap().text,
+        "Then the tests\nAnd the docs"
+    );
+}
