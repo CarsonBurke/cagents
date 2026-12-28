@@ -143,7 +143,7 @@ if stopped == lane:
 def diagnostic(package_id, level, text):
     print(json.dumps({'reason': 'compiler-message', 'package_id': package_id,
                       'message': {'level': level, 'message': text,
-                                  'rendered': f'{level}: {text}\\n'}}))
+                                  'rendered': f'{level}: {text}\\n' + ' --> src/lib.rs:1:1\\n' * (level == 'error')}}))
 print('Checking cagents', file=sys.stderr)
 # A line on standard output that is not one of Cargo's messages is logged as is.
 print(json.dumps({'note': 'not from Cargo'}))
@@ -362,7 +362,7 @@ with open(os.environ['SENTINEL_CALLS'], 'a') as out:
 if Path('broken-' + lane).exists():
     print(json.dumps({'reason': 'compiler-message', 'package_id': 'path+file:///src#cagents@0.1.3',
                       'message': {'level': 'error', 'message': 'Apple Silicon type error',
-                                  'rendered': 'error: Apple Silicon type error\\n'}}))
+                                  'rendered': 'error: Apple Silicon type error\\n --> src/lib.rs:1:1\\n'}}))
     sys.exit(101)
 if Path('warning-' + lane).exists():
     print(json.dumps({'reason': 'compiler-message', 'package_id': 'path+file:///src#cagents@0.1.3',
@@ -678,6 +678,35 @@ if Path('warning-' + lane).exists():
         tests = self.commit("a test that a Mac cannot compile", warning="daemon")
         tick()
         self.assertEqual([entry for entry in self.statuses() if entry[0] == tests], [(tests, "success", passes, None)])
+
+    def test_a_lane_that_failed_without_an_error_in_the_code_gives_a_release_no_answer(self):
+        logs = self.state / "logs"
+        logs.mkdir(parents=True)
+        state = {"github_repository": "o/r"}
+        passes = dict.fromkeys(["daemon", "ui", "macos-ui"], 0)
+        warning = "warning: unused import\n --> src/lib.rs:1:1\n  |\n\n"
+        ended = "error: could not compile `cagents-ui` (lib) due to 1 previous error\n"
+        code = "error[E0433]: failed to resolve: use of undeclared type `Ordering`\n  --> crates/cagents-ui/src/app.rs:7:9\n"
+
+        def said(statuses, **texts):
+            for lane, text in texts.items():
+                (logs / f"{self.first}-{lane.replace('_', '-')}.log").write_text(text)
+            request = sentinel.release_status(self.state, state, self.first, passes | statuses)
+            return request and (request[1]["state"], request[1]["description"])
+        for name, text in {
+            "a lost download": "error: failed to download from `https://index.crates.io/a`\n\nCaused by:\n  could not resolve host\n",
+            "a full disk": "error: failed to write /target/a.rmeta: No space left on device (os error 28)\n\n" + ended,
+            "a killed compiler": "error: could not compile `cagents` (lib)\n\nCaused by:\n  (signal: 9, SIGKILL: kill)\n",
+            "a damaged crate": "error[E0463]: can't find crate for `serde`\n --> src/lib.rs:1:1\n\n" + code + ended,
+        }.items():
+            with self.subTest(name):
+                self.assertIsNone(said({"ui": 101}, ui=warning + text + "\n" + warning))
+                # Another lane may still have found one.
+                self.assertEqual(said({"ui": 101, "macos-ui": 101}, macos_ui=warning + code + ended),
+                                 ("failure", "macos-ui: " + code.splitlines()[0]))
+        lint = "error: this comparison is always true\nwhich a second line explains\n   --> src/a.rs:1:1\n"
+        self.assertEqual(said({"ui": 101}, ui=warning + lint), ("failure", "ui: error: this comparison is always true"))
+        self.assertEqual(said({}), ("success", "Compiles as it ships"))
 
     def test_a_status_github_does_not_take_costs_no_result(self):
         with patch.dict(os.environ, SENTINEL_STATUS_FAIL="1"), contextlib.redirect_stderr(io.StringIO()) as said:

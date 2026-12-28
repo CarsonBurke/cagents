@@ -960,14 +960,14 @@ complete_bundle() {
 # could not compile it, which counts while the run still goes on; ended, for a run
 # that broke off, was cancelled or got no Mac; or none.
 build_progress() {
-    local commit=$1 repository_id runs run attempts status head conclusion starter state=none number=- detail=- mac broken
+    local commit=$1 repository_id runs run attempts status head conclusion starter state=none number=- detail=- mac broken=
     [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail 'build-progress needs a full commit SHA'
     repository_id=$(github_repository_id) || exit 1
     runs=$(qualification_runs "$commit" "$repository_id" true) || exit 1
     while IFS=$'\t' read -r run attempts status _ head conclusion starter; do
         [[ -n $run ]] && ran_on_main "$head" || continue
         if [[ $status == pending ]]; then
-            [[ $state != building ]] || continue
+            [[ $state != building && -z $broken ]] || continue
             if [[ $starter != Bot && ( $state != waiting || $detail == automatic ) ]]; then
                 state=waiting number=$run detail=-
             elif [[ $state != waiting ]]; then
@@ -982,10 +982,10 @@ build_progress() {
         elif [[ $state == none && ( $status != completed || $conclusion == failure ) ]] \
             && mac=$(macos_run "Apple Silicon $commit for run $run") && [[ -n $mac ]] \
             && broken=$(macos_jobs "${mac%%$'\t'*}" | macos_broken_job) && [[ -n $broken ]]; then
+            # Only a complete bundle from an older run says otherwise.
             state=failed number=$run detail=$broken
-            break
         elif [[ $status != completed ]]; then
-            [[ $state != building ]] || continue
+            [[ $state != building && -z $broken ]] || continue
             state=building number=$run detail=-
             # It has nothing else until it is complete.
             [[ -z $QUALIFICATION ]] || detail=linux

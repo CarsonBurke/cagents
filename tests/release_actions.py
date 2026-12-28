@@ -738,6 +738,7 @@ printf '%s\\n' "$answer"
         ended = "error: could not compile `cagents-ui` (lib) due to 1 previous error\n"
         for said, status, broken in (
             (rejected + ended, 101, True), (rejected + ended, 0, False),
+            *((f"error[{code}]: about a crate built before\n" + rejected + ended, 101, False) for code in ("E0460", "E0463", "E0514", "E0786")),
             ("error: linking with `cc` failed: exit status: 1\n" + ended, 101, False),
             ("error: failed to write a.rmeta: No space left on device\n" + ended, 101, False),
             ("error: could not compile `cagents` (lib)\n\nCaused by:\n  (signal: 9, SIGKILL: kill)\n", 101, False),

@@ -233,7 +233,7 @@ require_progress() {
     elif [[ $TESTS == failed ]]; then
         fail "$1 cannot be released, as its tests failed or could not run: $TESTS_URL. Release a commit with the repair. If that was only by chance, have GitHub run them again once that run has ended (gh run rerun ID --failed), then: scripts/release ship --commit $1"
     elif [[ $BUILD == failed && $BUILD_DETAIL == https://* ]]; then
-        fail "$1 cannot be released, as it does not compile for Apple Silicon: $BUILD_DETAIL. Release a commit with the repair: scripts/release ship"
+        fail "$1 cannot be released, as it does not compile for Apple Silicon: $BUILD_DETAIL. Release a commit with the repair: scripts/release ship. If the cause is not in the code, start another build, then run ship again: gh workflow run release.yml -R $GITHUB_REPOSITORY --ref main -f commit=$1 -f verify_macos=true"
     elif [[ $BUILD == failed ]]; then
         fail "GitHub could not build $1: $(run_url "$BUILD_RUN"). If the cause is not in the commit, start another build, then run ship again: gh workflow run release.yml -R $GITHUB_REPOSITORY --ref main -f commit=$1 -f verify_macos=true"
     fi

@@ -3516,8 +3516,22 @@ mv "$next"/* "$FIXTURE" && rmdir "$next"
         self.assertEqual([line.split()[2] for line in self.log("gh.log") if line.startswith("run cancel")], ["301"])
         self.build(201, sha, "completed", "failure", starter="Bot")
         macs("completed", (part, "failure"), (broken, "success"))
-        self.assertIn(f"does not compile for Apple Silicon: {page}.", self.release("ship", "--yes", "--commit", sha).stderr)
+        again = self.release("ship", "--yes", "--commit", sha).stderr
+        self.assertIn(f"does not compile for Apple Silicon: {page}.", again)
+        self.assertIn(f"If the cause is not in the code, start another build, then run ship again: gh workflow run release.yml "
+                      f"-R CarsonBurke/cagents --ref main -f commit={sha}", again)
         self.assertEqual(self.dispatched(), [])
+
+        def progress():
+            shown = subprocess.run([self.repo / "scripts/release-actions", "build-progress", sha], cwd=self.repo, text=True,
+                                   capture_output=True, env=self.env | {"CAGENTS_RELEASE_GITHUB_REPOSITORY": "CarsonBurke/cagents"})
+            return shown.stdout.rstrip("\n").split("\t")
+        # An older run that still goes on, or waits, would end the same. One that is complete has the files.
+        for status in ("in_progress", "pending"):
+            self.build(150, sha, status)
+            self.assertEqual(progress(), ["failed", "201", page])
+        self.build(150, sha, "completed", "success", ("linux", "macos"))
+        self.assertEqual(progress(), ["complete", "150", "1"])
 
     def test_ship_does_not_build_a_commit_whose_tests_were_cancelled_at_work(self):
         sha, _ = self.shippable()

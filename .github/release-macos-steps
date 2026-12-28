@@ -133,7 +133,8 @@ export_clean_source() {
 
 # Outputs `broken=true` if the compiler rejected the code, as no other Mac would
 # take it. Only errors with a code of the compiler's count: a full disk, a killed
-# compiler or a failed link has none, and may be the machine's fault.
+# compiler or a failed link has none, and may be the machine's fault. So may a crate
+# built before that is missing, damaged or another compiler's, which has these four.
 build_shard() {
     local log=$RUNNER_TEMP/build-shard.log
     [[ -n ${SHARD:-} ]] || fail 'build-shard requires SHARD'
@@ -142,7 +143,8 @@ build_shard() {
         cd "$EXPORTED_SOURCE" \
             && VERSION="$EXPORTED_VERSION" scripts/package-macos --stage-only "$RUNNER_TEMP/macos-shard" --subset "$SHARD"
     ) 2>&1 | tee "$log"; then
-        if grep -Eq '^error\[E[0-9]+\]: ' "$log" && grep -q '^error: could not compile ' "$log"; then
+        if grep -Eq '^error\[E[0-9]+\]: ' "$log" && grep -q '^error: could not compile ' "$log" \
+            && ! grep -Eq '^error\[E(0460|0463|0514|0786)\]' "$log"; then
             echo 'broken=true' >> "$GITHUB_OUTPUT"
         fi
         return 1

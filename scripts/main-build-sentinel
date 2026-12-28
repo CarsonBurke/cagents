@@ -85,6 +85,12 @@ NOT_COMPILE_GATES = {ISOLATION, *MACOS_TEST_LANES}
 # The commit status that says whether a commit compiles as a release ships it. A
 # release that waits for its files reads it, with scripts/release-actions build-check.
 RELEASE_CONTEXT = "cagents/main-build"
+# An error in the code, which names a place in it. Cargo also exits 101 when a
+# download fails, the disk is full or the compiler is killed, and then none does.
+CODE_ERROR = re.compile(r"^(error(?:\[E\d+\])?: .*)(?:\n(?!error|warning).+)*?\n +--> ", re.MULTILINE)
+# What the compiler says of a crate built before that is missing, damaged or another
+# compiler's, which is as likely the build directory's fault.
+STALE_CRATE = re.compile(r"^error\[E(?:0460|0463|0514|0786)\]", re.MULTILINE)
 # GitHub refuses an issue body over 65,536 characters. The failing lanes'
 # diagnostics share what the rest of the body leaves of this, each up to
 # DIAGNOSTICS_TAIL characters.
@@ -562,15 +568,18 @@ def checkout_commit(repository, sha, name="main-build-sentinel"):
 
 def release_status(directory, state, sha, statuses):
     """The path and fields of the commit status that says whether SHA compiles as a release ships it, by its lanes'
-    STATUSES, or None while no lane says it does not and one has no answer."""
+    STATUSES, or None while no lane says it does not and one has no answer. A lane that failed without an error in
+    the code has none, as nothing checks this commit again and a release would be refused for good."""
     shipped = {lane: status for lane, status in statuses.items() if lane not in NOT_COMPILE_GATES}
-    if broken := [lane for lane, status in shipped.items() if status == CODE_FAILURE]:
-        log = ""
+    broken = {}
+    for lane in (lane for lane, status in shipped.items() if status == CODE_FAILURE):
         with contextlib.suppress(OSError):
-            log = shown_log(directory, sha, broken[0], CODE_FAILURE).read_text(errors="replace")
-        error = re.search(r"^error(?:\[E\d+\])?: (?!could not compile).*", log, re.MULTILINE)
-        fields = {"state": "failure", "description": ", ".join(broken) + (f": {error[0]}" if error else " fails")}
-    elif unjudged(shipped):
+            log = shown_log(directory, sha, lane, CODE_FAILURE).read_text(errors="replace")
+            if (error := CODE_ERROR.search(log)) and not STALE_CRATE.search(log):
+                broken[lane] = error[1]
+    if broken:
+        fields = {"state": "failure", "description": f"{', '.join(broken)}: {next(iter(broken.values()))}"}
+    elif any(shipped.values()):
         return None
     else:
         fields = {"state": "success", "description": "Compiles as it ships"}
