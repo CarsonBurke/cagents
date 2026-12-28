@@ -9,16 +9,19 @@ use std::{
     io,
     os::fd::{AsFd, OwnedFd},
     sync::{
-        Arc, LazyLock, Mutex, MutexGuard, PoisonError,
+        Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 use cagents_browser::{
     agent::Profile,
     clients::{ClientId, Clients, Left},
     protocol::{Event, PaneId, PdfFetchState, Request},
+    rendezvous::{self, Door},
     transport::Channel,
 };
 
@@ -33,12 +36,21 @@ struct Link {
 
 static CLIENTS: LazyLock<Mutex<Clients<Link>>> = LazyLock::new(Mutex::default);
 
+/// Where windows connect. Never dropped, so the profile stays this host's until
+/// the process is gone, and with it what Chromium still writes. Closed only
+/// with [`CLIENTS`] locked.
+static DOOR: OnceLock<Door> = OnceLock::new();
+
+/// The host takes no more windows. Changed only with [`CLIENTS`] locked.
+static CLOSED: AtomicBool = AtomicBool::new(false);
+
 fn clients() -> MutexGuard<'static, Clients<Link>> {
     CLIENTS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Serves the window at the other end of `channel`, whose requests `read`
-/// posts until the window closes its end.
+/// posts until the window closes its end. A window that comes as the host ends
+/// finds its socket closed, and starts over.
 pub fn join(channel: Channel, read: fn(ClientId, &Channel)) -> io::Result<ClientId> {
     let channel = Arc::new(channel);
     let (outbox, events) = mpsc::channel();
@@ -60,7 +72,12 @@ pub fn join(channel: Channel, read: fn(ClientId, &Channel)) -> io::Result<Client
                 }
             }
         })?;
-    let client = clients().join(Link {
+    let mut clients = clients();
+    if CLOSED.load(Ordering::Relaxed) {
+        // Neither thread has anything to wait for once its sender is gone.
+        return Err(io::ErrorKind::ConnectionRefused.into());
+    }
+    let client = clients.join(Link {
         channel,
         outbox,
         writer,
@@ -68,6 +85,99 @@ pub fn join(channel: Channel, read: fn(ClientId, &Channel)) -> io::Result<Client
     });
     let _ = told.send(client);
     Ok(client)
+}
+
+/// Takes the windows that come to `door`, whose requests `read` posts, until
+/// [`close_if_idle`] closes it.
+pub fn take_windows(door: Door, read: fn(ClientId, &Channel)) -> io::Result<()> {
+    let door = DOOR.get_or_init(|| door);
+    let taking = std::thread::Builder::new()
+        .name("cagents-browser-door".into())
+        .spawn(move || {
+            loop {
+                match door.accept() {
+                    Ok(Some(channel)) => welcome(channel, read),
+                    Ok(None) => break,
+                    Err(error) => {
+                        eprintln!("cagents-browser: could not take a window: {error}");
+                        // As with no descriptor free: one may be soon.
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+            }
+        });
+    if taking.is_err() {
+        // Nobody would answer.
+        door.close();
+    }
+    taking.map(drop)
+}
+
+/// Serves whoever connected, if it is a window of the person's.
+fn welcome(channel: Channel, read: fn(ClientId, &Channel)) {
+    // The kernel's evidence changes as processes above the window end, such as
+    // a launcher.
+    let mut admitted = rendezvous::admits(&channel);
+    for _ in 0..3 {
+        if admitted.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        admitted = rendezvous::admits(&channel);
+    }
+    match admitted {
+        Ok(true) => {
+            if let Err(error) = join(channel, read)
+                && error.kind() != io::ErrorKind::ConnectionRefused
+            {
+                eprintln!("cagents-browser: could not serve a window: {error}");
+            }
+        }
+        Ok(false) => refuse(
+            &channel,
+            "a window opened from a cagents chat or terminal can't share it with your other windows",
+        ),
+        // Its socket closing has a window start over.
+        Err(error) => eprintln!("cagents-browser: could not tell who connected: {error}"),
+    }
+}
+
+/// Tells whoever connected why it isn't served.
+fn refuse(channel: &Channel, why: &str) {
+    eprintln!("cagents-browser: refused a connection: {why}");
+    let event = Event::Failed {
+        pane: None,
+        message: why.to_owned(),
+    };
+    // Its buffer is empty, so this never waits.
+    let _ = channel.try_send(&event, &[]);
+}
+
+/// Takes no more windows if none has the browser or is about to. Whether it
+/// did: the host then ends.
+pub fn close_if_idle() -> bool {
+    let clients = clients();
+    if !clients.is_idle() {
+        return false;
+    }
+    CLOSED.store(true, Ordering::Relaxed);
+    if let Some(door) = DOOR.get() {
+        door.close();
+    }
+    true
+}
+
+/// `client` closed its end. The message loop is to act on it; if it doesn't, and
+/// no window is there to miss the host, the host ends, since one that starts
+/// would find the profile taken.
+pub fn parted(client: ClientId) {
+    clients().parted(client);
+    crate::end_if(crate::END_TIMEOUT, move || clients().is_stuck(client));
+}
+
+/// See [`Clients::greeted`].
+pub fn greeted(client: ClientId, serves: bool) -> bool {
+    clients().greeted(client, serves)
 }
 
 /// Sends a window its events, until no more can come or it takes no more.
@@ -90,13 +200,13 @@ fn write(channel: &Channel, events: Receiver<Message>) {
 }
 
 /// Sends an event about a pane to the window it is in, and one about the host,
-/// which carries nothing, to every window.
+/// which carries nothing, to every window served.
 pub fn send(event: Event, fds: Vec<OwnedFd>) {
     let event = event.bounded();
     let mut clients = clients();
     let Some(pane) = event.pane() else {
         debug_assert!(fds.is_empty(), "{event:?} is for one window: see `tell`");
-        for (_, link) in clients.iter() {
+        for (_, link) in clients.served() {
             let _ = link.outbox.send((event.clone(), Vec::new()));
         }
         return;
@@ -144,19 +254,25 @@ pub fn received(client: ClientId, request: Request) -> Option<Request> {
     known
 }
 
-/// Forgets `client`, which closed its end. Its threads end by themselves.
+/// Forgets `client`, which closed its end or whose socket failed. Its threads
+/// end by themselves.
 pub fn leave(client: ClientId) -> Option<Left> {
-    clients().leave(client)
+    let mut clients = clients();
+    if let Some(link) = clients.link(client) {
+        // Its writer may be waiting for a window that reads no more.
+        let _ = link.channel.shutdown();
+    }
+    clients.leave(client)
 }
 
-/// Whether no window is left.
-pub fn none_left() -> bool {
-    clients().is_empty()
+/// The windows served, the one that has been here longest first.
+pub fn served() -> Vec<ClientId> {
+    clients().served().map(|(client, _)| client).collect()
 }
 
-/// The window that has been here longest.
+/// The first of [`served`].
 pub fn first() -> Option<ClientId> {
-    clients().iter().next().map(|(client, _)| client)
+    clients().served().next().map(|(client, _)| client)
 }
 
 /// The window `pane` is in.
@@ -179,11 +295,22 @@ pub fn release(client: ClientId, profile: &Profile) -> bool {
     clients().release(client, profile)
 }
 
+/// How long the windows have to read what they were sent as the host ends.
+const LAST_WORDS: Duration = Duration::from_secs(2);
+
 /// Lets each window hear what it was sent, then closes its socket.
 pub fn finish() {
     let links = clients().take();
+    let deadline = Instant::now() + LAST_WORDS;
     for link in links {
         drop(link.outbox);
+        while !link.writer.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !link.writer.is_finished() {
+            // Wakes a writer whose window reads no more.
+            let _ = link.channel.shutdown();
+        }
         let _ = link.writer.join();
         // Ends its reader, too, if the host is what ended.
         let _ = link.channel.shutdown();

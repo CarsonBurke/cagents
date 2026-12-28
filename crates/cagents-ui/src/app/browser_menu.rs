@@ -776,6 +776,7 @@ pub(super) mod tests {
                 address_error: false,
                 unverified: false,
                 cut_off: false,
+                waiting: false,
                 cursor: None,
                 load_state: None,
                 title: None,

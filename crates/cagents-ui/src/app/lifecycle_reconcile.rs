@@ -1424,11 +1424,11 @@ impl Cagents {
                 );
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
-            BrowserEvent::InUse => {
-                // Its pane says so, with what to do; nothing went wrong that
-                // a notice would add to.
-                let failure = terminal_failure::Failure::BrowserInUse;
-                self.fail_runtime_with(id, failure.message().to_owned(), failure);
+            BrowserEvent::Unreached { reason } => {
+                // Its pane says why; nothing the person had running stopped,
+                // so a notice would add nothing.
+                let failure = terminal_failure::Failure::Browser(reason.clone());
+                self.fail_runtime_with(id, reason, failure);
                 durable_changed = true;
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
@@ -1484,6 +1484,11 @@ impl Cagents {
                 tasks.push(self.browser_menu_document_started(id));
                 tasks.push(self.update_browser_view(id, browser_view::Action::CloseFind));
                 self.browser_document_started(id, arrival);
+            }
+            BrowserEvent::Waiting(waiting) => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.waiting = waiting;
+                }
             }
             BrowserEvent::CutOff(cut_off) => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {

@@ -24,10 +24,23 @@ struct Place {
     pane: PaneId,
 }
 
+/// How far a window has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// Connected, and yet to say which version it is.
+    Arriving,
+    /// Shares the browser.
+    Served,
+    /// Of a version this host can't serve: it waits for the host to end.
+    Waiting,
+}
+
 /// The windows connected, each with its `L`, the way to reach it.
 #[derive(Debug)]
 pub struct Clients<L> {
-    links: BTreeMap<ClientId, L>,
+    links: BTreeMap<ClientId, (Standing, L)>,
+    /// Those that closed their end, until the host acts on it.
+    parted: BTreeSet<ClientId>,
     /// Where each of the host's panes is.
     places: HashMap<PaneId, Place>,
     /// The same the other way around.
@@ -52,6 +65,7 @@ impl<L> Default for Clients<L> {
     fn default() -> Self {
         Self {
             links: BTreeMap::new(),
+            parted: BTreeSet::new(),
             places: HashMap::new(),
             panes: HashMap::new(),
             profiles: HashMap::new(),
@@ -66,14 +80,31 @@ impl<L> Clients<L> {
     pub fn join(&mut self, link: L) -> ClientId {
         self.last_client += 1;
         let client = ClientId(self.last_client);
-        self.links.insert(client, link);
+        self.links.insert(client, (Standing::Arriving, link));
         client
+    }
+
+    /// `client` said it is of a version the host serves, or `serves` is false
+    /// and it isn't. Whether it hadn't said so before.
+    pub fn greeted(&mut self, client: ClientId, serves: bool) -> bool {
+        match self.links.get_mut(&client) {
+            Some((standing @ Standing::Arriving, _)) => {
+                *standing = if serves {
+                    Standing::Served
+                } else {
+                    Standing::Waiting
+                };
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Forgets `client`, whose panes are then in no window: what they say
     /// from now on goes nowhere.
     pub fn leave(&mut self, client: ClientId) -> Option<Left> {
         self.links.remove(&client)?;
+        self.parted.remove(&client);
         let mut panes: Vec<_> = self
             .places
             .iter()
@@ -90,33 +121,64 @@ impl<L> Clients<L> {
         Some(Left { panes, profiles })
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.links.is_empty()
+    /// Whether no window has the browser or is about to.
+    pub fn is_idle(&self) -> bool {
+        self.links
+            .values()
+            .all(|(standing, _)| *standing == Standing::Waiting)
+    }
+
+    /// `client` closed its end, on which the host has yet to act.
+    pub fn parted(&mut self, client: ClientId) {
+        if self.links.contains_key(&client) {
+            self.parted.insert(client);
+        }
+    }
+
+    /// Whether the host never acted on `client` closing its end, and none that
+    /// it serves is still there to lose anything.
+    pub fn is_stuck(&self, client: ClientId) -> bool {
+        self.links.contains_key(&client)
+            && self
+                .served()
+                .all(|(client, _)| self.parted.contains(&client))
     }
 
     pub fn link(&self, client: ClientId) -> Option<&L> {
-        self.links.get(&client)
+        self.links.get(&client).map(|(_, link)| link)
     }
 
-    /// Every window, the one that has been here longest first.
-    pub fn iter(&self) -> impl Iterator<Item = (ClientId, &L)> {
-        self.links.iter().map(|(client, link)| (*client, link))
+    /// Every window served, the one that has been here longest first.
+    pub fn served(&self) -> impl Iterator<Item = (ClientId, &L)> {
+        self.links
+            .iter()
+            .filter(|(_, (standing, _))| *standing == Standing::Served)
+            .map(|(client, (_, link))| (*client, link))
+    }
+
+    fn serves(&self, client: ClientId) -> bool {
+        self.links
+            .get(&client)
+            .is_some_and(|(standing, _)| *standing == Standing::Served)
     }
 
     /// Every window's link, forgetting the windows.
     pub fn take(&mut self) -> Vec<L> {
+        self.parted.clear();
         self.places.clear();
         self.panes.clear();
         self.profiles.clear();
-        std::mem::take(&mut self.links).into_values().collect()
+        std::mem::take(&mut self.links)
+            .into_values()
+            .map(|(_, link)| link)
+            .collect()
     }
 
     /// The host's number for the pane `client` opens as `pane`. None if it
     /// has one by that number, or the number is the host's to give.
     fn open(&mut self, client: ClientId, pane: PaneId) -> Option<PaneId> {
         let place = Place { client, pane };
-        if !self.links.contains_key(&client) || pane.is_opened() || self.panes.contains_key(&place)
-        {
+        if pane.is_opened() || self.panes.contains_key(&place) {
             return None;
         }
         self.last_pane += 1;
@@ -154,9 +216,12 @@ impl<L> Clients<L> {
     }
 
     /// `request` with the host's number for the pane `client` names, if it
-    /// names one. None if `client` has no such pane.
+    /// names one. None if `client` has no such pane, or asks for anything
+    /// before it is served.
     pub fn received(&mut self, client: ClientId, mut request: Request) -> Option<Request> {
-        self.links.get(&client)?;
+        if !self.serves(client) && !matches!(request, Request::Hello { .. }) {
+            return None;
+        }
         let opens = matches!(request, Request::Open { .. });
         if let Some(pane) = request.pane_mut() {
             *pane = if opens {
@@ -188,7 +253,7 @@ impl<L> Clients<L> {
             opened.pane = at.pane;
         }
         *event.pane_mut()? = place.pane;
-        Some((self.links.get(&place.client)?, event))
+        Some((self.link(place.client)?, event))
     }
 
     /// `client` runs a pane in `profile`.
@@ -235,6 +300,12 @@ mod tests {
         }
     }
 
+    fn served<L>(clients: &mut Clients<L>, link: L) -> ClientId {
+        let client = clients.join(link);
+        assert!(clients.greeted(client, true));
+        client
+    }
+
     fn close(pane: PaneId) -> Request {
         Request::Close { pane }
     }
@@ -246,7 +317,7 @@ mod tests {
     #[test]
     fn windows_that_number_their_panes_alike_reach_only_their_own() {
         let mut clients = Clients::default();
-        let (one, two) = (clients.join("one"), clients.join("two"));
+        let (one, two) = (served(&mut clients, "one"), served(&mut clients, "two"));
         let first = pane(clients.received(one, open(1)));
         let second = pane(clients.received(two, open(1)));
         assert_ne!(first, second);
@@ -266,7 +337,7 @@ mod tests {
     #[test]
     fn a_window_a_page_opens_is_in_its_openers_window() {
         let mut clients = Clients::default();
-        let (one, two) = (clients.join("one"), clients.join("two"));
+        let (one, two) = (served(&mut clients, "one"), served(&mut clients, "two"));
         let opener = pane(clients.received(two, open(1)));
         let popup = clients.open_from(opener).unwrap();
         let said = clients.addressed(Event::Popup {
@@ -299,7 +370,7 @@ mod tests {
     #[test]
     fn a_window_that_leaves_takes_only_its_panes() {
         let mut clients = Clients::default();
-        let (one, two) = (clients.join("one"), clients.join("two"));
+        let (one, two) = (served(&mut clients, "one"), served(&mut clients, "two"));
         let (a, b) = (
             pane(clients.received(one, open(1))),
             pane(clients.received(one, open(2))),
@@ -312,15 +383,15 @@ mod tests {
         assert_eq!(clients.received(one, open(3)), None, "it has left");
         assert_eq!(clients.leave(one), None);
         assert!(clients.addressed(Event::Closed { pane: kept }).is_some());
-        assert!(!clients.is_empty());
+        assert!(!clients.is_idle());
         clients.leave(two);
-        assert!(clients.is_empty());
+        assert!(clients.is_idle());
     }
 
     #[test]
     fn a_closed_panes_number_can_be_opened_again() {
         let mut clients = Clients::default();
-        let one = clients.join(());
+        let one = served(&mut clients, ());
         let first = pane(clients.received(one, open(1)));
         assert_eq!(clients.received(one, open(1)), None, "it is open");
         clients.closed(first);
@@ -331,7 +402,7 @@ mod tests {
     #[test]
     fn a_profile_goes_when_the_last_window_lets_go_of_it() {
         let mut clients = Clients::default();
-        let (one, two) = (clients.join(()), clients.join(()));
+        let (one, two) = (served(&mut clients, ()), served(&mut clients, ()));
         let shared = Profile::new("shared").unwrap();
         let own = Profile::new("own").unwrap();
         clients.hold(one, &shared);
@@ -341,5 +412,43 @@ mod tests {
         assert_eq!(clients.leave(one).unwrap().profiles, [own]);
         assert!(clients.release(two, &shared));
         assert!(!clients.release(two, &shared));
+    }
+
+    #[test]
+    fn a_window_has_the_browser_only_once_the_host_serves_its_version() {
+        let mut clients = Clients::default();
+        let one = clients.join("one");
+        assert!(!clients.is_idle(), "it may be about to be served");
+        assert_eq!(clients.received(one, open(1)), None);
+        assert_eq!(clients.served().count(), 0);
+
+        assert!(clients.greeted(one, false));
+        assert!(!clients.greeted(one, true), "it said which it is");
+        assert_eq!(clients.received(one, open(1)), None);
+        assert_eq!(clients.served().count(), 0);
+        assert!(clients.is_idle(), "it keeps no host running");
+
+        let two = served(&mut clients, "two");
+        assert!(clients.received(two, open(1)).is_some());
+        assert_eq!(clients.served().collect::<Vec<_>>(), [(two, &"two")]);
+        clients.leave(two);
+        assert!(clients.is_idle());
+    }
+
+    /// One that only arrived has nothing to lose, and starts over.
+    #[test]
+    fn a_host_is_stuck_once_no_window_it_serves_is_there_and_it_does_not_notice() {
+        let mut clients = Clients::default();
+        let (one, two, late) = (clients.join(()), clients.join(()), clients.join(()));
+        assert!(clients.greeted(one, true));
+        assert!(clients.greeted(two, true));
+        clients.parted(one);
+        assert!(!clients.is_stuck(one), "two is still there");
+        clients.parted(two);
+        assert!(clients.is_stuck(one));
+        clients.leave(one);
+        assert!(!clients.is_stuck(one), "it noticed");
+        assert!(clients.is_stuck(two));
+        assert!(clients.link(late).is_some());
     }
 }

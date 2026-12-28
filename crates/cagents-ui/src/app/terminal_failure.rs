@@ -19,10 +19,9 @@ pub(super) enum Failure {
         guidance: Option<&'static str>,
     },
     Terminal(Box<Details>),
-    /// Another cagents window's browser has the profile they share, so this
-    /// page can't show here meanwhile. Only Linux has browser panes.
+    /// The browser never served this window, and why, as its pane says it.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    BrowserInUse,
+    Browser(String),
 }
 impl Failure {
     pub(super) fn enrich_assigned_failure(&mut self, residency: Option<&Residency>) {
@@ -47,10 +46,10 @@ impl Failure {
     pub(super) fn message(&self) -> &str {
         match self {
             Self::Generic(message)
+            | Self::Browser(message)
             | Self::Creation { message, .. }
             | Self::ChatStart { message, .. } => message,
             Self::Terminal(details) => details.message,
-            Self::BrowserInUse => BROWSER_IN_USE,
         }
     }
 }
@@ -85,7 +84,6 @@ pub(super) struct Details {
     /// in place of what Retry would do.
     retry_refusal: Option<String>,
 }
-const BROWSER_IN_USE: &str = "Another cagents window is showing web pages, and only one window can at a time. Open this page in your system browser, or close that window and retry.";
 /// The daemon answered and does not host this terminal, as after a restart.
 /// Reattaching cannot work, so the failure must not promise it.
 pub(super) const TERMINAL_NOT_HOSTED: &str = "the daemon no longer hosts this shared terminal";

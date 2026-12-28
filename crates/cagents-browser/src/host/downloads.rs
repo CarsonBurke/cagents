@@ -21,7 +21,7 @@ use std::{
 use cagents_browser::protocol::{DownloadDecision, DownloadState, Event, MAX_DOWNLOADS, PaneId};
 use cef::*;
 
-use crate::host;
+use crate::{host, links};
 
 /// How often a download under way reports how far it has got.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
@@ -132,10 +132,15 @@ pub fn before(
         if host::is_retiring(pane) {
             return Action::Cancel(callback);
         }
-        // Enforce `MAX_DOWNLOADS` across all of the person's panes (including
-        // retired panes finishing downloads) so the cap matches the window's
-        // single download strip (#8120).
-        if downloads.len() >= MAX_DOWNLOADS {
+        // Enforce `MAX_DOWNLOADS` across all of a window's panes (including
+        // retired panes finishing downloads) so the cap matches its single
+        // download strip (#8120).
+        let window = links::client_of(pane);
+        let under_way = downloads
+            .keys()
+            .filter(|(other, _)| links::client_of(*other) == window)
+            .count();
+        if under_way >= MAX_DOWNLOADS {
             return Action::Refuse(callback);
         }
         downloads.insert(

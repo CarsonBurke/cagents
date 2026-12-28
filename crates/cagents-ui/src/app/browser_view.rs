@@ -318,6 +318,17 @@ pub(super) fn unverified_mark() -> Element<'static, Message> {
     )
 }
 
+/// Says that the page opens once another version of cagents lets go of the
+/// browser, as while it is updated.
+pub(super) fn waiting_notice() -> Element<'static, Message> {
+    widget::container(crate::design::body(
+        "Another version of cagents is using the browser. This page opens once you close its windows.",
+    ))
+    .width(Length::Fill)
+    .padding([space::XS, space::S])
+    .into()
+}
+
 /// Says that the page can't load more from its server, which was let stand
 /// unverified, and offers to load it again. The page waits on nothing: it
 /// keeps the keyboard, and goes on as well as it can.
@@ -464,6 +475,26 @@ mod tests {
         drop(app.update_browser_view(card, Action::OpenFind));
         drop(app.update(Message::PaneWidgetFocused(card)));
         assert_eq!(typing(&app, card), None);
+    }
+
+    /// The page stays open and saved while it waits, and nothing failed.
+    #[test]
+    fn a_page_that_waits_for_another_version_says_so_and_stays() {
+        use super::super::tests::app_showing_a_page;
+        use crate::browser::BrowserEvent;
+        let (mut app, card) = app_showing_a_page();
+        let saved = app.card_state(card).unwrap().kind.clone();
+        let waits = |app: &Cagents| match app.cards.get(&card) {
+            Some(CardRuntime::Browser(browser)) => browser.waiting,
+            _ => panic!("the pane has a browser"),
+        };
+        app.status = None;
+        report(&mut app, card, BrowserEvent::Waiting(true));
+        assert!(waits(&app));
+        assert!(app.status.is_none());
+        assert_eq!(app.card_state(card).unwrap().kind, saved);
+        report(&mut app, card, BrowserEvent::Waiting(false));
+        assert!(!waits(&app));
     }
 
     #[test]

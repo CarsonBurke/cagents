@@ -1687,9 +1687,9 @@ selection, pane widths, inspector and scroll positions. Every window shows the s
 chats and terminals, so typing in one, or ending it, shows in all of them. Closing
 a window leaves them running.
 
-Web pages show in one window at a time, the first to open one. A browser tab in
-another window says so, keeps its page, and offers to open it in your system
-browser; once the first window is closed, **Retry** shows it.
+Web pages show in every window, with the same sign-ins. Right after an update, a
+window of the old version may still be using the browser. Web pages in the new
+version's windows say so, and open once you close it.
 
 ## Scheduled automations
 

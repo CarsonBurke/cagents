@@ -564,6 +564,10 @@ impl Cagents {
                 toolbar.push(browser_view::find_bar(id, find));
                 toolbar.push(crate::design::horizontal_rule());
             }
+            if browser_runtime.is_some_and(|browser| browser.waiting) {
+                toolbar.push(browser_view::waiting_notice());
+                toolbar.push(crate::design::horizontal_rule());
+            }
             // What the page waits on comes first.
             if browser_runtime.is_some_and(|browser| browser.cut_off && browser.dialog.is_none()) {
                 toolbar.push(browser_view::cut_off_notice(id));
@@ -863,14 +867,8 @@ impl Cagents {
                         .spacing(space::S)
                         .into(),
                         widget::selectable_text(if browser_session.is_some() {
-                            if let Some(reason) = self.browser_unavailable_reason() {
-                                std::borrow::Cow::Owned(if reason.is_recoverable() {
-                                    "The integrated browser didn't start in time. Open this page in your system browser, or try the integrated browser again.".to_owned()
-                                } else {
-                                    format!("{reason}. Open this page in your system browser instead.")
-                                })
-                            } else if matches!(message, terminal_failure::Failure::BrowserInUse) {
-                                std::borrow::Cow::Borrowed(message.message())
+                            if let Some(reason) = self.browser_failure_reason(message) {
+                                reason
                             } else if cfg!(target_os = "linux") {
                                 std::borrow::Cow::Borrowed("The browser could not load. Try again or open it in your system browser.")
                             } else {

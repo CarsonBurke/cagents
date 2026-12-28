@@ -127,6 +127,8 @@ pub(super) struct BrowserRuntime {
     /// Its page can't load more until it is reloaded, and the person hasn't
     /// put that off.
     pub(super) cut_off: bool,
+    /// Its page opens once another version of cagents lets go of the browser.
+    pub(super) waiting: bool,
     /// The pointer's shape over the page, from engines that report it.
     pub(super) cursor: Option<cosmic::iced::mouse::Interaction>,
     pub(super) load_state: Option<String>,

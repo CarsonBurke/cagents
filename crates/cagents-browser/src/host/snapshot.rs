@@ -30,6 +30,7 @@ use std::{
 
 use base64::Engine as _;
 use cagents_browser::{
+    clients::ClientId,
     protocol::{self as wire, Event, Request, Size, SnapshotOutcome, SnapshotView},
     snapshot as policy, transport,
 };
@@ -174,10 +175,11 @@ fn with<R>(f: impl FnOnce(&mut Snapshots) -> R) -> R {
 
 /// Serves a request the UI sent the snapshot host, on the message loop.
 /// `None` is the UI closing its end.
-pub fn handle(request: Option<Request>, page: Option<Vec<u8>>) {
+pub fn handle(client: ClientId, request: Option<Request>, page: Option<Vec<u8>>) {
     match request {
         None => quit(),
         Some(Request::Hello { protocol, .. }) => {
+            links::greeted(client, true);
             crate::host::send(
                 Event::Ready {
                     protocol: wire::PROTOCOL_VERSION,
@@ -637,6 +639,7 @@ wrap_task! {
 /// A request the UI sent, with the page it attached, for the message loop.
 #[derive(Clone)]
 struct Posted {
+    client: ClientId,
     request: Option<Request>,
     page: Option<Arc<Mutex<Option<Vec<u8>>>>>,
 }
@@ -653,15 +656,16 @@ wrap_task! {
                 .page
                 .as_ref()
                 .and_then(|page| page.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
-            handle(self.posted.request.clone(), page);
+            handle(self.posted.client, self.posted.request.clone(), page);
         }
     }
 }
 
 /// Hands a request the UI sent, with the page attached to it, to the
 /// message loop; `None` is the UI closing its end.
-pub fn post(request: Option<Request>, page: Option<Vec<u8>>) {
+pub fn post(client: ClientId, request: Option<Request>, page: Option<Vec<u8>>) {
     let mut task = PostedBuilder::new(Posted {
+        client,
         request,
         page: page.map(|page| Arc::new(Mutex::new(Some(page)))),
     });

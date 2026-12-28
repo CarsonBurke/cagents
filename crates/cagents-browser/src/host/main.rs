@@ -7,6 +7,16 @@
 //! each to that loop, and one writes events back in order. Everything that
 //! touches CEF or the panes runs on the loop's thread.
 
+/// As the standard library's, except that what can't be written is lost rather
+/// than a panic: the host outlives the window that started it, and with it
+/// perhaps whatever read its output.
+macro_rules! eprintln {
+    ($($argument:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($argument)*);
+    }};
+}
+
 mod client;
 mod devtools;
 mod downloads;
@@ -22,8 +32,14 @@ mod snapshot;
 mod vk;
 
 use std::{
+    os::fd::AsFd,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use cagents_browser::{
@@ -31,10 +47,12 @@ use cagents_browser::{
     keyring::{self, PasswordStore},
     profile_state::ProfileState,
     protocol::{self as wire, Request},
+    rendezvous::{self, Claim, Claimed, Door},
     sandbox,
     transport::{self, Channel, Received},
 };
 use cef::{args::Args, *};
+use rustix::event::{PollFd, PollFlags};
 
 fn main() -> ExitCode {
     // Chromium starts its subprocesses with `--type`, so a lone
@@ -100,33 +118,193 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let profile = match std::env::var_os("CAGENTS_BROWSER_PROFILE") {
+        Some(profile) => PathBuf::from(profile),
+        None => return refuse(&channel, "CAGENTS_BROWSER_PROFILE is unset".into()),
+    };
+    if let Err(error) = create_private_directory(&profile) {
+        return refuse(
+            &channel,
+            format!("create the profile {}: {error}", profile.display()),
+        );
+    }
+    end_unstarted(&channel);
+    // The snapshot host keeps no profile to share.
+    let door = if snapshot::role() {
+        None
+    } else {
+        match take_profile(&profile) {
+            Ok(Some(door)) => Some(door),
+            Ok(None) => {
+                let event = if knows_shared() {
+                    wire::Event::Shared
+                } else {
+                    wire::Event::ProfileInUse
+                };
+                let _ = channel.send(&event, &[]);
+                return ExitCode::SUCCESS;
+            }
+            Err(message) => return refuse(&channel, message),
+        }
+    };
     // Before CEF starts: its command line asks for the pipe.
     let pipe = devtools::take_pipe();
-    match start(&args, &mut app) {
-        Ok(()) => match serve(channel, pipe) {
+    let started = start(&args, &mut app, &profile);
+    STARTED.store(true, Ordering::Relaxed);
+    match started {
+        Ok(()) => match serve(channel, door, pipe) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("cagents-browser: could not serve the UI: {error}");
                 ExitCode::FAILURE
             }
         },
-        Err(why) => {
-            // Before Ready, the UI shows this as why the browser didn't start.
-            let event = match why {
-                NotStarted::ProfileInUse => {
-                    eprintln!("cagents-browser: another browser host runs with this profile");
-                    wire::Event::ProfileInUse
-                }
-                NotStarted::Failed(message) => {
-                    eprintln!("cagents-browser: {message}");
-                    wire::Event::Failed {
-                        pane: None,
-                        message,
+        Err(NotStarted::Failed(message)) => refuse(&channel, message),
+        Err(NotStarted::ProfileInUse) => {
+            eprintln!("cagents-browser: a browser host that shares none has this profile");
+            let _ = channel.send(&wire::Event::ProfileInUse, &[]);
+            if let (true, Some(door)) = (knows_shared(), door) {
+                wait_for_profile(&profile, channel, &door);
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Tells the window that started this host why it didn't start.
+fn refuse(channel: &Channel, message: String) -> ExitCode {
+    eprintln!("cagents-browser: {message}");
+    let event = wire::Event::Failed {
+        pane: None,
+        message,
+    };
+    let _ = channel.send(&event.bounded(), &[]);
+    ExitCode::FAILURE
+}
+
+/// Whether the window that started this host connects to another when told
+/// there is one.
+fn knows_shared() -> bool {
+    static KNOWS: OnceLock<bool> = OnceLock::new();
+    *KNOWS.get_or_init(|| std::env::var_os(wire::SHARES_ENV).is_some())
+}
+
+/// How long the host may take to close its browsers and write what they keep
+/// once no window has it. Chromium's own shutdown gives up after three seconds.
+const END_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Kills the host and its subprocesses if it is still there after `timeout` and
+/// `stuck` says so. Off the message loop, which may be what is stuck.
+fn end_if(timeout: Duration, stuck: impl FnOnce() -> bool + Send + 'static) {
+    // Only the group the host leads is its own.
+    if rustix::process::getpgrp() != rustix::process::getpid() {
+        return;
+    }
+    let waiting = std::thread::Builder::new()
+        .name("cagents-browser-end".into())
+        .spawn(move || {
+            std::thread::sleep(timeout);
+            if stuck() {
+                eprintln!("cagents-browser: did not end in time");
+                let _ = rustix::process::kill_current_process_group(rustix::process::Signal::KILL);
+            }
+        });
+    if let Err(error) = waiting {
+        eprintln!("cagents-browser: could not watch for a hang: {error}");
+    }
+}
+
+/// CEF started, or said why not.
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Ends a host that hangs as it starts, once the window at the other end of
+/// `channel` is gone: nothing reads that window's socket until it has started.
+fn end_unstarted(channel: &Channel) {
+    let Ok(window) = channel.as_fd().try_clone_to_owned() else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("cagents-browser-start".into())
+        .spawn(move || {
+            // Says only that the window is gone, not that it sent something.
+            let mut end = [PollFd::new(&window, PollFlags::empty())];
+            while let Err(rustix::io::Errno::INTR) = rustix::event::poll(&mut end, None) {}
+            end_if(END_TIMEOUT, || !STARTED.load(Ordering::Relaxed));
+        });
+}
+
+/// How long a host waits for one that is ending, longer than that one may
+/// take, or for one that is starting to listen.
+const PATIENCE: Duration = Duration::from_secs(15);
+
+/// Takes the profile and listens for windows, or `None` when another host
+/// serves them.
+fn take_profile(profile: &Path) -> Result<Option<Door>, String> {
+    let unusable = |error| format!("use the profile {}: {error}", profile.display());
+    match Claim::take(profile, PATIENCE).map_err(unusable)? {
+        Claimed::Ours(claim) => claim.listen().map(Some).map_err(unusable),
+        Claimed::Shared => Ok(None),
+        Claimed::Held => {
+            Err("the one that ran before is still closing. Retry in a moment".to_owned())
+        }
+    }
+}
+
+/// Waits until no host has Chromium's own lock on `profile`, or no window waits
+/// for it any more: the one at the other end of `channel`, and those that come to
+/// `door`, which are told the same. Their sockets close as this process ends.
+fn wait_for_profile(profile: &Path, channel: Channel, door: &Door) {
+    let holder = match rendezvous::chromium_holder(profile) {
+        Ok(Some(holder)) => holder,
+        found => {
+            if let Err(error) = found {
+                eprintln!("cagents-browser: could not tell who has the profile: {error}");
+            }
+            // It may just have gone. The window tries again, but not at once.
+            std::thread::sleep(Duration::from_secs(1));
+            return;
+        }
+    };
+    let holder = holder.exit_readiness();
+    let mut windows = vec![channel];
+    while !windows.is_empty() {
+        let mut ends = vec![
+            PollFd::from_borrowed_fd(holder, PollFlags::IN),
+            PollFd::new(door, PollFlags::IN),
+        ];
+        // Says only that a window is gone, not that it sent something.
+        ends.extend(
+            windows
+                .iter()
+                .map(|window| PollFd::new(window, PollFlags::empty())),
+        );
+        match rustix::event::poll(&mut ends, None) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => {
+                eprintln!("cagents-browser: could not wait for the profile: {error}");
+                return;
+            }
+        }
+        let ready: Vec<_> = ends.iter().map(|end| !end.revents().is_empty()).collect();
+        if ready[0] {
+            return;
+        }
+        let mut gone = ready[2..].iter();
+        windows.retain(|_| gone.next() != Some(&true));
+        if ready[1] {
+            match door.accept() {
+                Ok(Some(window)) => {
+                    if window.try_send(&wire::Event::ProfileInUse, &[]).is_ok() {
+                        windows.push(window);
                     }
                 }
-            };
-            let _ = channel.send(&event.bounded(), &[]);
-            ExitCode::FAILURE
+                Ok(None) => return,
+                Err(error) => {
+                    eprintln!("cagents-browser: could not take a window: {error}");
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
         }
     }
 }
@@ -145,13 +323,8 @@ impl From<String> for NotStarted {
 }
 
 /// Starts CEF with the profile the UI named.
-fn start(args: &Args, app: &mut App) -> Result<(), NotStarted> {
+fn start(args: &Args, app: &mut App, profile: &Path) -> Result<(), NotStarted> {
     let runtime = runtime_directory();
-    let profile = std::env::var_os("CAGENTS_BROWSER_PROFILE")
-        .map(PathBuf::from)
-        .ok_or_else(|| "CAGENTS_BROWSER_PROFILE is unset".to_owned())?;
-    create_private_directory(&profile)
-        .map_err(|error| format!("create the profile {}: {error}", profile.display()))?;
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let path = |path: &Path| CefString::from(path.to_string_lossy().as_ref());
     // The snapshot host draws untrusted pages unasked, so it runs them in
@@ -173,9 +346,9 @@ fn start(args: &Args, app: &mut App) -> Result<(), NotStarted> {
     };
     // The snapshot host keeps nothing on disk, so the built-in key does.
     if !snapshots {
-        let (store, offer, basic_notice) = password_store(&profile);
+        let (store, offer, basic_notice) = password_store(profile);
         client::set_password_store(store);
-        import::set_profile(profile.clone(), store, offer, basic_notice);
+        import::set_profile(profile.to_owned(), store, offer, basic_notice);
     }
     if let Some(why) = unsandboxed {
         eprintln!(
@@ -189,7 +362,7 @@ fn start(args: &Args, app: &mut App) -> Result<(), NotStarted> {
         browser_subprocess_path: path(&executable),
         resources_dir_path: path(&runtime),
         locales_dir_path: path(&runtime.join("locales")),
-        root_cache_path: path(&profile),
+        root_cache_path: path(profile),
         cache_path: if snapshots {
             CefString::default()
         } else {
@@ -223,7 +396,7 @@ fn start(args: &Args, app: &mut App) -> Result<(), NotStarted> {
     if snapshots {
         snapshot::start()?;
     } else {
-        let notify = remember_sandbox(&profile, unsandboxed);
+        let notify = remember_sandbox(profile, unsandboxed);
         host::set_sandbox(match unsandboxed {
             None => wire::Sandbox::On,
             Some(why) => wire::Sandbox::Off { why, notify },
@@ -236,9 +409,13 @@ fn start(args: &Args, app: &mut App) -> Result<(), NotStarted> {
     Ok(())
 }
 
-/// Serves the UI at the other end of `channel` until it closes its end, then
-/// ends CEF.
-fn serve(channel: Channel, pipe: Option<devtools::Pipe>) -> std::io::Result<()> {
+/// Serves the window at the other end of `channel`, and those that come to
+/// `door`, until the last closes its end, then ends CEF.
+fn serve(
+    channel: Channel,
+    door: Option<Door>,
+    pipe: Option<devtools::Pipe>,
+) -> std::io::Result<()> {
     if let Some(pipe) = pipe {
         devtools::start_relay(pipe);
     }
@@ -248,6 +425,13 @@ fn serve(channel: Channel, pipe: Option<devtools::Pipe>) -> std::io::Result<()> 
         links::join(channel, read_requests)
     };
     if joined.is_ok() {
+        // Once this window is counted, so that none that comes and goes ends
+        // the host before it is served.
+        if let Some(door) = door
+            && let Err(error) = links::take_windows(door, read_requests)
+        {
+            eprintln!("cagents-browser: could not take other windows: {error}");
+        }
         run_message_loop();
         host::stop();
     }
@@ -421,17 +605,42 @@ fn with_attachment(client: ClientId, received: Received<Request>) -> Option<Requ
     Some(message)
 }
 
+/// How long whoever connected has to greet the host, which a window does at once.
+const GREETING: rustix::event::Timespec = rustix::event::Timespec {
+    tv_sec: 30,
+    tv_nsec: 0,
+};
+
 /// Hands each of `client`'s requests to the message loop, and the end of the
 /// stream as its leaving.
 fn read_requests(client: ClientId, channel: &Channel) {
+    let mut greeting = [PollFd::new(channel, PollFlags::IN)];
+    if let Ok(0) = rustix::event::poll(&mut greeting, Some(&GREETING)) {
+        eprintln!("cagents-browser: let go of a connection that said nothing");
+        let _ = channel.shutdown();
+    }
+    let mut first = true;
     loop {
-        match channel.recv::<Request>() {
+        let received = channel.recv::<Request>();
+        let first = std::mem::replace(&mut first, false);
+        match received {
             Ok(Some(received)) => {
                 if let Some(request) = with_attachment(client, received) {
                     host::post(client, Some(request));
                 }
             }
             Ok(None) => break,
+            // A greeting in words this version doesn't know is another
+            // version's, which learns from the answer that it has to wait.
+            Err(error) if first && error.kind() == std::io::ErrorKind::InvalidData => {
+                eprintln!("cagents-browser: a window of another version came: {error}");
+                let greeting = Request::Hello {
+                    protocol: 0,
+                    display: None,
+                    relays: false,
+                };
+                host::post(client, Some(greeting));
+            }
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
                 eprintln!("cagents-browser: ignored a malformed request: {error}");
             }
@@ -441,12 +650,13 @@ fn read_requests(client: ClientId, channel: &Channel) {
             }
         }
     }
+    links::parted(client);
     host::post(client, None);
 }
 
 /// Hands each request to the snapshot host's loop, with the page a
 /// snapshot carries.
-fn read_snapshot_requests(_client: ClientId, channel: &Channel) {
+fn read_snapshot_requests(client: ClientId, channel: &Channel) {
     loop {
         match channel.recv::<Request>() {
             Ok(Some(Received { message, fds })) => {
@@ -460,7 +670,7 @@ fn read_snapshot_requests(_client: ClientId, channel: &Channel) {
                     }
                     _ => None,
                 };
-                snapshot::post(Some(message), page);
+                snapshot::post(client, Some(message), page);
             }
             Ok(None) => break,
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
@@ -472,5 +682,5 @@ fn read_snapshot_requests(_client: ClientId, channel: &Channel) {
             }
         }
     }
-    snapshot::post(None, None);
+    snapshot::post(client, None, None);
 }

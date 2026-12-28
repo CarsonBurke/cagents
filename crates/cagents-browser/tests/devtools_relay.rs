@@ -127,3 +127,53 @@ fn an_agents_page_is_driven_through_each_daemon_that_connects() {
     host.send(Request::Close { pane: PANE });
     assert_eq!(daemon.notice(), Notice::Gone { browser: page });
 }
+
+/// The window that handed over the daemon's socket may go: an agent at work in
+/// another window's page goes on, and that window gives the next socket.
+#[test]
+fn an_agent_goes_on_in_a_page_whose_neighbour_left() {
+    let first = Host::start_relaying("devtools-relay-shared");
+    let mut daemon = Daemon::connect(&first);
+    let second = first.beside();
+    let page = BrowserId::new();
+    second.open_known(
+        "data:text/html,<title>driven</title>".into(),
+        Profile::new("agent").unwrap(),
+        page,
+    );
+    let Notice::Target { target, .. } = daemon.notice() else {
+        panic!("the host didn't say which page opened");
+    };
+    first.leave();
+    assert!(first.is_let_go(Duration::from_secs(10)));
+    assert_eq!(daemon.evaluate(&target, "6 * 7"), json!(42));
+
+    drop(daemon);
+    let mut daemon = Daemon::connect(&second);
+    assert!(matches!(daemon.notice(), Notice::Target { browser, .. } if browser == page));
+    assert_eq!(daemon.evaluate(&target, "6 * 7"), json!(42));
+}
+
+/// The window that started the host may show another device: it is never asked
+/// for a socket, and agents here reach their pages once one that can give it
+/// comes.
+#[test]
+fn a_window_on_another_device_leaves_the_socket_to_one_on_this() {
+    let remote = Host::start_unrelaying("devtools-relay-remote");
+    let local = remote.beside();
+    let mut daemon = Daemon::connect(&local);
+    let page = BrowserId::new();
+    local.open_known(
+        "data:text/html,<title>driven</title>".into(),
+        Profile::new("agent").unwrap(),
+        page,
+    );
+    let Notice::Target { target, .. } = daemon.notice() else {
+        panic!("the host didn't say which page opened");
+    };
+    assert_eq!(daemon.evaluate(&target, "6 * 7"), json!(42));
+    let asked = remote.within(Duration::from_secs(1), |event| {
+        matches!(event, Event::RelayWanted).then_some(())
+    });
+    assert_eq!(asked, None);
+}

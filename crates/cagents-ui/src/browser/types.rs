@@ -579,9 +579,14 @@ pub enum BrowserEvent {
         reason: String,
         backtrace: Option<String>,
     },
-    /// The browser didn't start, as another cagents window's runs with the
-    /// profile they share.
-    InUse,
+    /// The browser never served this window. `reason` says why and what the
+    /// person can do, in sentences.
+    Unreached {
+        reason: String,
+    },
+    /// Whether the page waits for another version of cagents to let go of the
+    /// browser, which only windows of one version share.
+    Waiting(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
