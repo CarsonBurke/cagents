@@ -209,14 +209,14 @@ export const DOC_GROUPS = [
         },
       },
       "work-board": {
-        title: "Work board",
+        title: "Candidates",
         file: "user-guide.md",
         lead: true,
-        sections: ["Work board", "Candidates", "A chat's work"],
-        summary: "Every branch, worktree and pull request in progress, and what each chat worked on.",
+        sections: ["Candidates", "Work board", "A chat's work"],
+        summary: "Your pull requests and branches in progress in one list, the same from the command line, and what each chat worked on.",
         search: {
-          title: "Work board: branches and pull requests in progress",
-          description: "Follow every branch, worktree and pull request in progress across your projects, and see what each chat worked on.",
+          title: "Candidates: branches and pull requests in progress",
+          description: "Follow every branch and pull request in progress across your projects in one list or with cagents work, and see what each chat worked on.",
         },
       },
       "source-control": {

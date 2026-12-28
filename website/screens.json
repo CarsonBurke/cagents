@@ -30,16 +30,10 @@
     "origin": [521, 90]
   },
   "worktrees": {
-    "alt": "The Work board with cards in Active, Started, In review and Landed. Two agents are working and one waits for its plan to be approved.",
+    "alt": "Candidates listing the work in five projects: two agents at work, one waiting for its plan to be reviewed, two drafts and four pull requests whose checks pass.",
     "themes": ["dark"],
     "mobile": "worktrees-mobile",
     "origin": [517, 90]
-  },
-  "worktrees-pane": {
-    "alt": "Checkouts and their pull requests.",
-    "themes": ["dark"],
-    "full": "full/worktrees-pane.webp",
-    "origin": [1750, 90]
   },
   "editor": {
     "alt": "Editing src/api.rs beside the chat.",

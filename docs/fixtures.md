@@ -439,7 +439,7 @@ beside them. A few things only settle after a step of their own:
   before each accounts shot.
 - Take Candidates after `live`, with its agents at work. Open it from the title
   bar, wait for the pull requests to load and press <kbd>Alt</kbd>+<kbd>W</kbd>
-  until it fills the window. Ages there count in minutes, so take the dark and
+  until it fills the window, then choose **Open**. Ages there count in minutes, so take the dark and
   light frames close together. `tests/fixtures/website-scene.sh board` only
   dates the worktrees, which `live` does too; it starts no agents, so no picture
   needs it.

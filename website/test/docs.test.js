@@ -51,7 +51,7 @@ test("headings keep GitHub's ids, so old links find their sections", () => {
   assert.match(docs.configuration.html, /<h2 id="migrating-from-settingsjson">/);
   assert.match(docs.accounts.html, /<h2 id="antigravitys-sign-in">/);
   assert.match(docs.editor.html, /<h2 id="standalone-editor-ceditor">/);
-  assert.match(docs["work-board"].html, /<h2 id="candidates">/);
+  assert.match(docs["work-board"].html, /<h2 id="work-board">/);
 });
 
 test("links between guides lead to the page that now shows the section", () => {
@@ -133,7 +133,7 @@ test("a section that moved to another page is found from its old address", () =>
   assert.equal(sections["resume-a-saved-chat"], "/docs/resume/");
   assert.equal(sections["resume-a-saved-conversation"], "/docs/resume/", "a renamed section keeps its old links");
   assert.equal(sections["navigation"], "/docs/shortcuts/");
-  assert.equal(sections.candidates, "/docs/work-board/#candidates");
+  assert.equal(sections.candidates, "/docs/work-board/");
   assert.ok(!moved["devices.md"], "a guide on one page has nowhere else to look");
   for (const href of Object.values(sections)) {
     const [path, id] = href.split("#");
