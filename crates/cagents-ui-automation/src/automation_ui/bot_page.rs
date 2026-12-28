@@ -104,7 +104,7 @@ fn trigger_fact(
         ),
         _ => Fact::new(
             name,
-            when.labeled_external().unwrap_or_else(|| {
+            labeled_external(when).unwrap_or_else(|| {
                 crate::hidden_text::shown_line(&when_description(when, calendar)).into_owned()
             }),
             "",
@@ -129,7 +129,20 @@ impl State {
             let mut fact = trigger_fact(name, when, zone.as_ref(), calendar);
             fact.trigger = Some(index);
             let next = automation.next.as_ref().filter(|_| index == 0);
+            // What turning it on would do, said until it is on.
+            let paused = !automation.enabled;
             let notes = [
+                (paused && index == 0)
+                    .then(|| enabling_note(definition))
+                    .flatten(),
+                // Said at the first of its kind.
+                (paused
+                    && definition.all_triggers().take(index).all(|earlier| {
+                        std::mem::discriminant(earlier) != std::mem::discriminant(when)
+                    }))
+                .then(|| enabling_effect(when))
+                .flatten()
+                .map(str::to_owned),
                 next.map(|next| format!("Next: {}", next_moment(calendar, next, zone.as_ref()))),
                 automation
                     .trigger_notes
@@ -206,6 +219,9 @@ impl State {
             "Every project".to_owned()
         } else if definition.bot.project_agnostic {
             "No project".to_owned()
+        } else if checkout == target.directory && !definition.when.stewards() {
+            // The path alone names it.
+            return Fact::new("Project", place, "");
         } else {
             folder_name(checkout)
         };
@@ -383,8 +399,7 @@ impl State {
         page
     }
 
-    /// What isn't among its settings: what it is for, why it is held up, and
-    /// what turning it on would do.
+    /// What isn't among its settings: what it is for, and why it is held up.
     fn standing<'a>(&'a self, selected: &'a Automation, busy: bool) -> Option<Element<'a, Action>> {
         let mut said: Vec<Element<'_, Action>> = Vec::with_capacity(4);
         let builtin = selected.definition.builtin.as_ref();
@@ -428,11 +443,6 @@ impl State {
                 .on_press_maybe((!busy && held.is_none()).then_some(Action::UseFolder(press))),
                 held,
             ));
-        }
-        if !selected.enabled {
-            said.extend(
-                enabling_note(&selected.definition).map(|note| crate::design::body(note).into()),
-            );
         }
         // It may be far down the history.
         if let Some(run) = blocking_run(selected).filter(|_| {
@@ -656,7 +666,7 @@ fn first_run(when: &When) -> &'static str {
             "While it's enabled, it takes the work you mark with Steward, in Candidates or a worktree's menu."
         }
         When::External { .. } => {
-            "While it's enabled, it runs when triggered with `cagents bot trigger`, or when you choose Run now."
+            "While it's enabled, it runs when triggered with cagents bot trigger, or when you choose Run now."
         }
         When::ShellCommand { .. } => {
             "While it's enabled, it runs whenever its trigger command exits 0, or when you choose Run now."

@@ -3192,7 +3192,6 @@ fn a_page_shows_paths_from_home_and_times_by_day() {
     let outline = Outline::of(&vancouver, 900.0, 700.0);
     outline.text("Weekdays at 08:30 America/New_York");
     outline.text("Next: Tomorrow at 05:30 (08:30 America/New_York)");
-    outline.text("acme-api");
     outline.text("~/projects/acme-api");
     let home = home.to_string_lossy();
     assert!(
@@ -9712,7 +9711,7 @@ fn a_page_says_that_a_label_is_one() {
         selected: Some(bot),
         ..State::default()
     };
-    Outline::of(&state, 900.0, 1600.0).text("`cagents bot trigger`, labeled “Every day at 9:00”");
+    Outline::of(&state, 900.0, 1600.0).text("cagents bot trigger, labeled “Every day at 9:00”");
 }
 
 /// What to know before turning it on is on the page until it is on.

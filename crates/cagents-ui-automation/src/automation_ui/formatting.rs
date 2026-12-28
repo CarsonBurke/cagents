@@ -21,7 +21,7 @@ pub(super) fn trigger_in_full(when: &When, calendar: &Calendar) -> String {
             tried(*interval_seconds, *timeout_seconds),
             command_in_full(command)
         ),
-        _ => when.labeled_external().unwrap_or_else(|| {
+        _ => labeled_external(when).unwrap_or_else(|| {
             crate::hidden_text::shown_line(&when_description(when, calendar)).into_owned()
         }),
     }
@@ -49,7 +49,15 @@ pub(super) fn lasting(seconds: u32) -> String {
     format!("{count} {unit}{plural}")
 }
 
-/// What to know of `definition` before it is turned on, if anything.
+/// An external trigger with its label, as [`When::labeled_external`] says it to
+/// a terminal, where the command's name is quoted as one.
+pub(super) fn labeled_external(when: &When) -> Option<String> {
+    when.labeled_external()
+        .map(|said| said.replacen('`', "", 2))
+}
+
+/// What to know of the app event that starts `definition` before it is turned
+/// on, if anything. The rest is said of each trigger by [`enabling_effect`].
 pub(super) fn enabling_note(definition: &Definition) -> Option<String> {
     use crate::candidates::steward::Mode::Merge;
     let when = &definition.when;
@@ -70,39 +78,30 @@ pub(super) fn enabling_note(definition: &Definition) -> Option<String> {
             Merge.label(),
             Merge.word(),
         )
+    } else if !matches!(when, When::PullRequestMerged { .. }) {
+        return None;
+    } else if described {
+        "Only a worktree still at the commit that merged counts, and only merges from now on. With no window open, a run can start up to about ten minutes after the merge.".into()
     } else {
-        let merges = matches!(when, When::PullRequestMerged { .. }).then(|| {
-            if described {
-                return "Only a worktree still at the commit that merged counts, and only merges from now on. With no window open, a run can start up to about ten minutes after the merge.".to_owned();
-            }
-            format!(
-                "{event}, it runs once for that merge, told which pull request and worktree. Only a worktree still at the commit that merged counts, and only merges from now on. With no window open, a run can start up to about ten minutes after the merge."
-            )
-        });
-        merges
-            .into_iter()
-            .chain([enabling_effect(definition)])
-            .filter(|said| !said.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
+        format!(
+            "{event}, it runs once for that merge, told which pull request and worktree. Only a worktree still at the commit that merged counts, and only merges from now on. With no window open, a run can start up to about ten minutes after the merge."
+        )
     };
-    (!note.is_empty()).then_some(note)
+    Some(note)
 }
 
-/// What to know of each kind of trigger `definition` has before turning it on,
-/// for one that no app event starts alone.
-pub(super) fn enabling_effect(definition: &Definition) -> String {
-    let mut said = Vec::with_capacity(3);
-    if definition.has_shell_command() {
-        said.push("The command runs as you, outside the agent's permissions. A run starts when it exits with 0. If its output hasn't changed since the last run, another starts only after 5 minutes or more.");
+/// What to know of a trigger before it is turned on, if anything.
+pub(super) fn enabling_effect(when: &When) -> Option<&'static str> {
+    match when {
+        When::ShellCommand { .. } => Some(
+            "The command runs as you, outside the agent's permissions. A run starts when it exits with 0. If its output hasn't changed since the last run, another starts only after 5 minutes or more.",
+        ),
+        When::External { .. } => Some("A trigger that arrives during a run is skipped."),
+        When::Schedule(_) => Some(
+            "A run is skipped if the one before is still going, or if it's missed by more than 15 minutes.",
+        ),
+        _ => None,
     }
-    if definition.has_external() {
-        said.push("A trigger that arrives during a run is skipped.");
-    }
-    if definition.has_schedule() {
-        said.push("A scheduled run is skipped if the one before is still going, or if it's missed by more than 15 minutes.");
-    }
-    said.join(" ")
 }
 
 /// What an agent of `provider` started with permission `mode` is said to have.
