@@ -628,6 +628,7 @@ fn add_saved_consoles(
         Err(crate::host::model::AuthorityError::Denied(_)) => return Ok(durable_consoles),
         Err(error) => return Err(error.to_string()),
     };
+    let asker = super::resume::Asker::of(host, authority, origin);
     let registry = super::registry(host)?;
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
     let mut bindings = Vec::new();
@@ -672,7 +673,7 @@ fn add_saved_consoles(
             }
             Surface::Chat => false,
         };
-        if !super::resume::may_resume(&origin, Some(&agent))
+        if !asker.may_resume(Some(&agent))
             || session.launch.provider != agent.spec.provider
             || session.id != id
             || session.launch.session_id.is_none()
@@ -746,7 +747,7 @@ fn add_saved_consoles(
                 project: Some(agent.spec.target.repository),
                 project_name: None,
                 delegation: Some(delegation),
-                relation: if agent.origin == origin {
+                relation: if agent.origin == asker.origin {
                     Relation::Child
                 } else {
                     Relation::Peer

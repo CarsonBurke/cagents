@@ -10454,7 +10454,7 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
         assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
         assert!(
             error.message.ends_with(
-                "'s session because its approvals are limited. Use `cagents agent message` instead."
+                "'s session because its approvals are limited. Use `cagents agent send` instead."
             ),
             "{}",
             error.message
