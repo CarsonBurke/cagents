@@ -15,11 +15,13 @@ use std::{
     fs,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-/// How long a process that can't be looked at may take to end.
-const ENDING: Duration = Duration::from_secs(1);
+/// How long one look waits for processes that can't be looked at to end. Two
+/// looks happen under the installation's lock, which others give up on after
+/// `LOCK_PATIENCE`.
+const ENDING: Duration = Duration::from_millis(500);
 
 /// Finds which folders in the given ones are in use.
 type InUse<'a> = &'a dyn Fn(&[&Path]) -> io::Result<BTreeSet<PathBuf>>;
@@ -135,6 +137,7 @@ fn remove(path: &Path) -> Result<()> {
 fn in_use(parents: &[&Path]) -> io::Result<BTreeSet<PathBuf>> {
     let mut used = BTreeSet::new();
     let mut listed = false;
+    let deadline = Instant::now() + ENDING;
     for pid in processes()? {
         let process = match PinnedProcess::open(pid) {
             Ok(process) => process,
@@ -174,7 +177,7 @@ fn in_use(parents: &[&Path]) -> io::Result<BTreeSet<PathBuf>> {
         };
         // One that is ending can't be looked at for some milliseconds before
         // it is gone.
-        if !named && ours() && !process.wait_for_exit(ENDING).unwrap_or(false) {
+        if !named && ours() && !process.wait_for_exit_until(deadline).unwrap_or(false) {
             return Err(error);
         }
     }
