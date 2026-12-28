@@ -45,7 +45,10 @@ impl Cagents {
         if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.get(&target.card)
             && attempt.target == target
         {
-            if matches!(&result, Ok(handle) if handle.session() != attempt.session) {
+            // A move to another account starts as the replacement already.
+            if attempt.recovery.is_some()
+                || matches!(&result, Ok(handle) if handle.session() != attempt.session)
+            {
                 self.save_deferred();
             } else {
                 self.materialize_replica_snapshot();
