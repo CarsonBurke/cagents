@@ -71,6 +71,9 @@ const CLOCK_SET: Duration = Duration::from_secs(24 * 3_600);
 /// objects that packing them writes.
 const RESERVE: u64 = 1 << 30;
 
+/// How [`verify_candidate`] refuses a lock that no later look can remove.
+const NEVER_REMOVED: io::ErrorKind = io::ErrorKind::Unsupported;
+
 /// What tells Git to keep a repository's objects elsewhere, or to borrow some.
 const OBJECT_ENVIRONMENT: [&str; 2] = ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"];
 
@@ -163,9 +166,10 @@ impl Clocks {
 
 #[derive(Default)]
 pub(super) struct Held {
-    /// The repositories to look at again, and when: a process may hold their
-    /// locks, or the one on their maintenance stayed.
-    kept: Arc<Mutex<HashMap<PathBuf, Instant>>>,
+    /// The repositories to look at again, and when by the time
+    /// [since boot](since_boot): a process may hold their locks, or the one on
+    /// their maintenance stayed.
+    kept: Arc<Mutex<HashMap<PathBuf, Duration>>>,
     /// The earliest that the computer was reckoned to have started. A clock set
     /// ahead since makes that later, and what is running now look dead.
     started: Mutex<Option<SystemTime>>,
@@ -224,6 +228,12 @@ impl Packed {
     }
 }
 
+/// The time since boot, which counts sleep as a day's wait has to. None passed
+/// where it can't be read, and nothing is looked at then.
+fn since_boot() -> Duration {
+    crate::process::clock::since_boot().unwrap_or_default()
+}
+
 /// When the computer started, by what its clock says now.
 fn started_by_the_clock() -> Option<SystemTime> {
     let uptime = crate::process::clock::since_boot().ok()?;
@@ -255,12 +265,13 @@ impl Held {
     /// can appear while the computer runs, unless the first one kept some.
     pub(super) fn clear(&self, checkout: &Path, first: bool) {
         self.clear_abandoned(checkout, first);
+        // Also by a scan that looks for nothing, as the clock may be set back
+        // and then right before the next that does.
+        let started = started_by_the_clock().map(|started| self.earliest(started));
         if !first && !self.is_due(checkout) {
             return;
         }
-        let Some(started) = started_by_the_clock() else {
-            return;
-        };
+        let Some(started) = started else { return };
         let processes = Path::new("/proc");
         if !is_procfs(processes) {
             tracing::warn!("Git lock files were kept: /proc is not procfs");
@@ -272,14 +283,14 @@ impl Held {
     /// Whether to look again at a repository some of whose locks were kept.
     fn is_due(&self, checkout: &Path) -> bool {
         let kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
-        kept.get(checkout).is_some_and(|due| *due <= Instant::now())
+        kept.get(checkout).is_some_and(|due| *due <= since_boot())
     }
 
     fn look_again(&self, checkout: &Path) {
         self.kept
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(checkout.to_owned(), Instant::now() + AGAIN);
+            .insert(checkout.to_owned(), since_boot() + AGAIN);
     }
 
     /// The earliest start of the computer known so far, `started` included.
@@ -351,7 +362,7 @@ impl Held {
                 if outcome != MaintenanceOutcome::Removed {
                     kept.lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .insert(checkout, Instant::now() + packed.rests(&pending));
+                        .insert(checkout, since_boot() + packed.rests(&pending));
                 }
             });
         match spawn {
@@ -438,7 +449,8 @@ struct PendingMaintenance {
 struct ClearStep {
     outcome: Outcome,
     maintenance: Option<PendingMaintenance>,
-    /// Whether a dead maintenance lock was found that can't be removed now.
+    /// Whether a dead maintenance lock was found that can't be removed now, but
+    /// may be later.
     maintenance_kept: bool,
 }
 
@@ -529,6 +541,7 @@ fn clear_step(computer: &Computer<'_>, checkout: &Path) -> ClearStep {
     }
     let mut removed = Vec::new();
     let mut pending_maintenance = None;
+    let mut maintenance_kept = false;
     for candidate in dead {
         if candidate.maintenance {
             match verify_candidate(computer, &candidate) {
@@ -539,6 +552,7 @@ fn clear_step(computer: &Computer<'_>, checkout: &Path) -> ClearStep {
                     });
                 }
                 Err(error) => {
+                    maintenance_kept = error.kind() != NEVER_REMOVED;
                     tracing::warn!(
                         path = %candidate.path.display(),
                         %error,
@@ -567,7 +581,7 @@ fn clear_step(computer: &Computer<'_>, checkout: &Path) -> ClearStep {
     }
     ClearStep {
         outcome: Outcome::Removed(removed),
-        maintenance_kept: found_maintenance && pending_maintenance.is_none(),
+        maintenance_kept,
         maintenance: pending_maintenance,
     }
 }
@@ -1144,7 +1158,8 @@ fn verify_candidate(computer: &Computer<'_>, candidate: &Candidate) -> io::Resul
     let parent = Root::open(parent)?;
     let file = fs_safety::open_beneath(&parent, Path::new(&name)).map_err(io::Error::other)?;
     if !(computer.local_disk)(&file)? {
-        return Err(io::Error::other(
+        return Err(io::Error::new(
+            NEVER_REMOVED,
             "it may be on another computer's disk, so that one may hold it",
         ));
     }

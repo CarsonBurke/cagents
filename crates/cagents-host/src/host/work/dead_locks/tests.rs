@@ -468,9 +468,9 @@ fn a_repository_that_could_not_be_packed_is_looked_at_again() {
         let mut kept = held.kept.lock().unwrap();
         let due = kept.get_mut(&fixture.root).expect("it is remembered");
         // A look before that would find the lock and leave it.
-        let left = due.duration_since(Instant::now());
+        let left = due.saturating_sub(since_boot());
         assert!(left > PACKED_FOR - AGAIN && left <= PACKED_FOR, "{left:?}");
-        *due = Instant::now();
+        *due = since_boot();
         drop(kept);
         assert!(held.is_due(&fixture.root));
     };
@@ -505,7 +505,7 @@ fn a_maintenance_lock_that_is_kept_is_looked_at_again() {
         held.stop();
         let kept = held.kept.lock().unwrap();
         kept.get(&fixture.root)
-            .map(|due| due.duration_since(Instant::now()) <= AGAIN)
+            .map(|due| due.saturating_sub(since_boot()) <= AGAIN)
     };
 
     assert_eq!(scan(&fixture.directory.path().join("no-proc")), Some(true));
@@ -550,6 +550,18 @@ fn a_clock_set_ahead_between_two_looks_makes_no_lock_older() {
     fresh.clear_older(&fixture.root, later, &fixture.processes);
     fresh.stop();
     assert!(!locks.iter().any(|lock| lock.exists()));
+}
+
+/// The clock may be set back and right again before the next look for locks.
+#[test]
+fn a_scan_that_looks_for_nothing_still_reckons_the_start() {
+    let fixture = Fixture::new();
+    let held = Held::default();
+    let later = SystemTime::now() + Duration::from_secs(3600);
+    *held.started.lock().unwrap() = Some(later);
+    held.clear(&fixture.root, false);
+    let reckoned = held.started.lock().unwrap().unwrap();
+    assert!(reckoned < SystemTime::now(), "{reckoned:?}");
 }
 
 /// Network time corrects the clock of a computer that started without knowing
@@ -837,6 +849,7 @@ fn non_local_filesystem_keeps_all_locks_and_skips_pack() {
     let step = clear_step(&computer, &fixture.root);
     assert_eq!(step.outcome, NOTHING);
     assert!(step.maintenance.is_none());
+    assert!(!step.maintenance_kept, "no later look can remove it");
     assert!(config.exists());
     assert!(maintenance.exists());
 
@@ -845,6 +858,7 @@ fn non_local_filesystem_keeps_all_locks_and_skips_pack() {
     let step = clear_step(&computer, &fixture.root);
     assert_eq!(step.outcome, NOTHING);
     assert!(step.maintenance.is_none());
+    assert!(step.maintenance_kept, "the next look may tell");
     assert!(config.exists());
     assert!(maintenance.exists());
 }
@@ -952,13 +966,13 @@ fn a_repository_whose_locks_were_kept_is_looked_at_again() {
     held.kept
         .lock()
         .unwrap()
-        .insert(fixture.root.clone(), Instant::now());
+        .insert(fixture.root.clone(), since_boot());
     held.clear(&fixture.root, false);
     assert!(!known(&held), "nothing is left to come back for");
     held.kept
         .lock()
         .unwrap()
-        .insert(fixture.root.clone(), Instant::now() + AGAIN);
+        .insert(fixture.root.clone(), since_boot() + AGAIN);
     held.clear(&fixture.root, false);
     assert!(known(&held), "not again so soon");
 }
