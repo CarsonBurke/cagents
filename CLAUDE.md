@@ -13,10 +13,10 @@ cagents is an Agent Development Environment: people run and follow many coding a
 ## Shared machines and accounts
 
 - Rust builds on `fw16` through the mise tasks or `scripts/cargo-gate`, never plain `cargo`. Check only the lane you changed: `check:cli`, `check:host` or `check:ui`. Never combine the `ui` and `host` features in one build.
-- The user and other agents share this computer, `fw16` and one GitHub quota. Don't generate load to reproduce a flaky test; read the race instead. Read PR state with `scripts/gh-pr-status` rather than polling.
+- The user and other agents share this computer, `fw16` and one GitHub quota. Never generate load: no busy loops, stress tools or extra parallel copies of a build or test. For a flaky test, read the race instead. Read PR state with `scripts/gh-pr-status` rather than polling.
 - Run the app on `fw16` with `mise run dev -- --instance NAME`, adding `--fresh-daemon` after daemon or protocol changes.
 - Test with fixtures, and fix them when they fall short. They must never write to the real `~/.claude` or `~/.codex`. If only a live agent will do, use the cheapest model.
 
 ## Changes people see
 
-Read `docs/design.md` first. Exercise the whole flow in the native app, and put before and after screenshots in the PR (`scripts/native-evidence`, then `scripts/pr-screenshots publish`). From a cagents session, give `native-evidence` `--remote fw16`; never strip `CAGENTS_AGENT_AUTHORITY` to get past a refusal.
+Read `docs/design.md` first. Exercise the whole flow in the native app, and put before and after screenshots in the PR (`scripts/native-evidence`, then `scripts/pr-screenshots publish`). From a cagents session, give `native-evidence` `--remote fw16`; never unset, strip or forward `CAGENTS_AGENT_AUTHORITY` to get past a refusal.
