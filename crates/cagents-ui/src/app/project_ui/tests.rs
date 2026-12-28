@@ -1284,7 +1284,6 @@ fn deleting_a_worktree_leaves_a_window_on_no_worktree_where_it_is() {
         "the window stays on no worktree"
     );
     assert!(list.is_some() && app.workspace.focused() == list);
-    assert!(app.work_ui.shows_candidates());
 }
 
 /// A chat with a draft in each of `directories`, all in one channel of
@@ -3705,73 +3704,6 @@ fn a_skipped_project_removal_goes_at_once_and_a_worktree_still_asks() {
     }
 }
 
-/// Taking a pull request over from an agent the person closed only drafts a
-/// chat: in the worktree's channel, or in a new one of the project where the
-/// pull request has no worktree here.
-#[test]
-fn an_agent_for_a_pull_request_is_drafted_where_its_work_is() {
-    let repository = tempfile::tempdir().unwrap();
-    let linked_directory = tempfile::tempdir().unwrap();
-    let runtime = tempfile::tempdir().unwrap();
-    let primary = SidebarWorktree::from_durable(
-        WorktreeId::new(),
-        repository.path().into(),
-        Some("main".into()),
-    );
-    let linked = SidebarWorktree::from_durable(
-        WorktreeId::new(),
-        linked_directory.path().into(),
-        Some("feature/login".into()),
-    );
-    let (mut app, _state, project) = deletable_app(repository.path(), &linked, &primary);
-    app.worktree_protections
-        .use_fixture_runtime(runtime.path().into());
-
-    let channels = app.durable.channels.len();
-    let cards = app.durable.cards.len();
-    drop(app.draft_agent_for(Path::new("/repos/elsewhere/.git"), 42, None));
-    assert_eq!(app.durable.channels.len(), channels);
-    assert_eq!(app.durable.cards.len(), cards);
-    assert!(app.status.is_some(), "a project not open here is said");
-
-    for (worktree, directory) in [
-        (Some(linked_directory.path()), linked_directory.path()),
-        (None, repository.path()),
-    ] {
-        let old_cards = app.durable.cards.clone();
-        drop(app.draft_agent_for(repository.path(), 42, worktree.map(Path::to_path_buf)));
-
-        let added = app
-            .durable
-            .cards
-            .iter()
-            .filter(|card| !old_cards.iter().any(|old| old.id == card.id))
-            .collect::<Vec<_>>();
-        let [card] = added[..] else {
-            panic!("one chat is drafted");
-        };
-        let CardKind::Chat(session) = &card.kind else {
-            panic!("a native chat")
-        };
-        assert_eq!(session.launch.recipe.working_directory, directory);
-        let channel = app
-            .durable
-            .channels
-            .iter()
-            .find(|channel| Some(channel.id) == app.durable.active_channel)
-            .expect("its channel is shown");
-        assert_eq!(channel.project_id, project);
-        assert_eq!(channel.checkout.as_deref(), worktree);
-        let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card.id) else {
-            panic!("the chat is open");
-        };
-        assert!(runtime.is_draft(), "nothing starts until it is sent");
-        let text = runtime.unsent_text();
-        assert!(text.starts_with("Pull request #42 needs work"), "{text}");
-        assert_eq!(text.contains("a worktree of its own"), worktree.is_none());
-    }
-}
-
 #[test]
 fn worktree_row_thread_opens_in_the_worktrees_channel_and_refuses_before_draft() {
     for blocked in [true, false] {
@@ -4405,18 +4337,10 @@ fn retry_after_a_worktree_identity_refusal_requires_confirmation() {
     let key = NoticeKey::WorktreeDelete(linked.id);
     app.notices.record_at(notice, Instant::now());
 
-    // The status bar says it until the worktree's row has; Notices keeps it.
-    let in_the_bar = |app: &Cagents| {
-        app.notices
-            .answers()
-            .any(|entry| entry.notice.key.as_ref() == Some(&key))
-    };
-    assert!(in_the_bar(&app));
-    drop(app.update_worktrees_ui(crate::worktrees_ui::Action::DeletionReasonShown(linked.id)));
-    assert!(!in_the_bar(&app));
+    // The status bar says it until it is dismissed or tried again.
     assert!(
         app.notices
-            .recent()
+            .answers()
             .any(|entry| entry.notice.key.as_ref() == Some(&key))
     );
 
@@ -4481,12 +4405,11 @@ fn a_deleted_worktree_hands_the_keyboard_to_the_row_beside_it() {
     }
 }
 
-/// Retry goes with the failure it is beside. Pressed in the sidebar, it leaves
-/// the keyboard on the row beside; pressed in the Worktrees pane, in that pane.
+/// Retry leaves the keyboard on the row beside the one it was pressed on.
 #[test]
-fn retrying_a_deletion_keeps_the_keyboard_where_it_was_pressed() {
+fn retrying_a_deletion_keeps_the_keyboard_beside_its_row() {
     use super::super::tests::Keyboard;
-    use crate::{sidebar::SelectionRow, worktrees_ui::Menu};
+    use crate::sidebar::SelectionRow;
     let repository = PathBuf::from("/repo");
     let linked = SidebarWorktree::from_durable(
         WorktreeId::new(),
@@ -4494,37 +4417,28 @@ fn retrying_a_deletion_keeps_the_keyboard_where_it_was_pressed() {
         None,
     );
     let primary = SidebarWorktree::from_durable(WorktreeId::new(), repository.clone(), None);
-    for in_pane in [false, true] {
-        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
-        app.sidebar_state
-            .set_sidebar_worktrees(settings::SidebarWorktrees::Expanded);
-        drop(app.open_worktrees());
-        app.project_ui
-            .fail_deleting(project, linked.id, linked.path.clone());
-        app.sync_worktree_operation_rows();
-        drop(app.project_workspace(false));
-        let beside = app
-            .sidebar_row_beside(&[SelectionRow::Worktree(project, linked.id)])
-            .expect("the project stays");
-        let mut window = Keyboard::new(&mut app);
-        window.press(keyboard::key::Named::Shift);
-        let (deletion, next) = if in_pane {
-            window.app.retry_deletion_in_pane(project, linked.id)
-        } else {
-            window.app.retry_deletion_from_its_row(project, linked.id)
-        };
-        drop(deletion);
-        assert!(window.app.project_ui.is_deleting(linked.id));
-        // The pressed button has gone, and the keyboard with it.
-        assert_eq!(window.focused(), None);
-        window.run(next);
-        let expected = if in_pane {
-            Menu::Project(project).actions_id()
-        } else {
-            sidebar::selection_row_focus_id(beside)
-        };
-        assert_eq!(window.focused(), Some(expected), "in the pane: {in_pane}");
-    }
+    let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+    app.sidebar_state
+        .set_sidebar_worktrees(settings::SidebarWorktrees::Expanded);
+    app.project_ui
+        .fail_deleting(project, linked.id, linked.path.clone());
+    app.sync_worktree_operation_rows();
+    drop(app.project_workspace(false));
+    let beside = app
+        .sidebar_row_beside(&[SelectionRow::Worktree(project, linked.id)])
+        .expect("the project stays");
+    let mut window = Keyboard::new(&mut app);
+    window.press(keyboard::key::Named::Shift);
+    let (deletion, next) = window.app.retry_deletion_from_its_row(project, linked.id);
+    drop(deletion);
+    assert!(window.app.project_ui.is_deleting(linked.id));
+    // The pressed button has gone, and the keyboard with it.
+    assert_eq!(window.focused(), None);
+    window.run(next);
+    assert_eq!(
+        window.focused(),
+        Some(sidebar::selection_row_focus_id(beside))
+    );
 }
 
 /// A removed project's heading is there until its sessions have closed. Then
@@ -6667,6 +6581,28 @@ fn deleting_many_worktrees_leaves_out_those_with_work_only_they_have() {
     confirm(&mut app);
     assert_eq!(running(&app), [true, false]);
     assert!(app.candidates_selection_ui.dialog.is_some());
+}
+
+/// A row's menu asks about its one worktree as the sidebar does, with what
+/// deleting it would lose for the person to weigh.
+#[test]
+fn a_rows_menu_asks_about_deleting_its_worktree() {
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    let project = app.sidebar_model.projects[0].repository.clone();
+    let mut ask = |path: &Path| {
+        drop(app.work_effect(crate::work_ui::Effect::DeleteWorktree {
+            project: project.clone(),
+            path: path.to_owned(),
+        }));
+        (app.project_ui.dialog.take()).map(|dialog| (dialog.target.worktree, dialog.cause))
+    };
+    assert_eq!(
+        ask(&worktrees[1].path),
+        Some((Some(worktrees[1].id), Cause::Chosen))
+    );
+    assert_eq!(ask(Path::new("/elsewhere/third")), None);
+    let said = &app.status.as_ref().expect("a notice").message;
+    assert_eq!(said, "This window doesn't list /elsewhere/third.");
 }
 
 /// One review that doesn't come keeps only its own worktree, once the person

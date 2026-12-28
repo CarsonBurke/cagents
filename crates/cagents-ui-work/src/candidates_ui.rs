@@ -1,10 +1,9 @@
-//! The Candidates view of the Work pane: every branch in progress and every
-//! open pull request, as one list across projects to go through, pick from
-//! and act on. What an agent filed for review is the same work under a title
-//! and description of its own, and has a page, where the user reads what
-//! changed, tells the agent what to do next, and opens the pull request or
-//! dismisses it. Another branch opens on the same page, with only what Git
-//! has to say of it ([`branch`]).
+//! Candidates: every branch in progress and every open pull request, as one
+//! list across projects to go through, pick from and act on. What an agent
+//! filed for review is the same work under a title and description of its own,
+//! and has a page, where the user reads what changed, tells the agent what to
+//! do next, and opens the pull request or dismisses it. Another branch opens
+//! on the same page, with only what Git has to say of it ([`branch`]).
 //!
 //! The daemon owns all of it. The branches and pull requests are the Work
 //! board's ([`crate::work_ui`]), which the daemon pushes; what was filed is
@@ -446,8 +445,8 @@ pub enum Action {
     /// visit. A page closed or replaced since never sees it, so a slow read
     /// cannot land on another page.
     Answer(u64, page::Action),
-    /// What the parts this view takes from the Work board do: switching to
-    /// another of the pane's views, and what the board says of itself.
+    /// What the parts this view takes from the Work board do: what the board
+    /// says of itself.
     Work(Box<work_ui::Action>),
 }
 
@@ -458,7 +457,8 @@ impl Action {
         matches!(
             self,
             Self::ProjectMenu(false) | Self::ReviewsMenu(false) | Self::Dismiss(_)
-        ) || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.closes_menu())
+        ) || matches!(self, Self::Work(action) if action.closes_details())
+            || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.closes_menu())
     }
 
     /// Whether this is a reply from work the application carried out, which
@@ -473,20 +473,10 @@ impl Action {
                 | Self::LookKept(..)
         ) || matches!(self, Self::Page(action) if action.is_reply())
     }
-
-    /// Whether this answers a change the person asked for, such as a
-    /// dismissal, rather than a read. What it still owes them, such as
-    /// deleting a dismissed candidate's worktree or saying a dismissal
-    /// failed, follows even once the view that asked is gone.
-    pub fn answers_change(&self) -> bool {
-        matches!(
-            self,
-            Self::Dismissed { .. } | Self::MarkedRead(..) | Self::LookKept(..)
-        ) || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.answers_change())
-    }
 }
 
-/// What a row's menu offers besides stewarding: the places its work is in.
+/// What a row's menu offers besides stewarding: the places its work is in, and
+/// deleting its worktree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowCommand {
     OpenChat,
@@ -494,15 +484,17 @@ pub enum RowCommand {
     OpenOnGitHub,
     OpenLinearIssue,
     CopyBranch,
+    DeleteWorktree,
 }
 
 impl RowCommand {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::OpenChat,
         Self::OpenWorktree,
         Self::OpenOnGitHub,
         Self::OpenLinearIssue,
         Self::CopyBranch,
+        Self::DeleteWorktree,
     ];
 
     /// What it does for `item`, or nothing where that has no such place.
@@ -521,6 +513,12 @@ impl RowCommand {
             )),
             Self::OpenLinearIssue => Some(Effect::OpenUrl(item.linear.as_ref()?.url.clone()?)),
             Self::CopyBranch => Some(Effect::Copy(work_ui::copy_branch(item)?.clone())),
+            Self::DeleteWorktree => (item.worktree.as_ref())
+                .filter(|_| rows::has_linked_worktree(item))
+                .map(|worktree| Effect::DeleteWorktree {
+                    project: item.project.clone(),
+                    path: worktree.path.clone(),
+                }),
         }
     }
 }
@@ -959,9 +957,16 @@ impl State {
     }
 
     /// Where `command` leads from a row, or `None` where its work has no such
-    /// place, or is losing it.
+    /// place, or is losing it. A worktree isn't deleted from under its agent.
     fn row_effect(&self, row: &Row, command: RowCommand) -> Option<work_ui::Effect> {
-        if command == RowCommand::OpenWorktree && self.deletes_worktree(row) {
+        if matches!(
+            command,
+            RowCommand::OpenWorktree | RowCommand::DeleteWorktree
+        ) && self.deletes_worktree(row)
+        {
+            return None;
+        }
+        if command == RowCommand::DeleteWorktree && row.worked_on {
             return None;
         }
         command.effect(self.item(row)?)
@@ -1594,23 +1599,23 @@ impl State {
         }
     }
 
-    /// What the view needs read when it is shown: what was filed, and when
-    /// `include_page` is true, the open page's candidate. Someone who comes
-    /// back to it finds the latest work first, unless they left a selection
-    /// among the rows or are reading what they opened from one.
-    pub fn shown_again(&mut self, include_page: bool) -> Vec<Effect> {
+    /// What the view needs read when it is shown: what was filed, and the
+    /// open page's candidate. Someone who comes back to it finds the latest
+    /// work first, unless they left a selection among the rows or are reading
+    /// what they opened from one.
+    pub fn shown_again(&mut self) -> Vec<Effect> {
         self.now_ms = now_ms();
         self.touched = Some(Instant::now());
         if self.selection.is_empty() && !self.reads_on(Instant::now()) {
             self.filter.pull_requests = self.kind_to_list();
             self.arrange(None);
         }
-        self.read_again(include_page)
+        self.read_again()
     }
 
-    fn read_again(&mut self, include_page: bool) -> Vec<Effect> {
+    fn read_again(&mut self) -> Vec<Effect> {
         let mut effects: Vec<Effect> = self.read().into_iter().collect();
-        if include_page && let Some(page) = &mut self.page {
+        if let Some(page) = &mut self.page {
             effects.extend(page.refresh().into_iter().map(Effect::Page));
         }
         effects
@@ -1798,7 +1803,7 @@ impl State {
             Action::Refresh => {
                 // A read in flight may predate what this is to show.
                 self.list.owe(Instant::now());
-                self.read_again(true)
+                self.read_again()
             }
             Action::Tick => {
                 let mut effects: Vec<Effect> = self.freshen().into_iter().collect();
@@ -3252,20 +3257,4 @@ impl State {
             page.age(by);
         }
     }
-}
-
-/// Shared for the Worktrees view: the candidate filed from each worktree,
-/// the open one first.
-pub fn by_worktree(candidates: &[Candidate]) -> HashMap<PathBuf, Arc<Candidate>> {
-    let mut by_worktree: HashMap<PathBuf, Arc<Candidate>> = HashMap::new();
-    for candidate in candidates {
-        let replace = by_worktree.get(&candidate.worktree).is_none_or(|known| {
-            (rows::is_open(&candidate.state), candidate.created_ms)
-                > (rows::is_open(&known.state), known.created_ms)
-        });
-        if replace {
-            by_worktree.insert(candidate.worktree.clone(), Arc::new(candidate.clone()));
-        }
-    }
-    by_worktree
 }

@@ -22,7 +22,6 @@ pub(in crate::app) struct PlacesPage {
     slots: bool,
     start: Option<start_ui::Page>,
     settings: SettingsCategory,
-    work_layout: crate::work_ui::Layout,
     candidate: Option<crate::candidates::CandidateId>,
     automations: crate::automation_ui::Shown,
     commands: crate::command_ui::Shown,
@@ -84,7 +83,6 @@ impl Cagents {
             slots: self.slots_ui.installed,
             start,
             settings: self.settings_ui.category,
-            work_layout: self.work_ui.layout(),
             candidate: self
                 .candidates_ui
                 .page()

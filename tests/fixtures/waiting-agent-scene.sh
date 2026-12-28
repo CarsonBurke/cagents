@@ -34,7 +34,7 @@
 #   narrow  narrow-waiting-card and narrow-waiting-tab
 #   board   waiting-card, waiting-tab and waiting-board, then finished-card
 #           and finished-board: the conversation, with its sidebar row and
-#           tab, and the Work board, while the agent waits on its background
+#           tab, and Candidates, while the agent waits on its background
 #           work and once it has reported back
 #   command running-card and running-board, then ended-card and ended-board:
 #           the lead itself starts a build in the background and ends its
@@ -118,15 +118,14 @@ find_composer() {
             "\((.[0] * 0.45 * $scale) | floor),\(((.[1] - 86) * $scale) | floor)")
     ' <<<"$observed")
 }
-# The Work board, from the command palette, shot as NAME; closing it again
+# Candidates, from the command palette, shot as NAME; closing it again
 # returns to the conversation.
 board() {
-    palette 'Open Work board' || return 1
-    # The board's first scan reads every checkout; its first column is
-    # Active. Close only a board that came up: anything else focused would
-    # be the conversation.
-    if ! "$ne" drive wait 'Active' --timeout 30 >/dev/null 2>&1; then
-        log "the Work board did not load"
+    palette 'Candidates' || return 1
+    # The first scan reads every checkout. Close only a list that came up:
+    # anything else focused would be the conversation.
+    if ! "$ne" drive wait 'Filter' --timeout 30 >/dev/null 2>&1; then
+        log "Candidates did not load"
         shot "$1"
         return 1
     fi

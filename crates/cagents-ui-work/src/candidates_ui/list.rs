@@ -42,7 +42,7 @@ use crate::{
         trailing_keeping, trailing_yielding,
     },
     work::{CheckState, Item, PullRequest, Review, Size, WorkSession as _, holders::SendBack},
-    work_ui::{self, CardRef, Layout, Toned, sized_glyph},
+    work_ui::{self, CardRef, Toned, sized_glyph},
 };
 
 /// The narrowest the filter field may be before the controls after it wrap
@@ -148,10 +148,6 @@ impl<'a> View<'a> {
             toolbar = toolbar.push(picker);
         }
         let toolbar = toolbar
-            .push(
-                work_ui::layout_switch(Layout::Candidates, true)
-                    .map(|action| Action::Work(Box::new(action))),
-            )
             .spacing(space::S)
             .line_spacing(space::XS)
             .line_height(design::PRIMARY_CONTROL_SIZE);
@@ -919,6 +915,10 @@ impl<'a> View<'a> {
         {
             button = context_menu_lazy(button, move || {
                 let mut choices = row_choices(state, row);
+                // What takes the worktree away stands apart, at the end.
+                let deletes = (state.row_effect(row, RowCommand::DeleteWorktree).is_some())
+                    .then(|| choices.pop())
+                    .flatten();
                 if queue.is_some() && !choices.is_empty() {
                     choices.push(menu::Item::Divider);
                 }
@@ -926,6 +926,12 @@ impl<'a> View<'a> {
                 if let Some(queue) = queue {
                     let choices = state.steward_choices(queue, item, selected);
                     entries.extend(steward_ui::menu_choices(&choices, Action::Steward));
+                }
+                if let Some(deletes) = deletes {
+                    entries.extend(menu::items(
+                        &HashMap::new(),
+                        vec![menu::Item::Divider, deletes],
+                    ));
                 }
                 entries
             });
@@ -1789,6 +1795,7 @@ fn row_choices<'a>(state: &State, row: &'a Row) -> Vec<menu::Item<OnRow<'a>, &'s
                 RowCommand::OpenOnGitHub => ("Open on GitHub", Icon::Browser),
                 RowCommand::OpenLinearIssue => ("Open Linear issue", Icon::Browser),
                 RowCommand::CopyBranch => ("Copy branch name", Icon::Copy),
+                RowCommand::DeleteWorktree => ("Delete worktree…", Icon::Delete),
             };
             menu::Item::Button(label, Some(icon.handle()), OnRow(&row.card, command))
         })

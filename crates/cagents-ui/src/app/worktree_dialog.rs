@@ -2861,29 +2861,6 @@ mod tests {
         assert_eq!(creation_notices(&app), 0);
     }
 
-    /// The Worktrees pane's row says the reason too: once it was read there
-    /// the status bar stops, and Notices keeps it until the row is dismissed.
-    #[test]
-    fn a_failed_creation_read_on_its_row_leaves_the_status_bar() {
-        let Fixture {
-            mut app, project, ..
-        } = fixture();
-        let _ = app.update(Message::CancelDialog);
-        let id = OperationId::new();
-        let _ = app.start_worktree_operation(
-            project,
-            request(id),
-            Some(WorktreeDraft::branch("feature/one")),
-        );
-        not_created(&mut app, id, "network");
-        drop(app.update_worktrees_ui(crate::worktrees_ui::Action::CreationReasonShown(id)));
-        assert_eq!(answers(&app), Vec::<String>::new());
-        assert_eq!(creation_notices(&app), 1);
-
-        let _ = app.dismiss_worktree_operation(id);
-        assert_eq!(creation_notices(&app), 0);
-    }
-
     #[test]
     fn a_cancelled_creation_raises_no_notice() {
         let Fixture {

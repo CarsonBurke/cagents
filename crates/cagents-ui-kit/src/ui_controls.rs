@@ -27,7 +27,6 @@ pub use first_fit::first_fit;
 mod shedding;
 pub use shedding::{Shedding, at_level, shedding, shown_at};
 pub mod gallery;
-pub mod search_toggle;
 pub use find_options::{FindOption, find_options};
 mod gauge;
 pub mod hover_reveal;
@@ -96,7 +95,7 @@ pub use icon_button::{
 };
 pub use labeled_controls::labeled_controls;
 pub use labelled::{labelled, spoken};
-pub use leading::{empty_icon_slot, icon_slot, leading, leading_first_line, on_label_column};
+pub use leading::{empty_icon_slot, icon_slot, leading, on_label_column};
 pub use list_row::{ListRow, list_row, row_label};
 pub use multi_select::{
     Chosen, MultiOption, MultiSelect, MultiSelectAction, MultiSelectState, multi_select,

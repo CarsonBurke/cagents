@@ -503,7 +503,7 @@ fn a_project_without_a_pull_request_opens_on_its_branches() {
     assert_eq!(shown(&state).len(), 6);
 
     state.show_board(Some(&Arc::new(with_a_pull_request())));
-    state.shown_again(true);
+    state.shown_again();
     assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
     assert_eq!(shown(&state), ["Keep labels upright"]);
 
@@ -535,7 +535,7 @@ fn a_project_without_a_pull_request_opens_on_its_branches() {
     assert_eq!(shown(&state), ["Third"]);
     // The window hands over what the settings keep after every change.
     state.set_pull_request_filter(PullRequestFilter::With);
-    state.shown_again(true);
+    state.shown_again();
     assert_eq!(shown(&state), ["Third"]);
     state.update(Action::Query(String::new()));
 
@@ -544,7 +544,7 @@ fn a_project_without_a_pull_request_opens_on_its_branches() {
     state.update(Action::PullRequests(PullRequestFilter::With));
     assert!(says(&state, "No open pull requests in atlas"));
     state.show_board(Some(&Arc::new(two_projects())));
-    state.shown_again(true);
+    state.shown_again();
     assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
 
     // GitHub may still have some.
@@ -684,10 +684,10 @@ fn rows_hold_their_places_until_the_person_comes_back() {
 
     // Left with some selected, they are found as they were.
     state.update(Action::ToggleCurrent);
-    state.shown_again(true);
+    state.shown_again();
     assert_eq!(shown(&state)[..3], ["# atlas", "First", "Fourth"]);
     state.update(Action::ClearSelection);
-    state.shown_again(true);
+    state.shown_again();
     assert_eq!(shown(&state)[..3], ["# atlas", "Fourth", "First"]);
 }
 
@@ -2208,16 +2208,6 @@ fn the_pull_request_filter_is_remembered() {
     assert_eq!(shown(&state), ["Keep labels upright"]);
     state.set_pull_request_filter(PullRequestFilter::Without);
     assert_eq!(shown(&state), ["First"]);
-}
-
-#[test]
-fn a_worktree_links_to_its_open_candidate_over_a_closed_one() {
-    let mut old = candidate(1, "Old", 100);
-    old.state = CandidateState::Discarded;
-    let mut new = candidate(2, "New", 50);
-    new.worktree = old.worktree.clone();
-    let linked = by_worktree(&[old.clone(), new]);
-    assert_eq!(linked[&old.worktree].title, "New");
 }
 
 #[test]
@@ -3804,11 +3794,11 @@ fn reading_what_was_opened_holds_the_rows() {
     state.touched = None;
     state.show_board(Some(&listing(2, 1)));
     assert_eq!(shown(&state), ["First", "Second"]);
-    state.shown_again(false);
+    state.shown_again();
     assert_eq!(shown(&state), ["First", "Second"]);
 
     state.done_reading();
-    state.shown_again(false);
+    state.shown_again();
     assert_eq!(shown(&state), ["Second", "First"]);
 }
 
@@ -3947,9 +3937,6 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
     for expected in [
         "Filter 4 candidates",
         "Choose project",
-        "Board",
-        "Worktrees",
-        "Candidates",
         "Only what an agent is on, 1 candidate",
         "Only branches without a pull request, 3 candidates",
         "Open pull requests and agents at work, 1 candidate",
@@ -5055,7 +5042,11 @@ fn a_rows_menu_offers_the_places_its_work_has() {
     };
     assert_eq!(
         offered(&filed),
-        [RowCommand::OpenWorktree, RowCommand::CopyBranch]
+        [
+            RowCommand::OpenWorktree,
+            RowCommand::CopyBranch,
+            RowCommand::DeleteWorktree
+        ]
     );
     assert_eq!(
         offered(&reviewed),
@@ -5074,12 +5065,41 @@ fn a_rows_menu_offers_the_places_its_work_has() {
     let worktree = filed.worktree.as_ref().expect("a worktree");
     assert_eq!((project, path), (&filed.project, &worktree.path));
     assert!(choose(RowCommand::OpenOnGitHub).is_empty());
-    // Nobody is led into a folder that is going.
+    let deleted = choose(RowCommand::DeleteWorktree);
+    let [Effect::Board(work_ui::Effect::DeleteWorktree { project, path })] = &deleted[..] else {
+        panic!("{deleted:?}");
+    };
+    assert_eq!((project, path), (&filed.project, &worktree.path));
+    // The main checkout is the repository itself.
+    let mut primary = filed.clone();
+    primary.worktree.as_mut().expect("a worktree").primary = true;
+    assert!(!offered(&primary).contains(&RowCommand::DeleteWorktree));
+    // Nor is a worktree deleted from under its agent.
+    let mut busy = filed.clone();
+    busy.sessions = vec![work::Session {
+        id: session(7),
+        provider: Some(Provider::Claude),
+        title: None,
+        state: ActivityState::Working,
+        background: None,
+        standing: None,
+    }];
+    let mut at_work = viewing(board(&["atlas"], vec![busy]), Vec::new());
+    for (command, offers) in [
+        (RowCommand::OpenWorktree, true),
+        (RowCommand::DeleteWorktree, false),
+    ] {
+        let answered = at_work.update(Action::OnRow(CardRef::of(&filed), command));
+        assert_eq!(!answered.is_empty(), offers, "{command:?}");
+    }
+    // Nobody is led into a folder that is going, nor deletes it twice.
     let deleting = HashMap::from([(worktree.path.clone(), RowDeletion::Deleting)]);
     state.set_deletions(deleting);
     let card = CardRef::of(&filed);
-    let opened = state.update(Action::OnRow(card, RowCommand::OpenWorktree));
-    assert!(opened.is_empty(), "{opened:?}");
+    for command in [RowCommand::OpenWorktree, RowCommand::DeleteWorktree] {
+        let answered = state.update(Action::OnRow(card.clone(), command));
+        assert!(answered.is_empty(), "{answered:?}");
+    }
 }
 
 /// How far a branch has gone from its base is on its row. A pull request says
@@ -5203,7 +5223,7 @@ fn a_failed_change_of_the_queue_is_said_where_it_was_asked() {
         let error = "It is running.".into();
         Action::Answer(visit, page::Action::StewardFailed { what, error })
     };
-    assert!(failed().is_reply() && failed().answers_change());
+    assert!(failed().is_reply());
     assert!(state.update(failed()).is_empty());
     state.update(Action::Back);
     assert!(matches!(

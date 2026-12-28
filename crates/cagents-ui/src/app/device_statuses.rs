@@ -92,7 +92,6 @@ struct Rows {
     projects: u64,
     owed: u64,
     compact: bool,
-    pane: bool,
     owing: Vec<ProjectId>,
 }
 
@@ -734,16 +733,10 @@ impl Cagents {
         inspected: &'a [ActiveWorktreeKey],
     ) -> impl Iterator<Item = &'a Path> {
         let compact = self.projects_sidebar_mode() == SidebarMode::Compact;
-        let pane = self
-            .shows_worktrees_pane()
-            .then_some(&project.worktrees)
-            .into_iter()
-            .flatten();
         self.named_device_checkouts(project, inspected).chain(
             self.sidebar_state
                 .drawn_worktrees_in_order(project, compact)
                 .into_iter()
-                .chain(pane)
                 .map(|row| row.path.as_path()),
         )
     }
@@ -779,7 +772,6 @@ impl Cagents {
             projects: SharedRevisioned::revision(&self.sidebar_model.projects),
             owed: Revisioned::revision(&statuses.owed),
             compact: self.projects_sidebar_mode() == SidebarMode::Compact,
-            pane: self.shows_worktrees_pane(),
             owing: due.clone(),
         };
         let looked = statuses.looked.as_ref() == Some(&rows);
@@ -794,11 +786,7 @@ impl Cagents {
                     if looked {
                         return false;
                     }
-                    let drawn = if rows.pane {
-                        project.worktrees.iter().collect()
-                    } else {
-                        self.sidebar_state.drawn_worktrees(project, rows.compact)
-                    };
+                    let drawn = self.sidebar_state.drawn_worktrees(project, rows.compact);
                     statuses.owes_any(*project_id, drawn.into_iter().map(|row| row.path.as_path()))
                 })
         });

@@ -1,4 +1,4 @@
-//! The Work board, Candidates review, and Worktrees views.
+//! Candidates, and what it reads of the Work board.
 //!
 //! They build on `cagents` (`features = ["ui"]`) and `cagents-ui-kit` without
 //! depending on the application (`cagents-ui`), so editing them does not
@@ -12,12 +12,11 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 // crate's root, as they did when they lived in `cagents-ui-kit`.
 use cagents::*;
 use cagents_ui_kit::{
-    code_fence, design, diff_view, external_editor, interaction, live_read,
-    pull_request_observations, sidebar, steward_ui, text_selection, ui_controls, workspace_widget,
+    code_fence, design, diff_view, interaction, live_read, pull_request_observations, sidebar,
+    steward_ui, text_selection, ui_controls,
 };
 
 pub mod candidates_ui;
 pub mod work_ui;
-pub mod worktrees_ui;
 
 cagents::test_binary_setup!();
