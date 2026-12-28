@@ -3,7 +3,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, Weak},
+    sync::{
+        Arc, Condvar, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -105,6 +108,77 @@ struct Inner {
     // The idle agents whose provider couldn't be stopped when they outlived
     // their reuse time, already reported, so each is reported once.
     unretired: Mutex<BTreeSet<crate::model::AgentId>>,
+    // Next due instant for each `(bot_id, execution_revision, trigger_index)`
+    // shell command trigger.
+    command_triggers: Mutex<BTreeMap<CommandTriggerKey, Instant>>,
+    // Currently executing shell command triggers (bounded by
+    // MAX_CONCURRENT_PRECHECKS) with per-trigger cancel flags and thread handles.
+    command_in_flight: Mutex<CommandTriggersInFlight>,
+}
+
+type CommandTriggerKey = (Uuid, u64, usize);
+
+#[derive(Default)]
+struct CommandTriggersInFlight {
+    active: BTreeMap<CommandTriggerKey, Arc<AtomicBool>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl CommandTriggersInFlight {
+    fn prune_finished(&mut self) {
+        let mut remaining = Vec::with_capacity(self.threads.len());
+        for handle in self.threads.drain(..) {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                remaining.push(handle);
+            }
+        }
+        self.threads = remaining;
+    }
+
+    fn cancel_all(&mut self) {
+        for flag in self.active.values() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn cancel_except(&mut self, live: &BTreeSet<CommandTriggerKey>) {
+        for (key, flag) in &self.active {
+            if !live.contains(key) {
+                flag.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn take_threads(&mut self) -> Vec<JoinHandle<()>> {
+        std::mem::take(&mut self.threads)
+    }
+}
+
+/// RAII drop guard that removes an in-flight shell command trigger entry even
+/// on early return or thread panic.
+struct CommandTriggerGuard {
+    inner: Arc<Inner>,
+    key: CommandTriggerKey,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for CommandTriggerGuard {
+    fn drop(&mut self) {
+        let mut in_flight = self
+            .inner
+            .command_in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if in_flight
+            .active
+            .get(&self.key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.cancel))
+        {
+            in_flight.active.remove(&self.key);
+        }
+    }
 }
 
 /// When a firing refused for the agent concurrency limit asks again without
@@ -259,6 +333,8 @@ impl Broker {
             slots: Mutex::default(),
             unsent: Mutex::default(),
             unretired: Mutex::default(),
+            command_triggers: Mutex::default(),
+            command_in_flight: Mutex::default(),
         }));
         let owner = handle.clone();
         let thread = std::thread::Builder::new()
@@ -286,7 +362,30 @@ impl Drop for Broker {
             .unwrap_or_else(|p| p.into_inner())
             .stopped = true;
         self.handle.0.wake.changed.notify_all();
+        let trigger_threads = {
+            let mut in_flight = self
+                .handle
+                .0
+                .command_in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            in_flight.cancel_all();
+            in_flight.take_threads()
+        };
         if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let remaining_threads = {
+            let mut in_flight = self
+                .handle
+                .0
+                .command_in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            in_flight.cancel_all();
+            in_flight.take_threads()
+        };
+        for thread in trigger_threads.into_iter().chain(remaining_threads) {
             let _ = thread.join();
         }
         // Dedicated precheck owners retain their deadline after daemon exit;
@@ -348,12 +447,38 @@ impl Handle {
         request: Uuid,
         confirmed: bool,
         shown_command: Option<u64>,
+        external: Option<crate::automations::ExternalTrigger>,
+    ) -> Result<Firing, service::Error> {
+        self.run_now_inner(
+            id,
+            revision,
+            request,
+            confirmed,
+            shown_command,
+            true,
+            external,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_now_inner(
+        &self,
+        id: Uuid,
+        revision: u64,
+        request: Uuid,
+        confirmed: bool,
+        shown_command: Option<u64>,
+        check_shown_command: bool,
+        external: Option<crate::automations::ExternalTrigger>,
     ) -> Result<Firing, service::Error> {
         if !confirmed {
             return Err(
                 "Confirm this automation's target, account and permissions before running it"
                     .into(),
             );
+        }
+        if let Some(ref payload) = external {
+            payload.validate()?;
         }
         if let Some(previous) = self
             .0
@@ -379,7 +504,18 @@ impl Handle {
         if automation.execution_revision != revision {
             return Err("The automation changed before this run was confirmed".into());
         }
-        if automation.definition.when.is_event() {
+        let require_enabled = external.is_some();
+        if require_enabled {
+            if !automation.enabled {
+                return Err("This bot is paused; resume it before triggering".into());
+            }
+            if !automation.definition.accepts_external_trigger() {
+                return Err(
+                    "This bot is driven by an app event and does not accept external trigger input"
+                        .into(),
+                );
+            }
+        } else if !automation.definition.accepts_external_trigger() {
             return Err(match automation.definition.when {
                 crate::automations::When::PermissionPrompt { .. } => {
                     "This automation runs when an agent asks for permission, not by hand"
@@ -390,7 +526,9 @@ impl Handle {
                 crate::automations::When::StewardQueue { .. } => {
                     "This automation runs when something is in the steward queue, not by hand"
                 }
-                crate::automations::When::Schedule(_) => unreachable!(),
+                crate::automations::When::Schedule(_)
+                | crate::automations::When::External { .. }
+                | crate::automations::When::ShellCommand { .. } => unreachable!(),
             }
             .into());
         }
@@ -398,13 +536,18 @@ impl Handle {
         agent_execution::selected_account(&automation.definition.agent)?;
         self.retire_expired_reuse(&host, Some(id));
         let routed = self.route(&host, id, None, None);
-        let (claim, launching) = self.claim_manual(
+        let (trigger_input, trigger_source) = format_external_trigger(external.as_ref());
+        let (claim, launching) = self.claim_manual_with(
             id,
             revision,
             request,
             automation.next,
             confirmed,
             shown_command,
+            check_shown_command,
+            trigger_input.as_deref(),
+            trigger_source.as_deref(),
+            require_enabled,
             &routed.route,
             service::now()?,
         )?;
@@ -657,6 +800,8 @@ impl Handle {
         }
     }
 
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     fn claim_manual(
         &self,
         id: Uuid,
@@ -665,23 +810,292 @@ impl Handle {
         next: Option<crate::automations::Occurrence>,
         confirmed: bool,
         shown_command: Option<u64>,
+        input: Option<&str>,
+        trigger_source: Option<&str>,
+        route: &AccountRoute,
+        now: u64,
+    ) -> Result<(Claimed, Option<PendingLaunch<'_>>), String> {
+        self.claim_manual_with(
+            id,
+            revision,
+            request,
+            next,
+            confirmed,
+            shown_command,
+            true,
+            input,
+            trigger_source,
+            false,
+            route,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn claim_manual_with(
+        &self,
+        id: Uuid,
+        revision: u64,
+        request: Uuid,
+        next: Option<crate::automations::Occurrence>,
+        confirmed: bool,
+        shown_command: Option<u64>,
+        check_shown_command: bool,
+        input: Option<&str>,
+        trigger_source: Option<&str>,
+        require_enabled: bool,
         route: &AccountRoute,
         now: u64,
     ) -> Result<(Claimed, Option<PendingLaunch<'_>>), String> {
         self.claim_off_schedule(|registry| {
-            registry.require_shown_command(id, shown_command)?;
-            registry.claim_automation_routed(
+            if check_shown_command {
+                registry.require_shown_command(id, shown_command)?;
+            }
+            registry.claim_automation_triggered(
                 id,
                 revision,
                 None,
                 Trigger::Manual { request },
                 next,
                 confirmed,
-                None,
+                input,
+                trigger_source,
+                require_enabled,
                 route,
                 now,
             )
         })
+    }
+
+    /// Polls enabled bots with `When::ShellCommand` triggers on their configured
+    /// intervals. Each due command runs in a bounded background thread with a
+    /// strict timeout; exit 0 wakes the bot with stdout as its trigger payload.
+    fn poll_command_triggers(&self, host: &SharedHost) -> Option<Duration> {
+        struct DueTrigger {
+            key: CommandTriggerKey,
+            due: Instant,
+            interval: Duration,
+            timeout: Duration,
+            bot_id: Uuid,
+            execution_revision: u64,
+            directory: PathBuf,
+            target_identity: super::target::Identity,
+            command: String,
+        }
+
+        let bots = match self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .enabled_command_trigger_automations()
+        {
+            Ok(bots) => bots,
+            Err(error) => {
+                tracing::warn!(%error, "cannot read command-triggered bots");
+                return None;
+            }
+        };
+        let now = Instant::now();
+        let mut live_keys = BTreeSet::new();
+        let mut due_candidates = Vec::new();
+        let mut next_delay: Option<Duration> = None;
+        {
+            let mut timers = self
+                .0
+                .command_triggers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for (bot, target_identity) in bots {
+                for (index, trigger) in bot.definition.all_triggers().enumerate() {
+                    let crate::automations::When::ShellCommand {
+                        command,
+                        interval_seconds,
+                        timeout_seconds,
+                    } = trigger
+                    else {
+                        continue;
+                    };
+                    let key = (bot.id, bot.execution_revision, index);
+                    live_keys.insert(key);
+                    let interval = Duration::from_secs(u64::from(*interval_seconds));
+                    let due = *timers.entry(key).or_insert(now);
+                    if bot.active_firing.is_some() {
+                        // Keep the timer entry alive while a firing is in progress
+                        // so completing a run does not cause an immediate re-poll.
+                        if due > now {
+                            let rem = due.saturating_duration_since(now);
+                            next_delay = Some(next_delay.map_or(rem, |d| d.min(rem)));
+                        }
+                        continue;
+                    }
+                    if due > now {
+                        let rem = due.saturating_duration_since(now);
+                        next_delay = Some(next_delay.map_or(rem, |d| d.min(rem)));
+                        continue;
+                    }
+                    due_candidates.push(DueTrigger {
+                        key,
+                        due,
+                        interval,
+                        timeout: Duration::from_secs(u64::from(*timeout_seconds)),
+                        bot_id: bot.id,
+                        execution_revision: bot.execution_revision,
+                        directory: bot.definition.agent.target.directory.clone(),
+                        target_identity: target_identity.clone(),
+                        command: command.clone(),
+                    });
+                }
+            }
+            // Drop timers for removed, disabled, or edited triggers.
+            timers.retain(|key, _| live_keys.contains(key));
+        }
+
+        // Cancel any in-flight trigger whose bot was paused, deleted, or edited,
+        // and reap already-finished thread handles so they do not accumulate.
+        {
+            let mut in_flight = self
+                .0
+                .command_in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            in_flight.prune_finished();
+            in_flight.cancel_except(&live_keys);
+        }
+
+        // Sort oldest due triggers first so more than MAX_CONCURRENT_PRECHECKS
+        // triggers do not starve later bots.
+        due_candidates.sort_by_key(|candidate| (candidate.due, candidate.key));
+
+        for candidate in due_candidates {
+            let DueTrigger {
+                key,
+                due: _,
+                interval,
+                timeout,
+                bot_id,
+                execution_revision,
+                directory,
+                target_identity,
+                command,
+            } = candidate;
+            let cancel = {
+                let mut in_flight = self
+                    .0
+                    .command_in_flight
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if in_flight.active.contains_key(&key) {
+                    let soon = Duration::from_secs(2);
+                    next_delay = Some(next_delay.map_or(soon, |d| d.min(soon)));
+                    continue;
+                }
+                if in_flight.active.len() >= crate::automations::MAX_CONCURRENT_PRECHECKS {
+                    let soon = Duration::from_secs(2);
+                    next_delay = Some(next_delay.map_or(soon, |d| d.min(soon)));
+                    break;
+                }
+                let flag = Arc::new(AtomicBool::new(false));
+                in_flight.active.insert(key, Arc::clone(&flag));
+                flag
+            };
+            {
+                let mut timers = self
+                    .0
+                    .command_triggers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                timers.insert(key, now + interval);
+            }
+            next_delay = Some(next_delay.map_or(interval, |d| d.min(interval)));
+            let guard = CommandTriggerGuard {
+                inner: Arc::clone(&self.0),
+                key,
+                cancel: Arc::clone(&cancel),
+            };
+            let handle = self.clone();
+            let host = Arc::clone(host);
+            let spawned = std::thread::Builder::new()
+                .name(format!("bot-trigger-{}", &bot_id.to_string()[..8]))
+                .spawn(move || {
+                    let is_stopped = || {
+                        cancel.load(Ordering::Acquire)
+                            || handle
+                                .0
+                                .wake
+                                .state
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .stopped
+                    };
+                    let output = run_shell_trigger(
+                        &directory,
+                        &target_identity,
+                        &command,
+                        timeout,
+                        is_stopped,
+                    );
+                    if !is_stopped() {
+                        let next_due = Instant::now() + interval;
+                        let mut timers = handle
+                            .0
+                            .command_triggers
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if let Some(due) = timers.get_mut(&key) {
+                            *due = (*due).max(next_due);
+                        }
+                    }
+                    if !is_stopped()
+                        && let Some(payload) = output
+                    {
+                        let control = Arc::clone(host.control_gate());
+                        if let Some(_control) = control.try_shared() {
+                            let preview: String = command
+                                .trim()
+                                .lines()
+                                .next()
+                                .unwrap_or("command")
+                                .chars()
+                                .map(|c| if c.is_control() { ' ' } else { c })
+                                .collect();
+                            let source = format_command_trigger_source(&preview);
+                            if let Err(error) = handle.run_now_inner(
+                                bot_id,
+                                execution_revision,
+                                Uuid::new_v4(),
+                                true,
+                                None,
+                                false,
+                                Some(crate::automations::ExternalTrigger {
+                                    input: (!payload.is_empty()).then_some(payload),
+                                    source: Some(source),
+                                }),
+                            ) {
+                                tracing::warn!(%bot_id, %error, "command trigger run_now failed");
+                            }
+                        }
+                    }
+                    drop(guard);
+                    handle.wake();
+                });
+            match spawned {
+                Ok(thread) => {
+                    self.0
+                        .command_in_flight
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .threads
+                        .push(thread);
+                }
+                Err(error) => {
+                    // `guard` was moved into the closure and dropped on error,
+                    // cleaning up `command_in_flight.active` automatically.
+                    tracing::warn!(%bot_id, %error, "failed to spawn command trigger thread");
+                }
+            }
+        }
+        next_delay
     }
 
     /// Makes a claim on a thread other than the scheduler's, whose tick can
@@ -930,28 +1344,58 @@ impl Handle {
         let Some(previous) = &automation.next else {
             return Ok(());
         };
-        let Some(schedule) = automation.definition.when.schedule() else {
+        let schedules: Vec<_> = automation
+            .definition
+            .all_triggers()
+            .filter_map(|when| when.schedule())
+            .collect();
+        if schedules.is_empty() {
             return Ok(());
-        };
-        let plan = match Compiled::new(schedule).and_then(|schedule| schedule.due(previous, now)) {
-            Ok(plan) => plan,
-            // Its schedule can't be worked out, as when a system update took
-            // its time zone away. It never comes right by itself.
-            Err(error) => {
-                return self
-                    .0
-                    .registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .pause_unschedulable_automation(
-                        automation.id,
-                        automation.execution_revision,
-                        previous,
-                        error,
-                        now,
-                    );
+        }
+        let mut plan: Option<crate::automations::schedule::Due> = None;
+        for schedule in &schedules {
+            match Compiled::new(schedule).and_then(|compiled| compiled.due(previous, now)) {
+                Ok(candidate) => {
+                    let take = match &plan {
+                        None => true,
+                        Some(current) => {
+                            (candidate.fire.is_some() && current.fire.is_none())
+                                || (candidate.fire.is_some() == current.fire.is_some()
+                                    && candidate.next.due_ms < current.next.due_ms)
+                        }
+                    };
+                    if take {
+                        plan = Some(candidate);
+                    }
+                }
+                // Its schedule can't be worked out, as when a system update took
+                // its time zone away. It never comes right by itself.
+                Err(error) => {
+                    return self
+                        .0
+                        .registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .pause_unschedulable_automation(
+                            automation.id,
+                            automation.execution_revision,
+                            previous,
+                            error,
+                            now,
+                        );
+                }
             }
-        };
+        }
+        let mut plan = plan.expect("schedules is non-empty");
+        if schedules.len() > 1 {
+            let after = plan.fire.as_ref().map_or(now, |f| f.due_ms.max(now));
+            if let Ok(Some(earliest)) =
+                service::next_after_definition(&automation.definition, after)
+                && earliest.due_ms < plan.next.due_ms
+            {
+                plan.next = earliest;
+            }
+        }
         if let Some(occurrence) = plan.fire {
             let expected = if plan.missed && occurrence.due_ms > previous.due_ms {
                 self.0
@@ -1265,6 +1709,7 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner())
             .is_empty();
         let owned_delay = owns_work.then_some(OWNED_WORK_RECHECK);
+        let command_trigger_delay = self.poll_command_triggers(host);
         let delay = [
             automation_delay,
             history_delay,
@@ -1272,6 +1717,7 @@ impl Handle {
             slot_delay,
             unsent_delay,
             reuse_delay,
+            command_trigger_delay,
         ]
         .into_iter()
         .flatten()
@@ -2308,6 +2754,290 @@ impl AttentionTransfer {
             }
             Ok(AttentionProgress::Waiting)
         })
+    }
+}
+
+fn format_external_trigger(
+    external: Option<&crate::automations::ExternalTrigger>,
+) -> (Option<String>, Option<String>) {
+    let Some(external) = external else {
+        return (None, None);
+    };
+    let source = external
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let body = external
+        .input
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let input = match (source.as_deref(), body) {
+        (Some(src), Some(text)) => Some(format!("[Trigger: {src}]\n{text}")),
+        (None, Some(text)) => Some(text.to_owned()),
+        (Some(src), None) => Some(format!("[Trigger: {src}]")),
+        (None, None) => None,
+    };
+    (input, source)
+}
+
+/// Formats a `Command · <preview>` trigger source that always fits within
+/// `MAX_TRIGGER_SOURCE_BYTES` on a valid UTF-8 char boundary without control
+/// characters.
+fn format_command_trigger_source(preview: &str) -> String {
+    const PREFIX: &str = "Command · ";
+    const ELLIPSIS: &str = "…";
+    let max_body =
+        crate::automations::MAX_TRIGGER_SOURCE_BYTES.saturating_sub(PREFIX.len() + ELLIPSIS.len());
+    let cleaned = preview.trim();
+    if cleaned.len() <= max_body {
+        return format!("{PREFIX}{cleaned}");
+    }
+    let mut end = max_body.min(cleaned.len());
+    while end > 0 && !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{PREFIX}{}{ELLIPSIS}", &cleaned[..end])
+}
+
+/// Truncates `text` to at most `max_bytes` on a UTF-8 char boundary.
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn valid_pgid(pid: u32) -> Option<libc::pid_t> {
+    libc::pid_t::try_from(pid).ok().filter(|&p| p > 1)
+}
+
+/// RAII guard for a single `When::ShellCommand` child process isolated in its
+/// own process group. Never touches unrelated children of the daemon, and
+/// always signals the process group BEFORE reaping the leader so the PID
+/// cannot be recycled first.
+struct ShellTriggerChild(Option<std::process::Child>);
+
+impl ShellTriggerChild {
+    fn kill_and_reap(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            if let Some(pgid) = valid_pgid(child.id()) {
+                // SAFETY: `child` was spawned with `process_group(0)` and has
+                // not yet been reaped, so `-pgid` targets only this shell
+                // trigger's own process group without PID reuse.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ShellTriggerChild {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+/// Runs a `When::ShellCommand` trigger in `directory` with a hard `timeout`,
+/// verifying `target_identity` on an open directory FD and `fchdir`-ing into it
+/// (eliminating path TOCTOU). The shell runs in its own process group so
+/// timeouts and shutdowns reap only this trigger's own process tree.
+/// Returns `Some(stdout)` (NUL-stripped, trimmed, valid UTF-8 within
+/// `MAX_TRIGGER_INPUT_BYTES`) when the command exits with status 0, or `None`
+/// on non-zero exit, identity mismatch, spawn failure, shutdown, or timeout.
+fn run_shell_trigger(
+    directory: &Path,
+    expected_identity: &super::target::Identity,
+    command: &str,
+    timeout: Duration,
+    stopped: impl Fn() -> bool,
+) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let opened = match super::target::open(directory) {
+        Ok(opened) => opened,
+        Err(error) => {
+            tracing::warn!(
+                directory = %directory.display(),
+                %error,
+                "skipping shell trigger: cannot open target directory"
+            );
+            return None;
+        }
+    };
+    let current = match super::target::Identity::capture(&opened) {
+        Ok(current) => current,
+        Err(error) => {
+            tracing::warn!(
+                directory = %directory.display(),
+                %error,
+                "skipping shell trigger: cannot capture target directory identity"
+            );
+            return None;
+        }
+    };
+    if !expected_identity.matches(&current) {
+        tracing::warn!(
+            directory = %directory.display(),
+            "skipping shell trigger: target directory identity changed"
+        );
+        return None;
+    }
+
+    let dir_fd = opened.as_raw_fd();
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(command)
+        .env_remove(crate::agent_execution::AUTHORITY_ENV)
+        .env_remove("PWD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    // SAFETY: `fchdir` is async-signal-safe and `opened` stays alive until
+    // `spawn()` returns.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fchdir(dir_fd) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().ok()?;
+    drop(opened);
+    let mut guard = ShellTriggerChild(Some(child));
+    let child_fd = {
+        let child = guard.0.as_ref()?;
+        crate::process::identity::child_identity(child).ok()?
+    };
+    let mut stdout = guard.0.as_mut()?.stdout.take()?;
+    let stdout_fd = stdout.as_raw_fd();
+    let flags = unsafe { libc::fcntl(stdout_fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(stdout_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return None;
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut bytes = Vec::new();
+    let mut eof = false;
+    let mut status = None;
+    let mut buf = [0u8; 4096];
+
+    loop {
+        if stopped() || Instant::now() >= deadline {
+            return None;
+        }
+        let mut read_limit_hit = false;
+        if !eof {
+            const MAX_READS_PER_ITERATION: usize = 16;
+            for reads in 0..MAX_READS_PER_ITERATION {
+                if stopped() || Instant::now() >= deadline {
+                    return None;
+                }
+                match stdout.read(&mut buf) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        let room =
+                            crate::automations::MAX_TRIGGER_INPUT_BYTES.saturating_sub(bytes.len());
+                        if room > 0 {
+                            bytes.extend_from_slice(&buf[..n.min(room)]);
+                        }
+                        if reads + 1 == MAX_READS_PER_ITERATION {
+                            read_limit_hit = true;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        eof = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if status.is_none()
+            && let Some(child) = guard.0.as_ref()
+        {
+            match crate::process::identity::child_exit_status(
+                &child_fd,
+                child.id(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            ) {
+                Ok(Some(exit)) => status = Some(exit),
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+        }
+        if let Some(exit) = status
+            && eof
+        {
+            // Kill any surviving grandchildren in the process group while the
+            // leader is still unreaped (PID reserved), then reap the leader.
+            guard.kill_and_reap();
+            if !exit.success() {
+                return None;
+            }
+            bytes.retain(|&b| b != 0);
+            let lossy = String::from_utf8_lossy(&bytes);
+            let trimmed = lossy.trim();
+            return Some(
+                truncate_utf8_bytes(trimmed, crate::automations::MAX_TRIGGER_INPUT_BYTES)
+                    .to_owned(),
+            );
+        }
+        let now = Instant::now();
+        if stopped() || now >= deadline {
+            return None;
+        }
+        if read_limit_hit {
+            continue;
+        }
+        let wait_ms = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(50))
+            .as_millis()
+            .max(1) as libc::c_int;
+        let mut fds = [libc::pollfd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        }; 2];
+        let mut nfds = 0;
+        if !eof {
+            fds[nfds] = libc::pollfd {
+                fd: stdout_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+        }
+        if status.is_none() {
+            fds[nfds] = libc::pollfd {
+                fd: child_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+        }
+        if nfds > 0 {
+            let _ = unsafe { libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, wait_ms) };
+        }
     }
 }
 

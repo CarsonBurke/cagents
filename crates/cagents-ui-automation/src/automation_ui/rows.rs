@@ -233,8 +233,8 @@ impl State {
                     Some(End::WaitsForInput) if !row.enabled => Some("Paused".to_owned()),
                     _ => None,
                 },
-                // An event says what starts it; a schedule, when. Pausing
-                // ends the run that waits then, so one waiting under a paused
+                // An event or arbitrary trigger says what starts it; a schedule, when.
+                // Pausing ends the run that waits then, so one waiting under a paused
                 // automation was started by hand since, and goes on.
                 match row.event.as_ref().and_then(When::event_summary) {
                     _ if !row.enabled && row.waiting.is_some() => {
@@ -244,7 +244,8 @@ impl State {
                     None => row
                         .next
                         .as_ref()
-                        .map(|next| format!("Next: {}", moment(calendar, next.due_ms))),
+                        .map(|next| format!("Next: {}", moment(calendar, next.due_ms)))
+                        .or_else(|| row.trigger_label.clone()),
                 },
             ]
             .into_iter()
@@ -561,6 +562,7 @@ mod tests {
             stopped_by: None,
             command: None,
             agreed_command: None,
+            trigger_source: None,
         }
     }
 

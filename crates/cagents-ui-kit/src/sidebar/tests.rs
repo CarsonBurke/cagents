@@ -66,7 +66,7 @@ fn worktree_group_row(
 }
 
 fn empty(state: &SidebarState, compact: bool, modal_open: bool) -> Element<'static, SidebarAction> {
-    super::empty(&state.nav, compact, modal_open, false)
+    super::empty(&state.nav, compact, modal_open, false, false)
 }
 
 #[test]
@@ -11178,7 +11178,7 @@ impl Sidebar {
 
 /// A worktree row under the pointer whether the list is scrolled or not.
 /// The short window slices its menu to the available vertical space.
-const MENU_ROW: cosmic::iced::Point = cosmic::iced::Point::new(56.0, 136.0);
+const MENU_ROW: cosmic::iced::Point = cosmic::iced::Point::new(56.0, 180.0);
 /// How far the wheel moves the list in the scrolled half of each case.
 const MENU_SCROLL: f32 = -80.0;
 
@@ -12875,6 +12875,7 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                 let model = SidebarModel {
                     mode,
                     data_state: data_state.clone(),
+                    bots: SharedRevisioned::default(),
                     projects: projects.into(),
                     unavailable_projects: SharedRevisioned::default(),
                     other_folders: other_folders.into(),
@@ -14584,7 +14585,7 @@ fn the_first_row_leaves_the_window_controls_their_corner() {
     let place = |compact: bool, width: f32, controls: Option<WindowControls>, id: Id| {
         // Padded as the pane pads it.
         let mut element = Element::from(
-            widget::container(utilities(compact, width, false, 0, &shortcuts, controls))
+            widget::container(utilities(compact, width, false, &shortcuts, controls))
                 .padding([0.0, space::XS]),
         );
         let mut tree = Tree::new(&element);
@@ -14671,7 +14672,7 @@ fn projects_header_keeps_its_controls_whole_within_the_minimum_width() {
         assert!(
             accessible_descriptions(
                 &renderer,
-                utilities(false, DEFAULT_EXPANDED_WIDTH, false, 0, &shortcuts, None)
+                utilities(false, DEFAULT_EXPANDED_WIDTH, false, &shortcuts, None)
             )
             .contains(&(
                 "Hide Projects sidebar".to_owned(),
@@ -19096,7 +19097,7 @@ fn every_pane_state_offers_its_action_under_an_accessible_name() {
 
     // The start page has the button, so the list beside it has only words.
     for compact in [false, true] {
-        let beside = super::empty(&SidebarState::default().nav, compact, false, true);
+        let beside = super::empty(&SidebarState::default().nav, compact, false, true, false);
         assert_eq!(button_labels(beside), Vec::<String>::new());
     }
 }
@@ -24241,7 +24242,7 @@ fn a_review_steps_through_its_group_in_panel_order_after_a_file_leaves_it() {
     );
 }
 
-/// Automations counts the automations that stopped, wait or skipped a run,
+/// Bots counts the bots that stopped, wait or skipped a run,
 /// which no channel row can show, in its badge and its name, in either sidebar
 /// mode, and says nothing at zero.
 #[test]
@@ -24256,12 +24257,12 @@ fn automations_counts_the_automations_that_need_a_look() {
             )
         };
         let plain = names(&state);
-        assert!(plain.contains(&"Automations".to_owned()), "{mode:?}");
+        assert!(plain.contains(&"Bots".to_owned()), "{mode:?}: {plain:?}");
         assert!(state.set_automation_attention(2));
         assert!(!state.set_automation_attention(2), "unchanged");
         let named = names(&state);
         assert!(
-            named.contains(&"Automations, 2 need a look".to_owned()),
+            named.contains(&"Bots, 2 need a look".to_owned()),
             "{mode:?}: {named:?}"
         );
         // The pill only repeats the name's count, so it adds no node of its
@@ -24269,8 +24270,8 @@ fn automations_counts_the_automations_that_need_a_look() {
         let renamed: Vec<_> = named
             .iter()
             .map(|name| {
-                if name == "Automations, 2 need a look" {
-                    "Automations".to_owned()
+                if name == "Bots, 2 need a look" {
+                    "Bots".to_owned()
                 } else {
                     name.clone()
                 }
@@ -25566,6 +25567,237 @@ fn escape_clears_files_filter_when_non_empty_and_propagates_when_empty() {
             "modal_open Escape should propagate: {messages:?}"
         );
     }
+}
+
+#[test]
+fn bots_section_renders_pinned_bots_and_switches_into_bot_mode() {
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    let pinned_id = uuid::Uuid::from_u128(10);
+    let unpinned_id = uuid::Uuid::from_u128(11);
+    model.set_bots(vec![
+        SidebarBot {
+            id: pinned_id,
+            revision: 1,
+            name: "WhatsApp Bot".into(),
+            pinned: true,
+            enabled: true,
+            working: false,
+            attention: false,
+            unread: 0,
+            warning: None,
+            trigger_summary: "Trigger: wacli-ai".into(),
+            trigger_count: 1,
+            builtin_key: None,
+            selected: false,
+        },
+        SidebarBot {
+            id: unpinned_id,
+            revision: 1,
+            name: "Nightly Triage".into(),
+            pinned: false,
+            enabled: true,
+            working: false,
+            attention: true,
+            unread: 1,
+            warning: None,
+            trigger_summary: "Daily at 09:00".into(),
+            trigger_count: 1,
+            builtin_key: None,
+            selected: false,
+        },
+    ]);
+    let mut state = SidebarState::default();
+
+    let texts_of = |state: &SidebarState| -> Vec<String> {
+        drawn_texts(
+            view(
+                &model,
+                state,
+                SidebarMode::Expanded,
+                DEFAULT_EXPANDED_WIDTH,
+                false,
+            ),
+            DEFAULT_EXPANDED_WIDTH,
+        )
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
+    };
+
+    let normal_text = texts_of(&state);
+    assert!(normal_text.iter().any(|t| t == "Bots"), "{normal_text:?}");
+    assert!(
+        normal_text.iter().any(|t| t == "WhatsApp Bot"),
+        "pinned bot must appear in normal sidebar: {normal_text:?}"
+    );
+    assert!(
+        normal_text.iter().any(|t| t == "1 more bot"),
+        "unpinned bot count row should show: {normal_text:?}"
+    );
+    assert!(
+        !normal_text.iter().any(|t| t == "Nightly Triage"),
+        "unpinned bot stays out of normal sidebar until Bot Mode or Attention: {normal_text:?}"
+    );
+
+    // Switching to Bot Mode replaces Projects with the full Pinned + More bots view.
+    state.apply(&SidebarAction::EnterBotMode);
+    assert!(state.bot_mode());
+    let bot_mode_text = texts_of(&state);
+    assert!(
+        bot_mode_text.iter().any(|t| t == "WhatsApp Bot")
+            && bot_mode_text.iter().any(|t| t == "Nightly Triage"),
+        "Bot Mode must show both pinned and unpinned bots: {bot_mode_text:?}"
+    );
+    assert!(
+        bot_mode_text.iter().any(|t| t == "Pinned")
+            && bot_mode_text.iter().any(|t| t == "More bots"),
+        "{bot_mode_text:?}"
+    );
+
+    // Filtering in Bot Mode narrows by bot name and trigger summary.
+    state.apply(&SidebarAction::BotSearchChanged("wacli".into()));
+    let filtered_text = texts_of(&state);
+    assert!(
+        filtered_text.iter().any(|t| t == "WhatsApp Bot")
+            && !filtered_text.iter().any(|t| t == "Nightly Triage"),
+        "{filtered_text:?}"
+    );
+
+    // Exiting Bot Mode restores Projects and clears the bot query.
+    state.apply(&SidebarAction::ExitBotMode);
+    assert!(!state.bot_mode());
+    assert!(state.nav.bot_query.is_empty());
+
+    // Attention filter in normal sidebar surfaces unpinned bots that need attention.
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    let attention_text = texts_of(&state);
+    assert!(
+        attention_text.iter().any(|t| t == "Nightly Triage"),
+        "unpinned bot needing attention must surface in Attention filter: {attention_text:?}"
+    );
+    assert!(
+        attention_text
+            .iter()
+            .any(|t| t == "No projects need attention"),
+        "Attention empty state must not claim 'Nothing needs your attention' while bots need attention: {attention_text:?}"
+    );
+    assert!(
+        !attention_text
+            .iter()
+            .any(|t| t == "Nothing needs your attention"),
+        "{attention_text:?}"
+    );
+}
+
+#[test]
+fn bot_initials_uses_first_two_words_with_single_word_fallback() {
+    assert_eq!(bot_initials("WhatsApp Bot"), "WB");
+    assert_eq!(bot_initials("Nightly Triage"), "NT");
+    assert_eq!(bot_initials("Merged worktree check"), "MW");
+    assert_eq!(bot_initials("Permission reviewer"), "PR");
+    assert_eq!(bot_initials("Triage"), project_identity("Triage").0);
+    assert_eq!(bot_initials("   "), "?");
+}
+
+#[test]
+fn normal_sidebar_search_filters_bots_and_hides_section_when_zero_match() {
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    model.set_bots(vec![
+        SidebarBot {
+            id: uuid::Uuid::from_u128(20),
+            revision: 1,
+            name: "WhatsApp Bot".into(),
+            pinned: true,
+            enabled: true,
+            working: false,
+            attention: false,
+            unread: 0,
+            warning: None,
+            trigger_summary: "Trigger: wacli-ai".into(),
+            trigger_count: 1,
+            builtin_key: None,
+            selected: false,
+        },
+        SidebarBot {
+            id: uuid::Uuid::from_u128(21),
+            revision: 1,
+            name: "Nightly Triage".into(),
+            pinned: false,
+            enabled: true,
+            working: false,
+            attention: false,
+            unread: 0,
+            warning: None,
+            trigger_summary: "Daily at 09:00".into(),
+            trigger_count: 1,
+            builtin_key: None,
+            selected: false,
+        },
+    ]);
+    let mut state = SidebarState::default();
+    state.nav.bots_collapsed = true;
+    state.nav.controls_expanded = true;
+    state.nav.query = "triage".into();
+
+    let texts = |state: &SidebarState| -> Vec<String> {
+        drawn_texts(
+            view(
+                &model,
+                state,
+                SidebarMode::Expanded,
+                DEFAULT_EXPANDED_WIDTH,
+                false,
+            ),
+            DEFAULT_EXPANDED_WIDTH,
+        )
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
+    };
+
+    let matched = texts(&state);
+    assert!(
+        matched.iter().any(|t| t == "Nightly Triage"),
+        "normal sidebar search must surface matching unpinned bots even when collapsed: {matched:?}"
+    );
+    assert!(
+        !matched.iter().any(|t| t == "WhatsApp Bot"),
+        "non-matching pinned bot must be filtered out during search: {matched:?}"
+    );
+
+    state.nav.query = "zzzz-no-bot-matches".into();
+    let unmatched = texts(&state);
+    assert!(
+        !unmatched.iter().any(|t| t == "Bots"),
+        "Bots section must hide during search when 0 bots match: {unmatched:?}"
+    );
+}
+
+#[test]
+fn compact_rail_bot_mode_exposes_run_history_and_commands() {
+    let model = SidebarModel::ready(SidebarMode::Compact, vec![project()]);
+    let mut state = SidebarState::default();
+    state.apply(&SidebarAction::EnterBotMode);
+
+    let names = accessible_names(
+        &headless_renderer(),
+        view(&model, &state, SidebarMode::Compact, COMPACT_WIDTH, false),
+    );
+    assert!(
+        names.iter().any(|n| n == "Run history & commands"),
+        "compact rail Bot Mode must expose Run history & commands: {names:?}"
+    );
+    let ids = control_ids(&view(
+        &model,
+        &state,
+        SidebarMode::Compact,
+        COMPACT_WIDTH,
+        false,
+    ));
+    assert!(
+        ids.iter().any(|id| id == "sidebar.bots.manage"),
+        "compact rail Bot Mode must mount bots.manage button: {ids:?}"
+    );
 }
 
 /// What is read for the drawn checkouts must cover every row the list shows.

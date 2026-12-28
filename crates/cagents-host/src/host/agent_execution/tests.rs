@@ -465,6 +465,16 @@ while IFS= read -r frame; do
         # Refuses the turn as Claude does when the login has run out.
         *SIGNED_OUT*)
           case "$frame" in
+            *SIGNED_OUT_ONCE_RELEASED*)
+              printf '{"type":"assistant","uuid":"before-sign-out-%s","message":{"id":"before-sign-out-%s","role":"assistant","content":[{"type":"text","text":"WORK_BEFORE_SIGN_OUT"}],"usage":{"input_tokens":5,"output_tokens":2}}}\n' "$n" "$n"
+              : > "$HOME/../turn-open"
+              attempts=0
+              while [ ! -e "$HOME/../limit-release" ]; do
+                attempts=$((attempts + 1))
+                [ "$attempts" -lt 1000 ] || exit 1
+                sleep 0.01
+              done
+              ;;
             # A subagent stays listed as working until it is stopped.
             *SIGNED_OUT_BEHIND_SUBAGENT*)
               printf '{"type":"assistant","uuid":"launch-child","message":{"id":"launch-child","role":"assistant","content":[{"type":"tool_use","id":"signed-out-child","name":"Agent","input":{"run_in_background":true}}]}}\n'
@@ -1815,6 +1825,7 @@ fn cancelled_automation_waits_for_its_starting_provider_before_release() {
                 timezone: "UTC".into(),
             }),
             builtin: None,
+            bot: Default::default(),
             visibility: None,
             session_mode: crate::automations::SessionMode::Fresh,
             reuse_minutes: None,
@@ -2020,6 +2031,7 @@ fn exercise_automation_takeover(deferred: bool) {
                 timezone: "UTC".into(),
             }),
             builtin: None,
+            bot: Default::default(),
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: None,
@@ -2344,6 +2356,7 @@ pub(in crate::host) fn automation_fixture(
                 timezone: "UTC".into(),
             }),
             builtin: None,
+            bot: Default::default(),
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: None,
@@ -2407,6 +2420,7 @@ fn delegating_run(host: &SharedHost, spec: Spec) -> Accepted {
                 timezone: "UTC".into(),
             }),
             builtin: None,
+            bot: Default::default(),
             visibility: None,
             session_mode: crate::automations::SessionMode::Fresh,
             reuse_minutes: None,
@@ -2577,6 +2591,7 @@ fn a_reused_agent_idle_past_its_reuse_time_stops_and_the_next_run_starts_anew() 
                 timezone: "UTC".into(),
             }),
             builtin: None,
+            bot: Default::default(),
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: Some(1),
@@ -7119,6 +7134,7 @@ fn the_person_answers_what_an_automations_run_asks() {
                     timezone: "UTC".into(),
                 }),
                 builtin: None,
+                bot: Default::default(),
                 visibility: None,
                 session_mode: crate::automations::SessionMode::Fresh,
                 reuse_minutes: None,
@@ -9386,6 +9402,7 @@ fn a_prompt_answering_automations_sessions_list_only_when_everything_is_asked_fo
                 timezone: "UTC".into(),
             }),
             builtin: None,
+            bot: Default::default(),
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: None,

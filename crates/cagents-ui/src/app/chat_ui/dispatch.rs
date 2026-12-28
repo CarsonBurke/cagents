@@ -1302,10 +1302,10 @@ impl Cagents {
                             (matches!(attempt.intent, chat::Intent::Start | chat::Intent::Resume)
                                 && !attempt.session.native_continuity.is_retained_actor())
                             .then(|| attempt.session.clone());
+                        let session = attempt.session.clone();
                         self.restore_authenticated_chat_exit_queue(
                             target.card,
-                            source,
-                            attempt.session.launch.provider,
+                            &session,
                             &messages,
                         );
                         archive_source

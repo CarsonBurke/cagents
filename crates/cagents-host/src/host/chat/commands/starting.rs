@@ -121,5 +121,6 @@ pub(super) fn start_chat(
     {
         adopt_resumed_plain_chat_pane(host, attached);
     }
+    announce_exited_queues_after_start(host, client, &response);
     Ok(response)
 }

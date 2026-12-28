@@ -243,6 +243,12 @@ impl Registry {
         let origin_json = encode(origin)?;
         check_parent_depth(tx, origin)?;
 
+        let project_agnostic_bot = match origin {
+            Origin::Automation { id } => {
+                crate::host::model::automations::is_project_agnostic(tx, *id)?
+            }
+            _ => false,
+        };
         let mut ahead = None;
         let agent = match &request.destination {
             Destination::Existing(id) => {
@@ -287,16 +293,19 @@ impl Registry {
                     return Err(EARLIER_MESSAGES.into());
                 }
                 // A removed channel must never be resurrected by a follow-up.
-                require_placement(tx, &agent.placement, &agent.spec.target.repository)?;
+                if !project_agnostic_bot {
+                    require_placement(tx, &agent.placement, &agent.spec.target.repository)?;
+                }
                 let mut agent = agent;
                 // Worktree strips take no new panes. An agent the startup
                 // repair left in one keeps it while its pane is there; one
                 // whose pane is gone moves to its checkout's channel, where
                 // its pane reopens.
-                if let Placement::Worktree {
-                    repository: owner,
-                    path,
-                } = &agent.placement
+                if !project_agnostic_bot
+                    && let Placement::Worktree {
+                        repository: owner,
+                        path,
+                    } = &agent.placement
                     && !pane_in_placement(tx, &agent)?
                 {
                     let creator = match &agent.origin {
@@ -344,56 +353,63 @@ impl Registry {
                     )
                     .into());
                 }
-                let repository = repository_key(&spec.target.repository)?;
-                let exists: bool = tx
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM projects WHERE repository = ?1)",
-                        [&repository],
-                        |row| row.get(0),
-                    )
-                    .map_err(|error| error.to_string())?;
-                if !exists {
-                    return Err(format!(
-                        "{TARGET_PROJECT_NOT_OPEN}. `cagents project open {}` opens it",
-                        crate::process::shell_quote(
-                            &crate::workspace_model::primary_checkout(&spec.target.repository)
-                                .to_string_lossy()
+                let placement = if project_agnostic_bot {
+                    Placement::Worktree {
+                        repository: spec.target.repository.clone(),
+                        path: spec.target.directory.clone(),
+                    }
+                } else {
+                    let repository = repository_key(&spec.target.repository)?;
+                    let exists: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM projects WHERE repository = ?1)",
+                            [&repository],
+                            |row| row.get(0),
                         )
-                    )
-                    .into());
-                }
-                let mut left = None;
-                if let Destination::Saved(_, saved) = &request.destination {
-                    saved_conversation::require_unopened(
-                        tx,
-                        spec.provider,
-                        &saved.conversation,
-                        None,
-                    )?;
-                    left = saved_conversation::channel_of_failed_start(
-                        tx,
-                        &origin_json,
-                        spec,
-                        &saved.conversation,
-                    )?;
-                }
-                // Work placed in a worktree goes to its checkout's channel, made
-                // in this transaction so a refused submission leaves none.
-                let creator = match origin {
-                    Origin::Child { parent } => Some(*parent),
-                    _ => None,
-                };
-                // A saved conversation's channel is named after it rather
-                // than after the prompt that goes on with it, and a saved
-                // command's after the command.
-                let placement = match left {
-                    Some(channel) => Placement::Channel(channel),
-                    None => {
-                        let title = selection
-                            .title
-                            .map(str::to_owned)
-                            .or_else(|| request_title(request.subject()));
-                        place_new_agent(tx, spec, title, creator)?
+                        .map_err(|error| error.to_string())?;
+                    if !exists {
+                        return Err(format!(
+                            "{TARGET_PROJECT_NOT_OPEN}. `cagents project open {}` opens it",
+                            crate::process::shell_quote(
+                                &crate::workspace_model::primary_checkout(&spec.target.repository)
+                                    .to_string_lossy()
+                            )
+                        )
+                        .into());
+                    }
+                    let mut left = None;
+                    if let Destination::Saved(_, saved) = &request.destination {
+                        saved_conversation::require_unopened(
+                            tx,
+                            spec.provider,
+                            &saved.conversation,
+                            None,
+                        )?;
+                        left = saved_conversation::channel_of_failed_start(
+                            tx,
+                            &origin_json,
+                            spec,
+                            &saved.conversation,
+                        )?;
+                    }
+                    // Work placed in a worktree goes to its checkout's channel, made
+                    // in this transaction so a refused submission leaves none.
+                    let creator = match origin {
+                        Origin::Child { parent } => Some(*parent),
+                        _ => None,
+                    };
+                    // A saved conversation's channel is named after it rather
+                    // than after the prompt that goes on with it, and a saved
+                    // command's after the command.
+                    match left {
+                        Some(channel) => Placement::Channel(channel),
+                        None => {
+                            let title = selection
+                                .title
+                                .map(str::to_owned)
+                                .or_else(|| request_title(request.subject()));
+                            place_new_agent(tx, spec, title, creator)?
+                        }
                     }
                 };
                 let mut spec = spec.clone();
@@ -1387,6 +1403,9 @@ fn pane_in_placement(db: &Connection, agent: &Agent) -> Result<bool, String> {
 /// channel or worktree view is gone, or its pane left a view whose checkout,
 /// where the pane would reopen, is gone.
 fn placement_lost(db: &Connection, agent: &Agent) -> Result<bool, String> {
+    if super::is_project_agnostic_bot_agent(db, &agent.origin)? {
+        return Ok(false);
+    }
     let repository = &agent.spec.target.repository;
     match &agent.placement {
         Placement::Channel(channel) => Ok(!channel_open(db, *channel)?),

@@ -159,6 +159,7 @@ impl<T> std::ops::Deref for FastEq<T> {
 pub(super) struct SidebarProjectsProps {
     compact: bool,
     modal_open: bool,
+    bots_needing_attention: bool,
     drawn_followed_card: Option<CardId>,
     device: Option<String>,
     beside_start_page: bool,
@@ -188,6 +189,7 @@ impl SidebarProjectsProps {
         Self {
             compact,
             modal_open,
+            bots_needing_attention: model.bots.iter().any(SidebarBot::needs_attention),
             drawn_followed_card: state.drawn_followed_card(),
             device: model.device.clone(),
             beside_start_page: model.beside_start_page,
@@ -312,7 +314,6 @@ pub(super) fn view_inner<'a>(
                 compact,
                 width,
                 modal_open,
-                state.automation_attention,
                 shortcuts,
                 corner
                     .controls
@@ -322,8 +323,52 @@ pub(super) fn view_inner<'a>(
         )
         // The rule beneath the header runs on from the window's, across
         // the pane's own layer.
-        .push(design::window_horizontal_rule())
-        .push(
+        .push(design::window_horizontal_rule());
+
+    if state.nav.bot_mode {
+        content = content.push(
+            widget::container(bots::bot_mode_header(&model.bots, compact, modal_open))
+                .padding([0.0, space::XS]),
+        );
+        if !compact {
+            content = content.push(
+                widget::container(bots::bot_mode_search(&model.bots, state, modal_open))
+                    .class(theme::Container::Primary)
+                    .padding(design::with_vertical_rail(Padding::from([
+                        space::S,
+                        ROW_GUTTER,
+                    ]))),
+            );
+        }
+        content = content.push(bots::bot_mode_list(
+            &model.bots,
+            &state.nav,
+            compact,
+            modal_open,
+        ));
+    } else {
+        // Keep a stable child slot above Projects so hiding the Bots section
+        // during search/attention never shifts the search input's widget index
+        // and drops keyboard focus.
+        let bots_slot: Element<'_, SidebarAction> = match bots::section(
+            &model.bots,
+            &state.nav,
+            state.automation_attention,
+            compact,
+            modal_open,
+        ) {
+            Some(bots_section) => widget::container(bots_section)
+                .padding(if compact {
+                    Padding::from([space::XS, 0.0])
+                } else {
+                    design::with_vertical_rail(Padding::from([space::XS, space::XS]))
+                })
+                .width(Length::Fill)
+                .into(),
+            None => cosmic::iced::widget::Space::new().height(0.0).into(),
+        };
+        content = content.push(bots_slot);
+        content = content.push(
             widget::container(header(
                 model,
                 state,
@@ -335,67 +380,73 @@ pub(super) fn view_inner<'a>(
             .padding([0.0, space::XS]),
         );
 
-    if !compact && state.nav.controls_expanded && search_is_reachable(model, mode) {
-        content = content.push(
-            widget::container(search(state, modal_open))
-                .class(theme::Container::Primary)
-                // The field's edges are the rows' highlight edges below
-                // it, which keep the scrollbar's rail at their end.
-                .padding(design::with_vertical_rail(Padding::from([
-                    space::S,
-                    ROW_GUTTER,
-                ]))),
-        );
-    }
+        if !compact && state.nav.controls_expanded && search_is_reachable(model, mode) {
+            content = content.push(
+                widget::container(search(state, modal_open))
+                    .class(theme::Container::Primary)
+                    // The field's edges are the rows' highlight edges below
+                    // it, which keep the scrollbar's rail at their end.
+                    .padding(design::with_vertical_rail(Padding::from([
+                        space::S,
+                        ROW_GUTTER,
+                    ]))),
+            );
+        }
 
-    // Rows hold still while the pointer rests on the list (including the
-    // pinned Attention decision bar above it); see `ListHold`.
-    let project_area: Element<'a, SidebarAction> = widget::container(
-        // Panes outside every project are listed whatever became of opening a
-        // first one.
-        if !model.other_folders.is_empty()
-            || model.has_project_rows() && !matches!(model.data_state, SidebarDataState::Error(_))
-        {
-            crate::retained_subtree::view_pure(
-                SidebarProjectsProps::capture(model, state, compact, modal_open).with_width(width),
-                build_project_list,
-            )
-        } else {
-            body(model, state, compact, modal_open)
-        },
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into();
-    let bar = state.decision_bar();
-    let list_region: Element<'a, SidebarAction> = if bar.shown() {
-        widget::column::with_children(vec![
-            // Down goes on to the rows, as it does from the search field.
-            crate::interaction::focused_unclaimed_key(
-                decision_strip(state.decisions, bar, compact, modal_open),
-                |event| {
-                    crate::interaction::is_plain_down(event)
-                        .then_some(SidebarAction::FocusFirstSearchResult)
-                },
-            ),
-            project_area,
-        ])
+        // Rows hold still while the pointer rests on the list (including the
+        // pinned Attention decision bar above it); see `ListHold`.
+        let project_area: Element<'a, SidebarAction> = widget::container(
+            // Panes outside every project are listed whatever became of opening a
+            // first one.
+            if !model.other_folders.is_empty()
+                || model.has_project_rows()
+                    && !matches!(model.data_state, SidebarDataState::Error(_))
+            {
+                crate::retained_subtree::view_pure(
+                    SidebarProjectsProps::capture(model, state, compact, modal_open)
+                        .with_width(width),
+                    build_project_list,
+                )
+            } else {
+                body(model, state, compact, modal_open)
+            },
+        )
         .width(Length::Fill)
         .height(Length::Fill)
-        .into()
-    } else {
-        project_area
-    };
-    content = content.push(crate::interaction::hover_region(
-        list_region,
-        state.list_held(),
-        SidebarAction::ListHover,
-    ));
+        .into();
+        let bar = state.decision_bar();
+        let list_region: Element<'a, SidebarAction> = if bar.shown() {
+            widget::column::with_children(vec![
+                // Down goes on to the rows, as it does from the search field.
+                crate::interaction::focused_unclaimed_key(
+                    decision_strip(state.decisions, bar, compact, modal_open),
+                    |event| {
+                        crate::interaction::is_plain_down(event)
+                            .then_some(SidebarAction::FocusFirstSearchResult)
+                    },
+                ),
+                project_area,
+            ])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        } else {
+            project_area
+        };
+        content = content.push(crate::interaction::hover_region(
+            list_region,
+            state.list_held(),
+            SidebarAction::ListHover,
+        ));
+    }
     content = content.width(Length::Fill).height(Length::Fill);
 
     // The search field answers its own Escape. From any other control here,
-    // one that nothing else wants closes the field as well.
+    // Escape clears the Bot Mode filter first, then exits Bot Mode or closes
+    // the search field.
     let search_open = !compact && !modal_open && state.nav.controls_expanded;
+    let bot_mode_open = !modal_open && state.nav.bot_mode;
+    let bot_query_non_empty = bot_mode_open && !state.nav.bot_query.is_empty();
     design::docked_primary_layer(
         crate::interaction::layer(
             crate::interaction::focused_unclaimed_key(
@@ -403,8 +454,18 @@ pub(super) fn view_inner<'a>(
                     .width(Length::Fill)
                     .height(Length::Fill),
                 move |event| {
-                    (search_open && crate::interaction::is_plain_escape(event))
-                        .then_some(SidebarAction::ToggleControls)
+                    if !crate::interaction::is_plain_escape(event) {
+                        return None;
+                    }
+                    if bot_query_non_empty {
+                        Some(SidebarAction::BotSearchChanged(String::new()))
+                    } else if bot_mode_open {
+                        Some(SidebarAction::ExitBotMode)
+                    } else if search_open {
+                        Some(SidebarAction::ToggleControls)
+                    } else {
+                        None
+                    }
                 },
             ),
             // The pane's fill sets it apart from the content, as the
@@ -843,7 +904,7 @@ pub(super) fn search_toggle_lit(state: &SidebarState) -> bool {
 /// moving or maximizing the window is not a pane command, and [`gated`]'s
 /// reasoning - that a command the application refuses must not report itself
 /// enabled - does not reach them.
-fn window_gestures<'a>(
+pub(super) fn window_gestures<'a>(
     content: impl Into<Element<'a, SidebarAction>>,
 ) -> Element<'a, SidebarAction> {
     widget::mouse_area(content)
@@ -980,7 +1041,6 @@ pub(super) fn utilities<'a>(
     compact: bool,
     width: f32,
     modal_open: bool,
-    automation_attention: usize,
     shortcuts: &crate::settings::KeyboardShortcuts,
     controls: Option<WindowControls>,
 ) -> Element<'a, SidebarAction> {
@@ -1002,10 +1062,9 @@ pub(super) fn utilities<'a>(
     .on_press_maybe(gated(SidebarAction::ToggleProjects, modal_open))
     .id(Id::new("command.toggle-projects"))
     .into();
-    let [settings, automations, work] =
-        utility_controls(modal_open, automation_attention, Some(shortcuts));
+    let [settings, work] = utility_controls(modal_open, Some(shortcuts));
     if compact {
-        let children: Vec<Element<'a, SidebarAction>> = vec![toggle, settings, automations, work];
+        let children: Vec<Element<'a, SidebarAction>> = vec![toggle, settings, work];
         let rail = widget::column::with_children(children)
             .align_x(Alignment::Center)
             .spacing(space::XS)
@@ -1037,15 +1096,15 @@ pub(super) fn utilities<'a>(
             .width(Length::Fill)
             .into()
     };
-    // Four controls and the gaps about them, past the window's own.
-    let beside = 4.0 * design::PRIMARY_CONTROL_SIZE + 5.0 * space::XXS + 2.0 * space::XS;
+    // Three controls and the gaps about them, past the window's own.
+    let beside = 3.0 * design::PRIMARY_CONTROL_SIZE + 4.0 * space::XXS + 2.0 * space::XS;
     if let Some(controls) = controls
         && width < controls.width + beside
     {
         return window_gestures(
             widget::column::with_children(vec![
                 row(vec![fill(), toggle]).into(),
-                row(vec![settings, automations, work]).into(),
+                row(vec![settings, work]).into(),
             ])
             .width(Length::Fill),
         );
@@ -1058,15 +1117,14 @@ pub(super) fn utilities<'a>(
     });
     window_gestures(row(leading
         .into_iter()
-        .chain([settings, automations, work, fill(), toggle])
+        .chain([settings, work, fill(), toggle])
         .collect()))
 }
 
 fn utility_controls<'a>(
     modal_open: bool,
-    automation_attention: usize,
     shortcuts: Option<&crate::settings::KeyboardShortcuts>,
-) -> [Element<'a, SidebarAction>; 3] {
+) -> [Element<'a, SidebarAction>; 2] {
     let label = shortcuts.map_or_else(
         || crate::interaction::TipBody::from("Settings"),
         |shortcuts| {
@@ -1083,12 +1141,6 @@ fn utility_controls<'a>(
             .on_press_maybe(gated(SidebarAction::OpenSettings, modal_open))
             .id(stable_id("settings"))
             .into();
-    let automations = crate::ui_controls::counted(
-        crate::ui_controls::icon_button(Icon::Alarm, automations_label(automation_attention))
-            .on_press_maybe(gated(SidebarAction::OpenAutomations, modal_open))
-            .id(stable_id("automations")),
-        automation_attention,
-    );
     let work = crate::ui_controls::icon_button(
         Icon::Board,
         crate::interaction::RichTip::new("Work board")
@@ -1097,30 +1149,21 @@ fn utility_controls<'a>(
     .on_press_maybe(gated(SidebarAction::OpenWork, modal_open))
     .id(stable_id("work"))
     .into();
-    [settings, automations, work]
-}
-
-/// The Automations control's name, with the count its badge shows.
-fn automations_label(attention: usize) -> String {
-    match attention {
-        0 => "Automations".to_owned(),
-        1 => "Automations, 1 needs a look".to_owned(),
-        count => format!("Automations, {count} need a look"),
-    }
+    [settings, work]
 }
 
 // The standalone editor still mounts its utility controls below its file pane.
 pub(super) fn footer<'a>(compact: bool, modal_open: bool) -> Element<'a, SidebarAction> {
-    let [settings, automations, work] = utility_controls(modal_open, 0, None);
+    let [settings, work] = utility_controls(modal_open, None);
     if compact {
-        widget::column::with_children(vec![work, automations, settings])
+        widget::column::with_children(vec![work, settings])
             .align_x(Alignment::Center)
             .spacing(space::XS)
             .padding(space::XS)
             .width(Length::Fill)
             .into()
     } else {
-        widget::row::with_children(vec![work, automations, settings])
+        widget::row::with_children(vec![work, settings])
             .align_y(Alignment::Center)
             .padding(space::XS)
             .width(Length::Fill)
@@ -1231,7 +1274,13 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
     let without_projects = || match &props.first_project {
         SidebarDataState::Loading if whole_list => loading(),
         SidebarDataState::Error(message) if whole_list => error(message, compact, modal_open),
-        _ => empty(nav, compact, modal_open, props.beside_start_page),
+        _ => empty(
+            nav,
+            compact,
+            modal_open,
+            props.beside_start_page,
+            props.bots_needing_attention,
+        ),
     };
     if projects.is_empty() && unavailable.is_empty() && other_folders.is_empty() {
         return project_scroll(
@@ -1446,7 +1495,7 @@ pub(super) fn pinned_header_fill(theme: &cosmic::Theme) -> cosmic::iced::Color {
 
 /// The pane's own fill, as [`crate::design::docked_primary`] draws it, which
 /// rows passing an edge of the list fade into.
-fn pane_fill(theme: &cosmic::Theme) -> cosmic::iced::Color {
+pub(super) fn pane_fill(theme: &cosmic::Theme) -> cosmic::iced::Color {
     cosmic::iced::Color::from(theme.cosmic().primary(theme.transparent).base)
 }
 
@@ -1514,6 +1563,7 @@ pub(super) fn empty(
     compact: bool,
     modal_open: bool,
     beside_start_page: bool,
+    bots_needing_attention: bool,
 ) -> Element<'static, SidebarAction> {
     let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
     let (icon_name, title, detail, action_label, action) = if searching {
@@ -1532,6 +1582,13 @@ pub(super) fn empty(
                 "",
                 "Open folder",
                 SidebarAction::OpenRepositoryPicker,
+            ),
+            SidebarFilter::Attention if bots_needing_attention => (
+                Icon::Check,
+                "No projects need attention",
+                "Bots needing attention are listed above.",
+                "Show all",
+                SidebarAction::SetFilter(SidebarFilter::All),
             ),
             SidebarFilter::Attention => (
                 Icon::Check,
@@ -1646,7 +1703,7 @@ impl RowGrid {
         }
     }
 
-    const fn child(compact: bool) -> Self {
+    pub(super) const fn child(compact: bool) -> Self {
         Self {
             kind: RowKind::Child,
             compact,
@@ -1671,7 +1728,7 @@ impl RowGrid {
     /// with the content and leaves the two touching exactly as before. The
     /// compact rail mirrors the scrollbar's rail on the left, which leaves
     /// exactly [`rail::CELL_WIDTH`] centred in the pane.
-    fn list_padding(compact: bool) -> Padding {
+    pub(super) fn list_padding(compact: bool) -> Padding {
         design::with_vertical_rail(if compact {
             Padding {
                 top: ROW_GUTTER,
@@ -1686,7 +1743,7 @@ impl RowGrid {
 
     /// Leading icon slot, then the label across the rest of the row, ended
     /// by the row's one mark while there is one.
-    fn content<'a>(
+    pub(super) fn content<'a>(
         self,
         icon: impl Into<Element<'a, SidebarAction>>,
         label: Option<Element<'a, SidebarAction>>,
@@ -1726,7 +1783,7 @@ impl RowGrid {
     }
 
     /// A rail row's content: its glyph and corner badges, and nothing else.
-    fn rail<'a>(
+    pub(super) fn rail<'a>(
         self,
         glyph: impl Into<Element<'a, SidebarAction>>,
         badges: rail::Badges,
@@ -1738,7 +1795,7 @@ impl RowGrid {
     }
 
     /// The button a row is: one height, one inset, one width rule.
-    fn control<'a>(
+    pub(super) fn control<'a>(
         self,
         content: RowContent<'a>,
         selected: bool,
@@ -1759,7 +1816,7 @@ impl RowGrid {
     }
 
     /// Navigation rows share the entire list width and the same icon column.
-    fn mount<'a>(
+    pub(super) fn mount<'a>(
         self,
         control: impl Into<Element<'a, SidebarAction>>,
     ) -> Element<'a, SidebarAction> {
@@ -3637,7 +3694,7 @@ impl RowInk {
         }
     }
 
-    fn text_class(self) -> theme::Text {
+    pub(super) fn text_class(self) -> theme::Text {
         match self {
             Self::Full | Self::Idle => theme::Text::default(),
             Self::Muted => theme::Text::Custom(design::muted_text),

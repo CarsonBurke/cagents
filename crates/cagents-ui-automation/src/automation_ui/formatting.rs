@@ -22,7 +22,11 @@ pub(super) fn standing(
             if let Some(next) = &automation.next {
                 facts.push(format!("Next: {}", next_moment(calendar, next, zone)).into());
             }
-            facts.push(crate::ui_controls::display_path(directory));
+            if definition.bot.project_agnostic {
+                facts.push("Project-agnostic".into());
+            } else {
+                facts.push(crate::ui_controls::display_path(directory));
+            }
         }
         When::PermissionPrompt { scope }
         | When::PullRequestMerged { scope }
@@ -40,6 +44,22 @@ pub(super) fn standing(
                 facts.push(format!("Up to {at_once} at once").into());
             }
         }
+        When::External { .. } | When::ShellCommand { .. } => {
+            facts.push(definition.when.trigger_summary().into());
+            if definition.bot.project_agnostic {
+                facts.push("Project-agnostic".into());
+            } else if !directory.as_os_str().is_empty() {
+                facts.push(crate::ui_controls::display_path(directory));
+            }
+        }
+    }
+    if !definition.bot.extra_triggers.is_empty() {
+        let count = definition.bot.extra_triggers.len();
+        facts.push(if count == 1 {
+            "+1 trigger".into()
+        } else {
+            format!("+{count} triggers").into()
+        });
     }
     facts.join(" · ")
 }
@@ -73,7 +93,7 @@ pub(super) fn launch_description<'a>(
     let mut facts: Vec<(&'static str, String)> = Vec::new();
     if !now {
         facts.push((
-            "Starts",
+            "Trigger",
             match &definition.when {
                 When::Schedule(_) => when_description(&definition.when, calendar),
                 When::PermissionPrompt { scope }
@@ -83,8 +103,21 @@ pub(super) fn launch_description<'a>(
                     definition.when.event_summary().unwrap_or_default(),
                     scope.label().to_lowercase()
                 ),
+                When::External { .. } | When::ShellCommand { .. } => {
+                    definition.when.trigger_summary()
+                }
             },
         ));
+        if !definition.bot.extra_triggers.is_empty() {
+            let extras = definition
+                .bot
+                .extra_triggers
+                .iter()
+                .map(|when| when_description(when, calendar))
+                .collect::<Vec<_>>()
+                .join("\n");
+            facts.push(("Extra triggers", extras));
+        }
     }
     facts.extend([
         (
@@ -501,6 +534,9 @@ pub(super) fn input<'a>(
 /// Which project a list row's automation belongs to. One an event in every
 /// project starts belongs to none: its agent runs in whichever is open.
 pub(super) fn scope_label(row: &Summary) -> std::borrow::Cow<'_, str> {
+    if row.project_agnostic {
+        return "Project-agnostic".into();
+    }
     match row.event.as_ref().and_then(When::scope) {
         Some(PromptScope::Everywhere) => "Every project".into(),
         _ => crate::ui_controls::display_path(&row.directory),
@@ -645,6 +681,7 @@ pub fn when_description(when: &When, calendar: &Calendar) -> String {
         When::PermissionPrompt { .. }
         | When::PullRequestMerged { .. }
         | When::StewardQueue { .. } => when.event_summary().unwrap_or_default().to_owned(),
+        When::External { .. } | When::ShellCommand { .. } => when.trigger_summary(),
     }
 }
 

@@ -576,6 +576,7 @@ fn an_automation_check_keeps_the_worktree_and_its_sessions() {
                 timezone: "America/Vancouver".into(),
             }),
             builtin: None,
+            bot: Default::default(),
             visibility: None,
             session_mode: SessionMode::Fresh,
             reuse_minutes: None,

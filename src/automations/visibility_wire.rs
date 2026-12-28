@@ -55,6 +55,18 @@ struct BaselineSummary {
     builtin: Option<builtin::Reference>,
     #[serde(skip)]
     command: Option<Uuid>,
+    #[serde(skip)]
+    pinned: bool,
+    #[serde(skip)]
+    project_agnostic: bool,
+    #[serde(skip)]
+    trigger_label: Option<String>,
+    #[serde(skip)]
+    trigger_count: usize,
+    #[serde(skip)]
+    channel: Option<ChannelId>,
+    #[serde(skip)]
+    reuse_agent: Option<AgentId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -99,6 +111,8 @@ struct BaselineFiring {
     command: Option<String>,
     #[serde(skip)]
     agreed_command: Option<u64>,
+    #[serde(skip)]
+    trigger_source: Option<String>,
 }
 
 fn baseline_visibility() -> Visibility {
@@ -187,6 +201,7 @@ impl<'de> Deserialize<'de> for Definition {
             precheck: baseline.precheck,
             visibility: None,
             builtin: None,
+            bot: BotOptions::default(),
         })
     }
 }

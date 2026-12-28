@@ -173,7 +173,7 @@ impl Registry {
             return Ok(None);
         };
         let elsewhere = elsewhere.flatten();
-        let keeps_channel = elsewhere.is_none();
+        let keeps_channel = elsewhere.is_none() && !definition.is_project_agnostic();
         let launch = open_launch(&tx, &mut automation, &definition, elsewhere)?;
         if !super::super::execution::rehome_automation_agent(
             &tx,

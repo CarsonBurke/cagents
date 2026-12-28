@@ -91,6 +91,7 @@ fn saved_registry(directory: &Path) -> PathBuf {
                     timezone: "America/Vancouver".into(),
                 }),
                 builtin: None,
+                bot: Default::default(),
                 visibility: None,
                 session_mode: SessionMode::Reuse,
                 reuse_minutes: None,

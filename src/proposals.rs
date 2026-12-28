@@ -179,6 +179,7 @@ mod tests {
             command: None,
             precheck: None,
             builtin: None,
+            bot: Default::default(),
         };
         let target = Uuid::nil();
         let approved = crate::automations::Proposal {

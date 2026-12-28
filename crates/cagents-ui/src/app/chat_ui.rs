@@ -636,9 +636,6 @@ pub(super) struct ProjectionInputs {
     activity: Option<crate::agent::Activity>,
     /// What the pane's agent is doing, which also follows its connection.
     standing: Option<(Provider, crate::agent::standing::Standing)>,
-    /// Whether its turn was asked to stop, which the standing leaves out of an
-    /// agent that isn't reported at work.
-    stopping: bool,
     attention: sidebar::AttentionSummary,
     decisions: sidebar::DecisionSummary,
     /// The revision of what panes' agents will run by themselves and left
@@ -682,8 +679,6 @@ impl ProjectionInputs {
             }),
             activity: card.and_then(|card| app.sidebar_state.card_activity(card)),
             standing: scope.card(app).and_then(|state| app.card_agent(state)),
-            stopping: card
-                .is_some_and(|card| app.cards.get(&card).is_some_and(super::standing::stopping)),
             attention: card.map_or_else(Default::default, |card| {
                 app.sidebar_state.card_attention(card)
             }),
@@ -1167,6 +1162,9 @@ impl PendingCompletedChatQueues {
 
 pub(super) struct State {
     channel_names: HashMap<Target, ChannelNameObservation>,
+    /// What the full projection last read of each chat for the rows that
+    /// speak for it.
+    pub(super) projected_readings: HashMap<CardId, super::standing::ChatReading>,
     /// Opening-name reads belonging to each pane's conversation.
     opening_names: HashMap<(CardId, String), opening_name::ReadState>,
     /// The Muse conversations whose saved titles were checked.
@@ -1290,6 +1288,10 @@ pub(super) struct State {
     restored_queues: HashMap<CardId, RestoredQueue>,
     /// Complete queue recoveries awaiting their first ordered workspace offer.
     pub(super) pending_queue_checkpoints: HashSet<(CardId, ExitedQueueKey)>,
+    /// The conversation each of the workspace's `returned_chat_queues` was left
+    /// in, where this window knows it. The saved checkpoint doesn't name it, so
+    /// after a restart it is known only while the pane still has that chat.
+    returned_queue_conversations: HashMap<(CardId, ExitedQueueKey), kept_draft::QueueConversation>,
     /// An authenticated exit can be delivered before its start installs the runtime.
     completed_queues: HashMap<CardId, PendingCompletedChatQueues>,
     /// The chats whose docked queue the reader folded, so that each action
@@ -1397,6 +1399,7 @@ impl Default for State {
         Self {
             image_dialog: None,
             channel_names: HashMap::new(),
+            projected_readings: HashMap::new(),
             opening_names: HashMap::new(),
             checked_titles: HashSet::new(),
             sender,
@@ -1444,6 +1447,7 @@ impl Default for State {
             waiting: HashMap::new(),
             restored_queues: HashMap::new(),
             pending_queue_checkpoints: HashSet::new(),
+            returned_queue_conversations: HashMap::new(),
             completed_queues: HashMap::new(),
             folded_queues: HashSet::new(),
             confirmed_losses: HashMap::new(),
@@ -1496,6 +1500,19 @@ impl State {
             .held_for_update
             .clone_from(&workspace.chat_update_held);
         state.unconfirmed.clone_from(&workspace.chat_unconfirmed);
+        for card in workspace.cards.iter() {
+            if let CardKind::Chat(session) = &card.kind
+                && let Some(queues) = workspace.returned_chat_queues.get(&card.id)
+                && let Some(conversation) = kept_draft::QueueConversation::of(session)
+            {
+                state.returned_queue_conversations.extend(
+                    queues
+                        .keys()
+                        .filter(|(source, _)| *source == session.id)
+                        .map(|key| ((card.id, *key), conversation.clone())),
+                );
+            }
+        }
         state
             .draft_deliveries
             .clone_from(&workspace.chat_draft_deliveries);
@@ -1611,6 +1628,7 @@ impl State {
             // Offered again once its page is gone, to let go of what started.
             held_ready: _,
             pending_queue_checkpoints: _,
+            returned_queue_conversations: _,
             update_recovery: _,
             reattach: _,
             held_workspace_transitions: _,
@@ -1625,6 +1643,8 @@ impl State {
             filed_turn: _,
             // Each goes with its answer.
             session_links_sought: _,
+            // Each full projection notes them anew, without the card.
+            projected_readings: _,
         } = self;
 
         channel_names.retain(|target, _| target.card != card);

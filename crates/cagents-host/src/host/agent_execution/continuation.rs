@@ -1572,7 +1572,7 @@ impl Continuations {
     /// Whether the conversation of `wait`, which `handle` runs, can go on now.
     /// Otherwise when to look again: at that time, or at the next edge.
     fn ready(wait: &LimitWait, handle: &runtime::Handle, now: u64) -> Result<(), Option<u64>> {
-        if !handle.takes_courier() || !handle.requests().is_empty() {
+        if !handle.takes_courier_for_limit_move() || !handle.requests().is_empty() {
             // A message the person queued goes first, and a question waits
             // for its answer. Either ends in an edge.
             return Err(None);
@@ -1833,6 +1833,9 @@ struct Outcome {
     successor: Option<chat::Session>,
     /// Whether that process has the other account.
     moved: bool,
+    /// Whether the move carried and sent a limit-held queue onto the successor
+    /// in place of sending a continuation prompt.
+    continued_queue: bool,
     /// The account it could not move to.
     failed: Option<AccountId>,
     /// The account its history can't go to, which only moving it showed.
@@ -1847,6 +1850,7 @@ impl Outcome {
             after,
             successor: None,
             moved: false,
+            continued_queue: false,
             failed: None,
             closed_to: None,
             why: None,
@@ -2743,7 +2747,7 @@ impl<'a> Attempt<'a> {
         // Its provider may tell the agent of each, in a turn that is refused
         // as the last one was.
         let ended = until(CONFIRM, original, |snapshot| {
-            live(snapshot).is_empty() && original.takes_courier()
+            live(snapshot).is_empty() && original.takes_courier_for_limit_move()
         });
         if ended.is_none() || !signed_out(provider, original) {
             return false;
@@ -2878,9 +2882,11 @@ impl<'a> Attempt<'a> {
         let given = &self.given_back(kept, &replacement);
         let started = match original {
             Some(original) => self.recover(source, original, replacement, &choice, kept, given),
-            None => self.recover_removed(source, replacement, &choice.account, given),
+            None => self
+                .recover_removed(source, replacement, &choice.account, given)
+                .map(|started| (started, None)),
         };
-        let started = match started {
+        let (started, carried_queue) = match started {
             Ok(started) => started,
             Err(outcome) => {
                 // Where it stays, it has its console back.
@@ -2930,6 +2936,9 @@ impl<'a> Attempt<'a> {
         }
         consoles::open(self.host, successor, self.wait.run);
         if self.during(|moving| moving.closed) {
+            if let Some(carried) = carried_queue {
+                carried.release_for_person(self.host, &started);
+            }
             // Nothing is asked of it, so it needs no settings.
             return Outcome {
                 successor: Some(started),
@@ -2938,6 +2947,9 @@ impl<'a> Attempt<'a> {
             };
         }
         if pick.is_some_and(|pick| pick.unsent.is_some()) {
+            if let Some(carried) = carried_queue {
+                carried.release_for_person(self.host, &started);
+            }
             // The person still has the message, and sends it themselves.
             if let Err(error) = self
                 .handle(&started)
@@ -2953,6 +2965,52 @@ impl<'a> Attempt<'a> {
         }
         // A window can have gone away with what it held since the look above.
         followups.carry_over(chat, successor);
+        if let Some(carried) = carried_queue {
+            self.wait.session = started.clone();
+            self.wait.on = Some(choice.account.id());
+            self.went_on(&choice.account, choice.left, choice.score);
+            // Save where the conversation moved before submitting the carried
+            // queue so the registry never stays pointing at the closed source.
+            let sent = match self.save_arrival() {
+                Ok(true) => self.send_carried_queue(&started, given, carried),
+                Ok(false) => {
+                    carried.release_for_person(self.host, &started);
+                    Ok((After::Over, false))
+                }
+                Err(error) => {
+                    tracing::warn!(%chat, successor = %started.id, %error, "cannot save where a limited conversation moved");
+                    carried.release_for_person(self.host, &started);
+                    Ok((After::Over, false))
+                }
+            };
+            let mut why = None;
+            let (after, continued_queue) = match sent {
+                Ok(result) => {
+                    tracing::info!(%chat, successor = %started.id, ?result, "a limited conversation carried its held queue onto another account");
+                    result
+                }
+                Err(error) => {
+                    tracing::warn!(%chat, successor = %started.id, %error, "a moved conversation could not send its carried queue");
+                    why = Some(error);
+                    // Unsent prompts were already restored to the archive and
+                    // closed handle; settle without retrying CONTINUE_ON_ACCOUNT
+                    // ahead of them.
+                    let after = if self.lacks_settings(&started, given) {
+                        After::Stays
+                    } else {
+                        After::Over
+                    };
+                    (after, false)
+                }
+            };
+            return Outcome {
+                successor: Some(started),
+                moved: true,
+                continued_queue,
+                why,
+                ..Outcome::after(after)
+            };
+        }
         let why = match picked {
             Some(Cause::SignIn) => chat::CONTINUE_SIGNED_OUT,
             _ if choice.leaves == Leaves::Listed && self.wait.waits_for_usage() => {
@@ -3180,7 +3238,7 @@ impl<'a> Attempt<'a> {
         choice: &Choice,
         kept: &Kept,
         given: &Kept,
-    ) -> Result<chat::Session, Box<Outcome>> {
+    ) -> Result<(chat::Session, Option<super::super::chat::CarriedLimitQueue>), Box<Outcome>> {
         let chat = self.chat;
         // The same login is no other account than the one it holds to.
         let chosen = self.begin.pick.is_some() || choice.leaves == Leaves::Duplicate;
@@ -3210,7 +3268,7 @@ impl<'a> Attempt<'a> {
         // changed while an account was chosen is looked at again with those.
         let at_rest = |snapshot: &chat::Snapshot| {
             Turn::of(self.host, chat) == self.turn
-                && original.takes_courier()
+                && original.takes_courier_for_limit_move()
                 && kept.shows_in(self.host, &conversation, snapshot)
                 // Someone who has signed in again needs no other account.
                 && self.begin.pick.as_ref().is_none_or(|pick| {
@@ -3269,6 +3327,7 @@ impl<'a> Attempt<'a> {
             return Err(Outcome::after(After::Look).into());
         };
         let generation = snapshot.generation;
+        let mut carried_queue = None;
         let recovered = super::super::chat::recover_account(
             self.host,
             EXECUTION_CLIENT,
@@ -3282,13 +3341,16 @@ impl<'a> Attempt<'a> {
                 chosen,
                 // This attempt gives them back before it asks it anything.
                 keeps_settings: false,
+                carried_queue: Some(&mut carried_queue),
             }),
             // As for any conversation the daemon opens by itself. The original's
             // names the account it leaves.
             Default::default(),
         );
         let failure = match recovered {
-            Ok(ServerResponse::ChatAttached { session, .. }) => return Ok(session),
+            Ok(ServerResponse::ChatAttached { session, .. }) => {
+                return Ok((session, carried_queue));
+            }
             Ok(_) => "The daemon did not attach the moved conversation".to_owned(),
             Err(failure) => {
                 // One not admitted never came to close the original. Where
@@ -3532,6 +3594,146 @@ impl<'a> Attempt<'a> {
         Ok(self.wait.on.as_ref().is_some_and(|on| left.contains(on)))
     }
 
+    /// Restores settings on `started` and submits limit-held `carried`
+    /// messages in order (`PromptMode::Send` for the first, `PromptMode::Queue`
+    /// for the rest). A prompt leaves `exited_queue_archive` only once
+    /// `started` has taken it, so a daemon that ends in between returns it to
+    /// the person as one that may have gone rather than losing it. What isn't
+    /// sent is released to subscribers on `started`.
+    fn send_carried_queue(
+        &mut self,
+        started: &chat::Session,
+        kept: &Kept,
+        carried: super::super::chat::CarriedLimitQueue,
+    ) -> Result<(After, bool), String> {
+        let handle = match self.handle(started) {
+            Ok(handle) => handle,
+            Err(error) => {
+                carried.release_for_person(self.host, started);
+                return Err(error);
+            }
+        };
+        let turn = handle.turn_generation();
+        match self.restore(started.id, &handle, kept) {
+            Ok(true) => {}
+            Ok(false) => {
+                carried.release_for_person(self.host, started);
+                return Ok((After::Over, false));
+            }
+            Err(error) => {
+                carried.release_for_person(self.host, started);
+                return Err(error);
+            }
+        }
+        let mut carried = Some(carried);
+        let outcome = mailbox::with_open_control(self.host, || {
+            let mut carried = carried.take().expect("carried queue taken once");
+            if self.ended() || self.wrote() || handle.turn_generation() != turn {
+                carried.release_for_person(self.host, started);
+                return Ok((After::Over, false));
+            }
+            // Persist `WaitPhase::Asking` and clear `unsaid` BEFORE the first
+            // submit so a crash/restart never sends `CONTINUE_ON_ACCOUNT` on
+            // top of the first carried prompt.
+            self.wait.phase = WaitPhase::Asking;
+            self.wait.unsaid.take();
+            match self.save() {
+                Ok(true) => {}
+                Ok(false) => {
+                    carried.release_for_person(self.host, started);
+                    return Ok((After::Over, false));
+                }
+                Err(error) => {
+                    carried.release_for_person(self.host, started);
+                    return Err(error);
+                }
+            }
+            self.mode_given(started, kept);
+            let mut messages = std::collections::VecDeque::from(carried.take_messages());
+            // From here the archive alone holds them, each until the
+            // successor has taken it.
+            if let Err(error) = carried.save_remainder(self.host, messages.make_contiguous()) {
+                carried.release_for_person(self.host, started);
+                return Err(error);
+            }
+            let mut sent_any = false;
+            while let Some(message) = messages.pop_front() {
+                let mode = if sent_any {
+                    chat::PromptMode::Queue
+                } else {
+                    chat::PromptMode::Send
+                };
+                let command = Command::Prompt {
+                    text: message.text.clone(),
+                    attachments: message.attachments.clone(),
+                    mode,
+                };
+                #[cfg(test)]
+                let submitted = match before_carried_submit(started, &message, sent_any) {
+                    Some(forced) => forced,
+                    None => super::submit_work(Some(self.host), started.id, &handle, || {
+                        handle.try_command(command)
+                    }),
+                };
+                #[cfg(not(test))]
+                let submitted = super::submit_work(Some(self.host), started.id, &handle, || {
+                    handle.try_command(command)
+                });
+                if let Err(error) = submitted {
+                    let unacknowledged = matches!(error, runtime::Rejection::Unacknowledged(_));
+                    // The archive still holds this one and what follows it.
+                    carried.release_for_person(self.host, started);
+                    if sent_any || unacknowledged {
+                        tracing::warn!(
+                            chat = %self.chat,
+                            successor = %started.id,
+                            error = %String::from(error),
+                            "carried prompt delivery was uncertain or stopped mid-queue; remaining prompts were surfaced to the person"
+                        );
+                        return Ok((After::Over, sent_any));
+                    }
+                    return Err(String::from(error));
+                }
+                sent_any = true;
+                if let Err(error) = carried.save_remainder(self.host, messages.make_contiguous()) {
+                    // Sending more would leave more of them saved as unsent.
+                    // The person sees what may have gone and decides.
+                    tracing::warn!(
+                        chat = %self.chat,
+                        successor = %started.id,
+                        %error,
+                        "could not save which carried prompts were handed over"
+                    );
+                    carried.release_for_person(self.host, started);
+                    return Ok((After::Over, true));
+                }
+                #[cfg(test)]
+                if after_carried_submit(started, sent_any) {
+                    return Ok((After::Unsure, true));
+                }
+            }
+            if carried.has_preserved_earlier() {
+                carried.release_for_person(self.host, started);
+            }
+            if self.ended() {
+                unfinished::stopping(self.host, Some(started.id), &handle, || {
+                    handle.try_command(Command::Interrupt)
+                })
+                .map_err(String::from)?;
+            }
+            Ok((After::Over, true))
+        });
+        match outcome {
+            Some(result) => result,
+            None => {
+                if let Some(carried) = carried.take() {
+                    carried.release_for_person(self.host, started);
+                }
+                Err("the daemon is closing".into())
+            }
+        }
+    }
+
     /// Sends `prompt` to the conversation once it has the settings it had,
     /// unless the person has ended it or written first. It is asked `here`,
     /// in the process this attempt found or opened with those settings, or in
@@ -3572,6 +3774,50 @@ impl<'a> Attempt<'a> {
                     .is_some()
             {
                 return self.give_way(started, turn, here);
+            }
+            if here && handle.limit_held_queue() {
+                if !self.is_current()? {
+                    return Ok(After::Look);
+                }
+                // A daemon that ends from here on doesn't know whether it was
+                // asked, and one that doesn't get here knows it was not.
+                self.wait.phase = WaitPhase::Asking;
+                let unsaid = self.wait.unsaid.take();
+                if !self.save()? {
+                    return Ok(After::Look);
+                }
+                let sent = super::submit_work(Some(self.host), started.id, &handle, || {
+                    handle.send_limit_held_queue_now()
+                });
+                match sent {
+                    Ok(()) => {
+                        self.mode_given(started, kept);
+                        self.continuations.asked(self.wait.lineage, refused_before);
+                        if self.ended() {
+                            unfinished::stopping(self.host, Some(started.id), &handle, || {
+                                handle.try_command(Command::Interrupt)
+                            })
+                            .map_err(String::from)?;
+                        }
+                        return Ok(After::Asked);
+                    }
+                    Err(runtime::Rejection::Refused(_)) if !handle.limit_held_queue() => {
+                        self.wait.phase = WaitPhase::Waiting;
+                        self.wait.unsaid = unsaid;
+                        let _ = self.save()?;
+                        return Ok(After::Look);
+                    }
+                    other => {
+                        if let Some(after) = ask_outcome(started.id, other, || {
+                            self.wait.phase = WaitPhase::Waiting;
+                            self.wait.unsaid = unsaid;
+                            self.save().map(drop)
+                        })? {
+                            return Ok(after);
+                        }
+                        return Ok(After::Asked);
+                    }
+                }
             }
             if let Some(run) = self.wait.run {
                 if !self.is_current()? {
@@ -3993,6 +4239,7 @@ fn carry_picked(
         return match outcome.after {
             // Whether it was asked may not be known, and it is asked once.
             After::Asked | After::Unsure => Ok(ChatContinueOnReply::Continued),
+            After::Over if outcome.continued_queue => Ok(ChatContinueOnReply::Continued),
             _ if yielded || press.withdrawn() => Ok(withdrawn),
             _ if outcome.moved => Err(
                 "The chat is on that account now, but it couldn't be asked to go on. Send it a message to continue.".into(),
@@ -4197,8 +4444,16 @@ fn stays_for(
             Some("This chat is waiting for your answer. Answer it first.")
         } else if left == Cause::Usage && !handle.background_subagents().is_empty() {
             Some("A subagent is still working here. Try again once it has finished, so its work isn't lost.")
-        } else if !handle.takes_courier() {
-            Some("This chat is working or has a message waiting. Try again once it stops.")
+        } else if !handle.takes_courier_for_limit_move() {
+            if handle.is_idle() {
+                if left == Cause::SignIn {
+                    Some("This chat has a message waiting. Sign in again, or send or remove the waiting messages before changing accounts.")
+                } else {
+                    Some("This chat has a message waiting. Send or remove the waiting messages before changing accounts.")
+                }
+            } else {
+                Some("This chat is working or has a message waiting. Try again once it stops.")
+            }
         } else if loses_schedule(handle, now()) {
             Some("This chat has something scheduled that would be lost on another account. Sign in again or wait for usage to keep it.")
         } else {
@@ -6981,6 +7236,43 @@ impl Moved {
             None => format!("{on} {from} was out."),
         }
     }
+}
+
+#[cfg(test)]
+type BeforeCarriedSubmitHook = Box<
+    dyn FnMut(&chat::Session, &chat::QueuedMessage, bool) -> Option<Result<(), runtime::Rejection>>
+        + Send,
+>;
+
+#[cfg(test)]
+static BEFORE_CARRIED_SUBMIT: Mutex<Option<BeforeCarriedSubmitHook>> = Mutex::new(None);
+
+#[cfg(test)]
+fn before_carried_submit(
+    started: &chat::Session,
+    message: &chat::QueuedMessage,
+    sent_any: bool,
+) -> Option<Result<(), runtime::Rejection>> {
+    let mut guard = BEFORE_CARRIED_SUBMIT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    guard
+        .as_mut()
+        .and_then(|hook| hook(started, message, sent_any))
+}
+
+#[cfg(test)]
+type AfterCarriedSubmitHook = Box<dyn FnMut(&chat::Session, bool) -> bool + Send>;
+
+#[cfg(test)]
+static AFTER_CARRIED_SUBMIT: Mutex<Option<AfterCarriedSubmitHook>> = Mutex::new(None);
+
+#[cfg(test)]
+fn after_carried_submit(started: &chat::Session, sent_any: bool) -> bool {
+    let mut guard = AFTER_CARRIED_SUBMIT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    guard.as_mut().is_some_and(|hook| hook(started, sent_any))
 }
 
 #[cfg(test)]

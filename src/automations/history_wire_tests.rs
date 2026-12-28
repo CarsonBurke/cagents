@@ -32,6 +32,7 @@ fn counted_wire_firing() -> Firing {
         stopped_by: None,
         command: None,
         agreed_command: None,
+        trigger_source: None,
     }
 }
 #[test]
@@ -225,5 +226,94 @@ fn a_run_says_in_one_sentence_which_account_it_went_to_and_why() {
     assert_eq!(
         says(ended, false, None),
         "Ran on Work with 60% left when it started. Every account may run out, and this one holds up the least work."
+    );
+}
+
+#[test]
+fn bot_trigger_summary_handles_multibyte_utf8_and_redacts_list_shell_commands() {
+    let command = "wacli-ai poll --filter '🤖 café 🚀 日本語テスト 1234567890'";
+    let when = When::ShellCommand {
+        command: command.to_owned(),
+        interval_seconds: 60,
+        timeout_seconds: 30,
+    };
+    let summary = when.trigger_summary();
+    assert!(summary.starts_with("Every 1m · "));
+    assert!(summary.ends_with('…'));
+
+    let redacted = when.list_redacted();
+    assert_eq!(
+        redacted,
+        When::ShellCommand {
+            command: String::new(),
+            interval_seconds: 60,
+            timeout_seconds: 30,
+        }
+    );
+    assert_eq!(redacted.trigger_summary(), "Shell command · every 1m");
+}
+
+#[test]
+fn external_trigger_validation_and_project_agnostic_scope_rules() {
+    assert!(
+        ExternalTrigger {
+            input: Some("ok".into()),
+            source: Some("wacli-ai".into()),
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        ExternalTrigger {
+            input: Some("ok".into()),
+            source: Some("bad\nsource".into()),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        ExternalTrigger {
+            input: Some("x".repeat(MAX_TRIGGER_INPUT_BYTES + 1)),
+            source: None,
+        }
+        .validate()
+        .is_err()
+    );
+
+    let def = Definition {
+        name: "Watcher".into(),
+        prompt: "Check prompts".into(),
+        command: None,
+        agent: crate::agent_execution::Spec {
+            provider: crate::agent::Provider::Claude,
+            account: None,
+            target: crate::agent_execution::Target {
+                repository: std::path::PathBuf::new(),
+                directory: std::path::PathBuf::new(),
+                placement: None,
+            },
+            surface: crate::agent_execution::Surface::Chat,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+        },
+        account_chosen: false,
+        when: When::PermissionPrompt {
+            scope: PromptScope::Project,
+        },
+        session_mode: SessionMode::Reuse,
+        reuse_minutes: None,
+        precheck: None,
+        visibility: None,
+        builtin: None,
+        bot: BotOptions {
+            pinned: true,
+            project_agnostic: true,
+            extra_triggers: Vec::new(),
+        },
+    };
+    assert!(
+        def.validate().is_err(),
+        "project-agnostic bots cannot scope events to a single project"
     );
 }

@@ -2452,32 +2452,34 @@ fn the_wake_of_a_slow_start_that_finished_changes_its_row() {
     }
 }
 
+/// Scrolls the workspace to `offset`, as the person does.
+fn scroll_workspace(app: &mut Cagents, offset: f32) {
+    use crate::workspace_widget::{ViewportSample, WorkspaceViewportEvent};
+    let generation = app.workspace_view_generation;
+    drop(app.update(Message::Viewport {
+        generation,
+        event: WorkspaceViewportEvent::Scrolled(ViewportSample {
+            offset,
+            width: 600.0,
+            user_input: true,
+        }),
+    }));
+}
+
 /// Only a chat on screen says that it is starting, and scrolling, which
 /// otherwise refreshes no row, takes it off screen and brings it back.
 #[test]
 fn scrolling_a_starting_chat_away_changes_its_row() {
     use crate::agent::{Activity, ActivityState, standing::Standing};
     use crate::app::terminal_output_tests::projections;
-    use crate::workspace_widget::{ViewportSample, WorkspaceViewportEvent};
     let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     app.sidebar_state
         .set_card_activity(card, Activity::new(Provider::Codex, ActivityState::Idle));
     for _ in 0..3 {
         live_chat(&mut app, None);
     }
-    let scroll = |app: &mut Cagents, offset| {
-        let generation = app.workspace_view_generation;
-        drop(app.update(Message::Viewport {
-            generation,
-            event: WorkspaceViewportEvent::Scrolled(ViewportSample {
-                offset,
-                width: 600.0,
-                user_input: true,
-            }),
-        }));
-    };
     let standing = |app: &Cagents| app.card_agent(app.card_state(card).unwrap()).unwrap().1;
-    scroll(&mut app, 0.0);
+    scroll_workspace(&mut app, 0.0);
     show_chat_snapshot_for_test(
         &mut app,
         card,
@@ -2491,15 +2493,83 @@ fn scrolling_a_starting_chat_away_changes_its_row() {
     assert_eq!(standing(&app), Standing::Starting);
 
     let before = projections();
-    scroll(&mut app, f32::MAX);
+    scroll_workspace(&mut app, f32::MAX);
     assert!(!chat_runtime(&app, card).is_visible());
     assert_ne!(standing(&app), Standing::Starting);
     assert_eq!(projections(), before + 1);
 
-    scroll(&mut app, 0.0);
+    scroll_workspace(&mut app, 0.0);
     assert!(chat_runtime(&app, card).is_visible());
     assert_eq!(standing(&app), Standing::Starting);
     assert_eq!(projections(), before + 2);
+}
+
+/// A chat on screen at work on a turn that was asked to stop, beside enough
+/// others to scroll it away, with its row saying so.
+fn stopping_app() -> (Cagents, CardId, Target) {
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+    for _ in 0..3 {
+        live_chat(&mut app, None);
+    }
+    scroll_workspace(&mut app, 0.0);
+    show_chat_snapshot_for_test(
+        &mut app,
+        card,
+        Snapshot {
+            session_id: Some(KNOWN_THREAD.into()),
+            ready: true,
+            busy: true,
+            turn_generation: 4,
+            ..Snapshot::default()
+        },
+    );
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    handle.observe_activity_for_test(crate::agent::ActivityState::Working);
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Activity))));
+    assert_eq!(row_says(&app, card), "1 agent working");
+    drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+    assert_eq!(row_says(&app, card), "1 agent stopping");
+    (app, card, target)
+}
+
+/// What the sidebar last recorded of `card`'s agent.
+fn row_says(app: &Cagents, card: CardId) -> String {
+    app.sidebar_state.card_attention(card).description()
+}
+
+/// Whether a chat was asked to stop is known only while it is on screen.
+#[test]
+fn scrolling_a_stopping_chat_away_changes_its_row() {
+    use crate::app::{projection_oracle::disable_settling, terminal_output_tests::projections};
+    let (mut app, card, _) = stopping_app();
+    disable_settling();
+    let before = projections();
+    scroll_workspace(&mut app, f32::MAX);
+    assert!(!chat_runtime(&app, card).is_visible());
+    assert_eq!(row_says(&app, card), "1 agent working");
+    assert_eq!(projections(), before + 1);
+
+    scroll_workspace(&mut app, 0.0);
+    assert!(chat_runtime(&app, card).is_visible());
+    assert_eq!(row_says(&app, card), "1 agent stopping");
+    assert_eq!(projections(), before + 2);
+}
+
+/// The client is dead before the window hears that its connection ended, so
+/// its runtime says the same before and after that wake.
+#[test]
+fn losing_the_connection_of_a_stopping_chat_changes_its_row() {
+    use crate::app::{projection_oracle::disable_settling, terminal_output_tests::projections};
+    let (mut app, card, target) = stopping_app();
+    disable_settling();
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    handle.disconnect_for_test();
+    let before = projections();
+    let lost = Wake::Disconnected("fixture: the daemon went away".into());
+    drop(app.update(Message::ChatUi(Action::Wake(target, lost))));
+    assert!(app.chat_reconnects_quietly(card), "its last report stands");
+    assert_eq!(row_says(&app, card), "1 agent working");
+    assert_eq!(projections(), before + 1);
 }
 
 /// The switcher settles its preview after the update has projected.
@@ -2525,6 +2595,7 @@ fn putting_back_the_preview_of_a_starting_chat_changes_its_row() {
         },
     );
     app.chrome_ui.workspace_switcher_preview = Some(card);
+    drop(app.project_workspace(false));
     let standing = |app: &Cagents| app.card_agent(app.card_state(card).unwrap()).unwrap().1;
     assert_eq!(standing(&app), Standing::Starting);
 
@@ -46057,6 +46128,188 @@ fn early_completed_queues_recover_in_delivery_order() {
         assert!(store.has_returned_chat_queue(card, previous_key).unwrap());
         assert!(store.has_returned_chat_queue(card, current_key).unwrap());
     }
+}
+
+/// Reopening gives a conversation a new ID, under which its start and every
+/// later attachment offer the receipt an earlier process left. The window can
+/// have read it under the earlier ID, into a draft or for a closed pane.
+#[test]
+fn a_reopened_chat_does_not_return_a_receipt_read_under_its_earlier_id() {
+    for kept in [false, true] {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let source = chat_runtime(&app, card).session.clone();
+        let message = provider_message("refused-1", "Refused by a move");
+        let key = completed_queue_key(source.id, std::slice::from_ref(&message)).unwrap();
+        let mut earlier = source.clone();
+        earlier.id = TerminalId::new();
+        let earlier_key = (earlier.id, key.1);
+        let closed = CardId::new();
+        if kept {
+            Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
+                closed,
+                crate::model::KeptChatDraft {
+                    waiting: vec![message.clone()],
+                    confirmed_waiting: Some(Box::new(crate::model::ConfirmedQueueSource {
+                        confirmed_session: earlier.launch.session_id.clone(),
+                        source: earlier,
+                        account_scope: None,
+                        fingerprint: Some(key.1),
+                        direct_queue_ids: Some(vec![message.id.clone()]),
+                    })),
+                    closed_at_unix_ms: unix_millis(),
+                    ..Default::default()
+                },
+            );
+        } else {
+            // Read into the draft while the chat still had its earlier ID.
+            chat_runtime_mut(&mut app, card).session.id = earlier.id;
+            let receipt = CompletedChatQueue::new(earlier, vec![message.clone()], false).unwrap();
+            drop(app.restore_completed_chat_queues(card, vec![receipt], true));
+            assert!(app.returned_chat_queue(card, earlier_key));
+            chat_runtime_mut(&mut app, card).session.id = source.id;
+        }
+
+        // Offered by the start, and again to an attachment.
+        for _ in 0..2 {
+            let receipt =
+                CompletedChatQueue::new(source.clone(), vec![message.clone()], false).unwrap();
+            drop(app.restore_completed_chat_queues(card, vec![receipt], true));
+        }
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim(),
+            "Refused by a move",
+            "kept: {kept}"
+        );
+        assert!(app.returned_chat_queue(card, key));
+
+        // A restart finds them in the draft alone. The closed pane's own row
+        // is gone, so nothing saved says that its copy came back.
+        let saved = app.persistent_workspace();
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::persistence::StateStore::open(
+            directory.path().join("reopened-queue.sqlite3"),
+            crate::model::BootId::new("reopened-queue-fixture"),
+        )
+        .unwrap();
+        store
+            .save_workspace(
+                &saved,
+                crate::persistence::SnapshotBase {
+                    workspace: 0,
+                    cards: &std::collections::BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        assert!(!store.has_returned_chat_queue(closed, earlier_key).unwrap());
+        let saved = store.load_workspace(saved.id, None).unwrap().unwrap();
+        assert!(
+            saved
+                .kept_chat_drafts
+                .get(&closed)
+                .is_none_or(|draft| draft.waiting.is_empty() && draft.confirmed_waiting.is_none()),
+            "the closed pane still keeps what the reopened chat has"
+        );
+        assert_eq!(saved.chat_drafts[&card].trim(), "Refused by a move");
+
+        // The daemon can offer its copy again before it hears it was taken.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.workspace = Cagents::rebuild_workspace(&saved);
+        app.chat_ui = State::for_workspace(&saved);
+        app.durable = Arc::new(saved);
+        let receipt = CompletedChatQueue::new(source, vec![message], false).unwrap();
+        drop(app.restore_completed_chat_queues(card, vec![receipt], true));
+        assert_eq!(
+            app.persistent_workspace().chat_drafts[&card].trim(),
+            "Refused by a move",
+            "kept: {kept}"
+        );
+    }
+}
+
+/// Another chat's receipt can name the same message IDs: nothing shows that a
+/// provider never repeats them. It is still that chat's own, as is one whose
+/// conversation isn't known.
+#[test]
+fn a_receipt_naming_another_chats_message_ids_is_returned() {
+    const OTHER_THREAD: &str = "0199a2b4-5c6d-7e8f-9a0b-1c2d3e4f5a6c";
+    for provider in [Provider::Claude, Provider::Codex] {
+        for kept in [false, true] {
+            for thread in [Some(OTHER_THREAD), None] {
+                let (mut app, first, _) = live_app_for(provider, Some(KNOWN_THREAD));
+                let first_session = chat_runtime(&app, first).session.clone();
+                let theirs = provider_message("queued-1", "Left in the first chat");
+                let closed = CardId::new();
+                if kept {
+                    let key = completed_queue_key(first_session.id, std::slice::from_ref(&theirs))
+                        .unwrap();
+                    Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
+                        closed,
+                        crate::model::KeptChatDraft {
+                            waiting: vec![theirs.clone()],
+                            confirmed_waiting: Some(Box::new(crate::model::ConfirmedQueueSource {
+                                confirmed_session: first_session.launch.session_id.clone(),
+                                source: first_session.clone(),
+                                account_scope: None,
+                                fingerprint: Some(key.1),
+                                direct_queue_ids: Some(vec![theirs.id.clone()]),
+                            })),
+                            closed_at_unix_ms: unix_millis(),
+                            ..Default::default()
+                        },
+                    );
+                } else {
+                    let receipt =
+                        CompletedChatQueue::new(first_session, vec![theirs.clone()], false)
+                            .unwrap();
+                    drop(app.restore_completed_chat_queues(first, vec![receipt], true));
+                }
+
+                let second = live_chat_for_provider(&mut app, provider, Some(OTHER_THREAD));
+                let mut source = chat_runtime(&app, second).session.clone();
+                source.launch.session_id = thread.map(Into::into);
+                let ours = provider_message("queued-1", "Left in the second chat");
+                let receipt = CompletedChatQueue::new(source, vec![ours], false).unwrap();
+                drop(app.restore_completed_chat_queues(second, vec![receipt], true));
+
+                assert_eq!(
+                    chat_runtime(&app, second).composer.text().trim(),
+                    "Left in the second chat",
+                    "{provider:?}, kept: {kept}, {thread:?}"
+                );
+                if kept {
+                    assert_eq!(app.durable.kept_chat_drafts[&closed].waiting, [theirs]);
+                } else {
+                    assert_eq!(
+                        chat_runtime(&app, first).composer.text().trim(),
+                        "Left in the first chat"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The saved checkpoint doesn't name its conversation. A restarted window has
+/// it from the pane, while that still has the chat the receipt was read under.
+#[test]
+fn a_restarted_window_knows_which_conversation_a_read_receipt_was_left_in() {
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = chat_runtime(&app, card).session.clone();
+    let message = provider_message("refused-1", "Refused by a move");
+    let key = completed_queue_key(source.id, std::slice::from_ref(&message)).unwrap();
+    let earlier = (TerminalId::new(), key.1);
+    let mut saved = (*app.persistent_workspace()).clone();
+    saved
+        .returned_chat_queues
+        .insert(card, [(key, None), (earlier, None)].into());
+
+    app.chat_ui = State::for_workspace(&saved);
+    let known = &app.chat_ui.returned_queue_conversations;
+    assert_eq!(
+        known.get(&(card, key)),
+        kept_draft::QueueConversation::of(&source).as_ref()
+    );
+    assert_eq!(known.get(&(card, earlier)), None);
 }
 
 #[test]
