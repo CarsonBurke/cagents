@@ -40,7 +40,7 @@ pub fn trailing_keeping<'a, Message: 'a>(
         children: [lead.into(), trail.into()],
         spacing,
         keep,
-        apart: false,
+        run: Run::Along,
     })
 }
 
@@ -57,8 +57,34 @@ pub fn trailing_apart<'a, Message: 'a>(
         children: [lead.into(), trail.into()],
         spacing,
         keep,
-        apart: true,
+        run: Run::Across,
     })
+}
+
+/// `lead` above `foot`, which keeps its whole height: `lead` is held to what
+/// it leaves of the room there is, however long. For a popover whose list
+/// scrolls over words that must stay in view.
+pub fn footed<'a, Message: 'a>(
+    lead: impl Into<Element<'a, Message>>,
+    foot: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(Trailing {
+        children: [lead.into(), foot.into()],
+        spacing: 0.0,
+        keep: 0.0,
+        run: Run::Down,
+    })
+}
+
+/// Which way a pair runs, and how far.
+#[derive(Clone, Copy, PartialEq)]
+enum Run {
+    /// Side by side, as wide as the two are.
+    Along,
+    /// Side by side across the whole row, the trail at the far edge.
+    Across,
+    /// The trail under the lead.
+    Down,
 }
 
 struct Trailing<'a, Message> {
@@ -66,17 +92,49 @@ struct Trailing<'a, Message> {
     spacing: f32,
     /// The least room the lead keeps from the trail.
     keep: f32,
-    /// Whether the pair fills its row, the trail at the far edge.
-    apart: bool,
+    run: Run,
 }
 
 impl<Message> Trailing<'_, Message> {
     fn width(&self) -> Length {
-        if self.apart {
+        if self.run == Run::Across {
             Length::Fill
         } else {
             Length::Shrink
         }
+    }
+
+    fn layout_down(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let max = limits.max();
+        let mut place = |index: usize, height: f32| {
+            self.children[index].as_widget_mut().layout(
+                &mut tree.children[index],
+                renderer,
+                &layout::Limits::with_compression(
+                    Size::ZERO,
+                    Size::new(max.width, height),
+                    limits.compression(),
+                ),
+            )
+        };
+        let foot = place(1, max.height);
+        let room = (max.height - foot.size().height).max(0.0);
+        let lead = place(0, room);
+        let foot_y = lead.size().height.min(room);
+        let size = limits.resolve(
+            Length::Shrink,
+            Length::Shrink,
+            Size::new(
+                lead.size().width.max(foot.size().width),
+                foot_y + foot.size().height,
+            ),
+        );
+        layout::Node::with_children(size, vec![lead, foot.move_to(Point::new(0.0, foot_y))])
     }
 }
 
@@ -99,6 +157,9 @@ impl<Message> Widget<Message, Theme, Renderer> for Trailing<'_, Message> {
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
+        if self.run == Run::Down {
+            return self.layout_down(tree, renderer, limits);
+        }
         let max = limits.max();
         let compression = limits.compression();
         // A lead narrower than the room kept for it keeps only its own
@@ -144,7 +205,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Trailing<'_, Message> {
             Length::Shrink,
             Size::new(trail_x + trail.size().width, height),
         );
-        let trail_x = if self.apart {
+        let trail_x = if self.run == Run::Across {
             trail_x.max(size.width - trail.size().width)
         } else {
             trail_x

@@ -16,14 +16,14 @@ use std::{borrow::Cow, ops::Range, sync::Arc};
 
 use cosmic::{
     Element,
-    iced::{self, Alignment, Length, keyboard},
+    iced::{self, Length, keyboard},
     widget,
 };
 
 use super::{
     Close, Icon, Shedding, at_level,
     button::secondary_fill,
-    culled_column, fade_text, field, keep_in_place, listbox, option_row,
+    culled_column, fade_text, field, footed, keep_in_place, listbox, option_row,
     option_row::Tick,
     popover::parted_popover,
     return_focus,
@@ -56,6 +56,10 @@ const PILL_HEIGHT: f32 = space::L + space::XS;
 const PILL_GAP: f32 = space::XS;
 
 /// What is chosen: everything, whatever there comes to be, or these.
+///
+/// A key that no option has is kept, but neither shown nor counted, and the
+/// reader can't take it out: offer everything that can be among them, such as
+/// a device that is away, with a note that says so.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Chosen<K> {
     All,
@@ -94,7 +98,9 @@ impl<K> MultiOption<K> {
         self
     }
 
-    /// Always one of those chosen: it can't be taken out.
+    /// Always one of those chosen: it can't be taken out. It shows as chosen
+    /// whether or not [`Chosen::These`] has its key, which it gets with the
+    /// reader's first change, so the application counts it in by itself.
     pub fn fixed(mut self) -> Self {
         self.fixed = true;
         self
@@ -148,7 +154,8 @@ impl<K: Clone + Eq> Offer<K> {
         }
     }
 
-    fn searched(&self) -> bool {
+    /// Whether a list that opens now needs a search.
+    fn needs_search(&self) -> bool {
         self.options.len() > SEEN_WHOLE
     }
 
@@ -165,10 +172,14 @@ impl<K: Clone + Eq> Offer<K> {
         })
     }
 
+    /// The rows that `query` leaves. The one that chooses everything is not
+    /// one of the things searched for: it is there only without a query, or
+    /// Enter on a few letters of its name would choose the lot.
     fn find(&self, query: &str) -> Vec<Found> {
         let query = query.trim().to_lowercase();
         self.every
             .iter()
+            .filter(|_| query.is_empty())
             .map(|_| None)
             .chain((0..self.options.len()).map(Some))
             .filter_map(|option| {
@@ -178,6 +189,39 @@ impl<K: Clone + Eq> Offer<K> {
                 Some(Found { option, matching })
             })
             .collect()
+    }
+
+    /// Where the highlight is among the rows `found`. The row it was on may be
+    /// gone, as when a device is unlinked: it is then on the one that took its
+    /// place, though never on the one for everything, which the reader didn't
+    /// go to.
+    fn highlighted(&self, open: &Open<K>, found: &[Found]) -> Option<usize> {
+        let (place, at) = open.highlighted.as_ref()?;
+        found
+            .iter()
+            .position(|row| self.place(row.option) == *place)
+            .or_else(|| {
+                let row = (*at).min(found.len().checked_sub(1)?);
+                found[row].option.map(|_| row)
+            })
+    }
+
+    /// The row the keyboard starts on: the first that is chosen, or else the
+    /// first there is.
+    fn start(&self, found: &[Found], chosen: &Chosen<K>) -> usize {
+        found
+            .iter()
+            .position(|row| {
+                row.option.map_or(*chosen == Chosen::All, |option| {
+                    self.is_chosen(&self.options[option], chosen)
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    /// Row `row` of `found`, as the highlight is kept.
+    fn highlight(&self, found: &[Found], row: usize) -> Option<(Place<K>, usize)> {
+        found.get(row).map(|found| (self.place(found.option), row))
     }
 
     fn is_chosen(&self, option: &MultiOption<K>, chosen: &Chosen<K>) -> bool {
@@ -269,8 +313,8 @@ enum Act<K> {
     Toggle(Arc<Offer<K>>),
     Search(String, Arc<Offer<K>>),
     Step(ListStep, Arc<Offer<K>>),
-    /// The pointer came to a row.
-    Point(Place<K>),
+    /// The pointer came to a row, which was this far down.
+    Point(Place<K>, usize),
     Pick(Place<K>, Arc<Offer<K>>),
     /// Enter or Space, for the highlighted row.
     PickHighlighted(Arc<Offer<K>>),
@@ -296,7 +340,13 @@ pub struct MultiSelectState<K> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Open<K> {
     query: String,
-    highlighted: Option<Place<K>>,
+    /// Whether it opened with a search. It keeps that until it closes: one
+    /// that came or went as the options changed would leave the keyboard
+    /// nowhere, or a query that nothing could clear.
+    searched: bool,
+    /// The highlighted row, and how far down it was: see
+    /// [`Offer::highlighted`].
+    highlighted: Option<(Place<K>, usize)>,
 }
 
 impl<K> Default for MultiSelectState<K> {
@@ -331,69 +381,66 @@ impl<K: Clone + Eq> MultiSelectState<K> {
                 interaction::leave_keyboard_on(offer.trigger())
             }
             Act::Toggle(offer) => {
+                let found = offer.find("");
+                let row = offer.start(&found, chosen);
+                let searched = offer.needs_search();
                 self.open = Some(Open {
                     query: String::new(),
-                    highlighted: first(&offer, ""),
+                    searched,
+                    highlighted: offer.highlight(&found, row),
                 });
-                if offer.searched() {
-                    iced::widget::operation::focus(offer.search())
+                let shown = reveal(&offer, &found, row);
+                if searched {
+                    iced::widget::operation::focus(offer.search()).chain(shown)
                 } else {
-                    iced::Task::none()
+                    shown
                 }
             }
             Act::Search(query, offer) => {
                 let Some(open) = &mut self.open else {
                     return (false, iced::Task::none());
                 };
-                open.highlighted = first(&offer, &query);
-                self.said = (!query.trim().is_empty()).then(|| match offer.find(&query).len() {
+                let found = offer.find(&query);
+                open.highlighted = offer.highlight(&found, 0);
+                self.said = (!query.trim().is_empty()).then(|| match found.len() {
                     0 => NO_MATCHES.to_owned(),
                     1 => "1 match".to_owned(),
                     count => format!("{count} matches"),
                 });
                 open.query = query;
-                reveal(&offer, 0)
+                reveal(&offer, &found, 0)
             }
             Act::Step(step, offer) => {
                 let Some(open) = &mut self.open else {
                     return (false, iced::Task::none());
                 };
                 let found = offer.find(&open.query);
-                let current = found
-                    .iter()
-                    .position(|row| Some(offer.place(row.option)) == open.highlighted);
                 let next = step.target(
-                    current,
+                    offer.highlighted(open, &found),
                     found.len(),
                     Ends::Stop,
                     |_| true,
                     |from, to| to - from < PAGE_ROWS,
                 );
-                open.highlighted = next.map(|row| offer.place(found[row].option));
-                // The row for everything stays above the list that scrolls.
-                let above = usize::from(found.first().is_some_and(|row| row.option.is_none()));
-                next.map_or_else(iced::Task::none, |row| {
-                    reveal(&offer, row.saturating_sub(above))
-                })
+                open.highlighted = next.and_then(|row| offer.highlight(&found, row));
+                next.map_or_else(iced::Task::none, |row| reveal(&offer, &found, row))
             }
-            Act::Point(place) => {
+            Act::Point(place, row) => {
                 // A row that a key scrolled under a still pointer isn't
                 // where the reader is.
                 if let Some(open) = &mut self.open
                     && interaction::pointer_used_last()
                 {
-                    open.highlighted = Some(place);
+                    open.highlighted = Some((place, row));
                 }
                 iced::Task::none()
             }
             Act::Pick(place, offer) => return self.pick(&place, &offer, chosen),
             Act::PickHighlighted(offer) => {
                 let place = self.open.as_ref().and_then(|open| {
-                    offer
-                        .find(&open.query)
-                        .iter()
-                        .map(|row| offer.place(row.option))
-                        .find(|place| Some(place) == open.highlighted.as_ref())
+                    let found = offer.find(&open.query);
+                    let row = offer.highlighted(open, &found)?;
+                    Some(offer.place(found[row].option))
                 });
                 return match place {
                     Some(place) => self.pick(&place, &offer, chosen),
@@ -432,12 +479,18 @@ impl<K: Clone + Eq> MultiSelectState<K> {
         let Some(open) = &mut self.open else {
             return (false, iced::Task::none());
         };
-        open.highlighted = Some(place.clone());
+        let found = offer.find(&open.query);
+        if let Some(row) = found
+            .iter()
+            .position(|row| offer.place(row.option) == *place)
+        {
+            open.highlighted = offer.highlight(&found, row);
+        }
         let before = chosen.clone();
         self.said = offer.toggle(place, chosen);
         // A click on a row takes the keyboard from the search. What it found
         // stays, selected, so the next words typed take its place.
-        let task = if offer.searched() {
+        let task = if open.searched {
             iced::widget::operation::focus(offer.search())
                 .chain(iced::widget::operation::select_all(offer.search()))
         } else {
@@ -449,18 +502,20 @@ impl<K: Clone + Eq> MultiSelectState<K> {
 
 const NO_MATCHES: &str = "No matches";
 
-/// The row the keyboard starts on: the first that `query` leaves.
-fn first<K: Clone + Eq>(offer: &Offer<K>, query: &str) -> Option<Place<K>> {
-    offer
-        .find(query)
-        .first()
-        .map(|found| offer.place(found.option))
+/// How many of `found` stay above the list that scrolls: the row that
+/// chooses everything, where it is there.
+fn above(found: &[Found]) -> usize {
+    usize::from(found.first().is_some_and(|row| row.option.is_none()))
 }
 
-fn reveal<K: Clone + Eq, T: Send + 'static>(offer: &Offer<K>, row: usize) -> iced::Task<T> {
+fn reveal<K: Clone + Eq, T: Send + 'static>(
+    offer: &Offer<K>,
+    found: &[Found],
+    row: usize,
+) -> iced::Task<T> {
     interaction::reveal_list_selection(
         offer.scroll(),
-        row,
+        row.saturating_sub(above(found)),
         design::DENSE_ROW_HEIGHT,
         design::POPOVER_ROW_GAP,
     )
@@ -602,7 +657,8 @@ where
         } = self;
         let offer = Arc::new(offer);
         let trigger = value(&offer, name.clone(), chosen, placeholder, max_width, state);
-        let room = room(&offer, footer.is_some());
+        let searched = state.open.as_ref().is_some_and(|open| open.searched);
+        let room = room(&offer, searched, footer.is_some());
         let popup = state
             .open
             .as_ref()
@@ -622,11 +678,11 @@ where
 }
 
 /// About how high the popover opens, before a search shortens its list.
-fn room<K: Clone + Eq>(offer: &Offer<K>, footer: bool) -> f32 {
+fn room<K: Clone + Eq>(offer: &Offer<K>, searched: bool, footer: bool) -> f32 {
     const ROW: f32 = design::DENSE_ROW_HEIGHT;
     let rows = offer.options.len() as f32 * (ROW + design::POPOVER_ROW_GAP);
     let mut room = (rows + 2.0 * PART_INSET).min(LIST_MAX_HEIGHT);
-    if offer.searched() {
+    if searched {
         room += ROW + 2.0 * space::XS + design::BORDER_WIDTH;
     }
     if offer.every.is_some() {
@@ -825,9 +881,7 @@ where
 {
     let found = offer.find(&open.query);
     let count = found.len();
-    let highlighted = found
-        .iter()
-        .position(|row| Some(offer.place(row.option)) == open.highlighted);
+    let highlighted = offer.highlighted(open, &found);
     let active = highlighted.map(|row| offer.row(found[row].option));
     let row = {
         let offer = offer.clone();
@@ -853,16 +907,27 @@ where
                     (tick, option.icon, option.note.clone())
                 }
             };
-            let row = option_row(offer.name(found.option).to_owned())
+            let fixed = found
+                .option
+                .is_some_and(|option| offer.options[option].fixed);
+            // The muted tick, for who can't see it.
+            let kept = fixed.then(|| match &note {
+                Some(note) => format!("{note}. Always included"),
+                None => "Always included".to_owned(),
+            });
+            let mut row = option_row(offer.name(found.option).to_owned())
                 .of_many(tick, icon)
                 .note(note)
                 .matching(found.matching.clone())
                 .highlighted(highlighted == Some(index))
                 .id(offer.row(found.option))
                 .on_press(MultiSelectAction(Act::Pick(place.clone(), offer.clone())));
+            if let Some(kept) = kept {
+                row = row.accessible_description(kept);
+            }
             Element::from(
                 widget::mouse_area(listbox::option_of(row, tick != Tick::Off, index, count))
-                    .on_enter(MultiSelectAction(Act::Point(place))),
+                    .on_enter(MultiSelectAction(Act::Point(place, index))),
             )
         }
     };
@@ -874,7 +939,7 @@ where
         right: design::list::GUTTER,
     };
     let mut rows: Vec<Element<'a, MultiSelectAction<K>>> = Vec::new();
-    let above = usize::from(found.first().is_some_and(|row| row.option.is_none()));
+    let above = above(&found);
     if above > 0 {
         rows.push(
             widget::container(row(0, &found[0]))
@@ -944,7 +1009,7 @@ where
     let list_id = offer.part("list");
 
     let mut parts: Vec<Element<'a, MultiSelectAction<K>>> = Vec::new();
-    if offer.searched() {
+    if open.searched {
         let empty = open.query.is_empty();
         let typed = offer.clone();
         let keyed = offer.clone();
@@ -964,28 +1029,30 @@ where
             .into(),
         );
         parts.push(design::horizontal_rule());
-        parts.push(listbox::passed_by_tab(listbox::listbox(
-            rows, list_id, name,
+        parts.push(listbox::passed_by_tab(listbox::choosing_many(
+            listbox::listbox(rows, list_id, name),
         )));
     } else {
-        parts.push(listbox::passed_by_tab(listbox::held_listbox(
-            rows, list_id, name, active,
+        parts.push(listbox::passed_by_tab(listbox::choosing_many(
+            listbox::held_listbox(rows, list_id, name, active),
         )));
     }
+    let mut parts = Element::from(widget::column::with_children(parts));
     if let Some(footer) = footer {
-        parts.push(design::horizontal_rule());
-        parts.push(
-            widget::container(design::description(footer))
-                .padding([space::S, design::list::icon_x()])
-                .class(design::transparent())
-                .into(),
+        // In a short window it is the list that gives way.
+        let footer = widget::container(design::description(footer))
+            .padding([space::S, design::list::icon_x()])
+            .class(design::transparent());
+        parts = footed(
+            parts,
+            widget::column::with_children([design::horizontal_rule(), footer.into()]),
         );
     }
     let keyed = offer.clone();
     interaction::unclaimed_key(
-        widget::column::with_children(parts)
+        widget::container(parts)
             .width(Length::Fixed(POPOVER_WIDTH - 2.0 * design::BORDER_WIDTH))
-            .align_x(Alignment::Start),
+            .class(design::transparent()),
         move |event| pressed(event, &keyed, None),
     )
 }

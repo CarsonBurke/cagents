@@ -7,7 +7,7 @@ use crate::ui_controls::accessibility_probe::{
     },
 };
 use cosmic::iced::{
-    Event, Point, Rectangle, Size,
+    Alignment, Event, Point, Rectangle, Size,
     advanced::{clipboard, mouse, widget::operation::Outcome},
     futures::{FutureExt, StreamExt},
     keyboard::{Key, Location, Modifiers, key},
@@ -16,6 +16,7 @@ use cosmic::iced::{
 use iced::widget::operation;
 
 const WINDOW: Size = Size::new(900.0, 700.0);
+const FOOTER: &str = "Requests and recent messages from other devices are sent to this computer.";
 
 /// A window with the control in it, driven as a person drives it: what its
 /// actions ask of the keyboard and of the list is done.
@@ -26,6 +27,7 @@ struct Window {
     /// Where the control's row begins, and how wide it is.
     row: Rectangle,
     footer: bool,
+    size: Size,
     changes: usize,
     cache: Option<Cache>,
     renderer: cosmic::Renderer,
@@ -61,6 +63,7 @@ impl Window {
             state: MultiSelectState::default(),
             row: Rectangle::new(Point::new(400.0, 100.0), Size::new(400.0, 28.0)),
             footer: false,
+            size: WINDOW,
             changes: 0,
             cache: Some(Cache::new()),
             renderer: headless_renderer(),
@@ -79,7 +82,7 @@ impl Window {
             .placeholder("No devices")
             .search("Find a device");
         if self.footer {
-            control = control.footer("What the devices are sent.");
+            control = control.footer(FOOTER);
         }
         let row = widget::container(control.view(&self.state))
             .width(self.row.width)
@@ -97,7 +100,7 @@ impl Window {
         .height(Length::Fill);
         let mut ui = UserInterface::build(
             interaction::notes_input(page),
-            WINDOW,
+            self.size,
             self.cache.take().expect("cache"),
             &mut self.renderer,
         );
@@ -259,7 +262,33 @@ impl Window {
     }
 
     fn highlighted(&self) -> Option<&Place<usize>> {
-        self.state.open.as_ref()?.highlighted.as_ref()
+        self.state
+            .open
+            .as_ref()?
+            .highlighted
+            .as_ref()
+            .map(|(place, _)| place)
+    }
+
+    /// The row a screen reader is told the keyboard is on.
+    fn active(&mut self) -> Option<String> {
+        let on = match self.find("devices.search") {
+            Some(search) => search,
+            None => self.get("devices.list"),
+        };
+        let on = on.node.active_descendant()?;
+        let row = self.read().into_iter().find(|read| read.id == on)?;
+        row.node.label().map(str::to_owned)
+    }
+
+    /// Where the words under the list are drawn.
+    fn footnote(&mut self) -> Rectangle {
+        let words = Some(FOOTER);
+        self.read()
+            .iter()
+            .find(|read| read.node.label() == words || read.node.value() == words)
+            .expect("the footer")
+            .bounds()
     }
 
     fn said(&self) -> &str {
@@ -340,6 +369,7 @@ fn an_item_chosen_while_all_is_on_starts_a_choice_of_just_that() {
     let mut window = Window::new(options, Chosen::All);
     window.open();
     assert_eq!(window.ticked(), ["Every device"], "the others show no tick");
+    assert!(window.get("devices.list").node.is_multiselectable());
     window.key(key::Named::ArrowDown);
     window.key(key::Named::ArrowDown);
     window.key(key::Named::Enter);
@@ -367,7 +397,8 @@ fn one_always_chosen_cannot_be_taken_out() {
     let mut window = Window::new(options, these([1]));
     window.open();
     assert_eq!(window.ticked(), ["device 0", "device 1"]);
-    window.key(key::Named::ArrowDown);
+    let row = window.get("devices.option.0");
+    assert_eq!(row.node.description(), Some("Always included"));
     window.key(key::Named::Enter);
     assert_eq!(window.chosen, these([1]));
     assert_eq!(window.changes, 0);
@@ -406,7 +437,7 @@ fn typing_leaves_what_matches_and_enter_chooses_it() {
     window.open();
     window.write("dev");
     assert_eq!(window.rows().len().min(3), 3);
-    assert_eq!(window.said(), "13 matches", "every device is one");
+    assert_eq!(window.said(), "12 matches");
     window.write("ice 11");
     assert_eq!(window.rows(), [("device 11".to_owned(), false)]);
     assert_eq!(window.said(), "1 match");
@@ -427,6 +458,126 @@ fn typing_leaves_what_matches_and_enter_chooses_it() {
     assert_eq!(window.said(), NO_MATCHES);
     window.key(key::Named::Enter);
     assert_eq!(window.chosen, these([11]));
+}
+
+/// A few letters of "Every device" and Enter would choose the lot.
+#[test]
+fn a_search_never_finds_the_row_for_everything() {
+    let mut window = Window::new(devices(12), these([3]));
+    window.open();
+    for letters in ["e", "de", "every", "every device"] {
+        window.write(letters);
+        assert!(window.find("devices.every").is_none(), "{letters}");
+        window.key(key::Named::Enter);
+        assert_ne!(window.chosen, Chosen::All, "{letters}");
+        window.key(key::Named::Escape);
+        window.open();
+    }
+    assert!(window.find("devices.every").is_some(), "without a query");
+}
+
+/// The words under the list say what choosing from it does.
+#[test]
+fn the_footer_keeps_its_height_in_a_short_window() {
+    for count in [SEEN_WHOLE, 12] {
+        let mut window = Window::new(devices(count), these([]));
+        window.footer = true;
+        window.size.height = 1200.0;
+        window.open();
+        let whole = window.footnote().height;
+        for (height, y) in [
+            (700.0, 336.0),
+            (600.0, 286.0),
+            (420.0, 196.0),
+            (420.0, 150.0),
+        ] {
+            let mut window = Window::new(devices(count), these([]));
+            window.footer = true;
+            window.size.height = height;
+            window.row.y = y;
+            window.open();
+            let (value, footer) = (window.get("devices.value").bounds(), window.footnote());
+            assert_eq!(footer.height, whole, "{count} in {height}");
+            let end = footer.y + footer.height + space::S;
+            let edge = if footer.y < value.y {
+                value.y - MENU_GAP
+            } else {
+                height - 8.0
+            };
+            assert!(end <= edge, "{count} in {height}: {footer:?} {value:?}");
+            let every = window.get("devices.every").bounds();
+            assert!(every.y >= 8.0, "{count} in {height}: {every:?}");
+        }
+    }
+}
+
+#[test]
+fn whether_there_is_a_search_is_settled_as_it_opens() {
+    let mut window = Window::new(devices(SEEN_WHOLE + 1), these([]));
+    window.open();
+    window.write("7");
+    window.options.remove(0);
+    assert_eq!(window.rows(), [("device 7".to_owned(), false)]);
+    assert!(window.focused("devices.search"));
+    window.key(key::Named::Backspace);
+    assert_eq!(window.rows().len(), SEEN_WHOLE + 1, "with the one for all");
+    window.key(key::Named::Escape);
+    window.open();
+    assert!(window.find("devices.search").is_none());
+
+    // One more doesn't bring a search that the keyboard isn't in.
+    window.options = devices(SEEN_WHOLE + 1);
+    assert!(window.find("devices.search").is_none());
+    window.key(key::Named::End);
+    window.write(" ");
+    assert_eq!(window.chosen, these([SEEN_WHOLE]));
+}
+
+#[test]
+fn it_opens_on_the_first_chosen_row_and_shows_it() {
+    for (count, chosen, on) in [
+        (4, Chosen::All, "Every device"),
+        (4, these([]), "Every device"),
+        (4, these([3, 2]), "device 2"),
+        (200, these([150]), "device 150"),
+    ] {
+        let mut window = Window::new(devices(count), chosen);
+        window.open();
+        assert_eq!(window.active().as_deref(), Some(on));
+    }
+    let mut window = Window::new(devices(200), these([150]));
+    window.open();
+    let (row, list) = (
+        window.get("devices.option.150").bounds(),
+        window.get("devices.list").bounds(),
+    );
+    assert!(row.y >= list.y, "{row:?} {list:?}");
+    assert!(
+        row.y + row.height <= list.y + list.height,
+        "{row:?} {list:?}"
+    );
+    // A second Enter takes that one out, and leaves the rest as they were.
+    window.key(key::Named::Enter);
+    assert_eq!(window.chosen, these([]));
+}
+
+#[test]
+fn the_highlight_goes_to_a_neighbour_of_a_row_that_is_gone() {
+    let mut window = Window::new(devices(4), these([2]));
+    window.open();
+    window.options.remove(2);
+    assert_eq!(window.active().as_deref(), Some("device 3"));
+    window.options.pop();
+    assert_eq!(window.active().as_deref(), Some("device 1"));
+    window.key(key::Named::ArrowUp);
+    assert_eq!(window.highlighted(), Some(&Place::One(0)));
+    window.key(key::Named::Enter);
+    assert_eq!(window.chosen, these([2, 0]));
+    // Not to the one for everything, which nobody went to.
+    window.options.clear();
+    assert_eq!(window.active(), None);
+    window.key(key::Named::Enter);
+    assert_eq!(window.chosen, these([2, 0]));
 }
 
 #[test]

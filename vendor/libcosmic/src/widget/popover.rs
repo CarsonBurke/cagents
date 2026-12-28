@@ -662,6 +662,8 @@ where
                 } else {
                     position.y + gap
                 }
+                // Content scrolled past an edge doesn't take it along.
+                .min(bounds.height - size.height - WINDOW_MARGIN)
                 .max(0.0);
             }
         }
