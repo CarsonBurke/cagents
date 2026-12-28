@@ -392,7 +392,13 @@ pub(super) fn bypass_settings(
     let mut directories = vec![working.to_owned()];
     while let Some(argument) = arguments_left.next() {
         if argument == "--add-dir" {
-            directories.extend(arguments_left.next().map(|added| working.join(added)));
+            let home = launch.recipe.environment.get("HOME");
+            directories.extend(arguments_left.next().map(|added| {
+                match (added.strip_prefix("~/"), home) {
+                    (Some(inside), Some(home)) => Path::new(home).join(inside),
+                    _ => working.join(added),
+                }
+            }));
         }
     }
     let elsewhere = elsewhere(&root, &directories);
