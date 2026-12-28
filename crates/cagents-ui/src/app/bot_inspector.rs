@@ -222,6 +222,12 @@ fn edit_bot_on_client(
     }
 }
 
+/// What is said under a trigger whose command keeps failing. A command also
+/// fails to say that there is nothing to do, so this only states it.
+fn failing_label(why: &str) -> String {
+    format!("Hasn't succeeded lately: {why}.")
+}
+
 /// Formats a bot's prompt for the collapsible Instructions preview, preserving
 /// line breaks while writing out hidden characters and capping very long
 /// prompts cleanly.
@@ -420,6 +426,7 @@ impl Cagents {
                             || summary.enabled != cached.enabled
                             || summary.blocked != cached.blocked
                             || summary.paused_because != cached.paused_because
+                            || summary.failing_triggers != cached.failing_triggers
                     })
             })
             .map(|summary| summary.id)
@@ -554,61 +561,13 @@ impl Cagents {
                 .map(cosmic::Action::App)
             }
             Action::RunNow { id } => {
-                if self.refuse_workspace_write() || self.bot_inspector.mutating.contains(&id) {
+                if self.refuse_workspace_write() {
                     return Task::none();
                 }
-                let Some(cached) = self.bot_inspector.cache.get(&id) else {
-                    return self.open_automation(id);
-                };
-                if cached.definition.command.is_some() {
-                    // Saved-command bots require reading the command in the
-                    // confirmation prompt before running.
-                    return self.open_automation(id);
-                }
-                self.bot_inspector.mutating.insert(id);
-                self.bot_inspector.errors.remove(&id);
-                let context = transport::Context::capture();
-                iced::Task::future(async move {
-                    let result = tokio::task::spawn_blocking(move || {
-                        let automation = send_show_request(context.clone(), id)?;
-                        if automation.definition.command.is_some() {
-                            return Err(
-                                "Open the bot to review its saved command before running.".into()
-                            );
-                        }
-                        let request = Request::RunNow {
-                            id,
-                            execution_revision: automation.execution_revision,
-                            request: Uuid::new_v4(),
-                            confirmed: true,
-                            shown_command: None,
-                            external: None,
-                        };
-                        let activity = super::request_failure::Activity::automation(&request);
-                        let scoped = context.is_scoped();
-                        let failed =
-                            |error| super::request_failure::message(error, activity, scoped);
-                        let mut client = context.connect(activity)?;
-                        match client.request_with_visibility(request).map_err(failed)? {
-                            Response::Firing(_)
-                            | Response::PromptAnswering(_)
-                            | Response::Automation(_) => Ok(None),
-                            other => {
-                                tracing::warn!(bot_id = %id, response = ?other, "unexpected daemon response while running bot");
-                                Err("Couldn't start the bot run.".into())
-                            }
-                        }
-                    })
-                    .await
-                    .unwrap_or_else(|error| Err(error.to_string()));
-                    Message::BotInspector(Action::MutationFinished {
-                        id,
-                        was_enabled: false,
-                        changed_triggers: false,
-                        result: Arc::new(result),
-                    })
-                })
-                .map(cosmic::Action::App)
+                // What it runs with is reviewed where every run by hand is.
+                let open = self.open_automation(id);
+                self.automation_ui.ask_to_run(id);
+                open
             }
             Action::OpenEditor { id } => {
                 if let Some(cached) = self.bot_inspector.cache.get(&id).cloned() {
@@ -942,8 +901,10 @@ impl Cagents {
         // crowd the section heading and badge.
         let mut actions: Vec<Element<'_, Message>> = Vec::with_capacity(3);
         if can_run_now {
+            // One that answers prompts only looks for them now, unasked.
+            let asks = cached.is_none_or(|a| !a.definition.when.answers_prompts());
             actions.push(
-                crate::ui_controls::button::secondary("Run now")
+                crate::ui_controls::button::secondary(if asks { "Run now…" } else { "Run now" })
                     .compact()
                     .icon(Icon::Send)
                     .on_press_maybe(
@@ -1062,6 +1023,13 @@ impl Cagents {
                     );
                 }
                 column = column.push(row);
+                if let Some(failing) = automation
+                    .failing_triggers
+                    .iter()
+                    .find(|failing| failing.index == index)
+                {
+                    column = column.push(design::caption(failing_label(&failing.why)));
+                }
             }
         } else if let Some(summary) = summary {
             let label = summary
@@ -1390,6 +1358,7 @@ mod tests {
             waiting: None,
             blocked: None,
             paused_because: None,
+            failing_triggers: Vec::new(),
             visibility: crate::automations::Visibility::Headfull,
             event: Some(When::External {
                 label: Some("wacli-ai".into()),
@@ -1516,6 +1485,7 @@ mod tests {
             waiting: None,
             blocked: None,
             paused_because: None,
+            failing_triggers: Vec::new(),
             visibility: crate::automations::Visibility::Headfull,
             event: Some(When::External { label: None }),
             builtin: None,
@@ -1655,6 +1625,40 @@ mod tests {
                 .map(|draft| draft.bot_id),
             Some(bot_b),
             "mutation finishing on Bot A must not clobber Bot B's adding_trigger draft"
+        );
+    }
+
+    /// Run now opens the review of the folder, account and permissions rather
+    /// than starting a run.
+    #[test]
+    fn running_a_bot_from_its_inspector_asks_first() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let bot = crate::automation_ui::test_support::automation();
+        app.bot_inspector.cache.insert(bot.id, bot.clone());
+        drop(app.handle_bot_inspector(Action::RunNow { id: bot.id }));
+        assert!(app.bot_inspector.mutating.is_empty(), "nothing is started");
+        assert!(app.automation_ui.showing_for_test());
+
+        (1..100)
+            .find(|sequence| {
+                drop(app.update(Message::AutomationReceived {
+                    sequence: *sequence,
+                    result: Arc::new(Ok(Response::Automation(Box::new(bot.clone())))),
+                    receipt_source: None,
+                    open_from: None,
+                }));
+                app.automation_ui.question().is_some()
+            })
+            .expect("the review opens once the bot is read");
+        let (_, question) = app.automation_ui.question().unwrap();
+        assert_eq!(question, crate::question::Question::RunAutomationNow);
+    }
+
+    #[test]
+    fn a_trigger_command_that_keeps_failing_is_told_apart() {
+        assert_eq!(
+            failing_label("it exits with code 1"),
+            "Hasn't succeeded lately: it exits with code 1."
         );
     }
 

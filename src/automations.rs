@@ -44,6 +44,14 @@ pub struct ExternalTrigger {
 }
 
 impl ExternalTrigger {
+    /// Whether it brings no text, and so only starts a run.
+    pub fn is_empty(&self) -> bool {
+        [&self.input, &self.source]
+            .into_iter()
+            .flatten()
+            .all(|text| text.trim().is_empty())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if let Some(input) = &self.input {
             if input.len() > MAX_TRIGGER_INPUT_BYTES {
@@ -1316,10 +1324,16 @@ impl Definition {
             || self.has_permission_prompt()
     }
 
-    /// Whether an external / CLI trigger payload (`cagents bot trigger`) may
-    /// start this bot.
-    pub fn accepts_external_trigger(&self) -> bool {
+    /// Whether something other than an app event starts this bot, so that a
+    /// person or `cagents bot trigger` may too.
+    pub fn starts_without_app_event(&self) -> bool {
         self.has_external() || self.has_schedule() || self.has_shell_command()
+    }
+
+    /// Whether this bot takes what `external` brings. Text from outside goes
+    /// only to a bot that a person gave an external trigger.
+    pub fn accepts_external_trigger(&self, external: &ExternalTrigger) -> bool {
+        self.has_external() || external.is_empty()
     }
 
     /// Whether this bot runs in a project-agnostic workspace.
@@ -1674,12 +1688,25 @@ pub struct Automation {
     /// [`Self::requested_by`] is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_because: Option<String>,
+    /// Its trigger commands that keep failing. Known to the running daemon
+    /// alone, and carried as [`Self::paused_because`] is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_triggers: Vec<FailingTrigger>,
     /// The conversation whose proposal the person approved to create this
     /// automation; `None` for one the person made, or saved before it was
     /// recorded. Saved records carry it; the positional IPC layout does not,
     /// so older peers read the same bytes as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by: Option<agent_execution::Lineage>,
+}
+
+/// A trigger command that hasn't succeeded for several checks in a row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailingTrigger {
+    /// Its place among [`Definition::all_triggers`].
+    pub index: usize,
+    /// Why, going on from what "it" does.
+    pub why: String,
 }
 
 impl Automation {
@@ -2660,6 +2687,7 @@ mod tests {
             requested_by: None,
             also_active: Vec::new(),
             paused_because: None,
+            failing_triggers: Vec::new(),
         };
         let requested = Automation {
             requested_by: Some(agent_execution::Lineage(crate::model::TerminalId::new())),
@@ -2838,6 +2866,9 @@ pub struct Summary {
     /// As [`Automation::paused_because`] has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_because: Option<String>,
+    /// As [`Automation::failing_triggers`] has it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_triggers: Vec<FailingTrigger>,
     #[serde(default)]
     pub visibility: Visibility,
     /// What starts it, when an event does rather than a schedule.
@@ -2889,6 +2920,7 @@ impl Automation {
             waiting: None,
             blocked: self.blocked.clone(),
             paused_because: self.paused_because.clone(),
+            failing_triggers: self.failing_triggers.clone(),
             visibility: self.definition.visibility.unwrap_or_default(),
             event: redacted_when.is_event().then(|| redacted_when.clone()),
             builtin: self.definition.builtin.clone(),

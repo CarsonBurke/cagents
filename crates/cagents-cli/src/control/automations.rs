@@ -1450,6 +1450,7 @@ mod tests {
             waiting: None,
             blocked: Some("Missing account\nrepair required".into()),
             paused_because: None,
+            failing_triggers: Vec::new(),
             visibility: Visibility::Headless,
             event: None,
             command: None,
@@ -2488,6 +2489,7 @@ mod tests {
             blocked: None,
             also_active: Vec::new(),
             paused_because: None,
+            failing_triggers: Vec::new(),
             requested_by: None,
         };
         let confirm = "\nhint: `cagents automation edit 00000000-0000-0000-0000-000000000001 --revision 5` confirms the folder now at /repo";
@@ -2754,6 +2756,7 @@ mod tests {
             blocked: None,
             also_active: Vec::new(),
             paused_because: None,
+            failing_triggers: Vec::new(),
             requested_by: None,
         };
         assert_eq!(
@@ -2806,6 +2809,7 @@ mod tests {
             waiting: None,
             blocked: None,
             paused_because: None,
+            failing_triggers: Vec::new(),
             visibility: Visibility::Headless,
             event: None,
             builtin: None,
@@ -3208,6 +3212,7 @@ mod tests {
             blocked: None,
             also_active: Vec::new(),
             paused_because: None,
+            failing_triggers: Vec::new(),
             requested_by: None,
         };
         let shown = automation_human(&automation, false, false, 120_000);

@@ -243,7 +243,7 @@ pub enum AutomationCommand {
     },
     /// Trigger an enabled bot externally with optional input or stdin payload.
     #[command(
-        after_help = "Fires an enabled bot immediately with optional event input.\nExample:\n  echo \"@ai check deploy\" | cagents bot trigger <BOT_ID> --source \"WhatsApp\" --stdin"
+        after_help = "Fires an enabled bot immediately. Only a bot with an external trigger takes input or a source.\nExample:\n  echo \"@ai check deploy\" | cagents bot trigger <BOT_ID> --source \"WhatsApp\" --stdin"
     )]
     Trigger {
         /// The stable bot ID.

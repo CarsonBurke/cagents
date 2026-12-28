@@ -1791,6 +1791,9 @@ pub struct State {
     manual_requests: std::collections::BTreeMap<Uuid, (u64, Uuid)>,
     sequence: u64,
     pending: Option<(u64, Pending)>,
+    /// The read of an automation that asks, once it is back, whether to run it
+    /// now. A read that takes its place asks nothing.
+    asks_to_run: Option<u64>,
     rows: Tracked<Vec<Summary>>,
     /// Pending automation proposals waiting for user approval, mirrored into
     /// the top of the Automations list and delegating review to the shared
@@ -2334,6 +2337,16 @@ impl State {
         self.pending = None;
         self.history_refresh = None;
         self.clear_error();
+    }
+
+    /// Asks whether to run automation `id` now, as Run now… here does, once the
+    /// read that [`Action::Select`] just began is back. What is asked about is
+    /// then what the daemon has. Opens it alone where a draft holds that back.
+    pub fn ask_to_run(&mut self, id: Uuid) {
+        self.asks_to_run = self.pending.and_then(|(sequence, pending)| match pending {
+            Pending::Show { id: read } if read == id => Some(sequence),
+            _ => None,
+        });
     }
 
     pub fn set_choices(
@@ -3669,6 +3682,7 @@ impl State {
             if expected != sequence {
                 return None;
             }
+            let asks_to_run = self.asks_to_run.take() == Some(sequence);
             self.pending = None;
             let result =
                 std::sync::Arc::try_unwrap(result).unwrap_or_else(|result| (*result).clone());
@@ -3966,6 +3980,19 @@ impl State {
                     if self.shows_commands() {
                         self.changed = true;
                         return None;
+                    }
+                    if asks_to_run
+                        && let Some(read) = &self.selected
+                        && read.blocked.is_none()
+                        && if read.definition.when.answers_prompts() {
+                            read.enabled
+                        } else {
+                            read.active_firing.is_none()
+                        }
+                    {
+                        // Its history is read once the question is answered.
+                        self.changed = true;
+                        return self.apply(Action::RunNow);
                     }
                     // The loaded page stays until this read succeeds, so a
                     // failed reload leaves the poll refreshing it in place.
@@ -5236,16 +5263,9 @@ impl State {
                 question,
                 widget::column::with_children(vec![
                     crate::design::title(match question {
-                        Question::EnableAutomation if answers => {
-                            "Let this automation answer permission prompts?"
+                        Question::EnableAutomation => {
+                            enabling_question(&confirmation.automation.definition)
                         }
-                        Question::EnableAutomation if merges => {
-                            "Run this automation when pull requests merge?"
-                        }
-                        Question::EnableAutomation if stewards => {
-                            "Let this automation work through the steward queue?"
-                        }
-                        Question::EnableAutomation => "Run this automation on its schedule?",
                         Question::RunAutomationNow => "Run this automation now?",
                         _ => "Remove this automation?",
                     })
@@ -5279,8 +5299,10 @@ impl State {
                                 "It stops running when pull requests merge."
                             } else if stewards {
                                 "It stops working through the steward queue, whose items stay."
-                            } else {
+                            } else if when.schedule().is_some() {
                                 "It stops running on its schedule."
+                            } else {
+                                "Nothing starts it any more."
                             },
                             crate::automations::REMOVED_HISTORY_RETENTION_DAYS
                         )
@@ -5295,10 +5317,14 @@ impl State {
                                 .unwrap_or_default()
                         )
                     } else if merges {
-                        format!(
+                        let merges = format!(
                             "{}, it runs once for that merge, told which pull request and worktree. Only a worktree still at the commit that merged counts, and only merges from now on. With no window open, a run can start up to about ten minutes after the merge. Its answers are in Run history.",
                             when.event_summary().unwrap_or_default()
-                        )
+                        );
+                        [merges, enabling_effect(&confirmation.automation.definition)]
+                            .join(" ")
+                            .trim_end()
+                            .to_owned()
                     } else if stewards {
                         format!(
                             "{}, it takes them in order, up to {} at once besides runs that wait for you, those already waiting first. Each run works on your prompt as written, with its placeholders filled in. Where your prompt holds {{mode}}, an item you marked “{}” reads “{}” there, and the agent may then merge it.",
@@ -5308,9 +5334,14 @@ impl State {
                             crate::candidates::steward::Mode::Merge.word(),
                         )
                     } else if question == Question::RunAutomationNow {
-                        "It runs once now. Its schedule stays as it is.".into()
+                        if when.schedule().is_some() {
+                            "It runs once now. Its schedule stays as it is."
+                        } else {
+                            "It runs once now. What starts it stays as it is."
+                        }
+                        .into()
                     } else {
-                        "A run is skipped if the one before is still going, or if it's missed by more than 15 minutes.".into()
+                        enabling_effect(&confirmation.automation.definition)
                     })
                     .into(),
                     widget::row::with_children(vec![
@@ -6123,6 +6154,7 @@ pub mod test_support {
             active_firing: None,
             also_active: Vec::new(),
             paused_because: None,
+            failing_triggers: Vec::new(),
             reuse_agent: None,
             channel: None,
             blocked: None,
