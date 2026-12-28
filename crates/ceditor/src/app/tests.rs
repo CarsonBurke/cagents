@@ -1163,6 +1163,70 @@ fn git_actions_commit_publish_and_push_through_the_sidebar() {
     );
 }
 
+/// The question promises that the files are saved, so the notice says where.
+#[test]
+fn aborting_names_the_snapshot_of_the_files() {
+    let directory = git_fixture();
+    let root = directory.path();
+    std::fs::write(root.join("mine.txt"), "original\n").unwrap();
+    git(root, &["add", "mine.txt"]);
+    git(root, &["commit", "-m", "Second"]);
+    for branch in ["side", "topic"] {
+        git(root, &["checkout", "-b", branch, "main"]);
+        std::fs::write(root.join("tracked.txt"), branch).unwrap();
+        git(root, &["commit", "-am", branch]);
+    }
+    let rebase = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["rebase", "side"])
+        .output()
+        .unwrap();
+    assert!(!rebase.status.success());
+    std::fs::write(root.join("mine.txt"), "mine\n").unwrap();
+
+    let mut app = editor();
+    let id = open_real_git(&mut app, root, None);
+    let key = app
+        .tab(id)
+        .unwrap()
+        .navigation
+        .active_worktree()
+        .unwrap()
+        .clone();
+    sidebar_action(
+        &mut app,
+        SidebarAction::RequestAbortOperation {
+            key: key.clone(),
+            kind: OperationKind::Rebase,
+            extra_changed_files: 1,
+        },
+    );
+    sidebar_action(
+        &mut app,
+        SidebarAction::ConfirmAbortOperation {
+            key,
+            kind: OperationKind::Rebase,
+        },
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("mine.txt")).unwrap(),
+        "original\n"
+    );
+    let snapshot = git(
+        root,
+        &["for-each-ref", "--format=%(refname)", "refs/cagents/"],
+    );
+    let notice = app.notices_text().expect("a notice");
+    assert!(
+        !snapshot.is_empty() && notice.contains(&format!("saved in {snapshot}.")),
+        "{notice}"
+    );
+    assert_eq!(
+        git(root, &["show", &format!("{snapshot}:mine.txt")]),
+        "mine"
+    );
+}
+
 #[test]
 fn git_actions_discard_requires_the_mounted_confirmation_and_escape_cancels() {
     let directory = tempfile::tempdir().unwrap();

@@ -2981,6 +2981,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 .then(|| message.as_deref()?.lines().next().map(str::to_owned))
                 .flatten()
         });
+        let extra_changed_files = if read_message {
+            self.extra_changed_files_for_operation(worktree, kind, cancellation)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         Ok(Some(InProgressOperation {
             kind,
             pending_commit,
@@ -2989,7 +2995,324 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             subject,
             progress,
             message,
+            extra_changed_files,
         }))
+    }
+
+    /// The tree beyond which changes in a worktree stopped in `kind` may be
+    /// the user's, or `None` where `HEAD` has no commit.
+    ///
+    /// `AUTO_MERGE` tells the operation's own changes from the user's, but
+    /// `git stash pop` writes it too, with the user's changes in it, and some
+    /// strategies leave an old one behind. It is the base only when this stop
+    /// is shown to have written it, else `HEAD` is: that counts the operation's
+    /// own changes as the user's, but never the other way around.
+    pub fn operation_base(
+        &self,
+        worktree: &Path,
+        kind: OperationKind,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<OperationBase>, RepositoryError> {
+        let tree = |name: &str| -> Result<Option<String>, RepositoryError> {
+            let command = self.git_read(worktree, ["rev-parse", "-q", "--verify", name]);
+            let output = self.run(&command, cancellation)?;
+            Ok(output
+                .success
+                .then(|| String::from_utf8_lossy(output.stdout.trim_ascii()).into_owned()))
+        };
+        let Some(head) = tree("HEAD^{tree}")? else {
+            return Ok(None);
+        };
+        if let Some(applied) = self.commit_applied_by_auto_merge(worktree, kind, cancellation)?
+            && let Some(auto_merge) = tree("AUTO_MERGE^{tree}")?
+            && self.changes_only_what_was_applied(
+                worktree,
+                kind,
+                &applied,
+                [&head, &auto_merge],
+                cancellation,
+            )?
+        {
+            return Ok(Some(OperationBase {
+                tree: auto_merge,
+                left_by_operation: true,
+            }));
+        }
+        Ok(Some(OperationBase {
+            tree: head,
+            left_by_operation: false,
+        }))
+    }
+
+    /// The commit that `kind` stopped at applying, if `AUTO_MERGE` was last
+    /// written before Git recorded the stop. Git records it right after
+    /// merging, so what anyone runs afterwards writes a newer `AUTO_MERGE`.
+    fn commit_applied_by_auto_merge(
+        &self,
+        worktree: &Path,
+        kind: OperationKind,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, RepositoryError> {
+        let stop = match kind {
+            OperationKind::Merge => "MERGE_HEAD",
+            OperationKind::CherryPick => "CHERRY_PICK_HEAD",
+            OperationKind::Revert => "REVERT_HEAD",
+            OperationKind::Rebase => "rebase-merge/stopped-sha",
+        };
+        let command = self.git_read(
+            worktree,
+            [
+                "rev-parse",
+                "--git-path",
+                "AUTO_MERGE",
+                "--git-path",
+                stop,
+                "--git-path",
+                "rebase-merge/done",
+            ],
+        );
+        let output = self.run_checked(&command, cancellation)?;
+        let located: Vec<PathBuf> = output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| worktree.join(bytes_to_path(line)))
+            .collect();
+        let [auto_merge, stop, done] = located.as_slice() else {
+            return Ok(None);
+        };
+        let written_at = |path: &Path| path.metadata().and_then(|found| found.modified()).ok();
+        let (Some(merged_at), Some(stopped_at)) = (written_at(auto_merge), written_at(stop)) else {
+            return Ok(None);
+        };
+        // Where files carry whole seconds, one second doesn't tell the order.
+        let whole_second = merged_at
+            .duration_since(std::time::UNIX_EPOCH)
+            .is_ok_and(|since| since.subsec_nanos() == 0);
+        if merged_at > stopped_at || (merged_at == stopped_at && whole_second) {
+            return Ok(None);
+        }
+        // A rebase lists a step as done before it applies it, so an older
+        // `AUTO_MERGE` is an earlier step's.
+        if kind == OperationKind::Rebase
+            && written_at(done).is_none_or(|begun_at| merged_at < begun_at)
+        {
+            return Ok(None);
+        }
+        // Merging several branches names several commits.
+        Ok(fs::read_to_string(stop)
+            .ok()
+            .map(|commit| commit.trim().to_owned())
+            .filter(|commit| {
+                !commit.is_empty() && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }))
+    }
+
+    /// Whether `merged` differs from `head` only in files that `applied`
+    /// changes. An `AUTO_MERGE` from before the operation doesn't. Where a
+    /// rename moved a change to another file, this says no as well.
+    fn changes_only_what_was_applied(
+        &self,
+        worktree: &Path,
+        kind: OperationKind,
+        applied: &str,
+        [head, merged]: [&str; 2],
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
+        let command = if kind == OperationKind::Merge {
+            self.git_read(worktree, ["merge-base", "--all", "HEAD", applied])
+        } else {
+            self.git_read(worktree, ["rev-parse", &format!("{applied}^@")])
+        };
+        let output = self.run(&command, cancellation)?;
+        let bases = String::from_utf8_lossy(&output.stdout);
+        let mut bases = bases.lines();
+        let (true, Some(base), None) = (output.success, bases.next(), bases.next()) else {
+            return Ok(false);
+        };
+        let changed = |from: &str, to: &str| -> Result<_, RepositoryError> {
+            let command = self
+                .git_read(
+                    worktree,
+                    [
+                        "diff-tree",
+                        "-r",
+                        "-z",
+                        "--name-only",
+                        "--no-renames",
+                        "--ignore-submodules=none",
+                        from,
+                        to,
+                    ],
+                )
+                .output_limits(MAX_FILE_INVENTORY_OUTPUT_BYTES, DEFAULT_STDERR_LIMIT);
+            let listed = self.run_checked(&command, cancellation)?.stdout;
+            Ok(listed
+                .split(|byte| *byte == 0)
+                .filter(|path| !path.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect::<std::collections::HashSet<_>>())
+        };
+        Ok(changed(head, merged)?.is_subset(&changed(base, applied)?))
+    }
+
+    /// Counts the files with staged or unstaged changes beyond
+    /// [`Self::operation_base`].
+    fn extra_changed_files_for_operation(
+        &self,
+        worktree: &Path,
+        kind: OperationKind,
+        cancellation: &CancellationToken,
+    ) -> Result<u32, RepositoryError> {
+        let Some(base) = self.operation_base(worktree, kind, cancellation)? else {
+            return Ok(0);
+        };
+        let mut paths = std::collections::HashSet::<Vec<u8>>::new();
+        for compared in [&["diff"][..], &["diff", "--cached"]] {
+            let command = self
+                .git_read(worktree, compared)
+                .args([
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--name-only",
+                    "--no-renames",
+                    // Aborting leaves the files in submodules alone.
+                    "--ignore-submodules=dirty",
+                    "--diff-filter=ACDMRT",
+                    "-z",
+                    &base.tree,
+                    "--",
+                ])
+                .output_limits(MAX_FILE_INVENTORY_OUTPUT_BYTES, DEFAULT_STDERR_LIMIT);
+            let output = self.run_checked(&command, cancellation)?;
+            paths.extend(
+                output
+                    .stdout
+                    .split(|byte| *byte == 0)
+                    .filter(|entry| !entry.is_empty())
+                    .map(<[u8]>::to_vec),
+            );
+        }
+        // Older Git (e.g. 2.43) can still report unmerged index entries in
+        // `git diff AUTO_MERGE`. Those that match the operation's own stopped
+        // state aren't counted as extra edits.
+        if base.left_by_operation && !paths.is_empty() {
+            let unmerged_command = self
+                .git_literal_read(worktree, ["ls-files", "--unmerged", "-z"])
+                .output_limits(MAX_FILE_INVENTORY_OUTPUT_BYTES, DEFAULT_STDERR_LIMIT);
+            let unmerged = self.run_checked(&unmerged_command, cancellation)?;
+            let mut unmerged_in_paths: Vec<Vec<u8>> = unmerged
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter_map(|record| {
+                    let tab = record.iter().position(|byte| *byte == b'\t')?;
+                    Some(record[tab + 1..].to_vec())
+                })
+                .filter(|path| paths.contains(path))
+                .collect();
+            unmerged_in_paths.dedup();
+            if !unmerged_in_paths.is_empty() {
+                let entries = self.ls_tree_entries(worktree, &base.tree, cancellation)?;
+                for path in unmerged_in_paths {
+                    if self.worktree_matches_tree_entry(
+                        worktree,
+                        &path,
+                        entries.get(&path),
+                        cancellation,
+                    )? {
+                        paths.remove(&path);
+                    }
+                }
+            }
+        }
+        Ok(u32::try_from(paths.len()).unwrap_or(u32::MAX))
+    }
+
+    fn ls_tree_entries(
+        &self,
+        worktree: &Path,
+        tree_ish: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<std::collections::HashMap<Vec<u8>, (Vec<u8>, Vec<u8>)>, RepositoryError> {
+        let command = self
+            .git_read(worktree, ["ls-tree", "-r", "-z", "--full-tree", tree_ish])
+            .output_limits(MAX_FILE_INVENTORY_OUTPUT_BYTES, DEFAULT_STDERR_LIMIT);
+        let output = self.run_checked(&command, cancellation)?;
+        let mut entries = std::collections::HashMap::new();
+        for record in output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|record| !record.is_empty())
+        {
+            let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            let mut header = record[..tab].split(|byte| *byte == b' ');
+            let (Some(mode), Some(_kind), Some(oid)) =
+                (header.next(), header.next(), header.next())
+            else {
+                continue;
+            };
+            entries.insert(record[tab + 1..].to_vec(), (mode.to_vec(), oid.to_vec()));
+        }
+        Ok(entries)
+    }
+
+    fn worktree_matches_tree_entry(
+        &self,
+        worktree: &Path,
+        path: &[u8],
+        expected: Option<&(Vec<u8>, Vec<u8>)>,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
+        #[cfg(unix)]
+        let rel = Path::new(<OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path));
+        #[cfg(not(unix))]
+        let rel = match std::str::from_utf8(path) {
+            Ok(text) => Path::new(text),
+            Err(_) => return Ok(false),
+        };
+        let full = worktree.join(rel);
+        match std::fs::symlink_metadata(&full) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(expected.is_none()),
+            Err(_) => Ok(false),
+            Ok(meta) if meta.is_file() => {
+                let Some((mode, expected_oid)) = expected else {
+                    return Ok(false);
+                };
+                if mode != b"100644" && mode != b"100755" {
+                    return Ok(false);
+                }
+                let command = self.git_literal_read(
+                    worktree,
+                    [OsStr::new("hash-object"), OsStr::new("--"), rel.as_os_str()],
+                );
+                let output = self.run(&command, cancellation)?;
+                Ok(output.success && output.stdout.trim_ascii() == expected_oid.as_slice())
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let Some((mode, expected_oid)) = expected else {
+                    return Ok(false);
+                };
+                if mode != b"120000" {
+                    return Ok(false);
+                }
+                let Ok(target) = std::fs::read_link(&full) else {
+                    return Ok(false);
+                };
+                #[cfg(unix)]
+                let bytes =
+                    <OsStr as std::os::unix::ffi::OsStrExt>::as_bytes(target.as_os_str()).to_vec();
+                #[cfg(not(unix))]
+                let bytes = target.to_string_lossy().into_owned().into_bytes();
+                let command = self
+                    .git_read(worktree, ["hash-object", "--stdin"])
+                    .stdin(bytes);
+                let output = self.run(&command, cancellation)?;
+                Ok(output.success && output.stdout.trim_ascii() == expected_oid.as_slice())
+            }
+            Ok(_) => Ok(false),
+        }
     }
 
     /// The cherry-pick or revert whose pseudo-ref Git holds, resolved

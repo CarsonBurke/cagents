@@ -198,6 +198,10 @@ pub fn unfinished_operation(admin: &Path) -> Option<Operation> {
 /// Where snapshots live. Shared by every worktree, unlike `refs/worktree/`.
 pub const SNAPSHOT_REFS: &str = "refs/cagents/snapshots/";
 
+/// Trailer of a snapshot taken before aborting a Git operation. Its worktree
+/// is still there, so it is not one to make again.
+pub const SNAPSHOT_ABORT_TRAILER: &str = "Cagents-Abort-Operation";
+
 /// A stash-shaped commit holding a worktree's uncommitted content: its tree is
 /// `W`, and its parents are HEAD, the index and, when there are any, the
 /// untracked files. The index's commit has as further parents the commits that

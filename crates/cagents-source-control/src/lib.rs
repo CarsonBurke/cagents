@@ -1,6 +1,7 @@
 //! Runs source-control requests against the checkout that owns them.
 #![cfg(any(feature = "host", feature = "ui"))]
 
+mod abort_snapshot;
 #[cfg(feature = "ui")]
 mod commit_all;
 #[cfg(feature = "host")]
@@ -186,8 +187,20 @@ fn run<E: ProcessExecutor>(
         RepositoryRequest::PushCommit { request, commit } => {
             RepositoryReply::Push(service.push_commit(&request, &commit, cancellation)?)
         }
-        RepositoryRequest::Abort { worktree, kind } => {
-            RepositoryReply::Mutation(history.abort_operation(&worktree, kind, cancellation)?)
+        RepositoryRequest::Abort { worktree, kind } => RepositoryReply::Mutation(
+            history
+                .abort_operation(&worktree, kind, cancellation)?
+                .outcome,
+        ),
+        RepositoryRequest::AbortWithSnapshot { worktree, kind } => {
+            RepositoryReply::Aborted(history.abort_operation(&worktree, kind, cancellation)?)
+        }
+        RepositoryRequest::RestoreAbortSnapshot { worktree, snapshot } => {
+            RepositoryReply::Mutation(history.restore_abort_snapshot(
+                &worktree,
+                &snapshot,
+                cancellation,
+            )?)
         }
         RepositoryRequest::Continue {
             worktree,

@@ -4,7 +4,7 @@
 //! beside files it tracks nor a submodule: they go with all that is in them,
 //! and Git reports success.
 
-use crate::stash::{LISTING_LIMIT, listed_submodules, repository_in_the_way};
+use crate::stash::{LISTING_LIMIT, PATHS, listed_submodules, repository_in_the_way};
 use cagents::{
     process::{CommandSpec, DEFAULT_STDERR_LIMIT},
     repository::{
@@ -13,6 +13,7 @@ use cagents::{
     },
 };
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     fs, io,
     os::unix::ffi::OsStrExt as _,
@@ -147,6 +148,89 @@ pub(crate) fn refusal<E: ProcessExecutor>(
     Ok(None)
 }
 
+/// What Git doesn't track, ignored or not, that putting `files` in the worktree
+/// takes the place of: at their paths, where they need a folder, and in the
+/// folders they replace. Git asks about none that it ignores.
+pub(crate) fn untracked_in_the_way<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    files: &[Written],
+    cancellation: &CancellationToken,
+) -> Result<BTreeSet<RepoPath>, RepositoryError> {
+    let mut standing = BTreeSet::new();
+    let mut folders = BTreeSet::new();
+    for file in files {
+        let mut reached = PathBuf::new();
+        let mut parts = file.path.as_path().components();
+        let is_folder = parts.all(|part| {
+            reached.push(part);
+            worktree
+                .join(&reached)
+                .symlink_metadata()
+                .is_ok_and(|found| found.is_dir())
+        });
+        if is_folder {
+            // Git leaves a folder as it is when a submodule takes its place.
+            if !file.submodule {
+                folders.insert(file.path.clone());
+            }
+        } else if worktree.join(&reached).symlink_metadata().is_ok() {
+            standing.insert(RepoPath::parse(reached).map_err(ValidationError::from)?);
+        }
+    }
+    let list = |arguments, paths| list_among(repository, worktree, arguments, paths, cancellation);
+    let tracked = list(&["ls-files", "-z"], &standing)?;
+    // With `--directory`, Git lists nothing in a folder that has the place of a
+    // tracked file.
+    let mut in_the_way = list(&["ls-files", "--others", "-z"], &folders)?;
+    in_the_way.extend(standing.difference(&tracked).cloned());
+    Ok(in_the_way)
+}
+
+/// Those of `paths`, which Git doesn't track, that it ignores.
+pub(crate) fn ignored<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    paths: &BTreeSet<RepoPath>,
+    cancellation: &CancellationToken,
+) -> Result<BTreeSet<RepoPath>, RepositoryError> {
+    let arguments = [
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "-z",
+    ];
+    list_among(repository, worktree, &arguments, paths, cancellation)
+}
+
+/// What `arguments` list at `paths`.
+fn list_among<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    arguments: &[&str],
+    paths: &BTreeSet<RepoPath>,
+    cancellation: &CancellationToken,
+) -> Result<BTreeSet<RepoPath>, RepositoryError> {
+    let mut found = BTreeSet::new();
+    for some in paths.iter().collect::<Vec<_>>().chunks(PATHS) {
+        let listed = listing(
+            repository,
+            repository
+                .git_literal_read(worktree, arguments)
+                .args(["--"])
+                .args(some.iter().map(|path| path.as_path())),
+            cancellation,
+        )?;
+        found.extend(
+            listed
+                .split(|byte| *byte == 0)
+                .filter_map(|path| RepoPath::from_bytes(path).ok()),
+        );
+    }
+    Ok(found)
+}
+
 /// The outermost repository in `folder`, which may be `folder` itself.
 fn repository_within(folder: &Path) -> io::Result<Option<PathBuf>> {
     let mut folders = vec![folder.to_owned()];
@@ -170,6 +254,7 @@ struct StateFolders {
     rebase_merge: PathBuf,
     rebase_apply: PathBuf,
     sequencer: PathBuf,
+    merge_autostash: PathBuf,
 }
 
 impl StateFolders {
@@ -189,6 +274,8 @@ impl StateFolders {
                     "rebase-apply",
                     "--git-path",
                     "sequencer",
+                    "--git-path",
+                    "MERGE_AUTOSTASH",
                 ],
             ),
             cancellation,
@@ -201,13 +288,14 @@ impl StateFolders {
                 .map(|line| worktree.join(OsStr::from_bytes(line)))
                 .ok_or_else(|| RepositoryError::InvalidOutput {
                     field: "git-path",
-                    reason: "expected 3 paths".into(),
+                    reason: "expected 4 paths".into(),
                 })
         };
         Ok(Self {
             rebase_merge: next()?,
             rebase_apply: next()?,
             sequencer: next()?,
+            merge_autostash: next()?,
         })
     }
 }
@@ -218,13 +306,13 @@ fn commit_in(file: &Path) -> Option<Oid> {
     Oid::parse_object(fs::read_to_string(file).ok()?.trim()).ok()
 }
 
-/// What aborting `operation` puts back.
-pub(crate) fn put_back_by_abort<E: ProcessExecutor>(
+/// The commit that aborting `operation` goes back to.
+pub(crate) fn begun_at<E: ProcessExecutor>(
     repository: &RepositoryService<E>,
     worktree: &Path,
     operation: OperationKind,
     cancellation: &CancellationToken,
-) -> Result<Vec<Written>, RepositoryError> {
+) -> Result<Option<Oid>, RepositoryError> {
     let begun_at = match operation {
         OperationKind::Merge => None,
         OperationKind::Rebase => {
@@ -237,13 +325,58 @@ pub(crate) fn put_back_by_abort<E: ProcessExecutor>(
             commit_in(&state.sequencer.join("head"))
         }
     };
-    let begun_at = match begun_at {
-        Some(commit) => commit,
-        None => match repository.resolve_head(worktree, cancellation)? {
-            Some(head) => head,
-            None => return Ok(Vec::new()),
-        },
-    };
+    match begun_at {
+        Some(commit) => Ok(Some(commit)),
+        None => repository.resolve_head(worktree, cancellation),
+    }
+}
+
+/// The changes that Git put aside when `operation` began, as `--autostash` has
+/// it do. Aborting applies them again.
+pub(crate) fn autostash<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    operation: OperationKind,
+    cancellation: &CancellationToken,
+) -> Result<Option<Oid>, RepositoryError> {
+    let state = StateFolders::locate(repository, worktree, cancellation)?;
+    Ok(match operation {
+        OperationKind::Merge => commit_in(&state.merge_autostash),
+        OperationKind::Rebase => commit_in(&state.rebase_merge.join("autostash"))
+            .or_else(|| commit_in(&state.rebase_apply.join("autostash"))),
+        OperationKind::CherryPick | OperationKind::Revert => None,
+    })
+}
+
+/// What applying `autostash` puts in the worktree. Git replaces ignored files to
+/// do so. Where another file is, it applies nothing and keeps the stash.
+pub(crate) fn put_back_by_autostash<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    autostash: &Oid,
+    cancellation: &CancellationToken,
+) -> Result<Vec<Written>, RepositoryError> {
+    let before = format!("{autostash}^1");
+    let mut arguments = vec!["diff-tree", "-r"];
+    arguments.extend(RAW_WRITTEN);
+    arguments.extend([before.as_str(), autostash.as_str(), "--"]);
+    let listed = listing(
+        repository,
+        repository.git_read(worktree, arguments),
+        cancellation,
+    )?;
+    Ok(written(&listed).collect())
+}
+
+/// What aborting `operation`, begun at `begun_at`, puts back, without its
+/// autostash.
+pub(crate) fn put_back_by_abort<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    operation: OperationKind,
+    begun_at: &Oid,
+    cancellation: &CancellationToken,
+) -> Result<Vec<Written>, RepositoryError> {
     let mut arguments = vec!["diff-index", "-R"];
     arguments.extend(RAW_WRITTEN);
     // Aborting a rebase also puts back tracked files that are only gone from

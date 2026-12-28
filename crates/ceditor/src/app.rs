@@ -3,10 +3,10 @@ use cagents::{
     model::{CardId, EditorNavigation, ProjectId, RepositoryView, WorktreeId},
     process::ProcessExecutor,
     repository::{
-        CancellationToken, CommitOutcome, CommitRequest, DiffBasis, Discarded, MutationFailure,
-        MutationOutcome, Oid, OperationKind, PathSelection, PushOutcome, PushRequest, RepoPath,
-        RepositoryError, RepositoryId, RepositoryService, RepositorySnapshot, SavedDiscard,
-        StageRequest, UnstageRequest,
+        AbortedOperation, CancellationToken, CommitOutcome, CommitRequest, DiffBasis, Discarded,
+        MutationFailure, MutationOutcome, Oid, OperationKind, PathSelection, PushOutcome,
+        PushRequest, RepoPath, RepositoryError, RepositoryId, RepositoryService,
+        RepositorySnapshot, SavedDiscard, StageRequest, UnstageRequest,
     },
     settings::{self, AppSettings, AppTheme},
 };
@@ -692,6 +692,7 @@ pub enum Message {
     /// markers, which the user is then asked about.
     StageNeedsConfirmation(CardId, Vec<PathSelection>, Vec<RepoPath>),
     Discarded(CardId, Vec<RepoPath>, Result<Discarded, String>),
+    Aborted(CardId, OperationKind, Result<AbortedOperation, String>),
     /// Undoing the discard this names finished.
     DiscardUndone(CardId, SavedDiscard, Result<Discarded, String>),
     /// The last commit's message, for a tab's draft that is to amend it.

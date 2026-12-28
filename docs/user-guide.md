@@ -551,6 +551,16 @@ you keep one side's lines or both for the conflict the caret is in, and `Alt+J` 
 `Alt+K` go to the next and previous one. Each choice is an ordinary edit, so Undo
 takes it back. When no conflict is left, choose **Save** and then **Mark resolved**.
 
+**Abort** ends a stopped merge, rebase, cherry-pick or revert. The files Git tracks are
+saved in a Git snapshot first. If you changed some yourself in the meantime, **Restore**
+in the notice puts back what doesn't clash with the files as they are after the abort.
+The notice's details name the snapshot, which stays; ceditor names it in its notice and
+has no **Restore**. When cagents can't tell your changes from the operation's, as after
+`git stash pop` in the middle of it, it saves both. Files that were in conflict, resolved
+or not, may stay in the snapshot; the details say how to read them. Abort changes nothing, and names the
+files, when Git would delete some that it ignores or doesn't track, or would lose what a
+filter such as `nbstripout` leaves out of Git. Files inside submodules stay as they are.
+
 `Alt+J` and `Alt+K` (or `F7` and `Shift+F7`) go to the next and previous change,
 and past a file's last or first change to the file after or before it. With no file
 open, `Alt+Down` opens the first one there is to review. These work in any diff in
