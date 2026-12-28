@@ -289,3 +289,24 @@ fn the_page_shows_all_a_hostile_bot_would_run_and_may_do() {
     review.update(Message::Instructions(0));
     assert!(texts(&review, 900.0).contains(&"Tidy.\\u{2066} Then more.".to_owned()));
 }
+
+#[test]
+fn turning_to_something_else_drops_the_file_unless_it_is_being_imported() {
+    use crate::automation_ui::{Action, State};
+    let mut state = State::default();
+    state.review_import(file(&[json!({})]), web());
+    state.update(Action::Tick);
+    assert!(state.import.is_some());
+    state.update(Action::AllHistory);
+    assert!(state.import.is_none());
+
+    state.review_import(file(&[json!({})]), web());
+    let (id, _) = adds(state.update_import(Message::Import));
+    state.update(Action::AllHistory);
+    state.review_import(Vec::new(), Vec::new());
+    assert!(state.importing());
+    assert!(matches!(
+        state.update_import(Message::Saved(id, Ok(()))),
+        Some(Step::Done { count: 1, .. })
+    ));
+}
