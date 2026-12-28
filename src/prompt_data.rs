@@ -164,7 +164,7 @@ pub fn pull_request_address(url: &str) -> Option<String> {
 
 /// JSON already keeps a value on one line and inside its quotes. This also
 /// writes out what a reader doesn't see, and breaks up the fence's backticks.
-fn escaped(json: &str) -> String {
+pub(crate) fn escaped(json: &str) -> String {
     let mut text = String::with_capacity(json.len());
     let mut ticks = 0;
     for ch in json.chars() {

@@ -1,10 +1,10 @@
-use super::*;
+use super::{super::facts::when_human, *};
 use cagents::{
     agent::Provider,
     agent_execution::{Spec, Target},
     automations::{
         DirectoryIdentity, Precheck, PromptScope, ProposalSummary, Schedule, SchedulePattern,
-        SessionMode,
+        SessionMode, When,
     },
     model::TerminalId,
 };

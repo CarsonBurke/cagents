@@ -3184,7 +3184,8 @@ pub(super) fn run_said(db: &Connection, firing: &Firing) -> Result<Option<String
 }
 
 /// The automation already created under `id`, if `definition` is still what it
-/// has. One since edited or removed is not taken for it.
+/// has but for what was filled in as it was saved, such as a saved command's
+/// words. One since edited or removed is not taken for it.
 fn made_as(
     db: &Connection,
     id: Uuid,
@@ -3205,7 +3206,7 @@ fn made_as(
         return Err(crate::automations::REMOVED_SINCE.into());
     }
     let made: Automation = decode(&record)?;
-    if made.definition != *definition {
+    if !definition.saved_as(&made.definition) {
         return Err(crate::automations::SAVED_OTHERWISE.into());
     }
     Ok(Some(made))

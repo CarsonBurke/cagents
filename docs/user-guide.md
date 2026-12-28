@@ -2001,6 +2001,40 @@ first, shows how the run ended. For an automation that answers permission prompt
 [Automations for scripts](agent-execution.md#automations) has the definition file,
 pages and JSON.
 
+To make another like it, `cagents automation duplicate AUTOMATION_ID` adds a
+paused copy.
+
+#### Share automations as a file
+
+```sh
+cagents automation export --output bots.json
+cagents automation export AUTOMATION_ID AUTOMATION_ID --output bots.json
+cagents automation import bots.json
+```
+
+Without an ID, `export` writes all of them, up to 100 in a file. The file is JSON
+you can read. It says what each automation does: its name, project, triggers,
+instructions, first command, agent, model, effort and permissions. It leaves out
+accounts, history and the folders of your computer. The names and Git remotes of
+your projects are in it, and so are your instructions and commands as you wrote
+them, so read it before you give it to someone. If one can't be exported, the
+others are, and `export` says which it was and exits 4.
+
+`import` adds every automation in the file, paused, and shows all that each would
+run. Read that before you enable one, above all if someone else wrote the file.
+Each automation works in the open project that has its Git remote, or else in the
+only open project of its name. If there is none, nothing is imported, and
+`--project FOLDER` chooses a folder. With it, only a Git remote decides that an
+automation works elsewhere, never a project's name in the file. One that ran a
+saved command follows yours only if it has the same name and says the same;
+otherwise it keeps the instructions in the file.
+
+If some can't be saved, the others are kept, and `import` exits 4, says which
+failed and prints the command that tries them again. That adds nothing twice, and
+leaves alone what you changed or removed since. Importing a file anew adds
+its automations a second time. An agent can export the automations it can list,
+but it can't import or duplicate any.
+
 An agent can't create or change an automation. It can ask you to:
 
 ```sh
