@@ -2224,7 +2224,7 @@ fn exercise_automation_takeover(deferred: bool) {
         dispatch_accepted(&host, next.clone()).unwrap();
         let why = taken_back(&host, &next.run);
         assert!(why.contains("automatic dispatch was cancelled"), "{why}");
-        super::super::chat::reconcile_reopened_authority(&host).unwrap();
+        reopened_authority_reconciles(&host);
         // Its scheduler tries it again, which ends it now that the takeover
         // is recorded.
         dispatch_accepted(&host, next.clone()).unwrap();
@@ -11481,6 +11481,23 @@ pub(in crate::host) fn eventually(mut condition: impl FnMut() -> bool, reason: &
         assert!(Instant::now() < deadline, "{reason}");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Reconciles the authority of reopened chats as the app does, which tries again
+/// after any error: another thread can hold an agent's control just then.
+fn reopened_authority_reconciles(host: &SharedHost) {
+    let mut last = None;
+    eventually(
+        || {
+            let error = crate::host::chat::reconcile_reopened_authority(host).err();
+            if error.is_some() && error != last {
+                eprintln!("reopened authority isn't reconciled yet: {error:?}");
+            }
+            last = error;
+            last.is_none()
+        },
+        "the authority of the reopened chats was never reconciled",
+    );
 }
 
 fn deliver(host: &SharedHost, to: String, body: &str) -> crate::agent_execution::mailbox::Handed {
