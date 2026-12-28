@@ -59,6 +59,9 @@ impl Facts {
             if when.scope() == Some(PromptScope::Everywhere) {
                 runs.push_str(", in every project");
             }
+            if when.answers_prompts() {
+                runs.push_str(", and answers for you");
+            }
             self.fact("Runs", &runs);
         }
         self.fact("Each run", &definition.each_run());
