@@ -690,6 +690,9 @@ fetches main's by itself, and pushing a tag any other way skips these checks.
    - every prompt must run exactly once, every chat, bot, terminal, approval
      and the draft must be there afterwards, and the window must follow to the
      new version;
+   - then it goes through what people do with the app: make, run and pause a bot,
+     delete a worktree with a terminal in it, stop a turn, reopen a killed chat,
+     and press the window's main controls with the pointer;
    - then, as after a reboot, it closes the window, stops the service and
      starts both again. Nothing may be lost, and the window must not show the
      update as failed.
@@ -697,7 +700,8 @@ fetches main's by itself, and pushing a tag any other way skips these checks.
    It takes about 5 minutes, plus the published release's download the
    first time. Interrupting it stops the run on the host too. The harness
    defaults to the cut commit. A draft can select a later harness when testing
-   a harness fix.
+   a harness fix. The app is gone through as the cut commit does it all the same,
+   if it has a `scripts/prove_update_app.py`.
 
    A cut that isn't signed yet is rehearsed as well: `scripts/rehearsal-key`
    signs the host's copy of its metadata with a key made there, and changes the
@@ -964,7 +968,10 @@ a person and before anything is tagged. On fw16 a timer runs it every five minut
 takes the unsigned Linux bundle of the commit that qualified last, signs its copy with a
 key of its own (`scripts/rehearsal-key`), and has private users update to it, one from the
 release everybody is offered and one from the newest nightly if that is newer. Each goes
-through [`prove-update --windows --restart`](development.md#proving-updates).
+through [`prove-update --windows --button --restart`](development.md#proving-updates), and the
+first also through what people do with the app (`--app`), as every update ends in the same app.
+That is done as the rehearsed commit's own `scripts/prove_update_app.py` does it, which knows
+what its controls are called.
 
 The verdict is the commit status `cagents/release-rehearsal`. It names the version, the
 releases it was updated from and the SHA-256 of the Linux archive, and counts for nothing
@@ -983,13 +990,16 @@ hours ago and never ended. A run that broke off by itself says nothing about the
 is tried again, three times in all; `ask` allows three more.
 
 Others use the host too. Before each switch the rehearsal waits up to ten minutes for a
-quiet moment. An update that only took longer than allowed is done once more, and passes
-only if that one met every limit; the first one's report ends in `-slow.json`. If both were
-too slow, it failed, unless both got to the end and other people's work on the host explains
-every failure in both ([`too_busy`](development.md#proving-updates)): then the status says
-"Can't tell" with the shares, which is no pass, and counts as one of the three tries. A commit that qualified again has another bundle.
-`ask` with the digest of its archive has that one rehearsed, as `ship` does. `ship` first
-checks with `ready`, before it asks for confirmation or waits for builds. Reports and output are in
+quiet moment. An update that only took longer than allowed, or after which only something
+in the app went wrong (`app_...`), is done once more, and passes only if nothing fails
+then. The output names what failed the first time, so that a control that fails now and
+then is seen; that report and its pictures are kept as `from-VERSION-first.*`. If both
+were too slow, it failed, unless both got to the end and other people's work on the host
+explains every failure in both ([`too_busy`](development.md#proving-updates)): then the
+status says "Can't tell" with the shares, which is no pass, and counts as one of the
+three tries. A commit that qualified again has another bundle. `ask` with the digest of
+its archive has that one rehearsed, as `ship` does. `ship` first checks with `ready`,
+before it asks for confirmation or waits for builds. Reports and output are in
 `~/.local/state/cagents-release-rehearsal/reports/SHA/` on fw16.
 
 One rehearsal runs at a time, for two hours at most, and it takes one native slot. It

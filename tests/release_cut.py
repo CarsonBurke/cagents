@@ -385,7 +385,7 @@ exit 0
 # The commit's scripts/prove-update: records how it is run, and reports the
 # fixture's outcome.
 PROVE = r"""#!/bin/bash
-# Knows "--restart".
+# Knows "--app".
 echo "$0 $*" >> "$FIXTURE/prove.log"
 git -C "$(dirname "$0")" rev-parse HEAD >> "$FIXTURE/prove-heads.log" || exit 99
 while (($#)); do
@@ -404,7 +404,7 @@ fi
 if [[ -e $FIXTURE/prove-report ]]; then
     cp "$FIXTURE/prove-report" "$report"
 else
-    echo '{"failures": [], "route": ["0.2.3", "0.2.4"], "draft_left": true, "restarted_ms": 1200, "github_bytes": 9, "legs": [{"way": "by itself"}]}' > "$report"
+    echo '{"failures": [], "route": ["0.2.3", "0.2.4"], "draft_left": true, "restarted_ms": 1200, "app": [{"part": "window"}], "github_bytes": 9, "legs": [{"way": "by itself"}]}' > "$report"
 fi
 exit "$(cat "$FIXTURE/prove-status" 2>/dev/null || echo 0)"
 """
@@ -1123,7 +1123,7 @@ class ReleaseCut(unittest.TestCase):
         cache = self.host / ".cache/cagents-release-rehearsal"
         feed = cache / "feed-0.2.4"
         self.assertEqual(self.log("prove.log"), [
-            f"{harness}/scripts/prove-update --install {cache}/0.2.3 --feed {feed} --windows --restart "
+            f"{harness}/scripts/prove-update --install {cache}/0.2.3 --feed {feed} --windows --button --app --restart "
             f"--providers codex --keep --report {cache}/failed-0.2.4/report.json"])
         self.assertEqual(self.log("prove-heads.log"), [self.fix])
         # The feed the published build read offered the signed cut, with its own bytes, not the host's store.
@@ -1202,7 +1202,7 @@ class ReleaseCut(unittest.TestCase):
         self.assertFalse(private.exists())
 
     def test_a_harness_from_before_the_checks_says_how_to_use_another(self):
-        self.tool(self.repo / "scripts/prove-update", PROVE.replace("--restart", "--windows"))
+        self.tool(self.repo / "scripts/prove-update", PROVE.replace("--app", "--windows"))
         self.fix = self.commit("test: an older harness")
         self.git("push", "-q", "origin", "main")
         self.cut_signed()
@@ -1214,9 +1214,9 @@ class ReleaseCut(unittest.TestCase):
     def test_a_proof_that_does_not_say_it_went_all_the_way_is_no_pass(self):
         self.cut_signed()
         passing = {"failures": [], "route": ["0.2.3", "0.2.4"], "draft_left": True, "restarted_ms": 1200,
-                   "github_bytes": 9, "legs": [{"way": "by itself"}]}
+                   "app": [{"part": "window"}], "github_bytes": 9, "legs": [{"way": "by itself"}]}
         for change in ({"failures": [{"kind": "lost", "area": "chat", "detail": "gone"}]}, {"route": ["0.2.3", "0.2.3"]},
-                       {"draft_left": False}, {"restarted_ms": None}, {"github_bytes": 0}, None):
+                       {"draft_left": False}, {"restarted_ms": None}, {"app": []}, {"github_bytes": 0}, None):
             with self.subTest(change=change):
                 (self.root / "prove-report").write_text("" if change is None else json.dumps(passing | change))
                 result = self.release("rehearse", "0.2.4")
@@ -2639,6 +2639,7 @@ exec /usr/bin/git "$@"
         result = self.release(*command)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"Using harness {harness} for release commit {tagged}", result.stdout)
+        self.assertIn(" --button --app --restart ", self.log("prove.log")[-1])  # the tag has no walk of its own
         self.assertEqual(self.log("prove-heads.log"), [harness])
         self.assertEqual(metadata.read_bytes(), signed_bytes)
         self.assertEqual(json.loads(signed_bytes)["source_commit"], tagged)
@@ -2651,6 +2652,22 @@ exec /usr/bin/git "$@"
         self.assertEqual(published.returncode, 0, published.stderr)
         self.assertIn(f"Rehearsal used harness {harness}.", published.stdout)
         self.assertIn(f"publish-release --version 0.2.4 --promote {digest}", self.log("calls.log"))
+
+    def test_a_later_harness_goes_through_the_app_as_the_tagged_commit_does(self):
+        walk = self.repo / "scripts/prove_update_app.py"
+        walk.write_text("old names\n")
+        self.fix = self.commit("feat: name the controls")
+        self.drafted()
+        walk.write_text("new names\n")
+        harness = self.commit("feat: name them otherwise")
+        self.git("push", "-q", "origin", "main")
+        for extra, copied in (((), False), (("--harness", harness), True)):
+            (self.root / "prove-status").write_text("1")
+            self.assertNotEqual(self.release("rehearse", "0.2.4", "--from-draft", *extra).returncode, 0)
+            failed = self.host / ".cache/cagents-release-rehearsal/failed-0.2.4"
+            self.assertIn(f" --app {failed}/walk.py --restart " if copied else " --app --restart ", self.log("prove.log")[-1])
+            self.assertEqual((failed / "walk.py").exists(), copied)
+        self.assertEqual((failed / "walk.py").read_text(), "old names\n")
 
     def test_previous_harness_option_spelling_uses_the_same_validation(self):
         self.drafted()

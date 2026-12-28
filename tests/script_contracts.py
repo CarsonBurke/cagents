@@ -255,7 +255,7 @@ class RepositoryManifest(unittest.TestCase):
         text = {"provider credential guard", "lane reads", "scripts Rust uses"}
         self.assertEqual(fixture, {*text, "fixture workspace generator", "cli-only library tests"})
         self.assertIn("cli-only library tests", self.selected("src/modules.rs"))
-        self.assertEqual(self.selected("crates/cagents-ui/src/app.rs"), text)
+        self.assertEqual(self.selected("crates/cagents-ui/src/app.rs"), {*text, "update proof controls"})
         self.assertEqual(self.selected("docs/installation.md"), {"macOS installer publication", "docs links"})
         self.assertEqual(self.selected("docs/development.md"), {"docs links"})
         self.assertEqual(self.selected("README.md", "website/index.html"), set())

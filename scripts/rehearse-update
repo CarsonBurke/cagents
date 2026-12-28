@@ -842,7 +842,7 @@ run_inner() {
     # Resolve them once before launching the app or issuing compositor IPC.
     if ! timeout -k 5 30 niri-harness --session "$session_name" env |
         sed -n 's/^export //p' |
-        grep -E '^(WAYLAND_DISPLAY|NIRI_SOCKET|XDG_CURRENT_DESKTOP|XDG_SESSION_TYPE)=' >"$desktop/app-env"; then
+        grep -E '^(WAYLAND_DISPLAY|NIRI_SOCKET|XDG_CURRENT_DESKTOP|XDG_SESSION_TYPE|DBUS_SESSION_BUS_ADDRESS)=' >"$desktop/app-env"; then
         printf 'the nested desktop did not report its environment\n' >"$desktop/failed"
         timeout -k 5 30 niri-harness stop "$session_name" >>"$logs/harness.log" 2>&1 || :
         return 1
@@ -881,7 +881,7 @@ desktop_variables() {
 cmd_app() {
     require_linux_desktop app
     require_init
-    local variables=() line display= socket= nested_env
+    local variables=() line display= socket= bus= nested_env
     nested_env=$(desktop_variables) || return
     while IFS= read -r line; do
         line=${line//\'/}
@@ -892,8 +892,12 @@ cmd_app() {
             WAYLAND_DISPLAY=*) display=$desktop/rt/${line#WAYLAND_DISPLAY=} ;;
             NIRI_SOCKET=*) socket=${line#NIRI_SOCKET=} ;;
             XDG_CURRENT_DESKTOP=* | XDG_SESSION_TYPE=*) variables+=("$line") ;;
+            # The nested desktop's own bus, where the app names its controls to the harness.
+            DBUS_SESSION_BUS_ADDRESS=*/run/user/*) die 'the nested desktop has no bus of its own' ;;
+            DBUS_SESSION_BUS_ADDRESS=?*) bus=$line; variables+=("$line") ;;
         esac
     done <<<"$nested_env"
+    [ -n "$bus" ] || die 'the nested desktop has no bus of its own'
     display=$(realpath -m -- "$display") || return
     socket=$(realpath -m -- "$socket") || return
     [ "${display%/*}" = "$desktop/rt" ] && [ "${socket%/*}" = "$desktop/rt" ] ||
