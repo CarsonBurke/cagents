@@ -320,8 +320,8 @@ pub struct AbortedOperation {
     /// [`RepositoryRequest::RestoreAbortSnapshot`] puts back.
     #[serde(default)]
     pub restorable_files: u32,
-    /// Files that were still in conflict, which restoring leaves in the
-    /// snapshot because they can hold conflict markers.
+    /// Files that were in conflict, resolved or not, which restoring leaves in
+    /// the snapshot because they don't fit the files from before.
     #[serde(default)]
     pub conflicted: Vec<RepoPath>,
 }

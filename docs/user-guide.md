@@ -556,8 +556,8 @@ saved in a Git snapshot first. If you changed some yourself in the meantime, **R
 in the notice puts back what doesn't clash with the files as they are after the abort.
 The notice's details name the snapshot, which stays; ceditor names it in its notice and
 has no **Restore**. When cagents can't tell your changes from the operation's, as after
-`git stash pop` in the middle of it, it saves both. Files still in conflict may then stay
-in the snapshot; the details say how to read them. Abort changes nothing, and names the
+`git stash pop` in the middle of it, it saves both. Files that were in conflict, resolved
+or not, may stay in the snapshot; the details say how to read them. Abort changes nothing, and names the
 files, when Git would delete some that it ignores or doesn't track, or would lose what a
 filter such as `nbstripout` leaves out of Git. Files inside submodules stay as they are.
 

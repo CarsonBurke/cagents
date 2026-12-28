@@ -226,6 +226,7 @@ struct StateFolders {
     rebase_merge: PathBuf,
     rebase_apply: PathBuf,
     sequencer: PathBuf,
+    merge_autostash: PathBuf,
 }
 
 impl StateFolders {
@@ -245,6 +246,8 @@ impl StateFolders {
                     "rebase-apply",
                     "--git-path",
                     "sequencer",
+                    "--git-path",
+                    "MERGE_AUTOSTASH",
                 ],
             ),
             cancellation,
@@ -257,13 +260,14 @@ impl StateFolders {
                 .map(|line| worktree.join(OsStr::from_bytes(line)))
                 .ok_or_else(|| RepositoryError::InvalidOutput {
                     field: "git-path",
-                    reason: "expected 3 paths".into(),
+                    reason: "expected 4 paths".into(),
                 })
         };
         Ok(Self {
             rebase_merge: next()?,
             rebase_apply: next()?,
             sequencer: next()?,
+            merge_autostash: next()?,
         })
     }
 }
@@ -299,12 +303,31 @@ pub(crate) fn begun_at<E: ProcessExecutor>(
     }
 }
 
-/// What aborting `operation`, begun at `begun_at`, puts back.
+/// The changes that Git put aside when `operation` began, as `--autostash` has
+/// it do. Aborting applies them again, and replaces ignored files to do so.
+pub(crate) fn autostash<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    operation: OperationKind,
+    cancellation: &CancellationToken,
+) -> Result<Option<Oid>, RepositoryError> {
+    let state = StateFolders::locate(repository, worktree, cancellation)?;
+    Ok(match operation {
+        OperationKind::Merge => commit_in(&state.merge_autostash),
+        OperationKind::Rebase => commit_in(&state.rebase_merge.join("autostash"))
+            .or_else(|| commit_in(&state.rebase_apply.join("autostash"))),
+        OperationKind::CherryPick | OperationKind::Revert => None,
+    })
+}
+
+/// What aborting `operation`, begun at `begun_at`, puts back, `autostash`
+/// included.
 pub(crate) fn put_back_by_abort<E: ProcessExecutor>(
     repository: &RepositoryService<E>,
     worktree: &Path,
     operation: OperationKind,
     begun_at: &Oid,
+    autostash: Option<&Oid>,
     cancellation: &CancellationToken,
 ) -> Result<Vec<Written>, RepositoryError> {
     let mut arguments = vec!["diff-index", "-R"];
@@ -320,7 +343,20 @@ pub(crate) fn put_back_by_abort<E: ProcessExecutor>(
         repository.git_read(worktree, arguments),
         cancellation,
     )?;
-    Ok(written(&listed).collect())
+    let mut files: Vec<Written> = written(&listed).collect();
+    if let Some(stash) = autostash {
+        let before = format!("{stash}^1");
+        let mut arguments = vec!["diff-tree", "-r"];
+        arguments.extend(RAW_WRITTEN);
+        arguments.extend([before.as_str(), stash.as_str(), "--"]);
+        let listed = listing(
+            repository,
+            repository.git_read(worktree, arguments),
+            cancellation,
+        )?;
+        files.extend(written(&listed));
+    }
+    Ok(files)
 }
 
 /// What the steps of `operation` that are still to come write.

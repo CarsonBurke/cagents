@@ -430,7 +430,7 @@ fn an_abort_that_may_not_have_finished_still_offers_restore() {
     assert_eq!(actions, vec!["Restore".to_owned()]);
 }
 
-/// Files that were still in conflict are named with a way to read them, and
+/// Files that were in conflict are named with a way to read them, and
 /// Restore is offered only when there is something else to put back.
 #[test]
 fn an_abort_names_the_conflicted_files_it_saved() {
@@ -438,7 +438,7 @@ fn an_abort_names_the_conflicted_files_it_saved() {
     use crate::worktree_content::Snapshot;
 
     for (restorable_files, says, offered) in [
-        (0, "Your conflicted version of 1 file is saved.", vec![]),
+        (0, "Your version of 1 conflicted file is saved.", vec![]),
         (
             2,
             "Your changes in 2 files are saved.",

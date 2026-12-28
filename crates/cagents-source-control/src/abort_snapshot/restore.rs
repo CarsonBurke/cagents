@@ -6,9 +6,9 @@
 //! are compared and written on disk, so none is too large.
 
 use super::{
-    ABORT_BASE_TRAILER, ABORT_CONFLICTS_TRAILER, Git, TreeObj, format_paths, is_submodule,
-    nul_records, parse_ls_files_stage, parse_ls_tree, parse_repo_paths, push_index_update,
-    same_bytes, trim_line,
+    ABORT_BASE_TRAILER, ABORT_CONFLICTS_TRAILER, Git, TreeObj, format_paths, is_above_or_beneath,
+    is_submodule, nul_records, parse_ls_files_stage, parse_ls_tree, parse_repo_paths,
+    push_index_update, same_bytes, trim_line,
 };
 use cagents::{
     repository::{
@@ -223,7 +223,7 @@ pub(crate) fn restore<E: ProcessExecutor>(
     let base_tree = helper
         .line(["rev-parse", "--verify", &base_spec])
         .map_err(snapshot_error)?;
-    let staged_paths = parse_repo_paths(
+    let mut staged_paths = parse_repo_paths(
         &helper
             .diff_tree_names(&base_tree, &index_tree)
             .map_err(snapshot_error)?,
@@ -233,7 +233,15 @@ pub(crate) fn restore<E: ProcessExecutor>(
             .diff_tree_names(&base_tree, &work_tree)
             .map_err(snapshot_error)?,
     );
-    work_paths.retain(|path| !conflicted.contains(path));
+    let left_out: BTreeSet<Vec<u8>> = conflicted
+        .iter()
+        .map(|path| path.as_bytes().to_vec())
+        .collect();
+    for paths in [&mut staged_paths, &mut work_paths] {
+        paths.retain(|path| {
+            !conflicted.contains(path) && !is_above_or_beneath(path.as_bytes(), &left_out)
+        });
+    }
     let changed: BTreeSet<RepoPath> = staged_paths.iter().chain(&work_paths).cloned().collect();
     if changed.is_empty() && conflicted.is_empty() {
         return Ok(MutationOutcome::Applied { paths: Vec::new() });
@@ -314,7 +322,7 @@ pub(crate) fn restore<E: ProcessExecutor>(
         (
             conflicted,
             "Left out",
-            ", which had conflicts when aborting",
+            ", which had conflicts before aborting",
         ),
     ] {
         if !paths.is_empty() {

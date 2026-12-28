@@ -1473,7 +1473,7 @@ impl Cagents {
 
     /// Names the snapshot saved before aborting `kind` in place of the plain
     /// abort confirmation, and offers to restore what it can from it. Files
-    /// that were still in conflict stay in the snapshot, so the details say how
+    /// that were in conflict stay in the snapshot, so the details say how
     /// to read them. With neither, all is the operation's own as far as can be
     /// told, so only the details name the snapshot. An abort that isn't known
     /// to have `finished` may have discarded changes too.
@@ -1501,7 +1501,8 @@ impl Cagents {
                 return;
             }
             (0, 0) => "The files as they were before are saved.".to_owned(),
-            (0, count) => format!("Your conflicted version of {} is saved.", files(count)),
+            (0, 1) => "Your version of 1 conflicted file is saved.".to_owned(),
+            (0, count) => format!("Your versions of {count} conflicted files are saved."),
             (count, _) => format!("Your changes in {} are saved.", files(count as usize)),
         };
         let noun = kind.noun();
@@ -1517,7 +1518,7 @@ impl Cagents {
                 names.push(format!("{} more", conflicted.len() - NAMED));
             }
             details.push_str(&format!(
-                " Still in conflict, so only kept there: {}. To read one: git show '{}:{}'",
+                " In conflict before, so only kept there: {}. To read one: git show '{}:{}'",
                 names.join(", "),
                 snapshot.refname,
                 first.display(),

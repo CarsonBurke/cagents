@@ -26,7 +26,7 @@ use cagents::{
     worktree_snapshot::IDENTITY,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs,
     io::{self, BufRead as _, BufReader, Read as _},
@@ -45,9 +45,9 @@ pub(crate) struct SavedAbort {
     /// How many files [`restore`] puts back: those with staged or unstaged
     /// changes beyond the operation's base.
     pub(crate) restorable_files: u32,
-    /// Files still in conflict that hold something beyond the base. They may
-    /// hold a half-made resolution or only Git's conflict markers, so
-    /// [`restore`] leaves them in the snapshot.
+    /// Files that were in conflict and hold something beyond the base. They may
+    /// hold a resolution or only Git's conflict markers, and aborting puts back
+    /// neither, so [`restore`] leaves them in the snapshot.
     pub(crate) conflicted: Vec<RepoPath>,
     /// Whether everything in it is in `HEAD` too. Nothing else shows that
     /// deleting it loses nothing: what differs from `HEAD` may have been
@@ -64,6 +64,8 @@ struct Captured {
     index_tree: String,
     work_tree: String,
     unmerged: BTreeSet<Vec<u8>>,
+    /// Paths whose conflict was resolved and staged.
+    resolved: BTreeSet<Vec<u8>>,
 }
 
 /// Snapshot options that avoid mutating or consulting optional caches and
@@ -129,6 +131,7 @@ fn capture<E: ProcessExecutor>(
     let listed = indexed.read(["ls-files", "-z", "-v", "-s"])?;
     let mut assumed = Vec::new();
     let mut unmerged = BTreeSet::new();
+    let mut merged = BTreeSet::new();
     for record in nul_records(&listed) {
         let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
             return Err("unexpected ls-files output".into());
@@ -138,6 +141,8 @@ fn capture<E: ProcessExecutor>(
         let (tag, _, _, stage) = (parts.next(), parts.next(), parts.next(), parts.next());
         if stage != Some(b"0".as_slice()) {
             unmerged.insert(path.to_vec());
+        } else {
+            merged.insert(path.to_vec());
         }
         if tag
             .and_then(|tag| tag.first())
@@ -146,6 +151,12 @@ fn capture<E: ProcessExecutor>(
             assumed.push(path.to_vec());
         }
     }
+    let resolved = nul_records(&indexed.read(["ls-files", "-z", "--resolve-undo"])?)
+        .filter_map(|record| {
+            let tab = record.iter().position(|byte| *byte == b'\t')?;
+            Some(record[tab + 1..].to_vec())
+        })
+        .collect();
     if !assumed.is_empty() {
         indexed.checked(
             &indexed
@@ -156,34 +167,47 @@ fn capture<E: ProcessExecutor>(
     // `git write-tree` refuses unmerged index stages (1/2/3). Replace only
     // unmerged paths in the temporary index with their stage-0 entry from
     // `base_tree` (or remove them if absent there) so every stage-0 staged
-    // change stays intact in `index_tree`.
-    let mut absent_from_base = Vec::new();
+    // change stays intact in `index_tree`. An entry takes the place of those
+    // beneath it and of one above it, so there is no room for it where the user
+    // staged a folder instead of the file in conflict, or a file instead of
+    // its folder.
+    let mut not_put = Vec::new();
     if !unmerged.is_empty() {
         let base_entries = indexed.tree_entries(base_tree)?;
         let mut updates = Vec::new();
         for path in &unmerged {
             push_index_update(&mut updates, path, None, head.len());
             match base_entries.get(path) {
-                Some(entry) => push_index_update(&mut updates, path, Some(entry), head.len()),
-                None => absent_from_base.push(path),
+                Some(entry) if !is_above_or_beneath(path, &merged) => {
+                    push_index_update(&mut updates, path, Some(entry), head.len());
+                }
+                _ => not_put.push(path),
             }
         }
         indexed.update_index(updates)?;
+        let listed = indexed.read(["ls-files", "-z"])?;
+        let kept: HashSet<&[u8]> = nul_records(&listed).collect();
+        if let Some(lost) = merged.iter().find(|path| !kept.contains(path.as_slice())) {
+            return Err(format!(
+                "{} is staged, but the copy of the index lost it",
+                String::from_utf8_lossy(lost)
+            ));
+        }
     }
 
     let index_tree = indexed.line(["write-tree"])?;
     indexed.read(["add", "-u", "--sparse"])?;
-    // `add -u` skips an unmerged path that the base lacks (for example a
+    // `add -u` skips an unmerged path that wasn't put there (for example a
     // both-deleted conflict recreated on disk); add regular files and symlinks
     // back explicitly. `-f` ensures an ignored one never fails snapshotting.
-    absent_from_base.retain(|path| {
+    not_put.retain(|path| {
         worktree
             .join(OsStr::from_bytes(path))
             .symlink_metadata()
             .is_ok_and(|metadata| !metadata.is_dir())
     });
-    if !absent_from_base.is_empty() {
-        indexed.add_paths(absent_from_base)?;
+    if !not_put.is_empty() {
+        indexed.add_paths(not_put)?;
     }
     let work_tree = indexed.line(["write-tree"])?;
 
@@ -192,7 +216,23 @@ fn capture<E: ProcessExecutor>(
         index_tree,
         work_tree,
         unmerged,
+        resolved,
     })
+}
+
+/// Whether one of `others` is a folder of `path`, or in `path` as a folder.
+fn is_above_or_beneath(path: &[u8], others: &BTreeSet<Vec<u8>>) -> bool {
+    let above = path
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| **byte == b'/')
+        .any(|(end, _)| others.contains(&path[..end]));
+    let beneath = [path, b"/"].concat();
+    above
+        || others
+            .range(beneath.clone()..)
+            .next()
+            .is_some_and(|other| other.starts_with(&beneath))
 }
 
 /// Saves what [`capture`] reads to a `refs/cagents/snapshots/` ref before
@@ -201,6 +241,7 @@ pub(crate) fn save<E: ProcessExecutor>(
     repository: &RepositoryService<E>,
     worktree: &Path,
     operation: OperationKind,
+    begun_at: &Oid,
     cancellation: &CancellationToken,
 ) -> Result<SavedAbort, String> {
     let base = repository
@@ -224,17 +265,35 @@ pub(crate) fn save<E: ProcessExecutor>(
             None => name,
         });
 
-    let changed_on_disk = helper.diff_tree_names(&base.tree, &captured.work_tree)?;
-    // Beyond the operation's own stopped tree, a conflict's change is the
-    // user's. Beyond `HEAD`, it can be the markers Git wrote.
-    let (conflicted, changed_on_disk): (Vec<_>, Vec<_>) = changed_on_disk
-        .into_iter()
-        .partition(|path| !base.left_by_operation && captured.unmerged.contains(path));
     let mut restorable: BTreeSet<Vec<u8>> = helper
-        .diff_tree_names(&base.tree, &captured.index_tree)?
+        .diff_tree_names(&base.tree, &captured.work_tree)?
         .into_iter()
+        .chain(helper.diff_tree_names(&base.tree, &captured.index_tree)?)
         .collect();
-    restorable.extend(changed_on_disk);
+    // Beyond `HEAD`, the change of a file in conflict can be the markers Git
+    // wrote. Beyond the operation's own stopped tree it is the user's, but made
+    // to a file with those markers. Aborting takes that away, unless it is
+    // already what aborting goes back to.
+    let conflicts: BTreeSet<Vec<u8>> = if base.left_by_operation {
+        let put_back = helper.diff_tree_names(&base.tree, begun_at.as_str())?;
+        put_back
+            .into_iter()
+            .filter(|path| captured.unmerged.contains(path) || captured.resolved.contains(path))
+            .filter(|path| restorable.contains(path))
+            .collect()
+    } else {
+        let on_disk = helper.diff_tree_names(&base.tree, &captured.work_tree)?;
+        on_disk
+            .into_iter()
+            .filter(|path| captured.unmerged.contains(path))
+            .collect()
+    };
+    // A folder and the file it replaces are left out together.
+    let conflicted: Vec<Vec<u8>> = restorable
+        .extract_if(.., |path| {
+            conflicts.contains(path) || is_above_or_beneath(path, &conflicts)
+        })
+        .collect();
     let restorable_files = u32::try_from(restorable.len()).unwrap_or(u32::MAX);
 
     let head_tree = helper.line(["rev-parse", "--verify", &format!("{head}^{{tree}}")])?;
@@ -249,6 +308,11 @@ pub(crate) fn save<E: ProcessExecutor>(
         &[head.as_str()],
         &format!("operation base on {subject}"),
     )?;
+    let saved_files = if conflicted.is_empty() {
+        HashMap::new()
+    } else {
+        helper.tree_entries(&captured.work_tree)?
+    };
     let conflicts_commit = if conflicted.is_empty() {
         None
     } else {
@@ -295,8 +359,10 @@ pub(crate) fn save<E: ProcessExecutor>(
     Ok(SavedAbort {
         snapshot: Snapshot { refname, oid },
         restorable_files,
+        // What was resolved by deleting it isn't there to be read.
         conflicted: conflicted
             .iter()
+            .filter(|path| saved_files.contains_key(*path))
             .map(|path| RepoPath::from_bytes(path).map_err(|error| error.to_string()))
             .collect::<Result<_, _>>()?,
         holds_nothing,
@@ -324,6 +390,7 @@ pub(crate) fn kept_out_of_git<E: ProcessExecutor>(
     worktree: &Path,
     operation: OperationKind,
     begun_at: &Oid,
+    autostash: Option<&Oid>,
     saved: &SavedAbort,
     cancellation: &CancellationToken,
 ) -> Result<Vec<RepoPath>, String> {
@@ -349,6 +416,10 @@ pub(crate) fn kept_out_of_git<E: ProcessExecutor>(
     if operation == OperationKind::Rebase {
         let written_since = helper.read(["diff-files", "--name-only", "-z"])?;
         rewritten.extend(nul_records(&written_since).map(<[u8]>::to_vec));
+    }
+    // Aborting applies this last, also to a file it finds no change in.
+    if let Some(stash) = autostash {
+        rewritten.extend(helper.diff_tree_names(&format!("{stash}^1"), stash.as_str())?);
     }
     if rewritten.is_empty() {
         return Ok(Vec::new());

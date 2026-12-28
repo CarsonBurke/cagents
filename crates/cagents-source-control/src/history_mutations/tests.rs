@@ -1767,6 +1767,177 @@ fn restore(work: &Path, snapshot: &str) -> MutationOutcome {
         .unwrap()
 }
 
+/// A file in conflict that the user replaced with a folder has its conflict in
+/// the index beside what is in the folder.
+#[test]
+fn an_abort_saves_a_folder_staged_in_place_of_a_file_in_conflict() {
+    let cases: [(OperationKind, &[&str]); 4] = [
+        (OperationKind::Rebase, &["rebase", "--merge", "side"]),
+        (OperationKind::Rebase, &["rebase", "--apply", "side"]),
+        (OperationKind::Merge, &["merge", "--no-edit", "side"]),
+        (OperationKind::CherryPick, &["cherry-pick", "side"]),
+    ];
+    for (kind, begin) in cases {
+        // Both sides changed the file, or only one kept it.
+        for deleted in [false, true] {
+            let directory = if deleted {
+                stopped_at_deleted_file(begin)
+            } else {
+                stopped_after(begin, |_| {})
+            };
+            let work = directory.path();
+            let before = git_output(work, &["show", "topic:conflict.txt"]);
+            let file = work.join("conflict.txt");
+            fs::remove_file(&file).unwrap();
+            fs::create_dir(&file).unwrap();
+            fs::write(file.join("x"), "work\n").unwrap();
+            git(work, &["add", "conflict.txt/x"]);
+
+            let aborted = HistoryMutations::new(&service())
+                .abort_operation(work, kind, &CancellationToken::new())
+                .unwrap();
+            let case = format!("{begin:?} {deleted}");
+            assert!(
+                matches!(aborted.outcome, MutationOutcome::Applied { .. }),
+                "{case}: {:?}",
+                aborted.outcome
+            );
+            assert_eq!(fs::read(&file).unwrap(), before, "{case}");
+            let snapshot = aborted.snapshot.expect("the snapshot is kept").refname;
+            for saved in [&snapshot, &format!("{snapshot}^2")] {
+                let saved = git_output(work, &["show", &format!("{saved}:conflict.txt/x")]);
+                assert_eq!(saved, b"work\n", "{case}");
+            }
+
+            // Either all of it comes back or none, and that is said.
+            match restore(work, &snapshot) {
+                MutationOutcome::Applied { .. } => {
+                    assert_eq!(aborted.conflicted, [], "{case}");
+                    assert_eq!(fs::read(file.join("x")).unwrap(), b"work\n", "{case}");
+                }
+                MutationOutcome::NotApplied { failure } => {
+                    assert_eq!(aborted.conflicted, [path("conflict.txt/x")], "{case}");
+                    let failure = failure.to_string();
+                    assert!(
+                        failure.contains("Left out conflict.txt/x, which had conflicts"),
+                        "{case}: {failure}"
+                    );
+                    assert_eq!(fs::read(&file).unwrap(), before, "{case}");
+                }
+                restored => panic!("{case}: {restored:?}"),
+            }
+        }
+    }
+}
+
+/// A checkout of `topic`, which changed a file, stopped by `begin` at its
+/// conflict with `side`, which deleted it.
+fn stopped_at_deleted_file(begin: &[&str]) -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    let work = directory.path();
+    git(work, &["init", "--quiet", "-b", "side"]);
+    fs::write(work.join("conflict.txt"), "base\n").unwrap();
+    fs::write(work.join("other.txt"), "other\n").unwrap();
+    git(work, &["add", "--all"]);
+    git(work, &["commit", "--quiet", "-m", "base"]);
+    git(work, &["checkout", "--quiet", "-b", "topic"]);
+    fs::write(work.join("conflict.txt"), "topic\n").unwrap();
+    git(work, &["commit", "--quiet", "-am", "topic"]);
+    git(work, &["checkout", "--quiet", "side"]);
+    git(work, &["rm", "--quiet", "conflict.txt"]);
+    git(work, &["commit", "--quiet", "-m", "side"]);
+    git(work, &["checkout", "--quiet", "topic"]);
+    let svc = service();
+    let begin = svc.git_read(work, begin.iter().copied());
+    assert!(!svc.run(&begin, &CancellationToken::new()).unwrap().success);
+    // `git rebase --apply` leaves the file out of the worktree.
+    if !work.join("conflict.txt").exists() {
+        fs::write(work.join("conflict.txt"), "topic\n").unwrap();
+    }
+    directory
+}
+
+/// What Git put aside for `--autostash` comes back when aborting, in the place
+/// of an ignored file made since.
+#[test]
+fn an_abort_that_would_overwrite_a_file_with_the_autostash_is_refused() {
+    let cases: [(OperationKind, &[&str]); 3] = [
+        (
+            OperationKind::Rebase,
+            &["rebase", "--merge", "--autostash", "side"],
+        ),
+        (
+            OperationKind::Rebase,
+            &["rebase", "--apply", "--autostash", "side"],
+        ),
+        (
+            OperationKind::Merge,
+            &["merge", "--no-edit", "--autostash", "side"],
+        ),
+    ];
+    for (kind, begin) in cases {
+        let directory = stopped_after(&["merge", "--no-edit", "side"], |_| {});
+        let work = directory.path();
+        git(work, &["merge", "--abort"]);
+        fs::write(work.join(".git/info/exclude"), "*.local\n").unwrap();
+        let file = work.join("x.local");
+        fs::write(&file, "put aside\n").unwrap();
+        git(work, &["add", "--force", "x.local"]);
+        let svc = service();
+        let begin = svc.git_read(work, begin.iter().copied());
+        assert!(!svc.run(&begin, &CancellationToken::new()).unwrap().success);
+        assert!(!file.exists());
+        fs::write(&file, "mine\n").unwrap();
+
+        assert_abort_refused(
+            work,
+            kind,
+            "would delete x.local, which Git doesn't track. Move it away first.",
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"mine\n");
+
+        fs::remove_file(&file).unwrap();
+        let aborted = HistoryMutations::new(&svc)
+            .abort_operation(work, kind, &CancellationToken::new())
+            .unwrap();
+        assert!(matches!(aborted.outcome, MutationOutcome::Applied { .. }));
+        assert_eq!(fs::read(&file).unwrap(), b"put aside\n");
+    }
+}
+
+/// Aborting puts back the file from before the conflict, where a resolution
+/// doesn't fit.
+#[test]
+fn a_resolved_conflict_is_named_and_left_out_of_what_is_restored() {
+    for staged in [true, false] {
+        let directory = conflicted_checkout(OperationKind::Merge, &["merge", "--no-edit", "side"]);
+        let work = directory.path();
+        fs::write(work.join("conflict.txt"), "resolved\n").unwrap();
+        if staged {
+            git(work, &["add", "conflict.txt"]);
+        }
+        fs::write(work.join("staged.txt"), "user staged\n").unwrap();
+        git(work, &["add", "staged.txt"]);
+        let aborted = HistoryMutations::new(&service())
+            .abort_operation(work, OperationKind::Merge, &CancellationToken::new())
+            .unwrap();
+        assert_eq!(aborted.restorable_files, 1);
+        assert_eq!(aborted.conflicted, [path("conflict.txt")]);
+        let snapshot = aborted.snapshot.expect("the snapshot is kept").refname;
+        let saved = git_output(work, &["show", &format!("{snapshot}:conflict.txt")]);
+        assert_eq!(saved, b"resolved\n");
+
+        let restored = restore(work, &snapshot);
+        let MutationOutcome::PartiallyApplied { paths, failures } = restored else {
+            panic!("expected the conflict to be left out, got {restored:?}");
+        };
+        assert_eq!(paths, [path("staged.txt")]);
+        let detail = failures[0].to_string();
+        assert!(detail.contains("Left out conflict.txt"), "{detail}");
+        assert!(!detail.contains("since aborting"), "{detail}");
+    }
+}
+
 /// Git LFS files are easily larger than the most a command may print.
 #[test]
 fn restoring_brings_back_a_file_larger_than_a_command_may_print() {

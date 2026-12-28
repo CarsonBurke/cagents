@@ -92,11 +92,14 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
                 "There is no commit to go back to, so nothing was aborted.".to_owned(),
             ));
         };
+        let autostash =
+            replaced_folders::autostash(self.repository, worktree, expected, cancellation)?;
         let files = replaced_folders::put_back_by_abort(
             self.repository,
             worktree,
             expected,
             &begun_at,
+            autostash.as_ref(),
             cancellation,
         )?;
         if let Some(refusal) =
@@ -104,7 +107,13 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         {
             return Ok(unsaved(refusal));
         }
-        let saved = match abort_snapshot::save(self.repository, worktree, expected, cancellation) {
+        let saved = match abort_snapshot::save(
+            self.repository,
+            worktree,
+            expected,
+            &begun_at,
+            cancellation,
+        ) {
             Ok(saved) => saved,
             Err(error) => {
                 return Ok(refused(format!(
@@ -143,6 +152,7 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
                 worktree,
                 expected,
                 &begun_at,
+                autostash.as_ref(),
                 &saved,
                 cancellation,
             )?;
