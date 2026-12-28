@@ -661,6 +661,14 @@ fn a_full_agent_types_into_agents_terminals_but_never_as_someone_else() {
                 request_as(client, request).unwrap();
             }
         }
+        // A program can ask to be told of this too.
+        for client in [FULL, USER] {
+            let focus = ClientRequest::Focus {
+                terminal_id: worker.id,
+                focused: true,
+            };
+            request_as(client, focus).unwrap();
+        }
         let [input, _] = typing(&ended);
         request_as(FULL, input).unwrap_err();
         // A retry of what the terminal has already is no second act.
@@ -705,15 +713,20 @@ fn a_full_agent_types_into_agents_terminals_but_never_as_someone_else() {
         .iter()
         .filter(|line| line.contains("outcome=\"done\""))
         .collect::<Vec<_>>();
-    assert_eq!(done.len(), 5, "{log}");
+    assert_eq!(done.len(), 6, "{log}");
     assert!(
         !done.iter().any(|line| line.contains(&ended.id.to_string())),
         "{log}"
     );
-    for (line, terminal) in done
-        .iter()
-        .zip([&worker, &worker, &started, &started, &worker])
-    {
+    for (line, (request, terminal)) in done.iter().zip([
+        ("type_in_terminal", &worker),
+        ("type_in_terminal", &worker),
+        ("type_in_terminal", &started),
+        ("type_in_terminal", &started),
+        ("focus_terminal", &worker),
+        ("type_in_terminal", &worker),
+    ]) {
+        assert!(line.contains(request), "{line}");
         assert!(line.contains(&format!("agent_lineage={lineage}")), "{line}");
         assert!(line.contains(&terminal.id.to_string()), "{line}");
     }

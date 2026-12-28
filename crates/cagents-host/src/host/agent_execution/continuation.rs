@@ -5616,6 +5616,7 @@ fn owed_mode_while(
         return None;
     }
     let place = place(host, chat)?;
+    let releases = modes.releases();
     let (shown, next) = modes_had(handle);
     let turn = handle.turn_state();
     // What joins a turn has only the mode of that one.
@@ -5624,6 +5625,10 @@ fn owed_mode_while(
         || modes.is_from_before(&place.name))
     .then(|| handle.refused_permission_mode())
     .flatten();
+    #[cfg(test)]
+    if let Some(meanwhile) = tests::BEFORE_A_SHOWN_MODE_COUNTS.take() {
+        meanwhile();
+    }
     let courier = host.services().mailbox();
     // A move keeps what its conversation is owed as it is until it ends.
     let state = courier
@@ -5632,6 +5637,11 @@ fn owed_mode_while(
     let moving = state.as_ref().and_then(|state| state.moving.as_ref());
     if moving.is_some_and(|moving| moving.leaves(place.instance)) {
         return None;
+    }
+    if counts && Reading::of(&modes, chat, Some(&place.name), releases) == Reading::Old {
+        // Another can have been chosen since this was read, and be noted already.
+        drop(state);
+        return owed_mode_while(host, chat, handle, joins_turn, counts);
     }
     let settles = counts && moving.is_none_or(|moving| !moving.carries(chat));
     let (owed, changed) = modes.shows(
@@ -5993,7 +6003,7 @@ fn lets_go(host: &SharedHost, chat: TerminalId, handle: &runtime::Handle) -> boo
     };
     let modes = host.services().owed_modes();
     let lets_go = !handle.turn_state().running
-        && modes.lets_go(&place.name, place.instance, |asked| {
+        && modes.lets_go(&place.name, place.instance, &shown, |asked| {
             goes_on_without(place.provider, asked, Some(&shown))
         });
     if lets_go {
