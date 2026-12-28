@@ -447,7 +447,8 @@ impl StripGeometry {
 
     /// Where the camera comes to rest when `id` takes focus: as near the
     /// [minimal movement](Self::focus_offset) as it can be without showing
-    /// part of a pane.
+    /// part of a pane. A pane already whole in view leaves the camera where it
+    /// is, whatever is cut beside it.
     ///
     /// Moving as little as possible can rest with a neighbour cut at the
     /// viewport edge: a half-width pane focused between its partner and a
@@ -461,7 +462,10 @@ impl StripGeometry {
         let card = self.card(id)?;
         let viewport_width = finite_nonnegative(viewport_width);
         let max_offset = self.max_offset(viewport_width);
-        if !self.cuts_a_pane(target, viewport_width) {
+        let whole_in_view = card.start >= target - WIDTH_TOLERANCE
+            && card.end <= target + viewport_width + WIDTH_TOLERANCE
+            && (target - current_offset).abs() <= WIDTH_TOLERANCE;
+        if whole_in_view || !self.cuts_a_pane(target, viewport_width) {
             return Some(target);
         }
         let window = self.intersecting_range(
@@ -1677,11 +1681,30 @@ impl Workspace {
     }
 
     /// Gives `id` the keyboard as the user's choice. See
-    /// [`Self::focus_without_scrolling`] for a pane the pointer only rests on.
+    /// [`Self::focus_without_scrolling`] for a pane the pointer only rests on,
+    /// and [`Self::focus_pressed`] for one it is pressed in.
     pub fn focus(&mut self, id: CardId) -> Result<ViewportUpdate, WorkspaceError> {
         let update = self.focus_card(id, true)?;
         self.choose(id);
         Ok(update)
+    }
+
+    /// [Focuses](Self::focus) the pane a button was pressed in. What was
+    /// pressed is under the pointer, so the strip moves only as far as shows
+    /// the rest of the pane, even where that leaves a neighbour cut.
+    pub fn focus_pressed(&mut self, id: CardId) -> Result<ViewportUpdate, WorkspaceError> {
+        self.focus_card(id, false)?;
+        self.choose(id);
+        let (view, current) = (self.viewport_width, self.camera.target());
+        let target = match self.geometry.card(id) {
+            // It can't be shown whole, so it only has to fill the view.
+            Some(card) if card.width() > view => Some(current.clamp(card.start, card.end - view)),
+            _ => self.geometry.focus_offset(id, view, current),
+        };
+        if let Some(target) = target {
+            self.camera.animate_to(target);
+        }
+        Ok(self.refresh_visibility(false))
     }
 
     pub fn focus_without_scrolling(

@@ -355,8 +355,20 @@ fn again_after(tries: u32) -> Duration {
     Duration::from_secs(1 << tries.min(10)).min(TOLD_RARELY)
 }
 
-/// A conversation's process, as it is now.
+/// How much was noted when a look at a process began, before it read anything
+/// there.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Before {
+    releases: u64,
+    changes: u64,
+}
+
+/// A conversation's process, as it was read.
 pub(super) struct Shown<'a> {
+    /// The chat's own ID, by which its mode is held until its provider names
+    /// the conversation.
+    pub chat: &'a str,
+    pub before: Before,
     pub instance: Uuid,
     /// The mode it has. `None` while it can't be told.
     pub mode: Option<&'a str>,
@@ -420,6 +432,10 @@ struct State {
     releases: u64,
     /// Which of those was the last of each conversation.
     released: BTreeMap<String, u64>,
+    /// How often a look changed what is noted so far.
+    changes: u64,
+    /// Which of those was the last of each conversation.
+    changed: BTreeMap<String, u64>,
     /// The process each held one leaves for another, which is to be given the
     /// mode.
     leaves: BTreeMap<String, Uuid>,
@@ -660,6 +676,14 @@ impl Drop for Held {
 }
 
 impl State {
+    /// Whether someone let go of the mode of `conversation`, or a look changed
+    /// what is noted of it, since it was as `before`.
+    fn is_newer(&self, conversation: &str, before: Before) -> bool {
+        let since = |last: Option<&u64>, before| last.is_some_and(|last| *last > before);
+        since(self.released.get(conversation), before.releases)
+            || since(self.changed.get(conversation), before.changes)
+    }
+
     fn knows(&mut self, conversation: &str, until: u64) {
         if self
             .known
@@ -828,6 +852,15 @@ impl OwedModes {
     /// Whether someone holds the mode of `conversation` now.
     pub(super) fn is_held(&self, conversation: &str) -> bool {
         self.state().held.contains(conversation)
+    }
+
+    /// What a look that begins now goes by.
+    pub(super) fn before(&self) -> Before {
+        let state = self.state();
+        Before {
+            releases: state.releases,
+            changes: state.changes,
+        }
     }
 
     /// How often someone let go of a mode so far.
@@ -1401,6 +1434,21 @@ impl OwedModes {
         }
     }
 
+    /// The process `instance` of `conversation` is ready in `mode`, and about to
+    /// be told the one it is owed. Another than either is a choice from here on.
+    /// Returns the mode it opened in, where that is known.
+    pub(super) fn opened_in(
+        &self,
+        conversation: &str,
+        instance: Uuid,
+        mode: &str,
+    ) -> Option<String> {
+        let mut state = self.state();
+        let process = state.owed.get_mut(conversation)?.running(instance);
+        let opened = process.opened.get_or_insert_with(|| mode.to_owned());
+        Some(opened.clone())
+    }
+
     /// The mode kept for `conversation` is no more than `mode` from here on.
     pub(super) fn limits(&self, conversation: &str, mode: String) {
         if let Some(owed) = self.state().owed.get_mut(conversation) {
@@ -1474,15 +1522,39 @@ impl OwedModes {
     /// still has to be given before anything begins a turn there, and whether
     /// that changed. Nothing is noted unless what it shows `counts`, nor while
     /// someone holds the mode, since they may be about to give the conversation
-    /// another process.
+    /// another process. `None` where what counts was read before someone let go
+    /// of the mode, or before another look changed what is noted: it can be older
+    /// than that, so it is to be read again.
     pub(super) fn shows(
         &self,
         conversation: &str,
         shown: &Shown<'_>,
         counts: bool,
-    ) -> (Option<String>, bool) {
+    ) -> Option<(Option<String>, bool)> {
         let mut state = self.state();
-        let settles = counts && !state.held.contains(conversation);
+        let names = [conversation, shown.chat];
+        let settles = counts && !names.iter().any(|name| state.held.contains(*name));
+        if settles && names.iter().any(|name| state.is_newer(name, shown.before)) {
+            return None;
+        }
+        let noted = state.owed.get(conversation).cloned();
+        let answer = Self::noting(&mut state, conversation, shown, counts, settles);
+        if state.owed.get(conversation) != noted.as_ref() {
+            state.changes += 1;
+            let change = state.changes;
+            state.changed.insert(conversation.to_owned(), change);
+        }
+        Some(answer)
+    }
+
+    /// As [`Self::shows`], noting what it shows where that `settles` the mode.
+    fn noting(
+        state: &mut State,
+        conversation: &str,
+        shown: &Shown<'_>,
+        counts: bool,
+        settles: bool,
+    ) -> (Option<String>, bool) {
         let arrives = state
             .leaves
             .get(conversation)
@@ -1785,6 +1857,8 @@ mod tests {
         joins: bool,
     ) -> Option<String> {
         let shown = Shown {
+            chat: "chat",
+            before: modes.before(),
             instance,
             mode,
             next: None,
@@ -1798,13 +1872,15 @@ mod tests {
             goes_on_without: &|asked| mode.is_some_and(|mode| within(mode, asked)),
             stays_within: &|most| mode.is_some_and(|mode| within(mode, most)),
         };
-        modes.shows(CHAT, &shown, true).0
+        modes.shows(CHAT, &shown, true).unwrap().0
     }
 
     /// Looks at a process whose turn still has `mode`, while `next` counts from
     /// the one after. Returns what it is still to be given.
     fn settles(modes: &OwedModes, instance: Uuid, mode: &str, next: &str) -> Option<String> {
         let shown = Shown {
+            chat: "chat",
+            before: modes.before(),
             instance,
             mode: Some(mode),
             next: Some(next),
@@ -1818,7 +1894,7 @@ mod tests {
             goes_on_without: &|asked| within(mode, asked),
             stays_within: &|most| within(mode, most),
         };
-        let (owed, changed) = modes.shows(CHAT, &shown, true);
+        let (owed, changed) = modes.shows(CHAT, &shown, true).unwrap();
         assert!(!changed, "nothing new was chosen");
         owed
     }
@@ -1846,6 +1922,8 @@ mod tests {
     /// As [`refuses`], of one that rests in `mode`.
     fn refuses_in(modes: &OwedModes, instance: Uuid, mode: &str, refused: &str) -> Option<String> {
         let shown = Shown {
+            chat: "chat",
+            before: modes.before(),
             instance,
             mode: Some(mode),
             next: None,
@@ -1859,7 +1937,7 @@ mod tests {
             goes_on_without: &|asked| within(mode, asked),
             stays_within: &|most| within(mode, most),
         };
-        modes.shows(CHAT, &shown, true).0
+        modes.shows(CHAT, &shown, true).unwrap().0
     }
 
     /// The process was told its mode that long ago, the first time too.
@@ -1878,6 +1956,8 @@ mod tests {
         let process = Uuid::new_v4();
         let goes_to = |mode: &str| {
             let shown = Shown {
+                chat: "chat",
+                before: modes.before(),
                 instance: process,
                 mode: Some(mode),
                 next: None,
@@ -1891,7 +1971,7 @@ mod tests {
                 goes_on_without: &|asked| within(mode, asked),
                 stays_within: &|most| within(mode, most),
             };
-            modes.shows(CHAT, &shown, true);
+            modes.shows(CHAT, &shown, true).unwrap();
             modes.kept(CHAT)
         };
         hold(&modes).went_to("plan", process);
@@ -2162,6 +2242,8 @@ mod tests {
         let process = Uuid::new_v4();
         let lets_go = |turn| {
             let shown = Shown {
+                chat: "chat",
+                before: modes.before(),
                 instance: process,
                 mode: Some("acceptEdits"),
                 next: None,
@@ -2175,7 +2257,7 @@ mod tests {
                 goes_on_without: &|_| false,
                 stays_within: &|_| false,
             };
-            modes.shows(CHAT, &shown, true)
+            modes.shows(CHAT, &shown, true).unwrap()
         };
         for turn in [Some(1), None] {
             modes.note_recorded(CHAT, "plan");
@@ -2320,6 +2402,78 @@ mod tests {
         drop(held);
         assert!(modes.may_have_been_held(CHAT, before));
         assert!(!modes.may_have_been_held(CHAT, modes.releases()));
+    }
+
+    /// Notes `mode`, which a look that began at `before` read in a process at
+    /// rest.
+    fn reads(
+        modes: &OwedModes,
+        instance: Uuid,
+        before: Before,
+        mode: &str,
+    ) -> Option<(Option<String>, bool)> {
+        let shown = Shown {
+            chat: "chat",
+            before,
+            instance,
+            mode: Some(mode),
+            next: None,
+            refused: None,
+            turn: None,
+            joins_turn: false,
+            same: &|one, other| one == other,
+            within: &within,
+            outlasts: &|_| true,
+            starts_in_more: &|_| true,
+            goes_on_without: &|_| false,
+            stays_within: &|_| false,
+        };
+        modes.shows(CHAT, &shown, true)
+    }
+
+    #[test]
+    fn a_look_notes_nothing_older_than_what_who_held_the_mode_noted() {
+        let modes = Arc::new(OwedModes::default());
+        let process = Uuid::new_v4();
+        hold(&modes).has("manual", process, true, None);
+        let before = modes.before();
+        hold(&modes).has("plan", process, true, None);
+        assert_eq!(reads(&modes, process, before, "manual"), None);
+        assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"));
+        let again = reads(&modes, process, modes.before(), "plan");
+        assert_eq!(again, Some((None, false)));
+    }
+
+    #[test]
+    fn a_look_notes_nothing_older_than_what_another_look_noted() {
+        let modes = Arc::new(OwedModes::default());
+        let process = Uuid::new_v4();
+        hold(&modes).has("manual", process, true, None);
+        let before = modes.before();
+        let reads = |before, mode| reads(&modes, process, before, mode);
+        assert_eq!(reads(before, "plan"), Some((None, true)));
+        assert_eq!(reads(before, "manual"), None);
+        assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"));
+
+        // One that changed nothing is no reason to read again.
+        let before = modes.before();
+        assert_eq!(reads(before, "plan"), Some((None, false)));
+        assert_eq!(reads(before, "plan"), Some((None, false)));
+    }
+
+    /// Whoever chose a mode before the provider named the conversation holds it
+    /// by the chat's ID.
+    #[test]
+    fn a_look_notes_nothing_while_the_mode_is_held_by_the_chats_id() {
+        let modes = Arc::new(OwedModes::default());
+        let process = Uuid::new_v4();
+        hold(&modes).has("bypass", process, true, None);
+        let held = modes.hold("chat", Duration::ZERO);
+        assert_eq!(begins(&modes, process, "plan"), None);
+        assert_eq!(modes.kept(CHAT).as_deref(), Some("bypass"));
+        drop(held);
+        assert_eq!(begins(&modes, process, "plan"), None);
+        assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"));
     }
 
     #[test]

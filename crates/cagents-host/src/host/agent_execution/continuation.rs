@@ -2175,30 +2175,33 @@ impl Kept {
             permission_mode: self.permission_mode.clone(),
             ..Self::default()
         };
-        mode.give(handle, READY, CONFIRM, || Ok(true)).map(drop)
+        mode.give(handle, READY, CONFIRM, |_| Ok(true)).map(drop)
     }
 
     /// Gives the process in `handle` these settings once it is ready, and
     /// waits until it shows them. False, giving it none, where they are no
-    /// longer `current` by then.
+    /// longer `current` by then, which is asked with the ones it has.
     fn give(
         &self,
         handle: &runtime::Handle,
         ready: Duration,
         confirm: Duration,
-        current: impl FnOnce() -> Result<bool, String>,
+        current: impl FnOnce(&Self) -> Result<bool, String>,
     ) -> Result<bool, String> {
         let shown = until(ready, handle, |snapshot| snapshot.ready)
             .ok_or("its provider did not become ready")?;
-        let commands = self.commands(&Self::of(&shown));
+        let shown = Self::of(&shown);
+        let commands = self.commands(&shown);
         if !commands.is_empty() {
             // Its provider can have taken long to start.
-            if !current()? {
+            if !current(&shown)? {
                 return Ok(false);
             }
             for command in commands {
                 handle.try_command(command).map_err(String::from)?;
             }
+            #[cfg(test)]
+            tests::while_settings_are_held();
             until(confirm, handle, |snapshot| {
                 self.commands(&Self::of(snapshot)).is_empty()
             })
@@ -3550,7 +3553,10 @@ impl<'a> Attempt<'a> {
         handle: &runtime::Handle,
         kept: &Kept,
     ) -> Result<bool, String> {
-        let mut given = kept.give(handle, READY, CONFIRM, || self.is_current());
+        let mut given = kept.give(handle, READY, CONFIRM, |shown| {
+            opened_in(self.host, chat, shown);
+            self.is_current()
+        });
         // One that opened with more than the most it may have is given that.
         if given == Ok(true)
             && kept.permission_mode.is_none()
@@ -5174,7 +5180,8 @@ impl Carried {
     /// Gives `chat`, which runs in `handle`, the settings, as far as its
     /// provider takes them within `patience`. Mail and messages wait there
     /// until then. A mode it doesn't take stays owed, and the window says
-    /// which setting to look at.
+    /// which setting to look at. One chosen there meanwhile stands where it
+    /// allows no more.
     pub(in crate::host) fn give(
         &self,
         host: &SharedHost,
@@ -5197,8 +5204,24 @@ impl Carried {
             if kept.commands(&Kept::default()).is_empty() {
                 continue;
             }
-            match kept.give(handle, left(READY), left(CONFIRM), || Ok(true)) {
-                Ok(_) => {
+            let given = kept.give(handle, left(READY), left(CONFIRM), |shown| {
+                let opened = opened_in(host, chat, shown);
+                let allows_less = |owed: &str| {
+                    let place = place(host, chat);
+                    place
+                        .zip(shown.permission_mode.as_deref())
+                        .is_some_and(|(place, mode)| allows_no_more(place.provider, owed, mode))
+                };
+                // What was chosen there while it was given the model is newer
+                // than the mode, and counts from the next look on. A process can
+                // go to one that allows more by itself, as where the account or
+                // the model doesn't have the one it opened in.
+                Ok(opened || !kept.permission_mode.as_deref().is_some_and(allows_less))
+            });
+            match given {
+                // Nothing else tells of the mail that waited for it.
+                Ok(false) => mailbox::wake(host),
+                Ok(true) => {
                     if let Some(mode) = &kept.permission_mode {
                         self.given(host, chat, mode);
                     }
@@ -5616,7 +5639,7 @@ fn owed_mode_while(
         return None;
     }
     let place = place(host, chat)?;
-    let releases = modes.releases();
+    let before = modes.before();
     let (shown, next) = modes_had(handle);
     let turn = handle.turn_state();
     // What joins a turn has only the mode of that one.
@@ -5638,15 +5661,12 @@ fn owed_mode_while(
     if moving.is_some_and(|moving| moving.leaves(place.instance)) {
         return None;
     }
-    if counts && Reading::of(&modes, chat, Some(&place.name), releases) == Reading::Old {
-        // Another can have been chosen since this was read, and be noted already.
-        drop(state);
-        return owed_mode_while(host, chat, handle, joins_turn, counts);
-    }
     let settles = counts && moving.is_none_or(|moving| !moving.carries(chat));
-    let (owed, changed) = modes.shows(
+    let noted = modes.shows(
         &place.name,
         &owed_modes::Shown {
+            chat: &chat.to_string(),
+            before,
             instance: place.instance,
             mode: shown.as_deref(),
             next: next.as_deref(),
@@ -5666,6 +5686,9 @@ fn owed_mode_while(
         settles,
     );
     drop(state);
+    let Some((owed, changed)) = noted else {
+        return owed_mode_while(host, chat, handle, joins_turn, counts);
+    };
     // The courier saves that, since the caller can hold the registry.
     if changed && let Some(courier) = &courier {
         courier.wake();
@@ -5993,6 +6016,18 @@ pub(in crate::host) fn copy_is_to_have(
         tracing::warn!(%error, "cannot save the permission mode a copied chat is to have");
         UNSAVED.to_owned()
     })
+}
+
+/// The process a conversation arrived in as `chat` is ready with the settings
+/// `shown`, and about to be told those it had. A mode it changes to meanwhile, as
+/// in a terminal that shares it, is a choice. False where it did already.
+fn opened_in(host: &SharedHost, chat: TerminalId, shown: &Kept) -> bool {
+    let (Some(place), Some(mode)) = (place(host, chat), &shown.permission_mode) else {
+        return true;
+    };
+    let modes = host.services().owed_modes();
+    let opened = modes.opened_in(&place.name, place.instance, mode);
+    opened.is_none_or(|opened| place.same(&opened, mode))
 }
 
 /// Has `chat` go on at rest in the mode its process has, where that allows less
