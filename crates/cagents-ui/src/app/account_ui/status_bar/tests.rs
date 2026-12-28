@@ -1826,3 +1826,27 @@ fn an_account_opens_beside_the_control_that_speaks_for_it() {
         Some(&codex)
     );
 }
+
+/// Only a spent allowance colors the bar's words: a low one has its ring, and
+/// "Signed out" and "No usage available" say what is wrong.
+#[test]
+fn only_a_spent_allowance_colors_the_bars_words() {
+    let theme = cosmic::Theme::dark();
+    let ink = |tone| match bar_figure_class(tone) {
+        cosmic::theme::Text::Custom(style) => style(&theme).color,
+        _ => None,
+    };
+    let muted = crate::design::muted_text(&theme).color;
+    for tone in [
+        ChipTone::Current,
+        ChipTone::Stale,
+        ChipTone::Low,
+        ChipTone::Attention,
+    ] {
+        assert_eq!(ink(tone), muted, "{tone:?}");
+    }
+    assert_eq!(
+        ink(ChipTone::Exhausted),
+        crate::design::destructive_text(&theme).color
+    );
+}

@@ -20,6 +20,7 @@ use crate::{
 const USER: u64 = 1;
 const FULL: u64 = 2;
 const LIMITED: u64 = 3;
+const LINKED: u64 = 4;
 
 fn pane(kind: CardKind) -> Pane {
     Pane {
@@ -284,13 +285,7 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
     let message = refusal(admit(LIMITED, &resize));
     assert!(message.contains("belongs to another session"), "{message}");
 
-    // Neither types into another session's terminal: that could answer its
-    // permission prompts, which is the person's to do.
-    let typing = ClientRequest::Input {
-        terminal_id: worker.id,
-        bytes: b"y\n".to_vec(),
-    };
-    // Nor answers for the person, changes what a conversation may do without
+    // Neither answers for the person, changes what a conversation may do without
     // asking, speaks in the person's name or says where the person is
     // looking.
     let chat = |command| ClientRequest::ChatCommand {
@@ -304,7 +299,6 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
     let mut replaced = workers.clone();
     replaced.kind = CardKind::Terminal(relaunched);
     let guarded = [
-        typing,
         ClientRequest::EditWorkspaceModel {
             edit: ModelEdit::ChangeView {
                 scope: Scope::Channel(other),
@@ -357,10 +351,12 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
         },
     ];
     let consent = |message: String| {
+        // It says what to do instead, not that Full approvals would do.
         assert!(
-            message.contains("This is a consent guardrail, not a security boundary."),
+            message.contains("`cagents ") || message.contains("Ask the person"),
             "{message}"
         );
+        assert!(!message.contains("approvals are limited"), "{message}");
     };
     for request in &guarded {
         consent(refusal(admit(FULL, request)));
@@ -371,6 +367,7 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
         super::terminals::Guardrail::Permissions,
         super::terminals::Guardrail::Attention,
         super::terminals::Guardrail::ProjectTrust,
+        super::terminals::Guardrail::LinkedAnswerers,
     ] {
         for client in [FULL, LIMITED] {
             consent(refusal(super::terminals::admit_person_only(
@@ -454,6 +451,327 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
     // Reading the person's notifications is open to it; acknowledging one,
     // which hides it from them, is not.
     admit(FULL, &ClientRequest::ReadNotifications).unwrap();
+}
+
+/// An agent with Full approvals types into the terminals other sessions'
+/// agents run in, as itself. It never types where that would act as the
+/// person or go on record as somebody else's words, and nobody else gets to
+/// type in another session's terminal at all.
+#[test]
+fn a_full_agent_types_into_agents_terminals_but_never_as_someone_else() {
+    if isolated("host::agent_execution::tests::full_access::a_full_agent_types_into_agents_terminals_but_never_as_someone_else").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap().to_owned();
+    let project = root.join("project");
+    for client in [USER, FULL, LIMITED, LINKED] {
+        host.lock().unwrap().register_client(client);
+    }
+    let request_as = |client: u64, request: ClientRequest| {
+        process_request(&host, client, request).map(|(response, _, _)| response)
+    };
+    let connect = |client: u64, authority: Authority| {
+        request_as(client, ClientRequest::Authenticate { authority }).unwrap();
+    };
+    let start = |key: &str, mode: &str| {
+        let mut request = request.clone();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some(mode.into());
+        request.idempotency_key = key.into();
+        let accepted = submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        accepted.agent.id
+    };
+    let lead = start("lead", "bypassPermissions");
+    let limited = start("limited", "default");
+    connect(FULL, agent_authority(&host, lead));
+    connect(LIMITED, agent_authority(&host, limited));
+    // It asks nothing on its own computer, which gives it no more here.
+    connect(LINKED, linked_session(&host, LINKED));
+
+    let spawn = |program: String, arguments: &[&str]| {
+        let recipe = LaunchRecipe {
+            unset_environment: Default::default(),
+            program,
+            arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+            working_directory: project.clone(),
+            environment: Default::default(),
+        };
+        let session = TerminalSession {
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            id: TerminalId::new(),
+            launch: recipe.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe,
+                last_exit: None,
+            },
+        };
+        let options = TerminalSpawnOptions::default();
+        match request_as(USER, ClientRequest::Spawn { session, options }).unwrap() {
+            ServerResponse::Spawned { terminal } => terminal.session,
+            response => panic!("unexpected spawn reply {response:?}"),
+        }
+    };
+    let claude = || root.join("bin/claude").to_string_lossy().into_owned();
+    let worker = spawn(claude(), &[]);
+    let started = spawn("/bin/sh".into(), &["-c", "cat"]);
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .own_terminal(Lineage(started.id), Lineage(TerminalId::new()))
+        .unwrap();
+    let shell = spawn("/bin/sh".into(), &[]);
+    let program = spawn("/bin/sh".into(), &["-c", "cat"]);
+    // The console's recipe is what tells it, wherever it runs.
+    let console = spawn(
+        "/bin/cat".into(),
+        &["agent", "console", &AgentId::new().to_string()],
+    );
+    // A conversation shown both as a chat and in its CLI.
+    let view = spawn(claude(), &[]);
+    // The same while its CLI is still opening: only their shared ID says so.
+    let opening = spawn(claude(), &[]);
+    let bound = spawn(claude(), &[]);
+    let ended = spawn(claude(), &[]);
+    {
+        let store = registry(&host).unwrap();
+        let mut store = store.lock().unwrap();
+        let mut request = request.clone();
+        request.idempotency_key = "bound".into();
+        let accepted = store.submit_agent(&Origin::User, &request, now()).unwrap();
+        store
+            .bind_agent(
+                accepted.agent.id,
+                None,
+                HostedSession::Terminal(bound.clone()),
+            )
+            .unwrap();
+    }
+    let mut shown = chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        project.clone(),
+        &Account::system(Provider::Claude),
+    )
+    .unwrap();
+    let host_chat = |session: &chat::Session| {
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            chat::runtime::Handle::fixture_waiting_remote(),
+            uuid::Uuid::new_v4(),
+            session,
+            Default::default(),
+            Default::default(),
+        );
+        host.lock().unwrap().chats.insert(
+            session.id,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: true,
+                stream,
+            },
+        );
+    };
+    let mut half_open = shown.clone();
+    half_open.id = opening.id;
+    host_chat(&half_open);
+    shown.terminal = Some(Box::new(view.clone()));
+    host_chat(&shown);
+    // One the lead started itself is no exception.
+    let own_view = spawn(claude(), &[]);
+    let lineage = session_id(&host, lead);
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .own_terminal(Lineage(own_view.id), Lineage(lineage))
+        .unwrap();
+    let mut own_shown = shown.clone();
+    own_shown.id = TerminalId::new();
+    own_shown.terminal = Some(Box::new(own_view.clone()));
+    host_chat(&own_shown);
+
+    let typing = |terminal: &TerminalSession| {
+        [
+            ClientRequest::Input {
+                terminal_id: terminal.id,
+                bytes: b"y\n".to_vec(),
+            },
+            ClientRequest::Paste {
+                terminal_id: terminal.id,
+                text: "y".into(),
+                origin: crate::terminal::PasteOrigin::Clipboard,
+            },
+        ]
+    };
+    let types = |client: u64, terminal: &TerminalSession| {
+        for request in typing(terminal) {
+            super::terminals::admit(&host, client, &request)?;
+        }
+        Ok(())
+    };
+
+    let log = root.join("typing.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Arc::new(std::fs::File::create(&log).unwrap()))
+        .finish();
+    for (client, terminal) in [
+        (FULL, &worker),
+        (FULL, &started),
+        (FULL, &ended),
+        (USER, &worker),
+    ] {
+        request_as(
+            client,
+            ClientRequest::Attach {
+                terminal_id: terminal.id,
+                after_generation: 0,
+                after_event_sequence: 0,
+            },
+        )
+        .unwrap();
+    }
+    request_as(
+        USER,
+        ClientRequest::ShutdownTerminal {
+            terminal_id: ended.id,
+        },
+    )
+    .unwrap();
+    eventually(
+        || {
+            let [input, _] = typing(&ended);
+            request_as(FULL, input).is_err()
+        },
+        "the ended terminal still takes input",
+    );
+    tracing::subscriber::with_default(subscriber, || {
+        for (client, terminal) in [(FULL, &worker), (FULL, &started), (USER, &worker)] {
+            for request in typing(terminal) {
+                request_as(client, request).unwrap();
+            }
+        }
+        // A program can ask to be told of this too.
+        for client in [FULL, USER] {
+            let focus = ClientRequest::Focus {
+                terminal_id: worker.id,
+                focused: true,
+            };
+            request_as(client, focus).unwrap();
+        }
+        let [input, _] = typing(&ended);
+        request_as(FULL, input).unwrap_err();
+        // A retry of what the terminal has already is no second act.
+        let writer = uuid::Uuid::new_v4();
+        let handle = host.presentation().surface_handle(FULL, worker.id).unwrap();
+        let execution = handle.begin_typing(writer, 1).unwrap().execution;
+        for _ in 0..2 {
+            let (_, taken) = crate::host::client::type_in(
+                &host,
+                FULL,
+                worker.id,
+                crate::terminal::typing::TypedInput::Bytes(b"y\n".to_vec()),
+                Some(crate::terminal::InputNumber {
+                    execution: Some(execution),
+                    writer,
+                    number: 1,
+                    after: 0,
+                    first: 1,
+                }),
+            )
+            .unwrap();
+            assert!(taken);
+        }
+        for (terminal, instead) in [
+            (&shell, "`cagents terminal spawn`"),
+            (&program, "`cagents terminal spawn`"),
+            (&console, "`cagents agent answer`"),
+            (&bound, "`cagents agent answer`"),
+            (&view, "`cagents send`"),
+            (&opening, "`cagents send`"),
+            (&own_view, "`cagents send`"),
+        ] {
+            let message = refusal(types(FULL, terminal));
+            assert!(message.contains(instead), "{message}");
+        }
+    });
+    // The log says which agent typed and where, and never what. Admitting it
+    // logs nothing, and neither does what the terminal didn't get.
+    let log = std::fs::read_to_string(log).unwrap();
+    let lines = log.lines().collect::<Vec<_>>();
+    let done = lines
+        .iter()
+        .filter(|line| line.contains("outcome=\"done\""))
+        .collect::<Vec<_>>();
+    assert_eq!(done.len(), 6, "{log}");
+    assert!(
+        !done.iter().any(|line| line.contains(&ended.id.to_string())),
+        "{log}"
+    );
+    for (line, (request, terminal)) in done.iter().zip([
+        ("type_in_terminal", &worker),
+        ("type_in_terminal", &worker),
+        ("type_in_terminal", &started),
+        ("type_in_terminal", &started),
+        ("focus_terminal", &worker),
+        ("type_in_terminal", &worker),
+    ]) {
+        assert!(line.contains(request), "{line}");
+        assert!(line.contains(&format!("agent_lineage={lineage}")), "{line}");
+        assert!(line.contains(&terminal.id.to_string()), "{line}");
+    }
+
+    for terminal in [&worker, &started, &shell, &program, &console, &bound, &view] {
+        let message = refusal(types(LIMITED, terminal));
+        assert!(message.contains("approvals are limited"), "{message}");
+        let message = refusal(types(LINKED, terminal));
+        assert!(message.contains("belongs to another session"), "{message}");
+    }
+
+    // What counts is what its approvals are as it types.
+    let handle = host
+        .chat_presentation()
+        .handle(session_id(&host, lead))
+        .unwrap();
+    let choose = |mode: &str, full: bool| {
+        handle
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        eventually(
+            || (handle.permission_mode().as_deref() == Some("bypassPermissions")) == full,
+            "the lead's mode never changed",
+        );
+    };
+    choose("manual", false);
+    let message = refusal(types(FULL, &worker));
+    assert!(message.contains("approvals are limited"), "{message}");
+    choose("bypassPermissions", true);
+    types(FULL, &worker).unwrap();
+    // Once its session is closed, its capability types nowhere.
+    close(&host, &Authority::default(), lead).unwrap();
+    refusal(types(FULL, &worker));
+}
+
+fn session_id(host: &SharedHost, agent: AgentId) -> TerminalId {
+    registry(host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(agent)
+        .unwrap()
+        .session
+        .unwrap()
+        .id()
 }
 
 /// Interrupting a cagents agent from its conversation takes it over from the
@@ -552,10 +870,7 @@ fn an_agents_connection_takes_no_cagents_agent_over() {
     };
     let message = refusal(interrupt(FULL).map(|_| ()));
     assert!(message.contains("takes it over"), "{message}");
-    assert!(
-        message.contains("This is a consent guardrail, not a security boundary."),
-        "{message}"
-    );
+    assert!(message.contains("`cagents agent interrupt`"), "{message}");
     assert!(!interactive(), "the agent's connection took the agent over");
     interrupt(USER).unwrap();
     assert!(interactive());

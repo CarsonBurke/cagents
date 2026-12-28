@@ -683,7 +683,10 @@ it twice.
 
 In the **Worktrees** pane, a GitHub project's heading has a pull requests
 button (its tooltip reads "Pull requests in" and the project's name). It
-opens that project's open PRs, including those with no local worktree. The
+opens that project's open PRs, including those with no local worktree. **Pull
+requests** in the project's menu in the sidebar, which says how many wait for
+your review, and **Pull requests in** the project in the command palette open the
+same list. The
 **pull request pane** shows open pull requests on the left, and the selected
 one's changed files with their GitHub **viewed** marks under a header that shows
 progress and links to GitHub. To open one that has merged or closed, search for
@@ -1353,20 +1356,26 @@ out first.
 The Work pane's fourth view is one list of the work there is to go through: your
 open pull requests, drafts too, and every branch with commits of its own or
 uncommitted changes, in every open project. It opens on the pull requests, or on
-the branches of a project that has no pull request. The two buttons at the right
-above the list, each with a count, show branches that have none yet or pull
-requests; press the one that is on for both. Your choice is remembered. The
+the branches of a project that has no pull request. **Branches** above the list
+shows only those that have no pull request yet, and **Open** only open pull
+requests and what an agent is on or stopped on; press the one that is on for
+both. Your choice is remembered. An agent that waits for you is listed wherever
+it is. One in a worktree of its own is listed before it has changed anything,
+while it is at work, or if it failed or ran out of usage. Where others ask for
+your review, a button above the list says how many pull requests wait, and opens
+them. The
 **Candidates** button at the top right of the tab bar, `Ctrl+Shift+K`
 (`Cmd+Shift+K` on macOS) and the command palette's **Open candidates** open the
 pane on it.
 
 Each row names the work as its card on the board does and says when it last
 changed. Beneath are the first sentence of its description, the lines it adds
-and removes, how many files it changes and how its checks went. When an agent
-there waits for you, or something keeps the work from landing, such as a failing
-check, a merge conflict or changes a reviewer asked for, that takes the
-description's place, as do commits in its worktree that its pull request lacks
-and feedback you wrote and didn't send. A branch counts its commits since it
+and removes, how many files it changes and how its checks went. After the
+description comes what most needs a look: an agent there that waits for you, what
+became of [problems sent back to its agent](#problems-go-back-to-the-agent), what
+keeps the work from landing, such as a failing check, a merge conflict or changes
+a reviewer asked for, or commits in its worktree that its pull request lacks.
+Feedback you wrote and didn't send takes the description's place. A branch counts its commits since it
 left the default branch; hover its marks to see how much is not committed yet,
 or that GitHub is still checking for merge conflicts. Work nobody touched for as
 long as makes a card **Stale** waits behind one line at the end of the list.
@@ -1381,7 +1390,7 @@ To have an automation look after work, press `S` on its row, or right-click it;
 `S` again takes it back while it still waits. The row then says where it is in
 the [steward queue](#automations-that-work-through-the-steward-queue).
 
-Right-click a row, or press `Shift+F10` on it, to open its worktree, its pull
+Right-click a row, or press `Shift+F10` on it, to open its agent's chat, its worktree, its pull
 request on GitHub or its Linear issue, or to copy the name of its branch.
 
 A **dot** beside a title marks work you haven't opened since it last changed.
@@ -1390,7 +1399,8 @@ that couldn't be marked stay selected, to try again.
 
 `↑` and `↓` move through the list, `Page Up` and `Page Down` by a screenful, and
 `Enter` opens a row: its pull request, or for a branch without one, what the
-branch changes. That page lists its commits and the diff of each file against
+branch changes, or its agent's chat while there is nothing to read yet. The
+branch's page lists its commits and the diff of each file against
 the branch it started from, followed by the files that aren't committed yet,
 marked "Uncommitted". `↓` and `↑` there open the next and the previous branch,
 and `Escape` goes back to the list. **Open worktree** is on the page and in the
@@ -1429,13 +1439,13 @@ their places while you go through them, and are put in order when you come back
 to the view.
 
 The filter finds rows that have every word you type in their title, description,
-project, branch, pull request number, Linear ticket or the agents working
-there. **Working** keeps only what an agent is on. Where nothing is listed, a
+project, branch, worktree folder, pull request number, Linear ticket or the agents
+working there. **Working** keeps only what an agent is on. Where nothing is listed, a
 button shows the work your choices leave out, or what your other projects have.
 
 An agent can file its branch for review with `cagents candidates create`, which
 gives the row a title and description of its own and a page to read them on.
-Until it has a pull request, press the branches button to list it. A worktree
+Until it has a pull request, it is among the **Branches**. A worktree
 or chat whose work was filed links to that page. A selection of filed
 work can be dismissed together, and its worktrees deleted with it. A worktree
 that another open candidate was filed from stays. To delete it anyway, choose
@@ -1744,14 +1754,23 @@ there keeps the account it is on. Choose an account to keep every run on it. A l
 under the account says so where runs may still move, as they can for automations
 saved by an older cagents; choose the account again there to keep every run on it.
 
-New automations are paused. **Enable…** and **Run now…** show what the
-automation will do, with the settings it was saved with, before confirmation; changing those settings or the schedule
-pauses future runs until you confirm again. Renaming preserves the existing
-execution settings. **Remove…** is in the **⋯** menu beside them.
+New automations are paused. A paused automation's page shows what it will do and
+with which settings, and **Enable** or **Run now** there starts it at once. Changing
+those settings or the schedule pauses it until you enable it again; renaming it
+doesn't. **Duplicate** and **Remove…** are in the **⋯** menu beside them.
+**Duplicate** opens the new bot form filled in from this one, under a name of its
+own, and makes nothing until you save.
+
+Right-click an automation in the list for the same actions. **Enable** and
+**Run now** there, and **Paused** at the end of its row, start it at once if you
+enabled it before and it hasn't been changed since. Otherwise its page opens, for you to
+read and press **Enable** there; one that follows a saved command always opens.
+**Filter automations** finds a name, a folder or a state: try `paused`, `failed`
+or `waiting`.
 
 When cagents pauses an automation itself, it says why and what to do next: on
 the automation's page, in its row, in a notification that opens it, and in
-`cagents automation list` and `show`. Once that is seen to, **Enable…** carries on.
+`cagents automation list` and `show`. Once that is seen to, **Enable** carries on.
 
 ### Where an automation's runs appear
 
@@ -1837,7 +1856,7 @@ An automation runs only in the folder it was saved with. If a different folder i
 that path, or a restart leaves cagents unable to tell that it is the same one, the
 automation pauses and its page says which. If the folder there is the right one,
 press **Use this folder and resume**. If it was paused for another reason, such as
-by you, press **Enable…**: the button there is **Use this folder**, which leaves it
+by you, press **Enable**: the button there is **Use this folder**, which leaves it
 paused. An automation that answers permission prompts stays on, but its runs fail
 until you press **Use this folder**. Agents can't confirm a folder.
 
@@ -1845,7 +1864,7 @@ A run moves to another account only where the automation's account is **Auto**, 
 was saved by an older cagents on your default account, and its project has no account
 of its own. Any other waits for the account you chose. To
 use another for a run yet to start, press **Cancel run**, choose Auto, then press
-**Run now…**. A run's page says which account it went to and why. A run that was
+**Run now**. A run's page says which account it went to and why. A run that was
 stopped continues in the same chat with a short prompt saying what happened; its own
 prompt is never sent twice.
 
@@ -1854,7 +1873,7 @@ also one that was to go on by itself later. It ends at once and says why, and
 resuming the automation doesn't bring it back. A run that is working goes on, but if
 something stops it before it is done, it ends there instead of waiting, even if you
 have resumed the automation by then. A run you start with
-**Run now…** while the automation is paused still goes on after its wait,
+**Run now** while the automation is paused still goes on after its wait,
 also when you enable the automation meanwhile.
 
 If the waiting run was cut off in the middle of its work, such as by a restart, it
@@ -2648,6 +2667,8 @@ cagents --device desktop resume --all
 `--list` lists a given scope instead of resuming it, as in
 `cagents resume --list --project cagents`. Inside an agent's terminal,
 `--channel` names that terminal's channel, or `--channel CHANNEL` another.
+An agent resumes the chats it started, or any chat on its own computer if it has
+Full permission.
 
 Each reopens with its own account and folder, and waits for your next message;
 nothing is sent again. One that is already running is left alone. Messages that

@@ -8241,6 +8241,43 @@ fn device_relay_statuses_requires_negotiation_and_person_standing() {
     agent.join().unwrap();
 }
 
+/// An agent's own connection can't let a linked computer answer the prompts
+/// here. The guardrail refuses it whatever its approvals, which its own test
+/// checks, before anything is read or written.
+#[test]
+fn an_agent_cannot_let_a_linked_computer_answer_prompts() {
+    use crate::{
+        agent_execution::{Authority, Lineage},
+        automations::prompts::remote::{Decider, Request},
+        control::{ControlClient, ControlError},
+    };
+
+    let (_proof, host) = panic_test_host("named-device-prompts");
+    host.client_standing()
+        .bind_agent(2, Lineage(TerminalId::new()), Authority::default())
+        .unwrap();
+    let (client, peer) = UnixStream::pair().unwrap();
+    let agent = thread::spawn(move || {
+        let mut client = ControlClient::from_stream(client).unwrap();
+        let request = Request::SetAllowed {
+            peer: uuid::Uuid::from_u128(1),
+            deciders: vec![Decider {
+                automation: uuid::Uuid::from_u128(3),
+                name: "Permission reviewer".into(),
+            }],
+        };
+        let deadline = std::time::Instant::now() + HANDSHAKE_TIMEOUT;
+        let error = client.device_prompts(request, deadline).unwrap_err();
+        let ControlError::Remote { code, message, .. } = error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(code, ProtocolErrorCode::PermissionDenied);
+        assert!(message.contains("Only the person lets a bot"), "{message}");
+    });
+    serve(peer, 2, Arc::clone(&host));
+    agent.join().unwrap();
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn handshake_records_linux_peer_confinement_from_socket() {

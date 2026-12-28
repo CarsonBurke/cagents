@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::host::agent_execution::console_operator::{Ends, typing};
+use crate::host::agent_execution::terminals::acting_elsewhere;
 use crate::terminal::{
     Claimed, InputClaim, InputNumber, TerminalHandle, TerminalSendError, typing::TypedInput,
 };
@@ -131,7 +132,7 @@ pub(super) fn type_unnumbered(
 /// Types `input` into a terminal the client is attached to, unless its number
 /// says that this has happened already. Returns whether the terminal has it:
 /// not if it lacks the input before, or knows nothing of the writer.
-pub(in crate::host::client) fn type_in(
+pub(in crate::host) fn type_in(
     host: &SharedHost,
     client_id: ClientId,
     terminal_id: TerminalId,
@@ -160,12 +161,16 @@ pub(in crate::host::client) fn type_in(
         TypedInput::Mouse(_) | TypedInput::HeldButton(_) => None,
     };
     let pasted = matches!(&input, TypedInput::Paste { text, .. } if !text.is_empty());
+    let act = acting_elsewhere(host, client_id, terminal_id, "type_in_terminal");
     let send = || handle.type_in(input, claim);
-    match ends {
+    let sent = match ends {
         Some(ends) => typing(host, client_id, terminal_id, ends, send),
         None => send(),
+    };
+    if let Some(act) = act {
+        act.end_with(&sent);
     }
-    .map_err(|error| refusal(host, error))?;
+    sent.map_err(|error| refusal(host, error))?;
     if pasted {
         // The worker moves only its own view, which a scrolled client left.
         host.presentation().return_to_bottom(client_id, terminal_id);
@@ -234,8 +239,14 @@ pub(super) fn focus(
     terminal_id: TerminalId,
     focused: bool,
 ) -> Result<RequestOutcome, ProtocolError> {
-    host.presentation()
-        .focus_client(client_id, terminal_id, focused)?;
+    let act = acting_elsewhere(host, client_id, terminal_id, "focus_terminal");
+    let sent = host
+        .presentation()
+        .focus_client(client_id, terminal_id, focused);
+    if let Some(act) = act {
+        act.end_with(&sent);
+    }
+    sent?;
     Ok((ServerResponse::Accepted, Vec::new(), false))
 }
 

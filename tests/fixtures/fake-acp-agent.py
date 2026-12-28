@@ -65,6 +65,8 @@ word:
   form        asks for a plain MCP form: one of fixed choices, and yes or
               no, neither of which takes typed text
   refuse      ends the turn with the `refusal` stop reason
+  cron        sets a repeating job with `schedule`, whose turns never come;
+              `end cron` ends it with `manage_task`
   auth        refuses the prompt until the user signs in
   allowance   refuses the prompt as a login with no usage allowance
   long        thinks and runs two commands, round after round, for a
@@ -1073,6 +1075,8 @@ class Agent:
             session.update({"sessionUpdate": "session_info_update", "title": session.title},
                            record=False)
             self.say(session, "Named the conversation.")
+        elif "cron" in words:
+            self.cron(session, end="end" in words)
         elif "refuse" in words:
             self.say(session, "I will not do that.")
             stop = "refusal"
@@ -1518,6 +1522,27 @@ class Agent:
                         "rawOutput": {"output": "built\n", "exit_code": 0}})
         self.say(session, "The build finished.")
         return "end_turn"
+
+    def cron(self, session, end):
+        """Antigravity 1.6.4's `schedule` and `manage_task`, as recorded from
+        its ACP server: the call that sets a job goes on for as long as the
+        job, and neither call reports an output."""
+        def report(kind, call, name, arguments, status):
+            session.update({"sessionUpdate": kind, "toolCallId": call, "name": name,
+                            "title": f"Run {name}", "kind": "other", "status": status,
+                            "args": arguments, "rawInput": arguments})
+        if end:
+            call = str(uuid.uuid4())
+            arguments = {"Action": "kill", "TaskId": f"{session.id}/task-7"}
+            report("tool_call", call, "manage_task", arguments, "in_progress")
+            report("tool_call_update", call, "manage_task", arguments, "completed")
+            job, arguments = self.job
+            report("tool_call_update", job, "schedule", arguments, "completed")
+        else:
+            self.job = (str(uuid.uuid4()), {"CronExpression": "*/20 * * * *",
+                                            "Prompt": "Look at the build again."})
+            report("tool_call", self.job[0], "schedule", self.job[1], "in_progress")
+        self.say(session, "Ended it." if end else "Set it.")
 
     def foreground(self, session):
         """Antigravity's `run_command` within its `WaitMsBeforeAsync`: the

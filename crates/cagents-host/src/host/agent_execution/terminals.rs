@@ -11,7 +11,8 @@
 //!   as the person by other means (`systemd-run --user`, the person's shell
 //!   startup files), so refusing it ownership is no boundary; it only stops
 //!   legitimate work such as a lead agent arranging its workers' panes and
-//!   channels. It may also change other sessions and the shared workspace,
+//!   channels. It may also change other sessions, type into the terminals
+//!   their agents run in and change the shared workspace,
 //!   and each such change is logged with the agent's lineage, while a
 //!   request that carries an authority must carry its own, so the services
 //!   that record who acted record the agent. What it may do so includes
@@ -30,7 +31,8 @@
 //! [`Ceiling::sandbox`](crate::agent_execution::permission::Ceiling::sandbox).
 //! Typing into its own session or a delegated agent's could answer their
 //! permission prompts, so that requires Full, as approving a child's request
-//! does. A lineage acts only on the browser panes it or an agent it delegated
+//! does. So does typing into another session's, which [`Elsewhere`] limits to
+//! terminals where what is typed isn't taken for the person's. A lineage acts only on the browser panes it or an agent it delegated
 //! to opened: see [`crate::browser_agent`]. A linked computer's session is
 //! held to the lineage rule and to Full for this work whatever its approvals,
 //! since it runs on another computer. Hosted peers must authenticate before
@@ -86,9 +88,6 @@ pub(in crate::host) enum Guardrail {
     Modes,
     /// Words a conversation would record as the person's own.
     Voice,
-    /// Input to a terminal the agent doesn't control, which could answer
-    /// that session's permission prompts and reads as the person's typing.
-    TypingElsewhere,
     /// The window's own start, resume and hand-over of a conversation or
     /// terminal, which records the result as the person's or hands another
     /// session's lineage to the caller, and the pane descriptors it starts
@@ -106,6 +105,9 @@ pub(in crate::host) enum Guardrail {
     Names,
     /// Which projects chats trust, so that they start with what those bring.
     ProjectTrust,
+    /// Which linked computers' automations may answer the prompts here, and
+    /// which devices' prompts the automations here may.
+    LinkedAnswerers,
 }
 
 impl Guardrail {
@@ -121,15 +123,11 @@ impl Guardrail {
             ),
             Self::Voice => (
                 "Only the person speaks in their own name in a conversation: it would record this as theirs",
-                "Use `cagents send` or `cagents agent message`, which say it came from this agent.",
-            ),
-            Self::TypingElsewhere => (
-                "Typing into another session's terminal could answer its permission prompts and reads as the person's input",
-                "Message it with `cagents send` instead.",
+                "Use `cagents send`, which says it came from this agent.",
             ),
             Self::WindowSessions => (
                 "A window writes what its panes show, and starts, resumes and hands over the person's own conversations and terminals, which records them as the person's",
-                "Use `cagents agent spawn`, `cagents agent resume`, `cagents terminal spawn` or `cagents channel move`, which record this agent.",
+                "Use `cagents agent spawn`, `cagents resume`, `cagents terminal spawn` or `cagents channel move`, which record this agent.",
             ),
             Self::Attention => (
                 "Only the person's window and phone say where the person is watching and what they have seen, which decides whether a request for their decision reaches them",
@@ -137,7 +135,7 @@ impl Guardrail {
             ),
             Self::AgentTakeover => (
                 "Operating a cagents agent from its conversation takes it over from the session that started it, as the person",
-                "Its owner controls it with `cagents agent interrupt` and `cagents agent close`; message it with `cagents send`.",
+                "Its owner, or an agent on this computer with Full approvals, controls it with `cagents agent answer`, `cagents agent interrupt` and `cagents agent close`; message it with `cagents send`.",
             ),
             Self::Names => (
                 "Only the person gives or changes their own name for a pane or channel",
@@ -147,8 +145,12 @@ impl Guardrail {
                 "Only the person says which projects chats trust",
                 "Ask the person to change it in Settings, under Projects.",
             ),
+            Self::LinkedAnswerers => (
+                "Only the person lets a bot on one computer answer the permission prompts of another",
+                "Ask the person to change it in cagents.",
+            ),
         };
-        format!("{what}. This is a consent guardrail, not a security boundary. {instead}")
+        format!("{what}. {instead}")
     }
 }
 
@@ -910,8 +912,8 @@ fn admit_access(
     }
 }
 
-/// A Full agent changes a terminal another session controls, but never
-/// types into one: that could answer its permission prompts.
+/// A Full agent on this computer changes a terminal another session controls,
+/// and types into one an agent runs in.
 fn beyond_lineage(
     host: &SharedHost,
     client_id: ClientId,
@@ -920,23 +922,142 @@ fn beyond_lineage(
     terminal: TerminalId,
     request: impl FnOnce() -> &'static str,
 ) -> Result<(), ProtocolError> {
-    let reach = reach(host, client_id)?;
-    match (access, reach) {
-        (_, Reach::Peer) => Err(denied(format!(
-            "Terminal {terminal} belongs to another session; message it with `cagents send` instead"
-        ))),
-        (Access::Input(_), _) => Err(denied(format!(
-            "Terminal {terminal} belongs to another session. {}",
-            Guardrail::TypingElsewhere.refusal()
-        ))),
-        (_, Reach::Full) => {
-            attribute(lineage, request(), Some(terminal));
-            Ok(())
+    match reach(host, client_id)? {
+        Reach::Peer => {
+            return Err(denied(format!(
+                "Terminal {terminal} belongs to another session; message it with `cagents send` instead"
+            )));
         }
-        (_, Reach::Limited) => Err(denied(format!(
-            "Terminal {terminal} belongs to another session, and this agent can't change it because its approvals are limited. Message it with `cagents send` instead."
-        ))),
+        Reach::Limited => {
+            return Err(denied(format!(
+                "Terminal {terminal} belongs to another session, and this agent can't change it because its approvals are limited. Message it with `cagents send` instead."
+            )));
+        }
+        Reach::Full => {}
     }
+    if matches!(access, Access::Input(_)) {
+        // Whoever types logs it, once the terminal has it: see
+        // [`acting_elsewhere`].
+        return elsewhere(host, terminal)?
+            .admits_typing()
+            .map_err(|why| denied(format!("Terminal {terminal} {why}")));
+    }
+    attribute(lineage, request(), Some(terminal));
+    Ok(())
+}
+
+/// The act of a `request` that `terminal` takes as input, when `client_id` acts
+/// for an agent that doesn't control it.
+pub(in crate::host) fn acting_elsewhere(
+    host: &SharedHost,
+    client_id: ClientId,
+    terminal: TerminalId,
+    request: &'static str,
+) -> Option<Act> {
+    let lineage = acting_for(host, client_id)?;
+    // One that can't be read is logged rather than left out.
+    (!matches!(controls(host, lineage, terminal), Ok(Some(_))))
+        .then(|| Act::by(Some(lineage), request, terminal.to_string()))
+}
+
+/// What a terminal of another session is to an agent that would type there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Elsewhere {
+    /// An agent CLI runs there, or an agent started it.
+    Agents,
+    /// The person's own shell, or a program they run: what is typed there
+    /// acts as them.
+    Persons,
+    /// The console, or the terminal, of an agent cagents runs, which records
+    /// what is typed there as its owner's prompts.
+    CagentsAgent,
+    /// A view of a conversation that also shows as a chat, which records what
+    /// is typed there as the person's words.
+    ChatView,
+}
+
+impl Elsewhere {
+    fn admits_typing(self) -> Result<(), &'static str> {
+        match self {
+            Self::Agents => Ok(()),
+            Self::Persons => Err(
+                "is the person's own, where what is typed acts as the person. Only they type there; run the command in a terminal of your own with `cagents terminal spawn`.",
+            ),
+            Self::CagentsAgent => Err(
+                "runs a cagents agent, which would take what is typed for its owner's. Use `cagents agent answer`, `cagents agent interrupt` or `cagents send` instead, which record this agent.",
+            ),
+            Self::ChatView => Err(
+                "shows a chat, which would record what is typed as the person's. Message it with `cagents send` instead, which says it came from this agent.",
+            ),
+        }
+    }
+}
+
+/// Which [`Elsewhere`] `terminal` is. One that is no agent's for certain is
+/// the person's.
+fn elsewhere(host: &SharedHost, terminal: TerminalId) -> Result<Elsewhere, ProtocolError> {
+    let launch = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .terminals
+        .get(&terminal)
+        .map(|record| record.execution_launch().clone());
+    let console = is_console(host, terminal, launch.as_ref());
+    let chat_view = !console && shows_a_chat(host, terminal);
+    let registry = registry(host).map_err(internal)?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    if console
+        || registry
+            .agent_for_session(terminal)
+            .map_err(internal)?
+            .is_some()
+    {
+        return Ok(Elsewhere::CagentsAgent);
+    }
+    if chat_view {
+        return Ok(Elsewhere::ChatView);
+    }
+    let started = |lineage| registry.terminal_owner(lineage).map_err(internal);
+    let by_agent = started(Lineage(terminal))?.is_some()
+        || match registry.session_lineage(terminal).map_err(internal)? {
+            Some(lineage) => started(lineage)?.is_some(),
+            None => false,
+        };
+    let agent_cli =
+        launch.is_some_and(|launch| crate::agent::Provider::recognize_launch(&launch).is_some());
+    Ok(if by_agent || agent_cli {
+        Elsewhere::Agents
+    } else {
+        Elsewhere::Persons
+    })
+}
+
+fn is_console(
+    host: &SharedHost,
+    terminal: TerminalId,
+    launch: Option<&crate::model::LaunchRecipe>,
+) -> bool {
+    host.presentation().is_console(terminal)
+        || launch.is_some_and(|launch| crate::agent_execution::console_agent(launch).is_some())
+}
+
+/// Whether `terminal` is hosted and is the CLI view, or the console, of a
+/// conversation that runs as a chat. While that opens, only the ID the two
+/// share says so.
+fn shows_a_chat(host: &SharedHost, terminal: TerminalId) -> bool {
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    state.terminals.contains_key(&terminal)
+        && (state
+            .chats
+            .get(&terminal)
+            .is_some_and(|record| record.provider_running())
+            || state.chats.values().any(|record| {
+                record
+                    .session()
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|view| view.id == terminal)
+            }))
 }
 
 /// Records, in the daemon's log, that `lineage` acted beyond its own
@@ -1495,10 +1616,20 @@ fn typing_into(
         .terminals
         .get(&terminal)
         .map(|record| record.execution_launch().clone());
-    if launch.is_some_and(|launch| super::presenter::opened_by_person(host, terminal, &launch)) {
+    if launch
+        .as_ref()
+        .is_some_and(|launch| super::presenter::opened_by_person(host, terminal, launch))
+    {
         return Err(denied(format!(
             "Terminal {terminal} is the person's own shell, where what is typed acts as the person. Only they type there."
         )));
+    }
+    // Its own conversation, or a delegated agent's, may show as a chat too.
+    if !is_console(host, terminal, launch.as_ref()) && shows_a_chat(host, terminal) {
+        return Elsewhere::ChatView
+            .admits_typing()
+            .map(|()| AdmissionOutcome::Admitted)
+            .map_err(|why| denied(format!("Terminal {terminal} {why}")));
     }
     let target = || {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -1547,7 +1678,7 @@ fn typing_into(
             let name = agent.name.unwrap_or_else(|| format!("agent {}", agent.id));
             let surface = if console { "console" } else { "session" };
             format!(
-                "This agent can't type into {name}'s {surface} because its approvals are limited. Use `cagents agent message` instead."
+                "This agent can't type into {name}'s {surface} because its approvals are limited. Use `cagents agent send` instead."
             )
         })
         .map(|()| AdmissionOutcome::Admitted),

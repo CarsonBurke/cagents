@@ -307,6 +307,13 @@ impl Process {
         self.had || self.let_go
     }
 
+    /// The conversation goes on there without the mode, in the one `shown`.
+    /// Another it changes to from then on is a choice, also before the next look.
+    fn lets_go(&mut self, shown: &str) {
+        self.let_go = true;
+        self.opened.get_or_insert_with(|| shown.to_owned());
+    }
+
     /// Forgets how often it was told, as something can have changed since.
     fn anew(&mut self) {
         self.tried = None;
@@ -1036,13 +1043,14 @@ impl OwedModes {
         process.let_go.then(|| owed.mode.clone())
     }
 
-    /// Has `conversation` go on in the process `instance` without the mode it is
-    /// to have, if it `goes_on_without` that. The process had its time to take
-    /// it. False where nothing was let go.
+    /// Has `conversation` go on in the process `instance`, which has the mode
+    /// `shown`, without the one it is to have, if it `goes_on_without` that. The
+    /// process had its time to take it. False where nothing was let go.
     pub(super) fn lets_go(
         &self,
         conversation: &str,
         instance: Uuid,
+        shown: &str,
         goes_on_without: impl Fn(&str) -> bool,
     ) -> bool {
         let mut state = self.state();
@@ -1055,7 +1063,9 @@ impl OwedModes {
         let lets_go = goes_on_without(&owed.mode);
         let process = owed.running(instance);
         let lets_go = lets_go && !process.goes_on() && process.wider_since.is_none();
-        process.let_go |= lets_go;
+        if lets_go {
+            process.lets_go(shown);
+        }
         lets_go
     }
 
@@ -1568,7 +1578,11 @@ impl OwedModes {
                     return (None, true);
                 }
                 if (shown.goes_on_without)(&owed.mode) {
-                    owed.running(shown.instance).let_go = true;
+                    let process = owed.running(shown.instance);
+                    match shown.mode {
+                        Some(mode) => process.lets_go(mode),
+                        None => process.let_go = true,
+                    }
                     return (None, true);
                 }
                 if falls_back {
@@ -2219,7 +2233,10 @@ mod tests {
         assert_eq!(during(true), None);
         assert!(during(false).is_some());
         assert_eq!(modes.let_go(CHAT), None, "it may still take it");
-        assert!(modes.lets_go(CHAT, process, |asked| within("acceptEdits", asked)));
+        assert!(modes.lets_go(CHAT, process, "acceptEdits", |asked| within(
+            "acceptEdits",
+            asked
+        )));
         assert_eq!(during(false), None);
 
         // One that may allow more is no reason to go on, so it is told again.
@@ -2227,13 +2244,42 @@ mod tests {
         assert_eq!(unknown.as_deref(), Some("bypass"));
         assert_eq!(modes.let_go(CHAT), None);
         assert_eq!(modes.look(CHAT, process, (2, false), false).0, Look::Give);
-        assert!(modes.lets_go(CHAT, process, |asked| within("acceptEdits", asked)));
+        assert!(modes.lets_go(CHAT, process, "acceptEdits", |asked| within(
+            "acceptEdits",
+            asked
+        )));
 
         // A narrower one the person chooses there counts instead.
         hold(&modes).choose("plan", process, None, None);
         modes.asks_at_rest(CHAT, process, false);
         assert!(refuses(&modes, process, "plan").is_some());
-        assert!(!modes.lets_go(CHAT, process, |asked| within("acceptEdits", asked)));
+        assert!(!modes.lets_go(CHAT, process, "acceptEdits", |asked| within(
+            "acceptEdits",
+            asked
+        )));
+    }
+
+    /// The person can choose one in the process itself before anything looks at
+    /// it again.
+    #[test]
+    fn a_narrower_mode_counts_right_after_a_wider_one_was_let_go() {
+        for by_a_look in [true, false] {
+            let modes = Arc::new(OwedModes::default());
+            let process = Uuid::new_v4();
+            modes.note(CHAT, Some("bypass"));
+            asks(&modes, process);
+            if by_a_look {
+                assert_eq!(refuses(&modes, process, "bypass"), None);
+            } else {
+                assert!(modes.lets_go(CHAT, process, "acceptEdits", |asked| within(
+                    "acceptEdits",
+                    asked
+                )));
+            }
+            assert_eq!(modes.let_go(CHAT).as_deref(), Some("bypass"));
+            assert_eq!(begins(&modes, process, "plan"), None);
+            assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"), "{by_a_look}");
+        }
     }
 
     /// A provider can take no mode during a turn, and then takes the same one.

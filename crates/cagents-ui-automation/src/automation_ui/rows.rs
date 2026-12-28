@@ -144,6 +144,14 @@ pub(super) struct AutomationRow {
     told: String,
     /// Why the system paused it, or what it is blocked over.
     held_up: Option<String>,
+    offers: bot_action::Offers,
+}
+
+#[cfg(test)]
+impl AutomationRow {
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 /// What a listed run's row says.
@@ -189,14 +197,22 @@ impl State {
             minute: minute(calendar),
         };
         self.automations_derived.get(key, || {
-            let query = self.search.to_lowercase();
+            let query = Query::new(&self.search);
             self.rows
                 .iter()
                 .filter(|row| {
-                    row.name.to_lowercase().contains(&query)
-                        || [row.directory.to_string_lossy(), scope_label(row)]
-                            .iter()
-                            .any(|path| path.to_lowercase().contains(&query))
+                    query.finds(
+                        &[
+                            &row.name,
+                            &row.directory.to_string_lossy(),
+                            &scope_label(row),
+                        ],
+                        &[
+                            if row.enabled { "" } else { "paused" },
+                            if row.waiting.is_some() { "waiting" } else { "" },
+                            last_label(row).unwrap_or_default(),
+                        ],
+                    )
                 })
                 .map(|row| self.automation_row(row, calendar))
                 .collect()
@@ -260,6 +276,7 @@ impl State {
             facts: facts(place),
             told: facts(&scope),
             held_up: row.paused_because.clone().or_else(|| row.blocked.clone()),
+            offers: bot_action::Offers::of(row),
         }
     }
 
@@ -294,6 +311,36 @@ impl State {
                     outcome: run_outcome(firing),
                 })
                 .collect()
+        })
+    }
+}
+
+/// The words of a search, each to be found somewhere in a row.
+pub(super) struct Query(Vec<String>);
+
+/// As short as a word may be to stand for the state it begins, so that the
+/// first letters of a name don't list every automation that is paused.
+const STATE_PREFIX: usize = 3;
+
+impl Query {
+    pub(super) fn new(search: &str) -> Self {
+        Self(
+            search
+                .to_lowercase()
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
+    /// Whether each word is part of one of `texts`, or begins one of `states`.
+    pub(super) fn finds(&self, texts: &[&str], states: &[&str]) -> bool {
+        self.0.iter().all(|word| {
+            texts.iter().any(|text| text.to_lowercase().contains(word))
+                || (word.chars().count() >= STATE_PREFIX
+                    && states
+                        .iter()
+                        .any(|state| state.to_lowercase().starts_with(word)))
         })
     }
 }
@@ -471,7 +518,7 @@ fn automation_button(row: &AutomationRow, selected: bool, busy: bool) -> Element
             crate::design::caption(FiringState::Failed.label())
                 .class(cosmic::theme::Text::Custom(crate::design::destructive_text)),
         ),
-        Some(End::Paused) => line.title_trailing(crate::design::caption("Paused")),
+        Some(End::Paused) => line.title_trailing(paused(row, selected, busy)),
         None => line,
     };
     let content = widget::column::with_capacity(2)
@@ -489,7 +536,44 @@ fn automation_button(row: &AutomationRow, selected: bool, busy: bool) -> Element
             ])
         }))
         .width(Length::Fill);
-    crate::ui_controls::owned(row.id, content)
+    let offers = row.offers;
+    crate::ui_controls::owned(
+        row.id,
+        crate::interaction::context_menu_lazy(content, move || offers.menu(busy)),
+    )
+}
+
+/// What says a row's automation is paused, and turns it on. It is as tall as the
+/// name's line, so the row reads as it does without it.
+fn paused(row: &AutomationRow, selected: bool, busy: bool) -> Element<'static, Action> {
+    let blocked = row.offers.enable_refused();
+    let button = widget::button::custom(
+        widget::container(crate::design::caption("Paused"))
+            .class(crate::design::transparent())
+            .center_y(Length::Fill),
+    )
+    .name(format!("Paused. Enable {}", row.name))
+    .id(widget::Id::new(format!("automations.paused.{}", row.id)))
+    .class(crate::ui_controls::button::secondary_class())
+    .padding([0.0, space::XS])
+    .height(crate::design::line_body())
+    .on_press_maybe((!busy && blocked.is_none()).then_some(Action::Bot(row.id, BotAction::Enable)));
+    let button = match blocked {
+        Some(reason) => crate::interaction::disabled_tooltip(button, reason),
+        None => crate::interaction::tooltip(button, BotAction::Enable.label()),
+    };
+    // Its press opens the page, whose own button takes a press of its own:
+    // neither a double click nor a held Enter goes on to that.
+    let button = crate::interaction::closes_whole(
+        widget::Id::new(format!("automations.paused.{}.{selected}", row.id)),
+        crate::interaction::presses_once(button),
+    );
+    // The word ends where the other rows' do. Space presses it rather than
+    // the row around it.
+    widget::container(crate::interaction::space_presses(button))
+        .class(crate::design::transparent())
+        .padding(cosmic::iced::Padding::ZERO.right(-space::XS))
+        .into()
 }
 
 fn run_button(row: &RunRow, busy: bool) -> Element<'static, Action> {

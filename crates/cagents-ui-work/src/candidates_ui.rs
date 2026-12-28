@@ -54,7 +54,7 @@ use crate::{
     live_read::{LiveRead, Ticket},
     model::{ChannelId, TerminalId},
     settings::PullRequestFilter,
-    sidebar::{AttentionState, RowDeletion, SidebarProject},
+    sidebar::{RowDeletion, SidebarProject},
     steward_ui,
     ui_controls::{Icon, listbox::option_id},
     work::{Board, Forge, WorkSession as _},
@@ -66,6 +66,7 @@ pub const FILTER_ID: &str = "candidates.filter";
 /// The scrolled list of candidates, which the keyboard walks.
 pub const LIST_ID: &str = "candidates.list";
 const PROJECT_CONTROL_ID: &str = "candidates.project";
+const REVIEWS_CONTROL_ID: &str = "candidates.reviews";
 /// The most filed candidates the list reads, a page at a time.
 pub const MAX_LISTED: usize = 1_000;
 /// How often what was filed is checked while it, or a view linking to it, is
@@ -158,6 +159,19 @@ pub struct Facts {
     pub worktrees: HashSet<PathBuf>,
     /// The picture of each project that has one, by its key.
     pub avatars: HashMap<PathBuf, iced::advanced::image::Handle>,
+    /// The pull requests that wait for the person's review, their projects in
+    /// the sidebar's order.
+    pub reviews: Vec<Review>,
+}
+
+/// A pull request that waits for the person's review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Review {
+    /// The project's key.
+    pub project: PathBuf,
+    pub number: u64,
+    pub title: String,
+    pub url: String,
 }
 
 impl Facts {
@@ -173,6 +187,14 @@ impl Facts {
                     .avatars
                     .insert(project.repository.clone(), avatar.clone());
             }
+            facts
+                .reviews
+                .extend(project.last_reviews_requested().map(|pr| Review {
+                    project: project.repository.clone(),
+                    number: pr.number,
+                    title: pr.title.clone(),
+                    url: pr.url.to_string(),
+                }));
             for worktree in &project.worktrees {
                 facts.worktrees.insert(worktree.path.clone());
                 if let Some(pull_request) = worktree.pull_request() {
@@ -333,6 +355,10 @@ pub enum Action {
     /// Shows the work that the choices in the header leave out: see
     /// [`State::elsewhere`].
     ShowElsewhere,
+    /// The pull requests that wait for the person's review, to choose from.
+    ReviewsMenu(bool),
+    /// Opens one of them.
+    OpenReview(Review),
     /// Lists the rows one line at the end is for, or folds them away.
     Fold(Fold, bool),
     /// Escape closed an open menu: focus goes back to what opened it.
@@ -429,8 +455,10 @@ impl Action {
     /// Whether this only closes an open menu, which nothing ever needs to
     /// refuse.
     pub fn closes_menu(&self) -> bool {
-        matches!(self, Self::ProjectMenu(false) | Self::Dismiss(_))
-            || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.closes_menu())
+        matches!(
+            self,
+            Self::ProjectMenu(false) | Self::ReviewsMenu(false) | Self::Dismiss(_)
+        ) || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.closes_menu())
     }
 
     /// Whether this is a reply from work the application carried out, which
@@ -461,6 +489,7 @@ impl Action {
 /// What a row's menu offers besides stewarding: the places its work is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowCommand {
+    OpenChat,
     OpenWorktree,
     OpenOnGitHub,
     OpenLinearIssue,
@@ -468,7 +497,8 @@ pub enum RowCommand {
 }
 
 impl RowCommand {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
+        Self::OpenChat,
         Self::OpenWorktree,
         Self::OpenOnGitHub,
         Self::OpenLinearIssue,
@@ -479,6 +509,9 @@ impl RowCommand {
     fn effect(self, item: &crate::work::Item) -> Option<work_ui::Effect> {
         use work_ui::Effect;
         match self {
+            Self::OpenChat => {
+                rows::agent_to_open(item).map(|session| Effect::FocusSession(session.id))
+            }
             Self::OpenWorktree => Some(Effect::OpenWorktree {
                 project: item.project.clone(),
                 path: item.worktree.as_ref()?.path.clone(),
@@ -967,7 +1000,7 @@ impl State {
     pub fn items(&self) -> Vec<ItemRef> {
         self.rows
             .iter()
-            .filter(|row| !row.is_finished())
+            .filter(|row| row.is_work())
             .filter_map(|row| Some(look_name(row, self.item(row)?)))
             .collect()
     }
@@ -977,7 +1010,7 @@ impl State {
     fn find_unread(&mut self) {
         let mut unread = HashSet::new();
         let mut unasked = false;
-        for row in self.rows.iter().filter(|row| !row.is_finished()) {
+        for row in self.rows.iter().filter(|row| row.is_work()) {
             let item = self.item(row).map(|item| (item, look_name(row, item)));
             if let (Some(looks), Some((_, item))) = (&self.looks, &item) {
                 unasked |= !looks.contains_key(item);
@@ -1295,8 +1328,12 @@ impl State {
     }
 
     /// The branch or pull request a row is, where the steward queue can take
-    /// it: one that isn't work any more has it refuse all it is marked with.
+    /// it: one that isn't work any more has it refuse all it is marked with,
+    /// and one the person dismissed is only listed for the agent there.
     fn item_to_steward(&self, row: &Row) -> Option<&crate::work::Item> {
+        if !row.is_work() {
+            return None;
+        }
         let projects = &self.board.as_ref()?.projects;
         self.item(row).filter(|item| {
             projects
@@ -1355,10 +1392,18 @@ impl State {
             .collect()
     }
 
+    /// The pull requests that wait for the person's review in the projects
+    /// shown.
+    fn reviews(&self) -> impl Iterator<Item = &Review> {
+        let shown = self.filter.project.as_ref();
+        (self.facts.reviews.iter())
+            .filter(move |review| shown.is_none_or(|project| *project == review.project))
+    }
+
     /// Whether the agent of `session` is at work or waits for the person,
     /// whatever stopped it before.
     fn goes_on(&self, session: &crate::work::Session) -> bool {
-        AttentionState::of_activity(session.state).is_some_and(AttentionState::waits_on_user)
+        session.waits_on_user()
             || match self.halts.get(&session.id) {
                 // Its provider can still call this work.
                 Some(Halt::OutOfUsage(_)) => false,
@@ -1502,13 +1547,8 @@ impl State {
     /// The agent on `row` that needs the person: one that waits for them, or
     /// that stopped.
     fn chat_to_help(&self, row: &Row) -> Option<TerminalId> {
-        let waits = |session: &&crate::work::Session| {
-            session.is_agent()
-                && AttentionState::of_activity(session.state)
-                    .is_some_and(AttentionState::waits_on_user)
-        };
         self.item(row)
-            .and_then(|item| work_ui::urgent_sessions(item).into_iter().find(waits))
+            .and_then(rows::agent_to_help)
             .map(|session| session.id)
             .or_else(|| self.halt(row).map(|(chat, _)| chat))
     }
@@ -1723,6 +1763,15 @@ impl State {
                     effects.push(Effect::SavePullRequestFilter(self.kind));
                 }
                 effects
+            }
+            Action::ReviewsMenu(open) => self.toggle(REVIEWS_CONTROL_ID, open),
+            Action::OpenReview(review) => {
+                self.menu = None;
+                vec![Effect::Board(work_ui::Effect::OpenPullRequest {
+                    project: review.project,
+                    number: review.number,
+                    url: review.url,
+                })]
             }
             Action::Fold(fold, open) => {
                 self.unfolded.insert(fold, open);
@@ -2572,11 +2621,20 @@ impl State {
 
     /// Opens a row's work, leaving the keyboard on the row. A pull request's
     /// page and that of filed work say themselves what they showed, once they
-    /// have.
+    /// have. Where an agent has changed nothing yet, its chat is all there is
+    /// to show.
     fn open(&mut self, card: CardRef) -> Vec<Effect> {
         self.menu = None;
         self.selection.anchor_at(&card);
         self.cursor = Some(Cursor::Card(card.clone()));
+        let agent = (self.rows.iter())
+            .find(|row| row.card == card && !row.is_work())
+            .and_then(|row| self.item(row))
+            .filter(|item| item.pull_request.is_none())
+            .and_then(rows::agent_to_open);
+        if let Some(agent) = agent {
+            return vec![Effect::OpenChat(agent.id)];
+        }
         let opened = self.opened(&card);
         let mut effects = vec![Effect::Show(card)];
         effects.extend(opened.map(Effect::Opened));
@@ -2781,12 +2839,14 @@ impl State {
     }
 
     /// The selected branches whose worktrees can be asked about. A pull
-    /// request's is still needed until that is merged or closed, and that of
-    /// work filed for review until it is dismissed, which offers to delete it.
+    /// request's is still needed until that is merged or closed, that of work
+    /// filed for review until it is dismissed, which offers to delete it, and
+    /// one with an agent on it while that is there.
     fn clearable(&self) -> impl Iterator<Item = Clearable> + '_ {
         self.selected_rows()
             .into_iter()
-            .filter(|row| !row.pull_request && !self.deletes_worktree(row))
+            .filter(|row| !row.pull_request && !row.only_agent && !row.worked_on)
+            .filter(|row| !self.deletes_worktree(row))
             .filter(|row| self.filed_page(row).is_none())
             .filter_map(|row| Some((row, self.item(row)?)))
             .filter(|(_, item)| rows::has_linked_worktree(item))
