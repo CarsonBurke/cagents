@@ -6244,8 +6244,10 @@ pub(in crate::host) fn narrowed_elsewhere(
         // Whoever has it knows its mode.
         return;
     };
-    // What cagents heard of since is newer than what was read.
-    if modes.known(&conversation) != known {
+    // What was chosen in cagents meanwhile is newer than what was read. A last
+    // look at a process that ended before it isn't.
+    let now_known = modes.known(&conversation);
+    if narrower.at.map_or(now_known != known, |at| at <= now_known) {
         return;
     }
     let instead = narrower.mode;

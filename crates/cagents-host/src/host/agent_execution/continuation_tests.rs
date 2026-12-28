@@ -13616,6 +13616,14 @@ fn a_chat_opened_while_its_record_is_read_has_the_narrower_mode_too() {
     })));
     assert_eq!(modes.kept(&conversation).as_deref(), Some("readOnly"));
 
+    // A last look finds that its process ended, before it was narrowed.
+    let (named, looked) = (conversation.clone(), Arc::clone(&modes));
+    assert!(finds(Box::new(move || looked.knows(&named, now()))));
+    assert_eq!(modes.kept(&conversation).as_deref(), Some("readOnly"));
+
+    // The record says when to the millisecond, as Codex does.
+    let narrowed = jiff::Timestamp::from_millisecond(now().try_into().unwrap()).unwrap();
+    record_read_only(&home, &conversation, &narrowed.to_string());
     let (named, chosen) = (conversation.clone(), Arc::clone(&modes));
     assert!(!finds(Box::new(move || {
         let held = chosen.hold(&named, Duration::ZERO).unwrap();
