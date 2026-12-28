@@ -17,13 +17,17 @@ output goes back further than CLEAN_HOURS.
 Losing a warm start costs time and nothing else: whatever goes wrong here, the
 lane builds from nothing.
 """
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import time
+import urllib.error
+import urllib.request
 import zipfile
 
 CLEAN_HOURS = 24
@@ -36,6 +40,11 @@ RELEASE_WORKFLOW = ".github/workflows/release.yml"
 LEFT_OUT = ("tmp/*", "debug/incremental")
 # Clippy's settings, which Cargo follows only once a build has read them.
 SETTINGS = ("clippy.toml", ".clippy.toml")
+# GitHub's storage sends a runner 20 to 95 MB/s over one connection and mostly 130 to
+# 340 over four. Sixteen are no faster.
+CONNECTIONS = 4
+# How often a part is asked for, and how many seconds storage may go silent.
+TRIES, SILENCE = 3, 30
 
 
 class Cold(Exception):
@@ -96,8 +105,17 @@ def give_state(root, state):
     give(root, record["files"])
 
 
+class NotFollowed(urllib.request.HTTPRedirectHandler):
+    """Leaves a redirect to the caller."""
+
+    def redirect_request(self, *_):
+        return None
+
+
 class GitHub:
     """What a run may read of the repository's earlier ones."""
+
+    API = "https://api.github.com"
 
     def __init__(self, repository, workflow=WORKFLOW, *, events=None):
         self.repository, self.workflow = repository, workflow
@@ -128,10 +146,46 @@ class GitHub:
                 return artifact
         raise Cold(f"no run of {branch} left any output for this lane")
 
+    def stored(self, artifact):
+        """Where ARTIFACT can be read for some minutes without a token, which its storage must not see."""
+        token = subprocess.run(["gh", "auth", "token"], check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+        asked = urllib.request.Request(f"{self.API}/repos/{self.repository}/actions/artifacts/{artifact['id']}/zip",
+                                       headers={"Authorization": f"Bearer {token}"})
+        try:
+            with urllib.request.build_opener(NotFollowed).open(asked, timeout=60) as answer:
+                raise Cold(f"GitHub answered {answer.status} and not where the output is")
+        except urllib.error.HTTPError as answer:
+            with answer:
+                if answer.code != 302:
+                    raise Cold(f"GitHub did not say where the output is: {answer}") from None
+                return answer.headers["Location"]
+
     def download(self, artifact, path):
-        with open(path, "wb") as file:
-            subprocess.run(["gh", "api", f"repos/{self.repository}/actions/artifacts/{artifact['id']}/zip"],
-                           stdout=file, check=True, timeout=300)
+        """Writes ARTIFACT to PATH, in parts that arrive at once."""
+        size, url = artifact["size_in_bytes"], self.stored(artifact)
+
+        def fetch(file, start, end):
+            """Writes the bytes from START up to END, going on where a connection broke."""
+            for left in reversed(range(TRIES)):
+                try:
+                    asked = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end - 1}"})
+                    with urllib.request.urlopen(asked, timeout=SILENCE) as answer:
+                        if answer.status != 206:
+                            raise Cold(f"storage answered {answer.status} to a request for a part")
+                        while start < end and (chunk := answer.read(min(1024 * 1024, end - start))):
+                            start += os.pwrite(file, chunk, start)
+                    if start == end:
+                        return
+                    raise OSError(f"storage stopped {end - start} bytes short")
+                except (OSError, http.client.HTTPException):
+                    if not left:
+                        raise
+                    time.sleep(1)
+
+        with open(path, "wb") as file, ThreadPoolExecutor(CONNECTIONS) as parts:
+            edges = [size * part // CONNECTIONS for part in range(CONNECTIONS + 1)]
+            for _ in parts.map(lambda part: fetch(file.fileno(), *part), zip(edges, edges[1:])):
+                pass
         hasher = hashlib.sha256()
         with open(path, "rb") as file:
             for chunk in iter(lambda: file.read(1024 * 1024), b""):

@@ -3,6 +3,7 @@
 import contextlib
 from datetime import datetime, timezone
 import hashlib
+import http.server
 import io
 import json
 import os
@@ -12,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 import unittest
 from unittest import mock
@@ -1719,6 +1721,75 @@ class WarmStart(unittest.TestCase):
                             (artifact, run | {"path": ".github/workflows/mobile.yml"})):
             with self.subTest(changed=changed, by=by), self.assertRaises(warm.Cold):
                 newest(changed, by)
+
+
+class WarmDownload(unittest.TestCase):
+    """Reading a kept output from GitHub's storage in parts."""
+
+    CONTENT = bytes(range(256)) * 5000 + b"end"
+
+    def setUp(self):
+        test, self.asked, self.breaks, self.whole = self, [], set(), False
+
+        class Answers(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                asked = self.headers.get("Range")
+                test.asked.append((self.path, asked, self.headers.get("Authorization")))
+                if self.path != "/stored?signed":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/stored?signed")
+                    self.end_headers()
+                    return
+                start, end = map(int, asked.removeprefix("bytes=").split("-"))
+                body = test.CONTENT[start:end + 1]
+                self.send_response(200 if test.whole else 206)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if start in test.breaks:
+                    test.breaks.remove(start)
+                    body = body[:1000]
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Answers)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        scratch = self.enterContext(tempfile.TemporaryDirectory(prefix="rust-ci-"))
+        self.path = Path(scratch, "warm.zip")
+        gh = Path(scratch, "gh")
+        gh.write_text('#!/bin/sh\n[ "$*" = "auth token" ] && echo secret\n')
+        gh.chmod(0o755)
+        self.enterContext(mock.patch.dict(os.environ, PATH=f"{scratch}:{os.environ['PATH']}", no_proxy="*"))
+        self.enterContext(mock.patch.object(warm.time, "sleep"))
+        self.github = warm.GitHub("a/b")
+        self.github.API = f"http://127.0.0.1:{server.server_port}"
+
+    def download(self, content=CONTENT):
+        self.github.download({"id": 5, "size_in_bytes": len(self.CONTENT),
+                              "digest": f"sha256:{hashlib.sha256(content).hexdigest()}"}, self.path)
+
+    def test_the_parts_make_the_whole_and_storage_never_sees_the_token(self):
+        self.download()
+        self.assertEqual(self.path.read_bytes(), self.CONTENT)
+        self.assertEqual(self.asked[0], ("/repos/a/b/actions/artifacts/5/zip", None, "Bearer secret"))
+        self.assertEqual({(path, token) for path, _, token in self.asked[1:]}, {("/stored?signed", None)})
+        self.assertEqual(len(self.asked), 1 + warm.CONNECTIONS)
+
+    def test_a_part_whose_connection_broke_goes_on_from_there(self):
+        self.breaks = {0}
+        self.download()
+        self.assertEqual(self.path.read_bytes(), self.CONTENT)
+        self.assertEqual(len([asked for _, asked, _ in self.asked if asked and asked.startswith("bytes=1000-")]), 1)
+
+    def test_an_answer_that_is_not_the_part_or_not_what_github_lists_is_refused(self):
+        with self.assertRaisesRegex(warm.Cold, "not what GitHub lists"):
+            self.download(b"another")
+        self.whole = True
+        with self.assertRaisesRegex(warm.Cold, "storage answered 200"):
+            self.download()
 
 
 class BuildMemoryWatch(unittest.TestCase):
