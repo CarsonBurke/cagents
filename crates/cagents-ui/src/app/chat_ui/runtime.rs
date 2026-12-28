@@ -1051,6 +1051,24 @@ impl Runtime {
         changed
     }
 
+    /// Puts away what the composer says of a stopped chat's queue. A message
+    /// saved only in part is in no receipt until then, so that it is told of.
+    pub(super) fn dismiss_restored_waiting(&mut self) {
+        let Some(notice) = self.restored_waiting.take() else {
+            return;
+        };
+        let source = self.session.id;
+        for message in &notice.cut {
+            let receipt = self.restored_queue.get_or_insert_with(|| RestoredQueue {
+                source,
+                ids: Vec::new(),
+            });
+            if receipt.source == source {
+                receipt.remember(&message.id);
+            }
+        }
+    }
+
     pub(in crate::app) fn insert_recovered_queue(
         &mut self,
         text: &str,

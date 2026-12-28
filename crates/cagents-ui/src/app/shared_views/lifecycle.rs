@@ -634,7 +634,12 @@ impl Cagents {
                         "closing a new terminal its shared view does not list"
                     );
                 }
-                self.keep_stopped_queue(id);
+                // The window that closed the chat keeps its queue. Another copy
+                // here would offer it again once that one was sent.
+                if matches!(view.scope, Scope::Channel(channel) if self.channel_ui.is_deleting(channel))
+                {
+                    self.keep_stopped_queue(id);
+                }
                 self.detach_shared_pane(id);
                 continue;
             }
