@@ -19,4 +19,4 @@ cagents is an Agent Development Environment: people run and follow many coding a
 
 ## Changes people see
 
-Read `docs/design.md` first. Exercise the whole flow in the native app, and put before and after screenshots in the PR (`scripts/native-evidence`, then `scripts/pr-screenshots publish`). `native-evidence` refuses a cagents session's shell: use plain `ssh fw16`, and never strip `CAGENTS_AGENT_AUTHORITY` to get past it.
+Read `docs/design.md` first. Exercise the whole flow in the native app, and put before and after screenshots in the PR (`scripts/native-evidence`, then `scripts/pr-screenshots publish`). From a cagents session, give `native-evidence` `--remote fw16`; never strip `CAGENTS_AGENT_AUTHORITY` to get past a refusal.
