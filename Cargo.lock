@@ -1303,6 +1303,7 @@ name = "cagents-os"
 version = "0.0.0"
 dependencies = [
  "base16ct",
+ "cagents-ids",
  "directories",
  "libc",
  "serde",

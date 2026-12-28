@@ -13,6 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cagents::hosted_peer::session_scope;
+
 mod manager;
 mod workload;
 pub use workload::ProviderScope;
@@ -466,8 +468,9 @@ enum Scope {
 
 impl Scope {
     /// Whatever is in a session's scope counts as part of that session (see
-    /// [`in_session_scope`]). The service must not be in one: the updates it
-    /// starts stay in its scope, and act for the person.
+    /// [`cagents::hosted_peer::in_session_scope`]). The service must not be
+    /// in one: the updates it starts stay in its scope, and act for the
+    /// person.
     fn unit(self) -> String {
         let holds = match self {
             Self::Daemon => "cagentsd",
@@ -790,29 +793,6 @@ fn parse_scope_start_job(reply: &[u8]) -> Option<u64> {
         .ok()
 }
 
-/// The session scope a membership path belongs to: the scope itself, or a
-/// leaf a provider scope was divided into.
-fn session_scope(membership: &str) -> Option<&str> {
-    let (parent, leaf) = membership.rsplit_once('/')?;
-    let scope = if leaf == "provider" || leaf.starts_with("command-") {
-        parent
-    } else {
-        membership
-    };
-    scope
-        .rsplit('/')
-        .next()
-        .is_some_and(manager::is_session_scope)
-        .then_some(scope)
-}
-
-pub fn in_session_scope(pid: u32) -> io::Result<bool> {
-    Ok(fs::read_to_string(format!("/proc/{pid}/cgroup"))?
-        .lines()
-        .filter_map(|line| line.strip_prefix("0::"))
-        .any(|membership| session_scope(membership).is_some()))
-}
-
 pub fn confirm_session_scope(pid: u32, expected: &str) -> io::Result<()> {
     let membership = cgroup(pid).map_err(|error| {
         io::Error::new(
@@ -924,6 +904,7 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cagents::hosted_peer::{in_session_scope, is_session_scope};
 
     thread_local! {
         static REQUESTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1057,9 +1038,9 @@ mod tests {
     /// must not count as something a chat or terminal runs.
     #[test]
     fn what_the_service_starts_is_not_part_of_a_session() {
-        assert!(manager::is_session_scope(&Scope::Session.unit()));
-        assert!(manager::is_session_scope(&Scope::DividedSession.unit()));
-        assert!(!manager::is_session_scope(&Scope::Daemon.unit()));
+        assert!(is_session_scope(&Scope::Session.unit()));
+        assert!(is_session_scope(&Scope::DividedSession.unit()));
+        assert!(!is_session_scope(&Scope::Daemon.unit()));
         if !manager_available() {
             eprintln!("service scope unqualified: OS user manager unavailable");
             return;

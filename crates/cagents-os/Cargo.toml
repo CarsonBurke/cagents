@@ -12,8 +12,11 @@ workspace = true
 [features]
 # Isolates a release-optimized development build like a debug one.
 development = []
-host = []
+host = ["peer-scope"]
 ui = []
+# Tells the person's processes from those cagents hosts for an agent, by the
+# peer of a local socket: see `hosted_peer`.
+peer-scope = []
 # Fixtures the shared library's tests and the crates above it share with
 # this crate's. Only a dev-dependency selects it.
 test-support = []
@@ -22,6 +25,7 @@ test-support = []
 bench = false
 
 [dependencies]
+cagents-ids = { path = "../cagents-ids" }
 directories.workspace = true
 libc.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }

@@ -20,7 +20,7 @@ pub use backend::collect_empty_scopes;
 #[doc(hidden)]
 pub use backend::test_support;
 #[cfg(target_os = "linux")]
-pub use backend::{HostedScope, confirm_session_scope, in_session_scope};
+pub use backend::{HostedScope, confirm_session_scope};
 pub use backend::{
     ProviderScope, enroll_current_process, enroll_dividing_holder, enroll_hosted_holder,
     warn_if_shared,

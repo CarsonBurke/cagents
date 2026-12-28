@@ -5,12 +5,12 @@
 //! descends from that session's holder. So do the holders of every session
 //! the daemon starts, and they are adopted by that holder if the daemon dies.
 //! None of them is the session's own work, so ending it must leave them.
-use crate::peer_scope;
 use cagents::daemon::{
     LOCK_OPEN_FLAGS, PinnedProcess, PlatformError, RuntimePaths, StoredLockMetadata, current_uid,
     holder_registry::{self, Process, Registered},
     open_validated_pidfd, read_lock_metadata_while_held, validate_lock_file,
 };
+use cagents::hosted_peer;
 use std::{
     collections::BTreeMap,
     fs::{File, Metadata, OpenOptions},
@@ -161,7 +161,7 @@ impl HostedWork {
             return Ok(Some("it has the daemon's lock file open"));
         }
         let named = (self.unlisted || matches!(self.daemon, Daemon::Unnamed(None)))
-            && peer_scope::is_host(&pin)?;
+            && hosted_peer::is_host(&pin)?;
         Ok(named.then_some("it is named as the daemon or a session's holder"))
     }
 
