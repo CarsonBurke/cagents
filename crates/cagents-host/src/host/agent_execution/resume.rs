@@ -13,6 +13,7 @@
 //! held is never resent.
 use super::{
     EXECUTION_CLIENT, SharedHost, caller, consoles, directory, mailbox, registry, start_gate,
+    terminals::{Act, Outcome},
 };
 use crate::{
     agent_execution::{
@@ -738,13 +739,17 @@ pub(super) fn resume(
     // This request already holds the shared control admission; taking it
     // again could wait behind a queued exclusive request that waits on it.
     open_for_work(host)?;
-    asker.act(host, authority, id, agent.as_ref())?;
-    let reopened = reopen(host, &source, Basis::Explicit(&asker.origin))?;
-    drop(starting_gate);
-    let starting = match reopened.starting {
-        Some(starting) => starting,
-        None => settle(host, &reopened.session)?,
-    };
+    let act = asker.begin(host, authority, id, agent.as_ref())?;
+    let reopened = reopen(host, &source, Basis::Explicit(&asker.origin)).and_then(|reopened| {
+        drop(starting_gate);
+        let starting = match reopened.starting {
+            Some(starting) => starting,
+            None => settle(host, &reopened.session)?,
+        };
+        Ok((reopened, starting))
+    });
+    act.end_with(&reopened);
+    let (reopened, starting) = reopened?;
     let mut resumed = Resumed {
         stopped: id,
         session: reopened.session.id,
@@ -1854,8 +1859,14 @@ fn retry_codex_pair(
         .as_ref()
         .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()));
     open_for_work(host)?;
-    asker.act(host, authority, source.id, open_agent(agents, source.id))?;
-    finish_codex_pair(host, registry, &source, started).map(|reopened| Some((source.id, reopened)))
+    let act = asker.begin(host, authority, source.id, open_agent(agents, source.id))?;
+    let finished = finish_codex_pair(host, registry, &source, started);
+    // It notes why the terminal didn't open.
+    act.end(match &finished {
+        Ok(Reopened { note: None, .. }) => Outcome::Done,
+        _ => Outcome::Refused,
+    });
+    finished.map(|reopened| Some((source.id, reopened)))
 }
 
 fn hosted_provider(host: &SharedHost, id: TerminalId) -> Option<Session> {
@@ -2197,22 +2208,22 @@ impl Asker {
 
     /// Admits resuming `id` as it starts. What only Full approvals allow
     /// needs them still, as they may have been lowered since they were read,
-    /// and the daemon's log names the agent that does it.
-    fn act(
+    /// and is an act the daemon's log names the agent for.
+    pub(super) fn begin(
         &self,
         host: &SharedHost,
         authority: &Authority,
         id: TerminalId,
         agent: Option<&Agent>,
-    ) -> Result<(), String> {
-        if self.may_resume_as_its_own(agent) {
-            return Ok(());
-        }
-        Self::of(host, authority, self.origin.clone()).admit(id, agent)?;
-        if let Origin::Child { parent } = &self.origin {
-            super::terminals::attribute(*parent, "Resume", Some(id));
-        }
-        Ok(())
+    ) -> Result<Act, String> {
+        let lineage = match &self.origin {
+            Origin::Child { parent } if !self.may_resume_as_its_own(agent) => {
+                Self::of(host, authority, self.origin.clone()).admit(id, agent)?;
+                Some(*parent)
+            }
+            _ => None,
+        };
+        Ok(Act::by(lineage, "resume_session", id.to_string()))
     }
 }
 

@@ -100,6 +100,8 @@ const BUNDLED: &[&str] = &[
     "ceeba458c8a05c6cd4a1aa7413d3143dc6fa41f57423c08f47cc30e1eb492ddd",
     // The session that started an agent heads what it sends it as a task.
     "d387bad01665f66b1f184be1818c4371ab6085d7e1ee086c1cd9b42d51c20f7b",
+    // Agents with full approvals resume any chat and type to other agents.
+    "b13a1195c46b3f0a8e3a9c3b7456a00c03c6a1ac48d04b801f1b815f86213082",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its

@@ -929,12 +929,27 @@ fn beyond_lineage(
         Reach::Full => {}
     }
     if matches!(access, Access::Input(_)) {
-        elsewhere(host, terminal)?
+        // Whoever types logs it, once the terminal has it: see
+        // [`typing_elsewhere`].
+        return elsewhere(host, terminal)?
             .admits_typing()
-            .map_err(|why| denied(format!("Terminal {terminal} {why}")))?;
+            .map_err(|why| denied(format!("Terminal {terminal} {why}")));
     }
     attribute(lineage, request(), Some(terminal));
     Ok(())
+}
+
+/// The act of typing into `terminal`, when `client_id` acts for an agent that
+/// doesn't control it.
+pub(in crate::host) fn typing_elsewhere(
+    host: &SharedHost,
+    client_id: ClientId,
+    terminal: TerminalId,
+) -> Option<Act> {
+    let lineage = acting_for(host, client_id)?;
+    // One that can't be read is logged rather than left out.
+    (!matches!(controls(host, lineage, terminal), Ok(Some(_))))
+        .then(|| Act::by(Some(lineage), "type_in_terminal", terminal.to_string()))
 }
 
 /// What a terminal of another session is to an agent that would type there.
@@ -973,25 +988,14 @@ impl Elsewhere {
 /// Which [`Elsewhere`] `terminal` is. One that is no agent's for certain is
 /// the person's.
 fn elsewhere(host: &SharedHost, terminal: TerminalId) -> Result<Elsewhere, ProtocolError> {
-    let (launch, chat_view) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let launch = state
-            .terminals
-            .get(&terminal)
-            .map(|record| record.execution_launch().clone());
-        let chat_view = state.chats.values().any(|record| {
-            record
-                .session()
-                .terminal
-                .as_ref()
-                .is_some_and(|view| view.id == terminal)
-        });
-        (launch, chat_view)
-    };
-    let console = host.presentation().is_console(terminal)
-        || launch
-            .as_ref()
-            .is_some_and(|launch| crate::agent_execution::console_agent(launch).is_some());
+    let launch = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .terminals
+        .get(&terminal)
+        .map(|record| record.execution_launch().clone());
+    let console = is_console(host, terminal, launch.as_ref());
+    let chat_view = !console && shows_a_chat(host, terminal);
     let registry = registry(host).map_err(internal)?;
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     if console
@@ -1018,6 +1022,34 @@ fn elsewhere(host: &SharedHost, terminal: TerminalId) -> Result<Elsewhere, Proto
     } else {
         Elsewhere::Persons
     })
+}
+
+fn is_console(
+    host: &SharedHost,
+    terminal: TerminalId,
+    launch: Option<&crate::model::LaunchRecipe>,
+) -> bool {
+    host.presentation().is_console(terminal)
+        || launch.is_some_and(|launch| crate::agent_execution::console_agent(launch).is_some())
+}
+
+/// Whether `terminal` is hosted and is the CLI view, or the console, of a
+/// conversation that runs as a chat. While that opens, only the ID the two
+/// share says so.
+fn shows_a_chat(host: &SharedHost, terminal: TerminalId) -> bool {
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    state.terminals.contains_key(&terminal)
+        && (state
+            .chats
+            .get(&terminal)
+            .is_some_and(|record| record.provider_running())
+            || state.chats.values().any(|record| {
+                record
+                    .session()
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|view| view.id == terminal)
+            }))
 }
 
 /// Records, in the daemon's log, that `lineage` acted beyond its own
@@ -1576,10 +1608,20 @@ fn typing_into(
         .terminals
         .get(&terminal)
         .map(|record| record.execution_launch().clone());
-    if launch.is_some_and(|launch| super::presenter::opened_by_person(host, terminal, &launch)) {
+    if launch
+        .as_ref()
+        .is_some_and(|launch| super::presenter::opened_by_person(host, terminal, launch))
+    {
         return Err(denied(format!(
             "Terminal {terminal} is the person's own shell, where what is typed acts as the person. Only they type there."
         )));
+    }
+    // Its own conversation, or a delegated agent's, may show as a chat too.
+    if !is_console(host, terminal, launch.as_ref()) && shows_a_chat(host, terminal) {
+        return Elsewhere::ChatView
+            .admits_typing()
+            .map(|()| AdmissionOutcome::Admitted)
+            .map_err(|why| denied(format!("Terminal {terminal} {why}")));
     }
     let target = || {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());

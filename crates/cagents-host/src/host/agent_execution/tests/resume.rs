@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     agent_execution::directory::Scope as Sessions,
     agent_execution::resume::{Resumed, Scope, StoppedSessions},
-    host::agent_execution::resume::{AfterBoot, Pass},
+    host::agent_execution::resume::{AfterBoot, Asker, Pass},
     model::{BootId, CardKind},
 };
 
@@ -390,23 +390,74 @@ fn a_full_agent_resumes_another_owners_agent_and_leaves_it_theirs() {
     assert!(!host.lock().unwrap().chats.contains_key(&before.id));
 
     assert!(lists(&full));
+    // What counts is what its approvals are as the provider starts.
+    let asker = Asker::of(&host, &full, super::super::origin(&host, &full).unwrap());
+    let full_session = super::super::caller(&host, &full).unwrap().1.unwrap();
+    let handle = host.chat_presentation().handle(full_session).unwrap();
+    let choose = |mode: &str, full: bool| {
+        handle
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        eventually(
+            || (handle.permission_mode().as_deref() == Some("bypassPermissions")) == full,
+            "the session's mode never changed",
+        );
+    };
+    choose("manual", false);
+    let agent = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(accepted.agent.id)
+        .unwrap();
+    assert!(asker.may_resume(Some(&agent)), "it was read before");
+    let error = asker
+        .begin(&host, &full, before.id, Some(&agent))
+        .err()
+        .expect("lowered approvals resume nothing");
+    assert!(error.contains("not yours to resume"), "{error}");
+    let error = resume_as(&full).unwrap_err();
+    assert!(error.contains("not yours to resume"), "{error}");
+    choose("bypassPermissions", true);
+
+    // The daemon's log names the agent and what came of it, once each.
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
-    let log = root.join("resume.log");
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(Arc::new(std::fs::File::create(&log).unwrap()))
-        .finish();
-    let reply = tracing::subscriber::with_default(subscriber, || resume_as(&full).unwrap());
-    let Reply::Resumed(resumed) = reply else {
+    let logged = |outcome: &str| {
+        let log = root.join(format!("resume-{outcome}.log"));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Arc::new(std::fs::File::create(&log).unwrap()))
+            .finish();
+        let reply = tracing::subscriber::with_default(subscriber, || resume_as(&full));
+        let log = std::fs::read_to_string(log).unwrap();
+        let acts = log
+            .lines()
+            .filter(|line| line.contains("request=\"resume_session\""))
+            .collect::<Vec<_>>();
+        if outcome == "none" {
+            assert!(acts.is_empty(), "{log}");
+        } else {
+            let [act] = acts[..] else {
+                panic!("one act: {log}");
+            };
+            assert!(act.contains("agent_lineage="), "{act}");
+            assert!(act.contains(&before.id.to_string()), "{act}");
+            assert!(act.contains(&format!("outcome=\"{outcome}\"")), "{act}");
+        }
+        reply
+    };
+    let (project, away) = (root.join("project"), root.join("project-away"));
+    std::fs::rename(&project, &away).unwrap();
+    let failed = logged("refused");
+    std::fs::rename(&away, &project).unwrap();
+    failed.unwrap_err();
+    let Reply::Resumed(resumed) = logged("done").unwrap() else {
         panic!("resume reply");
     };
-    // The daemon's log names the agent that did it.
-    let log = std::fs::read_to_string(log).unwrap();
-    assert!(
-        log.lines()
-            .any(|line| line.contains("agent_lineage=") && line.contains("request=\"Resume\"")),
-        "{log}"
-    );
+    let Reply::Resumed(again) = logged("none").unwrap() else {
+        panic!("resume reply");
+    };
+    assert!(again.already_running);
     assert_eq!(resumed.session, before.id, "it reopens in place");
     assert!(!resumed.already_running);
     assert_eq!(resumed.agent, Some(accepted.agent.id));

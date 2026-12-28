@@ -536,6 +536,24 @@ fn a_full_agent_types_into_agents_terminals_but_never_as_someone_else() {
     );
     // A conversation shown both as a chat and in its CLI.
     let view = spawn(claude(), &[]);
+    // The same while its CLI is still opening: only their shared ID says so.
+    let opening = spawn(claude(), &[]);
+    let bound = spawn(claude(), &[]);
+    let ended = spawn(claude(), &[]);
+    {
+        let store = registry(&host).unwrap();
+        let mut store = store.lock().unwrap();
+        let mut request = request.clone();
+        request.idempotency_key = "bound".into();
+        let accepted = store.submit_agent(&Origin::User, &request, now()).unwrap();
+        store
+            .bind_agent(
+                accepted.agent.id,
+                None,
+                HostedSession::Terminal(bound.clone()),
+            )
+            .unwrap();
+    }
     let mut shown = chat::fresh_session(
         Provider::Claude,
         TerminalId::new(),
@@ -543,24 +561,43 @@ fn a_full_agent_types_into_agents_terminals_but_never_as_someone_else() {
         &Account::system(Provider::Claude),
     )
     .unwrap();
+    let host_chat = |session: &chat::Session| {
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            chat::runtime::Handle::fixture_waiting_remote(),
+            uuid::Uuid::new_v4(),
+            session,
+            Default::default(),
+            Default::default(),
+        );
+        host.lock().unwrap().chats.insert(
+            session.id,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: true,
+                stream,
+            },
+        );
+    };
+    let mut half_open = shown.clone();
+    half_open.id = opening.id;
+    host_chat(&half_open);
     shown.terminal = Some(Box::new(view.clone()));
-    let stream = crate::host::chat::presentation::ChatStream::shared(
-        chat::runtime::Handle::fixture_waiting_remote(),
-        uuid::Uuid::new_v4(),
-        &shown,
-        Default::default(),
-        Default::default(),
-    );
-    host.lock().unwrap().chats.insert(
-        shown.id,
-        crate::host::chat::Record {
-            console_recipe: None,
-            paired_terminal: None,
-            source_process: None,
-            completion_observed: true,
-            stream,
-        },
-    );
+    host_chat(&shown);
+    // One the lead started itself is no exception.
+    let own_view = spawn(claude(), &[]);
+    let lineage = session_id(&host, lead);
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .own_terminal(Lineage(own_view.id), Lineage(lineage))
+        .unwrap();
+    let mut own_shown = shown.clone();
+    own_shown.id = TerminalId::new();
+    own_shown.terminal = Some(Box::new(own_view.clone()));
+    host_chat(&own_shown);
 
     let typing = |terminal: &TerminalSession| {
         [
@@ -587,32 +624,100 @@ fn a_full_agent_types_into_agents_terminals_but_never_as_someone_else() {
         .with_ansi(false)
         .with_writer(std::sync::Arc::new(std::fs::File::create(&log).unwrap()))
         .finish();
-    let lineage = session_id(&host, lead);
+    for (client, terminal) in [
+        (FULL, &worker),
+        (FULL, &started),
+        (FULL, &ended),
+        (USER, &worker),
+    ] {
+        request_as(
+            client,
+            ClientRequest::Attach {
+                terminal_id: terminal.id,
+                after_generation: 0,
+                after_event_sequence: 0,
+            },
+        )
+        .unwrap();
+    }
+    request_as(
+        USER,
+        ClientRequest::ShutdownTerminal {
+            terminal_id: ended.id,
+        },
+    )
+    .unwrap();
+    eventually(
+        || {
+            let [input, _] = typing(&ended);
+            request_as(FULL, input).is_err()
+        },
+        "the ended terminal still takes input",
+    );
     tracing::subscriber::with_default(subscriber, || {
-        for terminal in [&worker, &started] {
-            types(FULL, terminal).unwrap();
-            types(USER, terminal).unwrap();
+        for (client, terminal) in [(FULL, &worker), (FULL, &started), (USER, &worker)] {
+            for request in typing(terminal) {
+                request_as(client, request).unwrap();
+            }
+        }
+        let [input, _] = typing(&ended);
+        request_as(FULL, input).unwrap_err();
+        // A retry of what the terminal has already is no second act.
+        let writer = uuid::Uuid::new_v4();
+        let handle = host.presentation().surface_handle(FULL, worker.id).unwrap();
+        let execution = handle.begin_typing(writer, 1).unwrap().execution;
+        for _ in 0..2 {
+            let (_, taken) = crate::host::client::type_in(
+                &host,
+                FULL,
+                worker.id,
+                crate::terminal::typing::TypedInput::Bytes(b"y\n".to_vec()),
+                Some(crate::terminal::InputNumber {
+                    execution: Some(execution),
+                    writer,
+                    number: 1,
+                    after: 0,
+                    first: 1,
+                }),
+            )
+            .unwrap();
+            assert!(taken);
         }
         for (terminal, instead) in [
             (&shell, "`cagents terminal spawn`"),
             (&program, "`cagents terminal spawn`"),
             (&console, "`cagents agent answer`"),
+            (&bound, "`cagents agent answer`"),
             (&view, "`cagents send`"),
+            (&opening, "`cagents send`"),
+            (&own_view, "`cagents send`"),
         ] {
             let message = refusal(types(FULL, terminal));
             assert!(message.contains(instead), "{message}");
         }
     });
-    // The log says which agent typed and where, and never what.
+    // The log says which agent typed and where, and never what. Admitting it
+    // logs nothing, and neither does what the terminal didn't get.
     let log = std::fs::read_to_string(log).unwrap();
     let lines = log.lines().collect::<Vec<_>>();
-    assert_eq!(lines.len(), 4, "{log}");
-    for (line, terminal) in lines.iter().zip([&worker, &worker, &started, &started]) {
+    let done = lines
+        .iter()
+        .filter(|line| line.contains("outcome=\"done\""))
+        .collect::<Vec<_>>();
+    assert_eq!(done.len(), 5, "{log}");
+    assert!(
+        !done.iter().any(|line| line.contains(&ended.id.to_string())),
+        "{log}"
+    );
+    for (line, terminal) in done
+        .iter()
+        .zip([&worker, &worker, &started, &started, &worker])
+    {
         assert!(line.contains(&format!("agent_lineage={lineage}")), "{line}");
         assert!(line.contains(&terminal.id.to_string()), "{line}");
     }
 
-    for terminal in [&worker, &started, &shell, &program, &console, &view] {
+    for terminal in [&worker, &started, &shell, &program, &console, &bound, &view] {
         let message = refusal(types(LIMITED, terminal));
         assert!(message.contains("approvals are limited"), "{message}");
         let message = refusal(types(LINKED, terminal));

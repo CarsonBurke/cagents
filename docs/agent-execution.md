@@ -259,7 +259,7 @@ conversation, the one a listing offers. `cagents resume --channel`, `--project` 
 `--all` resume every stopped session in that scope. A session on this computer
 with Full permission may resume any of them, as it was: each keeps its owner,
 agent, account and settings, and the daemon's log names the session that resumed
-it. Any other session may resume only the agents it started. With `--json` it
+it and whether that worked. Any other session may resume only the agents it started. With `--json` it
 returns `data.sessions`, a row per session with its `session`, the `running` session that now carries the
 conversation, `provider`, `title`, `agent`, `state` (`resumed`, `starting`,
 `already_running` or `failed`, whose row has only `session`, `state` and
