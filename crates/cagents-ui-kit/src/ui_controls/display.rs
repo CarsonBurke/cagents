@@ -153,7 +153,7 @@ pub fn count_badge<'a, Message: 'a>(
         count,
         CountShape {
             height: COUNT_BADGE_HEIGHT,
-            text_size: design::TEXT_CAPTION - 0.5,
+            text_size: design::text_caption() - 0.5,
             font: cosmic::font::semibold(),
             inset: COUNT_BADGE_PADDING,
             ring: None,
@@ -179,7 +179,7 @@ pub fn filter_count_badge<'a, Message: 'a>(
         count,
         CountShape {
             height: 18.0,
-            text_size: design::TEXT_CAPTION,
+            text_size: design::text_caption(),
             font: cosmic::font::semibold(),
             inset: 5.5,
             ring: None,

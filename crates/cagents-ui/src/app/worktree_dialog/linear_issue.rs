@@ -289,7 +289,7 @@ impl WorktreeDialog {
         let named = self.named_issue()?;
         let caption = |text: String| {
             widget::text::caption(text)
-                .size(design::TEXT_CAPTION)
+                .size(design::text_caption())
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                 .class(cosmic::theme::Text::Custom(design::muted_text))
                 .width(Length::Fill)

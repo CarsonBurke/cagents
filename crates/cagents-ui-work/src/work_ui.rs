@@ -1726,7 +1726,7 @@ impl State {
                 widget::row::with_children(top)
                     .spacing(space::XS)
                     .align_y(Alignment::Start),
-                design::LINE_BODY,
+                design::line_body(),
             )
             .into(),
         ];

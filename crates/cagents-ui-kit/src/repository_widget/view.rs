@@ -3288,7 +3288,7 @@ pub(super) fn editable_document_view<'a>(
         {
             let settings = crate::design::markdown_settings(
                 &cosmic::theme::active(),
-                crate::design::TEXT_BODY,
+                crate::design::text_body(),
             );
             let copy: Option<Element<'_, RepositoryAction>> = runtime
                 .language
@@ -3689,7 +3689,7 @@ fn diff_scope(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, Reposito
         crate::ui_controls::select::select(names, selected, move |index| actions[index].clone())
             .name("Compare")
             .placeholder("Compare")
-            .text_size(crate::design::TEXT_CAPTION)
+            .text_size(crate::design::text_caption())
             .quiet(),
         "What the file is compared against",
     )
@@ -5046,7 +5046,7 @@ pub(super) fn diff_fold_row<'a>(
     let typography = runtime.diff_typography();
     let line = |text: String| {
         widget::text::body(text)
-            .size(crate::design::TEXT_DESCRIPTION)
+            .size(crate::design::text_description())
             .line_height(typography.line_box())
             .wrapping(iced::widget::text::Wrapping::None)
     };

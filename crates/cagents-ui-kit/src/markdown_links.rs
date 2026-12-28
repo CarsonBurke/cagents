@@ -11,7 +11,8 @@ pub fn heading_index(items: &[markdown::Item], fragment: &str) -> Option<usize> 
     // preceding duplicate when a generated document repeats a heading.
     let mut suffixes = std::collections::HashMap::<String, usize>::new();
     let style =
-        crate::design::markdown_settings(&cosmic::theme::active(), crate::design::TEXT_BODY).style;
+        crate::design::markdown_settings(&cosmic::theme::active(), crate::design::text_body())
+            .style;
     for (index, item) in items.iter().enumerate() {
         if let markdown::Item::Heading(_, text) = item {
             let text: String = text

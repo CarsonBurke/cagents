@@ -82,16 +82,29 @@ struct UsageChart {
     height: f32,
 }
 
-const LABEL_SIZE: f32 = crate::design::TEXT_CAPTION;
+/// The size of the chart's labels: the captions' around it.
+fn label_size() -> f32 {
+    crate::design::text_caption()
+}
 /// The height of a label's line box.
-const LABEL_LINE: f32 = LABEL_SIZE * 1.3;
+fn label_line() -> f32 {
+    label_size() * 1.3
+}
 /// Between a label and the line it names.
 const LABEL_GAP: f32 = 4.0;
 /// Room for the percentage labels to the left, the day names below, the
 /// names of now and the reset above, and the end of the lines to the right.
-const AXIS_LEFT: f32 = 36.0;
-const AXIS_BOTTOM: f32 = LABEL_GAP + LABEL_LINE + 2.0;
-const TOP: f32 = LABEL_GAP + LABEL_LINE + 2.0;
+fn axis_left() -> f32 {
+    (label_width("100%") + PERCENT_GAP).max(36.0)
+}
+fn axis_bottom() -> f32 {
+    LABEL_GAP + label_line() + 2.0
+}
+fn axis_top() -> f32 {
+    LABEL_GAP + label_line() + 2.0
+}
+/// Between a percentage and the plot.
+const PERCENT_GAP: f32 = 6.0;
 const RIGHT: f32 = 12.0;
 const LINE_WIDTH: f32 = 2.0;
 const DASH: [f32; 2] = [5.0, 4.0];
@@ -124,6 +137,7 @@ impl State {
             Arc::ptr_eq(&drawn.data, &key.data)
                 && drawn.size == key.size
                 && drawn.palette == key.palette
+                && drawn.typography == key.typography
         });
         if same {
             return false;
@@ -160,6 +174,8 @@ struct Key {
     data: Arc<UsageChartData>,
     size: Size,
     palette: Palette,
+    /// [`crate::design::typography_epoch`] when it was drawn.
+    typography: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -217,10 +233,10 @@ impl Plot {
     fn new(size: Size, data: &UsageChartData) -> Self {
         Self {
             area: Rectangle {
-                x: AXIS_LEFT,
-                y: TOP,
-                width: (size.width - AXIS_LEFT - RIGHT).max(1.0),
-                height: (size.height - TOP - AXIS_BOTTOM).max(1.0),
+                x: axis_left(),
+                y: axis_top(),
+                width: (size.width - axis_left() - RIGHT).max(1.0),
+                height: (size.height - axis_top() - axis_bottom()).max(1.0),
             },
             start: data.start,
             span: (data.end.saturating_sub(data.start)).max(1) as f32,
@@ -251,7 +267,8 @@ fn label(content: impl Into<String>, position: Point, color: Color) -> canvas::T
         content: content.into(),
         position,
         color,
-        size: LABEL_SIZE.into(),
+        size: label_size().into(),
+        font: crate::design::interface_font(),
         ..canvas::Text::default()
     }
 }
@@ -260,7 +277,7 @@ fn label(content: impl Into<String>, position: Point, color: Color) -> canvas::T
 /// an average advance of a caption's glyphs is close enough for the room
 /// around them to absorb.
 fn label_width(text: &str) -> f32 {
-    text.chars().count() as f32 * LABEL_SIZE * 0.56
+    text.chars().count() as f32 * label_size() * 0.56
 }
 
 /// Where each of `labels`, each at a time, is centred along a row as wide
@@ -285,7 +302,7 @@ fn place_labels<'a>(
         let least = plot.area.x - LABEL_GAP + half;
         let centre = x.clamp(least, (size.width - half).max(least));
         let clear = placed.iter().all(|&(other, other_half, _)| {
-            (centre - other).abs() >= half + other_half + LABEL_SIZE * 0.5
+            (centre - other).abs() >= half + other_half + label_size() * 0.5
         });
         if clear {
             placed.push((centre, half, text));
@@ -371,7 +388,11 @@ fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette
         frame.fill_text(canvas::Text {
             align_x: Alignment::Right,
             align_y: Vertical::Center,
-            ..label(text, Point::new(plot.area.x - 6.0, y), palette.label)
+            ..label(
+                text,
+                Point::new(plot.area.x - PERCENT_GAP, y),
+                palette.label,
+            )
         });
     }
     let baseline = plot.y(0.0);
@@ -604,7 +625,7 @@ fn run_out_label(
     };
     let right = marker + GAP;
     let left = marker - GAP - width;
-    let ceiling = plot.area.y + LABEL_SIZE;
+    let ceiling = plot.area.y + label_size();
     [right, left]
         .into_iter()
         .filter(|x| clear(*x))
@@ -613,12 +634,14 @@ fn run_out_label(
 }
 
 /// The line box of a readout's lines.
-const READOUT_LINE: f32 = LABEL_SIZE + 4.0;
+fn readout_line() -> f32 {
+    label_size() + 4.0
+}
 
 /// How many lines fit inside a readout chip kept within the plot area,
 /// above the horizontal axis labels.
 fn readout_room(plot: Plot) -> usize {
-    (((plot.area.height - 8.0) / READOUT_LINE).floor() as usize).max(1)
+    (((plot.area.height - 8.0) / readout_line()).floor() as usize).max(1)
 }
 
 /// `text`'s lines in a chip beside the crosshair at `x`: the first, the
@@ -648,8 +671,8 @@ fn draw_readout(
         .map(|line| line.chars().count())
         .max()
         .unwrap_or(0);
-    let width = longest as f32 * LABEL_SIZE * 0.56 + 14.0;
-    let height = lines.len() as f32 * READOUT_LINE + 8.0;
+    let width = longest as f32 * label_size() * 0.56 + 14.0;
+    let height = lines.len() as f32 * readout_line() + 8.0;
     let right = x > plot.area.x + plot.area.width * 0.6;
     let left = if right { x - 8.0 - width } else { x + 8.0 };
     let chip = Rectangle {
@@ -683,7 +706,7 @@ fn draw_readout(
                 line,
                 Point::new(
                     chip.x + 7.0,
-                    chip.y + 4.0 + READOUT_LINE * (index as f32 + 0.5),
+                    chip.y + 4.0 + readout_line() * (index as f32 + 0.5),
                 ),
                 color,
             )
@@ -794,7 +817,7 @@ impl<Message> Widget<Message, Theme, Renderer> for UsageChart {
         use cosmic::iced::advanced::graphics::geometry::Renderer as _;
 
         let bounds = layout.bounds();
-        if bounds.width <= AXIS_LEFT || !bounds.intersects(viewport) {
+        if bounds.width <= axis_left() || !bounds.intersects(viewport) {
             return;
         }
         let state = tree.state.downcast_ref::<State>();
@@ -802,6 +825,7 @@ impl<Message> Widget<Message, Theme, Renderer> for UsageChart {
             data: self.data.clone(),
             size: bounds.size(),
             palette: Palette::of(theme),
+            typography: crate::design::typography_epoch(),
         };
         state.sync_chart(&key);
         let palette = key.palette;
@@ -950,6 +974,7 @@ mod tests {
             data: chart_data.clone(),
             size,
             palette: dark,
+            typography: 0,
         };
         assert!(state.sync_chart(&key), "first draw builds chart geometry");
         assert!(
@@ -989,10 +1014,18 @@ mod tests {
         assert!(state.sync_chart(&rethemed));
         assert!(state.sync_hover(column));
 
+        // Another font or text size invalidates both caches.
+        let resized_text = Key {
+            typography: 1,
+            ..rethemed
+        };
+        assert!(state.sync_chart(&resized_text));
+        assert!(state.sync_hover(column));
+
         // Replacing the data Arc invalidates both caches.
         let replaced = Key {
             data: Arc::new((*chart_data).clone()),
-            ..rethemed
+            ..resized_text
         };
         assert!(state.sync_chart(&replaced));
         assert!(state.sync_hover(column));
@@ -1042,17 +1075,18 @@ mod tests {
         let plot = Plot::new(size, &data);
         // The top percentage and the names over the plot, each a line box
         // high, fit above it; the day names fit below.
-        assert!(plot.area.y - LABEL_LINE / 2.0 >= 0.0);
-        assert!(plot.area.y - LABEL_GAP - LABEL_LINE >= 0.0);
-        assert!(plot.y(0.0) + LABEL_GAP + LABEL_LINE <= size.height);
-        assert!(label_width("100%") + 6.0 <= AXIS_LEFT);
+        assert!(plot.area.y - label_line() / 2.0 >= 0.0);
+        assert!(plot.area.y - LABEL_GAP - label_line() >= 0.0);
+        assert!(plot.y(0.0) + LABEL_GAP + label_line() <= size.height);
+        assert!(label_width("100%") + PERCENT_GAP <= axis_left());
         // The plot leaves room at the right for the end of its lines.
         assert!(plot.area.x + plot.area.width <= size.width - RIGHT);
 
         let within = |placed: &[(f32, &str)]| {
             placed.iter().all(|&(centre, text)| {
                 let half = label_width(text) / 2.0;
-                centre - half >= AXIS_LEFT - LABEL_GAP - 0.01 && centre + half <= size.width + 0.01
+                centre - half >= axis_left() - LABEL_GAP - 0.01
+                    && centre + half <= size.width + 0.01
             })
         };
         let ticks = place_labels(
@@ -1149,7 +1183,7 @@ mod tests {
         let size = Size::new(1_200.0, 168.0);
         let plot = Plot::new(size, &chart_data);
         let room = readout_room(plot);
-        let chip_height = room as f32 * READOUT_LINE + 8.0;
+        let chip_height = room as f32 * readout_line() + 8.0;
         assert!(
             plot.area.y + chip_height <= plot.area.y + plot.area.height,
             "chip bottom {} must stay above baseline {}",

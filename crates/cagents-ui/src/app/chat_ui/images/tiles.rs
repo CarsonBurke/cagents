@@ -15,7 +15,9 @@ pub(in crate::app::chat_ui) const TILE_HEIGHT: f32 = 168.0;
 const TILE_GAP: f32 = step::GAP_S;
 /// The line under a tile that names its file: its caption's line box, so
 /// the name is neither clipped nor pushed off its line.
-const CAPTION_HEIGHT: f32 = design::LINE_CAPTION;
+fn caption_height() -> f32 {
+    design::line_caption()
+}
 /// The ring a picture's hover and focus highlight draws around it.
 pub(in crate::app::chat_ui) const INSET: u16 = 2;
 
@@ -146,7 +148,7 @@ pub(in crate::app::chat_ui) fn height(pictures: &[&chat::Item], width: f32) -> f
         .max(1.0) as usize;
     let rows = count.div_ceil(columns.min(count).max(1)) as f32;
     let caption = if captioned(pictures) {
-        step::GAP_XS + CAPTION_HEIGHT
+        step::GAP_XS + caption_height()
     } else {
         0.0
     };
@@ -197,7 +199,7 @@ impl Runtime {
                     tile,
                     widget::container(caption(name))
                         .padding([0, INSET])
-                        .height(CAPTION_HEIGHT)
+                        .height(caption_height())
                         .into(),
                 ])
                 .spacing(step::GAP_XS)

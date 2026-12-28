@@ -304,7 +304,7 @@ impl Runtime {
                 widget::text(format!(
                     "Press {again} again to stop the turn and its {at_stake} background {subagents}"
                 ))
-                .size(design::TEXT_CAPTION)
+                .size(design::text_caption())
                 .live(Live::Polite)
                 .class(cosmic::theme::Text::Custom(design::destructive_text)),
             )
@@ -497,7 +497,7 @@ impl Runtime {
         } else {
             0.0
         };
-        (height - BOX_CONTROLS - pictures).max(COMPOSER_LINE_HEIGHT + 2.0 * COMPOSER_INSET_Y)
+        (height - BOX_CONTROLS - pictures).max(composer_line_height() + 2.0 * composer_inset_y())
     }
 
     fn shows_pictures(&self) -> bool {

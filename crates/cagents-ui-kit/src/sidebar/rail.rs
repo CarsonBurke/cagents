@@ -332,7 +332,7 @@ pub(super) fn project_chip<'a, Message: 'a>(
             .into(),
         None => widget::container(
             widget::text(initials)
-                .size(design::TEXT_CAPTION)
+                .size(design::text_caption())
                 .font(design::heading_font())
                 .wrapping(cosmic::iced::widget::text::Wrapping::None),
         )

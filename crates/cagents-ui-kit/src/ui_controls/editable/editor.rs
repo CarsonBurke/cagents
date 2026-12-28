@@ -79,7 +79,9 @@ impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
         Self {
             // Chips are set with the editor that shows them, so the boxes
             // of chips no longer given go with them.
-            inner: cosmic::iced::widget::text_editor(content).inline_boxes(Arc::from([])),
+            inner: cosmic::iced::widget::text_editor(content)
+                .font(crate::design::interface_font())
+                .inline_boxes(Arc::from([])),
             content,
             name: name.into(),
             id: None,

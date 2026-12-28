@@ -47,11 +47,21 @@ use crate::{
 const FILTER_MIN_WIDTH: f32 = 176.0;
 const MENU_WIDTH: f32 = 280.0;
 
-/// How tall a row is: what the work does, over a line about it.
-const ROW_HEIGHT: f32 = 48.0;
+/// The least a row is tall, which holds its lines at the default text size.
+const ROW_MIN_HEIGHT: f32 = 48.0;
 const ROW_TOP: f32 = 5.0;
+const ROW_BOTTOM: f32 = 6.0;
+
+/// How tall a row is: what the work does, over a line about it.
+fn row_height(typography: design::TypographyConfig) -> f32 {
+    let lines = typography.line_body() + space::XXS + typography.line_caption();
+    (ROW_TOP + lines + ROW_BOTTOM).max(ROW_MIN_HEIGHT)
+}
+
 /// From a row's top to the middle of its title, where its mark is.
-const TITLE_CENTER: f32 = ROW_TOP + design::LINE_BODY / 2.0;
+fn title_center() -> f32 {
+    ROW_TOP + design::line_body() / 2.0
+}
 /// The line that names a project over its rows.
 const HEADING_HEIGHT: f32 = 32.0;
 /// A line that folds rows away.
@@ -68,15 +78,18 @@ const LEAST_HALT_WIDTH: f32 = 48.0;
 /// Room for the agent on a row's work, whether or not there is one.
 const AGENT_WIDTH: f32 = 22.0;
 /// The most a figure or a sign takes at the caption size.
-const FIGURE_WIDTH: f32 = 7.0;
+fn figure_width() -> f32 {
+    7.0 * design::text_caption() / design::TEXT_CAPTION
+}
 
 /// How much room `lines` take, one after another.
 pub(super) fn height_of(lines: &[Line]) -> f32 {
+    let row = row_height(design::typography());
     let tall: f32 = lines
         .iter()
         .map(|line| match line {
             Line::Project(_) => HEADING_HEIGHT,
-            Line::Row(_) => ROW_HEIGHT,
+            Line::Row(_) => row,
             Line::Fold(_) => FOLD_HEIGHT,
         })
         .sum();
@@ -451,7 +464,7 @@ impl<'a> View<'a> {
                 }
             })
             .spacing(LINE_GAP)
-            .estimate(ROW_HEIGHT)
+            .estimate(row_height(design::typography()))
             .keep_built(stop.map(|line| state.keys[line])),
             option_id(LIST_ID),
             "Candidates",
@@ -766,7 +779,7 @@ impl<'a> View<'a> {
         let button = widget::button::custom(widget::row::with_children(vec![
             row_mark(entry.glyph(), selected, format!("Select {}", row.title))
                 .region(&hover)
-                .line_center(TITLE_CENTER)
+                .line_center(title_center())
                 .width(MARK_WIDTH)
                 .on_press_maybe(self.gated(Action::Check(row.card.clone())))
                 .sweep(sweep, Action::CheckTo(row.card.clone()))
@@ -775,12 +788,12 @@ impl<'a> View<'a> {
                 widget::row::with_children(title)
                     .spacing(space::M)
                     .align_y(Alignment::Center)
-                    .height(design::LINE_BODY)
+                    .height(design::line_body())
                     .into(),
                 widget::row::with_children(about)
                     .spacing(space::S)
                     .align_y(Alignment::Center)
-                    .height(design::LINE_CAPTION)
+                    .height(design::line_caption())
                     .into(),
             ])
             .spacing(space::XXS)
@@ -800,7 +813,7 @@ impl<'a> View<'a> {
         .class(row_style(current, selected))
         .padding(Padding::ZERO.right(space::S))
         .width(Length::Fill)
-        .height(ROW_HEIGHT)
+        .height(row_height(design::typography()))
         .on_press_maybe(self.gated(Action::Click(row.card.clone())));
         let mut button = owned(row.card.clone(), hover_reveal::region(button, &hover));
         let queue = steward.filter(|_| !row.is_finished());
@@ -1027,7 +1040,7 @@ impl<'a> View<'a> {
                     .class(cosmic::theme::Text::Custom(class))
                     .wrapping(iced::widget::text::Wrapping::None),
                 )
-                .width((f32::from(figures) + 1.0) * FIGURE_WIDTH)
+                .width((f32::from(figures) + 1.0) * figure_width())
                 .align_x(iced::alignment::Horizontal::Right)
                 .into()
             })
@@ -1054,7 +1067,7 @@ impl<'a> View<'a> {
                 .width(
                     f32::from(design::COMPACT_ICON_SIZE)
                         + space::XS
-                        + f32::from(figures.files) * FIGURE_WIDTH,
+                        + f32::from(figures.files) * figure_width(),
                 )
                 .into()
         });
@@ -1661,8 +1674,8 @@ impl<'a> Words<'a> {
     /// clear stays in view beside an agent that stopped.
     fn line(self) -> Element<'a, Action> {
         let sized = |line: FadeText<'a>| {
-            line.size(design::TEXT_DESCRIPTION).line_height(
-                iced::widget::text::LineHeight::Absolute(design::LINE_CAPTION.into()),
+            line.size(design::text_description()).line_height(
+                iced::widget::text::LineHeight::Absolute(design::line_caption().into()),
             )
         };
         let class = cosmic::theme::Text::Custom(self.class);
@@ -1771,6 +1784,22 @@ fn row_style(current: bool, selected: bool) -> cosmic::theme::Button {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every line of the list holds its text at the largest interface size,
+    /// and a row is as tall as it was at the default.
+    #[test]
+    fn the_largest_interface_size_fits_the_lists_lines() {
+        let default = design::TypographyConfig::DEFAULT;
+        assert_eq!(row_height(default), 48.0);
+        let largest = design::TypographyConfig {
+            interface_size: *crate::settings::INTERFACE_FONT_SIZE_RANGE.end(),
+            ..default
+        };
+        let lines = largest.line_body() + space::XXS + largest.line_caption();
+        assert!(ROW_TOP + lines < row_height(largest));
+        assert!(largest.line_body() <= FOLD_HEIGHT);
+        assert!(largest.line_body() <= HEADING_HEIGHT);
+    }
 
     /// What blocks the work is whole where the stop beside it is cut.
     #[test]

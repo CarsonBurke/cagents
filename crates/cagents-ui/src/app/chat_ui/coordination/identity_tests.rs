@@ -2279,7 +2279,7 @@ fn only_a_launch_that_went_through_shows_what_came_back() {
         }
         // Its card is as tall as the line that shows takes, before layout.
         assert_eq!(
-            runtime.card_estimate(&item, Some(&coordinated)) - view::TIMELINE_ROW,
+            runtime.card_estimate(&item, Some(&coordinated)) - view::timeline_row(),
             if reply.is_some() {
                 design::LINE_CAPTION
             } else {

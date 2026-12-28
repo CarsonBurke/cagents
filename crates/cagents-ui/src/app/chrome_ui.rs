@@ -65,8 +65,8 @@ pub(super) fn measure_tab_title(title: &str) -> f32 {
     let paragraph = <cosmic::Renderer as text::Renderer>::Paragraph::with_text(text::Text {
         content: title,
         bounds: Size::new(f32::INFINITY, f32::INFINITY),
-        size: Pixels(design::TEXT_BODY),
-        line_height: text::LineHeight::Absolute(Pixels(design::LINE_BODY)),
+        size: Pixels(design::text_body()),
+        line_height: text::LineHeight::Absolute(Pixels(design::line_body())),
         font: cosmic::font::default(),
         align_x: text::Alignment::Left,
         align_y: iced::alignment::Vertical::Top,

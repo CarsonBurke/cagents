@@ -2011,7 +2011,7 @@ pub mod markdown_blocks {
         settings: markdown::Settings,
         done: bool,
     ) -> Element<'a, Message> {
-        let scale = settings.text_size.0 / crate::design::TEXT_PROSE;
+        let scale = settings.text_size.0 / crate::design::text_transcript();
         crate::ui_controls::field::checkbox(done)
             .read_only()
             .name("Task")

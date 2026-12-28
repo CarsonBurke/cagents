@@ -2018,7 +2018,7 @@ fn name_label(
     search_text(
         name,
         query,
-        design::TEXT_HEADING,
+        design::text_heading(),
         theme::Text::default(),
         TitleWeight::Heading,
     )
@@ -2599,7 +2599,7 @@ fn reason_block(
         column = column.push(disclosure).push(slot(detail.open.then(|| {
             widget::container(
                 widget::selectable_text(detail.text.to_owned())
-                    .size(design::TEXT_CAPTION)
+                    .size(design::text_caption())
                     .font(cosmic::iced::Font::MONOSPACE)
                     .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
                     .width(Length::Fill),
@@ -4449,7 +4449,7 @@ pub(super) fn channel_view(
         let title = search_text(
             &channel.title,
             query,
-            CHILD_ROW_TEXT_SIZE,
+            child_row_text_size(),
             ink.text_class(),
             TitleWeight::Row,
         );
@@ -4577,14 +4577,27 @@ pub(super) fn titled_label(
     weight: TitleWeight,
 ) -> Element<'static, SidebarAction> {
     let Some(place) = place else {
-        return search_label(title, query, CHILD_ROW_TEXT_SIZE, ink.text_class(), weight);
+        return search_label(
+            title,
+            query,
+            child_row_text_size(),
+            ink.text_class(),
+            weight,
+        );
     };
     // The title shrinks to its text and is laid out before the filling
     // place, so it fades only if the row cannot hold even that.
     widget::row::with_children(vec![
-        search_text(title, query, CHILD_ROW_TEXT_SIZE, ink.text_class(), weight).into(),
+        search_text(
+            title,
+            query,
+            child_row_text_size(),
+            ink.text_class(),
+            weight,
+        )
+        .into(),
         crate::ui_controls::fade_text(format!(" · {place}"))
-            .size(CHILD_ROW_TEXT_SIZE)
+            .size(child_row_text_size())
             .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
                 ROW_TEXT_LINE.into(),
             ))
@@ -5600,7 +5613,7 @@ pub(super) fn worktree_view(
         let label = search_label(
             &chrome.label,
             query,
-            CHILD_ROW_TEXT_SIZE,
+            child_row_text_size(),
             deletion_ink(ink, deletion).text_class(),
             TitleWeight::Row,
         );

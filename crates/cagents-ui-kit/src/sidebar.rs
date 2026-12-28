@@ -182,7 +182,9 @@ const ROW_ICON_WIDTH: f32 = 20.0;
 // size rather than the panel rows' while retaining the shared row grid.
 const ROW_ICON_SIZE: u16 = design::LEADING_ICON_SIZE;
 const CHILD_ROW_ICON_SIZE: u16 = ROW_ICON_SIZE;
-const CHILD_ROW_TEXT_SIZE: f32 = design::TEXT_BODY;
+fn child_row_text_size() -> f32 {
+    design::text_body()
+}
 /// The line box a navigation row's label is centred in: libcosmic's body
 /// preset's, which the rows' heights were chosen around, so a label lands on
 /// whole pixels whether or not a search highlights it.

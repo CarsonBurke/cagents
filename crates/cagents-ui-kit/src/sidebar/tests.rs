@@ -1446,7 +1446,7 @@ fn highlighted_labels_fade_within_their_slot_and_read_whole() {
             search_text(
                 label,
                 query,
-                CHILD_ROW_TEXT_SIZE,
+                child_row_text_size(),
                 theme::Text::Default,
                 TitleWeight::Row,
             )
@@ -1464,7 +1464,7 @@ fn highlighted_labels_fade_within_their_slot_and_read_whole() {
             search_label(
                 label,
                 "feat",
-                CHILD_ROW_TEXT_SIZE,
+                child_row_text_size(),
                 theme::Text::Default,
                 TitleWeight::Row,
             ),
@@ -14231,7 +14231,7 @@ fn a_highlighted_title_keeps_its_width_and_its_place_gives_way() {
         search_text(
             title,
             "review",
-            CHILD_ROW_TEXT_SIZE,
+            child_row_text_size(),
             theme::Text::Default,
             TitleWeight::Row,
         )

@@ -352,7 +352,7 @@ impl ToolText {
         let body = widget::container(prose::code_text(
             self.text.clone(),
             highlight,
-            design::TEXT_BODY.into(),
+            design::text_body().into(),
             iced::Font::MONOSPACE,
             target,
             find,

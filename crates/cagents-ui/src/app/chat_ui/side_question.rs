@@ -626,7 +626,8 @@ impl Runtime {
             crate::interaction::RichTip::new("Dismiss").shortcut("Escape"),
             Action::DismissSideQuestion(target),
         ));
-        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let settings =
+            design::markdown_settings(&cosmic::theme::active(), design::text_transcript());
         let body: Element<'_, Message> = match &thread.current.state {
             State::Asking { started } => widget::row::with_children(vec![
                 crate::ui_controls::activity_spinner(

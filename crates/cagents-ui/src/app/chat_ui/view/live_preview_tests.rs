@@ -107,7 +107,7 @@ fn the_live_group_shows_its_newest_rows_beneath_its_line() {
     // Its line, the line counting what it leaves out, and its newest rows.
     assert_eq!(
         runtime.steps_row_estimate(turn),
-        TIMELINE_ROW + (LIVE_PREVIEW_ROWS + 1) as f32 * (TIMELINE_ROW + step::GAP_XS)
+        timeline_row() + (LIVE_PREVIEW_ROWS + 1) as f32 * (timeline_row() + step::GAP_XS)
     );
     // Selecting across the transcript takes the rows it draws, and only them.
     let selected: Vec<usize> = runtime

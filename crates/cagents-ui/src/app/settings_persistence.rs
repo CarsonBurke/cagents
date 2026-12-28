@@ -1241,6 +1241,16 @@ impl Cagents {
             self.sync_pane_inspectors();
             tasks.push(self.rebind_source_control());
         }
+        if previous.interface_font_family != self.settings.interface_font_family
+            || previous.interface_font_size != self.settings.interface_font_size
+            || previous.chat_font_family != self.settings.chat_font_family
+            || previous.chat_font_size != self.settings.chat_font_size
+        {
+            design::set_typography(design::TypographyConfig::from_settings(&self.settings));
+            // Each tab's title was measured in the font before.
+            self.card_chrome.clear();
+            self.measure_update_chips_again();
+        }
         if previous.editor_font_family() != self.settings.editor_font_family()
             || previous.editor_font_size() != self.settings.editor_font_size()
         {
@@ -1614,6 +1624,29 @@ pub(super) fn terminal_theme_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The typography is the whole process's, and other tests measure text in
+    /// it, so this comes back to the default from another size.
+    #[test]
+    fn a_font_change_measures_the_tabs_titles_again() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        drop(app.sync_chrome());
+        let card = app.workspace.focused().unwrap();
+        let measured = app.card_chrome[&card].title_width;
+        assert!(measured > 0.0);
+
+        app.card_chrome.get_mut(&card).unwrap().title_width = 1.0;
+        drop(app.sync_chrome());
+        assert_eq!(app.card_chrome[&card].title_width, 1.0);
+
+        let previous = AppSettings {
+            interface_font_size: *settings::INTERFACE_FONT_SIZE_RANGE.end(),
+            ..app.settings.clone()
+        };
+        drop(app.synchronize_settings(&previous));
+        drop(app.sync_chrome());
+        assert_eq!(app.card_chrome[&card].title_width, measured);
+    }
 
     /// A theme that didn't reach a terminal names it when it is one, keeps
     /// the client's error beneath, and is filed under that pane.

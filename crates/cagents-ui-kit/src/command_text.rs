@@ -59,7 +59,7 @@ pub fn command_row<'a, M: Clone + 'static>(
             widget::scrollable(
                 widget::selectable_text(command)
                     .font(iced::Font::MONOSPACE)
-                    .size(design::TEXT_CAPTION)
+                    .size(design::text_caption())
                     .wrapping(cosmic::iced::widget::text::Wrapping::None),
             )
             .width(Length::Fill)

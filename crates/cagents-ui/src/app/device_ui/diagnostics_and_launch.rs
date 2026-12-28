@@ -205,7 +205,7 @@ impl State {
             }
         }
         self.file_list.focused.set(focused);
-        let max_offset = FILE_ROWS.content(entries.len()) - self.file_list.viewport();
+        let max_offset = file_rows().content(entries.len()) - self.file_list.viewport();
         let offset = self.file_list.scroll.current().min(max_offset.max(0.0));
         self.file_list.scroll.scroll_to(offset);
         self.directory = path;

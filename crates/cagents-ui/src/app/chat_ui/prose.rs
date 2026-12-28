@@ -46,6 +46,18 @@ pub(super) fn inks(style: &markdown::Style) -> impl std::hash::Hash + use<> {
     )
 }
 
+/// Everything about `settings` that changes how kept rows are painted or
+/// wrapped: the theme's inks, and the fonts and sizes.
+pub(super) fn appearance(settings: &markdown::Settings) -> impl std::hash::Hash + use<> {
+    (
+        inks(&settings.style),
+        settings.text_size.0.to_bits(),
+        settings.code_size.0.to_bits(),
+        settings.style.font,
+        design::typography_epoch(),
+    )
+}
+
 /// An item's parsed Markdown as an element that owns what it draws.
 pub(super) fn view(
     cached: &CachedItem,
@@ -170,7 +182,7 @@ pub(super) fn items_for_test(
 ) -> Element<'static, Message> {
     renderer_for_test(cached, items, target).items(
         items.iter(),
-        design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT),
+        design::markdown_settings(&cosmic::Theme::dark(), design::text_transcript()),
     )
 }
 
@@ -615,9 +627,9 @@ impl Renderer {
             Some(caption) => text(
                 caption,
                 markdown::Settings {
-                    text_size: design::TEXT_CAPTION.into(),
+                    text_size: design::text_caption().into(),
                     style: markdown::Style {
-                        font: iced::Font::default(),
+                        font: design::chat_font(),
                         ..settings.style
                     },
                     ..settings

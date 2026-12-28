@@ -1124,6 +1124,7 @@ fn open(
         ))
     })();
     let (hold, activation_rx, mut restored, termination, opening) = startup?;
+    cagents_ui_kit::design::set_typography(restored.typography());
     // Outlives the application, which writes to the window's stores as it ends.
     let hold = std::sync::Arc::new(hold);
     let host = words.as_ref().map(|words| words.speaker.clone());
@@ -1161,8 +1162,8 @@ fn open(
     };
     let settings = iced::Settings {
         id: Some(app_id.to_owned()),
-        default_font: cosmic::font::default(),
-        default_text_size: iced::Pixels(14.0),
+        default_font: cagents_ui_kit::design::interface_font(),
+        default_text_size: iced::Pixels(cagents_ui_kit::design::text_body() + 1.0),
         antialiasing: true,
         is_daemon: false,
         request_resize_events: false,

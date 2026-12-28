@@ -5441,3 +5441,168 @@ fn modifier_names_write_chords_that_parse_back_on_either_platform() {
         parse_shortcut("Super+Alt+Comma").unwrap()
     );
 }
+
+#[test]
+fn interface_and_chat_font_settings_inherit_validate_and_round_trip() {
+    let defaults = AppSettings::default();
+    assert_eq!(defaults.interface_font_family(), "");
+    assert_eq!(defaults.interface_font_size, DEFAULT_INTERFACE_FONT_SIZE);
+    assert_eq!(defaults.chat_font_family(), "");
+    assert_eq!(defaults.chat_font_size(), DEFAULT_CHAT_FONT_SIZE);
+
+    // Chat font family and size inherit from interface when unset.
+    let mut inherited = AppSettings {
+        interface_font_family: "Inter".into(),
+        interface_font_size: 16.0,
+        ..AppSettings::default()
+    };
+    inherited = inherited.validate().expect("valid interface font settings");
+    assert_eq!(inherited.chat_font_family(), "Inter");
+    assert_eq!(inherited.chat_font_size(), 17.0);
+
+    // Explicit chat overrides win and round-trip through TOML.
+    let custom = AppSettings {
+        interface_font_family: "Inter".into(),
+        interface_font_size: 15.0,
+        chat_font_family: Some("Source Serif 4".into()),
+        chat_font_size: Some(18.0),
+        ..AppSettings::default()
+    }
+    .validate()
+    .expect("valid custom chat font settings");
+    assert_eq!(custom.chat_font_family(), "Source Serif 4");
+    assert_eq!(custom.chat_font_size(), 18.0);
+    let encoded = toml::to_string(&custom).unwrap();
+    let decoded = toml::from_str::<AppSettings>(&encoded)
+        .unwrap()
+        .validate()
+        .unwrap();
+    assert_eq!(decoded.interface_font_family, "Inter");
+    assert_eq!(decoded.interface_font_size, 15.0);
+    assert_eq!(decoded.chat_font_family.as_deref(), Some("Source Serif 4"));
+    assert_eq!(decoded.chat_font_size, Some(18.0));
+
+    // Bounds and family validation reject invalid values.
+    for bad in [
+        AppSettings {
+            interface_font_size: 9.0,
+            ..AppSettings::default()
+        },
+        AppSettings {
+            interface_font_size: 17.0,
+            ..AppSettings::default()
+        },
+        AppSettings {
+            interface_font_size: f32::NAN,
+            ..AppSettings::default()
+        },
+        AppSettings {
+            chat_font_size: Some(7.0),
+            ..AppSettings::default()
+        },
+        AppSettings {
+            chat_font_size: Some(41.0),
+            ..AppSettings::default()
+        },
+        AppSettings {
+            chat_font_size: Some(f32::NAN),
+            ..AppSettings::default()
+        },
+        AppSettings {
+            interface_font_family: "   ".into(),
+            ..AppSettings::default()
+        },
+        AppSettings {
+            interface_font_family: "x".repeat(MAX_FONT_FAMILY_BYTES + 1),
+            ..AppSettings::default()
+        },
+        AppSettings {
+            chat_font_family: Some("   ".into()),
+            ..AppSettings::default()
+        },
+        AppSettings {
+            chat_font_family: Some("x".repeat(MAX_FONT_FAMILY_BYTES + 1)),
+            ..AppSettings::default()
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+}
+
+#[test]
+fn an_empty_chat_font_family_in_the_file_follows_the_interface() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    save(&path, &AppSettings::default()).unwrap();
+    let written = fs::read_to_string(&path).unwrap();
+    assert!(!written.contains("chat_font"), "{written}");
+    // Before the file's first table, so they are keys of its own.
+    fs::write(
+        &path,
+        format!("chat_font_family = \"\"\nchat_font_size = 14.0\n{written}"),
+    )
+    .unwrap();
+
+    let mut loaded = load(&path).unwrap();
+    assert_eq!(loaded.chat_font_family(), "");
+    assert_eq!(loaded.chat_font_size(), 14.0);
+    loaded.interface_font_family = "Inter".into();
+    assert_eq!(loaded.validate().unwrap().chat_font_family(), "Inter");
+}
+
+/// Settings the defaults leave out fall back alone too, each to being unset,
+/// and the file keeps what it said until the setting is changed here.
+#[test]
+fn a_refused_font_setting_costs_only_itself() {
+    let too_long = format!("editor_font_family = \"{}\"", "x".repeat(129));
+    for (key, line) in [
+        ("editor_font_family", too_long.as_str()),
+        ("editor_font_size", "editor_font_size = 50"),
+        ("chat_font_family", "chat_font_family = \"  \""),
+        ("chat_font_size", "chat_font_size = 50"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let others = AppSettings {
+            ui_scale: 1.25,
+            ..AppSettings::default()
+        };
+        save(&path, &others).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        // Before the file's first table, so it is a key of its own.
+        fs::write(&path, format!("{line}\n{written}")).unwrap();
+
+        let loaded = load_detailed(&path).unwrap();
+        assert_eq!(loaded.settings, others, "{line}");
+        let notes = unusable_notes(&loaded);
+        assert_eq!(notes.len(), 1, "{line}: {notes:?}");
+        assert_eq!(notes[0].0, key);
+        assert!(notes[0].1.contains(key), "{notes:?}");
+
+        // Another setting still saves.
+        let desired = AppSettings {
+            ui_scale: 1.5,
+            ..others.clone()
+        };
+        save_merged(&path, &others, &desired).unwrap();
+        assert_eq!(load(&path).unwrap(), desired, "{line}");
+        assert!(saved(&path).contains_key(key), "{line}");
+    }
+}
+
+/// Both of two refused settings the defaults leave out are found.
+#[test]
+fn several_refused_font_settings_each_fall_back() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    save(&path, &AppSettings::default()).unwrap();
+    let written = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        format!("editor_font_size = 50\nchat_font_family = \"  \"\nchat_font_size = 50\n{written}"),
+    )
+    .unwrap();
+    let loaded = load_detailed(&path).unwrap();
+    assert_eq!(loaded.settings, AppSettings::default());
+    assert_eq!(unusable_notes(&loaded).len(), 3);
+}

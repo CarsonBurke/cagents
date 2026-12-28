@@ -996,7 +996,7 @@ impl Dialog {
             field::editor("Commit description", &self.body)
                 .id(body_focus_id())
                 .placeholder("Description (optional)")
-                .size(design::TEXT_BODY)
+                .size(design::text_body())
                 .height(Length::Shrink)
                 .max_height(200.0)
                 .on_action(|action| Message::MergePullRequest(Action::Body(action)))

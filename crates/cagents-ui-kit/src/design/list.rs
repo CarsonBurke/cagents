@@ -38,11 +38,15 @@ pub const GAP: f32 = space::S;
 pub const TEXT_INDENT: f32 = ICON + GAP;
 
 /// The line box of a two-line row's second line, in the caption role.
-pub const CAPTION_LINE: f32 = 14.0;
+pub fn caption_line() -> f32 {
+    (super::text_caption() * 1.27).round()
+}
 /// A row with a caption under its label: both line boxes with 6px above and
 /// below the pair, one less than a one-line row leaves around its label, so
-/// the row stays on the 4px grid at 44px.
-pub const TWO_LINE_HEIGHT: f32 = super::LINE_BODY + CAPTION_LINE + 2.0 * (space::XS + space::XXS);
+/// the row stays on the 4px grid, at 44px in the default size.
+pub fn two_line_height() -> f32 {
+    super::line_body() + caption_line() + 2.0 * (space::XS + space::XXS)
+}
 
 /// Where the icon column starts, from the pane edge.
 pub const fn icon_x() -> f32 {

@@ -90,7 +90,7 @@ where
         on_select: Box::new(on_select),
         placeholder: None,
         width: Length::Shrink,
-        text_size: design::TEXT_BODY,
+        text_size: design::text_body(),
         quiet: false,
     }
 }
@@ -158,6 +158,8 @@ pub(crate) struct State {
     placeholder_width: f32,
     max_option_width: f32,
     text_size: f32,
+    /// The typography the widths were measured in.
+    typography: u64,
     /// Where the open menu was last laid out, in the window.
     menu: Rectangle,
     /// What the runtime last moved this control's overlay by: minus every
@@ -170,6 +172,7 @@ pub(crate) struct State {
 impl State {
     /// Measures each of the options, `source`, set at `text_size`.
     fn measure(&mut self, text_size: f32) {
+        let typography = design::typography_epoch();
         let measure = |bold| {
             self.source
                 .iter()
@@ -180,6 +183,13 @@ impl State {
         self.regular_widths = measure(false);
         self.max_option_width = self.measured_widths.iter().copied().fold(0.0, f32::max);
         self.text_size = text_size;
+        self.typography = typography;
+    }
+
+    /// Whether the widths were measured for options now set at `text_size`.
+    fn measured_at(&self, text_size: f32) -> bool {
+        (self.text_size - text_size).abs() <= f32::EPSILON
+            && self.typography == design::typography_epoch()
     }
 }
 
@@ -200,6 +210,7 @@ impl Default for State {
             placeholder_width: 0.0,
             max_option_width: 0.0,
             text_size: 0.0,
+            typography: design::typography_epoch(),
             menu: Rectangle::default(),
             translation: Vector::ZERO,
             list_id: Id::unique(),
@@ -287,7 +298,7 @@ fn measure_label(label: &str, text_size: f32, bold: bool) -> f32 {
         content: label.to_owned(),
         bounds: Size::new(f32::MAX, f32::MAX),
         size: Pixels(text_size),
-        line_height: text::LineHeight::Absolute(Pixels(design::LINE_BODY)),
+        line_height: text::LineHeight::Absolute(Pixels(design::line_body())),
         font,
         align_x: text::Alignment::Left,
         align_y: alignment::Vertical::Top,
@@ -324,7 +335,7 @@ where
             .iter()
             .map(String::as_str)
             .ne(self.options.iter().map(AsRef::as_ref));
-        let metrics_changed = (state.text_size - self.text_size).abs() > f32::EPSILON;
+        let metrics_changed = !state.measured_at(self.text_size);
         if options_changed || state.selected != self.selected || metrics_changed {
             // An option whose words changed is still the one at its place, as
             // when a figure in it moves, so an open menu stays open.
@@ -358,9 +369,7 @@ where
         limits: &layout::Limits,
     ) -> layout::Node {
         let state = tree.state.downcast_mut::<State>();
-        if state.measured_widths.len() != self.options.len()
-            || (state.text_size - self.text_size).abs() > f32::EPSILON
-        {
+        if state.measured_widths.len() != self.options.len() || !state.measured_at(self.text_size) {
             state.source = self
                 .options
                 .iter()
@@ -654,9 +663,9 @@ where
                     renderer,
                     Text {
                         content: content.to_owned(),
-                        bounds: Size::new(f32::INFINITY, design::LINE_BODY),
+                        bounds: Size::new(f32::INFINITY, design::line_body()),
                         size: Pixels(self.text_size),
-                        line_height: text::LineHeight::Absolute(Pixels(design::LINE_BODY)),
+                        line_height: text::LineHeight::Absolute(Pixels(design::line_body())),
                         font: cosmic::font::default(),
                         align_x: text::Alignment::Left,
                         align_y: alignment::Vertical::Center,
@@ -1195,9 +1204,9 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                     renderer,
                     Text {
                         content: option.as_ref().to_owned(),
-                        bounds: Size::new(f32::INFINITY, design::LINE_BODY),
+                        bounds: Size::new(f32::INFINITY, design::line_body()),
                         size: Pixels(self.text_size),
-                        line_height: text::LineHeight::Absolute(Pixels(design::LINE_BODY)),
+                        line_height: text::LineHeight::Absolute(Pixels(design::line_body())),
                         font: if is_selected {
                             design::heading_font()
                         } else {

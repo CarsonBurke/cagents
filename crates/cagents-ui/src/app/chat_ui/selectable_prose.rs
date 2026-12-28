@@ -2665,7 +2665,7 @@ pub(super) fn inline_code_answer_spans(
     let markdown::Item::Paragraph(text) = &content.items()[0] else {
         panic!("the answer is one paragraph");
     };
-    text.spans(design::markdown_settings(theme, design::TEXT_TRANSCRIPT).style)
+    text.spans(design::markdown_settings(theme, design::text_transcript()).style)
 }
 
 #[cfg(test)]
