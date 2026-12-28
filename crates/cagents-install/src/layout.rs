@@ -767,6 +767,8 @@ pub(crate) mod tests {
         let (fixture, _) = Fixture::new(&["0.2.20"]);
         let held = fixture.lock();
         assert!(matches!(fixture.install.lock(), Err(Error::Busy)));
+        // As a program has it that is being started meanwhile.
+        let _inherited = held.file.try_clone().unwrap();
         drop(held);
         let (other, _) = Fixture::new(&["0.2.20"]);
         let foreign = other.lock();

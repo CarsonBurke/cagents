@@ -15,7 +15,11 @@ use std::{
     fs,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
+    time::Duration,
 };
+
+/// How long a process that can't be looked at may take to end.
+const ENDING: Duration = Duration::from_secs(1);
 
 /// Finds which folders in the given ones are in use.
 type InUse<'a> = &'a dyn Fn(&[&Path]) -> io::Result<BTreeSet<PathBuf>>;
@@ -158,12 +162,8 @@ fn in_use(parents: &[&Path]) -> io::Result<BTreeSet<PathBuf>> {
         let program = process
             .executable()
             .map(|path| named |= named_in(path.as_os_str().as_encoded_bytes(), parents, &mut used));
-        let error = match command.and(program) {
-            Ok(()) => continue,
-            // A process that ends lets go of its program before it is gone,
-            // milliseconds before if it had much memory.
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => error,
+        let Err(error) = command.and(program) else {
+            continue;
         };
         let ours = || {
             process.command_name().map_or(true, |name| {
@@ -172,7 +172,9 @@ fn in_use(parents: &[&Path]) -> io::Result<BTreeSet<PathBuf>> {
                     .any(|it| name.starts_with(it))
             })
         };
-        if !named && ours() && !process.exited().unwrap_or(false) {
+        // One that is ending can't be looked at for some milliseconds before
+        // it is gone.
+        if !named && ours() && !process.wait_for_exit(ENDING).unwrap_or(false) {
             return Err(error);
         }
     }
@@ -334,8 +336,9 @@ mod tests {
 
     /// Starts a process named like one of ours whose first thread has ended,
     /// so it has no program and has not exited, as one that is just ending.
+    /// It ends once `held` is closed.
     #[cfg(target_os = "linux")]
-    fn ending(input: &std::io::PipeReader) -> libc::pid_t {
+    fn ending(input: &std::io::PipeReader, held: &std::io::PipeWriter) -> libc::pid_t {
         use std::os::fd::AsRawFd;
 
         extern "C" fn wait(input: *mut libc::c_void) -> *mut libc::c_void {
@@ -345,12 +348,13 @@ mod tests {
             // SAFETY: ends the process without running what its parent registered.
             unsafe { libc::_exit(0) }
         }
-        let input = input.as_raw_fd();
-        // SAFETY: the child only names itself, starts a thread that reads and
-        // exits, and ends its own first thread.
+        let (input, held) = (input.as_raw_fd(), held.as_raw_fd());
+        // SAFETY: the child only names itself, closes its copy of a descriptor,
+        // starts a thread that reads and exits, and ends its own first thread.
         match unsafe { libc::fork() } {
             0 => unsafe {
                 libc::prctl(libc::PR_SET_NAME, c"cagents".as_ptr());
+                libc::close(held);
                 let mut thread = std::mem::zeroed();
                 let input = input as *mut libc::c_void;
                 libc::pthread_create(&raw mut thread, std::ptr::null(), wait, input);
@@ -363,22 +367,24 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_process_that_is_ending_hinders_nobody() {
+    fn a_process_that_is_ending_is_waited_for() {
         let (fixture, _) = Fixture::new(&["31"]);
-        let (input, _held) = std::io::pipe().unwrap();
-        let child = ending(&input);
+        let (input, held) = std::io::pipe().unwrap();
+        let child = ending(&input, &held);
         assert!(child > 0);
         let program = format!("/proc/{child}/exe");
         while fs::read_link(&program).is_ok() {
             std::thread::yield_now();
         }
+        // Well within `ENDING`, as other tests look at this process too.
+        let end = std::thread::spawn(move || {
+            std::thread::sleep(ENDING / 5);
+            drop(held);
+        });
         let used = in_use(&[&fixture.install.prefix().join(VERSIONS)]);
-        // The child has the other end open too, so it is ended, not let go.
+        end.join().unwrap();
         // SAFETY: the child is this process's and has not been waited for.
-        unsafe {
-            libc::kill(child, libc::SIGKILL);
-            libc::waitpid(child, std::ptr::null_mut(), 0);
-        }
+        unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
         used.unwrap();
     }
 
