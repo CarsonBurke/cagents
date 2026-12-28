@@ -574,6 +574,53 @@ fn restart_with_initializing_named_successor_settles_on_confirmation_or_exit() {
     }
 }
 
+/// A successor can be closed, or its start can fail, which closes it too.
+#[test]
+fn a_successor_whose_close_is_finishing_leaves_the_pane_to_the_person() {
+    for failed_start in [false, true] {
+        let fixture = RecoveryFixture::new();
+        let (host, proof) = fixture.restart("closing-successor");
+        let (successor, handle) =
+            fixture.install_recovered(&host, &proof, vec!["-c".into(), "exec cat".into()], None);
+        let closing = {
+            let mut state = host.lock().unwrap();
+            if failed_start {
+                let context = chat::protocol::ExecutionContext::capture(
+                    &successor.launch.recipe.working_directory,
+                )
+                .unwrap();
+                let failed_close = CloseTarget::from_record(&state.chats[&successor.id]);
+                state.native_actor_startups.insert(
+                    successor.id,
+                    retained_actor::Startup {
+                        source: successor.clone(),
+                        requested: successor.clone(),
+                        context: Arc::new(context),
+                        local: false,
+                        owned_codex: None,
+                        failed_close: Some(failed_close),
+                    },
+                );
+                capacity::Reservation::closing(&host, &mut state, &successor)
+            } else {
+                capacity::Reservation::removing(&host, &mut state, &successor, successor.clone())
+            }
+            .unwrap()
+        };
+
+        // Its close can still fail, and it would go on in this pane.
+        let remove = || crate::host::workspace::edit(&host, 1, fixture.remove_edit(&host));
+        assert!(remove().is_err());
+
+        handle.close_for_resume().unwrap();
+        let record = remove_closed_chat(&mut host.lock().unwrap(), successor.id);
+        drop(record);
+        assert!(closing.holds(&host.lock().unwrap(), successor.id));
+        remove().unwrap();
+        assert!(fixture.model(&host).views[0].panes.is_empty());
+    }
+}
+
 #[test]
 fn restart_leaves_managed_agent_pane_to_follow_restart() {
     use crate::agent_execution::{
