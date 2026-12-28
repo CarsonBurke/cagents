@@ -485,7 +485,7 @@ contract remain Linux-specific until a qualified target has its own contract.
 
 ## Publishing
 
-A release promotes something main has already made:
+One command takes a commit of main to a nightly:
 
 ```bash
 mise run release -- ship
@@ -494,15 +494,18 @@ mise run release -- ship
 It takes the newest commit of main whose tests passed and whose files for Linux,
 Apple Silicon and updates GitHub Actions has built and checked. It says how many
 commits that is behind main and which it leaves out, shows what people will
-read, and asks for the version once. Then it tags the commit, waits while the
+read, and asks for the version once. If no commit is that far, it takes the one
+likely ready first and [waits for it](#waiting-for-a-commit). Then it tags the
+commit, waits while the
 [Release workflow](#signing-in-github-actions) signs those files and leaves a
 draft, and publishes the draft as a [nightly](#nightlies). The [canaries](#canaries), a fresh Linux and a fresh Mac machine, start
 with the tag: they set the release before to work meanwhile, and update to this
 one from GitHub once it is published. When both did, it offers the nightly to
 those who get nightlies and starts the next version on main. Each step says how long it took.
 
-- `--dry-run` shows what it would release and changes nothing. `--commit SHA`
-  names the commit, and `--yes` asks nothing.
+- `--dry-run` shows what it would release, and what that still needs, and changes
+  nothing. `--commit SHA` names the commit, which may have only just landed, and
+  `--yes` asks nothing.
 - Interrupted or refused, run the same command again: it reads on GitHub where
   the release stands and goes on from there, on any computer. A failed run of
   the workflow is started again once by itself.
@@ -512,6 +515,24 @@ those who get nightlies and starts the next version on main. Each step says how 
   more by itself, and again each time you run it.
 - From a checkout whose release tooling isn't main's, it goes on in a worktree of
   main that it keeps in `.worktrees/ship`.
+
+### Waiting for a commit
+
+A release needs a commit that passed its tests and that GitHub built for every
+platform. `ship` asks for the version first, then waits for what is missing. It
+looks about once a minute and says so when what it waits for changes.
+
+- Files that nothing is building, it has GitHub build, in a run that waits for no
+  other. If that run got no Mac, it starts another, up to three in all.
+- Tests that failed, or a build that did, end it with a link to the run. Nothing
+  is tagged then.
+- GitHub tests a waiting commit only if no newer one lands before its turn. If
+  one did, `ship` says so: release a newer commit, which has the change too.
+- Once `scripts/release-rehearsal` is on main, it has the update to those files
+  [rehearsed](#rehearsing) and tags only a commit that passed.
+
+Without `--commit`, it prefers a commit that is being built, then one whose tests
+have passed. That may not be the newest, so read what it leaves out.
 
 Main never waits for a release: a commit is named by its SHA, and landing goes
 on. The rehearsal of the draft (`rehearse --from-draft`) is no part of it, since

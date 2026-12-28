@@ -196,12 +196,17 @@ case "$1 $2" in
                 "$FIXTURE/canary-runs" > "$FIXTURE/canary-runs.next" && mv "$FIXTURE/canary-runs.next" "$FIXTURE/canary-runs"
         fi ;;
     "workflow run")
+        [[ " $* " != *" release.yml "* ]] || exit 0
         # Starts the next run of the canaries, whose result is canaries-ID.json.
         id=$(($(jq '.[0].databaseId' "$FIXTURE/canary-runs" 2>/dev/null || echo 500) + 1))
         input=${@: -1}
         jq -n --argjson id "$id" --arg title "Canary ${input#version=}" '[{databaseId: $id, attempt: 1, status: "in_progress",
             displayTitle: $title, url: "https://github.com/CarsonBurke/cagents/actions/runs/\($id)"}]' > "$FIXTURE/canary-runs" ;;
     "run download")
+        if [[ " $* " == *" qualified-release-metadata-1 "* ]]; then
+            mkdir -p "${@: -1}" && cp "$FIXTURE/complete-metadata.json" "${@: -1}/release-metadata.json"
+            exit
+        fi
         if [[ " $* " == *" -p canary-part-* "* ]]; then
             src=$FIXTURE/canary-parts-$3
             if [[ -e $FIXTURE/canary-part-shortfall-$3 ]]; then
@@ -300,6 +305,8 @@ PATCH
                 else
                     printf '{"workflow_runs":[]}\n'
                 fi ;;
+            repos/*/actions/workflows/rust-compile.yml/runs)
+                cat "$FIXTURE/compile-runs" 2>/dev/null || printf '{"workflow_runs":[]}\n' ;;
             repos/*/actions/runs/*/artifacts)
                 run=${4%/artifacts}
                 run=${run##*/}
@@ -3218,17 +3225,19 @@ exec /usr/bin/git "$@"
         self.assertIn("has no summary of v0.2.4 at that commit", result.stdout)
         # One that lacks its Mac bundle or its tests is no candidate, by name either.
         self.qualified({self.fix: True}, platforms=("linux",))
-        refused = self.release("ship", "--dry-run", "--commit", self.fix)
-        self.assertIn("its qualification run made no Apple Silicon bundle", refused.stdout)
-        self.assertIn(f"{self.fix} cannot be released yet", refused.stderr)
-        self.assertIn("GitHub has built no bundles of", self.release("ship", "--commit", self.feature).stderr)
+        lacking = self.release("ship", "--dry-run", "--commit", self.fix)
+        self.assertEqual(lacking.returncode, 0, lacking.stderr)
+        self.assertIn("its qualification run made no Apple Silicon bundle", lacking.stdout)
+        self.assertIn("It still needs:\n  its files, which GitHub is not building yet\n\n", lacking.stdout)
+        lacking = self.release("ship", "--dry-run", "--commit", self.feature)
+        self.assertIn("  its tests, which GitHub has not started\n  its files, which GitHub is not building yet\n", lacking.stdout)
         self.qualified({self.feature: None})
-        shutil.rmtree(self.host / ".local/state/cagents-main-sentinel")
-        (self.root / "runs").write_text(json.dumps([{"status": "in_progress", "displayTitle": f"Qualify {self.fix}", "url": "its page"}]))
+        self.building(self.fix)
         refused = self.release("ship", "--dry-run")
         self.assertIn("its tests have not finished", refused.stdout)
         self.assertRegex(refused.stdout, r"Being built: \w+ fix\(terminal\): something that broke \(its page\)")
-        self.assertIn("no commit of main can be released yet", refused.stderr)
+        self.assertIn("no commit of main can be released yet, and none is being tested", refused.stderr)
+        self.assertFalse(any(line.startswith("workflow run") for line in self.log("gh.log")))
         self.assertEqual(self.git("tag", "--list", "v0.2.4"), "")
         self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
 
@@ -3264,6 +3273,196 @@ exec /usr/bin/git "$@"
         self.assertFalse((self.root / "rehearse.log").exists())
         self.assertNotIn("rehearse", result.stdout)
         self.assertEqual(self.log("ssh.log"), [])
+
+    def building(self, *commits, status="in_progress"):
+        """GitHub lists runs that build `commits`."""
+        (self.root / "runs").write_text(json.dumps([
+            {"status": status, "displayTitle": f"Qualify {sha}", "url": "its page"} for sha in commits]))
+
+    def build(self, run_id, sha, status, conclusion=None, platforms=()):
+        """GitHub's run `run_id` builds `sha`, and has kept the files for `platforms`."""
+        path = self.root / "qualified-runs"
+        runs = [run for run in json.loads(path.read_text())["workflow_runs"] if run["id"] != run_id] if path.exists() else []
+        path.write_text(json.dumps({"workflow_runs": runs + [
+            self.qualification(run_id, sha, platforms) | {"status": status, "conclusion": conclusion, "display_title": f"Qualify {sha}"}]}))
+
+    def rust_tests(self, sha, status, conclusion=None):
+        (self.root / "rust-runs").unlink(missing_ok=True)
+        self.github_rust_run(sha, status=status, conclusion=conclusion or "")
+
+    def timeline(self, *changes):
+        """GitHub shows what the first of `changes` makes of it, and that of the next each time ship has waited."""
+        files = ("qualified-*", "run-jobs-*", "rust-runs", "compile-runs")
+        shutil.rmtree(self.root / "moments", ignore_errors=True)
+        for idx, change in enumerate(changes):
+            for made in [change] if callable(change) else change:
+                made()
+            moment = self.root / "moments" / f"{idx:02}"
+            moment.mkdir(parents=True)
+            for path in (path for pattern in files for path in self.root.glob(pattern)):
+                shutil.copy2(path, moment)
+        self.tool(self.bin / "sleep", """#!/bin/bash
+next=$(ls -d "$FIXTURE"/moments/* 2>/dev/null | head -n1)
+[[ -n $next ]] || { echo "nothing more happens" >> "$FIXTURE/stuck"; (($(wc -l < "$FIXTURE/stuck") < 60)) || kill $PPID; exit 0; }
+rm -f "$FIXTURE"/qualified-* "$FIXTURE"/run-jobs-* "$FIXTURE/rust-runs" "$FIXTURE/compile-runs"
+mv "$next"/* "$FIXTURE" && rmdir "$next"
+""")
+        subprocess.run([self.bin / "sleep"], check=True, env=self.env)
+
+    def dispatched(self):
+        return [line for line in self.log("gh.log") if line.startswith("workflow run release.yml")]
+
+    def test_ship_waits_for_the_tests_and_has_github_build_what_nothing_builds(self):
+        sha, digest = self.shippable()
+        self.canaries(digest, 501)
+        (self.root / "qualified-runs").unlink()
+        self.timeline(
+            (lambda: self.rust_tests(sha, "in_progress"), lambda: self.build(200, sha, "pending")),
+            # Its own run, once asked for, is not listed at once.
+            lambda: None,
+            (lambda: self.build(200, sha, "completed", "cancelled"), lambda: self.build(201, sha, "queued")),
+            lambda: self.build(201, sha, "in_progress"),
+            lambda: self.rust_tests(sha, "completed", "success"),
+            # GitHub had no Mac for it.
+            lambda: self.build(201, sha, "completed", "success", ("linux",)),
+            lambda: self.build(202, sha, "in_progress"),
+            lambda: self.build(202, sha, "in_progress", platforms=("linux",)),
+            lambda: self.build(202, sha, "completed", "success", ("linux", "macos")))
+        result = self.release("ship", "--commit", sha, stdin="0.2.4\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "stuck").exists())
+        self.assertEqual(self.dispatched(), [
+            f"workflow run release.yml -R CarsonBurke/cagents --ref main -f commit={sha} -f verify_macos=true"] * 2)
+        # The run that waited for others would build the same again.
+        self.assertEqual([line for line in self.log("gh.log") if line.startswith("run cancel")][0], "run cancel 200 -R CarsonBurke/cagents")
+        runs = "https://github.com/CarsonBurke/cagents/actions/runs"
+        said = [line for line in result.stdout.splitlines()
+                if line.startswith(("Interrupted", "Started building", "Waiting", "GitHub ", "Tagged"))]
+        self.assertEqual([re.sub(r"\(\d+ s\)$", "(T)", line) for line in said], [
+            f"Interrupted, it goes on with: scripts/release ship --commit {sha}",
+            "Started building it.",
+            f"Waiting for its tests, which are running ({runs}/1001), and its files ({runs}/201).",
+            f"Waiting for its files ({runs}/201).",
+            f"GitHub broke off a build of it or had no Mac for it: {runs}/201",
+            "Started building it.",
+            f"Waiting for its files ({runs}/202).",
+            f"Waiting for its files for Apple Silicon and updates ({runs}/202).",
+            "GitHub has tested and built it (T)",
+            "Tagged v0.2.4 (T)"])
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}", cwd=self.origin), sha)
+
+    def test_ship_stops_at_what_waiting_cannot_change(self):
+        sha, _ = self.shippable()
+        running = lambda: self.build(201, sha, "in_progress")
+        for case, said, *moments in (
+            ("tests failed", "as its tests failed: https://github.com/CarsonBurke/cagents/actions/runs/1001",
+             lambda: self.rust_tests(sha, "in_progress"), lambda: self.rust_tests(sha, "completed", "failure")),
+            ("build failed", "GitHub could not build",
+             lambda: self.rust_tests(sha, "in_progress"), lambda: self.build(201, sha, "completed", "failure", ("linux",))),
+            ("a newer commit was tested instead", "a newer commit of main came before its turn",
+             lambda: self.rust_tests(sha, "pending"), *[lambda: self.rust_tests(sha, "completed", "cancelled")] * 4),
+        ):
+            with self.subTest(case):
+                (self.root / "qualified-runs").unlink(missing_ok=True)
+                self.timeline((running, moments[0]), *moments[1:])
+                refused = self.release("ship", "--yes", "--commit", sha)
+                self.assertEqual(refused.returncode, 1)
+                self.assertIn(said, refused.stderr)
+                # Run again, it finds the same.
+                again = self.release("ship", "--dry-run", "--commit", sha)
+                self.assertEqual("still needs" in again.stdout, case.startswith("a newer"))
+        with self.subTest("no Mac, ever"):
+            (self.root / "qualified-runs").write_text('{"workflow_runs": []}')
+            self.timeline(lambda: self.rust_tests(sha, "completed", "success"), *[
+                (lambda run=run: self.build(run, sha, "completed", "success", ("linux",))) for run in range(202, 206)])
+            refused = self.release("ship", "--yes", "--commit", sha)
+            self.assertIn("GitHub broke off 3 builds of", refused.stderr)
+            self.assertEqual(len(self.dispatched()), 3)
+        self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
+
+    def test_ship_does_not_build_what_mains_release_workflow_no_longer_can(self):
+        old, _ = self.shippable()
+        workflow = self.repo / ".github/workflows/release-macos.yml"
+        workflow.write_text("name: changed\n")
+        self.commit("build(release): change how Macs build")
+        self.git("push", "-q", "origin", "main")
+        (self.root / "qualified-runs").write_text('{"workflow_runs": []}')
+        refused = self.release("ship", "--yes", "--commit", old)
+        self.assertIn(f"main's release workflow has changed since {old}", refused.stderr)
+        self.assertEqual(self.dispatched(), [])
+
+    def test_ship_waits_for_the_commit_that_is_likely_ready_first(self):
+        (self.root / "qualified-runs").write_text('{"workflow_runs": []}')
+        docs = self.repo / "docs"
+        docs.mkdir()
+        (docs / "notes.md").write_text("Notes.\n")
+        noted = self.commit("docs: what only GitHub's tests leave out")
+        self.git("push", "-q", "origin", "main")
+
+        def chosen(tests, *built, status="in_progress"):
+            (self.root / "rust-runs").unlink(missing_ok=True)
+            for sha, (now, conclusion) in tests.items():
+                self.github_rust_run(sha, status=now, conclusion=conclusion)
+            self.building(*built, status=status)
+            result = self.release("ship", "--dry-run")
+            found = re.search(r"v0\.2\.4 would be (\w+)", result.stdout)
+            return found and found[1]
+
+        passed, testing, waiting, failed = (("completed", "success"), ("in_progress", ""), ("pending", ""),
+                                            ("completed", "failure"))
+        self.assertEqual(chosen({self.feature: passed, self.fix: testing}, self.feature, self.fix), self.feature)
+        self.assertEqual(chosen({self.feature: passed, self.fix: testing}, self.fix), self.fix)
+        self.assertEqual(chosen({self.feature: passed, self.fix: testing}), self.feature)
+        # A build that waits for its turn is as good as none.
+        self.assertEqual(chosen({self.feature: passed, self.fix: testing}, self.fix, status="pending"), self.feature)
+        # One that changes no code has the verdict of the one before it.
+        self.assertEqual(chosen({self.fix: passed}), noted)
+        self.assertIsNone(chosen({self.feature: failed, self.fix: waiting}, self.feature, self.fix))
+
+    def test_ship_tags_only_an_update_that_was_rehearsed(self):
+        # Answers with the next line of "verdicts", as "STATUS REASON".
+        self.tool(self.repo / "scripts/release-rehearsal", """#!/bin/bash
+echo "$*" >> "$FIXTURE/rehearsal.log"
+if [[ $1 == ask ]]; then
+    [[ ! -e $FIXTURE/ask-refuses ]] || { echo "fw16 cannot be reached" >&2; exit 1; }
+    exit 0
+fi
+read -r status reason < "$FIXTURE/verdicts"
+sed -i 1d "$FIXTURE/verdicts"
+echo "$reason" >&2
+exit "$status"
+""")
+        sha, digest = self.shippable()
+        self.canaries(digest, 501)
+        archive = "a" * 64
+        (self.root / "complete-metadata.json").write_text(json.dumps(
+            {"assets": {f"cagents-0.2.4-{TARGET}.tar.gz": {"size": 1, "sha256": archive}}}))
+        require = f"require {sha} --bundle {archive}"
+
+        def ship(*verdicts):
+            (self.root / "verdicts").write_text("".join(f"{line}\n" for line in verdicts))
+            (self.root / "rehearsal.log").unlink(missing_ok=True)
+            result = self.release("ship", "--yes")
+            return result, self.log("rehearsal.log")
+
+        refused, asked = ship("1 the draft was gone after the restart")
+        self.assertIn("rehearsing the update to", refused.stderr)
+        self.assertIn("failed: the draft was gone after the restart", refused.stderr)
+        self.assertEqual(asked, [require])
+        (self.root / "ask-refuses").touch()
+        refused, asked = ship("3 nobody has rehearsed it")
+        self.assertIn("fw16 cannot be reached", refused.stderr)
+        self.assertEqual(asked, [require, f"ask {sha}"])
+        (self.root / "ask-refuses").unlink()
+        refused, _ = ship(*["2 HTTP 502"] * 12)
+        self.assertIn("cannot tell whether the update to", refused.stderr)
+        self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
+        result, asked = ship("2 HTTP 502", "3 nobody has rehearsed it", "3 its rehearsal is going on",
+                             "3 its rehearsal is going on", "0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(asked, [require, require, f"ask {sha}", require, require, require])
+        self.assertEqual(result.stdout.count("Waiting for the rehearsal of the update: its rehearsal is going on.\n"), 1)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}", cwd=self.origin), sha)
 
     def test_ship_goes_on_from_where_the_release_stands(self):
         sha, digest = self.shippable()

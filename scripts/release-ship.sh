@@ -1,6 +1,6 @@
 # `release ship`, sourced by scripts/release and made of the steps of its other
-# commands: from a commit main has built and tested to a nightly, which those who
-# get nightlies are offered. Offering that to everybody is left to a person who has
+# commands: from a commit of main, once GitHub has built and tested it, to a
+# nightly, which those who get nightlies are offered. Offering that to everybody is left to a person who has
 # used it. Where a release stands is read from GitHub each time, so a ship that was
 # interrupted goes on from there, on any computer.
 
@@ -8,6 +8,12 @@ CANARY_WORKFLOW=release-canary.yml
 SHIP_POLL_SECONDS=${CAGENTS_RELEASE_POLL_SECONDS:-15}
 # How often in a row GitHub may show no run, or not answer, before ship gives up.
 SHIP_POLL_LIMIT=12
+# Between two looks at tests and builds, which take most of an hour.
+SHIP_WAIT_SECONDS=$((SHIP_POLL_SECONDS * 4))
+# How many runs ship starts to build one commit, as GitHub may have no Mac for one.
+SHIP_BUILDS=3
+# How many of main's newest commits it chooses from when none is ready.
+SHIP_CANDIDATES=30
 STEP_STARTED=0
 # The release that never moves and holds no version of cagents, only this file:
 # it names the version offered to those who get nightlies. It is no more signed
@@ -17,6 +23,10 @@ NIGHTLY_FILE=cagents-nightly.json
 # What a new one is called until all of it is there; only then does it take the
 # place of the old one, so nothing ever forgets which nightly was withheld.
 NIGHTLY_UPLOADING=cagents-nightly.uploading.json
+# Says whether updates to a commit's files were rehearsed, and has that done.
+REHEARSAL=$ROOT_DIR/scripts/release-rehearsal
+# Whether the chosen commit has all it needs, and what is known of one that has not.
+SHIP_READY=true TESTS='' TESTS_URL='' OLDER_TESTS_READ=false BUILD='' BUILD_RUN='' BUILD_DETAIL=''
 
 duration() {
     if (($1 < 60)); then printf '%d s' "$1"; else printf '%d min %02d s' $(($1 / 60)) $(($1 % 60)); fi
@@ -80,20 +90,216 @@ print_passed_over() {
     done <<< "$rows"
 }
 
-# The commits whose files GitHub is building, or about to.
+# The commits whose files GitHub is building, as "SHA URL".
+being_built() {
+    gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --branch main --event workflow_dispatch --limit 20 \
+        --json status,displayTitle,url | jq -r '.[] | select(.status != "completed" and .status != "pending")
+            | (.displayTitle | capture("^Qualify (?<sha>[0-9a-f]{40})$").sha) + " " + .url'
+}
+
 print_being_built() {
-    local runs title url
-    runs=$(gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --branch main --event workflow_dispatch --limit 20 \
-        --json status,displayTitle,url | jq -r '.[] | select(.status != "completed") | "\(.displayTitle)\t\(.url)"') || return 0
-    while IFS=$'\t' read -r title url; do
-        [[ $title =~ ^Qualify\ ([0-9a-f]{40})$ ]] || continue
-        printf 'Being built: %s (%s)\n' \
-            "$(repository_git log -1 --format='%h %s' "${BASH_REMATCH[1]}" 2>/dev/null || echo "${BASH_REMATCH[1]}")" "$url"
+    local runs sha url
+    runs=$(being_built) || return 0
+    while read -r sha url; do
+        [[ -n $sha ]] || continue
+        printf 'Being built: %s (%s)\n' "$(repository_git log -1 --format='%h %s' "$sha" 2>/dev/null || echo "$sha")" "$url"
     done <<< "$runs"
+}
+
+# The commit of main's version that is likely ready first, for when none is yet:
+# the newest being built whose tests passed, or run; else the newest whose tests
+# passed, or run. One that waits for its turn may lose it to a newer commit.
+# Prints nothing without one.
+soonest_ready() {
+    local built progress sha
+    local -a candidates=()
+    while read -r sha; do
+        [[ $(version_at "$sha" 2>/dev/null) == "$VERSION" ]] || break
+        candidates+=("$sha")
+    done < <(repository_git rev-list --first-parent -n "$SHIP_CANDIDATES" "$MAIN")
+    ((${#candidates[@]} > 0)) || return 0
+    built=$(being_built | cut -d ' ' -f 1) || return 1
+    progress=$(actions test-progress "${candidates[@]}") || return 1
+    awk -F '\t' -v built="${built//$'\n'/ }" '
+        BEGIN { split(built, shas, " "); for (i in shas) building[shas[i]] = 1 }
+        $2 == "passed" || $2 == "testing" {
+            rank = ($1 in building ? 0 : 2) + ($2 == "testing")
+            if (!(rank in best)) best[rank] = $1
+        }
+        END { for (rank = 0; rank < 4; rank++) if (rank in best) { print best[rank]; exit } }' <<< "$progress"
+}
+
+actions() {
+    CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY "$ROOT_DIR/scripts/release-actions" "$@"
+}
+
+run_url() {
+    printf 'https://github.com/%s/actions/runs/%s' "$GITHUB_REPOSITORY" "$1"
+}
+
+# Sets BUILD, BUILD_RUN and BUILD_DETAIL to how far GitHub is with SHA's files.
+read_build() {
+    local row
+    row=$(actions build-progress "$1") || return 1
+    IFS=$'\t' read -r BUILD BUILD_RUN BUILD_DETAIL <<< "$row"
+}
+
+# Sets TESTS and TESTS_URL to how SHA's tests stand, and the above. Those that
+# passed are not asked about again.
+read_progress() {
+    local row
+    if [[ $TESTS != passed ]]; then
+        row=$(actions test-progress "$1") || return 1
+        IFS=$'\t' read -r _ TESTS TESTS_URL <<< "$row"
+        [[ $TESTS_URL != - ]] || TESTS_URL=https://github.com/$GITHUB_REPOSITORY/actions/workflows/rust.yml
+        # An older commit may be past the runs that were read. Going through all is
+        # slow, and once tells.
+        if [[ $TESTS == passed || ( $TESTS == none && $OLDER_TESTS_READ == false ) ]]; then
+            OLDER_TESTS_READ=true
+            row=$(tested_commits "$1") || { TESTS=; return 1; }
+            case $(jq -r --arg sha "$1" '.verdicts[$sha]' <<< "$row") in
+                true) TESTS=passed ;;
+                false) TESTS=failed ;;
+                *) TESTS=none ;;
+            esac
+        fi
+    fi
+    read_build "$1"
+}
+
+# Ends ship if SHA cannot become ready.
+require_progress() {
+    if [[ $TESTS == failed ]]; then
+        fail "$1 cannot be released, as its tests failed: $TESTS_URL"
+    elif [[ $BUILD == failed ]]; then
+        fail "GitHub could not build $1: $(run_url "$BUILD_RUN"). If the cause is not in the commit, start another build, then run ship again: gh workflow run release.yml -R $GITHUB_REPOSITORY --ref main -f commit=$1 -f verify_macos=true"
+    fi
+}
+
+# What SHA still waits for, one per line; nothing once it is ready.
+print_missing() {
+    case $TESTS in
+        passed) ;;
+        testing) printf 'its tests, which are running (%s)\n' "$TESTS_URL" ;;
+        compiling) printf 'its tests, which start once it compiles (%s)\n' "$TESTS_URL" ;;
+        waiting) printf 'its tests, which wait for those of another commit (%s)\n' "$TESTS_URL" ;;
+        *) printf 'its tests, which GitHub has not started\n' ;;
+    esac
+    case $BUILD in
+        complete) ;;
+        building)
+            if [[ $BUILD_DETAIL == linux ]]; then
+                printf 'its files for Apple Silicon and updates (%s)\n' "$(run_url "$BUILD_RUN")"
+            else
+                printf 'its files (%s)\n' "$(run_url "$BUILD_RUN")"
+            fi ;;
+        *) printf 'its files, which GitHub is not building yet\n' ;;
+    esac
+}
+
+# Has GitHub build SHA, in a run that waits for no other and that none replaces.
+start_build() {
+    local sha=$1 before=$BUILD_RUN replaced='' tries
+    # release-actions refuses it there, too.
+    repository_git diff --quiet "$sha" "$MAIN" -- .github/workflows/release.yml .github/workflows/release-macos.yml \
+        || fail "main's release workflow has changed since $sha, so GitHub cannot build that any more; release a newer commit"
+    [[ $BUILD != waiting ]] || replaced=$BUILD_RUN
+    gh workflow run release.yml -R "$GITHUB_REPOSITORY" --ref main -f "commit=$sha" -f verify_macos=true >/dev/null \
+        || fail "cannot start building $sha on GitHub; run ship again to go on"
+    # It would build the same again once its turn came.
+    [[ -z $replaced ]] || gh run cancel "$replaced" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || :
+    for ((tries = 0; tries < SHIP_POLL_LIMIT; tries++)); do
+        sleep "$SHIP_POLL_SECONDS"
+        if read_build "$sha" && [[ $BUILD_RUN != "$before" && $BUILD_RUN != - ]]; then
+            printf 'Started building it.\n'
+            return 0
+        fi
+    done
+    fail "GitHub does not show the build of $sha it was asked for: https://github.com/$GITHUB_REPOSITORY/actions/workflows/release.yml. Run ship again to go on"
+}
+
+# Waits until SHA has passed its tests and its files are complete, having GitHub
+# build those that nothing builds.
+await_ready() {
+    local sha=$1 failures=0 absent=0 builds=0 own='' said='' missing pushed asked=false
+    printf 'Interrupted, it goes on with: %s --commit %s\n' "$AGAIN" "$sha"
+    while :; do
+        if read_progress "$sha"; then
+            failures=0
+            require_progress "$sha"
+            # GitHub takes a moment to list a run after what it follows.
+            if [[ $TESTS != none ]]; then
+                absent=0
+            elif (((absent += 1) >= SHIP_POLL_LIMIT / 4)); then
+                fail "GitHub does not test $sha: a newer commit of main came before its turn. Release one that has it: $AGAIN"
+            fi
+            if [[ $BUILD == none || $BUILD == ended || ( $BUILD == waiting && $BUILD_RUN != "$own" ) ]]; then
+                (((builds += 1) <= SHIP_BUILDS)) \
+                    || fail "GitHub broke off $SHIP_BUILDS builds of $sha or had no Mac for them, the last in $(run_url "$BUILD_RUN"). Run ship again to have it try more"
+                [[ $BUILD != ended ]] || printf 'GitHub broke off a build of it or had no Mac for it: %s\n' "$(run_url "$BUILD_RUN")"
+                start_build "$sha"
+                own=$BUILD_RUN
+                continue
+            fi
+            # The rehearsal needs only the files for Linux, and can go on meanwhile.
+            if [[ $asked == false && ( $BUILD == complete || $BUILD_DETAIL == linux ) && -e $REHEARSAL ]]; then
+                asked=true
+                "$REHEARSAL" ask "$sha" >/dev/null 2>&1 || :
+            fi
+            missing=$(print_missing)
+            [[ -n $missing ]] || break
+            [[ $missing == "$said" ]] || printf 'Waiting for %s.\n' "${missing//$'\n'/, and }"
+            said=$missing
+        elif (((failures += 1) >= SHIP_POLL_LIMIT)); then
+            fail "cannot read on GitHub how far $sha is; run ship again to go on"
+        fi
+        sleep "$SHIP_WAIT_SECONDS"
+    done
+    step 'GitHub has tested and built it'
+    # Another computer may have released the version meanwhile.
+    read_origin
+    pushed=$(pushed_commit) || exit 1
+    [[ -z $pushed ]] || fail "$TAG was released meanwhile; run ship again to go on with it"
+}
+
+# Waits until the update to SHA was rehearsed, which it asks for if nobody has.
+await_rehearsal() {
+    local sha=$1 archive digest reason status failures=0 asked=false said=''
+    if [[ ! -e $REHEARSAL ]]; then
+        printf 'No rehearsal of the update to it was looked for: main has none to run yet.\n'
+        return 0
+    fi
+    archive=cagents-$VERSION-x86_64-unknown-linux-gnu.tar.gz
+    read_build "$sha" && [[ $BUILD == complete ]] || fail "cannot read the files of $sha on GitHub; run ship again to go on"
+    scratch_directory
+    rm -rf -- "$SHIP_DIR/metadata"
+    gh run download "$BUILD_RUN" -R "$GITHUB_REPOSITORY" -n "qualified-release-metadata-$BUILD_DETAIL" -D "$SHIP_DIR/metadata" >/dev/null \
+        && digest=$(jq -er --arg name "$archive" '.assets[$name].sha256' "$SHIP_DIR/metadata/release-metadata.json") \
+        || fail "cannot read the digest of $archive in $(run_url "$BUILD_RUN"); run ship again to go on"
+    while :; do
+        status=0
+        reason=$("$REHEARSAL" require "$sha" --bundle "$digest" 2>&1 >/dev/null) || status=$?
+        case $status in
+            0) step 'The update to it was rehearsed'; return 0 ;;
+            1) fail "$TAG is not released, as rehearsing the update to $sha failed: $reason" ;;
+            3)
+                failures=0
+                if [[ $asked == false ]]; then
+                    "$REHEARSAL" ask "$sha" >/dev/null || fail "the update to $sha cannot be rehearsed; once it can, run ship again to go on"
+                    asked=true
+                fi
+                [[ $reason == "$said" ]] || printf 'Waiting for the rehearsal of the update: %s.\n' "${reason%.}"
+                said=$reason
+                ;;
+            *) (((failures += 1) < SHIP_POLL_LIMIT)) || fail "cannot tell whether the update to $sha was rehearsed: $reason. Run ship again to go on" ;;
+        esac
+        sleep "$SHIP_WAIT_SECONDS"
+    done
 }
 
 # Sets SHIP_SHA to the commit to release: COMMIT, or the newest of main whose
 # tests passed and whose files for Linux, Apple Silicon and updates are complete.
+# If there is none, it is the one that will likely be first, and SHIP_READY false.
 choose_shipped() {
     local rows verdicts released selected behind declared only=
     local -a complete=()
@@ -105,12 +311,15 @@ choose_shipped() {
     verdicts='{"verdicts": {}}'
     ((${#complete[@]} == 0)) || verdicts=$(tested_commits "${complete[@]}") || fail 'cannot read which commits passed their tests'
     released=$(sed -n 's#.*refs/tags/v##p' <<< "$RELEASE_TAGS" | jq -R . | jq -sc .)
+    SHIP_READY=true
     if ! selected=$(newest_qualified_actions "$(printf '%s\ttrue\n' "${complete[@]}")" "$verdicts" "$released"); then
+        SHIP_READY=false
         print_passed_over "$rows" "$verdicts" ''
         print_being_built
-        [[ -n $only ]] || fail "no commit of main can be released yet: each needs passing tests and a finished qualification run (https://github.com/$GITHUB_REPOSITORY/actions/workflows/release.yml). Run ship again once one has both"
-        [[ -n $rows ]] || fail "GitHub has built no bundles of $only; start that: gh workflow run release.yml -R $GITHUB_REPOSITORY --ref main -f commit=$only -f verify_macos=true"
-        fail "$only cannot be released yet"
+        selected=$only
+        [[ -n $selected ]] || selected=$(soonest_ready) || fail 'cannot read which commits of main are tested and built'
+        [[ -n $selected ]] || fail "no commit of main can be released yet, and none is being tested. Run ship again once one is, or name the one to wait for: $AGAIN --commit SHA"
+        selected+=" $(repository_git rev-list --count --first-parent "$selected..$MAIN")"
     fi
     read -r SHIP_SHA behind _ <<< "$selected"
     declared=$VERSION
@@ -118,6 +327,7 @@ choose_shipped() {
     TAG=v$VERSION
     # Main's own version is where a ship that was interrupted looks.
     if [[ $VERSION != "$declared" ]]; then
+        [[ $SHIP_READY == true ]] || fail "$SHIP_SHA declares $VERSION, but main declares $declared: release a newer commit"
         print_being_built
         fail "$SHIP_SHA is the newest commit that can be released, and still declares $VERSION, but main declares $declared: run ship again once a commit with that version is complete"
     fi
@@ -127,7 +337,14 @@ choose_shipped() {
         repository_git log --oneline --first-parent -20 "$SHIP_SHA..$MAIN" | sed 's/^/  /'
         ((behind <= 20)) || printf '  and %s older\n' $((behind - 20))
     fi
-    [[ -n $only ]] || print_passed_over "$rows" "$verdicts" "$SHIP_SHA"
+    if [[ $SHIP_READY == false ]]; then
+        read_progress "$SHIP_SHA" || fail "cannot read on GitHub how far $SHIP_SHA is"
+        require_progress "$SHIP_SHA"
+        printf 'It still needs:\n'
+        print_missing | sed 's/^/  /'
+    elif [[ -z $only ]]; then
+        print_passed_over "$rows" "$verdicts" "$SHIP_SHA"
+    fi
 }
 
 # What people will read about SHA before they update, without Markdown's escapes.
@@ -176,16 +393,22 @@ cancel_tagged_qualifications() {
     done
 }
 
-# Tags the chosen commit and pushes the tag, which starts the workflow that
-# signs its files.
-start_shipped() {
-    local answer sha=$1
+# Has a person agree to all that follows, before any of the waiting.
+confirm_shipped() {
+    local answer
     if [[ $YES == false ]]; then
+        [[ $SHIP_READY == true ]] || printf 'It is tagged once it has all it needs. '
         printf 'Its tag cannot be moved. It becomes a nightly, and once two fresh machines updated to it, those who get nightlies are offered it.\n'
         read -r -p "Type $VERSION to release it: " answer || :
         [[ $answer == "$VERSION" ]] || fail 'nothing released'
     fi
     STEP_STARTED=$SECONDS
+}
+
+# Tags the chosen commit and pushes the tag, which starts the workflow that
+# signs its files.
+start_shipped() {
+    local sha=$1
     tag_commit "$sha"
     require_admission "$sha"
     record_fw16_tests "$sha"
@@ -681,6 +904,9 @@ ship() {
         require_update_sources "$sha"
         print_shipped_notes "$sha"
         [[ $DRY_RUN == false ]] || return 0
+        confirm_shipped
+        [[ $SHIP_READY == true ]] || await_ready "$sha"
+        await_rehearsal "$sha"
         start_shipped "$sha"
         state=none
     else
