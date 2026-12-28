@@ -63,6 +63,7 @@ PASSED, FAILED, UNKNOWN, NO_VERDICT = 0, 1, 2, 3
 # A run that broke off by itself, or was only too slow on a busy host, says nothing of the commit, so it is tried
 # again, this often in all.
 TRIES = 3
+WALK = "scripts/prove_update_app.py"
 TOO_SLOW = ("client_waited_too_long", "command_waited_too_long")
 GAVE_UP = "Gave up."
 # How many of a commit's qualification runs are looked through for its bundle.
@@ -453,13 +454,25 @@ def trusting(version):
     return copy
 
 
-def prove(source, feed, report, log):
-    """What failed in one update, or None if the run broke off by itself."""
+def walk_of(sha, work):
+    """The file that goes through the app as this commit has it, by the names its controls have there. A commit from
+    before there was one gets this checkout's."""
+    def git(*arguments):
+        return subprocess.run(["git", "-C", SCRIPTS, *arguments], check=True, capture_output=True, timeout=60).stdout
+    if not git("ls-tree", "--full-tree", sha, "--", WALK):
+        return SCRIPTS.parent / WALK
+    (file := work / "walk.py").write_bytes(git("show", f"{sha}:{WALK}"))
+    return file
+
+
+def prove(source, feed, report, log, walk):
+    """What failed in one update, and with `walk` in the app after it, or None if the run broke off by itself."""
     report.unlink(missing_ok=True)
+    shutil.rmtree(report.with_suffix(".shots"), ignore_errors=True)
     with log.open("w") as stream:
         proof = subprocess.Popen([SCRIPTS / "prove-update", "--install", source, "--feed", feed, "--windows",
-                                  "--restart", "--providers", "codex", "--quiet", str(QUIET_SECONDS),
-                                  "--report", report],
+                                  "--button", *(["--app", walk] if walk else []), "--restart", "--providers", "codex",
+                                  "--quiet", str(QUIET_SECONDS), "--report", report],
                                  stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
         try:
             proof.wait(PROOF_SECONDS)
@@ -471,7 +484,7 @@ def prove(source, feed, report, log):
             raise
     try:
         said = json.loads(report.read_text())
-        failures, whole = said["failures"], got_to_the_end(said)
+        failures, whole = said["failures"], got_to_the_end(said, walk)
     except (OSError, ValueError, KeyError, IndexError):
         return None
     if (proof.returncode == 0) != (not failures) or not failures and not whole:
@@ -480,39 +493,54 @@ def prove(source, feed, report, log):
     return real if real or not failures else None
 
 
-def got_to_the_end(said):
+def got_to_the_end(said, walk):
     # A release up to 0.2.19 has an installer fetch the next one from a file.
     return (said["draft_left"] is True and said["restarted_ms"] is not None
+            and (not walk or any(done["part"] == "window" for done in said["app"]))
             and bool(said["github_bytes"] or said["legs"][0]["way"] == "install"))
 
 
-def update_from(source, feed, kept):
+def update_from(source, feed, kept, walk):
     """What failed in the update from `source`, or None if nothing could be said.
 
-    The host is everybody's, so one update that only took too long is done once more. It
-    passes only if that one met every limit. If others' work explains it both times, that
-    says nothing."""
+    The host is everybody's, so one update that only took too long is done once more, and so
+    is one that was fine until the app was gone through, some sixty presses and waits. It
+    passes only if nothing at all fails then: a control that is broken fails twice. If
+    others' work explains twice that it was too slow, that says nothing."""
     report, log = (kept / f"from-{source}.{kind}" for kind in ("json", "log"))
-    failures = prove(trusting(source), feed, report, log)
-    if failures and all(failure["kind"] in TOO_SLOW for failure in failures):
-        busy = [stall_of(report)]
-        for path in (report, log):
-            path.replace(path.with_stem(f"{path.stem}-slow"))
-        failures = prove(trusting(source), feed, report, log)
+    failures = prove(trusting(source), feed, report, log, walk)
+    if failures and all(may_have_slipped(failure) for failure in failures):
+        busy = [stall_of(report, walk)]
+        print(*(f"release-rehearsal: from {source}, which is done once more: {told(failure)}" for failure in failures),
+              sep="\n", flush=True)
+        for path in (report, log, report.with_suffix(".shots")):
+            with contextlib.suppress(FileNotFoundError):  # no pictures
+                kept_as = path.with_stem(f"{path.stem}-first")
+                shutil.rmtree(kept_as, ignore_errors=True)
+                path.replace(kept_as)
+        failures = prove(trusting(source), feed, report, log, walk)
         if failures and all(failure["kind"] in TOO_SLOW for failure in failures):
-            busy.append(stall_of(report))
+            busy.append(stall_of(report, walk))
             if None not in busy:
                 raise Busy(f"only too slow from {source}, while others' work kept the CPUs from it "
                            f"{' and '.join(f'{share:.0%}' for share in busy)} of the time")
     return failures
 
 
-def stall_of(report):
+def may_have_slipped(failure):
+    return failure["kind"] in TOO_SLOW or failure["kind"].startswith("app_")
+
+
+def told(failure):
+    return f"{failure['kind']}: {failure['detail'][:200]}"
+
+
+def stall_of(report, walk):
     """How much of a switch others' work took the CPUs, if the update got to its end and that explains all that failed
     in it, the harness's own failures too."""
     said = json.loads(report.read_text())
     try:
-        whole = got_to_the_end(said)
+        whole = got_to_the_end(said, walk)
     except (KeyError, IndexError):
         return None
     if whole and all(failure.get("too_busy") is True for failure in said["failures"]):
@@ -553,18 +581,20 @@ def rehearse(sha, artifact):
             took["bundle"] = time.monotonic() - began
             came_from = sources(version, *released(query(RELEASES)))
             prune(came_from)
+            walk = walk_of(sha, work)
             failed, unclear = {}, None
             for source in came_from:
                 since = time.monotonic()
                 try:
-                    failures = update_from(source, feed, kept)
+                    # Every update ends in the same app, which is walked through once.
+                    failures = update_from(source, feed, kept, walk=walk if source == came_from[0] else None)
                 except Busy as error:
                     unclear, failures = error, []
                 took[source] = time.monotonic() - since
                 if failures is None:
                     raise Broken(f"the update from {source} broke off; see {kept / f'from-{source}.log'}")
                 if failures:
-                    failed[source] = [f"{failure['kind']}: {failure['detail'][:200]}" for failure in failures]
+                    failed[source] = [told(failure) for failure in failures]
             if unclear and not failed:
                 raise unclear
         signal.alarm(0)

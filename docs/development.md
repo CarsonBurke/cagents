@@ -4932,7 +4932,7 @@ scripts/prove-update --version old=DIR --version new=DIR --route old,new,old --w
 scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
 
 # The same, with a restart of everything in the end, as a release is rehearsed:
-scripts/prove-update --install RELEASE_DIR --feed FEED --windows --restart --providers codex
+scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app --restart --providers codex
 ```
 
 - `--way kill` (the default) kills the old service and starts the new version, and
@@ -4968,6 +4968,18 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --restart --pro
   still offered. Both honour `HTTPS_PROXY` and `SSL_CERT_FILE`, so they download the feed
   over HTTPS as people do, and nothing here reaches the network. The report's
   `github_bytes` says how much they fetched, which a rehearsal of a release requires.
+- `--button` clicks Update in the window. Otherwise `cagents update` asks for the same.
+- `--report REPORT.json` also keeps the pictures of a run with failures, in `REPORT.shots/`.
+- `--app` goes through what people do with the app once the update is over, in
+  `scripts/prove_update_app.py`: it makes, runs and pauses a bot, deletes a worktree
+  before and after closing the terminal in it, stops a turn with a prompt waiting and
+  reopens a chat whose provider was killed. With `--windows` it also presses the main
+  controls with the pointer: tabs and their x (focused or not), the sidebar and its search,
+  a new chat's Send, Stop and permissions, the + of the tabs, a permission request and the
+  window's own buttons. It finds them by their accessible names, so change the script when
+  you rename one; `tests/prove_update_controls.py` says which. Each part looks at what
+  became of it: in the service's answers, the provider's ledger, on disk or in the window.
+  `--app FILE` takes that script from another commit, whose app is the one updated to.
 - `--restart` closes the window in the end, stops the service and starts both again, as
   after a reboot. The bots and channels from before must all be there and every chat's
   conversation whole. Terminals end with a service that is stopped, so a new one must

@@ -11,6 +11,7 @@ import fcntl
 from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -4072,6 +4073,7 @@ else:sys.exit(2)
                                      "PRIVATE_SECRET=must-not-pass\n")
         (desktop / "app-env").write_text("WAYLAND_DISPLAY='nested-wayland'\n"
                                          f"NIRI_SOCKET='{desktop}/rt/niri.sock'\n"
+                                         "DBUS_SESSION_BUS_ADDRESS=unix:path=/nested\n"
                                          "HOME=/real-home\nPATH=/real-bin\nCODEX_HOME=/real-provider\n"
                                          "/unexpected-command\n")
         tools = self.root / "caller-tools"
@@ -4090,6 +4092,19 @@ else:sys.exit(2)
         app = json.loads(result.stdout)
         self.assertEqual(app["WAYLAND_DISPLAY"], str(desktop / "rt/nested-wayland"))
         self.assertEqual(app["NIRI_SOCKET"], str(desktop / "rt/niri.sock"))
+        self.assertEqual(app["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/nested")
+        nested = (desktop / "app-env").read_text()
+        (desktop / "app-env").write_text(nested.replace("path=/nested", f"path=/run/user/{os.getuid()}/bus"))
+        refused = self.call("app", "/usr/bin/true", env=caller)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("no bus of its own", refused.stderr)
+        # Without one no control would have a name, which isn't the app's fault.
+        for none in ("DBUS_SESSION_BUS_ADDRESS=", ""):
+            (desktop / "app-env").write_text(re.sub("DBUS_SESSION_BUS_ADDRESS=.*", none, nested))
+            refused = self.call("app", "/usr/bin/true", env=caller)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("no bus of its own", refused.stderr)
+        (desktop / "app-env").write_text(nested)
         self.assertEqual(app["HOME"], str(self.root / "home"))
         self.assertEqual(app["CODEX_HOME"], str(self.root / "home/.codex"))
         self.assertTrue(app["PATH"].startswith(str(self.root / "bin")+":"))

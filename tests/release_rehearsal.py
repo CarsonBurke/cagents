@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -184,6 +185,32 @@ class Bundle(unittest.TestCase):
                 self.assertIsNone(self.found([run], {1: [artifact_of(run, 5, **changes)]}))
 
 
+class Walk(unittest.TestCase):
+    def test_the_app_is_gone_through_as_the_rehearsed_commit_does(self):
+        folder = tempfile.TemporaryDirectory(dir="/var/tmp")
+        self.addCleanup(folder.cleanup)
+        repository, work = Path(folder.name, "repository"), Path(folder.name, "work")
+        (repository / "scripts").mkdir(parents=True)
+        work.mkdir()
+
+        def git(*arguments):
+            return subprocess.run(["git", "-C", repository, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                   *arguments], check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "before there was one")
+        commits = [git("rev-parse", "HEAD")]
+        for names in ("old names", "new names"):
+            (repository / rehearsal.WALK).write_text(names)
+            git("add", ".")
+            git("commit", "-q", "-m", names)
+            commits.append(git("rev-parse", "HEAD"))
+        with patch.object(rehearsal, "SCRIPTS", repository / "scripts"):
+            self.assertEqual([rehearsal.walk_of(sha, work).read_text() for sha in commits],
+                             ["new names", "old names", "new names"])
+            with self.assertRaises(subprocess.CalledProcessError):  # no commit here, which isn't one without a walk
+                rehearsal.walk_of("f" * 40, work)
+
+
 class Runner(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory(dir="/var/tmp")
@@ -196,6 +223,7 @@ class Runner(unittest.TestCase):
         for name, value in {"STATE": self.state, "has_room": lambda spare: self.free > spare,
                             "prepared": lambda sha, runs, bundle=None: self.bundles.get(sha),
                             "record": lambda *status: self.recorded.append(status),
+                            "walk_of": lambda sha, work: work / "walk.py",
                             "query": lambda fields: next((data for sha, data in self.answers.items() if sha in fields),
                                                          answer())}.items():
             patched = patch.object(rehearsal, name, value)
@@ -365,9 +393,12 @@ class Runner(unittest.TestCase):
         self.assertTrue(self.recorded[-1][2].startswith(rehearsal.GAVE_UP))
 
     def rehearse(self, proofs):
+        def update_from(source, *_, walk):
+            self.assertEqual(getattr(walk, "name", None), "walk.py" if source == "0.2.19" else None)  # once, after the update most people make
+            return proofs[source]
         with patch.object(rehearsal, "fetch_bundle", lambda *_: ("0.2.23", BUNDLE, self.state)), \
                 patch.object(rehearsal, "trusting", lambda version: version), \
-                patch.object(rehearsal, "update_from", lambda source, *_: proofs[source]), \
+                patch.object(rehearsal, "update_from", update_from), \
                 contextlib.redirect_stdout(io.StringIO()):
             rehearsal.rehearse(SHA, "1")
         return self.recorded
@@ -386,24 +417,38 @@ class Runner(unittest.TestCase):
     def test_an_update_that_only_took_too_long_is_done_once_more(self):
         slow = {"kind": "client_waited_too_long", "area": "startup", "detail": "388 ms"}
         lost = {"kind": "draft_lost", "area": "windows", "detail": "gone"}
+        tab, bot = ({"kind": f"app_{part}", "area": area, "detail": "said"} for part, area in (("tabs", "windows"), ("bot", "app")))
         for proofs, expected in (([[]], []), ([[slow], []], []), ([[slow], [slow]], [slow]), ([[slow], [lost]], [lost]),
-                                 ([[slow], None], None), ([[slow, lost]], [slow, lost]), ([None], None)):
+                                 ([[slow], None], None), ([[slow, lost]], [slow, lost]), ([None], None),
+                                 # A press in the app that failed once, or always.
+                                 ([[tab], []], []), ([[tab, bot], []], []), ([[tab], [tab]], [tab]), ([[tab], [bot]], [bot]),
+                                 ([[tab, slow], []], []), ([[tab], [slow]], [slow]), ([[tab, lost]], [tab, lost]),
+                                 ([[tab], None], None)):
             left = list(proofs)
 
-            def prove(_, __, report, log):
+            def prove(_, __, report, log, walk):
                 report.write_text(json.dumps({"legs": [], "left": len(left)}))
                 log.write_text("")
+                shutil.rmtree(shots := report.with_suffix(".shots"), ignore_errors=True)
+                if left[0]:
+                    shots.mkdir()
+                    (shots / f"{len(left)}").touch()
                 return left.pop(0)
 
-            with patch.object(rehearsal, "trusting", lambda version: version), patch.object(rehearsal, "prove", prove):
-                self.assertEqual(rehearsal.update_from("0.2.19", "feed", self.state), expected)
+            with patch.object(rehearsal, "trusting", lambda version: version), patch.object(rehearsal, "prove", prove), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(rehearsal.update_from("0.2.19", "feed", self.state, walk="walk.py"), expected)
             self.assertEqual(left, [])
+            told = [f"release-rehearsal: from 0.2.19, which is done once more: {failure['kind']}: {failure['detail']}"
+                    for failure in proofs[0] or ()] if len(proofs) == 2 else []
+            self.assertEqual(output.getvalue().splitlines(), told)
             if len(proofs) == 2:
-                for name, tries_left in (("from-0.2.19-slow", 2), ("from-0.2.19", 1)):
+                for name, tries_left in (("from-0.2.19-first", 2), ("from-0.2.19", 1)):
                     self.assertEqual(json.loads((self.state / f"{name}.json").read_text())["left"], tries_left)
+                self.assertEqual([path.name for path in (self.state / "from-0.2.19-first.shots").iterdir()], ["2"])
 
     def test_too_slow_says_nothing_only_if_others_work_explains_all_of_it_twice(self):
-        whole = {"draft_left": True, "restarted_ms": 1200, "github_bytes": 9,
+        whole = {"draft_left": True, "restarted_ms": 1200, "app": [{"part": "window"}], "github_bytes": 9,
                  "legs": [{"stalled_by_others": 0.1}, {"stalled_by_others": 0.41}]}
         slow, explained, crashed, lost = (
             {"kind": kind, "area": area, "detail": "", **more} for kind, area, more in (
@@ -419,8 +464,8 @@ class Runner(unittest.TestCase):
             script.chmod(0o755)
             Path(f"{script}.n").unlink(missing_ok=True)
             with patch.object(rehearsal, "trusting", lambda version: version), \
-                    patch.object(rehearsal, "SCRIPTS", self.state):
-                return rehearsal.update_from("0.2.22", "feed", self.state)
+                    patch.object(rehearsal, "SCRIPTS", self.state), contextlib.redirect_stdout(io.StringIO()):
+                return rehearsal.update_from("0.2.22", "feed", self.state, walk="walk.py")
 
         def report(*failures, **other):
             return whole | {"failures": list(failures)} | other
@@ -430,7 +475,8 @@ class Runner(unittest.TestCase):
         self.assertEqual(update(busy, quiet), [explained, slow])
         self.assertEqual(update(quiet, busy), [explained])
         for halfway in (report(explained, crashed), report(explained, crashed, restarted_ms=None),
-                        report(explained, restarted_ms=None), report(explained, draft_left=False)):
+                        report(explained, restarted_ms=None), report(explained, draft_left=False),
+                        report(explained, app=[])):
             for tries in ((halfway, halfway), (busy, halfway), (halfway, busy)):
                 self.assertEqual(update(*tries), [explained])
         self.assertEqual(update(busy, report(explained, lost)), [explained, lost])
@@ -438,7 +484,7 @@ class Runner(unittest.TestCase):
 
     def test_a_busy_host_never_passes_or_hides_a_failure_and_is_given_up(self):
         def updates(**ends):
-            def update_from(source, *_):
+            def update_from(source, *_, walk):
                 if isinstance(end := ends[source.replace(".", "_")], Exception):
                     raise end
                 return end
@@ -463,7 +509,7 @@ class Runner(unittest.TestCase):
         report, script = self.state / "report.json", self.state / "prove-update"
         harness = {"kind": "harness_exception", "area": "harness", "detail": ""}
         lost = {"kind": "draft_lost", "area": "windows", "detail": ""}
-        whole = {"draft_left": True, "restarted_ms": 1200, "github_bytes": 9, "legs": [{"way": "by itself"}]}
+        whole = {"draft_left": True, "restarted_ms": 1200, "app": [{"part": "window"}], "github_bytes": 9, "legs": [{"way": "by itself"}]}
         headless, elsewhere = whole | {"draft_left": False}, whole | {"github_bytes": 0}
         installer = elsewhere | {"legs": [{"way": "install"}]}
         for failures, status, expected, rest in (
@@ -471,12 +517,19 @@ class Runner(unittest.TestCase):
                 ([harness, lost], 1, [lost], whole), ([harness], 1, None, whole), ([], 1, None, whole),
                 ([lost], 0, None, whole), (None, 0, None, whole), ([], 0, None, headless),
                 ([], 0, None, whole | {"restarted_ms": None}), ([], 0, None, elsewhere), ([], 0, [], installer),
-                ([], 0, None, {})):
+                ([], 0, None, whole | {"app": [{"part": "bot"}]}), ([], 0, None, {})):
             script.write_text("#!/bin/sh\n" + ("" if failures is None else
                               f"echo '{json.dumps({'failures': failures, **rest})}' > {report}\n") + f"exit {status}\n")
             script.chmod(0o755)
             with patch.object(rehearsal, "SCRIPTS", self.state):
-                self.assertEqual(rehearsal.prove("old", "feed", report, self.state / "log"), expected)
+                self.assertEqual(rehearsal.prove("old", "feed", report, self.state / "log", walk="walk.py"), expected)
+        script.write_text(f"#!/bin/sh\necho \"$*\" > {self.state}/arguments\n"
+                          f"echo '{json.dumps({'failures': [], **whole, 'app': []})}' > {report}\n")
+        for walk, expected in (("of/the/commit.py", None), (None, [])):
+            with patch.object(rehearsal, "SCRIPTS", self.state):
+                self.assertEqual(rehearsal.prove("old", "feed", report, self.state / "log", walk), expected)
+            self.assertEqual("--button --app of/the/commit.py --restart" in (self.state / "arguments").read_text(), bool(walk))
+            self.assertEqual("--app" in (self.state / "arguments").read_text(), bool(walk))
 
 
 if __name__ == "__main__":

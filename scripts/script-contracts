@@ -142,9 +142,10 @@ REHEARSAL_FIXTURES = tuple(f"tests/fixtures/{fixture}" for fixture in (
     "chat-composer-claude.sh", "fixture-gh.sh", "rehearsal-codex.sh", "rehearsal-codex.py",
     "codex-tool-rows.py", "codex-permission-review.py", "terminal-escape-codex.py"))
 
-PROOF_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/prove-update", "scripts/prove_update_flushes.py",
-                 "scripts/prove_update_github.py", "scripts/prove_update_past.py", "scripts/prove_update_providers.py",
-                 "scripts/torture-restart", "scripts/git_ancestry.py", "scripts/script_loader.py")
+PROOF_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/prove-update", "scripts/prove_update_app.py",
+                 "scripts/prove_update_flushes.py", "scripts/prove_update_github.py", "scripts/prove_update_past.py",
+                 "scripts/prove_update_providers.py", "scripts/torture-restart", "scripts/git_ancestry.py",
+                 "scripts/script_loader.py")
 
 JOBS = (
     Job("native evidence", suites=(
@@ -567,7 +568,12 @@ JOBS = (
               sources=(*CODEX_PEER, "tests/fixtures/rehearsal-codex.py", "tests/fixtures/codex-permission-review.py")),
         # The proof's own rules: routes, comparisons, reports. The switches run
         # only on fw16 (see "Proving updates" in docs/development.md).
-        Suite("update proof", "tests/prove_update.py", sources=PROOF_SCRIPTS),
+        Suite("update proof", "tests/prove_update.py", sources=(*PROOF_SCRIPTS, "scripts/rehearse-update")),
+        # Reads the window's source for the names of the controls that a rehearsal presses.
+        Suite("update proof controls", "tests/prove_update_controls.py",
+              sources=("scripts/prove_update_app.py", "src/chat/permission_mode.rs",
+                       "crates/cagents-chat-host/src/chat/protocol/claude/session_prompts.rs"),
+              reads=("crates/cagents-ui*/src/**.rs",)),
         Suite("update proof providers", "tests/prove_update_providers.py",
               sources=(*PROOF_SCRIPTS, *REHEARSAL_FIXTURES, "tests/fixtures/fake-acp-agent.py",
                        "tests/fixtures/fixture-acp.sh", "tests/fixtures/fixture-omp.sh",
