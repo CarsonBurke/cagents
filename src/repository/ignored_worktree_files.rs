@@ -51,18 +51,24 @@ pub fn ignored_beyond<'a>(
     let made = ignored
         .iter()
         .filter(|entry| {
-            if entry.path.contains(char::REPLACEMENT_CHARACTER) {
-                return true;
-            }
-            let path = Path::new(&entry.path);
-            let named = path
-                .file_name()
-                .is_some_and(|name| disposable.iter().any(|other| name == other.as_str()));
-            !(entry.directory && (named || holders.contains(path)))
+            entry.path.contains(char::REPLACEMENT_CHARACTER)
+                || !(entry.directory
+                    && (is_disposable(disposable, entry)
+                        || holders.contains(Path::new(&entry.path))))
         })
         .map(|entry| entry.path.as_str())
         .collect();
     (made, (total as usize).saturating_sub(ignored.len()))
+}
+
+/// Whether an ignored entry is a directory that [`ignored_beyond`] leaves out
+/// for its `disposable` name. Nobody looked at what is in it.
+pub fn is_disposable(disposable: &[String], entry: &crate::worktree_content::IgnoredEntry) -> bool {
+    entry.directory
+        && !entry.path.contains(char::REPLACEMENT_CHARACTER)
+        && Path::new(&entry.path)
+            .file_name()
+            .is_some_and(|name| disposable.iter().any(|other| name == other.as_str()))
 }
 
 /// Names refer only to directories, at any nesting depth; an ignored file with

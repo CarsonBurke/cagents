@@ -233,8 +233,9 @@ What the project forbids still holds where the agent has a way to be told, and c
   deleted; save first to have them in the snapshot too. What a snapshot can't
   hold, such as an ignored `.env` or a nested repository, is lost; the dialog
   names the first few and counts the rest. It names files you discarded there
-  too, as they can't be put back afterwards. A linked
-  computer with an older cagents takes no snapshot, and keeps a worktree that has
+  too, as they can't be put back afterwards. Ignored build and dependency folders,
+  such as `target`, are deleted too; the dialog only says that there are some.
+  A linked computer with an older cagents takes no snapshot, and keeps a worktree that has
   uncommitted changes or a checked-out commit on no branch. The branch stays unless
   **Delete the branch … too** is ticked. Deleting one worktree offers that when
   the branch's work is also somewhere else, and ticks it when its pull request

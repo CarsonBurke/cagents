@@ -540,6 +540,8 @@ struct Costs {
     closed: Option<String>,
     /// Whether terminals are among what closes.
     terminals: bool,
+    /// Whether folders go that are taken for ones tools fill again.
+    disposable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -3633,6 +3635,7 @@ impl Cagents {
             lost,
             closed: sessions.closed,
             terminals: sessions.terminals,
+            disposable: (reviews.iter()).any(|review| worktree_deletion::takes_disposable(review)),
         })
     }
 
@@ -3685,6 +3688,10 @@ impl Cagents {
             .chain(costs.lost)
             .map(super::notice_warning)
             .chain(reviewed.kept.into_iter().map(super::notice_detail))
+            .chain(
+                (costs.disposable)
+                    .then(|| super::notice_detail(worktree_deletion::TAKES_DISPOSABLE)),
+            )
             .chain(costs.closed.map(super::notice_body))
             .collect()
     }
