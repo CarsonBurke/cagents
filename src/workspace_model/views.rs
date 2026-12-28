@@ -487,8 +487,13 @@ pub fn reads_finished_run(
 ) -> bool {
     use crate::agent_execution::HostedSession;
     matches!(&agent.session, Some(HostedSession::Chat(original))
-        if (original.native_continuity.retains_provider() || original.owns_codex_listener())
-            && reader.is_saved_history_projection_of(original))
+        if reads_finished_chat(original, reader))
+}
+
+/// As [`reads_finished_run`], for the process its agent holds.
+pub fn reads_finished_chat(original: &crate::chat::Session, reader: &crate::chat::Session) -> bool {
+    (original.native_continuity.retains_provider() || original.owns_codex_listener())
+        && reader.is_saved_history_projection_of(original)
 }
 
 pub(crate) fn managed_pane_matches(agent: &crate::agent_execution::Agent, pane: &Pane) -> bool {

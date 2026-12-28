@@ -533,6 +533,15 @@ fn settle_in_registry(
             tracing::warn!(%error, "agents left behind by an in-place reopen were not repaired");
         }
     }
+    match registry.show_agents_in_panes_left_behind() {
+        Ok(0) => {}
+        Ok(changed) => {
+            tracing::info!(changed, "panes followed their agents to a reopened chat");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "panes that their agents left behind were not repaired");
+        }
+    }
     Ok(())
 }
 
