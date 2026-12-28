@@ -560,6 +560,14 @@ impl Actor {
                 #[cfg(test)]
                 (self.notify)(Update::LoginVerificationFinished { recovered });
             }
+            if closing.is_none()
+                && let Some(made) = self
+                    .branching
+                    .as_mut()
+                    .and_then(branching::Branching::completed)
+            {
+                self.branch_settled(made);
+            }
             // A command or provider frame from the same poll can start a
             // turn or carry the very record a metadata check would find.
             if !frames_ready {
@@ -987,6 +995,17 @@ impl Actor {
             .extract_if(.., |(_, until, _)| *until <= now)
         {
             let _ = reply.send(Err(unacknowledged_command()));
+        }
+    }
+
+    /// The conversation asked for with [`ActorCommand::BranchBefore`] was
+    /// made, under this ID, or wasn't, for this reason.
+    fn branch_settled(&mut self, made: Result<String, String>) {
+        let answer = made.map_err(Rejection::Refused).map(|id| {
+            self.apply(Event::Forked(id));
+        });
+        if let Some(asked) = self.branch_asked.take() {
+            let _ = asked.send(answer);
         }
     }
 
@@ -1621,6 +1640,33 @@ impl Actor {
                             }
                             self.step(step)?;
                         }
+                        Err(error) => {
+                            let _ = refuse(error);
+                        }
+                    }
+                    continue;
+                }
+                ActorCommand::BranchBefore { item, name } => {
+                    if self.branch_asked.is_some() {
+                        let _ = refuse(crate::chat::BRANCH_UNDER_WAY.into());
+                        continue;
+                    }
+                    let asked = self.adapter.branch_before(&item, &name).and_then(|step| {
+                        if let Some(branch) = self.adapter.take_branch() {
+                            self.branching
+                                .as_mut()
+                                .ok_or_else(|| crate::chat::protocol::BRANCH_FAILED.to_owned())?
+                                .start(branch)?;
+                        }
+                        Ok(step)
+                    });
+                    match asked {
+                        Ok(step) => {
+                            self.branch_asked = Some(reply);
+                            self.step(step)?;
+                        }
+                        // Its asker's to be told, and no failure of this
+                        // conversation.
                         Err(error) => {
                             let _ = refuse(error);
                         }

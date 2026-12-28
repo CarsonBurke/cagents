@@ -3323,6 +3323,7 @@ impl Cagents {
                 let mode = EDITING_MODE.to_owned();
                 self.chat_send(target, Command::SetPermissionMode { mode }, false)
             }
+            IdleResumeAction::Edit(edited) => self.ask_edited(target, edited),
             IdleResumeAction::Command(command) => {
                 self.handle_chat_ui(Action::Command(target, command))
             }

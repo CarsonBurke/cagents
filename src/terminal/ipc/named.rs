@@ -992,6 +992,47 @@ impl Operation for ChatResumesAfterStop {
     type Reply = ChatResumesAfterStopReply;
 }
 
+/// Starts a conversation of its own from one the client has attached, holding
+/// what came before one of the reader's messages, for the reader to send
+/// another in its place. The attached one stays as it is. The reply names the
+/// new one and the permission mode it opens in. A daemon without this
+/// capability is never asked, and its chats don't offer it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatBranchBefore {
+    pub chat: TerminalId,
+    pub ask: BranchAsk,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BranchAsk {
+    /// Only whether this conversation's agent can do that.
+    Able,
+    Before(BranchPlace),
+    /// Nothing came before the message, so the client starts the new one
+    /// itself. It asks which permission mode that is to have.
+    First,
+}
+
+/// Where a conversation is branched, and what the new one is called.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchPlace {
+    /// The first [`Item::id`](crate::chat::Item::id) of the message.
+    pub item: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatBranchBeforeReply {
+    /// Whether that can be done here.
+    Able(bool),
+    Branched(crate::chat::BranchedBefore),
+}
+
+impl Operation for ChatBranchBefore {
+    const CAPABILITY: Capability = Capability::ChatBranchBefore;
+    type Reply = ChatBranchBeforeReply;
+}
+
 /// Lists the agents a conversation started through cagents: those whose
 /// origin is its lineage, open or closed, newest first. The person's window
 /// may read any conversation's; an agent session only its own lineage's.
@@ -3107,6 +3148,21 @@ mod tests {
                 chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
             },
             &ChatResumesAfterStopReply { resumes: true },
+        );
+    }
+
+    #[test]
+    fn chat_branch_before_frames_match_the_recording() {
+        exchange_matches_its_recording(
+            332,
+            &ChatBranchBefore {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+                ask: BranchAsk::Before(BranchPlace {
+                    item: "message:0".into(),
+                    name: "Name (edited)".into(),
+                }),
+            },
+            &ChatBranchBeforeReply::Branched(crate::chat::BranchedBefore::Refused("no".into())),
         );
     }
 

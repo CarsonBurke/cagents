@@ -46,6 +46,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         ChatAccountRoute,
         ChatAnswerPending,
         ChatAutomations,
+        ChatBranchBefore,
         ChatChildren,
         ChatContinueOn,
         ChatFind,

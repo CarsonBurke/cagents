@@ -29,6 +29,8 @@ pub(crate) mod stop_causes;
 mod terminal_output;
 
 pub use acp::AntigravityTranscriptHome;
+pub use claude::branch::Branch;
+pub(in crate::chat) use claude::branch::FAILED as BRANCH_FAILED;
 pub use recorded_mode::{RecordedMode, recorded_mode};
 
 #[derive(Default)]
@@ -1640,6 +1642,18 @@ pub trait Adapter: Send {
     /// `Err` withdraws the request, saying why, and leaves the running
     /// process as it was.
     fn take_restart(&mut self) -> Option<Result<ProviderRestart, String>> {
+        None
+    }
+    /// Starts a conversation of its own, called `name`, that holds what came
+    /// before the reader's message `item` and nothing from it on. This one
+    /// stays as it is. The new one is either left for [`Self::take_branch`],
+    /// or told of by an [`Event::Forked`].
+    fn branch_before(&mut self, _item: &str, _name: &str) -> Result<Step, String> {
+        Err(crate::chat::BRANCHES_ELSEWHERE.into())
+    }
+    /// A copy of the conversation that [`Self::branch_before`] asked for,
+    /// which the actor has made beside it.
+    fn take_branch(&mut self) -> Option<Branch> {
         None
     }
     /// Whether `frame`, one of this adapter's queued writes, is a request it

@@ -30,6 +30,7 @@ use std::{
 };
 #[cfg(test)]
 use std::{os::unix::process::CommandExt, process::Command as Process};
+mod branching;
 mod change_file;
 mod child_diagnostics;
 mod child_excerpt;
@@ -161,6 +162,9 @@ fn session_id_if_available<T>(
 }
 /// How many prompts may await the provider's own answer at once.
 const MAX_PROMPT_REPLIES: usize = 64;
+/// How long the asker waits for a conversation made from this one: longer than
+/// [`branching`] gives the provider, so that it hears how that went.
+const BRANCH_ACKNOWLEDGEMENT: Duration = Duration::from_secs(65);
 /// How long a caller waits for the actor to acknowledge a command before its
 /// outcome is unknown.
 const COMMAND_ACKNOWLEDGEMENT: Duration = Duration::from_secs(10);
@@ -367,6 +371,12 @@ enum ActorCommand {
     /// Stops one task left running, by its `item`; see
     /// [`super::protocol::Adapter::stop_task`].
     StopTask(String),
+    /// See [`super::protocol::Adapter::branch_before`]. It is answered once
+    /// the new conversation is made, or why it wasn't is known.
+    BranchBefore {
+        item: String,
+        name: String,
+    },
 }
 
 impl ActorCommand {
@@ -1449,6 +1459,9 @@ struct Actor {
     /// adapter knows only the provider's own.
     request_ids: request_ids::RequestIds,
     login_probe: Option<login_probe::Probe>,
+    branching: Option<branching::Branching>,
+    /// Whoever asked for the conversation now being made from this one.
+    branch_asked: Option<CommandReply>,
     dirty: bool,
     activity: ActivityState,
     /// What was last published beside `activity`.

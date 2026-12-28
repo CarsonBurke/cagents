@@ -801,6 +801,49 @@ fn a_message_claude_lost_is_shown_and_never_sent_again() {
     }
 }
 
+/// Asks for a new chat from before one of the reader's messages: whether that
+/// is begun, or why not.
+fn edits(adapter: &mut Claude) -> Result<(), String> {
+    adapter.transcripts = Some(("/config".into(), "/project".into()));
+    adapter.session_id = Some("11111111-1111-4111-8111-111111111111".into());
+    adapter.branch_message("aaaaaaaa-0000-4000-8000-000000000003:0", "Edited")?;
+    assert!(adapter.branch.take().is_some());
+    Ok(())
+}
+
+/// A message Claude Code lost is kept in case it starts after all. Until then
+/// earlier messages can still be edited, but not while it can be on its way.
+#[test]
+fn a_lost_message_does_not_keep_others_from_being_edited() {
+    let (mut adapter, _, _) = handed_over(true);
+    idle(&mut adapter);
+    let asked = expire(&mut adapter);
+    reply(&mut adapter, &asked, "cancel_async_message", None);
+    assert!(edits(&mut adapter).unwrap_err().starts_with("Wait for"));
+    expire(&mut adapter);
+    assert_eq!(given_back(&adapter), ["first"]);
+    assert_eq!(edits(&mut adapter), Ok(()));
+}
+
+/// Waiting sends none of these, so what does is said instead.
+#[test]
+fn an_edit_says_what_to_do_with_messages_that_wait_for_the_reader() {
+    let mut adapter = working();
+    queue(&mut adapter, "later", PromptMode::Queue, true);
+    assert!(edits(&mut adapter).unwrap_err().starts_with("Wait for"));
+    adapter.activity.set_reserved(false);
+    for (state, remedy) in [
+        (BufferedState::ForReader, "Send or remove them"),
+        (BufferedState::ForUsageLimit, "Send or remove them"),
+        (BufferedState::ForSignIn, "Sign in or remove them"),
+        (BufferedState::NextTurn, "Wait for"),
+    ] {
+        adapter.held_state = state;
+        let refused = edits(&mut adapter).unwrap_err();
+        assert!(refused.contains(remedy), "{state:?}: {refused}");
+    }
+}
+
 /// The turn a message is for can compact before it says that the message
 /// started. Claude Code is at work then, so its not having the message ends
 /// nothing: that turn's own result does, and shows the message.
