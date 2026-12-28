@@ -769,7 +769,7 @@ fn discarding_automation_draft_restores_keyboard_focus() {
 /// Resume and Run now in a bot's inspector open Automations and, over unsaved
 /// changes there, the question of discarding them. No scroll reaches the panes
 /// beneath that, so Automations has to come into view after it, with what was
-/// asked of the bot on it.
+/// asked of the bot on it, or with the changes that are kept.
 #[test]
 fn a_pane_opened_with_a_dialog_is_in_view_once_that_closes() {
     use super::super::tests::AppFrames;
@@ -814,24 +814,32 @@ fn a_pane_opened_with_a_dialog_is_in_view_once_that_closes() {
         }
     };
 
-    let mut app = super::super::tests::context_inspector_test_app(true);
-    app.workspace.resize_viewport(1_300.0);
-    app.settings.default_column_fraction = 1.0;
-    let beside = app.workspace.focused().unwrap();
-    drop(app.open_utility_card(CardKind::Automations));
-    let automations = app.workspace.focused().unwrap();
-    go_to(&mut app, beside);
-    let mut frames = AppFrames::new();
-    assert_eq!(offset(&mut app, &mut frames), 0.0);
-    go_to(&mut app, automations);
-    assert!(app.workspace.camera().offset() > 0.0);
-    assert_eq!(offset(&mut app, &mut frames), 0.0);
+    let answers: [(fn(u64) -> Action, bool); 2] =
+        [(Action::DiscardDraft, false), (Action::KeepDraft, true)];
+    for (answer, keeps_draft) in answers {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        app.workspace.resize_viewport(1_300.0);
+        app.settings.default_column_fraction = 1.0;
+        let beside = app.workspace.focused().unwrap();
+        drop(app.open_utility_card(CardKind::Automations));
+        let automations = app.workspace.focused().unwrap();
+        go_to(&mut app, beside);
+        let mut frames = AppFrames::new();
+        assert_eq!(offset(&mut app, &mut frames), 0.0);
+        go_to(&mut app, automations);
+        assert!(app.workspace.camera().offset() > 0.0);
+        assert_eq!(offset(&mut app, &mut frames), 0.0);
 
-    let generation = open_dirty_draft_prompt(&mut app, &mut frames, Action::CancelEdit);
-    let discard = app.update(Message::AutomationUi(Action::DiscardDraft(generation)));
-    assert!(!app.modal_is_open());
-    frames.settle(&mut app, discard);
-    assert!(offset(&mut app, &mut frames) > 0.0);
+        let generation = open_dirty_draft_prompt(&mut app, &mut frames, Action::CancelEdit);
+        let closed = app.update(Message::AutomationUi(answer(generation)));
+        assert!(!app.modal_is_open());
+        assert_eq!(app.automation_ui.has_draft(), keeps_draft);
+        frames.settle(&mut app, closed);
+        assert!(
+            offset(&mut app, &mut frames) > 0.0,
+            "in view, with the draft kept: {keeps_draft}"
+        );
+    }
 }
 
 /// When another modal sits beneath the draft discard prompt, keeping or

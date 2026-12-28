@@ -1078,8 +1078,13 @@ impl Cagents {
             let focus = if self.modal_is_open() || !self.automation_ui.has_draft() {
                 self.focus_after_dialog()
             } else {
-                iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
-                    .map(cosmic::Action::App)
+                // Automations may have been opened along with the question,
+                // whose dialog kept every scroll from the panes.
+                Task::batch([
+                    iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
+                        .map(cosmic::Action::App),
+                    self.synchronize_workspace_scroll(),
+                ])
             };
             Task::batch([focus, task, refresh_inspector])
         } else {
