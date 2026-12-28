@@ -930,7 +930,7 @@ fn beyond_lineage(
     }
     if matches!(access, Access::Input(_)) {
         // Whoever types logs it, once the terminal has it: see
-        // [`typing_elsewhere`].
+        // [`acting_elsewhere`].
         return elsewhere(host, terminal)?
             .admits_typing()
             .map_err(|why| denied(format!("Terminal {terminal} {why}")));
@@ -939,17 +939,18 @@ fn beyond_lineage(
     Ok(())
 }
 
-/// The act of typing into `terminal`, when `client_id` acts for an agent that
-/// doesn't control it.
-pub(in crate::host) fn typing_elsewhere(
+/// The act of a `request` that `terminal` takes as input, when `client_id` acts
+/// for an agent that doesn't control it.
+pub(in crate::host) fn acting_elsewhere(
     host: &SharedHost,
     client_id: ClientId,
     terminal: TerminalId,
+    request: &'static str,
 ) -> Option<Act> {
     let lineage = acting_for(host, client_id)?;
     // One that can't be read is logged rather than left out.
     (!matches!(controls(host, lineage, terminal), Ok(Some(_))))
-        .then(|| Act::by(Some(lineage), "type_in_terminal", terminal.to_string()))
+        .then(|| Act::by(Some(lineage), request, terminal.to_string()))
 }
 
 /// What a terminal of another session is to an agent that would type there.
