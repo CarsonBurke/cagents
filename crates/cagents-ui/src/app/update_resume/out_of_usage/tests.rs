@@ -287,6 +287,61 @@ fn a_turn_that_begins_or_ends_changes_what_the_row_says_of_the_wait() {
     }
 }
 
+/// A chat off screen isn't sent its turns, only what its agent does. The
+/// candidates say the same of it as its row.
+#[test]
+fn a_turn_off_screen_changes_what_is_said_of_the_wait() {
+    use crate::{
+        agent::ActivityState,
+        app::{chat_ui::Action, projection_oracle::disable_settling},
+        candidates_ui::Halt,
+        chat::{Snapshot, client::Wake},
+        work_ui::Layout,
+    };
+    for turn_ran in [false, true] {
+        let (mut app, [card], [chat]) = app_with(["chat"]);
+        app.settings.candidates_enabled = true;
+        drop(app.update_work_ui(crate::work_ui::Action::Layout(Layout::Candidates)));
+        let snapshot = Snapshot {
+            session_id: Some("chat".into()),
+            ready: true,
+            busy: turn_ran,
+            generation: 1,
+            ..Snapshot::default()
+        };
+        crate::app::chat_ui::show_chat_snapshot_for_test(&mut app, card, snapshot);
+        let runtime = chat_runtime_mut(&mut app, card);
+        let _ = runtime.set_visible(false);
+        let (target, handle) = (runtime.target, runtime.handle().unwrap().clone());
+        app.limit_waits_told(vec![wait(chat, LimitWaitState::Waiting)]);
+        drop(app.project_workspace(false));
+        disable_settling();
+        for (state, waits) in [
+            (ActivityState::Working, false),
+            (ActivityState::Idle, true),
+            (ActivityState::Approval, false),
+            (ActivityState::LeftRunning, true),
+        ] {
+            handle.observe_activity_for_test(state);
+            drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Activity))));
+            let row = crate::sidebar::ChatRow::Card(card);
+            assert_eq!(
+                app.sidebar_state.row_unfinished(row).is_some(),
+                waits,
+                "{state:?}, turn_ran: {turn_ran}"
+            );
+            assert_eq!(
+                matches!(
+                    app.candidates_ui.halted().get(&chat),
+                    Some(Halt::OutOfUsage(_))
+                ),
+                waits,
+                "{state:?}, turn_ran: {turn_ran}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_notice_names_every_conversation_that_was_not_started() {
     let labels = ["login", "ci", "notes"].map(str::to_owned);

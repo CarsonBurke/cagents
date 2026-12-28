@@ -1163,8 +1163,9 @@ impl PendingCompletedChatQueues {
 pub(super) struct State {
     channel_names: HashMap<Target, ChannelNameObservation>,
     /// What the full projection last read of each chat for the rows that
-    /// speak for it.
-    pub(super) projected_readings: HashMap<CardId, super::standing::ChatReading>,
+    /// speak for it, or nothing where some rows were refreshed since from
+    /// something else.
+    pub(super) projected_readings: HashMap<CardId, Option<super::standing::ChatReading>>,
     /// Opening-name reads belonging to each pane's conversation.
     opening_names: HashMap<(CardId, String), opening_name::ReadState>,
     /// The Muse conversations whose saved titles were checked.

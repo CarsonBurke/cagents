@@ -176,6 +176,8 @@ pub(super) struct Snapshot {
     source_reads: String,
     /// The open palette's results, which name panes as their chrome does.
     palette: String,
+    /// What the candidates say keeps each agent from finishing its work.
+    candidate_halts: HashMap<TerminalId, crate::candidates_ui::Halt>,
 }
 
 impl Snapshot {
@@ -242,6 +244,7 @@ impl Snapshot {
                 app.history_ui.projection_view(),
             ),
             palette: app.palette.projection_view(),
+            candidate_halts: app.candidates_ui.halted().clone(),
         }
     }
 
@@ -284,6 +287,7 @@ impl Snapshot {
             terminal_finds,
             source_reads,
             palette,
+            candidate_halts,
         );
         differences
     }

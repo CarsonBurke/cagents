@@ -2555,6 +2555,23 @@ fn scrolling_a_stopping_chat_away_changes_its_row() {
     assert_eq!(projections(), before + 2);
 }
 
+/// Another chat's change can refresh the rows alone while this one's snapshot
+/// is away. Once it is back it says what the full projection last read, though
+/// not what its row does.
+#[test]
+fn a_row_refreshed_while_a_stopping_chat_was_away_is_corrected_on_its_return() {
+    use crate::app::projection_oracle::disable_settling;
+    let (mut app, card, target) = stopping_app();
+    drop(app.project_workspace(false));
+    disable_settling();
+    let _ = chat_runtime_mut(&mut app, card).set_visible(false);
+    app.refresh_sidebar_channels();
+    assert_eq!(row_says(&app, card), "1 agent working");
+    let _ = chat_runtime_mut(&mut app, card).set_visible(true);
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Activity))));
+    assert_eq!(row_says(&app, card), "1 agent stopping");
+}
+
 /// The client is dead before the window hears that its connection ended, so
 /// its runtime says the same before and after that wake.
 #[test]
