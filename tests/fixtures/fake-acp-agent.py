@@ -1524,26 +1524,25 @@ class Agent:
         return "end_turn"
 
     def cron(self, session, end):
-        """Antigravity's `schedule` and `manage_task`. Their inputs, and that
-        the output names the task in full, are as its 1.6.4 saves them; how
-        its ACP server reports the two calls is not recorded."""
-        task = f"{session.id}/task-7"
+        """Antigravity 1.6.4's `schedule` and `manage_task`, as recorded from
+        its ACP server: the call that sets a job goes on for as long as the
+        job, and neither call reports an output."""
+        def report(kind, call, name, arguments, status):
+            session.update({"sessionUpdate": kind, "toolCallId": call, "name": name,
+                            "title": f"Run {name}", "kind": "other", "status": status,
+                            "args": arguments, "rawInput": arguments})
         if end:
-            name, arguments = "manage_task", {"Action": "kill", "TaskId": task}
-            output = f"Ended {task}."
+            call = str(uuid.uuid4())
+            arguments = {"Action": "kill", "TaskId": f"{session.id}/task-7"}
+            report("tool_call", call, "manage_task", arguments, "in_progress")
+            report("tool_call_update", call, "manage_task", arguments, "completed")
+            job, arguments = self.job
+            report("tool_call_update", job, "schedule", arguments, "completed")
         else:
-            name, arguments = "schedule", {"CronExpression": "*/20 * * * *",
-                                           "Prompt": "Look at the build again."}
-            output = f"Started {task}."
-        call = "call_" + str(uuid.uuid4().int)[:19]
-        session.update({"sessionUpdate": "tool_call", "toolCallId": call, "name": name,
-                        "title": name, "kind": "other", "status": "in_progress",
-                        "rawInput": arguments})
-        session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
-                        "status": "completed",
-                        "content": [{"type": "content",
-                                     "content": {"type": "text", "text": output}}]})
-        self.say(session, output)
+            self.job = (str(uuid.uuid4()), {"CronExpression": "*/20 * * * *",
+                                            "Prompt": "Look at the build again."})
+            report("tool_call", self.job[0], "schedule", self.job[1], "in_progress")
+        self.say(session, "Ended it." if end else "Set it.")
 
     def foreground(self, session):
         """Antigravity's `run_command` within its `WaitMsBeforeAsync`: the

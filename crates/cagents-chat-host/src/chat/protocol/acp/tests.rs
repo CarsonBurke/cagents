@@ -11544,7 +11544,7 @@ fn a_prompt_left_unanswered_by_a_stop_does_not_hold_a_restart() {
 fn a_job_set_in_the_running_process_is_pending() {
     let job = |id: &str| {
         json!({"sessionUpdate": "tool_call", "toolCallId": id, "name": "schedule",
-            "status": "completed", "rawInput": {"CronExpression": "* * * * *", "Prompt": "Look"}})
+            "status": "in_progress", "rawInput": {"CronExpression": "* * * * *", "Prompt": "Look"}})
     };
     let new = agy_new();
     let session = new["sessionId"].as_str().unwrap();

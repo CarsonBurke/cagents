@@ -401,6 +401,8 @@ fn a_process_that_keeps_a_job_is_not_parked() {
     };
     owner.0.refresh_state().unwrap();
     assert!(!retire(&owner.0.state()));
+    // One that ended as soon as it had started wouldn't be believed.
+    std::thread::sleep(Duration::from_secs(1));
     owner.ask("Now end the cron");
     eventually(&owner.0, retire);
     owner.finish();
