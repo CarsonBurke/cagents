@@ -657,14 +657,21 @@ printf '%s\\n' "$answer"
 
     def test_a_part_starts_from_the_output_of_the_workflow_that_builds_it(self):
         run = {"id": 9, "head_branch": "main", "repository_id": 94, "head_repository_id": 94}
-        listed = {"artifacts": [{"id": 5, "created_at": "2026-12-26T00:00:00Z", "expired": False, "workflow_run": run}]}
+        listed = {"artifacts": [{"id": 5, "created_at": "2026-12-26T00:00:00Z", "expired": False, "workflow_run": run,
+                                 "size_in_bytes": 4, "digest": "sha256:0"}]}
         for shard, name in (("macos-15-ui", "release-macos.yml"), ("linux-core", "release.yml")):
             for path in ("release.yml", "release-macos.yml"):
                 with self.subTest(shard=shard, path=path):
-                    self.run_script([str(ROOT / "scripts/release-warm"), "start", shard, "--target", str(self.root / "target"),
-                                     "--state", str(self.root / "state")],
-                                    listed, {"event": "workflow_dispatch", "path": f".github/workflows/{path}"}, "fails")
-                    self.assertEqual("/actions/artifacts/5/zip" in (self.root / "gh.log").read_text(), path == name)
+                    result, _ = self.run_script(
+                        [str(ROOT / "scripts/release-warm"), "start", shard, "--target", str(self.root / "target"),
+                         "--state", str(self.root / "state")],
+                        listed, {"event": "workflow_dispatch", "path": f".github/workflows/{path}"}, "fails")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    asked = (self.root / "gh.log").read_text().splitlines()
+                    self.assertTrue(asked[0].endswith(f"&name=release-warm-{shard}"), asked)
+                    # The download asks for the token first, and gets none here, so it reaches no network.
+                    self.assertEqual(asked[2:], ["auth token"] if path == name else [])
+                    self.assertEqual("no run of main left any output" in result.stdout, path != name, result.stdout)
 
     COMMIT = "c" * 40
 
