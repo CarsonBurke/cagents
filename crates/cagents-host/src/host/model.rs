@@ -2395,6 +2395,34 @@ fn create_private_directory(path: &Path) -> io::Result<()> {
     }
 }
 
+/// The identity is minted by what makes the store rather than in `at`, because
+/// only that can tell a store being created from one being reopened: the ignored
+/// insert is what makes minting happen exactly once, and a reopened registry has
+/// to keep the identity every window recorded against it.
+fn mint_identity(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute(
+        "INSERT OR IGNORE INTO metadata(
+             key, identity, sequence, next_project_ordinal, next_channel_ordinal
+         ) VALUES (0, ?1, 0, 1, 1)",
+        [Uuid::new_v4().to_string()],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+/// Makes an empty store what [`migrate_through`] makes of one, at once: with no
+/// row to carry over, only the last layout counts and the rows that start it.
+fn create(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    schema::lay_out(tx)?;
+    mint_identity(tx)?;
+    // SQLite draws `randomblob` from the operating system's entropy.
+    tx.execute_batch(
+        "INSERT INTO mailbox_key(key, secret) VALUES (0, randomblob(32));
+         INSERT INTO view_revision_clock(id, last) VALUES (1, 0);",
+    )
+    .map_err(|error| error.to_string())
+}
+
 /// Runs the published migration bodies inside the caller's writer transaction.
 /// The header is published only after every body and the final layout validate.
 fn migrate_through(
@@ -2442,17 +2470,7 @@ fn migrate_through(
         tx.execute_batch("ALTER TABLE projects ADD COLUMN kind TEXT NOT NULL DEFAULT 'git' CHECK(kind IN ('git', 'folder'));")
             .map_err(|error| error.to_string())?;
     }
-    // The identity is minted here rather than in `at`, because this is the only
-    // place that can tell a store being created from one being reopened: the
-    // ignored insert is what makes minting happen exactly once, and a reopened
-    // registry has to keep the identity every window recorded against it.
-    tx.execute(
-        "INSERT OR IGNORE INTO metadata(
-             key, identity, sequence, next_project_ordinal, next_channel_ordinal
-         ) VALUES (0, ?1, 0, 1, 1)",
-        [Uuid::new_v4().to_string()],
-    )
-    .map_err(|error| error.to_string())?;
+    mint_identity(tx)?;
     if version < 1 && target >= 1 {
         execution::migrate(tx)?;
         schema::migration_checkpoint(1)?;
