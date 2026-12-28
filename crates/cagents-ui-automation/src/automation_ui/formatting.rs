@@ -3,243 +3,8 @@
 use super::*;
 use crate::chat::permission_mode;
 
-/// What starts `automation`, and when it runs next, on a line. Being on is
-/// the rule and goes without saying.
-pub(super) fn standing(
-    automation: &Automation,
-    zone: Option<&jiff::tz::TimeZone>,
-    calendar: &Calendar,
-) -> String {
-    let definition = &automation.definition;
-    let mut facts: Vec<Cow<'_, str>> = Vec::with_capacity(4);
-    if !automation.enabled {
-        facts.push("Paused".into());
-    }
-    let directory = &definition.agent.target.directory;
-    match &definition.when {
-        When::Schedule(schedule) => {
-            facts.push(schedule_description(schedule, zone, calendar).into());
-            if let Some(next) = &automation.next {
-                facts.push(format!("Next: {}", next_moment(calendar, next, zone)).into());
-            }
-            if !definition.bot.project_agnostic {
-                facts.push(crate::ui_controls::display_path(directory));
-            }
-        }
-        When::PermissionPrompt { scope }
-        | When::PullRequestMerged { scope }
-        | When::StewardQueue { scope, .. } => {
-            let event = definition.when.event_summary().unwrap_or_default();
-            match scope {
-                PromptScope::Everywhere => facts.push(format!("{event}, in every project").into()),
-                // Which one is told by its folder.
-                PromptScope::Project => {
-                    facts.push(event.into());
-                    facts.push(crate::ui_controls::display_path(directory));
-                }
-            }
-            if let When::StewardQueue { at_once, .. } = &definition.when {
-                facts.push(format!("Up to {at_once} at once").into());
-            }
-        }
-        When::External { .. } | When::ShellCommand { .. } => {
-            facts.push(definition.when.trigger_summary().into());
-            if !definition.bot.project_agnostic && !directory.as_os_str().is_empty() {
-                facts.push(crate::ui_controls::display_path(directory));
-            }
-        }
-    }
-    if !definition.bot.extra_triggers.is_empty() {
-        let count = definition.bot.extra_triggers.len();
-        facts.push(if count == 1 {
-            "+1 trigger".into()
-        } else {
-            format!("+{count} triggers").into()
-        });
-    }
-    facts.join(" · ")
-}
-
-/// `automation`'s settings: what the line at the top of its page leaves out.
-/// `checkout` is the main checkout of the project `automation` runs in.
-pub(super) fn launch_description<'a>(
-    automation: &'a Automation,
-    checkout: &std::path::Path,
-    mut accounts: impl Iterator<Item = &'a AccountChoice>,
-    calendar: &Calendar,
-) -> Element<'a, Action> {
-    let definition = &automation.definition;
-    let account = match &definition.agent.account {
-        None => AUTO,
-        Some(saved) => accounts
-            .find(|account| account.id == *saved)
-            .map_or("Saved account is unavailable", |account| {
-                account.label.as_str()
-            }),
-    };
-    let agent = &definition.agent;
-    let directory = crate::ui_controls::display_path(&agent.target.directory);
-    let place = if checkout == agent.target.directory {
-        directory
-    } else {
-        format!("{directory}, a worktree of {}", folder_name(checkout)).into()
-    };
-    let mut facts: Vec<(&'static str, String)> = Vec::new();
-    if definition.when.is_shell_command() || definition.when.labeled_external().is_some() {
-        facts.push(("Trigger", trigger_in_full(&definition.when, calendar)));
-    }
-    // Each has a place of its own, so that no line of a command can pass for
-    // another trigger.
-    facts.extend(
-        definition
-            .bot
-            .extra_triggers
-            .iter()
-            .map(|when| ("Also", trigger_in_full(when, calendar))),
-    );
-    facts.extend([
-        (
-            "Runs in",
-            match &definition.when {
-                // As the automation's page says it.
-                When::StewardQueue { scope, .. } => format!(
-                    "Each item's worktree. One without a worktree runs in {place}{}",
-                    match scope {
-                        PromptScope::Everywhere => ", or in its own project's folder",
-                        PromptScope::Project => "",
-                    }
-                ),
-                _ => place.into_owned(),
-            },
-        ),
-        (
-            "Agent",
-            format!(
-                "{}{} · Account: {account}",
-                provider_index(agent.provider).map_or(agent.provider.label(), |index| {
-                    AUTOMATION_PROVIDERS[index].label()
-                }),
-                // Its own defaults go without saying.
-                [&agent.model, &agent.reasoning_effort]
-                    .into_iter()
-                    .flatten()
-                    .map(|chosen| format!(" · {chosen}"))
-                    .collect::<String>(),
-            ),
-        ),
-        ("Permissions", permissions_in_full(definition)),
-    ]);
-    if definition.session_mode == SessionMode::Reuse {
-        facts.push((
-            "Chat",
-            match definition.reuse_minutes {
-                None => "Runs continue in the same agent.".to_owned(),
-                Some(minutes) => format!(
-                    "Runs continue in the same agent, starting a new one after {} idle.",
-                    reuse_time_label(Some(minutes))
-                ),
-            },
-        ));
-    }
-    facts.extend(precheck_in_full(definition).map(|first| ("First runs", first)));
-    if let Some(command) = &definition.command {
-        facts.push((
-            "Command",
-            format!(
-                "{}{}\nA run follows its instructions as they are when it starts. They now read as below.",
-                command.name,
-                command
-                    .input
-                    .as_ref()
-                    .map(|input| format!(" · {input}"))
-                    .unwrap_or_default()
-            ),
-        ));
-    }
-    // An agent may have written them.
-    let shown = crate::hidden_text::reveal(&definition.prompt);
-    if shown.is_some() || hides_in_command(definition) {
-        facts.push(("Note", crate::hidden_text::NOTE.to_owned()));
-    }
-    facts.push((
-        "Instructions",
-        shown.unwrap_or_else(|| definition.prompt.clone()),
-    ));
-    fact_rows(facts)
-}
-
-/// What there is to know of a bot, each under its name.
-pub(super) fn fact_rows<'a, Message: 'a>(
-    facts: Vec<(&'static str, String)>,
-) -> Element<'a, Message> {
-    widget::column::with_children(facts.into_iter().map(|(name, value)| {
-        widget::row::with_children(vec![
-            widget::container(
-                crate::design::body(name)
-                    .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
-            )
-            .width(Length::Fixed(FACT_NAME_WIDTH))
-            .into(),
-            // A command can go on without a place to break, and nothing of it
-            // may run past the edge.
-            crate::design::body(value)
-                .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
-                .width(Length::Fill)
-                .into(),
-        ])
-        .spacing(space::M)
-        .into()
-    }))
-    .spacing(space::S)
-    .width(Length::Fill)
-    .into()
-}
-
-/// What the agent of `definition` may do, and what becomes of a run that asks.
-pub(super) fn permissions_in_full(definition: &Definition) -> String {
-    let agent = &definition.agent;
-    format!(
-        "{}. {}",
-        permission_label(agent.provider, agent.permission_mode.as_deref()),
-        if definition.when.answers_prompts() {
-            "It can read files but change nothing.".to_owned()
-        } else {
-            permission_effect(
-                agent.provider,
-                agent.permission_mode.as_deref(),
-                while_asking(
-                    definition.when.stewards(),
-                    matches!(definition.when, When::PullRequestMerged { .. }),
-                ),
-            )
-        }
-    )
-}
-
-/// The command it runs before each run, all of it.
-pub(super) fn precheck_in_full(definition: &Definition) -> Option<String> {
-    let precheck = definition.precheck.as_ref()?;
-    Some(format!(
-        "For up to {} seconds:\n{}",
-        precheck.timeout_seconds,
-        command_in_full(&precheck.command)
-    ))
-}
-
-/// Whether a command that `definition` runs holds what draws nothing.
-pub(super) fn hides_in_command(definition: &Definition) -> bool {
-    let hides = |command: &str| crate::hidden_text::reveal_command(command).is_some();
-    definition
-        .precheck
-        .as_ref()
-        .is_some_and(|precheck| hides(&precheck.command))
-        || definition
-            .all_triggers()
-            .any(|when| matches!(when, When::ShellCommand { command, .. } if hides(command)))
-}
-
 /// A command as a person agrees to it: every line, with nothing hidden.
-fn command_in_full(command: &str) -> Cow<'_, str> {
+pub(super) fn command_in_full(command: &str) -> Cow<'_, str> {
     crate::hidden_text::reveal_command(command).map_or(Cow::Borrowed(command), Cow::Owned)
 }
 
@@ -252,7 +17,8 @@ pub(super) fn trigger_in_full(when: &When, calendar: &Calendar) -> String {
             interval_seconds,
             timeout_seconds,
         } => format!(
-            "Every {interval_seconds} seconds, for up to {timeout_seconds} seconds:\n{}",
+            "{}:\n{}",
+            tried(*interval_seconds, *timeout_seconds),
             command_in_full(command)
         ),
         _ => when.labeled_external().unwrap_or_else(|| {
@@ -261,12 +27,41 @@ pub(super) fn trigger_in_full(when: &When, calendar: &Calendar) -> String {
     }
 }
 
+/// How often a command that starts runs is tried, and for how long.
+pub(super) fn tried(interval_seconds: u32, timeout_seconds: u32) -> String {
+    let every = lasting(interval_seconds);
+    format!(
+        "Every {}, for up to {}",
+        every.strip_prefix("1 ").unwrap_or(&every),
+        lasting(timeout_seconds)
+    )
+}
+
+/// `seconds` in the largest unit that says them whole, as `5 minutes`.
+pub(super) fn lasting(seconds: u32) -> String {
+    let (count, unit) = match seconds {
+        0 => (0, "second"),
+        _ if seconds.is_multiple_of(3600) => (seconds / 3600, "hour"),
+        _ if seconds.is_multiple_of(60) => (seconds / 60, "minute"),
+        _ => (seconds, "second"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural}")
+}
+
 /// What to know of `definition` before it is turned on, if anything.
 pub(super) fn enabling_note(definition: &Definition) -> Option<String> {
     use crate::candidates::steward::Mode::Merge;
     let when = &definition.when;
     let event = when.event_summary().unwrap_or_default();
-    let note = if when.answers_prompts() {
+    // What a built-in is for is said above it, and says some of this.
+    let described = definition
+        .builtin
+        .as_ref()
+        .is_some_and(|it| builtin::description(&it.key).is_some());
+    let note = if when.answers_prompts() && described {
+        "Its agent reads each waiting prompt and the chat's recent messages, and runs read-only. You can turn it off for any chat from its prompt.".into()
+    } else if when.answers_prompts() {
         "Its agent reads each waiting prompt and the chat's recent messages, then approves, denies or answers it as you would, or leaves it for you. It runs read-only. You can answer any prompt first, and turn it off for any chat from its prompt.".into()
     } else if when.stewards() {
         format!(
@@ -277,6 +72,9 @@ pub(super) fn enabling_note(definition: &Definition) -> Option<String> {
         )
     } else {
         let merges = matches!(when, When::PullRequestMerged { .. }).then(|| {
+            if described {
+                return "Only a worktree still at the commit that merged counts, and only merges from now on. With no window open, a run can start up to about ten minutes after the merge.".to_owned();
+            }
             format!(
                 "{event}, it runs once for that merge, told which pull request and worktree. Only a worktree still at the commit that merged counts, and only merges from now on. With no window open, a run can start up to about ten minutes after the merge."
             )
@@ -306,9 +104,6 @@ pub(super) fn enabling_effect(definition: &Definition) -> String {
     }
     said.join(" ")
 }
-
-/// The column that names what an automation starts with.
-const FACT_NAME_WIDTH: f32 = 84.0;
 
 /// What an agent of `provider` started with permission `mode` is said to have.
 pub fn permission_label(provider: Provider, mode: Option<&str>) -> &str {
@@ -389,15 +184,15 @@ pub(super) fn last_system_pause(
 /// What the header's progress says a command in flight is doing.
 pub(super) fn progress_label(pending: Pending) -> &'static str {
     match pending {
-        Pending::List { .. } => "Loading automations…",
-        Pending::Show { .. } => "Loading automation…",
-        Pending::Reload => "Loading automation…",
-        Pending::Save | Pending::Resave | Pending::CheckSave => "Saving automation…",
-        Pending::EnableSaved { .. } => "Enabling automation…",
+        Pending::List { .. } => "Loading bots…",
+        Pending::Show { .. } => "Loading bot…",
+        Pending::Reload => "Loading bot…",
+        Pending::Save | Pending::Resave | Pending::CheckSave => "Saving bot…",
+        Pending::EnableSaved { .. } => "Enabling bot…",
         Pending::Mutate
         | Pending::CheckFolder(_)
         | Pending::SaveFolder(_)
-        | Pending::ResumeFolder(_) => "Updating automation…",
+        | Pending::ResumeFolder(_) => "Updating bot…",
         Pending::History { .. } => "Loading run history…",
         Pending::Lifecycle { .. } => "Loading lifecycle…",
         Pending::ViewRun | Pending::RefreshRun { background: false } => "Loading run…",
@@ -405,8 +200,8 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
         // Of the background reads only the automation's own draws progress,
         // when its controls wait for it; the others name themselves should
         // one ever be shown.
-        Pending::RefreshList | Pending::RefreshLoadedList(_) => "Refreshing automations…",
-        Pending::RefreshAutomation => "Refreshing automation…",
+        Pending::RefreshList | Pending::RefreshLoadedList(_) => "Refreshing bots…",
+        Pending::RefreshAutomation => "Refreshing bot…",
         Pending::PauseCause { .. } | Pending::RefreshLifecycle { .. } | Pending::Agreed { .. } => {
             "Loading lifecycle…"
         }
@@ -531,23 +326,6 @@ pub(super) fn button(
     }
     button.into()
 }
-pub(super) fn button_owned(
-    label: String,
-    action: Action,
-    enabled: bool,
-) -> Element<'static, Action> {
-    // List and history entries can span several lines. Standard buttons reserve
-    // a single-line height, hiding target and scheduling details.
-    let mut button = widget::button::custom(crate::design::body(label.clone()))
-        .name(label)
-        .padding(space::M)
-        .class(crate::sidebar::sidebar_button_style(false))
-        .height(Length::Shrink);
-    if enabled {
-        button = button.on_press(action);
-    }
-    button.width(Length::Fill).into()
-}
 /// What a foreground read or command in flight is waiting for, as a spinner
 /// with its name: the pane's own reads keep it current, so it is not a
 /// control.
@@ -604,16 +382,6 @@ pub fn draft_dialog_discard_id() -> widget::Id {
 pub fn draft_editor_focus_id() -> widget::Id {
     widget::Id::new("automation-draft.instructions")
 }
-/// Which project a list row's automation belongs to. One an event in every
-/// project starts belongs to none: its agent runs in whichever is open.
-pub(super) fn scope_label(row: &Summary) -> std::borrow::Cow<'_, str> {
-    match row.event.as_ref().and_then(When::scope) {
-        Some(PromptScope::Everywhere) => "Every project".into(),
-        _ if row.project_agnostic => "No project".into(),
-        _ => crate::ui_controls::display_path(&row.directory),
-    }
-}
-
 /// When `milliseconds` falls on the reader's calendar, as `Today at 08:30`.
 pub(super) fn moment(calendar: &Calendar, milliseconds: u64) -> String {
     crate::ui_controls::timestamp_ms(milliseconds)

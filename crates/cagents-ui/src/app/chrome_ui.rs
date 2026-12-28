@@ -3352,6 +3352,19 @@ impl Cagents {
             .map_or_else(generic, crate::ui_controls::provider_icon)
     }
 
+    /// [`Self::card_icon`] as a tab draws it, or the chip of the bot whose page
+    /// it is.
+    fn card_mark(&self, id: CardId) -> Element<'_, Message> {
+        let bot = self
+            .card_state(id)
+            .filter(|card| card.kind == CardKind::Automations)
+            .and_then(|_| self.automation_ui.shown_bot());
+        match bot {
+            Some(bot) => sidebar::bot_chip(bot, f32::from(design::ROW_ICON_SIZE), false),
+            None => self.card_icon(id).icon().size(design::ROW_ICON_SIZE).into(),
+        }
+    }
+
     /// What a tab says about its pane besides its title, if anything: the
     /// line its tip adds and the mark that stands in for the card's own.
     pub(super) fn tab_status(&self, id: CardId, starting: &'static str) -> Option<TabStatus> {
@@ -3499,9 +3512,7 @@ impl Cagents {
                 .icon()
                 .size(design::TAB_STATUS_ICON_SIZE)
                 .into(),
-            Some(TabMark::Own) | None => {
-                self.card_icon(id).icon().size(design::ROW_ICON_SIZE).into()
-            }
+            Some(TabMark::Own) | None => self.card_mark(id),
         };
         let mut title_children = vec![
             widget::container(mark)

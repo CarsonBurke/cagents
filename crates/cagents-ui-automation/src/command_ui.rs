@@ -10,7 +10,7 @@
 use crate::{
     account::AccountId,
     agent::Provider,
-    automation_ui::{AccountChoice, PendingRequests, Section, permission_allows, permission_label},
+    automation_ui::{AccountChoice, permission_allows, permission_label},
     commands::{
         Accepts, Accounts, Change, Command, CreatedBy, Definition, Followers, ProposalSummary,
         Request, Response, RoutingDecision, RunError, RunSummary, Session, Summary, Variant,
@@ -69,8 +69,6 @@ pub enum Field {
 
 #[derive(Debug, Clone)]
 pub enum Action {
-    /// Shows another of the pane's views, which the application draws.
-    Show(Section),
     /// Returns to the list, closing what is open beside it.
     Browse,
     Reload,
@@ -130,8 +128,6 @@ pub enum Effect {
     /// it needs.
     Run(Box<Command>),
     OpenAgent(AgentId),
-    /// Shows another of the pane's views, which the application draws.
-    Show(Section),
     /// Reads the command list again after a failed read.
     Reload,
     /// Opens the shared proposal approval dialog for a pending command request.
@@ -473,7 +469,6 @@ pub struct State {
     rows: Vec<Summary>,
     catalog: Catalog,
     proposals: Vec<ProposalSummary>,
-    automation_requests: usize,
     open: Open,
     history: History,
     /// Something happened to the runs since they were last asked for.
@@ -557,11 +552,9 @@ impl State {
         }
     }
 
-    /// The commands agents asked to save, still waiting, and how many
-    /// automation proposals are waiting so the shared view tabs stay in sync.
-    pub fn set_proposals(&mut self, proposals: &[ProposalSummary], automation_requests: usize) {
+    /// The commands agents asked to save, still waiting.
+    pub fn set_proposals(&mut self, proposals: &[ProposalSummary]) {
         self.proposals = proposals.to_vec();
-        self.automation_requests = automation_requests;
     }
 
     /// The command whose page is open or being read, if one is.
@@ -709,11 +702,10 @@ impl State {
                 self.error = None;
             }
         }
-        if self.busy() && !action.background() && !matches!(action, Action::Show(_)) {
+        if self.busy() && !action.background() {
             return None;
         }
         match action {
-            Action::Show(section) => Some(Effect::Show(section)),
             Action::Reload => Some(Effect::Reload),
             Action::Browse => {
                 if let Some(ask) = self.ask_before_leaving(&action) {
@@ -1244,21 +1236,6 @@ impl State {
         crate::ui_controls::responsive(move |size| self.view_layout(size, &users)).into()
     }
 
-    /// The pane's view switcher, with Commands selected. Leaving for another
-    /// view stays available while a request is in flight.
-    fn view_tabs(&self) -> Vec<crate::ui_controls::ViewTab<'static, Action>> {
-        crate::automation_ui::section_tabs(
-            Section::Commands,
-            PendingRequests {
-                automations: self.automation_requests,
-                commands: self.proposals.len(),
-            },
-            self.is_open().then_some(Action::Browse),
-            false,
-            Action::Show,
-        )
-    }
-
     fn is_open(&self) -> bool {
         self.draft.is_some() || !matches!(self.open, Open::Nothing)
     }
@@ -1298,14 +1275,25 @@ impl State {
                 .on_press_maybe(new)
                 .into()
         };
-        // Tabs that need the room keep it: the controls move beneath.
-        let mut toolbar = crate::ui_controls::pane_toolbar(crate::ui_controls::nested_view_tabs(
-            self.view_tabs(),
-            compact,
-        ))
-        .spacing(space::S)
-        .line_spacing(space::XS)
-        .line_height(crate::design::PRIMARY_CONTROL_SIZE);
+        let title = widget::container(crate::design::display("Commands"))
+            .center_y(Length::Fixed(crate::design::PRIMARY_CONTROL_SIZE));
+        // Beside the list there is nothing to go back to.
+        let back = (width < SIDE_BY_SIDE_WIDTH && self.is_open()).then(|| {
+            crate::ui_controls::icon_button(
+                crate::ui_controls::Icon::ChevronLeft,
+                "Back to commands",
+            )
+            .on_press_maybe((!busy).then_some(Action::Browse))
+        });
+        let title = widget::row::with_capacity(2)
+            .push_maybe(back)
+            .push(title)
+            .spacing(space::XS)
+            .align_y(Alignment::Center);
+        let mut toolbar = crate::ui_controls::pane_toolbar(title)
+            .spacing(space::S)
+            .line_spacing(space::XS)
+            .line_height(crate::design::PRIMARY_CONTROL_SIZE);
         if busy {
             toolbar = toolbar.push(crate::ui_controls::activity_spinner(
                 14.0,
@@ -1678,7 +1666,7 @@ impl State {
             .push(self.definition_facts(definition))
             .push_maybe(match users {
                 Followers::Named { names, .. } => Some(fact(
-                    "Used by automations",
+                    "Used by bots",
                     crate::design::body(names.clone()).into(),
                 )),
                 Followers::Unknown | Followers::Nobody => None,

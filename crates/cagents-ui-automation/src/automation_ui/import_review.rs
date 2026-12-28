@@ -5,7 +5,12 @@
 //! would run and may do before it is added, and every one is added paused:
 //! nothing here can turn one on. Turning it on asks as it does for any bot.
 
-use super::{AUTOMATION_PROVIDERS, COMPACT_HEADER_WIDTH, formatting::*, page};
+use super::{
+    AUTOMATION_PROVIDERS, COMPACT_HEADER_WIDTH,
+    bot_page::{Fact, fact_row, first_runs_fact, hides_text, permissions_fact, trigger_fact},
+    formatting::provider_index,
+    page,
+};
 use crate::{
     agent_execution::{Surface, Target},
     automations::{
@@ -385,9 +390,8 @@ impl ImportReview {
         // What was added is a bot like any other now, with a page of its own.
         if !bot.saved {
             let definition = self.definition(bot);
-            rows.push(
-                field("", "", fact_rows(facts(bot, &definition, calendar))).label_in_control(),
-            );
+            let facts = facts(bot, &definition, calendar).into_iter();
+            rows.extend(facts.map(|fact| fact_row(fact, Vec::new())));
             if let Some(project) = &bot.shared.project
                 && !homeless
             {
@@ -427,7 +431,7 @@ impl ImportReview {
 }
 
 /// What starts `bot`, all it would run, and what it may do.
-fn facts(bot: &Bot, definition: &Definition, calendar: &Calendar) -> Vec<(&'static str, String)> {
+fn facts(bot: &Bot, definition: &Definition, calendar: &Calendar) -> Vec<Fact> {
     let agent = &definition.agent;
     // Each trigger has a place of its own, so that no line of a command can
     // pass for another.
@@ -436,14 +440,19 @@ fn facts(bot: &Bot, definition: &Definition, calendar: &Calendar) -> Vec<(&'stat
         .enumerate()
         .map(|(at, when)| {
             let name = if at == 0 { "Trigger" } else { "Also" };
-            let mut starts = trigger_in_full(when, calendar);
-            if when.scope() == Some(PromptScope::Everywhere) {
-                starts.push_str(", in every project");
-            }
-            (name, starts)
+            let zone = when
+                .schedule()
+                .and_then(|schedule| jiff::tz::db().get(&schedule.timezone).ok());
+            trigger_fact(name, when, zone.as_ref(), calendar)
         })
         .collect();
-    facts.extend(precheck_in_full(definition).map(|first| ("First runs", first)));
+    let everywhere = definition
+        .all_triggers()
+        .any(|when| when.scope() == Some(PromptScope::Everywhere));
+    if everywhere {
+        facts.push(Fact::new("Starts for", "Every project", ""));
+    }
+    facts.extend(first_runs_fact(definition));
     let mut runs_on = provider_index(agent.provider)
         .map_or(agent.provider.label(), |index| {
             AUTOMATION_PROVIDERS[index].label()
@@ -459,35 +468,31 @@ fn facts(bot: &Bot, definition: &Definition, calendar: &Calendar) -> Vec<(&'stat
         runs_on.push_str(" · ");
         runs_on.push_str(&revealed_line(chosen));
     }
-    facts.push(("Agent", runs_on));
-    facts.push((
-        "Permissions",
-        revealed_line(&permissions_in_full(definition)).into_owned(),
-    ));
-    facts.push(("Each run", definition.each_run()));
+    facts.push(Fact::new("Agent", runs_on, ""));
+    facts.push(permissions_fact(definition));
+    facts.push(Fact::new("Each run", definition.each_run(), ""));
     if let Some(command) = &bot.shared.command {
         let name = revealed_line(&command.name);
-        facts.push((
+        facts.push(Fact::new(
             "Command",
+            name.clone(),
             match &bot.command {
-                SavedCommand::Followed(_) => format!("Follows your saved command {name}"),
+                SavedCommand::Followed(_) => "It follows your saved command of this name.",
                 SavedCommand::Different => {
-                    format!("Your {name} says something else, so it keeps the instructions below")
+                    "Yours says something else, so it keeps the instructions below."
                 }
-                SavedCommand::Missing => {
-                    format!("You have no command {name}, so it keeps the instructions below")
-                }
+                SavedCommand::Missing => "You have none, so it keeps the instructions below.",
             },
         ));
         facts.extend(
             command
                 .input
                 .as_ref()
-                .map(|input| ("Its input", revealed_line(input).into_owned())),
+                .map(|input| Fact::new("Its input", revealed_line(input), "")),
         );
     }
     if hides_something(bot, definition) {
-        facts.push(("Note", hidden_text::NOTE.to_owned()));
+        facts.push(Fact::new("Note", hidden_text::NOTE, "").written());
     }
     facts
 }
@@ -508,9 +513,7 @@ fn hides_something(bot: &Bot, definition: &Definition) -> bool {
         project.and_then(|project| project.remote.as_ref()),
     ]
     .into_iter();
-    lines.flatten().any(|line| reveal_line(line).is_some())
-        || reveal(&shared.instructions).is_some()
-        || hides_in_command(definition)
+    lines.flatten().any(|line| reveal_line(line).is_some()) || hides_text(definition)
 }
 
 fn revealed_line(text: &str) -> Cow<'_, str> {

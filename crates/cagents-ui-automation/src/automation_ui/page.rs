@@ -48,7 +48,7 @@ pub(super) fn title_row<'a>(
 ) -> Element<'a, Action> {
     let name = name.into();
     let chip = crate::sidebar::bot_chip(&name, CHIP, false);
-    crate::ui_controls::labeled_controls(
+    headed(
         widget::row::with_children(vec![
             chip,
             crate::design::display(name).width(Length::Fill).into(),
@@ -57,8 +57,23 @@ pub(super) fn title_row<'a>(
         .align_y(Alignment::Center),
         controls,
     )
-    .min_label(NAME_MIN_WIDTH)
-    .label_gap(space::M)
-    .spacing(space::S)
-    .into()
+}
+
+/// The line that heads a page about no bot in particular, in the same place.
+pub(super) fn heading<'a>(
+    name: &'static str,
+    controls: Vec<Element<'a, Action>>,
+) -> Element<'a, Action> {
+    headed(crate::design::display(name).width(Length::Fill), controls)
+}
+
+fn headed<'a>(
+    name: impl Into<Element<'a, Action>>,
+    controls: Vec<Element<'a, Action>>,
+) -> Element<'a, Action> {
+    crate::ui_controls::labeled_controls(name, controls)
+        .min_label(NAME_MIN_WIDTH)
+        .label_gap(space::M)
+        .spacing(space::S)
+        .into()
 }

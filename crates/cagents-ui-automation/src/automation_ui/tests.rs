@@ -13,7 +13,7 @@ fn a_row_answering_in_every_project_names_no_single_project() {
     let label = |when| {
         let mut answering = automation();
         answering.definition.when = when;
-        scope_label(&answering.summary(None)).into_owned()
+        cagents_ui_kit::bot::place(&answering.summary(None)).into_owned()
     };
     assert_eq!(
         label(When::PermissionPrompt {
@@ -359,9 +359,9 @@ fn a_change_is_read_once_nothing_holds_it_back() {
     // owed again once theirs is done.
     let Some(Effect::Request {
         sequence: theirs, ..
-    }) = state.update(Action::Browse)
+    }) = state.update(Action::ReadList)
     else {
-        panic!("browsing reads the list");
+        panic!("the list is read");
     };
     assert_ne!(sequence, theirs);
     assert!(!state.read_owed());
@@ -659,7 +659,7 @@ fn a_run_waiting_for_an_agent_slot_reads_as_waiting() {
     );
     // The list row beside it says the same, not "Queued".
     assert_eq!(
-        rows::last_label(&state.rows[0]),
+        cagents_ui_kit::bot::last_label(&state.rows[0]),
         Some("Waiting for an agent slot")
     );
 }
@@ -683,16 +683,26 @@ fn a_run_waiting_for_its_account_reads_as_waiting() {
         ..Default::default()
     };
     state.refresh_last_outcome(&waiting, true);
-    assert_eq!(rows::last_label(&state.rows[0]), Some("Waiting for usage"));
+    assert_eq!(
+        cagents_ui_kit::bot::last_label(&state.rows[0]),
+        Some("Waiting for usage")
+    );
 
     // Only a run started by hand can wait while the automation is paused.
     state.rows[0].enabled = false;
-    let outline = Outline::of(&state, 900.0, 700.0);
-    outline.part("Waiting for usage · Started by hand");
+    let row = &state.rows[0];
+    let facts = cagents_ui_kit::bot::facts(row, None, &Calendar::now());
+    assert!(
+        facts.contains("Waiting for usage · Started by hand"),
+        "{facts}"
+    );
 
     waiting.diagnostic = None;
     state.refresh_last_outcome(&waiting, true);
-    assert_eq!(rows::last_label(&state.rows[0]), Some("Queued"));
+    assert_eq!(
+        cagents_ui_kit::bot::last_label(&state.rows[0]),
+        Some("Queued")
+    );
 }
 
 /// The times skipped for a run are newer than it, and would hide that it goes
@@ -809,7 +819,8 @@ fn coalesced_skips_keep_one_history_identity_and_show_the_range_in_detail() {
         };
         for width in [300.0, 900.0] {
             let history = Outline::of(&state, width, 700.0);
-            history.text(&row);
+            history.text("Daily review");
+            history.part(expected_state);
             assert!(buttons(&state, width).contains(&(
                 format!("{row}. {}", crate::automations::SkipReason::Capacity.why()),
                 true
@@ -847,8 +858,7 @@ fn coalesced_skips_keep_one_history_identity_and_show_the_range_in_detail() {
         ..Default::default()
     };
     let history = Outline::of(&empty, 900.0, 700.0);
-    history.text("No run history available");
-    assert!(!history.texts.iter().any(|(text, _)| text == "No runs yet"));
+    history.text("No runs yet");
     let selected = State {
         selected: Some(automation()),
         history_status: HistoryStatus::Loaded,
@@ -1149,7 +1159,7 @@ fn authoritative_list_outcomes_retire_earlier_detail_fences() {
 }
 
 #[test]
-fn periodic_list_reads_allow_search_and_new_drafts_without_accepting_late_replies() {
+fn periodic_list_reads_allow_new_drafts_without_accepting_late_replies() {
     let automation = automation();
     let row = automation.summary(None);
     let mut state = State {
@@ -1161,13 +1171,13 @@ fn periodic_list_reads_allow_search_and_new_drafts_without_accepting_late_replie
     };
     assert!(state.pending.unwrap().1.background_read());
     assert!(state.update(Action::Tick).is_none());
-    state.update(Action::Search("daily".into()));
-    assert_eq!(state.search, "daily");
+    state.update(Action::ReadList);
     state.update(Action::Received {
         sequence: poll,
         result: std::sync::Arc::new(Ok(Response::Listed(Vec::new()))),
     });
     assert_eq!(state.rows.len(), 1, "superseded list is ignored");
+    state.pending = None;
     let Some(Effect::Request { sequence: poll, .. }) = state.update(Action::Tick) else {
         panic!("next list poll expected");
     };
@@ -1208,11 +1218,11 @@ fn periodic_run_reads_allow_navigation_and_ignore_superseded_replies() {
     let Some(Effect::Request {
         sequence: browse,
         request,
-    }) = state.update(Action::Browse)
+    }) = state.update(Action::AllHistory)
     else {
         panic!("navigation supersedes the run poll");
     };
-    assert!(matches!(request, Request::List { .. }));
+    assert!(matches!(request, Request::History { id: None, .. }));
     state.update(Action::Received {
         sequence: poll,
         result: std::sync::Arc::new(Ok(Response::Detail(Box::new(detail)))),
@@ -1473,76 +1483,8 @@ fn saved_confirmation_retires_only_after_edit_enters_a_draft() {
     assert_unsaved_form(&state);
 }
 
-/// What needs the person stands at a row's end, where a long folder name or
-/// schedule can't push it out of sight, and isn't said among the facts again.
 #[test]
-fn a_row_ends_with_what_needs_the_person() {
-    use crate::automations::FiringState;
-    let texts = |enabled: bool, last: FiringState, unseen: bool| {
-        let mut automation = automation();
-        automation.enabled = enabled;
-        let mut row = automation.summary(None);
-        row.last_state = Some(last);
-        let mut state = State {
-            rows: vec![row].into(),
-            list_status: ListStatus::Loaded,
-            ..Default::default()
-        };
-        if unseen {
-            state.set_unseen_pauses(BTreeSet::from([automation.id]));
-        }
-        Outline::of(&state, 900.0, 700.0)
-            .texts
-            .into_iter()
-            .map(|(text, _)| text)
-            .collect::<Vec<_>>()
-    };
-    let facts = |texts: &[String]| {
-        let line = texts.iter().find(|text| text.contains(" · "));
-        line.cloned().unwrap_or_default()
-    };
-    for enabled in [true, false] {
-        let asks = texts(enabled, FiringState::Waiting, false);
-        assert!(asks.contains(&"Waiting for input".to_owned()), "{asks:?}");
-        assert!(!facts(&asks).contains("Waiting for input"), "{asks:?}");
-        assert_eq!(facts(&asks).contains("Paused"), !enabled, "{asks:?}");
-    }
-    let failed = texts(true, FiringState::Failed, false);
-    assert!(failed.contains(&"Failed".to_owned()), "{failed:?}");
-    // Its mark says it was paused, so how it ended comes before the words.
-    let stopped = facts(&texts(false, FiringState::Failed, true));
-    let (outcome, pause) = (stopped.find("Failed"), stopped.find(UNSEEN_PAUSE));
-    assert!(outcome.is_some() && outcome < pause, "{stopped:?}");
-}
-
-/// A pause the system made that nobody has looked at is marked on its
-/// row, in its name too, and opening that automation is reported once.
-#[test]
-fn an_unseen_pause_is_marked_until_its_automation_is_opened() {
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
-    let names = |state: &State| {
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let mut element = state.view();
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(
-                cosmic::iced::Size::ZERO,
-                cosmic::iced::Size::new(900.0, 700.0),
-            ),
-        );
-        let nodes =
-            element
-                .as_widget()
-                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-        nodes
-            .root()
-            .iter()
-            .chain(nodes.children())
-            .filter_map(|node| node.node().label().map(str::to_owned))
-            .collect::<Vec<_>>()
-    };
+fn opening_a_bot_with_an_unseen_pause_is_reported_once() {
     let paused = automation();
     let mut enabled = automation();
     enabled.enabled = true;
@@ -1552,30 +1494,7 @@ fn an_unseen_pause_is_marked_until_its_automation_is_opened() {
         list_status: ListStatus::Loaded,
         ..Default::default()
     };
-    let quiet = names(&state);
-    assert!(
-        quiet.contains(&"Select automation Daily review".to_owned()),
-        "{quiet:?}"
-    );
-
-    // An enabled automation the system has since resumed isn't marked.
-    state.set_unseen_pauses(BTreeSet::from([paused.id, enabled.id]));
-    let marked = names(&state);
-    assert!(
-        marked.contains(&"Select automation Daily review, paused until you act".to_owned()),
-        "{marked:?}"
-    );
-    assert!(
-        marked.contains(&"Select automation Weekly audit".to_owned()),
-        "{marked:?}"
-    );
-    assert!(
-        Outline::of(&state, 900.0, 700.0)
-            .texts
-            .iter()
-            .any(|(text, _)| text.contains(UNSEEN_PAUSE))
-    );
-
+    state.set_unseen_pauses(BTreeSet::from([paused.id]));
     let show = |state: &mut State, action: Action, result: Result<Response, String>| {
         let Some(Effect::Request {
             sequence,
@@ -1631,70 +1550,6 @@ fn an_unseen_pause_is_marked_until_its_automation_is_opened() {
 }
 
 #[test]
-fn automation_list_reads_views_then_search_then_rows_at_every_width() {
-    let state = State {
-        rows: vec![automation().summary(None)].into(),
-        ..Default::default()
-    };
-    // Either side of the split between stacked and side-by-side lists.
-    for width in [480.0, 900.0] {
-        let outline = Outline::of(&state, width, 700.0);
-        let tab = outline.text("Automations");
-        let search = outline.field.expect("the list offers its search field");
-        let row = outline.text("Daily review");
-        assert!(
-            tab.y + tab.height <= search.y,
-            "at {width} px the view switcher precedes the search field: {tab:?} {search:?}"
-        );
-        assert!(
-            search.y + search.height <= row.y,
-            "at {width} px the search field sits above the rows it filters"
-        );
-        let views = outline.text("Run history");
-        assert!(
-            views.y + views.height <= search.y,
-            "at {width} px the view switcher belongs to the header, above the list"
-        );
-    }
-    // With nothing to filter, the pane offers no field and says so.
-    let empty = Outline::of(
-        &State {
-            has_targets: true,
-            list_status: ListStatus::Loaded,
-            ..Default::default()
-        },
-        480.0,
-        700.0,
-    );
-    assert!(empty.field.is_none());
-    assert!(empty.text("Automations").y < empty.text("No automations yet").y);
-}
-
-/// #7962: in a pane beside a chat, the view tabs keep their room, and
-/// New bot moves beneath them rather than run past the pane's
-/// edge.
-#[test]
-fn every_header_control_stays_whole_inside_a_narrow_pane() {
-    let state = State::default();
-    let names = crate::ui_controls::accessibility_probe::assert_controls_whole_at(
-        |width| state.header(false, width),
-        1200.0,
-        &[900.0, 360.0, 285.0, 220.0],
-    );
-    for expected in [
-        "Automations and their schedules",
-        "Runs of every automation",
-        "Saved commands",
-        "New bot",
-    ] {
-        assert!(
-            names.iter().any(|name| name.starts_with(expected)),
-            "{expected}: {names:?}"
-        );
-    }
-}
-
-#[test]
 fn selected_automation_leads_with_its_actions_and_folds_its_instructions() {
     let mut owner = automation();
     owner.enabled = true;
@@ -1724,8 +1579,8 @@ fn selected_automation_leads_with_its_actions_and_folds_its_instructions() {
         );
         let actions = outline.last("Run now");
         let summary = outline.part("Every day at 09:00");
-        let disclosure = outline.last("Show instructions and settings");
-        let runs = outline.last("Run history");
+        let disclosure = outline.last("Show all");
+        let runs = outline.last("Runs");
         let lifecycle = outline.last("Show changes");
         let name = outline.last("Daily review");
         // Beside its name where they fit, beneath it where they don't.
@@ -1741,27 +1596,34 @@ fn selected_automation_leads_with_its_actions_and_folds_its_instructions() {
             outline
                 .texts
                 .iter()
-                .any(|(text, _)| text.contains(" · Started by hand · ")
-                    && !text.contains("Daily review")),
+                .any(|(text, _)| text == "Started by hand"),
             "a run under its own automation does not repeat its name"
         );
     }
-    assert!(state.update(Action::ToggleLaunchSettings).is_none());
+    assert!(state.update(Action::ToggleInstructions).is_none());
     let outline = Outline::of(&state, 900.0, 4000.0);
     let instructions = outline.text(prompt);
-    assert!(outline.last("Hide instructions and settings").y < instructions.y);
-    assert!(instructions.y < outline.last("Run history").y);
-    // Another automation opens folded.
+    assert!(instructions.y < outline.last("Show less").y);
+    assert!(outline.last("Show less").y < outline.last("Runs").y);
+    // Another bot opens folded, and a paused one with all of it: a press there
+    // turns on what it says.
     let mut other = automation();
     other.enabled = true;
-    other.definition.prompt = "Another prompt".into();
-    state.selected = Some(other);
-    assert!(
-        !Outline::of(&state, 900.0, 4000.0)
+    other.definition.prompt = "Another line\n".repeat(40);
+    let shown = |other: &Automation| {
+        let state = State {
+            selected: Some(other.clone()),
+            instructions_open: Some(owner.id),
+            ..State::default()
+        };
+        Outline::of(&state, 900.0, 4000.0)
             .texts
             .iter()
-            .any(|(text, _)| text == "Another prompt")
-    );
+            .any(|(text, _)| *text == other.definition.prompt)
+    };
+    assert!(!shown(&other));
+    other.enabled = false;
+    assert!(shown(&other));
 }
 
 #[test]
@@ -1774,7 +1636,8 @@ fn removal_names_what_goes_without_reviewing_the_launch_again() {
     };
     state.update(Action::Remove);
     let outline = Outline::of(&state, 900.0, 900.0);
-    outline.text("Daily review · /fixture");
+    outline.text("Remove this bot?");
+    outline.last("Daily review");
     assert!(
         !outline
             .texts
@@ -1808,7 +1671,6 @@ fn a_short_stacked_pane_keeps_the_selected_automation_scrollable() {
                 1,
                 "narrow pane drills into the selected automation cleanly"
             );
-            outline.text("All automations");
             let details = outline.scrollables[0].0;
             assert!(
                 details.height > 0.0,
@@ -1823,91 +1685,81 @@ fn a_short_stacked_pane_keeps_the_selected_automation_scrollable() {
 }
 
 #[test]
-fn automation_switcher_selects_the_view_on_screen_and_a_run_keeps_its_origin() {
+fn a_run_leads_back_to_where_it_was_opened() {
     use crate::automations::FiringState;
-    fn selected(state: &State, busy: bool) -> Section {
-        let tabs = state.view_tabs(busy);
-        let chosen = tabs.iter().filter(|tab| tab.selected).collect::<Vec<_>>();
-        assert_eq!(chosen.len(), 1, "exactly one view is current");
-        assert_eq!(
-            chosen[0].on_press.is_some(),
-            !busy && state.section_root().is_some(),
-            "the current view publishes only a return from what is open beneath it"
-        );
-        for tab in tabs.iter().filter(|tab| !tab.selected) {
-            assert_eq!(tab.on_press.is_some(), !busy, "{} is a way out", tab.label);
-        }
-        *Section::ALL
-            .iter()
-            .find(|section| section.label() == chosen[0].label)
-            .unwrap()
-    }
     let mut state = State::default();
-    assert_eq!(selected(&state, false), Section::Automations);
-    assert_eq!(selected(&state, true), Section::Automations);
     assert!(matches!(
-        state.update(Section::RunHistory.enter()),
+        state.update(Action::AllHistory),
         Some(Effect::Request {
             request: Request::History { id: None, .. },
             ..
         })
     ));
     state.pending = None;
-    assert_eq!(selected(&state, false), Section::RunHistory);
-
-    // A run opened from history stays inside it; its trail leads back to
-    // the loaded page rather than reading it again.
     let firing = history_firing(100, FiringState::Succeeded);
     state.history = vec![firing.clone()].into();
     state.history_status = HistoryStatus::Loaded;
-    let detail = RunDetail {
-        chat_detached: false,
-        prompt: None,
-        definition: automation().definition,
-        firing: firing.clone(),
-        agent: None,
-        run: None,
-    };
-    state.run = Some(detail.clone());
-    assert_eq!(selected(&state, false), Section::RunHistory);
-    let [(root, back), (name, automation_link)] = state.run_trail(&detail);
-    assert_eq!((&*root, &*name), ("Run history", "Daily review"));
-    assert!(
-        automation_link.is_none(),
-        "the trail stays inside Run history"
-    );
-    assert!(matches!(back, Some(Action::CloseRun)));
-    assert!(
-        matches!(state.view_tabs(false)[1].on_press, Some(Action::CloseRun)),
-        "the current tab also returns to the page"
-    );
-    assert!(
-        state.update(Action::CloseRun).is_none(),
-        "closing a run reads nothing"
-    );
-    assert!(state.run.is_none());
-    assert_eq!(selected(&state, false), Section::RunHistory);
-    assert_eq!(state.history.len(), 1, "the history page is kept");
-
-    // From an automation's own history, its name leads back to it and
-    // the root leaves for the list.
     let mut owner = automation();
     owner.id = firing.automation;
+    let mut detail = run_of(&owner);
+    detail.firing = firing;
+    state.run = Some(detail.clone());
+    let (parent, back) = state.run_trail(&detail);
+    assert_eq!(parent, "Run history");
+    assert!(matches!(back, Action::CloseRun));
+    assert!(state.update(Action::CloseRun).is_none(), "nothing is read");
+    assert!(state.run.is_none() && state.shows_all_history());
+    assert_eq!(state.history.len(), 1, "the history page is kept");
+
+    // From its bot's own page, the bot's name leads back to that.
     state.set_section(Section::Automations);
     state.selected = Some(owner);
     state.run = Some(detail.clone());
-    assert_eq!(selected(&state, false), Section::Automations);
-    let [(root, list), (_, back)] = state.run_trail(&detail);
-    assert_eq!(root, "Automations");
-    assert!(matches!(list, Some(Action::Browse)));
-    assert!(matches!(back, Some(Action::CloseRun)));
+    let (parent, back) = state.run_trail(&detail);
+    assert_eq!(parent, "Daily review");
+    assert!(matches!(back, Action::CloseRun));
     state.update(Action::CloseRun);
     assert!(state.run.is_none() && state.selected.is_some());
+}
+
+/// With no bot chosen the pane shows the runs of them all, never nothing.
+#[test]
+fn leaving_the_last_thing_open_shows_every_run() {
+    let mut state = State::default();
+    state.update(Action::New);
+    assert_eq!(state.title(), "New bot");
+    state.update(Action::CancelEdit);
+    assert!(state.shows_all_history());
+    assert_eq!(state.title(), "Run history");
+    assert!(state.read_owed(), "and reads them");
     assert!(matches!(
-        state.update(Section::RunHistory.enter()),
-        Some(Effect::Request { .. })
+        state.update(Action::Tick),
+        Some(Effect::Request {
+            request: Request::History { id: None, .. },
+            ..
+        })
     ));
-    assert!(state.selected.is_none() && state.section() == Section::RunHistory);
+}
+
+#[test]
+fn a_proposal_is_reviewed_by_what_was_listed() {
+    let mut state = State::default();
+    let proposal = crate::automations::ProposalSummary {
+        id: Uuid::from_u128(55),
+        revision: 4,
+        repository: std::path::PathBuf::from("/fixture"),
+        name: "Weekday recap".into(),
+    };
+    state.set_proposals(std::slice::from_ref(&proposal));
+    assert!(matches!(
+        state.update(Action::SelectProposal(proposal.id)),
+        Some(Effect::ReviewProposal { id, revision: 4 }) if id == proposal.id
+    ));
+    assert!(
+        state
+            .update(Action::SelectProposal(Uuid::from_u128(99)))
+            .is_none()
+    );
 }
 
 #[test]
@@ -1985,74 +1837,6 @@ fn commands_section_suppresses_automation_polls_and_returns_to_prior_section() {
     assert!(saving.changed);
     saving.leave_commands();
     assert_eq!(saving.section(), Section::Automations);
-}
-
-#[test]
-fn the_section_tabs_count_the_proposals_waiting_for_approval() {
-    let mut state = State::default();
-    let tabs = state.view_tabs(false);
-    assert!(tabs.iter().all(|tab| tab.count.is_none()));
-    assert!(matches!(tabs[2].on_press, Some(Action::ShowCommands)));
-    assert_eq!(tabs[0].description, "Automations and their schedules");
-    assert_eq!(tabs[2].description, "Saved commands");
-
-    let proposal_id = Uuid::from_u128(55);
-    let proposal = crate::automations::ProposalSummary {
-        id: proposal_id,
-        revision: 4,
-        repository: std::path::PathBuf::from("/fixture"),
-        name: "Weekday recap".into(),
-    };
-    state.set_pending_requests(std::slice::from_ref(&proposal), 2);
-    let tabs = state.view_tabs(false);
-    let counts: Vec<_> = tabs
-        .iter()
-        .map(|tab| tab.count.as_ref().map(|(count, _)| count.as_ref()))
-        .collect();
-    assert_eq!(counts, [Some("1"), None, Some("2")]);
-    assert_eq!(
-        tabs[0].description,
-        "Automations and their schedules, 1 waiting for approval"
-    );
-    assert_eq!(
-        tabs[2].description,
-        "Saved commands, 2 waiting for approval"
-    );
-    assert!(matches!(
-        state.update(Action::SelectProposal(proposal_id)),
-        Some(Effect::ReviewProposal {
-            id,
-            revision: 4,
-        }) if id == proposal_id
-    ));
-    assert!(
-        state
-            .update(Action::SelectProposal(Uuid::from_u128(99)))
-            .is_none()
-    );
-}
-
-/// A proposal is known by its repository's Git directory, which nobody opened:
-/// its row names the project's folder, as the rest of the page does.
-#[test]
-fn a_proposal_names_its_projects_folder() {
-    let mut state = State {
-        list_status: ListStatus::Loaded,
-        ..Default::default()
-    };
-    state.set_pending_requests(
-        &[crate::automations::ProposalSummary {
-            id: Uuid::from_u128(55),
-            revision: 4,
-            repository: std::path::PathBuf::from("/fixture/project/.git"),
-            name: "Weekday recap".into(),
-        }],
-        0,
-    );
-    let outline = Outline::of(&state, 900.0, 700.0);
-    outline.text("Weekday recap");
-    outline.text("/fixture/project");
-    assert!(!outline.says(".git"));
 }
 
 #[test]
@@ -2389,7 +2173,7 @@ fn run_details_show_identical_diagnostics_once_without_losing_result_or_notices(
         );
         for text in [
             "Only the start of this result was kept.",
-            "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open.",
+            "Its session hasn't closed yet, and the bot counts it as running until it has. Subagents that are still working keep it open.",
             "Open agent",
             "Run history",
         ] {
@@ -2452,7 +2236,7 @@ fn a_waiting_run_started_by_hand_says_that_it_goes_on_while_paused() {
         Outline::of(state, 900.0, 700.0)
             .texts
             .iter()
-            .any(|(text, _)| text.starts_with("The automation is paused, but"))
+            .any(|(text, _)| text.starts_with("The bot is paused, but"))
     };
     assert!(says(&state));
     state.selected.as_mut().unwrap().enabled = true;
@@ -2542,8 +2326,8 @@ fn a_skipped_run_says_why_in_history_and_on_its_page() {
 /// it was opened, and one that finished says what keeps it.
 #[test]
 fn a_run_that_holds_its_automation_says_why() {
-    let closing = "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open.";
-    let paused = "Its automation is paused because this run was cut off. Check what its chat got done, end that chat, then enable the automation again.";
+    let closing = "Its session hasn't closed yet, and the bot counts it as running until it has. Subagents that are still working keep it open.";
+    let paused = "Its bot is paused because this run was cut off. Check what its chat got done, end that chat, then enable the bot again.";
     let mut detail = diagnostic_run(None, None);
     detail.firing.state = crate::automations::FiringState::Interrupted;
     detail.firing.release_pending = true;
@@ -2786,116 +2570,7 @@ fn a_run_trail_never_leaves_run_history_or_links_an_automation_it_cannot_show() 
 }
 
 #[test]
-fn the_current_tab_returns_to_its_view_from_anything_open_beneath_it() {
-    let owner = automation();
-    let tab = |state: &State, name: &str| {
-        buttons(state, 900.0)
-            .into_iter()
-            .find(|(announced, _)| announced == name)
-            .unwrap_or_else(|| panic!("{name:?} in {:?}", buttons(state, 900.0)))
-            .1
-    };
-    let mut state = State {
-        rows: vec![owner.summary(None)].into(),
-        ..Default::default()
-    };
-    assert!(
-        !tab(&state, "Automations and their schedules"),
-        "the list on screen is not chosen again"
-    );
-    // Where it leads back to is what the tab is named for.
-    state.selected = Some(owner.clone());
-    assert!(
-        tab(&state, "Back to the automation list"),
-        "a selection is left through its tab"
-    );
-    state.run = Some(run_of(&owner));
-    assert!(
-        tab(&state, "Back to the automation list"),
-        "a run is left through its tab"
-    );
-    state.set_section(Section::RunHistory);
-    assert!(tab(&state, "Back to Run history"));
-}
-
-#[test]
-fn an_empty_list_is_not_claimed_while_reading_or_after_a_failed_read() {
-    let texts = |state: &State| {
-        Outline::of(state, 900.0, 700.0)
-            .texts
-            .into_iter()
-            .map(|(text, _)| text)
-            .collect::<Vec<_>>()
-    };
-    let says = |state: &State, text: &str| texts(state).iter().any(|drawn| drawn == text);
-    let fail = |state: &mut State, pending: Pending, error: &str| {
-        state.pending = Some((7, pending));
-        state.update(Action::Received {
-            sequence: 7,
-            result: std::sync::Arc::new(Err(error.into())),
-        });
-    };
-    let mut loaded = State {
-        has_targets: true,
-        list_status: ListStatus::Loaded,
-        ..Default::default()
-    };
-    assert!(says(&loaded, "No automations yet"));
-    // One without a project can be made with none open.
-    loaded.has_targets = false;
-    assert!(says(&loaded, "No automations yet"));
-    assert!(!says(&loaded, "Open a project to use automations"));
-    // An alert opening its run before any list has been read.
-    let mut state = State {
-        pending: Some((1, Pending::ViewRun)),
-        ..Default::default()
-    };
-    assert!(
-        !says(&state, "No automations yet"),
-        "a read in flight is not an empty list"
-    );
-
-    // The run's failure is its own: the list was never read, not empty
-    // and not failed.
-    fail(&mut state, Pending::ViewRun, "Run unavailable");
-    assert!(says(&state, "Run unavailable"), "{:?}", texts(&state));
-    assert!(!says(&state, "No automations yet"));
-    assert!(!says(&state, "Couldn't load automations"));
-    // The next poll reads the list; nothing asks the person to.
-    assert!(says(&state, "Loading automations…"), "{:?}", texts(&state));
-
-    // The list's own failure is stated once, in place, with a retry.
-    fail(
-        &mut state,
-        Pending::List { append: false },
-        "Daemon unavailable",
-    );
-    assert!(says(&state, "Couldn't load automations"));
-    assert!(!says(&state, "No automations yet"));
-    assert_eq!(
-        texts(&state)
-            .iter()
-            .filter(|text| *text == "Daemon unavailable")
-            .count(),
-        1,
-        "{:?}",
-        texts(&state)
-    );
-    assert!(
-        buttons(&state, 900.0).contains(&("Retry".to_owned(), true)),
-        "{:?}",
-        buttons(&state, 900.0)
-    );
-
-    // A later failure elsewhere is not the list's.
-    let mut state = loaded;
-    fail(&mut state, Pending::ViewRun, "Run unavailable");
-    assert!(says(&state, "Run unavailable"));
-    assert!(!says(&state, "Couldn't load automations"));
-}
-
-#[test]
-fn a_long_name_gives_up_width_before_the_trail_around_it() {
+fn a_long_name_leaves_the_trail_above_it_whole() {
     let mut owner = automation();
     owner.definition.name =
         "Summarize every pull request opened against the release branch overnight".to_owned();
@@ -2921,9 +2596,10 @@ fn a_long_name_gives_up_width_before_the_trail_around_it() {
             run.x + run.width <= width,
             "at {width} px the trail ends inside the pane: {run:?}"
         );
+        let title = outline.part(name);
         assert!(
-            outline.text(name).width < wide.text(name).width,
-            "at {width} px the name is shortened instead"
+            title.x + title.width <= width && title.height > wide.part(name).height,
+            "at {width} px the name goes on over more lines: {title:?}"
         );
     }
 }
@@ -2947,8 +2623,8 @@ fn a_name_that_hides_something_shows_it_wherever_it_is_read() {
             .iter()
             .filter(|(text, _)| text.starts_with(shown))
             .count(),
-        2,
-        "the trail and the title: {:?}",
+        1,
+        "its title: {:?}",
         outline.texts
     );
     assert!(!outline.says("\u{200b}"));
@@ -2978,54 +2654,6 @@ fn a_form_left_returns_to_what_it_was_opened_from() {
     state.update(Action::Edit);
     state.update(Action::CancelEdit);
     assert!(state.draft.is_none() && state.selected.is_some());
-}
-
-#[test]
-fn a_narrow_header_draws_its_tabs_compact_ahead_of_its_commands() {
-    let state = State {
-        rows: vec![automation().summary(None)].into(),
-        list_status: ListStatus::Loaded,
-        ..Default::default()
-    };
-    let wide = Outline::of(&state, 900.0, 700.0).text("Run history");
-    for width in [300.0, 360.0] {
-        let tab = Outline::of(&state, width, 700.0).text("Run history");
-        assert!(
-            tab.height < wide.height,
-            "at {width} px the tabs use caption text: {tab:?} {wide:?}"
-        );
-        // New bot, an icon, follows the tabs.
-        let commands = crate::design::PRIMARY_CONTROL_SIZE + space::S;
-        assert!(
-            tab.x + tab.width <= width - space::L - commands,
-            "at {width} px the last tab ends before the header's commands: {tab:?}"
-        );
-    }
-}
-
-/// The pane reads what it shows by itself, so its header offers no
-/// refresh; a foreground read in flight shows as progress, not as a
-/// control, and New bot waits for it.
-#[test]
-fn the_header_offers_no_refresh_and_shows_a_read_in_flight_as_progress() {
-    let state = |pending| State {
-        rows: vec![automation().summary(None)].into(),
-        list_status: ListStatus::Loaded,
-        pending,
-        ..Default::default()
-    };
-    let idle = buttons(&state(None), 900.0);
-    let busy = buttons(&state(Some((1, Pending::List { append: false }))), 900.0);
-    for buttons in [&idle, &busy] {
-        assert!(
-            !buttons
-                .iter()
-                .any(|(label, _)| label.contains("Refresh") || label.contains("Loading")),
-            "{buttons:?}"
-        );
-    }
-    assert!(idle.contains(&("New bot".to_owned(), true)), "{idle:?}");
-    assert!(busy.contains(&("New bot".to_owned(), false)), "{busy:?}");
 }
 
 #[test]
@@ -3531,7 +3159,7 @@ fn uncertain_manual_reply_reuses_its_idempotency_key() {
 }
 
 #[test]
-fn the_list_and_detail_show_paths_from_home_and_times_by_day() {
+fn a_page_shows_paths_from_home_and_times_by_day() {
     let home = directories::UserDirs::new().unwrap().home_dir().to_owned();
     let mut selected = automation();
     let project = home.join("projects/acme-api");
@@ -3562,10 +3190,10 @@ fn the_list_and_detail_show_paths_from_home_and_times_by_day() {
     };
     let vancouver = read_in("America/Vancouver");
     let outline = Outline::of(&vancouver, 900.0, 700.0);
-    outline.text("acme-api · Next: Tomorrow at 05:30");
-    outline.text(
-        "Weekdays at 08:30 America/New_York · Next: Tomorrow at 05:30 (08:30 America/New_York) · ~/projects/acme-api",
-    );
+    outline.text("Weekdays at 08:30 America/New_York");
+    outline.text("Next: Tomorrow at 05:30 (08:30 America/New_York)");
+    outline.text("acme-api");
+    outline.text("~/projects/acme-api");
     let home = home.to_string_lossy();
     assert!(
         !outline
@@ -3575,10 +3203,10 @@ fn the_list_and_detail_show_paths_from_home_and_times_by_day() {
         "{:?}",
         outline.texts
     );
-    // In the schedule's own zone, neither line names it.
+    // In the schedule's own zone, no line names it.
     let new_york = Outline::of(&read_in("America/New_York"), 900.0, 700.0);
-    new_york.text("acme-api · Next: Today at 08:30");
-    new_york.text("Weekdays at 08:30 · Next: Today at 08:30 · ~/projects/acme-api");
+    new_york.text("Weekdays at 08:30");
+    new_york.text("Next: Today at 08:30");
 }
 
 /// A wrong click doesn't cost its whole wait: another automation can be chosen
@@ -4581,7 +4209,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         .iter()
         .filter(|(text, _)| text == why)
         .count();
-    assert_eq!(said, 2, "its row and its page say why, before that read");
+    assert_eq!(said, 1, "its page says why, before that read");
     // An edit since doesn't hide the pause before it.
     received(
         &mut state,
@@ -5034,7 +4662,7 @@ fn the_list_beside_an_open_automation_follows_changes_and_its_removal() {
         state.notice.as_deref(),
         Some(
             format!(
-                "\u{201c}{}\u{201d} was removed. Past runs remain in history.",
+                "\u{201c}{}\u{201d} was removed. Its past runs stay in history.",
                 selected.definition.name
             )
             .as_str()
@@ -5360,6 +4988,15 @@ fn list_refresh_rows(count: usize) -> Vec<Summary> {
         .collect()
 }
 
+/// The next background read of the list, which takes turns with what the pane
+/// shows.
+fn poll_list(state: &mut State) -> Option<Effect> {
+    state.changed = false;
+    state.returned = false;
+    state.list_changed |= !state.list_pages_owed;
+    state.update(Action::Tick)
+}
+
 fn receive_list(state: &mut State, sequence: u64, rows: Vec<Summary>) {
     assert!(
         state
@@ -5372,54 +5009,7 @@ fn receive_list(state: &mut State, sequence: u64, rows: Vec<Summary>) {
 }
 
 #[test]
-fn loaded_automation_pages_refresh_outcomes_without_moving_native_search_or_pagination() {
-    use cosmic::iced::advanced::widget::{Operation, operation};
-    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-    use cosmic::iced::{Event, Point, Rectangle, Size, keyboard, mouse};
-    type Ui<'a> = UserInterface<'a, Action, cosmic::Theme, cosmic::Renderer>;
-    fn frame<'a>(state: &'a State, cache: Cache, renderer: &mut cosmic::Renderer) -> Ui<'a> {
-        let mut ui = UserInterface::build(state.view(), Size::new(900.0, 700.0), cache, renderer);
-        ui.draw(
-            renderer,
-            &cosmic::theme::active(),
-            &cosmic::iced::advanced::renderer::Style::default(),
-            mouse::Cursor::Unavailable,
-        );
-        ui
-    }
-    fn bounds(ui: &Ui<'_>, name: &str) -> Rectangle {
-        let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable);
-        let rect = nodes
-            .root()
-            .iter()
-            .chain(nodes.children())
-            .find(|node| node.node().label() == Some(name))
-            .unwrap_or_else(|| panic!("mounted {name}"))
-            .node()
-            .bounds()
-            .unwrap();
-        Rectangle::new(
-            Point::new(rect.x0 as f32, rect.y0 as f32),
-            Size::new((rect.x1 - rect.x0) as f32, (rect.y1 - rect.y0) as f32),
-        )
-    }
-    #[derive(Default)]
-    struct Search(Option<widget::Id>);
-    impl Operation for Search {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text_input(
-            &mut self,
-            id: Option<&widget::Id>,
-            _: Rectangle,
-            _: &mut dyn operation::TextInput,
-        ) {
-            assert!(self.0.is_none(), "one mounted list search");
-            self.0 = id.cloned();
-        }
-    }
-
+fn loaded_automation_pages_refresh_outcomes_without_moving_pagination() {
     let rows = list_refresh_rows(PAGE + 1);
     let ids = rows.iter().map(|row| row.id).collect::<Vec<_>>();
     let mut state = State::default();
@@ -5427,31 +5017,7 @@ fn loaded_automation_pages_refresh_outcomes_without_moving_native_search_or_pagi
         panic!()
     };
     receive_list(&mut state, sequence, rows[..PAGE].to_vec());
-    state.update(Action::Search("Job 0001".into()));
-    // Filtering leaves the real More control in this viewport, without
-    // faking an offscreen click or changing the loaded-row budget.
-    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut ui = frame(&state, Cache::new(), &mut renderer);
-    let point = bounds(&ui, "Load more automations").center();
-    assert!(Rectangle::with_size(Size::new(900.0, 700.0)).contains(point));
-    let mut messages = Vec::new();
-    let _ = ui.update(
-        &[
-            Event::Mouse(mouse::Event::CursorMoved { position: point }),
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        ],
-        mouse::Cursor::Available(point),
-        &mut renderer,
-        &mut cosmic::iced::advanced::clipboard::Null,
-        &mut messages,
-    );
-    assert!(
-        matches!(messages.as_slice(), [Action::More]),
-        "{messages:?}"
-    );
-    let cache = ui.into_cache();
-    let Some(Effect::Request { sequence, request }) = state.update(messages.remove(0)) else {
+    let Some(Effect::Request { sequence, request }) = state.update(Action::More) else {
         panic!()
     };
     assert_eq!(
@@ -5464,24 +5030,10 @@ fn loaded_automation_pages_refresh_outcomes_without_moving_native_search_or_pagi
     receive_list(&mut state, sequence, vec![rows[PAGE].clone()]);
     let manual_after = state.after;
     assert!(!state.more);
-    let mut ui = frame(&state, cache, &mut renderer);
-    let search_bounds = bounds(&ui, "Filter automations");
-    let mut search = Search::default();
-    ui.operate(&renderer, &mut search);
-    let search_id = search.0.unwrap();
-    ui.operate(
-        &renderer,
-        &mut operation::focusable::focus::<()>(search_id.clone()),
-    );
-    ui.operate(
-        &renderer,
-        &mut operation::text_input::select_all::<()>(search_id),
-    );
-    let cache = ui.into_cache();
 
     let old_firing = Uuid::from_u128(9000);
     state.last_firings.insert(rows[0].id, (1, old_firing));
-    let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
+    let Some(Effect::Request { sequence, request }) = poll_list(&mut state) else {
         panic!("a loaded second page must not stop status refresh");
     };
     assert_eq!(
@@ -5514,15 +5066,7 @@ fn loaded_automation_pages_refresh_outcomes_without_moving_native_search_or_pagi
         state.rows[0].last_state,
         Some(crate::automations::FiringState::Failed)
     );
-    let outline = Outline::of(&state, 900.0, 700.0);
-    // Paused stands at the row's end, so the failure is among its facts.
-    outline.part(" · Failed");
-    outline.text("Fixture cleanup needs inspection");
-    let ui = frame(&state, cache, &mut renderer);
-    assert_eq!(bounds(&ui, "Filter automations"), search_bounds);
-    let cache = ui.into_cache();
-
-    let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
+    let Some(Effect::Request { sequence, request }) = poll_list(&mut state) else {
         panic!()
     };
     assert_eq!(
@@ -5545,7 +5089,7 @@ fn loaded_automation_pages_refresh_outcomes_without_moving_native_search_or_pagi
         Some(crate::automations::FiringState::Succeeded)
     );
     assert_eq!(state.rows.last().map(|row| row.id), Some(beyond.id));
-    let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
+    let Some(Effect::Request { sequence, request }) = poll_list(&mut state) else {
         panic!()
     };
     assert_eq!(
@@ -5572,196 +5116,6 @@ fn loaded_automation_pages_refresh_outcomes_without_moving_native_search_or_pagi
     assert_eq!(state.after, manual_after);
     assert!(!state.more);
     assert!(state.selected.is_none() && state.draft.is_none() && state.run.is_none());
-    let mut ui = frame(&state, cache, &mut renderer);
-    assert_eq!(bounds(&ui, "Filter automations"), search_bounds);
-    let mut messages = Vec::new();
-    let _ = ui.update(
-        &[Event::Keyboard(keyboard::Event::KeyPressed {
-            key: keyboard::Key::Character("z".into()),
-            modified_key: keyboard::Key::Character("z".into()),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyZ),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
-            text: Some("z".into()),
-            repeat: false,
-        })],
-        mouse::Cursor::Unavailable,
-        &mut renderer,
-        &mut cosmic::iced::advanced::clipboard::Null,
-        &mut messages,
-    );
-    assert!(
-        matches!(messages.as_slice(), [Action::Search(value)] if value == "z"),
-        "search focus and selection survived every cached reply: {messages:?}"
-    );
-    let _ = ui.into_cache();
-    state.update(messages.remove(0));
-    state.update(Action::Search("Job 0051".into()));
-    Outline::of(&state, 900.0, 700.0).part(" · Finished");
-    let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
-        panic!()
-    };
-    receive_list(&mut state, sequence, rows[..PAGE].to_vec());
-    assert_eq!(*state.rows, rows[..PAGE]);
-    assert_eq!(state.after, Some(rows[PAGE - 1].id));
-    assert!(state.more);
-
-    // Adding an earlier row's warning must not move a later button's
-    // native focused state to its neighbour in the retained widget tree.
-    let mut state = State::default();
-    let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
-        panic!()
-    };
-    receive_list(&mut state, sequence, rows[..PAGE].to_vec());
-    let Some(Effect::Request { sequence, .. }) = state.update(Action::More) else {
-        panic!()
-    };
-    receive_list(&mut state, sequence, rows[PAGE..].to_vec());
-    state.update(Action::Search("Job 000".into()));
-    let mut ui = frame(&state, Cache::new(), &mut renderer);
-    let third = bounds(&ui, "Select automation Job 0003");
-    assert!(Rectangle::with_size(Size::new(900.0, 700.0)).contains(third.center()));
-    struct ButtonAt {
-        bounds: Rectangle,
-        id: Option<widget::Id>,
-    }
-    impl Operation for ButtonAt {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn focusable(
-            &mut self,
-            id: Option<&widget::Id>,
-            bounds: Rectangle,
-            _: &mut dyn operation::Focusable,
-        ) {
-            if bounds == self.bounds {
-                assert!(self.id.is_none(), "one native row target");
-                self.id = id.cloned();
-            }
-        }
-    }
-    let mut target = ButtonAt {
-        bounds: third,
-        id: None,
-    };
-    ui.operate(&renderer, &mut target);
-    ui.operate(
-        &renderer,
-        &mut operation::focusable::focus::<()>(target.id.expect("actual third row button")),
-    );
-    let cache = ui.into_cache();
-    let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
-        panic!()
-    };
-    let mut changed = rows[..PAGE].to_vec();
-    changed[0].blocked = Some("Earlier row now needs inspection".into());
-    receive_list(&mut state, sequence, changed);
-    let mut ui = frame(&state, cache, &mut renderer);
-    assert!(bounds(&ui, "Select automation Job 0003").y > third.y);
-    let mut messages = Vec::new();
-    let _ = ui.update(
-        &[Event::Keyboard(keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(keyboard::key::Named::Enter),
-            modified_key: keyboard::Key::Named(keyboard::key::Named::Enter),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
-            text: None,
-            repeat: false,
-        })],
-        mouse::Cursor::Unavailable,
-        &mut renderer,
-        &mut cosmic::iced::advanced::clipboard::Null,
-        &mut messages,
-    );
-    assert!(
-        matches!(messages.as_slice(), [Action::Select(id)] if *id == rows[2].id),
-        "the original third row retains focus through an earlier warning: {messages:?}"
-    );
-    let _ = ui.into_cache();
-    assert!(
-        matches!(state.update(messages.remove(0)), Some(Effect::Request { request: Request::Show { id }, .. }) if id == rows[2].id)
-    );
-
-    // A rename may remove an earlier row from an unchanged search. The
-    // held native press must not transfer to another UUID in its slot.
-    let mut state = State::default();
-    let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
-        panic!()
-    };
-    receive_list(&mut state, sequence, rows[..PAGE].to_vec());
-    let Some(Effect::Request { sequence, .. }) = state.update(Action::More) else {
-        panic!()
-    };
-    receive_list(&mut state, sequence, rows[PAGE..].to_vec());
-    state.update(Action::Search("Job 000".into()));
-    let mut ui = frame(&state, Cache::new(), &mut renderer);
-    let point = bounds(&ui, "Select automation Job 0003").center();
-    let mut messages = Vec::new();
-    let _ = ui.update(
-        &[
-            Event::Mouse(mouse::Event::CursorMoved { position: point }),
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        ],
-        mouse::Cursor::Available(point),
-        &mut renderer,
-        &mut cosmic::iced::advanced::clipboard::Null,
-        &mut messages,
-    );
-    assert!(
-        messages.is_empty(),
-        "a held row press has not selected yet: {messages:?}"
-    );
-    let cache = ui.into_cache();
-    let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
-        panic!()
-    };
-    let mut changed = rows[..PAGE].to_vec();
-    changed[0].name = "Renamed outside current search".into();
-    receive_list(&mut state, sequence, changed);
-    let mut ui = frame(&state, cache, &mut renderer);
-    let replacement = bounds(&ui, "Select automation Job 0004").center();
-    assert_eq!(
-        replacement, point,
-        "the old held slot now belongs to another UUID"
-    );
-    let _ = ui.update(
-        &[
-            Event::Mouse(mouse::Event::CursorMoved {
-                position: replacement,
-            }),
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        ],
-        mouse::Cursor::Available(replacement),
-        &mut renderer,
-        &mut cosmic::iced::advanced::clipboard::Null,
-        &mut messages,
-    );
-    assert!(
-        messages.is_empty(),
-        "a filtered replacement cannot inherit the old row press: {messages:?}"
-    );
-    let point = bounds(&ui, "Select automation Job 0003").center();
-    let _ = ui.update(
-        &[
-            Event::Mouse(mouse::Event::CursorMoved { position: point }),
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        ],
-        mouse::Cursor::Available(point),
-        &mut renderer,
-        &mut cosmic::iced::advanced::clipboard::Null,
-        &mut messages,
-    );
-    assert!(
-        matches!(messages.as_slice(), [Action::Select(id)] if *id == rows[2].id),
-        "a fresh press still selects the actual current UUID: {messages:?}"
-    );
-    let _ = ui.into_cache();
-    assert!(
-        matches!(state.update(messages.remove(0)), Some(Effect::Request { request: Request::Show { id }, .. }) if id == rows[2].id)
-    );
 }
 
 /// Beside an open automation, the rest of a long list is read page by
@@ -5782,6 +5136,8 @@ fn a_long_list_beside_an_open_automation_reads_its_pages_by_themselves() {
     let mut open = automation();
     open.id = rows[0].id;
     state.selected = Some(open);
+    state.set_section(Section::Automations);
+    state.changed = false;
     state.list_owed = true;
     let Some(Effect::Request {
         sequence,
@@ -5842,7 +5198,7 @@ fn paginated_list_refresh_rejects_bad_pages_and_yields_to_foreground_intent() {
         "error",
     ] {
         let (mut state, rows) = loaded();
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
+        let Some(Effect::Request { sequence, .. }) = poll_list(&mut state) else {
             panic!()
         };
         receive_list(&mut state, sequence, rows[..PAGE].to_vec());
@@ -5850,7 +5206,7 @@ fn paginated_list_refresh_rejects_bad_pages_and_yields_to_foreground_intent() {
             .loaded_list_refresh
             .map(|value| (value.after, value.through));
         let manual = (state.after, state.more);
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
+        let Some(Effect::Request { sequence, .. }) = poll_list(&mut state) else {
             panic!()
         };
         let mut changed = rows[PAGE].clone();
@@ -5883,19 +5239,18 @@ fn paginated_list_refresh_rejects_bad_pages_and_yields_to_foreground_intent() {
         assert!(state.selected.is_none() && state.history.is_empty());
         assert!(matches!(state.list_status, ListStatus::Failed(_)));
         assert!(
-            matches!(state.update(Action::Tick), Some(Effect::Request { request: Request::List { after: Some(after), limit: PAGE }, .. }) if after == rows[PAGE-1].id)
+            matches!(poll_list(&mut state), Some(Effect::Request { request: Request::List { after: Some(after), limit: PAGE }, .. }) if after == rows[PAGE-1].id)
         );
     }
-    for intent in ["search", "more", "refresh", "new", "select"] {
+    for intent in ["more", "again", "new", "select"] {
         let (mut state, rows) = loaded();
         let manual = (state.after, state.more);
-        let Some(Effect::Request { sequence: old, .. }) = state.update(Action::Tick) else {
+        let Some(Effect::Request { sequence: old, .. }) = poll_list(&mut state) else {
             panic!()
         };
         let action = match intent {
-            "search" => Action::Search("Job 0099".into()),
             "more" => Action::More,
-            "refresh" => Action::Refresh,
+            "again" => Action::ReadList,
             "new" => Action::New,
             _ => Action::Select(rows[0].id),
         };
@@ -5908,15 +5263,11 @@ fn paginated_list_refresh_rejects_bad_pages_and_yields_to_foreground_intent() {
         assert_eq!((state.after, state.more), manual);
         assert_eq!(state.pending.map(|(sequence, _)| sequence), accepted);
         match intent {
-            "search" => {
-                assert_eq!(state.search, "Job 0099");
-                assert!(state.pending.is_none());
-            }
             "new" => assert!(state.draft.is_some()),
             "more" => assert!(
                 matches!(effect, Some(Effect::Request { request: Request::List { after: Some(after), .. }, .. }) if after == rows.last().unwrap().id)
             ),
-            "refresh" => assert!(matches!(
+            "again" => assert!(matches!(
                 effect,
                 Some(Effect::Request {
                     request: Request::List { after: None, .. },
@@ -5948,7 +5299,7 @@ fn paginated_list_refresh_rejects_bad_pages_and_yields_to_foreground_intent() {
     let (mut state, mut saved) = editing(None, None);
     state.update(Action::CancelEdit);
     let rows = list_refresh_rows(PAGE * 3);
-    let Some(Effect::Request { sequence, .. }) = state.update(Action::Browse) else {
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::ReadList) else {
         panic!()
     };
     receive_list(&mut state, sequence, rows[..PAGE].to_vec());
@@ -5986,14 +5337,14 @@ fn paginated_list_refresh_rejects_bad_pages_and_yields_to_foreground_intent() {
             next: None,
         }))),
     });
-    let Some(Effect::Request { sequence, .. }) = state.update(Action::Browse) else {
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::ReadList) else {
         panic!()
     };
     state.update(Action::Received {
         sequence,
         result: std::sync::Arc::new(Err("Fixture transient list failure".into())),
     });
-    assert!(state.selected.is_none());
+    assert_eq!(state.selected.as_ref().map(|open| open.id), Some(saved.id));
     let Some(Effect::Request { sequence, request }) = state.update(Action::More) else {
         panic!()
     };
@@ -6013,7 +5364,7 @@ fn paginated_list_refresh_rejects_bad_pages_and_yields_to_foreground_intent() {
     let ids = state.rows.iter().map(|row| row.id).collect::<Vec<_>>();
     let manual = (state.after, state.more);
     for page in 0..3 {
-        let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
+        let Some(Effect::Request { sequence, request }) = poll_list(&mut state) else {
             panic!()
         };
         assert_eq!(
@@ -6034,7 +5385,7 @@ fn paginated_list_refresh_rejects_bad_pages_and_yields_to_foreground_intent() {
             "rows on pages the reader hasn't loaded don't join the list"
         );
     }
-    let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
+    let Some(Effect::Request { sequence, request }) = poll_list(&mut state) else {
         panic!("the saved maximum UUID remains in this finite pass")
     };
     assert_eq!(
@@ -6051,7 +5402,8 @@ fn paginated_list_refresh_rejects_bad_pages_and_yields_to_foreground_intent() {
     assert_eq!(state.rows.iter().map(|row| row.id).collect::<Vec<_>>(), ids);
     assert_eq!((state.after, state.more), manual);
     assert!(state.loaded_list_refresh.is_none());
-    assert!(state.selected.is_none() && state.draft.is_none() && state.history.is_empty());
+    assert_eq!(state.selected.as_ref().map(|open| open.id), Some(saved.id));
+    assert!(state.draft.is_none() && state.history.is_empty());
 }
 
 fn budget_history_rows(count: usize) -> Vec<Firing> {
@@ -6550,7 +5902,6 @@ fn history_batch_cursor_survives_new_arrivals_compaction_errors_and_foreground_s
     );
 
     for next in [
-        Action::Search("new filter".into()),
         Action::New,
         Action::Select(original[0].automation),
         Action::Refresh,
@@ -6832,7 +6183,6 @@ fn refused_removal_survives_periodic_refresh_until_the_user_changes_subject() {
     // Context reads and callbacks with no live target cannot acknowledge
     // the failed operation.
     for action in [
-        Action::Search("automation".into()),
         Action::Field(Field::Name, "Retained editor callback".into()),
         Action::CancelEdit,
         Action::CloseRun,
@@ -6887,18 +6237,17 @@ fn refused_removal_survives_periodic_refresh_until_the_user_changes_subject() {
 }
 
 #[test]
-fn transient_list_history_and_run_read_errors_recover_through_polling() {
-    for surface in ["list", "history", "run"] {
+fn transient_history_and_run_read_errors_recover_through_polling() {
+    for surface in ["history", "run"] {
         let owner = automation();
         let detail = run_of(&owner);
         let mut state = State {
             rows: vec![owner.summary(None)].into(),
-            selected: (surface != "list").then_some(owner.clone()),
+            selected: Some(owner.clone()),
             run: (surface == "run").then_some(detail.clone()),
             ..Default::default()
         };
         let action = match surface {
-            "list" => Action::Browse,
             "history" => Action::History,
             _ => Action::Refresh,
         };
@@ -6914,9 +6263,6 @@ fn transient_list_history_and_run_read_errors_recover_through_polling() {
             panic!("polling retries {surface}");
         };
         let response = match request {
-            Request::List { .. } if surface == "list" => {
-                Response::Listed(vec![owner.summary(None)])
-            }
             Request::Show { id } if surface == "history" && id == owner.id => {
                 Response::Automation(Box::new(owner))
             }
@@ -6971,7 +6317,7 @@ fn a_run_that_could_not_open_says_why_until_the_next_choice() {
         result: std::sync::Arc::new(Err("A poll that also failed".into())),
     });
     assert_eq!(state.error.as_deref(), Some(refusal));
-    state.update(Action::Browse);
+    state.update(Action::AllHistory);
     assert!(state.error.is_none());
 }
 
@@ -7411,11 +6757,12 @@ fn completed_run_notice_stays_with_its_automation_and_not_a_new_selection() {
         sequence,
         result: std::sync::Arc::new(Ok(Response::Removed)),
     });
-    let removed = "Automation removed. Past runs remain in history.";
+    let removed =
+        "\u{201c}Unrequested automation B\u{201d} was removed. Its past runs stay in history.";
     assert_eq!(state.notice.as_deref(), Some(removed));
     Outline::of(&state, 900.0, 700.0).text(removed);
     assert!(state.selected.is_none());
-    let Some(Effect::Request { sequence, .. }) = state.update(Action::Browse) else {
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::ReadList) else {
         panic!("already-list Browse")
     };
     state.update(Action::Received {
@@ -7551,7 +6898,7 @@ fn cancellation_notice_retires_only_when_accepted_navigation_leaves_its_run() {
                 .any(|(text, _)| text == message)
         );
     }
-    for action in [Action::CloseRun, Action::Browse, Action::AllHistory] {
+    for action in [Action::CloseRun, Action::AllHistory] {
         let mut state = canceled(&owner, &first);
         state.update(action);
         assert!(state.run.is_none());
@@ -9643,11 +8990,7 @@ fn a_folder_in_doubt_has_one_remedy_beside_what_happened() {
     ] {
         let mut state = paused_by_folder(doubt);
         assert!(buttons(&state, 900.0).contains(&(resume.clone(), true)));
-        assert_eq!(
-            said(&state, doubt.why_paused()),
-            2,
-            "its row and its page say why"
-        );
+        assert_eq!(said(&state, doubt.why_paused()), 1, "its page says why");
         state.selected.as_mut().unwrap().active_firing = Some(Uuid::new_v4());
         assert!(
             buttons(&state, 900.0).contains(&(resume.clone(), false)),
@@ -9657,14 +9000,14 @@ fn a_folder_in_doubt_has_one_remedy_beside_what_happened() {
     // One that can't be used at all has nothing to confirm.
     let mut state = paused_by_folder(StartProblem::Folder);
     assert!(state.folder_press().is_none());
-    assert_eq!(said(&state, "save it again"), 2);
+    assert_eq!(said(&state, "save it again"), 1);
     // Once another folder is there, saving under Edit isn't offered beside it.
     state.set_error(
         refusal(StartProblem::FolderDifferent.why_paused()).unwrap_err(),
         true,
     );
     assert!(state.folder_press().is_some());
-    assert_eq!(said(&state, "save it again"), 1, "only its row, until read");
+    assert_eq!(said(&state, "save it again"), 0);
     assert_eq!(said(&state, "A different folder"), 1);
 }
 
@@ -10042,7 +9385,7 @@ fn what_the_person_chooses_first_is_shown_instead() {
     let (step, left) = state.take_step().unwrap();
     state.update(step);
     state.return_to(left);
-    state.update(Action::Browse);
+    state.update(Action::AllHistory);
     assert!(!state.is_returning());
     go_back(&mut state, &existing);
     assert!(state.draft.is_none() && state.selected.is_none());
@@ -10058,113 +9401,6 @@ fn an_automation_that_is_gone_is_asked_for_once() {
     answer(&mut state, Err("It was removed.".into()));
     assert!(state.take_step().is_none());
     assert!(!state.is_returning() && state.draft.is_none());
-}
-
-#[test]
-fn escape_clears_automation_filter_when_non_empty_and_propagates_when_empty() {
-    use cosmic::iced::advanced::{
-        clipboard,
-        widget::{Operation, operation},
-    };
-    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-    use cosmic::iced::{Event, Rectangle, Size, keyboard, mouse};
-
-    #[derive(Debug, Clone)]
-    enum Out {
-        Automation(Action),
-        Outer,
-    }
-
-    fn wrap(state: &State) -> Element<'_, Out> {
-        crate::interaction::focused_unclaimed_key(state.view().map(Out::Automation), |event| {
-            crate::ui_controls::is_escape(event).then_some(Out::Outer)
-        })
-    }
-
-    #[derive(Default)]
-    struct Focused(Option<widget::Id>);
-    impl Operation for Focused {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn focusable(
-            &mut self,
-            id: Option<&widget::Id>,
-            _: Rectangle,
-            state: &mut dyn operation::Focusable,
-        ) {
-            if state.is_focused() {
-                self.0 = id.cloned();
-            }
-        }
-    }
-
-    let escape = Event::Keyboard(keyboard::Event::KeyPressed {
-        key: keyboard::Key::Named(keyboard::key::Named::Escape),
-        modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
-        physical_key: keyboard::key::Physical::Unidentified(
-            keyboard::key::NativeCode::Unidentified,
-        ),
-        location: keyboard::Location::Standard,
-        modifiers: keyboard::Modifiers::empty(),
-        text: None,
-        repeat: false,
-    });
-    let mut state = State {
-        rows: vec![automation().summary(None)].into(),
-        list_status: ListStatus::Loaded,
-        search: "daily".into(),
-        ..Default::default()
-    };
-    let search_id = widget::Id::new("automations.filter");
-    let size = Size::new(900.0, 700.0);
-    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-
-    let cache = {
-        let mut ui = UserInterface::build(wrap(&state), size, Cache::new(), &mut renderer);
-        ui.operate(
-            &renderer,
-            &mut operation::focusable::focus::<()>(search_id.clone()),
-        );
-        let mut messages = Vec::new();
-        let _ = ui.update(
-            std::slice::from_ref(&escape),
-            mouse::Cursor::Unavailable,
-            &mut renderer,
-            &mut clipboard::Null,
-            &mut messages,
-        );
-        assert!(
-            matches!(
-                messages.as_slice(),
-                [Out::Automation(Action::Search(value))] if value.is_empty()
-            ),
-            "{messages:?}"
-        );
-        let mut focused = Focused::default();
-        ui.operate(&renderer, &mut focused);
-        assert_eq!(focused.0, Some(search_id.clone()));
-        ui.into_cache()
-    };
-
-    state.update(Action::Search(String::new()));
-    assert!(state.search.is_empty());
-    let mut ui = UserInterface::build(wrap(&state), size, cache, &mut renderer);
-    let mut focused = Focused::default();
-    ui.operate(&renderer, &mut focused);
-    assert_eq!(focused.0, Some(search_id));
-    let mut messages = Vec::new();
-    let _ = ui.update(
-        std::slice::from_ref(&escape),
-        mouse::Cursor::Unavailable,
-        &mut renderer,
-        &mut clipboard::Null,
-        &mut messages,
-    );
-    assert!(
-        matches!(messages.as_slice(), [Out::Outer]),
-        "empty Escape should propagate: {messages:?}"
-    );
 }
 
 /// The page of an automation that answers permission prompts, on, with its
@@ -10315,10 +9551,7 @@ fn runs_that_decided_prompts_are_listed_by_their_decisions() {
     run.state = FiringState::Failed;
     state.history = vec![run].into();
     assert!(says(&state, "Unfinished runs"));
-    assert!(says(
-        &state,
-        "When an agent asks for permission, in every project"
-    ));
+    assert!(says(&state, "When an agent asks for permission"));
 }
 
 #[test]
@@ -10442,19 +9675,13 @@ fn a_bots_settings_have_all_of_its_trigger_commands() {
     let mut bot = automation();
     bot.enabled = true;
     bot.definition.bot.extra_triggers = vec![shell_trigger(&long)];
-    let mut state = State {
+    let state = State {
         selected: Some(bot),
         ..State::default()
     };
-    assert!(!Outline::of(&state, 900.0, 4000.0).says("reboot"));
-    state.update(Action::ToggleLaunchSettings);
     let outline = Outline::of(&state, 900.0, 4000.0);
     assert!(outline.says("; reboot\\u{a0}now"));
     assert!(outline.says(crate::hidden_text::NOTE));
-    assert!(
-        !outline.texts.iter().any(|(text, _)| text == "Trigger"),
-        "its schedule is said above"
-    );
 }
 
 /// A command without a place to break goes on over more lines, rather than past
@@ -10544,7 +9771,11 @@ fn pressed_elsewhere(bot: &Automation, action: BotAction) -> (State, Option<Requ
         list_status: ListStatus::Loaded,
         ..State::default()
     };
-    let read = sent(state.update(Action::Bot(bot.id, action)));
+    let read = sent(state.update(Action::Bot {
+        id: bot.id,
+        revision: bot.revision,
+        action,
+    }));
     assert!(matches!(read, Some(Request::Show { id }) if id == bot.id));
     let next = answer(&mut state, Ok(Response::Automation(Box::new(bot.clone()))));
     (state, next)
@@ -10663,7 +9894,11 @@ fn a_press_is_forgotten_once_another_automation_is_chosen() {
     use crate::automations::LifecycleCause as Cause;
     let (bot, other) = (paused_bot(), paused_bot());
     let mut state = State::default();
-    state.update(Action::Bot(bot.id, BotAction::Enable));
+    state.update(Action::Bot {
+        id: bot.id,
+        revision: bot.revision,
+        action: BotAction::Enable,
+    });
     state.update(Action::Select(other.id));
     let next = answer(
         &mut state,
@@ -10681,6 +9916,43 @@ fn a_press_is_forgotten_once_another_automation_is_chosen() {
         result: Arc::new(Ok(recorded(&bot, &[Cause::Disabled, Cause::Enabled]))),
     });
     assert!(late.is_none());
+}
+
+/// From a row, Enable is enough only for what the person saw and agreed to.
+#[test]
+fn a_row_turns_on_only_what_was_seen_and_agreed_to() {
+    use crate::automations::LifecycleCause as Cause;
+    let bot = paused_bot();
+    let events = |causes: &[Cause]| match recorded(&bot, causes) {
+        Response::Audit(page) => page.events,
+        _ => unreachable!(),
+    };
+    let agreed = events(&[Cause::Disabled, Cause::Enabled]);
+    assert!(enables_unread(&bot, bot.revision, &agreed));
+    assert!(!enables_unread(&bot, bot.revision - 1, &agreed), "changed");
+    assert!(!enables_unread(&bot, bot.revision, &[]), "no record");
+    let edited = events(&[Cause::Edited, Cause::Enabled]);
+    assert!(!enables_unread(&bot, bot.revision, &edited));
+    let mut follows = bot.clone();
+    follows.definition.command = Some(crate::automations::CommandChoice {
+        id: Uuid::new_v4(),
+        name: "Release check".into(),
+        revision: None,
+        input: None,
+        question: None,
+    });
+    assert!(!enables_unread(&follows, bot.revision, &agreed));
+
+    // Nor does it start on its page what the row didn't show.
+    let mut state = State::default();
+    state.update(Action::Bot {
+        id: bot.id,
+        revision: bot.revision - 1,
+        action: BotAction::Enable,
+    });
+    let next = answer(&mut state, Ok(Response::Automation(Box::new(bot.clone()))));
+    assert!(matches!(next, Some(Request::History { .. })));
+    assert!(!state.starting_for_test());
 }
 
 /// Removing asks, wherever it is chosen.
@@ -10703,7 +9975,11 @@ fn a_press_over_unsaved_changes_is_done_once_they_are_discarded() {
         let (mut state, _) = editing(None, None);
         state.update(Action::Field(Field::Name, "Unsaved".into()));
         assert!(state.draft_dirty());
-        state.update(Action::Bot(bot.id, BotAction::Enable));
+        state.update(Action::Bot {
+            id: bot.id,
+            revision: bot.revision,
+            action: BotAction::Enable,
+        });
         let generation = state.discard_draft.as_ref().unwrap().generation;
         if !discards {
             state.update(Action::KeepDraft(generation));
@@ -10717,116 +9993,12 @@ fn a_press_over_unsaved_changes_is_done_once_they_are_discarded() {
     }
 }
 
-/// The button at a paused row's end is the row's Enable, not the row, for the
-/// pointer and the keyboard alike.
+/// The pane shows no list, so it says nothing of one.
 #[test]
-fn paused_at_a_rows_end_is_a_button_of_its_own() {
-    let mut blocked = paused_bot();
-    blocked.definition.name = "Held up".into();
-    blocked.blocked = Some("Its last run may still be going".into());
-    let bot = paused_bot();
-    let state = State {
-        rows: vec![bot.summary(None), blocked.summary(None)].into(),
-        list_status: ListStatus::Loaded,
-        ..State::default()
-    };
-    for width in [340.0, 900.0] {
-        let buttons = buttons(&state, width);
-        assert!(buttons.contains(&("Paused. Enable Daily review".into(), true)));
-        assert!(buttons.contains(&("Select automation Daily review".into(), true)));
-        assert!(buttons.contains(&("Paused. Enable Held up".into(), false)));
-        assert!(buttons.contains(&("Select automation Held up".into(), true)));
-    }
-}
-
-/// Pressing it doesn't also choose the row, and a double click presses it once.
-#[test]
-fn pressing_paused_enables_and_does_not_choose_the_row() {
-    use cosmic::iced::runtime::user_interface::Cache;
-    use cosmic::iced::{Event, mouse};
-    crate::interaction::outwait_double_click();
-    let bot = paused_bot();
-    let state = State {
-        rows: vec![bot.summary(None)].into(),
-        list_status: ListStatus::Loaded,
-        ..State::default()
-    };
-    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut cache = Cache::new();
-    let mut messages = Vec::new();
-    for _ in 0..2 {
-        let view = crate::interaction::window_input(state.view(), true);
-        let mut ui = drawn(view, cache, &mut renderer);
-        let at = button_bounds(&ui, "Paused. Enable Daily review").center();
-        let _ = ui.update(
-            &[
-                Event::Mouse(mouse::Event::CursorMoved { position: at }),
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-            ],
-            mouse::Cursor::Available(at),
-            &mut renderer,
-            &mut cosmic::iced::advanced::clipboard::Null,
-            &mut messages,
-        );
-        cache = ui.into_cache();
-    }
-    assert!(
-        !messages.is_empty()
-            && messages
-                .iter()
-                .all(|sent| matches!(sent, Action::Bot(id, BotAction::Enable) if *id == bot.id)),
-        "{messages:?}"
-    );
-}
-
-#[test]
-fn a_search_finds_automations_in_a_state() {
-    use crate::automations::FiringState;
-    let row = |name: &str, enabled: bool, last: Option<FiringState>| {
-        let mut automation = paused_bot();
-        automation.definition.name = name.into();
-        automation.enabled = enabled;
-        automation.summary(last)
-    };
-    let mut state = State {
-        rows: vec![
-            row("Triage", true, Some(FiringState::Failed)),
-            row("Digest", false, None),
-            row("Deploy", true, Some(FiringState::Waiting)),
-            row("Paused pull requests", true, None),
-        ]
-        .into(),
-        list_status: ListStatus::Loaded,
-        ..State::default()
-    };
-    let mut found = |search: &str| {
-        state.update(Action::Search(search.into()));
-        state
-            .automation_rows(&Calendar::now())
-            .iter()
-            .map(|row| row.name().to_owned())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(found("paused"), ["Digest", "Paused pull requests"]);
-    assert_eq!(found("Failed"), ["Triage"]);
-    assert_eq!(found("wait"), ["Deploy"]);
-    assert_eq!(found("digest paused"), ["Digest"]);
-    assert_eq!(found("triage paused"), Vec::<String>::new());
-    assert_eq!(
-        found("pa"),
-        ["Paused pull requests"],
-        "too short for a state"
-    );
-}
-
-/// What is shown was read, so it says nothing of the list beneath it.
-#[test]
-fn a_list_that_cannot_be_read_is_not_said_on_what_covers_it() {
+fn a_list_that_cannot_be_read_is_said_by_the_sidebar_alone() {
     let owner = automation();
     for covering in ["run", "history", "nothing"] {
         let mut state = State {
-            rows: vec![owner.summary(None)].into(),
             list_status: ListStatus::Loaded,
             history_status: HistoryStatus::Loaded,
             ..Default::default()
@@ -10844,7 +10016,19 @@ fn a_list_that_cannot_be_read_is_not_said_on_what_covers_it() {
             result: Arc::new(Err("The daemon is busy".into())),
         });
         assert!(matches!(state.list_status, ListStatus::Failed(_)));
-        assert_eq!(state.error.is_some(), covering == "nothing", "{covering}");
+        assert!(state.error.is_none(), "{covering}");
+        assert_eq!(state.list_failure(), Some("The daemon is busy"));
+        // It is tried again by itself.
+        let Some(Effect::Request {
+            sequence,
+            request: Request::List { .. },
+        }) = poll_list(&mut state)
+        else {
+            panic!("the list is read again");
+        };
+        receive_list(&mut state, sequence, vec![owner.summary(None)]);
+        assert!(state.list_loaded());
+        assert_eq!(state.list_failure(), None);
     }
 }
 

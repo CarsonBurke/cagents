@@ -1697,9 +1697,13 @@ and **Show it here** moves it as it is.
 
 ## Scheduled automations
 
-Open **Automations** from the clock button at the top of the sidebar. Choose
-**New bot**, say what the agent should do, when, and in which project or
-worktree, then choose **Save and enable**, or **Save** to leave it paused. With
+cagents calls an automation a bot. Choose **Bots** in the sidebar to list them
+all there, with **Run history** and **Commands** below them. Choose a bot to open
+its latest chat, or its page if it has none; the chat's inspector leads to the
+page too.
+
+To make one, choose **+** above the list, say what the agent should do, when, and
+in which project or worktree, then choose **Save and enable**, or **Save** to leave it paused. With
 **None** as its **Project**, its runs share a folder of their own, and it goes on
 with no project open. It can
 start every hour, day, weekday or week, or on a cron expression. A time can be
@@ -1737,28 +1741,31 @@ one. An automation you open from a chat while another is being saved or changed
 opens once that is done.
 
 **Account** is where you choose the agent, and which of its accounts runs use. With
-**any account**, cagents picks each run's account by the usage each has left. Your default account, if you set one, comes first until it is out
+**any account**, cagents picks each run's account by the usage each has left. Your
+default account, if you set one, comes first until it is out
 of usage or signed out. If an account is set for the project, every new chat
 uses that one. When runs [keep one chat](#keep-one-chat-across-runs), that chat
 keeps the account it is on. Choose an account to keep every run on it. A line
 under the account says so where runs may still move, as they can for automations
 saved by an older cagents; choose the account again there to keep every run on it.
 
-A paused automation's page shows what it will do and with which settings, and
-**Enable** or **Run now** there starts it at once. Saving a change to one that is
-on leaves it on, and one that is paused stays paused unless you choose **Save and
-enable**. When it is saved but can't be turned on, its page says why. If another
-folder is now where it works, the form says so before it saves anything.
-**Duplicate** and **Remove…** are in the **⋯** menu beside them. **Duplicate**
-opens the new bot form filled in from this one, under a name of its own, and
-makes nothing until you save.
+A new automation starts with **Save and enable**, or stays paused with **Save**.
+Saving a change to one that is on leaves it on, and one that is paused stays paused
+unless you choose **Save and enable**. When it is saved but can't be turned on, its
+page says why. If another folder is now where it works, the form says so before it
+saves anything.
 
-Right-click an automation in the list for the same actions. **Enable** and
-**Run now** there, and **Paused** at the end of its row, start it at once if you
-enabled it before and it hasn't been changed since. Otherwise its page opens, for you to
-read and press **Enable** there; one that follows a saved command always opens.
-**Filter automations** finds a name, a folder or a state: try `paused`, `failed`
-or `waiting`.
+A paused automation's page shows what it will do and with which settings, and
+**Enable** or **Run now** there starts it at once. **Duplicate** and **Remove…** are in
+the **⋯** menu beside them. **Duplicate** opens the new bot form filled in from this
+one, under a name of its own, and makes nothing until you save.
+
+Right-click a bot in the sidebar for the same actions, and to pin it. **Enable**
+and **Run now** there, and **Paused** at the end of its row, start it at once if
+you enabled it before and it hasn't been changed since. Otherwise its page opens,
+for you to read and press **Enable** there; one that follows a saved command always
+opens. The search button above the list finds a name, a folder or a state: try
+`paused`, `failed` or `waiting`.
 
 When cagents pauses an automation itself, it says why and what to do next: on
 the automation's page, in its row, in a notification that opens it, and in
@@ -1953,7 +1960,7 @@ Each automation keeps its last 500 finished entries, and every run that is still
 going or needs you. A removed automation's entries are deleted after 30 days; its
 chats stay.
 
-Opening the history starts nothing. **Open agent** opens a run's chat while it is
+Opening the history starts nothing. **Open agent** on a run's page opens a run's chat while it is
 live, and a finished one can still be read in the history. Clicking the alert of a
 finished run opens that run. Removing an automation prevents future runs. If
 a run is under way or was interrupted, end or settle it first.
@@ -2093,8 +2100,8 @@ read-only mode, currently Codex, are offered, and they have no shell precheck.
 When more than one is on, a chat's prompts go to one for its own project
 before one for every project.
 
-One that answers in every project belongs to no single project; its row in the
-Automations list says **Every project**. Its agent runs in a folder of its own.
+One that answers in every project belongs to no single project; its page says
+**Every project**. Its agent runs in a folder of its own.
 The one cagents adds for you, and one saved by an older cagents, may run in an open
 project instead: when that project closes it moves to another open one and keeps
 answering. It turns off only when you close the last open project, and moves to the
@@ -2276,8 +2283,8 @@ interrupted runs hold the slots. A command the background service cannot start s
 the way out it offers: open the project it needs, wait for the run already
 going, sign in, or run on the account whose usage resets soonest.
 
-**New command…** and **Manage commands** in the palette open the **Commands**
-view of the Automations pane. There you write a command's name, instructions
+**New command…** and **Manage commands** in the palette open **Commands**,
+which is also below the bots in the sidebar. There you write a command's name, instructions
 and what it runs on, and choose its agents in order of preference, each
 with its own model, reasoning effort and permissions. The instructions can be
 plain words: the agent is also given the pull request or issue it runs on and

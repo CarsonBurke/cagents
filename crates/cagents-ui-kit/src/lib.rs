@@ -14,6 +14,7 @@ pub use cagents_pull_request_signals as pull_request_signals;
 
 #[cfg(all(test, target_os = "linux"))]
 mod accessibility_bus_tests;
+pub mod bot;
 pub mod capability;
 pub mod code_fence;
 pub mod command_text;

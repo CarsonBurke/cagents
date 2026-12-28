@@ -262,7 +262,8 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         Message::SidebarSelection(_) => false,
         Message::CandidatesSelection(_)
         | Message::MergePullRequest(_)
-        | Message::Steward(_) => false,
+        | Message::Steward(_)
+        | Message::BotChatFound(_) => false,
         Message::AccountUi(action) => action.blocked_while_modal(),
         Message::Start(action) => action.is_from_reader(),
         Message::QuickChat(action) => action.is_from_reader(),
@@ -561,11 +562,15 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::OpenPaletteResultInNewSlot(_)
                     | SidebarAction::CreatePullRequest { .. }
                     | SidebarAction::OpenSettings
-                    | SidebarAction::OpenAutomations
                     | SidebarAction::OpenBot(_)
                     | SidebarAction::TogglePinBot { .. }
                     | SidebarAction::NewBot
                     | SidebarAction::AddBuiltinBot(_)
+                    | SidebarAction::Bots(
+                        sidebar::BotsAction::Do { .. }
+                            | sidebar::BotsAction::Review(_)
+                            | sidebar::BotsAction::Open(_),
+                    )
                     | SidebarAction::OpenWork
                     | SidebarAction::NextDecision
                     | SidebarAction::NextFailed

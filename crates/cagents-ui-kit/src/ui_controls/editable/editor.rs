@@ -328,7 +328,7 @@ pub fn padding_fade_geometry(
             )
         });
     let depth = |band: f32, overflow: f32, clear: f32| {
-        if overflow > 0.5 {
+        if overflow > END_SLACK {
             band + overflow.min(reach).min(clear.max(0.0))
         } else {
             0.0
@@ -920,6 +920,17 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
             }
             return;
         }
+        // The native editor takes every turn of the wheel over it. One it has
+        // no more text for belongs to the page the editor is on.
+        if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event {
+            let (mouse::ScrollDelta::Lines { y, .. } | mouse::ScrollDelta::Pixels { y, .. }) =
+                *delta;
+            let (above, below) = self.content.overflow();
+            let left = if y > 0.0 { above } else { below };
+            if y == 0.0 || left <= END_SLACK {
+                return;
+            }
+        }
         self.inner.update(
             &mut tree.children[0],
             event,
@@ -932,6 +943,9 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         );
     }
 }
+
+/// How far text may continue past an end and still count as wholly in view.
+const END_SLACK: f32 = 0.5;
 
 /// The native editor's layout, the first of the wrapper's.
 fn editor_layout(layout: Layout<'_>) -> Layout<'_> {
@@ -1769,5 +1783,58 @@ mod tests {
         );
         assert!(messages.is_empty(), "{messages:?}");
         assert_eq!(focused(&mut enabled, &mut tree), Some(before.clone()));
+    }
+
+    /// An editor takes the wheel only while it has text left to show that
+    /// way, so it never stops the page it is on from scrolling.
+    #[test]
+    fn the_wheel_scrolls_the_page_once_the_editor_has_no_more_text() {
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let takes = |content: &mut text_editor::Content<Renderer>, y: f32| {
+            let mut messages = Vec::new();
+            let captured = {
+                let mut editor = TextEditor::new("Notes", content)
+                    .on_action(|action| action)
+                    .min_height(80.0)
+                    .max_height(80.0);
+                let mut tree = Tree::new(&editor as &dyn Widget<_, Theme, Renderer>);
+                let node = editor.layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0)),
+                );
+                let mut shell = Shell::new(&mut messages);
+                editor.update(
+                    &mut tree,
+                    &Event::Mouse(mouse::Event::WheelScrolled {
+                        delta: mouse::ScrollDelta::Lines { x: 0.0, y },
+                    }),
+                    Layout::new(&node),
+                    mouse::Cursor::Available(cosmic::iced::Point::new(20.0, 20.0)),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut shell,
+                    &Layout::new(&node).bounds(),
+                );
+                shell.is_event_captured()
+            };
+            assert_eq!(captured, !messages.is_empty());
+            for action in messages {
+                content.perform(action);
+            }
+            captured
+        };
+
+        let mut short = text_editor::Content::with_text("one line");
+        assert!(!takes(&mut short, -1.0) && !takes(&mut short, 1.0));
+
+        let mut long = text_editor::Content::with_text(&"line\n".repeat(30));
+        assert!(!takes(&mut long, 1.0), "it starts at the top");
+        assert!(takes(&mut long, -1.0));
+        assert!(takes(&mut long, 1.0), "it can go back up");
+        for _ in 0..20 {
+            takes(&mut long, -1.0);
+        }
+        assert!(!takes(&mut long, -1.0), "it ends at the bottom");
     }
 }

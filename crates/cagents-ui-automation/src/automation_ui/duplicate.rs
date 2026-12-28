@@ -20,6 +20,8 @@ impl Draft {
         if draft.targets.len() > targets.len() {
             draft.targets.truncate(targets.len());
             draft.target = None;
+            draft.kept_checkout = None;
+            draft.gone_checkout = None;
         }
         if draft.account == DraftAccount::Gone {
             draft.unlisted_account = copy.agent.account.clone();
@@ -118,6 +120,36 @@ mod tests {
         assert!(draft.account == DraftAccount::Gone);
         assert!(state.update(Action::Save).is_none(), "one has to be chosen");
         assert!(state.error.is_some());
+    }
+
+    /// As a built-in's is, when its folder has been removed.
+    #[test]
+    fn a_copy_that_watches_every_project_from_a_folder_that_is_gone_can_choose_another() {
+        for when in [
+            When::PermissionPrompt {
+                scope: PromptScope::Everywhere,
+            },
+            When::PullRequestMerged {
+                scope: PromptScope::Everywhere,
+            },
+        ] {
+            let mut original = automation();
+            original.definition.when = when;
+            let (_, accounts) = choices(&original.definition);
+            let mut state = opened(original, false);
+            state.set_choices(Vec::new(), accounts, Models::default());
+            state.update(Action::Duplicate);
+            let _ = state.view();
+            let draft = state.draft.as_ref().unwrap();
+            assert!(draft.place().is_none());
+            assert!(matches!(
+                draft.places().as_slice(),
+                [(name, Place::OwnFolder)] if name == "Every project"
+            ));
+            assert!(state.update(Action::Save).is_none(), "one has to be chosen");
+            state.update(Action::Place(Place::OwnFolder));
+            assert!(state.draft.as_ref().unwrap().place() == Some(Place::OwnFolder));
+        }
     }
 
     #[test]

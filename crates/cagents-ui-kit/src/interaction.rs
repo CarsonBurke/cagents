@@ -567,6 +567,7 @@ pub fn keyed_list_rows_with_spacing<'a, Message: 'a>(
 /// a long list, whose rows change places as others mount and unmount.
 pub fn keyed_column<'a, Key, Message: 'a>(
     rows: Vec<(Key, Element<'a, Message>)>,
+    spacing: f32,
     width: impl Into<Length>,
 ) -> Element<'a, Message>
 where
@@ -574,7 +575,7 @@ where
 {
     keyed_list::vertical_observed(
         rows,
-        0.0,
+        spacing,
         cosmic::iced::Padding::ZERO,
         width.into(),
         None,
@@ -2267,8 +2268,9 @@ pub fn space_presses<'a, Message: 'a>(
 }
 
 /// Presses a button inside `content` once however long Enter is held on it,
-/// for one whose press puts another like it in its place. The window keeps a
-/// held Space from pressing again: see [`window_input`].
+/// for one whose press puts another like it in its place, and not at all by a
+/// key that [`rest_answer_key`] has do nothing. The window keeps a held Space
+/// from pressing again: see [`window_input`].
 pub fn presses_once<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
@@ -5104,7 +5106,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             return;
         }
         if matches!(self.kind, Kind::PressesOnce)
-            && is_held_activation(event)
+            && (is_held_activation(event) || (is_activation(event) && answer_key_pressed_again()))
             && self.focused_inside(tree, layout, renderer).is_some()
         {
             shell.capture_event();

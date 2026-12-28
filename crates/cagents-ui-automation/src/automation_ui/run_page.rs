@@ -21,7 +21,7 @@ pub(super) fn said(detail: &RunDetail) -> std::borrow::Cow<'_, str> {
 }
 
 impl State {
-    /// `run`'s page, beneath the trail that leads back from it.
+    /// `run`'s page, beneath the way back from it.
     pub(super) fn run_page<'a>(
         &'a self,
         run: &'a RunDetail,
@@ -30,7 +30,6 @@ impl State {
     ) -> Vec<Element<'a, Action>> {
         let firing = &run.firing;
         let mut page = vec![
-            breadcrumb(self.run_trail(run), "Run", Some(1), busy),
             crate::design::title(format!(
                 "{} · {}",
                 crate::hidden_text::shown_line(&run.definition.name),
@@ -152,12 +151,12 @@ impl State {
                 && !run.chat_detached
                 && !run.definition.when.outlives_interruption();
             let note = stuck.or(if cut_off {
-                Some("Its automation is paused because this run was cut off. Check what its chat got done, end that chat, then enable the automation again.")
+                Some("Its bot is paused because this run was cut off. Check what its chat got done, end that chat, then enable the bot again.")
             } else if firing.awaits_subagents() {
                 // Its own note says what keeps it open.
                 None
             } else {
-                Some("Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open.")
+                Some("Its session hasn't closed yet, and the bot counts it as running until it has. Subagents that are still working keep it open.")
             });
             if let Some(note) = note {
                 reasons.push(crate::design::body(note).into());
@@ -177,7 +176,7 @@ impl State {
         {
             reasons.push(
                 crate::design::body(
-                    "The automation is paused, but this run was started by hand, so it still goes on.",
+                    "The bot is paused, but this run was started by hand, so it still goes on.",
                 )
                 .into(),
             );

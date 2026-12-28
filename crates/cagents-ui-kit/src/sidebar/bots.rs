@@ -6,7 +6,10 @@
 //! the sidebar itself into Bot Mode rather than opening an inner sidebar.
 
 use super::*;
-use crate::automations::builtin;
+use crate::{
+    automations::builtin,
+    bot::{BotAction, End, Query},
+};
 use cosmic::{
     iced::{Background, Border, Color},
     widget::menu::{Item, items},
@@ -71,26 +74,40 @@ pub fn bot_chip<'a, Message: 'a>(name: &str, size: f32, muted: bool) -> Element<
     .into()
 }
 
-/// Filters a bot against a folded search query.
-fn bot_matches(bot: &SidebarBot, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    search_score(&fold(&bot.name), query).is_some()
-        || search_score(&fold(&bot.trigger_summary), query).is_some()
+/// Whether a search finds a bot by its name, where it runs, what starts it or
+/// how it stands.
+fn bot_matches(bot: &SidebarBot, query: &Query) -> bool {
+    query.finds(
+        [&*bot.name, &*bot.trigger_summary, &*bot.facts],
+        bot.states.iter().map(String::as_str),
+    )
 }
 
-/// What a bot row shows in its trailing status slot: quiet when idle.
-fn bot_status(bot: &SidebarBot) -> Option<Element<'static, SidebarAction>> {
-    // The row's outer tooltip already carries the warning reason, so keep the
-    // icon itself free of nested tooltips.
-    if let Some(warning) = &bot.warning {
-        if warning.failed {
-            return Some(attention_mark(
-                AttentionState::Failed,
-                design::ROW_ICON_SIZE,
-            ));
+/// What a bot's row says at its end: nothing while it is on and needs nobody.
+fn bot_end(bot: &SidebarBot, modal_open: bool) -> Option<Element<'static, SidebarAction>> {
+    // The row's tip already says why, so nothing here has one of its own.
+    let says = |text: &'static str,
+                ink: fn(&cosmic::Theme) -> cosmic::iced::widget::text::Style| {
+        design::caption(text).class(theme::Text::Custom(ink)).into()
+    };
+    match bot.end {
+        Some(End::UnseenPause) => {
+            return Some(
+                widget::row::with_children(vec![
+                    attention_mark(AttentionState::Unread, design::ROW_ICON_SIZE),
+                    paused(bot, modal_open),
+                ])
+                .spacing(space::XXS)
+                .align_y(Alignment::Center)
+                .into(),
+            );
         }
+        Some(End::Paused) => return Some(paused(bot, modal_open)),
+        Some(End::WaitsForInput) => return Some(says("Waiting", design::warning_text)),
+        Some(End::Failed) => return Some(says("Failed", design::destructive_text)),
+        None => {}
+    }
+    if bot.warning.is_some() {
         return Some(
             widget::icon(Icon::Warning.handle())
                 .size(design::ROW_ICON_SIZE)
@@ -102,21 +119,54 @@ fn bot_status(bot: &SidebarBot) -> Option<Element<'static, SidebarAction>> {
                 .into(),
         );
     }
-    if bot.working {
-        return Some(crate::ui_controls::activity_spinner(
+    bot.working.then(|| {
+        crate::ui_controls::activity_spinner(
             f32::from(design::ROW_ICON_SIZE),
             design::activity_color,
-        ));
-    }
-    if bot.unread > 0 {
-        return Some(crate::ui_controls::decorative(
-            crate::ui_controls::count_badge(
-                rail::count_label(bot.unread),
-                crate::ui_controls::CountTone::Neutral,
-            ),
-        ));
-    }
-    None
+        )
+    })
+}
+
+/// Focus ID of a bot's row.
+pub fn bot_row_focus_id(id: uuid::Uuid) -> Id {
+    entity_id("bot.open", id)
+}
+
+/// Focus ID of the button that says a bot is paused.
+fn paused_focus_id(id: uuid::Uuid) -> Id {
+    entity_id("bot.paused", id)
+}
+
+/// What says a bot is paused, and turns it on.
+fn paused(bot: &SidebarBot, modal_open: bool) -> Element<'static, SidebarAction> {
+    let refused = bot.offers.enable_refused();
+    let enable = SidebarAction::Bots(BotsAction::Do {
+        id: bot.id,
+        revision: bot.revision,
+        action: BotAction::Enable,
+    });
+    let button = button::custom(
+        widget::container(design::caption("Paused"))
+            .class(design::transparent())
+            .center_y(Length::Fill),
+    )
+    .name(format!("Paused. Enable {}", bot.name))
+    .id(paused_focus_id(bot.id))
+    .class(crate::ui_controls::button::secondary_class())
+    .padding([0.0, space::XS])
+    .height(design::line_body())
+    .on_press_maybe(gated(enable, modal_open || refused.is_some()));
+    let button = match refused {
+        Some(reason) => crate::interaction::disabled_tooltip(button, reason),
+        None => crate::interaction::tooltip(button, BotAction::Enable.label()),
+    };
+    // Its press may open the bot's page, whose own button takes a press of its
+    // own: neither a double click nor a held Enter goes on to that. Space
+    // presses it rather than the row around it.
+    crate::interaction::space_presses(crate::interaction::closes_whole(
+        entity_id("bot.paused.press", format!("{}.{}", bot.id, bot.selected)),
+        crate::interaction::presses_once(button),
+    ))
 }
 
 pub(super) fn bot_rail_badges(bot: &SidebarBot) -> rail::Badges {
@@ -135,28 +185,34 @@ pub(super) fn bot_rail_badges(bot: &SidebarBot) -> rail::Badges {
     rail::Badges { news, activity }
 }
 
+/// What a row is and how it stands, in one line for its tip and its name.
 fn bot_tooltip(bot: &SidebarBot) -> String {
-    let mut parts = vec![bot.name.clone()];
-    if let Some(warning) = &bot.warning {
-        parts.push(warning.reason.clone());
-    } else if !bot.enabled {
-        parts.push("Paused".to_owned());
-    } else if !bot.trigger_summary.is_empty() {
-        parts.push(bot.trigger_summary.clone());
-    }
+    let mut parts = vec![bot.name.as_str()];
+    parts.extend(Some(bot.facts.as_str()).filter(|facts| !facts.is_empty()));
     if bot.working {
-        parts.push("Running".to_owned());
-    } else if bot.unread > 0 {
-        parts.push(format!("{} unread", bot.unread));
+        parts.push("Running");
     }
+    parts.extend(
+        bot.warning
+            .as_ref()
+            .map(|warning| warning.reason.as_str())
+            // What it waits for is among the facts.
+            .filter(|reason| !bot.facts.contains(reason)),
+    );
     parts.join(" · ")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BotMenuAction {
-    Open(uuid::Uuid),
-    TogglePin { id: uuid::Uuid, pinned: bool },
-    EnterBotMode,
+pub(super) enum BotMenuAction {
+    Do {
+        id: uuid::Uuid,
+        revision: u64,
+        action: BotAction,
+    },
+    TogglePin {
+        id: uuid::Uuid,
+        pinned: bool,
+    },
 }
 
 impl widget::menu::Action for BotMenuAction {
@@ -164,57 +220,68 @@ impl widget::menu::Action for BotMenuAction {
 
     fn message(&self) -> SidebarAction {
         match *self {
-            Self::Open(id) => SidebarAction::OpenBot(id),
+            Self::Do {
+                id,
+                revision,
+                action,
+            } => SidebarAction::Bots(BotsAction::Do {
+                id,
+                revision,
+                action,
+            }),
             Self::TogglePin { id, pinned } => SidebarAction::TogglePinBot { id, pinned },
-            Self::EnterBotMode => SidebarAction::EnterBotMode,
         }
     }
+}
+
+/// What a right-click on a bot's row offers.
+pub(super) fn bot_menu(bot: &SidebarBot) -> Vec<Item<BotMenuAction, &'static str>> {
+    let (id, pinned) = (bot.id, bot.pinned);
+    let mut entries = Vec::with_capacity(8);
+    for (action, offered) in bot.offers.listed() {
+        match action {
+            BotAction::Duplicate => entries.extend([
+                Item::Divider,
+                Item::Button(
+                    if pinned { "Unpin" } else { "Pin" },
+                    Some(Icon::Pin.handle()),
+                    BotMenuAction::TogglePin {
+                        id,
+                        pinned: !pinned,
+                    },
+                ),
+            ]),
+            BotAction::Remove => entries.push(Item::Divider),
+            _ => {}
+        }
+        let item = if offered {
+            Item::Button
+        } else {
+            Item::ButtonDisabled
+        };
+        entries.push(item(
+            action.label(),
+            Some(action.icon().handle()),
+            BotMenuAction::Do {
+                id,
+                revision: bot.revision,
+                action,
+            },
+        ));
+    }
+    entries
 }
 
 fn with_bot_context_menu(
     content: Element<'static, SidebarAction>,
     bot: &SidebarBot,
     modal_open: bool,
-    in_bot_mode: bool,
 ) -> Element<'static, SidebarAction> {
     if modal_open {
         return content;
     }
-    let id = bot.id;
-    let pinned = bot.pinned;
-    crate::interaction::context_menu_lazy(content, move || {
-        let mut entries = vec![
-            Item::Button(
-                "Open".to_owned(),
-                Some(Icon::Chat.handle()),
-                BotMenuAction::Open(id),
-            ),
-            Item::Button(
-                if pinned {
-                    "Unpin from sidebar".to_owned()
-                } else {
-                    "Pin to sidebar".to_owned()
-                },
-                Some(if pinned {
-                    Icon::Hide.handle()
-                } else {
-                    Icon::Plus.handle()
-                }),
-                BotMenuAction::TogglePin {
-                    id,
-                    pinned: !pinned,
-                },
-            ),
-        ];
-        if !in_bot_mode {
-            entries.push(Item::Button(
-                "Browse all bots".to_owned(),
-                Some(Icon::More.handle()),
-                BotMenuAction::EnterBotMode,
-            ));
-        }
-        items(&HashMap::new(), entries)
-    })
+    let bot = bot.clone();
+    crate::interaction::context_menu_lazy(content, move || items(&HashMap::new(), bot_menu(&bot)))
 }
 
 fn bot_row(
@@ -222,7 +289,6 @@ fn bot_row(
     query: &str,
     compact: bool,
     modal_open: bool,
-    in_bot_mode: bool,
 ) -> Element<'static, SidebarAction> {
     let grid = RowGrid::child(compact);
     let muted = !bot.enabled && bot.warning.is_none();
@@ -231,14 +297,13 @@ fn bot_row(
         let chip = bot_chip(&bot.name, BOT_CHIP_RAIL, muted);
         let control = grid
             .control(grid.rail(chip, bot_rail_badges(bot)), bot.selected)
-            .id(entity_id("bot.open", bot.id))
+            .id(bot_row_focus_id(bot.id))
             .name(tip.clone())
             .on_press_maybe(gated(SidebarAction::OpenBot(bot.id), modal_open));
         return with_bot_context_menu(
             grid.mount(crate::interaction::tooltip(control, tip)),
             bot,
             modal_open,
-            in_bot_mode,
         );
     }
 
@@ -257,52 +322,17 @@ fn bot_row(
         TitleWeight::Row,
     );
     let chip = bot_chip(&bot.name, BOT_CHIP_EXPANDED, muted);
-    let row_content = grid.content(chip, Some(label), bot_status(bot));
+    let row_content = grid.content(chip, Some(label), bot_end(bot, modal_open));
     let control = grid
         .control(row_content, bot.selected)
-        .id(entity_id("bot.open", bot.id))
+        .id(bot_row_focus_id(bot.id))
         .name(tip.clone())
         .on_press_maybe(gated(SidebarAction::OpenBot(bot.id), modal_open));
-    let mounted = if in_bot_mode {
-        // Place the pin toggle beside the row button (never nested inside it)
-        // so clicks and accessibility focus stay cleanly separated.
-        let pin_btn = crate::ui_controls::icon_button(
-            if bot.pinned { Icon::Check } else { Icon::Plus },
-            if bot.pinned {
-                "Unpin from sidebar"
-            } else {
-                "Pin to sidebar"
-            },
-        )
-        .name(format!(
-            "{} {} {} sidebar",
-            if bot.pinned { "Unpin" } else { "Pin" },
-            bot.name,
-            if bot.pinned { "from" } else { "to" },
-        ))
-        .dense()
-        .pressed(bot.pinned)
-        .id(entity_id("bot.pin", bot.id))
-        .on_press_maybe(gated(
-            SidebarAction::TogglePinBot {
-                id: bot.id,
-                pinned: !bot.pinned,
-            },
-            modal_open,
-        ));
-        grid.mount(
-            widget::row::with_children(vec![
-                crate::interaction::tooltip(control, tip),
-                pin_btn.into(),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(space::XXS)
-            .width(Length::Fill),
-        )
-    } else {
-        grid.mount(crate::interaction::tooltip(control, tip))
-    };
-    with_bot_context_menu(mounted, bot, modal_open, in_bot_mode)
+    with_bot_context_menu(
+        grid.mount(crate::interaction::tooltip(control, tip)),
+        bot,
+        modal_open,
+    )
 }
 
 /// Focus ID for the expanded Bots section heading.
@@ -326,11 +356,7 @@ pub(super) fn section(
 ) -> Option<Element<'static, SidebarAction>> {
     let attention_mode = nav.filter == SidebarFilter::Attention;
     let searching = !compact && nav.controls_expanded && !nav.query.trim().is_empty();
-    let search_query = if searching {
-        fold(nav.query.trim())
-    } else {
-        Box::from("")
-    };
+    let search_query = Query::new(if searching { &nav.query } else { "" });
 
     let listed: Vec<&SidebarBot> = bots
         .iter()
@@ -365,7 +391,7 @@ pub(super) fn section(
     if compact {
         let mut cells: Vec<Element<'static, SidebarAction>> = Vec::with_capacity(listed.len() + 1);
         for bot in &listed {
-            cells.push(bot_row(bot, "", true, modal_open, false));
+            cells.push(bot_row(bot, "", true, modal_open));
         }
         if !attention_mode {
             let label = if total_attention > 0 {
@@ -475,14 +501,13 @@ pub(super) fn section(
 
     let highlight_query = if searching { nav.query.as_str() } else { "" };
     if !collapsed {
-        if listed.len() > 6 {
-            let rows = widget::column::with_children(
-                listed
-                    .into_iter()
-                    .map(|bot| bot_row(bot, highlight_query, false, modal_open, false))
-                    .collect::<Vec<_>>(),
-            )
-            .width(Length::Fill);
+        let scrolls = listed.len() > 6;
+        let rows = listed
+            .into_iter()
+            .map(|bot| (bot.id, bot_row(bot, highlight_query, false, modal_open)))
+            .collect::<Vec<_>>();
+        let rows = crate::interaction::keyed_column(rows, 0.0, Length::Fill);
+        if scrolls {
             col = col.push(
                 widget::container(
                     widget::scrollable(rows)
@@ -495,9 +520,7 @@ pub(super) fn section(
                 .width(Length::Fill),
             );
         } else {
-            for bot in listed {
-                col = col.push(bot_row(bot, highlight_query, false, modal_open, false));
-            }
+            col = col.push(rows);
         }
         if !attention_mode && !searching && !bots.is_empty() {
             let label_text = if unpinned_count > 0 {
@@ -565,12 +588,28 @@ pub(super) fn section(
     Some(col.into())
 }
 
+/// Focus ID for the way back from Bot Mode.
+pub fn bots_back_focus_id() -> Id {
+    stable_id("bots.back")
+}
+
+/// Focus ID for the button that shows Bot Mode's filter.
+pub fn bots_search_toggle_focus_id() -> Id {
+    stable_id("bots.search.toggle")
+}
+
 /// Header for the main sidebar when switched into Bot Mode.
-pub(super) fn bot_mode_header<'a>(
-    bots: &'a [SidebarBot],
+pub(super) fn bot_mode_header(
+    nav: &NavigationListState,
     compact: bool,
     modal_open: bool,
-) -> Element<'a, SidebarAction> {
+) -> Element<'static, SidebarAction> {
+    let new = icon_action(
+        Icon::Plus,
+        "New bot",
+        gated(SidebarAction::NewBot, modal_open),
+        stable_id("bots.new"),
+    );
     if compact {
         return window_gestures(
             widget::column::with_children(vec![
@@ -578,20 +617,9 @@ pub(super) fn bot_mode_header<'a>(
                     Icon::ChevronLeft,
                     "Back to Projects",
                     gated(SidebarAction::ExitBotMode, modal_open),
-                    stable_id("bots.back"),
+                    bots_back_focus_id(),
                 ),
-                icon_action(
-                    Icon::Plus,
-                    "New bot",
-                    gated(SidebarAction::NewBot, modal_open),
-                    stable_id("bots.new"),
-                ),
-                icon_action(
-                    Icon::History,
-                    "Run history & commands",
-                    gated(SidebarAction::OpenAutomations, modal_open),
-                    stable_id("bots.manage"),
-                ),
+                new,
             ])
             .align_x(Alignment::Center)
             .padding([space::XS, 0.0])
@@ -608,10 +636,6 @@ pub(super) fn bot_mode_header<'a>(
                 .size(design::ROW_ICON_SIZE)
                 .into(),
             design::heading("Bots").into(),
-            crate::ui_controls::decorative(crate::ui_controls::count_badge(
-                bots.len().to_string(),
-                Default::default(),
-            )),
         ])
         .spacing(space::XS)
         .align_y(Alignment::Center),
@@ -619,20 +643,23 @@ pub(super) fn bot_mode_header<'a>(
     .class(row_button_style::<false, false, SIDEBAR_FILL>(false))
     .padding([2.0, space::XS])
     .name("Back to Projects")
-    .id(stable_id("bots.back"))
+    .id(bots_back_focus_id())
     .on_press_maybe(gated(SidebarAction::ExitBotMode, modal_open));
 
+    let search = crate::ui_controls::icon_button(Icon::Search, "Filter bots")
+        .selected(nav.bot_search_open)
+        .id(bots_search_toggle_focus_id())
+        .on_press_maybe(gated(
+            SidebarAction::Bots(BotsAction::ToggleSearch),
+            modal_open,
+        ));
     let row = widget::row::with_children(vec![
         crate::interaction::tooltip(back, "Back to Projects"),
         cosmic::iced::widget::Space::new()
             .width(Length::Fill)
             .into(),
-        icon_action(
-            Icon::Plus,
-            "New bot",
-            gated(SidebarAction::NewBot, modal_open),
-            stable_id("bots.new"),
-        ),
+        search.into(),
+        new,
     ])
     .align_y(Alignment::Center)
     .spacing(space::XXS)
@@ -658,7 +685,7 @@ pub(super) fn bot_mode_search<'a>(
         .width(Length::Fill);
     if !modal_open {
         input = input.on_input(SidebarAction::BotSearchChanged);
-        let query = fold(state.nav.bot_query.trim());
+        let query = Query::new(&state.nav.bot_query);
         let first_action = bots
             .iter()
             .filter(|b| b.pinned && bot_matches(b, &query))
@@ -674,11 +701,7 @@ pub(super) fn bot_mode_search<'a>(
                     .iter()
                     .copied()
                     .filter(|key| !existing_builtins.contains(*key))
-                    .find(|key| {
-                        query.is_empty()
-                            || builtin::name(key)
-                                .is_some_and(|name| search_score(&fold(name), &query).is_some())
-                    })
+                    .find(|key| query.finds(builtin::name(key), []))
                     .map(SidebarAction::AddBuiltinBot)
             });
         if let Some(action) = first_action {
@@ -693,37 +716,200 @@ pub(super) fn bot_mode_search<'a>(
     input.id(bot_search_focus_id()).into()
 }
 
+/// What tells the rows of Bot Mode apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Row {
+    Failure,
+    Heading(&'static str),
+    Request(uuid::Uuid),
+    Bot(uuid::Uuid),
+    More,
+    Builtin(&'static str),
+    None,
+    Pages,
+}
+
+/// A row that opens one of the pages every bot shares.
+fn page_row(
+    page: BotsPage,
+    list: &BotList,
+    compact: bool,
+    modal_open: bool,
+) -> Element<'static, SidebarAction> {
+    let (icon, label, id) = match page {
+        BotsPage::History => (Icon::History, "Run history", "bots.history"),
+        BotsPage::Commands => (Icon::Command, "Commands", "bots.commands"),
+    };
+    let waiting = match page {
+        BotsPage::Commands => list.command_requests,
+        BotsPage::History => 0,
+    };
+    let name = if waiting > 0 {
+        format!("{label}, {waiting} waiting for approval")
+    } else {
+        label.to_owned()
+    };
+    let selected = list.page == Some(page);
+    let press = gated(SidebarAction::Bots(BotsAction::Open(page)), modal_open);
+    let grid = RowGrid::child(compact);
+    if compact {
+        let badges = rail::Badges {
+            news: (waiting > 0).then_some(rail::News::Unread),
+            activity: None,
+        };
+        let glyph = icon.handle().icon().size(rail::CHILD_GLYPH);
+        let control = grid
+            .control(grid.rail(glyph, badges), selected)
+            .id(stable_id(id))
+            .name(name.clone())
+            .on_press_maybe(press);
+        return grid.mount(crate::interaction::tooltip(control, name));
+    }
+    let count = (waiting > 0).then(|| {
+        crate::ui_controls::decorative(crate::ui_controls::count_badge(
+            waiting.to_string(),
+            crate::ui_controls::CountTone::Warning,
+        ))
+    });
+    let content = grid.content(
+        icon.handle().icon().size(CHILD_ROW_ICON_SIZE),
+        Some(design::body(label).into()),
+        count,
+    );
+    grid.mount(
+        grid.control(content, selected)
+            .id(stable_id(id))
+            .name(name)
+            .on_press_maybe(press),
+    )
+}
+
+/// Why the list couldn't be read, with a way to read it again.
+fn list_failure(why: &str, modal_open: bool) -> Element<'static, SidebarAction> {
+    widget::column::with_children(vec![
+        design::caption("Couldn't load bots").into(),
+        design::caption(design::failure_cause(why).to_string())
+            .class(theme::Text::Custom(design::muted_text))
+            .into(),
+        crate::ui_controls::button::secondary("Retry")
+            .compact()
+            .id(stable_id("bots.retry"))
+            .on_press_maybe(gated(SidebarAction::Bots(BotsAction::Retry), modal_open))
+            .into(),
+    ])
+    .spacing(space::XS)
+    .padding(space::S)
+    .into()
+}
+
+/// A bot that an agent asked for.
+fn request_row(
+    request: &BotRequest,
+    query: &str,
+    compact: bool,
+    modal_open: bool,
+) -> Element<'static, SidebarAction> {
+    let grid = RowGrid::child(compact);
+    let tip = format!(
+        "{} · {} · An agent asked for this bot",
+        request.name, request.place
+    );
+    let content = if compact {
+        grid.rail(
+            Icon::Question.handle().icon().size(rail::CHILD_GLYPH),
+            rail::Badges {
+                news: Some(rail::News::Unread),
+                activity: None,
+            },
+        )
+    } else {
+        grid.content(
+            Icon::Question.handle().icon().size(CHILD_ROW_ICON_SIZE),
+            Some(search_label(
+                &request.name,
+                query,
+                child_row_text_size(),
+                RowInk::Full.text_class(),
+                TitleWeight::Row,
+            )),
+            None,
+        )
+    };
+    let control = grid
+        .control(content, false)
+        .id(entity_id("bot.request", request.id))
+        .name(format!("Review {tip}"))
+        .on_press_maybe(gated(
+            SidebarAction::Bots(BotsAction::Review(request.id)),
+            modal_open,
+        ));
+    grid.mount(crate::interaction::tooltip(control, tip))
+}
+
 /// Full scrollable bot list rendered in place of the Projects list when the
 /// sidebar is in Bot Mode.
 pub(super) fn bot_mode_list(
     bots: &[SidebarBot],
+    list: &BotList,
     nav: &NavigationListState,
     compact: bool,
     modal_open: bool,
 ) -> Element<'static, SidebarAction> {
-    let query: Box<str> = if compact {
-        Box::from("")
-    } else {
-        fold(nav.bot_query.trim())
-    };
+    let query = Query::new(if compact { "" } else { &nav.bot_query });
     let matching: Vec<&SidebarBot> = bots.iter().filter(|bot| bot_matches(bot, &query)).collect();
+    let requests: Vec<&BotRequest> = list
+        .requests
+        .iter()
+        .filter(|request| query.finds([&*request.name, &*request.place], ["Waiting"]))
+        .collect();
 
     if compact {
-        let cells: Vec<Element<'static, SidebarAction>> = matching
+        let mut cells: Vec<Element<'static, SidebarAction>> = requests
             .iter()
-            .map(|bot| bot_row(bot, "", true, modal_open, true))
+            .map(|request| request_row(request, "", true, modal_open))
             .collect();
-        let tray = rail::group(
-            widget::column::with_children(cells)
-                .align_x(Alignment::Center)
-                .width(Length::Fill)
-                .into(),
-            !matching.is_empty(),
+        cells.extend(
+            matching
+                .iter()
+                .map(|bot| bot_row(bot, "", true, modal_open)),
         );
+        if matches!(list.read, BotListRead::Failed(_)) {
+            cells.push(icon_action(
+                Icon::Refresh,
+                "Couldn't load bots. Retry",
+                gated(SidebarAction::Bots(BotsAction::Retry), modal_open),
+                stable_id("bots.retry"),
+            ));
+        } else if list.more {
+            cells.push(icon_action(
+                Icon::More,
+                "Load more bots",
+                gated(SidebarAction::Bots(BotsAction::More), modal_open),
+                stable_id("bots.load"),
+            ));
+        }
+        let shown = !cells.is_empty();
+        let tray = |cells, shown| {
+            rail::group(
+                widget::column::with_children(cells)
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill)
+                    .into(),
+                shown,
+            )
+        };
+        let pages = [BotsPage::History, BotsPage::Commands]
+            .map(|page| page_row(page, list, true, modal_open));
         return widget::scrollable(
-            widget::container(tray)
-                .padding(RowGrid::list_padding(true))
-                .width(Length::Fill),
+            widget::container(
+                widget::column::with_children(vec![
+                    tray(cells, shown),
+                    tray(pages.into_iter().collect(), false),
+                ])
+                .spacing(space::XS),
+            )
+            .padding(RowGrid::list_padding(true))
+            .width(Length::Fill),
         )
         .id(stable_id("bots.scroll"))
         .direction(sidebar_scroll_direction())
@@ -739,20 +925,19 @@ pub(super) fn bot_mode_list(
         .iter()
         .filter_map(|bot| bot.builtin_key.as_deref())
         .collect();
+    // Which are missing is known once every bot is loaded.
+    let complete = !list.more && list.read == BotListRead::Loaded;
     let templates: Vec<&'static str> = builtin::KEYS
         .iter()
         .copied()
-        .filter(|key| !existing_builtins.contains(*key))
-        .filter(|key| {
-            query.is_empty()
-                || builtin::name(key)
-                    .is_some_and(|name| search_score(&fold(name), &query).is_some())
-        })
+        .filter(|key| complete && !existing_builtins.contains(*key))
+        .filter(|key| query.finds(builtin::name(key), []))
         .collect();
 
-    let mut col = widget::column::with_capacity(pinned.len() + more.len() + templates.len() + 6)
-        .spacing(space::XXS)
-        .width(Length::Fill);
+    // Under a key each, so that a held press or the keyboard stays with its bot
+    // as others come and go above it.
+    let mut rows: Vec<(Row, Element<'static, SidebarAction>)> =
+        Vec::with_capacity(pinned.len() + more.len() + templates.len() + requests.len() + 9);
 
     let group_heading = |title: &'static str| -> Element<'static, SidebarAction> {
         widget::container(design::caption(title).class(theme::Text::Custom(design::muted_text)))
@@ -765,20 +950,62 @@ pub(super) fn bot_mode_list(
             .into()
     };
 
+    if let BotListRead::Failed(why) = &list.read {
+        rows.push((Row::Failure, list_failure(why, modal_open)));
+    }
+    if !requests.is_empty() {
+        rows.push((
+            Row::Heading("Waiting for approval"),
+            group_heading("Waiting for approval"),
+        ));
+        for request in &requests {
+            rows.push((
+                Row::Request(request.id),
+                request_row(request, &nav.bot_query, false, modal_open),
+            ));
+        }
+    }
     if !pinned.is_empty() {
-        col = col.push(group_heading("Pinned"));
+        rows.push((Row::Heading("Pinned"), group_heading("Pinned")));
         for bot in pinned {
-            col = col.push(bot_row(bot, &nav.bot_query, false, modal_open, true));
+            rows.push((
+                Row::Bot(bot.id),
+                bot_row(bot, &nav.bot_query, false, modal_open),
+            ));
         }
     }
     if !more.is_empty() {
-        col = col.push(group_heading("More bots"));
+        rows.push((Row::Heading("More bots"), group_heading("More bots")));
         for bot in more {
-            col = col.push(bot_row(bot, &nav.bot_query, false, modal_open, true));
+            rows.push((
+                Row::Bot(bot.id),
+                bot_row(bot, &nav.bot_query, false, modal_open),
+            ));
         }
     }
+    if list.more {
+        let grid = RowGrid::child(false);
+        let content = grid.content(
+            Icon::More.handle().icon().size(CHILD_ROW_ICON_SIZE),
+            Some(
+                design::body("Load more")
+                    .class(theme::Text::Custom(design::muted_text))
+                    .into(),
+            ),
+            None,
+        );
+        rows.push((
+            Row::More,
+            grid.mount(
+                grid.control(content, false)
+                    .id(stable_id("bots.load"))
+                    .name("Load more bots")
+                    .on_press_maybe(gated(SidebarAction::Bots(BotsAction::More), modal_open)),
+            ),
+        ));
+    }
     if !templates.is_empty() {
-        col = col.push(group_heading("Built-in"));
+        rows.push((Row::Heading("Built-in"), group_heading("Built-in")));
         for &key in &templates {
             let name = builtin::name(key).unwrap_or(key);
             let desc = builtin::description(key).unwrap_or("");
@@ -799,63 +1026,63 @@ pub(super) fn bot_mode_list(
                 .control(content, false)
                 .id(entity_id("bot.builtin", key))
                 .name(format!("Add {name}"))
-                .on_press_maybe(gated(SidebarAction::AddBuiltinBot(key), modal_open));
-            col = col.push(grid.mount(crate::interaction::tooltip(
-                control,
-                format!("{name} · {desc}"),
-            )));
+                .on_press_maybe(gated(
+                    SidebarAction::AddBuiltinBot(key),
+                    modal_open || !list.takes_builtins,
+                ));
+            rows.push((
+                Row::Builtin(key),
+                grid.mount(if list.takes_builtins {
+                    crate::interaction::tooltip(control, format!("{name} · {desc}"))
+                } else {
+                    crate::interaction::disabled_tooltip(control, "Open a project for it to run in")
+                }),
+            ));
         }
     }
-    if matching.is_empty() && templates.is_empty() {
-        col = col.push(
+    if matching.is_empty()
+        && templates.is_empty()
+        && requests.is_empty()
+        && !matches!(list.read, BotListRead::Failed(_))
+    {
+        rows.push((
+            Row::None,
             widget::container(
-                design::caption(if query.is_empty() {
-                    "No bots yet. Press + to add one."
-                } else {
+                design::caption(if !query.is_empty() {
                     "No matching bots."
+                } else if list.read == BotListRead::Loading {
+                    "Loading bots…"
+                } else {
+                    "No bots yet. Press + to add one."
                 })
                 .class(theme::Text::Custom(design::muted_text)),
             )
-            .padding(space::M),
-        );
+            .padding(space::M)
+            .into(),
+        ));
     }
     if query.is_empty() {
-        let grid = RowGrid::child(false);
-        let manage = grid
-            .control(
-                grid.content(
-                    Icon::History
-                        .handle()
-                        .icon()
-                        .size(CHILD_ROW_ICON_SIZE)
-                        .class(theme::Svg::custom(|theme| {
-                            cosmic::iced::widget::svg::Style {
-                                color: Some(design::muted_icon_color(theme)),
-                            }
-                        })),
-                    Some(
-                        design::body("Run history & commands")
-                            .class(theme::Text::Custom(design::muted_text))
-                            .into(),
-                    ),
-                    None,
-                ),
-                false,
+        rows.push((
+            Row::Pages,
+            widget::column::with_children(
+                [BotsPage::History, BotsPage::Commands]
+                    .map(|page| page_row(page, list, false, modal_open)),
             )
-            .id(stable_id("bots.manage"))
-            .name("Open run history and commands")
-            .on_press_maybe(gated(SidebarAction::OpenAutomations, modal_open));
-        col = col.push(widget::container(grid.mount(manage)).padding(Padding {
-            top: space::S,
-            ..Padding::ZERO
-        }));
+            .spacing(space::XXS)
+            .padding(Padding::ZERO.top(space::S))
+            .into(),
+        ));
     }
 
     crate::interaction::overflow_fade_y(
         widget::scrollable(
-            widget::container(col)
-                .padding(RowGrid::list_padding(false))
-                .width(Length::Fill),
+            widget::container(crate::interaction::keyed_column(
+                rows,
+                space::XXS,
+                Length::Fill,
+            ))
+            .padding(RowGrid::list_padding(false))
+            .width(Length::Fill),
         )
         .id(stable_id("bots.scroll"))
         .direction(sidebar_scroll_direction())

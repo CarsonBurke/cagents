@@ -11,8 +11,6 @@ pub struct Shown {
     history: bool,
     automation: Option<Uuid>,
     run: Option<Uuid>,
-    /// What the list of automations is searched for.
-    search: String,
     form: Option<Form>,
 }
 
@@ -31,13 +29,6 @@ impl Shown {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
-
-    /// This page without what is searched for in the list, which filters the
-    /// same page rather than opening another.
-    pub fn without_search(mut self) -> Self {
-        self.search.clear();
-        self
-    }
 }
 
 /// What the pane is yet to show of what it showed in the window's last
@@ -53,7 +44,7 @@ pub struct Returning {
 impl State {
     pub fn shown(&self) -> Shown {
         if self.shows_commands() {
-            // Leaving them shows the list of automations or of runs.
+            // Leaving them shows the runs.
             return Shown {
                 commands: true,
                 ..Shown::default()
@@ -71,7 +62,6 @@ impl State {
             history: self.is_all_history(),
             automation: (self.selected.as_ref().map(|selected| selected.id)).or(reading),
             run: self.run.as_ref().map(|run| run.firing.id),
-            search: self.search.clone(),
             form: self.draft.as_ref().map(|draft| Form {
                 automation: draft.base.map(|(id, _)| id),
                 builtin: (draft.base.is_none())
@@ -102,7 +92,6 @@ impl State {
             .or(reading)
             .hash(state);
         self.run.as_ref().map(|run| run.firing.id).hash(state);
-        self.search.hash(state);
         match self.draft.as_ref() {
             None => false.hash(state),
             Some(draft) => {
@@ -123,7 +112,6 @@ impl State {
         if shown.commands {
             self.show_commands();
         } else if !shown.is_default() {
-            self.search.clone_from(&shown.search);
             self.returning = Some(Returning {
                 to: shown,
                 asked: None,

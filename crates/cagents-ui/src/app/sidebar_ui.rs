@@ -815,7 +815,6 @@ impl Cagents {
                 Task::batch([Self::reset_files_scroll_for(scope, &key), followup])
             }
             SidebarAction::OpenSettings => self.open_utility_card(CardKind::Settings),
-            SidebarAction::OpenAutomations => self.open_automations(),
             SidebarAction::EnterBotMode => {
                 let refresh = if !self.automation_ui.list_loaded() {
                     self.update_automation_ui(crate::automation_ui::Action::Refresh)
@@ -825,7 +824,7 @@ impl Cagents {
                 let focus = if !self.modal_is_open()
                     && matches!(self.projects_sidebar_mode(), sidebar::SidebarMode::Expanded)
                 {
-                    iced::widget::operation::focus(sidebar::bot_search_focus_id())
+                    iced::widget::operation::focus(sidebar::bots_back_focus_id())
                         .map(cosmic::Action::App)
                 } else {
                     Task::none()
@@ -851,6 +850,7 @@ impl Cagents {
             }
             SidebarAction::NewBot => self.open_new_bot(),
             SidebarAction::AddBuiltinBot(key) => self.add_builtin_bot(key),
+            SidebarAction::Bots(action) => self.act_on_bots(action),
             SidebarAction::OpenWork => self.open_work(false),
             SidebarAction::NextDecision => self.open_next_decision(),
             SidebarAction::NextFailed => self.open_next_failed(),

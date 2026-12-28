@@ -992,6 +992,8 @@ pub enum Message {
     CandidatesSelection(candidates_selection_ui::Action),
     MergePullRequest(merge_pull_request::Action),
     Steward(steward_ui::Action),
+    /// What came of looking for the latest chat of a bot that was chosen.
+    BotChatFound(bot_chat::Found),
     BranchUi(branch_ui::Action),
     CommitUi(history_ui::Action),
     RefreshUi(refresh_ui::Action),

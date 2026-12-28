@@ -2791,8 +2791,14 @@ impl SidebarState {
             nav.bot_mode = active;
             if !active {
                 nav.bot_query.clear();
+                nav.bot_search_open = false;
             }
         }
+    }
+
+    /// Whether Bot Mode shows its filter.
+    pub fn bot_search_open(&self) -> bool {
+        self.nav.bot_search_open
     }
 
     pub fn project_expanded(&self, project: ProjectId) -> bool {
@@ -2841,10 +2847,11 @@ impl SidebarState {
             }
             SidebarAction::ExitBotMode => {
                 self.release_rows();
-                if self.nav.bot_mode || !self.nav.bot_query.is_empty() {
+                if self.nav.bot_mode {
                     let nav = &mut *self.nav;
                     nav.bot_mode = false;
                     nav.bot_query.clear();
+                    nav.bot_search_open = false;
                 }
             }
             SidebarAction::ToggleBotsSection => {
@@ -2854,6 +2861,11 @@ impl SidebarState {
                 if self.nav.bot_query != *query {
                     self.nav.bot_query.clone_from(query);
                 }
+            }
+            SidebarAction::Bots(BotsAction::ToggleSearch) => {
+                let nav = &mut *self.nav;
+                nav.bot_search_open = !nav.bot_search_open;
+                nav.bot_query.clear();
             }
             SidebarAction::ToggleControls => {
                 self.release_rows();
@@ -3232,7 +3244,7 @@ impl SidebarState {
             | SidebarAction::RefreshWorktree { .. }
             | SidebarAction::CreatePullRequest { .. }
             | SidebarAction::OpenSettings
-            | SidebarAction::OpenAutomations
+            | SidebarAction::Bots(_)
             | SidebarAction::OpenWork
             | SidebarAction::NextDecision
             | SidebarAction::NextFailed

@@ -3814,6 +3814,72 @@ mod tests {
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
 
+    /// One that bypasses permissions is paused as any other, and comes back
+    /// bypassing them under the sandbox it had, though its account has none by
+    /// then.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
+    fn a_parked_antigravity_chat_that_bypasses_permissions_keeps_its_sandbox() {
+        use agent_execution::tests::acp_mode;
+
+        if isolated_retained() {
+            return;
+        }
+        let (host, mut request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let root = path.parent().unwrap();
+        acp_mode::install_fixture_scripts(root);
+        acp_mode::install_fixture_provider(root, "agy", "agy");
+        let account = crate::agent::antigravity::settings_path(None, &root.join("home"));
+        std::fs::create_dir_all(account.parent().unwrap()).unwrap();
+        std::fs::write(&account, r#"{"enableTerminalSandbox":true}"#).unwrap();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!();
+        };
+        spec.provider = Provider::Antigravity;
+        spec.permission_mode = Some(chat::ANTIGRAVITY_BYPASS.into());
+        let authority = Authority::default();
+        let accepted = agent_execution::submit(&host, &authority, request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let handle = host.lock().unwrap().chats[&source.id].handle();
+        let has_its_settings = |handle: &Handle| {
+            handle.snapshot(None).unwrap().permission_mode.as_deref()
+                == Some(chat::ANTIGRAVITY_BYPASS)
+                && handle.delegation_restrictions()
+                    == [crate::agent_execution::permission::Restriction::Sandbox]
+        };
+        agent_execution::tests::eventually(
+            || has_its_settings(&handle),
+            "Antigravity did not confirm its settings",
+        );
+        park_after_settings(&host, &handle);
+
+        std::fs::write(&account, "{}").unwrap();
+        let (next, _) = agent_execution::prompt(
+            &host,
+            &authority,
+            Submit {
+                name: None,
+                destination: Destination::Existing(accepted.agent.id),
+                prompt: "Continue as before".into(),
+                idempotency_key: "keep-antigravity-sandbox".into(),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+        let (reopened, resumed) = confirmed_conversation(&host, &path, &next);
+        assert_eq!(resumed, conversation);
+        let reopened = host.lock().unwrap().chats[&reopened.id].handle();
+        assert!(has_its_settings(&reopened));
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
     /// A chat goes on under what its last helper ran it under. When that one was
     /// killed it left no record, and an older helper's may allow more than the
     /// person has allowed since.
