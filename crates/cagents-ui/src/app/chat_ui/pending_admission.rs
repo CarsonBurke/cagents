@@ -1013,6 +1013,7 @@ impl Cagents {
                 write,
             },
         );
+        self.save_deferred();
         let receipt = self
             .session
             .as_ref()

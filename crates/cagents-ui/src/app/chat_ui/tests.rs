@@ -43764,6 +43764,51 @@ fn a_new_shared_proof_reattaches_without_waiting_for_the_old_recovery_receipt() 
     }
 }
 
+/// A pane closed here and opened again is saved as open a moment later. A
+/// chat that comes back before then from another daemon than the one that
+/// had it still finds its card open where its new place is saved (#11793).
+#[test]
+fn a_chat_reopened_a_moment_ago_saves_the_place_it_comes_back_to() {
+    let mut f = live_shared_recovery_fixture();
+    let target = project_live_shared_recovery(&mut f);
+    let removed = crate::app::project_ui::removed_existence("closed by user");
+    let mut closed = (*f.app.durable).clone();
+    let stored = closed.cards.iter().position(|card| card.id == f.card);
+    closed.cards.get_mut(stored.unwrap()).unwrap().existence = removed;
+    closed.focused = closed.focused.filter(|focused| *focused != f.card);
+    for channel in &mut closed.channels {
+        channel.focused = channel.focused.filter(|focused| *focused != f.card);
+    }
+    let session = f.app.session.as_ref().unwrap();
+    session.snapshot(Arc::new(closed));
+    flush_session(&f.app);
+    let store = f.app.session.as_ref().unwrap().operation_store();
+    let saved = || store.load_card(f.card, None).unwrap().unwrap();
+    assert!(!saved().existence.is_open());
+
+    // As reopening it leaves this window.
+    f.app.shared_views.chat_returns.insert(f.card);
+    drop(f.app.save_navigation_soon());
+
+    let handle = live_shared_recovery_handle(&f);
+    let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
+    let committing = f.app.update(Message::ChatUi(Action::Ready(target, ready)));
+    let committed = account_commit_reply(committing);
+    assert!(
+        matches!(
+            &committed,
+            Message::ChatUi(Action::UpgradeCommitted(_, _, Ok(())))
+        ),
+        "{committed:?}"
+    );
+    drop(f.app.update(committed));
+    flush_session(&f.app);
+    assert!(chat_runtime(&f.app, f.card).connected());
+    let saved = saved();
+    assert!(saved.existence.is_open());
+    assert_eq!(saved.kind, CardKind::Chat(f.canonical.clone()));
+}
+
 #[test]
 fn a_reissued_attachment_the_daemon_does_not_confirm_keeps_the_draft_for_retry() {
     let mut f = live_shared_recovery_fixture();

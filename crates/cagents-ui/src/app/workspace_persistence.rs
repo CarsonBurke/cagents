@@ -318,6 +318,18 @@ impl Cagents {
         }
     }
 
+    /// Hands the writer what a deferred save still holds. A write of one
+    /// card's conversation made next then finds the window as it is, with a
+    /// pane open that was closed until a moment ago, say.
+    pub(super) fn save_deferred(&mut self) {
+        match self.navigation_save {
+            Some(DeferredSave::Views) => self.persist(),
+            Some(DeferredSave::Snapshot) => self.save_snapshot(),
+            None => {}
+        }
+        self.materialize_replica_snapshot();
+    }
+
     pub(super) fn arm_replica_capture(&mut self) -> Task<Message> {
         if self.replica_capture.timer_armed || self.replica_capture.rejected {
             return Task::none();
