@@ -2458,13 +2458,14 @@ class TortureRun:
         self.token_counter += 1
         return f"{prefix}-{self.seed & 0xffff:04x}-{self.token_counter:04d}"
 
-    def record_failure(self, kind, area, detail, *, kill_index=None):
+    def record_failure(self, kind, area, detail, *, kill_index=None, **more):
         entry = {
             "kind": kind,
             "area": area,
             "kill_index": kill_index,
             "seed": self.seed,
             "detail": detail,
+            **more,
         }
         self.failures.append(entry)
         print(

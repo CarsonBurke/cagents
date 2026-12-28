@@ -357,7 +357,7 @@ class Runner(unittest.TestCase):
                     rehearsal.rehearse(SHA, "1")
                 self.assertEqual(self.recorded[-1][:2], (SHA, "error"))
                 says = self.recorded[-1][2]
-                self.assertEqual(says, f"{rehearsal.GAVE_UP} no disk" if attempt == rehearsal.TRIES
+                self.assertEqual(says, f"{rehearsal.GAVE_UP} It broke off: no disk" if attempt == rehearsal.TRIES
                                  else "It broke off: no disk")
         self.assertFalse(rehearsal.wants(SHA, "1"))
         self.answers[SHA] = answer("PENDING")  # and one that was killed at its last try
@@ -391,16 +391,73 @@ class Runner(unittest.TestCase):
             left = list(proofs)
 
             def prove(_, __, report, log):
-                for path in (report, log):
-                    path.write_text(str(len(left)))
+                report.write_text(json.dumps({"legs": [], "left": len(left)}))
+                log.write_text("")
                 return left.pop(0)
 
             with patch.object(rehearsal, "trusting", lambda version: version), patch.object(rehearsal, "prove", prove):
                 self.assertEqual(rehearsal.update_from("0.2.19", "feed", self.state), expected)
             self.assertEqual(left, [])
             if len(proofs) == 2:
-                self.assertEqual((self.state / "from-0.2.19-slow.json").read_text(), "2")
-                self.assertEqual((self.state / "from-0.2.19.json").read_text(), "1")
+                for name, tries_left in (("from-0.2.19-slow", 2), ("from-0.2.19", 1)):
+                    self.assertEqual(json.loads((self.state / f"{name}.json").read_text())["left"], tries_left)
+
+    def test_too_slow_says_nothing_only_if_others_work_explains_all_of_it_twice(self):
+        whole = {"draft_left": True, "restarted_ms": 1200, "github_bytes": 9,
+                 "legs": [{"stalled_by_others": 0.1}, {"stalled_by_others": 0.41}]}
+        slow, explained, crashed, lost = (
+            {"kind": kind, "area": area, "detail": "", **more} for kind, area, more in (
+                ("client_waited_too_long", "startup", {"too_busy": False}),
+                ("command_waited_too_long", "switch", {"too_busy": True}),
+                ("harness_exception", "harness", {}), ("draft_lost", "windows", {})))
+
+        def update(*tries):
+            left, script = list(tries), self.state / "prove-update"
+            script.write_text("#!/bin/sh\nn=$(cat $0.n 2>/dev/null || echo 0); echo $((n + 1)) > $0.n\n"
+                              + "".join(f"[ $n != {n} ] || {{ echo '{json.dumps(said)}' > {self.state}/from-0.2.22.json; "
+                                        f"exit {int(bool(said['failures']))}; }}\n" for n, said in enumerate(left)))
+            script.chmod(0o755)
+            Path(f"{script}.n").unlink(missing_ok=True)
+            with patch.object(rehearsal, "trusting", lambda version: version), \
+                    patch.object(rehearsal, "SCRIPTS", self.state):
+                return rehearsal.update_from("0.2.22", "feed", self.state)
+
+        def report(*failures, **other):
+            return whole | {"failures": list(failures)} | other
+        busy, quiet = report(explained), report(explained, slow)
+        with self.assertRaisesRegex(rehearsal.Busy, "only too slow from 0.2.22, .* 41% and 41% of the time"):
+            update(busy, busy)
+        self.assertEqual(update(busy, quiet), [explained, slow])
+        self.assertEqual(update(quiet, busy), [explained])
+        for halfway in (report(explained, crashed), report(explained, crashed, restarted_ms=None),
+                        report(explained, restarted_ms=None), report(explained, draft_left=False)):
+            for tries in ((halfway, halfway), (busy, halfway), (halfway, busy)):
+                self.assertEqual(update(*tries), [explained])
+        self.assertEqual(update(busy, report(explained, lost)), [explained, lost])
+        self.assertEqual(update(busy, report()), [])
+
+    def test_a_busy_host_never_passes_or_hides_a_failure_and_is_given_up(self):
+        def updates(**ends):
+            def update_from(source, *_):
+                if isinstance(end := ends[source.replace(".", "_")], Exception):
+                    raise end
+                return end
+            return patch.object(rehearsal, "update_from", update_from)
+        busy, lost = rehearsal.Busy("too slow, busy"), {"kind": "draft_lost", "area": "windows", "detail": "gone"}
+        with patch.object(rehearsal, "fetch_bundle", lambda *_: ("0.2.23", BUNDLE, self.state)), \
+                patch.object(rehearsal, "trusting", lambda version: version), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with updates(**{"0_2_19": busy, "0_2_22": [lost]}):
+                rehearsal.rehearse(SHA, "1")
+            self.assertEqual(self.recorded[-1], (SHA, "failure", COVERS))
+            with updates(**{"0_2_19": busy, "0_2_22": []}):
+                for attempt in range(1, rehearsal.TRIES + 1):
+                    self.assertTrue(rehearsal.wants(SHA, "1"))
+                    with self.assertRaises(rehearsal.Busy):
+                        rehearsal.rehearse(SHA, "1")
+                    gave_up = f"{rehearsal.GAVE_UP} " if attempt == rehearsal.TRIES else ""
+                    self.assertEqual(self.recorded[-1], (SHA, "error", f"{gave_up}Can't tell: too slow, busy"))
+            self.assertFalse(rehearsal.wants(SHA, "1"))
 
     def test_a_proof_that_wrote_no_report_or_only_tripped_over_itself_says_nothing(self):
         report, script = self.state / "report.json", self.state / "prove-update"

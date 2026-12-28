@@ -208,24 +208,38 @@ class Commands(unittest.TestCase):
         self.assertGreater(traffic.summary()["refused_as_full"], 0)
         with patch.object(proof.Traffic, "repeat", lambda *_: None):
             failures, _ = self.traffic(None, 0.0)
-        self.assertEqual([kind for kind, _ in failures], ["nothing_asked"] * 3)
+        self.assertEqual([kind for kind, *_ in failures], ["nothing_asked"] * 3)
 
     def test_a_command_may_not_wait_much_longer_than_before_the_switch(self):
-        traffic = proof.Traffic(None, 1)
-        traffic.fail = lambda kind, detail: failures.append((kind, detail))
+        traffic, leg = proof.Traffic(None, 1), {
+            "measured_ms": 1000, "cpu_stalled": 0.5, "cpu_s": 10.0, "others_cpu_s": 8.0}
+        measured = (9.9, 10.9)
+        traffic.fail = lambda kind, detail, **more: failures.append((kind, detail, more))
         before = [("look", at, at + took) for at, took in ((0.0, 0.1), (1.0, 0.15))]
         for since, expected in (([("look", 9.9, 10.45)], []), ([("look", 9.9, 10.65)], ["command_waited_too_long"]),
                                 ([("look", 9.9, 30.0), ("look", 30.0, 50.0)], ["command_waited_too_long"])):
             failures = []
             traffic.done = [(*command, 0, "") for command in (*before, *since)]
             with patch.object(proof.Traffic, "KINDS", ("look",)):
-                traffic.check_waits(10.0, 300)
-            self.assertEqual([kind for kind, _ in failures], expected)
+                traffic.check_waits(10.0, 300, leg, measured)
+            self.assertEqual([kind for kind, *_ in failures], expected)
+        self.assertEqual(failures[0][1], "one look took 20100 ms, and 150 ms before the switch; "
+                                         "it began -100 ms from the press")
+        self.assertEqual(failures[0][2], {"too_busy": False})
+        # The limit is 600 ms, and others can have cost 400 of the measured second.
+        for since, excused in (([(9.9, 10.65)], True), ([(9.9, 11.0)], False),
+                               ([(10.95, 11.65)], False), ([(9.0, 10.1)], False),  # after it, and mostly before
+                               ([(9.9, 10.85), (10.95, 11.6)], False)):  # the longest is explained, but not the other
+            failures, traffic.done = [], [(*command, 0, "") for command in
+                                          (*before, *(("look", *times) for times in since))]
+            with patch.object(proof.Traffic, "KINDS", ("look",)):
+                traffic.check_waits(10.0, 300, leg, measured)
+            self.assertEqual(failures[0][2], {"too_busy": excused})
         failures = []
         traffic.done = [("look", 9.9, 30.0, 0, "")]
         with patch.object(proof.Traffic, "KINDS", ("look",)):
-            traffic.check_waits(10.0, 300)
-        self.assertEqual([kind for kind, _ in failures], ["nothing_asked"])
+            traffic.check_waits(10.0, 300, leg, measured)
+        self.assertEqual([kind for kind, *_ in failures], ["nothing_asked"])
 
 
 class Ending(unittest.TestCase):
@@ -861,7 +875,7 @@ class Installers(unittest.TestCase):
         run.options = SimpleNamespace(strikes=None, unasked=False, installer=15.0, flushes=False, steps=False)
         run.record_failure = lambda kind, area, detail, kill_index: failures.append((kind, detail))
         self.assertEqual(run.replace_service(1, 10, 11), "changed")
-        self.assertEqual([kind for kind, _ in failures], ["option_without_effect"])
+        self.assertEqual([kind for kind, *_ in failures], ["option_without_effect"])
         self.assertIn("--installer", failures[0][1])
 
     def test_a_switch_waits_for_an_installer_that_was_there_first_and_not_much_longer(self):
@@ -1208,6 +1222,110 @@ class Restart(unittest.TestCase):
                 self.assertRaises(SystemExit) as refused:
             proof.main(["--version", "a=/nowhere", "--route", "a,a", "--restart"])
         self.assertEqual(refused.exception.code, 2)
+
+
+class Busy(unittest.TestCase):
+    """What the computer had to wait for, and the wait for it to have less to do."""
+
+    def test_the_shares_are_of_the_time_since(self):
+        totals = iter(({"cpu": 10.0, "io": 5.0}, {"cpu": 12.0, "io": 5.5, "memory": 1.0}))
+        clock = iter((100.0, 104.0))
+        with patch.object(proof.Stalls, "read", staticmethod(lambda: next(totals))), \
+                patch.object(proof.time, "monotonic", lambda: next(clock)):
+            self.assertEqual(proof.Stalls().shares(), {"cpu_stalled": 0.5, "io_stalled": 0.12})
+
+    def test_only_the_time_others_can_have_cost_is_excused(self):
+        def leg(stalled, others, measured_ms=60000):
+            return {"measured_ms": measured_ms, "cpu_stalled": stalled, "cpu_s": 20.0, "others_cpu_s": 20.0 * others}
+        for waited, stalled, others, excused in (
+                (329.2, 0.45, 0.8, True), (310.8, 0.42, 0.8, True), (386.0, 0.45, 0.8, True), (478.0, 0.46, 0.85, True),
+                (30000.0, 0.21, 1.0, False), (30000.0, 0.95, 0.9, False),
+                (900.0, 0.95, 0.1, False),  # the new version itself keeps the CPUs busy
+                (465.0, 0.06, 1.0, False), (None, 0.9, 1.0, False)):
+            with self.subTest(waited=waited, stalled=stalled, others=others):
+                self.assertEqual(proof.only_too_busy(leg(stalled, others), waited, 300), excused)
+        # Nothing is known from after the switch, however long a command went on.
+        self.assertFalse(proof.only_too_busy(leg(0.5, 0.92, measured_ms=300), 960.0, 540))
+        self.assertTrue(proof.only_too_busy(leg(0.5, 0.92, measured_ms=300), 670.0, 540))
+        for missing in ("measured_ms", "cpu_stalled", "cpu_s", "others_cpu_s"):
+            self.assertFalse(proof.only_too_busy({k: v for k, v in leg(0.9, 1.0).items() if k != missing}, 301.0, 300))
+
+    def test_a_switch_says_whether_others_can_have_made_it_too_slow(self):
+        for stalled, others, excused in ((0.5, 9.0, True), (0.5, 1.0, False), (0.05, 9.0, False)):
+            run, failures, checked = object.__new__(proof.Proof), [], []
+            run.options = SimpleNamespace(unasked=False, strikes=None, flushes=False, installer=None, steps=False)
+            run.root, run.socket_path, run.before_switch = Path("/nowhere"), None, None
+            run.press = lambda target: (100.0, 1)
+            run.switched = lambda *_: (100.4, 7)
+            run.pressed = lambda leg: None
+            run.record_failure = lambda kind, *_, **more: failures.append((kind, more["too_busy"]))
+            run.run_on = lambda _: (_ for _ in ()).throw(InterruptedError)  # what follows isn't about waiting
+            run.version_of = lambda *_: None
+            traffic = SimpleNamespace(summary=dict, check_waits=lambda *what: checked.append(what))
+            leg = {"leg": 1}
+            with patch.object(proof, "Traffic", lambda *_: proof.nullcontext(traffic)), \
+                    patch.object(proof, "Watch", lambda *_, **__: proof.nullcontext(
+                        SimpleNamespace(longest_wait_ms=lambda: 400.0))), \
+                    patch.object(proof, "Family", lambda _: proof.nullcontext(SimpleNamespace(summary=lambda _: {}))), \
+                    patch.object(proof, "Stalls", lambda: SimpleNamespace(shares=lambda: {"cpu_stalled": stalled})), \
+                    patch.object(proof, "CpuTime", lambda _: SimpleNamespace(
+                        began=99.9, until=100.3, since=lambda: {"measured_ms": 400, "cpu_s": 10.0, "others_cpu_s": others})), \
+                    patch.object(proof.torture, "close_process_pin", lambda _: None), \
+                    self.assertRaises(InterruptedError):
+                run.update(leg, "next", 5, None)
+            self.assertEqual(failures, [("client_waited_too_long", excused)])
+            self.assertEqual(checked, [(100.0, 300, leg, (99.9, 100.3))])
+            self.assertEqual((leg["measured_ms"], leg["others_cpu_s"]), (400, others))
+
+    def test_the_cpu_time_of_the_proof_and_its_private_user_is_not_others(self):
+        me = os.getpid()
+        def stat(parent, ticks, childrens=0, began=5):
+            return f"1 (a) b) S {parent} {'0 ' * 9}{ticks} 0 {childrens} 0 0 0 0 0 {began} 0".encode()
+        files = {"stat": b"cpu  100 0 50 900 9 0 0 0 0 0\ncpu0 1", f"{me}/stat": stat(1, 10), "7001/stat": stat(me, 20),
+                 "7002/stat": stat(1, 30), "7002/environ": b"HOME=/var/tmp/ti12/home", "7003/stat": stat(7002, 5),
+                 "7004/stat": stat(1, 7), "7004/cmdline": b"kwin\0--socket\0rehearsal-ti12", "7005/stat": stat(1, 40),
+                 "7006/stat": stat(1, 3), "7008/stat": stat(1, 1), "7009/stat": stat(1, 1)}
+        links = {"7008/exe": b"/var/tmp/ti12/versions/1/cagentsd", "7009/cwd": b"/var/tmp/ti12"}
+        with patch.object(proof.CpuTime, "file", staticmethod(lambda name: files.get(name, b""))), \
+                patch.object(proof.os, "listdir", lambda _: ["stat", str(me), *map(str, range(7001, 7010))]), \
+                patch.object(proof.CpuTime, "link", staticmethod(lambda name: links.get(name, b""))), \
+                patch.object(proof.os, "sysconf", lambda _: 100):
+            spent = proof.CpuTime("/var/tmp/ti12")
+
+            def since():
+                said = spent.since()
+                self.assertIsInstance(said.pop("measured_ms", 0), int)
+                return said
+            # The private user's service is ending, 7006 has reaped another of theirs, and 7007 is new.
+            files |= {"stat": b"cpu  300 0 50 900 9 0 0 0 0 0", "7002/stat": stat(1, 130), "7002/environ": b"",
+                      "7005/stat": stat(1, 90), "7006/stat": stat(1, 4, childrens=5000), "7007/stat": stat(1, 9),
+                      # All of these are the proof's or its user's.
+                      "7001/stat": stat(me, 21), "7003/stat": stat(7002, 7), "7004/stat": stat(1, 11),
+                      "7008/stat": stat(1, 9), "7009/stat": stat(1, 17)}
+            self.assertEqual(since(), {"cpu_s": 2.0, "others_cpu_s": 0.6})
+            files["7005/stat"] = stat(1, 2, began=77)  # another process by the same number; what ended isn't known
+            self.assertEqual(since(), {"cpu_s": 2.0, "others_cpu_s": 0.12})
+            files["7006/stat"] = stat(1, 900)  # read a little later than the whole
+            self.assertEqual(since(), {"cpu_s": 2.0, "others_cpu_s": 2.0})
+            files.clear()
+            self.assertEqual(since(), {})
+
+    def quiet(self, shares, patience):
+        now, left = [0.0], list(shares)
+
+        class Stalls:
+            def shares(self):
+                return left.pop(0)
+        with patch.object(proof, "Stalls", Stalls), patch.object(proof.time, "monotonic", lambda: now[0]), \
+                patch.object(proof.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds)):
+            return proof.wait_for_quiet(patience), len(left)
+
+    def test_a_switch_waits_for_a_quiet_moment_and_not_for_ever(self):
+        busy, calm = {"cpu_stalled": 0.5}, {"cpu_stalled": 0.1}
+        self.assertEqual(self.quiet([calm, busy], 60.0), ({"waited_s": 5, **calm}, 1))
+        self.assertEqual(self.quiet([busy, busy, calm], 60.0), ({"waited_s": 15, **calm}, 0))
+        self.assertEqual(self.quiet([busy] * 9, 20.0), ({"waited_s": 20, **busy}, 5))
+        self.assertEqual(self.quiet([{}, busy], 60.0), ({"waited_s": 5}, 1))  # nothing says how busy it is
 
 
 class Trial(unittest.TestCase):
