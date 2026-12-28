@@ -1112,15 +1112,16 @@ recovery key. Local signing is required for maintenance-branch releases
 because the workflow only admits commits in main's history.
 
 1. `.github/workflows/qualify-main.yml` starts a qualification run of `release.yml`
-   whenever a commit of `main` compiles, beside its tests, so that GitHub Actions
-   has Linux and Apple Silicon bundles ahead of time. It keeps them for three
+   whenever the tests of a commit of `main` start, beside them, so that GitHub
+   Actions has Linux and Apple Silicon bundles of the commits that get a verdict. A
+   commit already known not to compile gets none. They are kept for three
    days. These runs wait for one another: one that has started finishes, and one
    still queued is replaced only by a newer commit's. A commit you choose waits
    for none of them:
    `gh workflow run release.yml --ref main -f commit=SHA -f verify_macos=true`.
    Without `commit` it qualifies the tip. While one that somebody started is
    going, no automatic run starts, as they would compete for the same Macs; when
-   it ends, one starts for the newest commit that compiles. `ship --commit SHA`
+   it ends, one starts for the newest commit whose tests have started. `ship --commit SHA`
    also takes up an automatic run that has your commit already, and cancels those
    that would hold the Macs. The run refuses
    a commit that is not on `main`, that is older than the newest release tag's
