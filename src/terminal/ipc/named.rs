@@ -4032,6 +4032,7 @@ mod tests {
             waiting: None,
             blocked: None,
             paused_because: None,
+            trigger_notes: Vec::new(),
             visibility: Visibility::Headfull,
             event: None,
             command: None,

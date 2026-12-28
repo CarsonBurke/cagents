@@ -4334,7 +4334,7 @@ fn run_shell_trigger_enforces_timeout_kills_process_group_strips_env_and_handles
     let timed_out = run_shell_trigger(&root, &identity, "yes", Duration::from_millis(150), || {
         false
     });
-    assert_eq!(timed_out, None);
+    assert_eq!(timed_out.unwrap_err(), TriggerFailure::TimedOut(0));
     assert!(
         start.elapsed() < Duration::from_secs(3),
         "continuous stdout livelocked: {:?}",
@@ -4354,8 +4354,9 @@ fn run_shell_trigger_enforces_timeout_kills_process_group_strips_env_and_handles
             &script,
             Duration::from_millis(200),
             || { false }
-        ),
-        None
+        )
+        .unwrap_err(),
+        TriggerFailure::TimedOut(0)
     );
     if let Ok(pid_text) = std::fs::read_to_string(&pid_file)
         && let Ok(pid) = pid_text.trim().parse::<libc::pid_t>()
@@ -4384,16 +4385,19 @@ fn run_shell_trigger_enforces_timeout_kills_process_group_strips_env_and_handles
         false
     })
     .expect("env check should succeed");
-    assert_eq!(PathBuf::from(out), root);
+    assert_eq!(PathBuf::from(out.text), root);
 
-    // 4. Non-zero exit returns None; exit 0 with empty stdout returns Some("").
+    // 4. A non-zero exit fails with its code; exit 0 with no stdout doesn't fail.
     assert_eq!(
-        run_shell_trigger(&root, &identity, "exit 1", Duration::from_secs(2), || false),
-        None
+        run_shell_trigger(&root, &identity, "exit 1", Duration::from_secs(2), || false)
+            .unwrap_err(),
+        TriggerFailure::Exited(1)
     );
     assert_eq!(
-        run_shell_trigger(&root, &identity, "true", Duration::from_secs(2), || false),
-        Some(String::new())
+        run_shell_trigger(&root, &identity, "true", Duration::from_secs(2), || false)
+            .unwrap()
+            .text,
+        ""
     );
 
     // 5. NUL bytes are stripped and multi-byte UTF-8 output is safely truncated
@@ -4406,14 +4410,14 @@ fn run_shell_trigger_enforces_timeout_kills_process_group_strips_env_and_handles
         || false,
     )
     .expect("NUL command should succeed");
-    assert_eq!(nul_out, "hithere");
+    assert_eq!(nul_out.text, "hithere");
 
     let utf8_cmd = "head -c 65534 /dev/zero | tr '\\000' 'a'; printf '€€€'";
     let truncated = run_shell_trigger(&root, &identity, utf8_cmd, Duration::from_secs(5), || false)
         .expect("UTF-8 command should succeed");
-    assert!(!truncated.contains('\0'));
-    assert!(truncated.starts_with("aaaa"));
-    assert!(truncated.len() <= crate::automations::MAX_TRIGGER_INPUT_BYTES);
+    assert!(!truncated.text.contains('\0'));
+    assert!(truncated.text.starts_with("aaaa"));
+    assert!(truncated.text.len() <= crate::automations::MAX_TRIGGER_INPUT_BYTES);
 }
 
 #[test]
@@ -4669,4 +4673,373 @@ fn poll_command_triggers_cancels_in_flight_on_pause_and_claim_allows_saved_comma
         thread: None,
         _notices: None,
     });
+}
+
+/// A bot started by `command`, checked in a folder of its own.
+fn command_bot(
+    root: &Path,
+    handle: &Handle,
+    mut definition: crate::automations::Definition,
+    command: &str,
+) -> (crate::automations::Automation, PathBuf) {
+    let folder = root.canonicalize().unwrap().join("bot");
+    std::fs::create_dir(&folder).unwrap();
+    let opened = crate::host::automations::target::open(&folder).unwrap();
+    let identity = crate::host::automations::target::Identity::capture(&opened).unwrap();
+    definition.agent.target.repository = folder.clone();
+    definition.agent.target.directory = folder.clone();
+    definition.bot.project_agnostic = true;
+    definition.precheck = None;
+    definition.when = crate::automations::When::ShellCommand {
+        command: command.into(),
+        interval_seconds: 10,
+        timeout_seconds: 5,
+    };
+    let mut registry = handle.0.registry.lock().unwrap();
+    let created = registry
+        .create_automation(definition, 100, identity)
+        .unwrap();
+    let enabled = registry
+        .set_event_automation_enabled(created.id, created.revision, true, true, 120)
+        .unwrap();
+    (enabled, folder)
+}
+
+/// Checks the trigger command of `bot` once, as if it were due, and waits for
+/// what comes of that. Returns how many runs the bot has had.
+fn check_command(handle: &Handle, host: &SharedHost, bot: Uuid) -> usize {
+    for trigger in handle.0.command_triggers.lock().unwrap().values_mut() {
+        trigger.due = Instant::now();
+    }
+    let _ = handle.poll_command_triggers(host);
+    let threads = handle.0.command_in_flight.lock().unwrap().take_threads();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    runs_of(handle, bot).len()
+}
+
+fn runs_of(handle: &Handle, bot: Uuid) -> Vec<Firing> {
+    handle
+        .0
+        .registry
+        .lock()
+        .unwrap()
+        .automation_history(Some(bot), None, 50)
+        .unwrap()
+        .firings
+}
+
+fn end_runs(handle: &Handle, bot: Uuid) {
+    for run in runs_of(handle, bot) {
+        if run.state.is_active() {
+            handle
+                .0
+                .registry
+                .lock()
+                .unwrap()
+                .fail_automation_start(run.id, "The fixture ended it".into(), 500, None)
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_trigger_command_starts_a_run_again_only_for_something_new() {
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let (bot, folder) = command_bot(
+        directory.path(),
+        &handle,
+        automation.definition,
+        "cat news 2>/dev/null",
+    );
+    let news = folder.join("news");
+
+    std::fs::write(&news, "one").unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 1);
+    end_runs(&handle, bot.id);
+    assert_eq!(check_command(&handle, &host, bot.id), 1, "nothing new");
+    assert_eq!(check_command(&handle, &host, bot.id), 1, "nothing new");
+
+    std::fs::write(&news, "two").unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 2);
+    end_runs(&handle, bot.id);
+
+    // It went away and came back.
+    std::fs::remove_file(&news).unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 2);
+    std::fs::write(&news, "two").unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 3);
+
+    // A trigger from outside during a run is skipped, as the form says.
+    let (held, launching) = handle
+        .claim_manual(
+            bot.id,
+            bot.execution_revision,
+            Uuid::new_v4(),
+            None,
+            true,
+            None,
+            None,
+            None,
+            &AccountRoute::Saved,
+            200,
+        )
+        .unwrap();
+    assert!(held.firing.state.is_active());
+    let skipped = handle
+        .run_now(
+            bot.id,
+            bot.execution_revision,
+            Uuid::new_v4(),
+            true,
+            None,
+            Some(crate::automations::ExternalTrigger {
+                input: None,
+                source: None,
+            }),
+        )
+        .unwrap();
+    assert_eq!(skipped.state, FiringState::Skipped);
+    assert_eq!(skipped.skip, Some(crate::automations::SkipReason::Overlap));
+    drop(launching);
+    end_runs(&handle, bot.id);
+
+    // Output whose run was skipped is still new.
+    for trigger in handle.0.command_triggers.lock().unwrap().values_mut() {
+        trigger.started(skipped.id, blake3::hash(b"two"));
+    }
+    assert_eq!(check_command(&handle, &host, bot.id), 6);
+    end_runs(&handle, bot.id);
+
+    // What is new can be past what a run is told.
+    let long = "a".repeat(crate::automations::MAX_TRIGGER_INPUT_BYTES);
+    std::fs::write(&news, &long).unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 7);
+    end_runs(&handle, bot.id);
+    std::fs::write(&news, format!("{long}more")).unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 8);
+}
+
+/// Nobody opened these bots to text from outside, though they may be started.
+#[test]
+fn only_a_bot_with_an_external_trigger_takes_text_from_outside() {
+    use crate::automations::{ExternalTrigger, When};
+
+    let (directory, _host, handle, automation) = manual_precheck_fixture();
+    let schedule = automation.definition.when.clone();
+    let (mut bot, _) = command_bot(directory.path(), &handle, automation.definition, "true");
+    let trigger =
+        |bot: &crate::automations::Automation, input: Option<&str>, source: Option<&str>| {
+            handle
+                .run_now(
+                    bot.id,
+                    bot.execution_revision,
+                    Uuid::new_v4(),
+                    true,
+                    None,
+                    Some(ExternalTrigger {
+                        input: input.map(Into::into),
+                        source: source.map(Into::into),
+                    }),
+                )
+                .map_err(|error| error.to_string())
+        };
+    for (input, source) in [(Some("do this"), None), (None, Some("do this"))] {
+        let error = trigger(&bot, input, source).unwrap_err();
+        assert!(error.contains("no external trigger"), "{error}");
+    }
+    assert_eq!(runs_of(&handle, bot.id).len(), 0);
+    trigger(&bot, None, None).unwrap();
+    end_runs(&handle, bot.id);
+
+    bot.definition.when = schedule;
+    let carries = ExternalTrigger {
+        input: Some("do this".into()),
+        source: None,
+    };
+    assert!(!bot.definition.accepts_external_trigger(&carries));
+    bot.definition.bot.extra_triggers = vec![When::External { label: None }];
+    assert!(bot.definition.accepts_external_trigger(&carries));
+}
+
+/// Lets `time` pass since the last run of each trigger was seen to be over.
+fn let_pass(handle: &Handle, time: Duration) {
+    for trigger in handle.0.command_triggers.lock().unwrap().values_mut() {
+        let ended = trigger.started.as_mut().unwrap().ended.as_mut().unwrap();
+        *ended = ended.checked_sub(time).unwrap();
+    }
+}
+
+fn notes(handle: &Handle, bot: Uuid) -> Vec<String> {
+    handle
+        .trigger_notes(bot)
+        .into_iter()
+        .map(|note| note.said)
+        .collect()
+}
+
+const UNCHANGED: &str = "Its output hasn't changed since the last run.";
+
+/// Every run here fails to start, and what it was for is still there after it.
+#[test]
+fn unchanged_output_starts_a_run_again_after_a_growing_wait() {
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let (bot, _) = command_bot(
+        directory.path(),
+        &handle,
+        automation.definition,
+        "echo work",
+    );
+    assert_eq!(check_command(&handle, &host, bot.id), 1);
+    assert_eq!(runs_of(&handle, bot.id)[0].state, FiringState::Failed);
+    assert!(notes(&handle, bot.id).is_empty());
+
+    let mut runs = 1;
+    for minutes in [5, 10, 20, 40, 60, 60] {
+        assert_eq!(check_command(&handle, &host, bot.id), runs);
+        assert_eq!(notes(&handle, bot.id), [UNCHANGED]);
+        let_pass(&handle, Duration::from_secs(minutes * 60 - 30));
+        assert_eq!(check_command(&handle, &host, bot.id), runs, "{minutes}");
+        let_pass(&handle, Duration::from_secs(30));
+        runs += 1;
+        assert_eq!(check_command(&handle, &host, bot.id), runs, "{minutes}");
+        assert!(notes(&handle, bot.id).is_empty());
+    }
+}
+
+/// The command prints nothing, so what came during a run looks like what
+/// started it.
+#[test]
+fn what_arrives_during_a_run_gets_one_of_its_own() {
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let (bot, folder) = command_bot(
+        directory.path(),
+        &handle,
+        automation.definition,
+        "test -n \"$(ls inbox)\"",
+    );
+    let inbox = folder.join("inbox");
+    std::fs::create_dir(&inbox).unwrap();
+    std::fs::write(inbox.join("a"), "").unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 1);
+
+    // That run is still going when the next item comes.
+    let (held, launching) = handle
+        .claim_manual(
+            bot.id,
+            bot.execution_revision,
+            Uuid::new_v4(),
+            None,
+            true,
+            None,
+            None,
+            None,
+            &AccountRoute::Saved,
+            200,
+        )
+        .unwrap();
+    for trigger in handle.0.command_triggers.lock().unwrap().values_mut() {
+        trigger.started.as_mut().unwrap().run = held.firing.id;
+    }
+    std::fs::remove_file(inbox.join("a")).unwrap();
+    std::fs::write(inbox.join("b"), "").unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 2);
+    drop(launching);
+    end_runs(&handle, bot.id);
+
+    assert_eq!(check_command(&handle, &host, bot.id), 2);
+    assert_eq!(notes(&handle, bot.id), [UNCHANGED]);
+    let_pass(&handle, UNCHANGED_WAIT);
+    assert_eq!(check_command(&handle, &host, bot.id), 3);
+}
+
+#[test]
+fn a_command_whose_output_always_changes_rests_after_several_runs() {
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let (bot, folder) = command_bot(directory.path(), &handle, automation.definition, "cat news");
+    let news = folder.join("news");
+    let rests = || {
+        let timers = handle.0.command_triggers.lock().unwrap();
+        timers.values().next().unwrap().due > Instant::now() + REST / 2
+    };
+    for run in 1..=RUNS_IN_A_ROW as usize {
+        std::fs::write(&news, run.to_string()).unwrap();
+        assert_eq!(check_command(&handle, &host, bot.id), run);
+    }
+    std::fs::write(&news, "more").unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 5);
+    assert!(rests());
+    // As if the rest were over; the next run is followed by one too.
+    assert_eq!(check_command(&handle, &host, bot.id), 6);
+    assert_eq!(check_command(&handle, &host, bot.id), 6);
+    assert!(rests());
+
+    // A check that finds nothing new ends the row.
+    assert_eq!(check_command(&handle, &host, bot.id), 6);
+    std::fs::write(&news, "still more").unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 7);
+    std::fs::write(&news, "and more").unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 8);
+}
+
+#[test]
+fn only_a_trigger_command_that_is_clearly_broken_says_so() {
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let (bot, folder) = command_bot(
+        directory.path(),
+        &handle,
+        automation.definition,
+        "exit $(cat code)",
+    );
+    for (code, said) in [
+        ("1", None),
+        ("3", None),
+        ("126", Some("Its command can't be run (exit code 126).")),
+        ("127", Some("Its command wasn't found (exit code 127).")),
+        ("137", Some("Its command was ended by a signal.")),
+        ("1", None),
+    ] {
+        std::fs::write(folder.join("code"), code).unwrap();
+        for _ in 0..4 {
+            assert_eq!(check_command(&handle, &host, bot.id), 0);
+        }
+        assert_eq!(notes(&handle, bot.id), Vec::from_iter(said), "{code}");
+    }
+    assert_eq!(
+        TriggerFailure::TimedOut(30).fault().unwrap(),
+        "Its command took longer than 30 seconds."
+    );
+    for failure in [
+        TriggerFailure::Killed,
+        TriggerFailure::Folder,
+        TriggerFailure::NotRun,
+    ] {
+        assert!(failure.fault().is_some());
+    }
+}
+
+#[test]
+fn what_a_trigger_brings_goes_into_the_prompt_as_data() {
+    use crate::prompt_data::{HOSTILE, NOTICE, split};
+
+    let told = |input: &str, source: &str| {
+        format_external_trigger(Some(&crate::automations::ExternalTrigger {
+            input: Some(input.into()),
+            source: Some(source.into()),
+        }))
+        .0
+        .unwrap()
+    };
+    for hostile in HOSTILE {
+        let prompt = told(hostile, "Command · poll");
+        let (words, values) = split(&prompt);
+        assert_eq!(words, format!("{TRIGGERED}\n\n{NOTICE}\n\n[data]"));
+        assert_eq!(values[0]["text"], hostile.trim());
+        assert_eq!(values[0]["source"], "Command · poll");
+    }
+    // The most a trigger brings still fits in a prompt, however it is written.
+    let longest = "\u{200b}".repeat(crate::automations::MAX_TRIGGER_INPUT_BYTES / 3);
+    assert!(told(&longest, "x").len() < crate::agent_execution::MAX_PROMPT_BYTES);
+    assert_eq!(format_external_trigger(None), (None, None));
 }

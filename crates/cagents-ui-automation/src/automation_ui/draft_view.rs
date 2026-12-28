@@ -220,7 +220,7 @@ impl Draft {
                     SHORT_FIELD_WIDTH,
                 ))
                 .push(crate::design::caption(
-                    "Runs the command on this interval. Exit 0 wakes the bot and passes stdout as trigger context; non-zero stays idle.",
+                    "Runs the command on this interval. When it exits with 0, a run starts and is given its output. Output that hasn't changed since the last run starts another only after 5 minutes or more.",
                 ));
         } else {
             schedule = schedule.push(form_row(
@@ -314,9 +314,9 @@ impl Draft {
         } else if self.stewards() {
             "Items wait in the queue until it has room for them."
         } else if self.is_external() {
-            "External triggers run while enabled; a trigger while busy waits or is reported."
+            "A trigger that arrives during a run is skipped, and `cagents bot trigger` says so."
         } else if self.is_shell_command() {
-            "The trigger command pauses while a run is already active."
+            "The command isn't run during a run."
         } else {
             "A run is skipped if the one before is still going, or if it's missed by more than 15 minutes."
         };

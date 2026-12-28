@@ -489,6 +489,7 @@ impl Listing {
                         waiting: None,
                         blocked: None,
                         paused_because: None,
+                        trigger_notes: Vec::new(),
                         visibility: automations::Visibility::Headless,
                         event: None,
                         command: None,

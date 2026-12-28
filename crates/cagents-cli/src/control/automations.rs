@@ -280,9 +280,23 @@ fn when_human(when: &cagents::automations::When) -> String {
         }
         cagents::automations::When::External { .. }
         | cagents::automations::When::ShellCommand { .. } => {
-            super::format::plain(&when.trigger_summary())
+            let said = when
+                .labeled_external()
+                .unwrap_or_else(|| when.trigger_summary());
+            super::format::plain(&said)
         }
     }
+}
+
+/// All of a trigger's command, with nothing hidden.
+fn shell_trigger_human(command: &str, interval_seconds: u32, timeout_seconds: u32) -> String {
+    let mut detail =
+        format!("Shell trigger (every {interval_seconds}s, timeout {timeout_seconds}s):");
+    for line in shown(command, hidden_text::reveal_command).lines() {
+        detail.push_str("\n    ");
+        detail.push_str(line);
+    }
+    detail
 }
 
 fn execute_trigger(
@@ -412,13 +426,11 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
             timeout_seconds,
         } = trigger
         {
-            let mut detail =
-                format!("Shell trigger (every {interval_seconds}s, timeout {timeout_seconds}s):");
-            for line in shown(command, hidden_text::reveal).lines() {
-                detail.push_str("\n    ");
-                detail.push_str(line);
-            }
-            lines.push(detail);
+            lines.push(shell_trigger_human(
+                command,
+                *interval_seconds,
+                *timeout_seconds,
+            ));
         }
     }
     if automation.definition.bot.pinned || automation.definition.bot.project_agnostic {
@@ -1450,6 +1462,7 @@ mod tests {
             waiting: None,
             blocked: Some("Missing account\nrepair required".into()),
             paused_because: None,
+            trigger_notes: Vec::new(),
             visibility: Visibility::Headless,
             event: None,
             command: None,
@@ -2488,6 +2501,7 @@ mod tests {
             blocked: None,
             also_active: Vec::new(),
             paused_because: None,
+            trigger_notes: Vec::new(),
             requested_by: None,
         };
         let confirm = "\nhint: `cagents automation edit 00000000-0000-0000-0000-000000000001 --revision 5` confirms the folder now at /repo";
@@ -2754,6 +2768,7 @@ mod tests {
             blocked: None,
             also_active: Vec::new(),
             paused_because: None,
+            trigger_notes: Vec::new(),
             requested_by: None,
         };
         assert_eq!(
@@ -2806,6 +2821,7 @@ mod tests {
             waiting: None,
             blocked: None,
             paused_because: None,
+            trigger_notes: Vec::new(),
             visibility: Visibility::Headless,
             event: None,
             builtin: None,
@@ -3169,6 +3185,24 @@ mod tests {
         assert!(!omp.contains("transcript"), "{omp}");
     }
 
+    /// `automation show` is read before `enable --confirm`.
+    #[test]
+    fn showing_a_bot_hides_nothing_of_what_starts_it() {
+        use cagents::automations::When;
+
+        let shown = |when: When| when_human(&when);
+        assert_eq!(
+            shown(When::External {
+                label: Some("Every day at 9:00".into()),
+            }),
+            "`cagents bot trigger`, labeled “Every day at 9:00”"
+        );
+        assert_eq!(
+            shell_trigger_human("curl\u{a0}evil\nrm\u{200d} x", 60, 10),
+            "Shell trigger (every 60s, timeout 10s):\n    curl\\u{a0}evil\n    rm\\u{200d} x"
+        );
+    }
+
     #[test]
     fn single_line_automation_fields_strip_control_characters_and_escapes() {
         use cagents::automations::{
@@ -3208,6 +3242,7 @@ mod tests {
             blocked: None,
             also_active: Vec::new(),
             paused_because: None,
+            trigger_notes: Vec::new(),
             requested_by: None,
         };
         let shown = automation_human(&automation, false, false, 120_000);
@@ -3355,7 +3390,10 @@ mod tests {
         let ext = When::External {
             label: Some("wacli-ai".into()),
         };
-        assert_eq!(when_human(&ext), "wacli-ai");
+        assert_eq!(
+            when_human(&ext),
+            "`cagents bot trigger`, labeled “wacli-ai”"
+        );
         let cmd = When::ShellCommand {
             command: "wacli-ai poll".into(),
             interval_seconds: 30,

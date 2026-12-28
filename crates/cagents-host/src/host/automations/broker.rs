@@ -36,6 +36,7 @@ use crate::{
         state::{HostLock, SharedHost},
         torture_fault,
     },
+    prompt_data::{Prompt, clipped},
 };
 
 #[derive(Default)]
@@ -108,15 +109,189 @@ struct Inner {
     // The idle agents whose provider couldn't be stopped when they outlived
     // their reuse time, already reported, so each is reported once.
     unretired: Mutex<BTreeSet<crate::model::AgentId>>,
-    // Next due instant for each `(bot_id, execution_revision, trigger_index)`
-    // shell command trigger.
-    command_triggers: Mutex<BTreeMap<CommandTriggerKey, Instant>>,
+    // Each `(bot_id, execution_revision, trigger_index)` shell command trigger
+    // of the bots that are on. A daemon that restarts starts afresh.
+    command_triggers: Mutex<BTreeMap<CommandTriggerKey, CommandTrigger>>,
     // Currently executing shell command triggers (bounded by
     // MAX_CONCURRENT_PRECHECKS) with per-trigger cancel flags and thread handles.
     command_in_flight: Mutex<CommandTriggersInFlight>,
 }
 
 type CommandTriggerKey = (Uuid, u64, usize);
+
+/// How long after a run ended the same output starts another: what it lists may
+/// have come during that run, or the run may have failed. Doubles with each run
+/// that changed nothing, up to [`UNCHANGED_WAIT_MOST`].
+const UNCHANGED_WAIT: Duration = Duration::from_secs(5 * 60);
+const UNCHANGED_WAIT_MOST: Duration = Duration::from_secs(60 * 60);
+
+/// How many runs a command starts one after another, without a check between
+/// them that found nothing new, before it rests for [`REST`] after each.
+const RUNS_IN_A_ROW: u32 = 5;
+const REST: Duration = Duration::from_secs(5 * 60);
+
+/// A shell command trigger between its checks.
+struct CommandTrigger {
+    due: Instant,
+    started: Option<StartedRun>,
+    in_a_row: u32,
+    /// Why it starts nothing, for its bot to say.
+    note: Option<String>,
+}
+
+/// The last run that a trigger command started.
+struct StartedRun {
+    run: Uuid,
+    /// Of the output that started it.
+    digest: blake3::Hash,
+    /// How many runs before it the same output started.
+    repeats: u32,
+    /// When it was first seen to be over.
+    ended: Option<Instant>,
+}
+
+impl StartedRun {
+    /// Whether its output may start another run, though it hasn't changed.
+    fn may_repeat(&self, now: Instant) -> bool {
+        let wait = UNCHANGED_WAIT
+            .saturating_mul(2_u32.saturating_pow(self.repeats))
+            .min(UNCHANGED_WAIT_MOST);
+        self.ended
+            .is_some_and(|ended| now.saturating_duration_since(ended) >= wait)
+    }
+}
+
+impl CommandTrigger {
+    fn new(due: Instant) -> Self {
+        Self {
+            due,
+            started: None,
+            in_a_row: 0,
+            note: None,
+        }
+    }
+
+    /// Takes up which run its bot has under way, if any.
+    fn seen_with(&mut self, active: Option<Uuid>, now: Instant) {
+        let Some(started) = &mut self.started else {
+            return;
+        };
+        if active == Some(started.run) {
+            // Its bot was read before it began.
+            started.ended = None;
+        } else if active.is_none() && started.ended.is_none() {
+            started.ended = Some(now);
+            // The command isn't even run while it rests, so that one that takes
+            // what it prints from somewhere loses nothing.
+            if self.in_a_row >= RUNS_IN_A_ROW {
+                self.due = self.due.max(now + REST);
+            }
+        }
+    }
+
+    /// The run that `output` started already.
+    fn started_by(&self, output: &TriggerOutput) -> Option<Uuid> {
+        self.started
+            .as_ref()
+            .filter(|started| started.digest == output.digest)
+            .map(|started| started.run)
+    }
+
+    /// Takes up what a check found, and says whether to start a run. `skipped`
+    /// is whether the run that the same output started was skipped, which
+    /// leaves the output as new as it was.
+    fn checked(
+        &mut self,
+        found: &Result<TriggerOutput, TriggerFailure>,
+        skipped: bool,
+        now: Instant,
+    ) -> bool {
+        self.note = None;
+        if skipped {
+            // It was no run, so nothing waits or rests on its account.
+            self.started = None;
+            self.in_a_row = self.in_a_row.saturating_sub(1);
+        }
+        match found {
+            Ok(output) => {
+                let waits = self.started.as_ref().is_some_and(|started| {
+                    started.digest == output.digest && !started.may_repeat(now)
+                });
+                if waits {
+                    self.in_a_row = 0;
+                    self.note = Some("Its output hasn't changed since the last run.".into());
+                }
+                !waits
+            }
+            Err(failure) => {
+                self.note = failure.fault();
+                // It says that there is nothing to do, so the same output is
+                // news again. A check that couldn't be made doesn't tell.
+                if self.note.is_none() && matches!(failure, TriggerFailure::Exited(_)) {
+                    self.started = None;
+                    self.in_a_row = 0;
+                }
+                false
+            }
+        }
+    }
+
+    /// `output` started `run`.
+    fn started(&mut self, run: Uuid, digest: blake3::Hash) {
+        let repeats = self
+            .started
+            .as_ref()
+            .filter(|before| before.digest == digest)
+            .map_or(0, |before| before.repeats.saturating_add(1));
+        self.in_a_row = self.in_a_row.saturating_add(1);
+        self.started = Some(StartedRun {
+            run,
+            digest,
+            repeats,
+            ended: None,
+        });
+    }
+}
+
+/// What a trigger command that succeeded wrote.
+#[derive(Debug)]
+struct TriggerOutput {
+    /// As much of it as a run is told.
+    text: String,
+    /// Of all of it, so that something new past what a run is told counts.
+    digest: blake3::Hash,
+}
+
+/// Why a trigger command didn't succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TriggerFailure {
+    /// Mostly how it says that there is nothing to do.
+    Exited(i32),
+    Killed,
+    TimedOut(u64),
+    Folder,
+    NotRun,
+    /// The daemon is stopping, or the bot was paused or changed.
+    Stopped,
+}
+
+impl TriggerFailure {
+    /// What is wrong, as its bot says it, unless nothing clearly is.
+    fn fault(&self) -> Option<String> {
+        Some(match self {
+            Self::Exited(126) => "Its command can't be run (exit code 126).".into(),
+            Self::Exited(127) => "Its command wasn't found (exit code 127).".into(),
+            // How a shell says that a signal ended what it ran.
+            Self::Killed | Self::Exited(129..=192) => "Its command was ended by a signal.".into(),
+            Self::TimedOut(seconds) => {
+                format!("Its command took longer than {seconds} seconds.")
+            }
+            Self::Folder => "Its folder can't be opened, or was replaced.".into(),
+            Self::NotRun => "Its command couldn't be started.".into(),
+            Self::Exited(_) | Self::Stopped => return None,
+        })
+    }
+}
 
 #[derive(Default)]
 struct CommandTriggersInFlight {
@@ -455,11 +630,14 @@ impl Handle {
             request,
             confirmed,
             shown_command,
-            true,
+            false,
             external,
         )
     }
 
+    /// `own_trigger` is for a run that the bot's own trigger command starts,
+    /// whose output it takes without an external trigger, and for which nobody
+    /// was shown a saved command.
     #[allow(clippy::too_many_arguments)]
     fn run_now_inner(
         &self,
@@ -468,7 +646,7 @@ impl Handle {
         request: Uuid,
         confirmed: bool,
         shown_command: Option<u64>,
-        check_shown_command: bool,
+        own_trigger: bool,
         external: Option<crate::automations::ExternalTrigger>,
     ) -> Result<Firing, service::Error> {
         if !confirmed {
@@ -509,13 +687,22 @@ impl Handle {
             if !automation.enabled {
                 return Err("This bot is paused; resume it before triggering".into());
             }
-            if !automation.definition.accepts_external_trigger() {
+            if !automation.definition.starts_without_app_event() {
                 return Err(
                     "This bot is driven by an app event and does not accept external trigger input"
                         .into(),
                 );
             }
-        } else if !automation.definition.accepts_external_trigger() {
+            if !own_trigger
+                && let Some(external) = &external
+                && !automation.definition.accepts_external_trigger(external)
+            {
+                return Err(
+                    "This bot has no external trigger, so it takes no input or source from `cagents bot trigger`. Add an external trigger to it first"
+                        .into(),
+                );
+            }
+        } else if !automation.definition.starts_without_app_event() {
             return Err(match automation.definition.when {
                 crate::automations::When::PermissionPrompt { .. } => {
                     "This automation runs when an agent asks for permission, not by hand"
@@ -544,7 +731,7 @@ impl Handle {
             automation.next,
             confirmed,
             shown_command,
-            check_shown_command,
+            !own_trigger,
             trigger_input.as_deref(),
             trigger_source.as_deref(),
             require_enabled,
@@ -870,6 +1057,9 @@ impl Handle {
     /// Polls enabled bots with `When::ShellCommand` triggers on their configured
     /// intervals. Each due command runs in a bounded background thread with a
     /// strict timeout; exit 0 wakes the bot with stdout as its trigger payload.
+    /// Output that hasn't changed waits before it does so again, and a command
+    /// whose output is always new rests after several runs, so that one that
+    /// always succeeds doesn't start runs back to back without end.
     fn poll_command_triggers(&self, host: &SharedHost) -> Option<Duration> {
         struct DueTrigger {
             key: CommandTriggerKey,
@@ -919,7 +1109,11 @@ impl Handle {
                     let key = (bot.id, bot.execution_revision, index);
                     live_keys.insert(key);
                     let interval = Duration::from_secs(u64::from(*interval_seconds));
-                    let due = *timers.entry(key).or_insert(now);
+                    let timer = timers
+                        .entry(key)
+                        .or_insert_with(|| CommandTrigger::new(now));
+                    timer.seen_with(bot.active_firing, now);
+                    let due = timer.due;
                     if bot.active_firing.is_some() {
                         // Keep the timer entry alive while a firing is in progress
                         // so completing a run does not cause an immediate re-poll.
@@ -1005,7 +1199,9 @@ impl Handle {
                     .command_triggers
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
-                timers.insert(key, now + interval);
+                if let Some(trigger) = timers.get_mut(&key) {
+                    trigger.due = now + interval;
+                }
             }
             next_delay = Some(next_delay.map_or(interval, |d| d.min(interval)));
             let guard = CommandTriggerGuard {
@@ -1028,13 +1224,27 @@ impl Handle {
                                 .unwrap_or_else(|p| p.into_inner())
                                 .stopped
                     };
-                    let output = run_shell_trigger(
+                    let found = run_shell_trigger(
                         &directory,
                         &target_identity,
                         &command,
                         timeout,
                         is_stopped,
                     );
+                    // Read apart from the timers, whose lock is never held
+                    // over the registry's.
+                    let before = found.as_ref().ok().and_then(|output| {
+                        handle
+                            .0
+                            .command_triggers
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&key)?
+                            .started_by(output)
+                    });
+                    let skipped = before.is_some_and(|run| handle.was_skipped(run));
+                    let mut starts = false;
+                    let mut told = false;
                     if !is_stopped() {
                         let next_due = Instant::now() + interval;
                         let mut timers = handle
@@ -1042,12 +1252,21 @@ impl Handle {
                             .command_triggers
                             .lock()
                             .unwrap_or_else(|p| p.into_inner());
-                        if let Some(due) = timers.get_mut(&key) {
-                            *due = (*due).max(next_due);
+                        if let Some(trigger) = timers.get_mut(&key) {
+                            trigger.due = trigger.due.max(next_due);
+                            let noted = trigger.note.clone();
+                            starts = trigger.checked(&found, skipped, Instant::now());
+                            told = trigger.note != noted;
                         }
                     }
+                    if told {
+                        // Nothing is saved, whose commit would tell windows.
+                        host.watchers()
+                            .notify_window_watchers(crate::terminal_ipc::ServerMessage::AutomationsChanged);
+                    }
                     if !is_stopped()
-                        && let Some(payload) = output
+                        && starts
+                        && let Ok(output) = found
                     {
                         let control = Arc::clone(host.control_gate());
                         if let Some(_control) = control.try_shared() {
@@ -1060,19 +1279,31 @@ impl Handle {
                                 .map(|c| if c.is_control() { ' ' } else { c })
                                 .collect();
                             let source = format_command_trigger_source(&preview);
-                            if let Err(error) = handle.run_now_inner(
+                            match handle.run_now_inner(
                                 bot_id,
                                 execution_revision,
                                 Uuid::new_v4(),
                                 true,
                                 None,
-                                false,
+                                true,
                                 Some(crate::automations::ExternalTrigger {
-                                    input: (!payload.is_empty()).then_some(payload),
+                                    input: (!output.text.is_empty()).then_some(output.text),
                                     source: Some(source),
                                 }),
                             ) {
-                                tracing::warn!(%bot_id, %error, "command trigger run_now failed");
+                                Ok(firing) => {
+                                    let mut timers = handle
+                                        .0
+                                        .command_triggers
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    if let Some(trigger) = timers.get_mut(&key) {
+                                        trigger.started(firing.id, output.digest);
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%bot_id, %error, "command trigger run_now failed");
+                                }
                             }
                         }
                     }
@@ -1096,6 +1327,35 @@ impl Handle {
             }
         }
         next_delay
+    }
+
+    /// Whether `run` was skipped, as one is during another run or by its own
+    /// first command, and so left what started it.
+    /// One that can't be read wasn't, so that nothing starts again over that.
+    fn was_skipped(&self, run: Uuid) -> bool {
+        self.0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .automation_firing(run)
+            .is_ok_and(|firing| firing.state == FiringState::Skipped)
+    }
+
+    /// Why trigger commands of `bot` start nothing, where that isn't plain.
+    pub(super) fn trigger_notes(&self, bot: Uuid) -> Vec<crate::automations::TriggerNote> {
+        self.0
+            .command_triggers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|((id, ..), _)| *id == bot)
+            .filter_map(|((.., index), trigger)| {
+                Some(crate::automations::TriggerNote {
+                    index: *index,
+                    said: trigger.note.clone()?,
+                })
+            })
+            .collect()
     }
 
     /// Makes a claim on a thread other than the scheduler's, whose tick can
@@ -2757,6 +3017,15 @@ impl AttentionTransfer {
     }
 }
 
+/// What a run is told of the trigger that started it, before its values.
+const TRIGGERED: &str = "A trigger started this run. `source` is where it came from, and `text` is what came with it, if anything did.";
+
+/// The most a trigger's text takes in a prompt, where a line break or a quote
+/// is written in two bytes and a hidden character in more.
+const MAX_TRIGGER_WRITTEN: usize = 2 * crate::automations::MAX_TRIGGER_INPUT_BYTES;
+
+/// What the run's prompt ends with, and where the trigger came from. All of it
+/// is from outside, so it goes in as data.
 fn format_external_trigger(
     external: Option<&crate::automations::ExternalTrigger>,
 ) -> (Option<String>, Option<String>) {
@@ -2774,12 +3043,15 @@ fn format_external_trigger(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let input = match (source.as_deref(), body) {
-        (Some(src), Some(text)) => Some(format!("[Trigger: {src}]\n{text}")),
-        (None, Some(text)) => Some(text.to_owned()),
-        (Some(src), None) => Some(format!("[Trigger: {src}]")),
-        (None, None) => None,
-    };
+    let values: Vec<_> = [("source", source.as_deref()), ("text", body)]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, clipped(value?, MAX_TRIGGER_WRITTEN).into())))
+        .collect();
+    let input = (!values.is_empty()).then(|| {
+        let mut prompt = Prompt::new(TRIGGERED);
+        prompt.data(values);
+        prompt.finish()
+    });
     (input, source)
 }
 
@@ -2851,16 +3123,15 @@ impl Drop for ShellTriggerChild {
 /// verifying `target_identity` on an open directory FD and `fchdir`-ing into it
 /// (eliminating path TOCTOU). The shell runs in its own process group so
 /// timeouts and shutdowns reap only this trigger's own process tree.
-/// Returns `Some(stdout)` (NUL-stripped, trimmed, valid UTF-8 within
-/// `MAX_TRIGGER_INPUT_BYTES`) when the command exits with status 0, or `None`
-/// on non-zero exit, identity mismatch, spawn failure, shutdown, or timeout.
+/// Returns its stdout (NUL-stripped, trimmed, valid UTF-8 within
+/// `MAX_TRIGGER_INPUT_BYTES`) when the command exits with status 0.
 fn run_shell_trigger(
     directory: &Path,
     expected_identity: &super::target::Identity,
     command: &str,
     timeout: Duration,
     stopped: impl Fn() -> bool,
-) -> Option<String> {
+) -> Result<TriggerOutput, TriggerFailure> {
     use std::io::Read;
     use std::os::unix::io::AsRawFd;
     use std::os::unix::process::CommandExt;
@@ -2874,7 +3145,7 @@ fn run_shell_trigger(
                 %error,
                 "skipping shell trigger: cannot open target directory"
             );
-            return None;
+            return Err(TriggerFailure::Folder);
         }
     };
     let current = match super::target::Identity::capture(&opened) {
@@ -2885,7 +3156,7 @@ fn run_shell_trigger(
                 %error,
                 "skipping shell trigger: cannot capture target directory identity"
             );
-            return None;
+            return Err(TriggerFailure::Folder);
         }
     };
     if !expected_identity.matches(&current) {
@@ -2893,7 +3164,7 @@ fn run_shell_trigger(
             directory = %directory.display(),
             "skipping shell trigger: target directory identity changed"
         );
-        return None;
+        return Err(TriggerFailure::Folder);
     }
 
     let dir_fd = opened.as_raw_fd();
@@ -2916,43 +3187,54 @@ fn run_shell_trigger(
             Ok(())
         });
     }
-    let child = cmd.spawn().ok()?;
+    let child = cmd.spawn().map_err(|_| TriggerFailure::NotRun)?;
     drop(opened);
     let mut guard = ShellTriggerChild(Some(child));
     let child_fd = {
-        let child = guard.0.as_ref()?;
-        crate::process::identity::child_identity(child).ok()?
+        let child = guard.0.as_ref().ok_or(TriggerFailure::NotRun)?;
+        crate::process::identity::child_identity(child).map_err(|_| TriggerFailure::NotRun)?
     };
-    let mut stdout = guard.0.as_mut()?.stdout.take()?;
+    let mut stdout = guard
+        .0
+        .as_mut()
+        .and_then(|child| child.stdout.take())
+        .ok_or(TriggerFailure::NotRun)?;
     let stdout_fd = stdout.as_raw_fd();
     let flags = unsafe { libc::fcntl(stdout_fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(stdout_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return None;
+        return Err(TriggerFailure::NotRun);
     }
 
     let deadline = Instant::now() + timeout;
+    let out_of_time = || {
+        if stopped() {
+            Err(TriggerFailure::Stopped)
+        } else if Instant::now() >= deadline {
+            Err(TriggerFailure::TimedOut(timeout.as_secs()))
+        } else {
+            Ok(())
+        }
+    };
     let mut bytes = Vec::new();
+    let mut digest = blake3::Hasher::new();
     let mut eof = false;
     let mut status = None;
     let mut buf = [0u8; 4096];
 
     loop {
-        if stopped() || Instant::now() >= deadline {
-            return None;
-        }
+        out_of_time()?;
         let mut read_limit_hit = false;
         if !eof {
             const MAX_READS_PER_ITERATION: usize = 16;
             for reads in 0..MAX_READS_PER_ITERATION {
-                if stopped() || Instant::now() >= deadline {
-                    return None;
-                }
+                out_of_time()?;
                 match stdout.read(&mut buf) {
                     Ok(0) => {
                         eof = true;
                         break;
                     }
                     Ok(n) => {
+                        digest.update(&buf[..n]);
                         let room =
                             crate::automations::MAX_TRIGGER_INPUT_BYTES.saturating_sub(bytes.len());
                         if room > 0 {
@@ -2981,7 +3263,7 @@ fn run_shell_trigger(
             ) {
                 Ok(Some(exit)) => status = Some(exit),
                 Ok(None) => {}
-                Err(_) => return None,
+                Err(_) => return Err(TriggerFailure::NotRun),
             }
         }
         if let Some(exit) = status
@@ -2991,25 +3273,25 @@ fn run_shell_trigger(
             // leader is still unreaped (PID reserved), then reap the leader.
             guard.kill_and_reap();
             if !exit.success() {
-                return None;
+                return Err(exit
+                    .code()
+                    .map_or(TriggerFailure::Killed, TriggerFailure::Exited));
             }
             bytes.retain(|&b| b != 0);
             let lossy = String::from_utf8_lossy(&bytes);
             let trimmed = lossy.trim();
-            return Some(
-                truncate_utf8_bytes(trimmed, crate::automations::MAX_TRIGGER_INPUT_BYTES)
+            return Ok(TriggerOutput {
+                text: truncate_utf8_bytes(trimmed, crate::automations::MAX_TRIGGER_INPUT_BYTES)
                     .to_owned(),
-            );
+                digest: digest.finalize(),
+            });
         }
-        let now = Instant::now();
-        if stopped() || now >= deadline {
-            return None;
-        }
+        out_of_time()?;
         if read_limit_hit {
             continue;
         }
         let wait_ms = deadline
-            .saturating_duration_since(now)
+            .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(50))
             .as_millis()
             .max(1) as libc::c_int;
