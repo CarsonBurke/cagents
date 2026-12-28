@@ -103,6 +103,21 @@ impl NavigationState {
         }
     }
 
+    /// The history of a card that takes over a page already running, at `url`.
+    /// All of the engine's list is the card's, once the engine reports it.
+    pub(super) fn running(url: &Url) -> Self {
+        Self {
+            url: url.clone(),
+            back: Vec::new(),
+            forward: Vec::new(),
+            engine: vec![url.clone()],
+            engine_index: 0,
+            reported_index: 0,
+            window_start: 0,
+            pending: None,
+        }
+    }
+
     pub(super) fn url(&self) -> &Url {
         &self.url
     }

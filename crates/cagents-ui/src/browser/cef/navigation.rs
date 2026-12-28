@@ -104,7 +104,7 @@ impl PaneHistory {
     /// Starts over for a page that comes from another window, whose browser
     /// says what it went through there.
     pub(super) fn arrived(&mut self, restore: &mut BrowserRestoreState) {
-        self.live = Some(NavigationState::restored(&restore.url, &[], 0));
+        self.live = Some(NavigationState::running(&restore.url));
         self.keep_scroll = false;
         self.departed = None;
     }
@@ -337,6 +337,23 @@ mod tests {
             restore.history_index,
             restore.url.clone(),
         )
+    }
+
+    /// It goes back through the browser's own history, so to the page as it was
+    /// left there, and none of what this window saved is in the way.
+    #[test]
+    fn a_page_from_another_window_goes_back_where_it_went_there() {
+        let mut restore = fresh("saved");
+        let mut history = PaneHistory::default();
+        history.arrived(&mut restore);
+        report(&mut history, &mut restore, &["a", "b", "c"], 1);
+        assert_eq!(shown(&restore), (urls(&["a", "b", "c"]), 1, url("b")));
+        assert_eq!(history.traverse(&mut restore, 1), Some(Some(Step::Forward)));
+        report(&mut history, &mut restore, &["a", "b", "c"], 2);
+        assert_eq!(history.traverse(&mut restore, -1), Some(Some(Step::Back)));
+        assert_eq!(history.traverse(&mut restore, -1), Some(Some(Step::Back)));
+        assert_eq!(shown(&restore), (urls(&["a", "b", "c"]), 0, url("a")));
+        assert_eq!(history.traverse(&mut restore, -1), None);
     }
 
     #[test]
