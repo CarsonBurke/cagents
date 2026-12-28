@@ -113,8 +113,12 @@ private fun firstLine(blocks: List<MarkdownBlock>): String? = blocks.withIndex()
     line?.let(::onOneLine)?.takeIf { it.isNotEmpty() }
 }
 
-/** How [markdown] starts, as plain words on one line, as far as a line could show. */
-internal fun openingWords(markdown: String): String {
+/**
+ * How [markdown] starts, as plain words on one line, as far as a line could
+ * show. Where it opens with the summary it stands [after], as a failed
+ * agent's report does, it starts with what follows that.
+ */
+internal fun openingWords(markdown: String, after: String = ""): String {
     val words = StringBuilder()
     fun read(blocks: List<MarkdownBlock>) {
         for (block in blocks) {
@@ -132,7 +136,12 @@ internal fun openingWords(markdown: String): String {
         }
     }
     read(markdownBlocks(markdown.take(4 * LINE_CHARS), finished = true))
-    return onOneLine(words.toString()).take(LINE_CHARS)
+    val said = onOneLine(words.toString())
+    val summary = onOneLine(plain(after))
+    val rest = if (summary.isNotEmpty() && said.startsWith(summary)) said.substring(summary.length) else null
+    // Not where the summary is only the start of a longer word.
+    val news = rest?.takeUnless { it.firstOrNull()?.isLetterOrDigit() == true }?.trimStart { it.isWhitespace() || it in ":.,;–—-" }
+    return (news ?: said).take(LINE_CHARS)
 }
 
 /** More than one line shows, on a wide screen in small text too. */

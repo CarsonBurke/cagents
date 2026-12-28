@@ -109,4 +109,14 @@ class InlineRunsTest {
         assertEquals("", openingWords("---"))
         assertTrue(openingWords("word ".repeat(1000)).length <= 300)
     }
+
+    @Test
+    fun aMessageDoesNotRepeatItsSummary() {
+        val summary = "Agent \"Check `links`\" failed"
+        assertEquals("the glossary is missing", openingWords("Agent \"Check `links`\" failed: the glossary is missing", after = summary))
+        assertEquals("", openingWords(summary, after = summary))
+        assertEquals("All 12.", openingWords("Suite passes. All 12.", after = "Suite passes"))
+        assertEquals("Agents failed", openingWords("Agents failed", after = "Agent"))
+        assertEquals("The glossary is missing", openingWords("The glossary is missing", after = summary))
+    }
 }

@@ -11,6 +11,7 @@ import dev.cagents.mobile.client.conversationTimeline
 import dev.cagents.mobile.client.elapsed
 import dev.cagents.mobile.client.leavesBehind
 import dev.cagents.mobile.client.stepLine
+import dev.cagents.mobile.client.stepStatus
 import dev.cagents.mobile.client.timeline
 import dev.cagents.mobile.protocol.ChangeKind
 import dev.cagents.mobile.protocol.CommandAction
@@ -474,6 +475,15 @@ class TimelineTest {
         assertEquals(StepGlyph.Succeeded, line(ToolStatus.Succeeded)?.glyph)
         assertEquals(StepGlyph.PartlyFailed, line(ToolStatus.Failed)?.glyph)
         assertTrue(line(ToolStatus.Failed)!!.summary.endsWith(" · 1 failed"))
+        // Opened, and before it folds, the step that launched it is the one that failed.
+        fun launched(vararg items: Item, launch: ToolStatus = ToolStatus.Succeeded): ToolStatus? {
+            val step = tool("Agent", launch)
+            val state = ConversationState(subagents = listOf(Subagent(step.id, status = ToolStatus.Failed)))
+            return stepStatus((conversationTimeline(rows(user("Fix it"), step, *items), state)[1] as TimelineRow.Step).item.body)
+        }
+        assertEquals(ToolStatus.Failed, launched(said("It is on the way.")))
+        assertEquals(ToolStatus.Denied, launched(launch = ToolStatus.Denied))
+        assertEquals(ToolStatus.Running, launched(launch = ToolStatus.Running))
         // Another exchange's doesn't hold it open.
         assertEquals(StepGlyph.Succeeded, line(ToolStatus.Running, id = "other")?.glyph)
     }

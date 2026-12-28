@@ -395,7 +395,9 @@ internal fun DeliveryRow(item: Item, body: ItemBody.Delivery, agents: Map<String
     var cut by remember(item.id) { mutableStateOf(false) }
     val hasBody = body.body.isNotBlank()
     val heading = remember(body, agents) { body.heading(agents) }
-    val start = remember(body) { if (hasBody) openingWords(body.body) else "" }
+    val start = remember(body, heading) {
+        if (hasBody) openingWords(body.body, after = body.summary.takeIf(heading::endsWith).orEmpty()) else ""
+    }
     Column(Modifier.fillMaxWidth().animateContentSize()) {
         WorkLine(
             icon = when (body.delivery) {
@@ -403,7 +405,7 @@ internal fun DeliveryRow(item: Item, body: ItemBody.Delivery, agents: Map<String
                 DeliveryKind.Notice, DeliveryKind.Unknown -> Icons.Outlined.NotificationsNone
             },
             text = AnnotatedString(if (open || start.isEmpty()) heading else "$heading: $start"),
-            glyph = if (item.failure != null) StepGlyph.Failed else StepGlyph.None,
+            glyph = if (item.failure != null || body.reportsFailure) StepGlyph.Failed else StepGlyph.None,
             time = null,
             open = open,
             expandable = hasBody || cut || open,

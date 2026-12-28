@@ -114,14 +114,16 @@ sealed interface TimelineRow {
  * left out, closed as the desktop closes a conversation:
  * while it works, what it is doing, unless a working row already says so;
  * an error that stands; and once at rest, how and when its turn ended.
- * What led to an earlier answer goes under one line, as [folds] has it.
+ * What led to an earlier answer goes under one line, as [folds] has it. A
+ * step whose helper failed reads as failed itself, whatever its call said.
  */
 fun conversationTimeline(
     rows: List<TranscriptRow>,
     state: ConversationState,
     folds: Folds = Folds.Closed,
 ): List<TimelineRow> {
-    val out = timeline(rows, planShown = state.plan.isNotEmpty()).toMutableList()
+    val helpers = state.subagents.associateBy { it.id }
+    val out = timeline(rows.withFailuresOf(helpers), planShown = state.plan.isNotEmpty()).toMutableList()
     if (state.hasLater) {
         val left = out.indexOfLast { it is TimelineRow.Prose && it.item.id == NEWER_ITEMS }
         if (left >= 0) out[left] = TimelineRow.Newer
@@ -156,7 +158,7 @@ fun conversationTimeline(
     // message that wasn't sent, in the outcome; an error standing beside it
     // doesn't change how the turn ended.
     if (!state.busy && finished?.at != null) out += TimelineRow.Ended(finished.outcome, finished.at, stop)
-    return foldWork(out, working = state.busy, helpers = state.subagents.associateBy { it.id }, folds = folds)
+    return foldWork(out, working = state.busy, helpers = helpers, folds = folds)
 }
 
 private fun workedKey(prompt: String) = "worked/$prompt"
@@ -223,7 +225,7 @@ private fun fold(prompt: Item, exchange: List<TimelineRow>, mayGoOn: Boolean, he
     // A group's edit cards are part of the group.
     val lines = work.withIndex().count { (at, row) -> row !is TimelineRow.Edits || work.getOrNull(at - 1).let { it !is TimelineRow.Steps && it !is TimelineRow.Step } }
     if (lines < 2) return null
-    val steps = work.flatMap { it.steps }.filter { isStep(it.body) }.map { if (helpers[it.id]?.status == ToolStatus.Failed) it.failed() else it }
+    val steps = work.flatMap { it.steps }.filter { isStep(it.body) }
     val glyph = glyph(steps)
     val began = prompt.at ?: prompt.startedAt
     val ended = (exchange.getOrNull(answer) as? TimelineRow.Prose)?.takeIf { last >= 0 }?.item?.let { it.startedAt ?: it.at }
@@ -252,10 +254,18 @@ private fun wordsFrom(rows: List<TimelineRow>, last: Int): Int {
 
 private val ToolStatus?.isAtWork: Boolean get() = this == ToolStatus.Running || this == ToolStatus.Waiting
 
-/** This step as one that failed, as the helper it launched did, unless it was refused. */
-private fun Item.failed(): Item {
-    val tool = body as? ItemBody.Tool ?: return this
-    return if (tool.status == ToolStatus.Denied) this else copy(body = tool.copy(status = ToolStatus.Failed))
+/** These rows, each step that launched one of [helpers] that failed as one that failed itself, unless it goes on or was refused. */
+private fun List<TranscriptRow>.withFailuresOf(helpers: Map<String, Subagent>): List<TranscriptRow> {
+    if (helpers.values.none { it.status == ToolStatus.Failed }) return this
+    return map { row ->
+        val item = (row as? TranscriptRow.Of)?.item
+        val tool = item?.body as? ItemBody.Tool
+        if (tool == null || helpers[item.id]?.status != ToolStatus.Failed || tool.status.isAtWork || tool.status == ToolStatus.Denied) {
+            row
+        } else {
+            TranscriptRow.Of(item.copy(body = tool.copy(status = ToolStatus.Failed)))
+        }
+    }
 }
 
 /** The person's own message, rather than what an agent or a background task sent. */

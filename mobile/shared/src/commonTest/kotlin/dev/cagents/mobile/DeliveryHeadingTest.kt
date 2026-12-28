@@ -4,6 +4,8 @@ import dev.cagents.mobile.protocol.DeliveryKind
 import dev.cagents.mobile.protocol.ItemBody
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 /** The headings the desktop's rows give (`Runtime::delivery_heading`), so phone and desktop agree. */
 class DeliveryHeadingTest {
@@ -24,7 +26,7 @@ class DeliveryHeadingTest {
         assertEquals("Report from another agent", heading(DeliveryKind.Report))
     }
 
-    /** Oh My Pi addresses an agent by its name, and so does Claude one that gives no other. */
+    /** Oh My Pi addresses an agent by its name. */
     @Test
     fun aNameThatIsAlsoTheAddressIsKept() {
         assertEquals("Message from Researcher", heading(DeliveryKind.Message, "Researcher", "Researcher"))
@@ -50,6 +52,23 @@ class DeliveryHeadingTest {
     fun aSummaryThatRepeatsTheBodyIsLeftOut() {
         assertEquals("Message from tester", heading(DeliveryKind.Message, "tester", summary = "Suite passes", body = "Suite passes\n"))
         assertEquals("Message from tester: Suite passes", heading(DeliveryKind.Message, "tester", summary = "Suite passes", body = "All 12."))
+    }
+
+    @Test
+    fun onlyAReportedOutcomeIsAFailure() {
+        fun fails(summary: String, kind: DeliveryKind = DeliveryKind.Notice, from: String = "", body: String = "") =
+            ItemBody.Delivery(kind, from = from, summary = summary, body = body).reportsFailure
+        assertTrue(fails("Agent \"Review\" failed"))
+        assertTrue(fails("Workflow \"Build\" failed", DeliveryKind.Report))
+        assertTrue(fails("Run the tests · failed (exit 2)"))
+        assertTrue(fails("Background command failed"))
+        assertFalse(fails("Agent \"Review\" finished", body = "One test failed"))
+        assertFalse(fails("Agent failed to start"))
+        assertFalse(fails("Run the tests · finished"))
+        assertFalse(fails("Agent \"Review\" failed", DeliveryKind.Message))
+        assertFalse(fails("Agent \"Review\" failed", DeliveryKind.Report, from = "Teammate"))
+        assertFalse(fails("Run the tests · failed", DeliveryKind.Report))
+        assertFalse(fails("Monitor event: the tests · failed"))
     }
 
     @Test

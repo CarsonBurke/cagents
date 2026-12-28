@@ -1331,6 +1331,23 @@ sealed interface ItemBody {
         val clipped: Boolean = false,
     ) : ItemBody {
         /**
+         * Whether it says that an agent or a background command failed, by
+         * the headings the computer gives those, which the desktop reads too
+         * (`delivery_outcome` in chat_ui/view/turn_view.rs). The desktop
+         * then says how a listed agent stands now; here the heading stays as
+         * it was sent, and this agrees with it. What another agent says of a
+         * failure in its own words is only a message, and what a monitor
+         * saw is only an event.
+         */
+        val reportsFailure: Boolean
+            get() {
+                if (summary.startsWith("Monitor event: ")) return false
+                val ofAgent = delivery == DeliveryKind.Report || delivery == DeliveryKind.Notice
+                return ofAgent && from.isEmpty() && AGENT_FAILED.matches(summary) ||
+                    delivery == DeliveryKind.Notice && COMMAND_FAILED.matches(summary)
+            }
+
+        /**
          * The heading the desktop gives it (`delivery_heading` in src/chat.rs):
          * a named sender leads, as in `Message from tester: Suite passes`; an
          * unnamed one is described by its own summary, such as
@@ -1359,6 +1376,10 @@ sealed interface ItemBody {
     /** A kind this app doesn't know, from a newer server; shown as a placeholder. */
     data class Unknown(val kind: String) : ItemBody
 }
+
+/** How the computer heads the end of an agent's or a workflow's work, and of a background command, that failed. */
+private val AGENT_FAILED = Regex("""(Agent|Workflow) (.* )?failed""")
+private val COMMAND_FAILED = Regex("""(Background command |.* · )failed( \(exit -?\d+\))?""")
 
 @Serializable(with = ToolStatus.Serializer::class)
 enum class ToolStatus(override val wire: String) : WireEnum {
