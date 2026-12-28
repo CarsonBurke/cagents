@@ -1658,8 +1658,8 @@ unittest.main()
         return base, self.remote_head()
 
     def mac_runs(self, *runs, then="success"):
-        """GitHub's runs for a Mac, newest first: (event, commit, conclusion, the error it found if any),
-        and how the next one asked for ends."""
+        """GitHub's runs for a Mac, newest first: (event, commit, conclusion, the error it found if any,
+        or a tuple of them), and how the next one asked for ends."""
         def log(commit, error):
             if error is None:
                 # What scripts/rust-ci says when a tool failed and not the code.
@@ -1668,7 +1668,8 @@ unittest.main()
             if error == "lost":
                 return "##[group]Run scripts/rust-ci\n##[error]The hosted runner lost its network"
             return json.dumps({"sha": commit, "lane": "macos", "result": "failed", "step": "check", "diagnostics": [
-                {"level": "error", "message": error, "path": "src/lib.rs", "line": 3}], "failed_tests": [], "failed_targets": [],
+                {"level": "error", "message": message, "path": "src/lib.rs", "line": 3}
+                for message in (error if isinstance(error, tuple) else (error,))], "failed_tests": [], "failed_targets": [],
                 "skipped_tests": []})
         (self.root / "macos-runs.json").write_text(json.dumps([
             {"id": number, "event": event, "head_sha": commit, "html_url": f"https://runs/{number}", "display_title": "",
@@ -1732,16 +1733,20 @@ unittest.main()
         mains, others = "main's own", "another"
         # Main broke between the last run before the branch left it and the first one after.
         passed = ("push", before, "success", None)
-        for case, main, says in (
-                ("failed where the branch left it", [("push", base, "cancelled", None), ("push", base, "failure", others)], "as main fails too"),
-                ("the same failure since", [("push", since, "failure", mains), passed], "as main fails too"),
-                ("the same, mended by now", [("push", "e" * 40, "success", None), ("push", since, "failure", mains), passed], "as main fails too"),
-                ("the first run since goes on", [("push", since, None, None), passed], "as nothing says yet whether main fails too"),
-                ("one of a commit that landed just now", [("push", "e" * 40, None, None), passed], "as nothing says yet whether main fails too"),
-                ("another failure since", [("push", since, "failure", others), passed], None),
-                ("a pass since, and a newer run", [("push", since, None, None), ("push", since, "success", None), passed], None)):
+        both = (mains, others)
+        for case, found, main, says in (
+                ("failed where the branch left it", mains, [("push", base, "cancelled", None), ("push", base, "failure", mains)], "as main fails too"),
+                ("one of its errors before the branch left it", both, [("push", before, "failure", mains)], "as main fails too"),
+                ("other errors before, mended by then", mains, [("push", before, "failure", others)], None),
+                ("only one of its errors since", both, [("push", since, "failure", mains), passed], None),
+                ("the same failure since", mains, [("push", since, "failure", mains), passed], "as main fails too"),
+                ("the same, mended by now", mains, [("push", "e" * 40, "success", None), ("push", since, "failure", mains), passed], "as main fails too"),
+                ("the first run since goes on", mains, [("push", since, None, None), passed], "as nothing says yet whether main fails too"),
+                ("one of a commit that landed just now", mains, [("push", "e" * 40, None, None), passed], "as nothing says yet whether main fails too"),
+                ("another failure since", mains, [("push", since, "failure", others), passed], None),
+                ("a pass since, and a newer run", mains, [("push", since, None, None), ("push", since, "success", None), passed], None)):
             with self.subTest(case):
-                self.mac_runs((self.ASKED, head, "failure", mains), *main)
+                self.mac_runs((self.ASKED, head, "failure", found), *main)
                 self.assertEqual(self.run_land("--dry-run"), 0 if says else land.REFUSED, self.output)
                 self.assertIn(f"This stops no landing, {says}" if says else "If this isn't yours, merge main.", self.output)
 
