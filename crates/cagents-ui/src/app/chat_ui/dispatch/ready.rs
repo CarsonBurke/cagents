@@ -532,6 +532,9 @@ impl Cagents {
                     if runtime.target != target && runtime.awaits_edited() {
                         self.chat_ui.editing.remove(&target.card);
                     }
+                    if runtime.target != target {
+                        runtime.typed_as = Some(runtime.target);
+                    }
                     runtime.retarget(target);
                     runtime.changes.reconnected();
                     runtime.connection = Connection::Live(handle);

@@ -245,7 +245,7 @@ impl Cagents {
     fn deletions_cut_short_by(&self, leaving: LeavingBy) -> Option<&'static str> {
         // A dismissal's worktrees go once the daemon has answered it.
         let worktrees = self.project_ui.deletion_lost_by(leaving)
-            || self.candidates_selection_ui.deletion_lost_by(leaving);
+            || self.candidates_selection_ui.deletions_wait();
         let channels = self.channel_ui.deletion_lost_by(leaving);
         match (leaving, worktrees, channels) {
             (LeavingBy::Update, _, _) | (_, false, false) => None,
@@ -330,10 +330,10 @@ impl Cagents {
     }
 
     /// The window stays after all, so the next time the person is `leaving`
-    /// asks about these again.
+    /// asks about these again. A worktree's deletion that hadn't begun stays
+    /// given up, as they were told.
     pub(in crate::app) fn keep_unsent_changes(&mut self, leaving: LeavingBy) {
         self.project_ui.keep_deletions(leaving);
-        self.candidates_selection_ui.keep_deletions(leaving);
         self.channel_ui.keep_deletions(leaving);
         for change in self.workspace_model_tx.unsent.held() {
             change

@@ -4288,7 +4288,7 @@ impl Cagents {
             }
             Action::DismissRestoredWaiting(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.restored_waiting = None;
+                    runtime.dismiss_restored_waiting();
                 }
             }
             Action::DismissComposerNote(target) => {

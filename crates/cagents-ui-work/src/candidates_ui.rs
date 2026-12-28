@@ -545,11 +545,13 @@ pub enum Effect {
         delete_worktrees: bool,
     },
     /// Delete the worktrees the confirmation named for these candidates,
-    /// now dismissed, then say how the dismissal went: `text`, and whatever
-    /// the deletions add to it, with `details` as [`Effect::Notice`] has.
+    /// now dismissed, then say how the dismissal went: `text`, whether any
+    /// worktree goes, what was `refused`, and which worktrees stay, with
+    /// `details` as [`Effect::Notice`] has.
     DeleteWorktrees {
         dismissed: Vec<CandidateId>,
         text: String,
+        refused: Option<String>,
         details: Option<String>,
         warning: bool,
     },
@@ -2845,37 +2847,35 @@ impl State {
         }
         self.reread(held);
         let done = total - refused.len();
-        let and = if dismissed.is_empty() {
-            ""
-        } else {
-            ", deleting their worktrees"
-        };
         let text = if refused.is_empty() {
-            format!("Dismissed {}{and}", candidates(done))
+            format!("Dismissed {}", candidates(done))
         } else {
-            format!("Dismissed {done} of {}{and}", candidates(total))
+            format!("Dismissed {done} of {}", candidates(total))
         };
         let warning = !refused.is_empty();
         // One reason is enough to act on; a whole list of them would bury
         // the notice, and the refused rows stay selected to look at. Its
         // sentence joins the summary, and any report it keeps goes beneath.
-        let (text, details) = if let Some((title, error)) = refused.first() {
+        let (refused, details) = if let Some((title, error)) = refused.first() {
             let (reason, report) = design::failure_parts(error);
-            let text = match refused.len() {
-                1 => format!("{text}. The other stays selected. {title}: {reason}"),
+            let refused = match refused.len() {
+                1 => format!("The other stays selected. {title}: {reason}"),
                 others => format!(
-                    "{text}. The rest stay selected. {title}: {}, and {} more",
+                    "The rest stay selected. {title}: {}, and {} more",
                     reason.trim_end_matches('.'),
                     others - 1
                 ),
             };
-            (text, report.map(str::to_owned))
+            (Some(refused), report.map(str::to_owned))
         } else {
-            (text, None)
+            (None, None)
         };
         let mut effects = vec![if dismissed.is_empty() {
             Effect::Notice {
-                text,
+                text: match refused {
+                    Some(refused) => format!("{text}. {refused}"),
+                    None => text,
+                },
                 details,
                 warning,
             }
@@ -2883,6 +2883,7 @@ impl State {
             Effect::DeleteWorktrees {
                 dismissed,
                 text,
+                refused,
                 details,
                 warning,
             }
