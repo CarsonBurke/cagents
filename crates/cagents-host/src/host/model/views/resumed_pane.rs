@@ -92,6 +92,46 @@ impl Registry {
         Ok(true)
     }
 
+    /// Shows in the pane of each open agent the process the agent runs in,
+    /// where the pane still names one that it went on from. A run that opened
+    /// the conversation again once left the pane behind if a window had read
+    /// the chat's saved history into it. The agent took the later process over
+    /// only once the earlier one was proven ended, and only a pane of the same
+    /// conversation follows. Returns how many panes changed.
+    pub(in crate::host) fn show_agents_in_panes_left_behind(&mut self) -> Result<usize, String> {
+        let mut tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        // Normally none, so that nothing else is read.
+        let records = tx
+            .prepare(
+                "SELECT a.record FROM live_agents a
+                 JOIN panes p ON p.id = a.id AND p.kind = 'chat' AND p.resource <> a.session_id",
+            )
+            .map_err(|error| error.to_string())?
+            .query_map([], |row| row.get::<_, String>(0))
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| error.to_string())?;
+        let mut changed = 0;
+        for record in records {
+            // What can't be read of one must not hold back the others.
+            let one = tx.savepoint().map_err(|error| error.to_string())?;
+            match show_agent_in_pane_left_behind(&one, &record) {
+                Ok(true) => {
+                    one.commit().map_err(|error| error.to_string())?;
+                    changed += 1;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "a pane that its agent left behind was not repaired");
+                }
+            }
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(changed)
+    }
+
     /// The predecessor chat descriptor still shown in the single open plain
     /// chat pane awaiting `started_id`, if any. Read-only so startup recovery
     /// can inspect whether confirmation is required before acquiring a write
@@ -173,6 +213,30 @@ impl Registry {
         tx.commit().map_err(|error| error.to_string())?;
         Ok(true)
     }
+}
+
+/// [`Registry::show_agents_in_panes_left_behind`] for the agent of `record`.
+fn show_agent_in_pane_left_behind(db: &Connection, record: &str) -> Result<bool, String> {
+    use crate::agent_execution::{Agent, HostedSession};
+    let agent: Agent = serde_json::from_str(record).map_err(|error| error.to_string())?;
+    let Some(HostedSession::Chat(bound)) = &agent.session else {
+        return Ok(false);
+    };
+    let Some(shown) = agent_pane_chat(db, agent.id)? else {
+        return Ok(false);
+    };
+    if shown.id == bound.id
+        || shown.launch.session_id.is_none()
+        || !shows_resumed(&shown, bound)
+        || !Registry::predecessors_in(db, bound.id)?.contains(&shown.id)
+    {
+        return Ok(false);
+    }
+    let id = crate::model::CardId::from_uuid(agent.id.as_uuid());
+    let Some(scope) = owner(db, id)? else {
+        return Ok(false);
+    };
+    commit_adopted_pane_in(db, id, shown.id, bound, read(db, &scope)?)
 }
 
 fn lineage_has_open_agent_in(
@@ -267,7 +331,7 @@ fn plain_chat_predecessor_pane_in(
 }
 
 fn commit_adopted_pane_in(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     pane_id: crate::model::CardId,
     stopped_id: crate::model::TerminalId,
     started: &Session,

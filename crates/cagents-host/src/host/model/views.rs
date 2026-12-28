@@ -1803,7 +1803,10 @@ pub(super) fn rebind_agent_pane(
     }
     let exact = match (&pane.kind, predecessor) {
         (CardKind::Chat(current), HostedSession::Chat(source)) => {
+            // A window that opened after a restart saves the reader of the
+            // finished chat, which names the daemon that opened it.
             crate::agent_execution::same_chat_process(current, source)
+                || (!handoff && crate::workspace_model::views::reads_finished_chat(source, current))
         }
         (CardKind::Terminal(current), HostedSession::Terminal(source)) => {
             crate::agent_execution::same_terminal_process(current, source)

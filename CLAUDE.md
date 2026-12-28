@@ -5,7 +5,8 @@ cagents is an Agent Development Environment: people run and follow many coding a
 ## Landing
 
 - Work in a worktree and a PR against `main`; prefer small ones. PRs have no CI: only `main` is compiled and tested, after landing.
-- So an independent reviewer reads the exact final head as the compiler would, and for UI judges the experience too. Then land it with `scripts/land-pr NUMBER -R CarsonBurke/cagents --expect-head SHA`.
+- Once the PR is open, and after each push, run `scripts/land-pr NUMBER -R CarsonBurke/cagents --dry-run`. It takes seconds, works on a draft and names everything that would stop the landing. Fix what your branch causes before asking for a review; a hold or a failing `main` only delays the landing.
+- An independent reviewer then reads the exact final head as the compiler would, and for UI judges the experience too. Then land it with `scripts/land-pr NUMBER -R CarsonBurke/cagents --expect-head SHA`.
 - Compile and test narrowly before landing when a mistake would be costly: data migrations, anything that deletes or rewrites a person's data, permissions and security, shutdown and update.
 - Afterwards, check your change on `main` and fix what it broke before other work. Open "sentinel" issues list what is already failing.
 - Old and new versions run side by side during an update. Test changes to shared records or messages against what released versions write and read.
