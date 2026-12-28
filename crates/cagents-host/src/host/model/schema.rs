@@ -234,7 +234,11 @@ fn open_existing(path: &Path) -> Result<(Connection, i64), String> {
     let mut cookie = if current {
         inspected.cookie
     } else {
-        super::migrate_through(&tx, inspected.version, SCHEMA_VERSION)?;
+        if inspected.version == 0 && inspected.objects.is_empty() {
+            super::create(&tx)?;
+        } else {
+            super::migrate_through(&tx, inspected.version, SCHEMA_VERSION)?;
+        }
         additions::add(&tx)?;
         super::command_rollback::restore(&tx, path)?;
         let current = inspect(&tx)?;
@@ -1021,10 +1025,22 @@ fn tokens(sql: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Gives an empty store the published layout as it stands, without the steps
+/// through every earlier one that [`static_layout`] is checked against.
+pub(super) fn lay_out(tx: &Transaction<'_>) -> Result<(), String> {
+    let layout = published_complete_layout(SCHEMA_VERSION)?;
+    // An index or a trigger is on a table that has to be there.
+    let (tables, others): (Vec<_>, Vec<_>) = layout.iter().partition(|object| object.0 == "table");
+    tables
+        .into_iter()
+        .chain(others)
+        .try_for_each(|(_, _, _, sql)| tx.execute_batch(&sql.0).map_err(|e| e.to_string()))
+}
+
 /// The store this release leaves, for a test that keeps it in memory.
 #[cfg(test)]
 pub(super) fn create(tx: &Transaction<'_>) -> Result<(), String> {
-    super::migrate_through(tx, 0, SCHEMA_VERSION)?;
+    super::create(tx)?;
     additions::add(tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|error| error.to_string())

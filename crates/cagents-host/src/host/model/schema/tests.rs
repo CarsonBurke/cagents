@@ -527,6 +527,55 @@ fn every_published_definition_has_tokens() {
     }
 }
 
+/// A new store skips the published steps, so it has to be what they make of an
+/// empty one, down to the rows they start it with.
+#[test]
+fn a_new_store_is_what_every_migration_makes_of_an_empty_one() {
+    /// Every table's rows, but for the identity and the key each store draws.
+    fn contents(tx: &Transaction<'_>) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+        tx.execute_batch(
+            "UPDATE metadata SET identity=''; UPDATE mailbox_key SET secret=zeroblob(32);",
+        )
+        .unwrap();
+        let mut tables = tx
+            .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
+            .unwrap();
+        let tables = tables.query_map([], |row| row.get(0)).unwrap();
+        tables
+            .map(|table: rusqlite::Result<String>| {
+                let table = table.unwrap();
+                let mut rows = tx.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+                let columns = rows.column_count();
+                let rows = rows
+                    .query_map([], |row| {
+                        (0..columns).map(|column| row.get(column)).collect()
+                    })
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                (table, rows)
+            })
+            .collect()
+    }
+    let mut created = Connection::open_in_memory().unwrap();
+    let created = created.transaction().unwrap();
+    super::super::create(&created).unwrap();
+    let mut migrated = Connection::open_in_memory().unwrap();
+    let migrated = migrated.transaction().unwrap();
+    reference_migration(&migrated, SCHEMA_VERSION).unwrap();
+
+    let text = |tx: &Transaction<'_>| -> Vec<_> {
+        let objects = inspect(tx).unwrap().objects.into_iter();
+        objects
+            .map(|(kind, name, table, sql)| (kind, name, table, sql.0))
+            .collect()
+    };
+    assert_eq!(text(&created), text(&migrated));
+    let (created, migrated) = (contents(&created), contents(&migrated));
+    assert!(migrated.iter().any(|(_, rows)| !rows.is_empty()));
+    assert_eq!(created, migrated);
+}
+
 #[test]
 fn static_current_layout_matches_reference_migration() {
     for version in [ADDITIONS_SCHEMA - 1, SCHEMA_VERSION] {
