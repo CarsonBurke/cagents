@@ -670,13 +670,21 @@ printf '%s\\n' "$answer"
 
     def await_bundle(self, *answers):
         return self.run_script([str(ROOT / "scripts/release-actions"), "macos-bundle", "7", self.COMMIT], *answers,
-                               GH_TOKEN="fixture")
+                               GH_TOKEN="fixture", GITHUB_REF_NAME="main", GITHUB_REPOSITORY_ID="94")
+
+    HEAD, TIP = "d" * 40, {"object": {"sha": "e" * 40}}
 
     def build(self, status, number=9):
-        return {"workflow_runs": [
-            {"id": number + 1, "display_title": f"Apple Silicon {self.COMMIT} for run 8", "status": "completed"},
-            {"id": number, "display_title": f"Apple Silicon {self.COMMIT} for run 7", "status": status},
-            {"id": number - 1, "display_title": f"Apple Silicon {self.COMMIT} for run 7", "status": "completed"}]}
+        def run(number, status, asked=7, **other):
+            repository = {"id": 94}
+            return {"id": number, "display_title": f"Apple Silicon {self.COMMIT} for run {asked}", "status": status,
+                    "event": "workflow_dispatch", "path": ".github/workflows/release-macos.yml", "head_branch": "main",
+                    "head_sha": self.HEAD, "repository": repository, "head_repository": repository} | other
+        # Newer ones: another qualification's, and look-alikes that are not of main's workflow.
+        return {"workflow_runs": [run(number + 1, "completed", 8), run(number + 2, "completed", head_branch="other"),
+                                  run(number + 3, "completed", path=".github/workflows/other.yml"),
+                                  run(number + 4, "completed", head_repository={"id": 95}),
+                                  run(number, status), run(number - 1, "completed")]}
 
     def test_a_qualification_waits_for_the_mac_build_it_asked_for(self):
         self.assertIn("\nrun-name: Apple Silicon ${{ inputs.commit }} for run ${{ inputs.qualification }}\n", macos_workflow())
@@ -686,9 +694,18 @@ printf '%s\\n' "$answer"
         # Not listed yet, no answer, still queued, building, and then there, before the run has ended.
         result, outputs = self.await_bundle({"workflow_runs": []}, "fails", self.build("queued"), nothing,
                                             self.build("in_progress"), "fails",
-                                            self.build("in_progress"), nothing, self.build("in_progress"), package)
+                                            self.build("in_progress"), nothing, self.build("in_progress"), package,
+                                            self.TIP, {"status": "ahead"})
         self.assertEqual((result.returncode, outputs), (0, {"run_id": "9", "artifact_id": "4"}), result.stderr)
         self.assertEqual(result.stdout.count("Waiting for"), 1)
+        log = (self.root / "gh.log").read_text()
+        self.assertIn("-f branch=main", log)
+        self.assertIn(f"compare/{self.HEAD}...{'e' * 40}", log)
+        # A tag named like the branch runs a workflow of its own.
+        for relation in ("behind", "diverged"):
+            result, outputs = self.await_bundle(self.build("completed"), package, self.TIP, {"status": relation})
+            self.assertEqual((result.returncode, outputs), (1, {}))
+            self.assertIn("not on main", result.stderr)
         # One that never starts is a failure, as nobody would know of it.
         result, outputs = self.await_bundle({"workflow_runs": []})
         self.assertEqual((result.returncode, outputs), (1, {}))
@@ -710,6 +727,7 @@ printf '%s\\n' "$answer"
                     self.assertIn(f"the Apple Silicon build failed ({failed}): https://github.com/", result.stderr)
                 else:
                     self.assertTrue(result.stdout.startswith("::warning::GitHub had no Mac to give"), result.stdout)
+                    self.assertIn(f"gh workflow run release.yml -R CarsonBurke/cagents --ref main -f commit={self.COMMIT}", result.stdout)
         # Not knowing why is no reason to pass.
         self.assertEqual(self.await_bundle(self.build("completed"), gone, "fails")[0].returncode, 1)
 

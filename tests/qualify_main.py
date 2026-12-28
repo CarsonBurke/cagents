@@ -26,7 +26,7 @@ def extract_run_block(workflow_path: Path) -> str:
 
 
 FAKE_GH = r"""#!/usr/bin/python3
-import base64, json, os, sys
+import base64, json, os, subprocess, sys
 from pathlib import Path
 state = Path(os.environ["FAKE_GH_DIR"])
 args = sys.argv[1:]
@@ -85,6 +85,13 @@ if args[0] == "api":
             sys.exit(0)
         print("gh: Not Found (HTTP 404)", file=sys.stderr)
         sys.exit(1)
+    if "/artifacts?" in endpoint:
+        run = int(endpoint.split("/actions/runs/", 1)[1].split("/", 1)[0])
+        kept = cfg.get("kept", {}).get(str(run), ["qualified-linux-1", "qualified-release-1", "qualified-release-metadata-1"])
+        if kept == "fails":
+            sys.exit("gh: Bad Gateway (HTTP 502)")
+        answer = {"artifacts": [{"name": name.removeprefix("expired "), "expired": name.startswith("expired ")} for name in kept]}
+        sys.exit(subprocess.run(["jq", "-r", args[args.index("--jq") + 1]], input=json.dumps(answer), text=True).returncode)
     if "/actions/workflows/release.yml/runs" in endpoint:
         print(json.dumps({"workflow_runs": cfg.get("runs", [])}))
         sys.exit(0)
@@ -103,6 +110,7 @@ class QualifyMainWorkflowTests(unittest.TestCase):
         compare_status="ahead",
         compares=None,
         runs=None,
+        kept=None,
         cargo_toml=None,
         tags=None,
     ):
@@ -116,6 +124,7 @@ class QualifyMainWorkflowTests(unittest.TestCase):
                 "compare_status": compare_status,
                 "compares": compares or {},
                 "runs": runs or [],
+                "kept": kept or {},
                 "tags": tags or {},
             }
             if cargo_toml is not None:
@@ -192,6 +201,17 @@ class QualifyMainWorkflowTests(unittest.TestCase):
                 res, calls = self._run_step(f"Rust at {COMMIT}", runs=[existing])
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertFalse(any(c[:2] == ["workflow", "run"] for c in calls))
+
+    def test_a_run_that_kept_no_bundle_is_no_qualification(self):
+        for commit in (COMMIT, OTHER_COMMIT):
+            run = {"id": 15, "display_title": f"Qualify {commit}", "status": "completed", "conclusion": "success"}
+            for kept, code, dispatched in ((["qualified-linux-1", "qualified-release-metadata-1"], 0, True),
+                                           (["expired qualified-release-1"], 0, True),
+                                           (["qualified-release-2"], 0, False), ("fails", 1, False)):
+                with self.subTest(commit=commit, kept=kept):
+                    res, calls = self._run_step(f"Rust at {COMMIT}", runs=[run], kept={"15": kept})
+                    self.assertEqual(res.returncode, code, res.stderr)
+                    self.assertEqual(any(c[:2] == ["workflow", "run"] for c in calls), dispatched)
 
     def test_dispatches_even_if_older_run_for_other_commit_succeeded(self):
         runs = [{"id": 9, "display_title": f"Qualify {OTHER_COMMIT}", "status": "completed", "conclusion": "success"}]

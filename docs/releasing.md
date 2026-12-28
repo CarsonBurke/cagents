@@ -1206,7 +1206,8 @@ a qualification runs the other jobs:
   had a Mac failed. To go on, rerun that run's failed jobs, then those of the
   qualification. If there was no Mac to give, it warns, checks the files of the Linux
   archive alone, and keeps nothing: the run succeeds without a complete bundle, and
-  the commit needs another.
+  the commit needs another. If you cancel a qualification, cancel its Apple Silicon
+  run too, or that goes on holding Macs.
 - **sign** signs the metadata of the complete bundle, after checking that it
   lists all of a release's files; **publish** compares the files with it. The `release` environment exposes
   `RELEASE_SIGNING_KEY` to this job's signing step on `v*` tags. The step uses

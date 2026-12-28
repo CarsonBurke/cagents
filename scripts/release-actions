@@ -837,33 +837,45 @@ complete_bundle() {
 }
 
 # Where the newest Apple Silicon build named TITLE is, as tab-separated `RUN
-# STATUS ARTIFACT`: nothing if it has not started, and artifact 0 while it has
-# kept no package. Its status is read first, so that one that ended has kept all
+# STATUS ARTIFACT RELATION`: nothing if it has not started, and artifact 0 while it
+# has kept no package. RELATION is that of the branch to the commit it ran from,
+# `ahead` or `identical` if the branch has it. Its status is read first, so that one that ended has kept all
 # it ever will.
 macos_build() {
-    local title=$1 run status artifact
-    IFS=$'\t' read -r run status < <(
+    local title=$1 branch=${GITHUB_REF_NAME:-main} run status head tip artifact relation=-
+    IFS=$'\t' read -r run status head < <(
         gh api --method GET "repos/$REPOSITORY/actions/workflows/release-macos.yml/runs" \
-            -f event=workflow_dispatch -F per_page=50 \
-            | jq -r --arg title "$title" '[.workflow_runs[] | select(.display_title == $title)]
-                | max_by(.id) // {status: "none"} | [.id // 0, .status] | @tsv') || return 1
+            -f branch="$branch" -f event=workflow_dispatch -F per_page=50 \
+            | jq -r --arg title "$title" --arg branch "$branch" --argjson repo "${GITHUB_REPOSITORY_ID:-null}" '
+                [.workflow_runs[]
+                    | select(.display_title == $title and .path == ".github/workflows/release-macos.yml"
+                        and .event == "workflow_dispatch" and .head_branch == $branch
+                        and .repository.id == .head_repository.id and ($repo == null or .repository.id == $repo))]
+                | max_by(.id) // {status: "none"} | [.id // 0, .status, .head_sha // "-"] | @tsv') || return 1
     [[ $status != none ]] || return 0
     artifact=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/artifacts" -F per_page=100 \
         | jq -r '[.artifacts[] | select(.expired == false and (.name | startswith("qualified-macos-")))]
             | max_by([.created_at, .id]).id // 0') || return 1
-    printf '%s\t%s\t%s\n' "$run" "$status" "$artifact"
+    if [[ $artifact != 0 ]]; then
+        # GitHub calls a run at a tag by the tag's name, which may be the branch's.
+        tip=$(gh api "repos/$REPOSITORY/git/ref/heads/$branch" --jq .object.sha) \
+            && relation=$(gh api "repos/$REPOSITORY/compare/$head...$tip" --jq .status) || return 1
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$run" "$status" "$artifact" "$relation"
 }
 
 macos_bundle() {
-    local commit=$2 title="Apple Silicon $2 for run $1" build run status artifact failed
+    local commit=$2 title="Apple Silicon $2 for run $1" build run status artifact relation failed
     local said='' misses=0 seconds=${CAGENTS_RELEASE_POLL_SECONDS:-30} url="https://github.com/$REPOSITORY/actions/runs"
     [[ $1 =~ ^[1-9][0-9]*$ && $commit =~ ^[0-9a-f]{40}$ ]] || fail 'macos-bundle needs a run ID and a full commit SHA'
     while :; do
         # GitHub may take a while to list the run, and now and then does not answer.
         if build=$(macos_build "$title") && [[ -n $build ]]; then
             misses=0
-            IFS=$'\t' read -r run status artifact <<< "$build"
+            IFS=$'\t' read -r run status artifact relation <<< "$build"
             if [[ $artifact != 0 ]]; then
+                [[ $relation == identical || $relation == ahead ]] \
+                    || fail "the Apple Silicon build ran from a commit that is not on ${GITHUB_REF_NAME:-main}: $url/$run"
                 output "run_id=$run" "artifact_id=$artifact"
                 notice "The Apple Silicon package of $commit is from $url/$run."
                 return
@@ -881,7 +893,8 @@ macos_bundle() {
             or (.conclusion == "cancelled" and (.steps | length) > 0)) | .name] | join(", ")') \
         || fail "cannot list the jobs of $url/$run"
     [[ -z $failed ]] || fail "the Apple Silicon build failed ($failed): $url/$run"
-    printf '::warning::GitHub had no Mac to give the Apple Silicon build (%s), so this run makes no complete bundle. Start another.\n' "$url/$run"
+    printf '::warning::GitHub had no Mac to give the Apple Silicon build (%s), so this run makes no complete bundle. Start another: gh workflow run release.yml -R %s --ref main -f commit=%s -f verify_macos=true\n' \
+        "$url/$run" "$REPOSITORY" "$commit"
 }
 
 qualified_commits() {
