@@ -20,7 +20,8 @@ pub(super) struct State {
     /// in them stays open, and which one, by the candidate dismissed.
     kept: HashMap<CandidateId, (WorktreeId, String)>,
     /// The [ways](LeavingBy::mark) of leaving the person chose although the
-    /// worktrees `confirmed` holds aren't deleted then.
+    /// worktrees `confirmed` holds aren't deleted then. They stay, also when
+    /// the window does after all.
     given_up: u8,
 }
 
@@ -41,10 +42,6 @@ impl State {
         if self.deletions_wait() {
             self.given_up |= leaving.mark();
         }
-    }
-
-    pub(super) fn keep_deletions(&mut self, leaving: LeavingBy) {
-        self.given_up &= !leaving.mark();
     }
 
     /// Forgets what was confirmed of `answered`: the daemon has dismissed
@@ -376,28 +373,27 @@ impl Cagents {
             .filter_map(|id| confirmed.remove(id))
             .filter(|((_, worktree, _), _)| seen.insert(*worktree))
             .collect();
-        let given_up = self.candidates_selection_ui.given_up;
+        let given_up = project_ui::given_up_reason(self.candidates_selection_ui.given_up);
         let before = self.active_workspace.clone();
         let mut tasks = Vec::new();
         for ((project, worktree, path), consent) in targets {
             // Only the checkout the person saw goes: the window must still
             // list it, under the same project and identity, at that path.
-            let blocker = if self.listed_worktree(&path) == Some((project, worktree)) {
+            let blocker = if let Some(reason) = given_up {
+                Some(reason.to_owned())
+            } else if self.listed_worktree(&path) == Some((project, worktree)) {
                 self.selected_worktree_deletion_blocker(project, worktree)
             } else {
                 Some("The worktree changed after you confirmed.".to_owned())
             };
             match blocker {
                 Some(blocker) => kept.push(blocker),
-                None => {
-                    tasks.push(self.delete_selected_worktree(
-                        project,
-                        worktree,
-                        consent,
-                        worktree_deletion::Cause::Dismissal(Vec::new()),
-                    ));
-                    self.project_ui.deletion_given_up(worktree, given_up);
-                }
+                None => tasks.push(self.delete_selected_worktree(
+                    project,
+                    worktree,
+                    consent,
+                    worktree_deletion::Cause::Dismissal(Vec::new()),
+                )),
             }
         }
         // The dismissal's summary leads, with any worktree kept after it.

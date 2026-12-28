@@ -2404,6 +2404,7 @@ async fn deleting_a_worktree_gives_up_a_chat_that_has_yet_to_start_in_it() {
             consent: Answer::clean().consent(false).unwrap(),
             cause: Cause::Chosen,
             given_up: 0,
+            begun: false,
             failure: None,
         },
     );
@@ -2448,6 +2449,7 @@ fn worktree_deletion_transport_failure_stays_visible_and_retryable() {
             consent: Answer::clean().consent(false).unwrap(),
             cause: Cause::Chosen,
             given_up: 0,
+            begun: false,
             failure: None,
         },
     );
@@ -2484,6 +2486,7 @@ fn a_worktree_delete_waiting_on_sessions_releases_only_its_original_attempt() {
                 consent: Answer::clean().consent(false).unwrap(),
                 cause: Cause::Chosen,
                 given_up: 0,
+                begun: false,
                 failure: None,
             },
         );
@@ -2535,6 +2538,7 @@ fn a_held_worktree_delete_refused_for_a_changed_workspace_asks_again() {
             consent: Answer::clean().consent(false).unwrap(),
             cause: Cause::Chosen,
             given_up: 0,
+            begun: false,
             failure: None,
         },
     );
@@ -3299,8 +3303,8 @@ fn leaving_asks_about_worktrees_whose_candidates_are_still_being_dismissed() {
         "{said}"
     );
 
-    // Given up while it waited, a deletion that begins after all isn't asked
-    // about again. One refused leaves nothing to wait for.
+    // Given up while it waited, a deletion never begins, whether the window
+    // stays before or after the answer, and the window says what it kept.
     app.give_up_unsent_changes(LeavingBy::Close);
     assert_eq!(asks(&app), [false, true]);
     let refused = (second.id, Err("It was changed elsewhere.".into()));
@@ -3310,11 +3314,28 @@ fn leaving_asks_about_worktrees_whose_candidates_are_still_being_dismissed() {
     );
     let running = worktrees.each_ref();
     let running = running.map(|worktree| app.project_ui.is_deleting(worktree.id));
-    assert_eq!(running, [true, false]);
+    assert_eq!(running, [false, false]);
     assert!(app.candidates_selection_ui.confirmed.is_empty());
-    assert_eq!(asks(&app), [false, true]);
+    assert_eq!(asks(&app), [false; 2]);
     app.keep_unsent_changes(LeavingBy::Close);
-    assert_eq!(asks(&app), [true; 2]);
+    assert_eq!(asks(&app), [false; 2]);
+    let said = notices(&app);
+    assert!(
+        said.contains("Kept 1 worktree. You chose to close the window first."),
+        "{said}"
+    );
+
+    let (mut app, _directory, worktrees, candidates) = dismissing(true);
+    app.give_up_unsent_changes(LeavingBy::Close);
+    app.keep_unsent_changes(LeavingBy::Close);
+    let results = candidates.map(|candidate| (candidate.id, Ok(Box::new(candidate))));
+    answer(&mut app, results.into());
+    assert!(!worktrees.iter().any(|it| app.project_ui.is_deleting(it.id)));
+    let said = notices(&app);
+    assert!(
+        said.contains("Kept 2 worktrees. You chose to close the window first."),
+        "{said}"
+    );
 
     let (mut app, _directory, _, candidates) = dismissing(true);
     let refused = |id| (id, Err("The background service is restarting.".into()));
@@ -3338,6 +3359,48 @@ fn a_held_deletion_does_not_keep_the_window_open() {
     assert_eq!(app.window_close_transient_blocker(), None);
     app.give_up_unsent_changes(LeavingBy::Close);
     assert_eq!(app.unsent_changes_at_close(), None);
+
+    // The window stays after all, as when it can't be saved, and the workspace
+    // comes back. The worktree was given up, so it stays.
+    app.keep_unsent_changes(LeavingBy::Close);
+    app.set_workspace_reopening(None);
+    drop(app.resume_workspace_worktree_deletions());
+    assert!(!app.project_ui.is_deleting(first.id));
+    let said = notices(&app);
+    assert!(
+        said.contains("was kept. You chose to close the window first."),
+        "{said}"
+    );
+}
+
+/// A deletion that waits for a chat in the worktree to finish starting hasn't
+/// begun either.
+#[test]
+fn a_deletion_given_up_while_a_session_starts_never_begins() {
+    let (mut app, _directory, project, [first, _]) = two_worktrees();
+    let target = app.project_target(project, Some(first.id)).unwrap();
+    let consent = Answer::clean().consent(false).unwrap();
+    let capture = app
+        .register_worktree_deletion(&target, consent, Cause::Chosen)
+        .unwrap();
+    app.give_up_unsent_changes(LeavingBy::SwitchDevice);
+    app.keep_unsent_changes(LeavingBy::SwitchDevice);
+    drop(app.handle_project_action(Action::AwaitSessions(target, Box::new(capture))));
+    assert!(!app.project_ui.is_deleting(first.id));
+    let said = notices(&app);
+    assert!(
+        said.contains("was kept. You chose to switch devices first."),
+        "{said}"
+    );
+}
+
+/// Everything the app has said, the newest first.
+fn notices(app: &Cagents) -> String {
+    (app.status.iter())
+        .chain(app.notices.recent().map(|entry| &entry.notice))
+        .map(|notice| notice.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Each of several worktrees says on its own row that a terminal closes with
@@ -3985,6 +4048,7 @@ fn stalled_worktree_deletion_becomes_retryable() {
             consent: Answer::clean().consent(false).unwrap(),
             cause: Cause::Chosen,
             given_up: 0,
+            begun: false,
             failure: None,
         },
     );

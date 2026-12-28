@@ -209,6 +209,8 @@ struct Deletion {
     /// The [ways](LeavingBy::mark) of leaving the person chose although this
     /// may not happen then.
     given_up: u8,
+    /// Whether the daemon was asked for it. One given up before that never is.
+    begun: bool,
 }
 
 #[derive(Debug)]
@@ -386,6 +388,7 @@ impl State {
                 consent: Consent::Device(None),
                 cause: Cause::Chosen,
                 given_up: 0,
+                begun: true,
                 failure: None,
             },
         );
@@ -433,6 +436,7 @@ impl State {
                 consent: Consent::Device(None),
                 cause: Cause::Chosen,
                 given_up: 0,
+                begun: false,
                 failure: Some(Failure::retry("failed")),
             },
         );
@@ -510,17 +514,13 @@ impl State {
         }
     }
 
-    /// The deletion of `worktree` was given up in these `ways` while it waited
-    /// to begin.
-    pub(super) fn deletion_given_up(&mut self, worktree: WorktreeId, ways: u8) {
-        if let Some(deletion) = self.deletions.get_mut(&worktree) {
-            deletion.given_up |= ways;
-        }
-    }
-
+    /// The window stays after all. A deletion that hadn't begun was given up
+    /// for good: the person was told that it won't happen.
     pub(super) fn keep_deletions(&mut self, leaving: LeavingBy) {
         for deletion in self.deletions.values_mut() {
-            deletion.given_up &= !leaving.mark();
+            if deletion.begun {
+                deletion.given_up &= !leaving.mark();
+            }
         }
     }
 }
@@ -1888,12 +1888,14 @@ impl Cagents {
                     if self.workspace_write_held() {
                         return self.run_worktree_deletion(target, capture);
                     }
+                    let given_up = given_up_reason(running.given_up);
                     let slow = running.started_at.elapsed() > Duration::from_secs(45);
                     // Its folder may have gone since the deletion began.
                     let stopped = self.unreadable_deletion_blocker(target.project).or(slow
                         .then_some("A terminal or chat in it didn't finish starting. Close its pane or start it again, then delete the worktree again."));
-                    if let Some(reason) = stopped {
-                        let failure = Failure::retry(reason);
+                    let stopped =
+                        (given_up.map(Failure::reconfirm)).or_else(|| stopped.map(Failure::retry));
+                    if let Some(failure) = stopped {
                         self.status = Some(deletion_notice(&target, &failure));
                         self.project_ui.batch.finish(&target, Err(&failure));
                         if let Some(id) = target.worktree
@@ -2926,6 +2928,7 @@ impl Cagents {
                 consent,
                 cause,
                 given_up: 0,
+                begun: false,
                 failure: None,
             },
         );
@@ -3047,8 +3050,11 @@ impl Cagents {
         }
         let Some((consent, cause)) = target
             .worktree
-            .and_then(|id| self.project_ui.deletions.get(&id))
-            .map(|deletion| (deletion.consent.clone(), deletion.cause.clone()))
+            .and_then(|id| self.project_ui.deletions.get_mut(&id))
+            .map(|deletion| {
+                deletion.begun = true;
+                (deletion.consent.clone(), deletion.cause.clone())
+            })
         else {
             return Task::none();
         };
@@ -3107,7 +3113,9 @@ impl Cagents {
             }
             // What changed while the deletion waited was never confirmed,
             // so its row asks again.
-            let refusal = if held.registry != self.workspace_model.identity
+            let refusal = if let Some(reason) = given_up_reason(deletion.given_up) {
+                Some(Failure::reconfirm(reason))
+            } else if held.registry != self.workspace_model.identity
                 || self
                     .sidebar_model
                     .project(held.target.project)
@@ -4865,6 +4873,18 @@ pub(super) fn worktree_is_listed(subject: &Subject) -> Result<bool, String> {
 /// The device a device window shows, by name.
 pub(super) fn device_label() -> &'static str {
     crate::device::selected().map_or("the device", |device| device.name.as_str())
+}
+
+/// Why a deletion that hadn't begun when the person left in these `ways` is
+/// not to begin any more.
+pub(super) fn given_up_reason(ways: u8) -> Option<&'static str> {
+    if ways & LeavingBy::Close.mark() != 0 {
+        Some("You chose to close the window first.")
+    } else if ways & LeavingBy::SwitchDevice.mark() != 0 {
+        Some("You chose to switch devices first.")
+    } else {
+        None
+    }
 }
 
 /// What the notices say once deleting `target` stopped on `failure`. Only what
