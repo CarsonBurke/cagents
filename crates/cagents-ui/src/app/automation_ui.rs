@@ -849,7 +849,7 @@ impl Cagents {
                 Ok(_) => Err("The background service answered with something else".into()),
                 Err(failure) => Err(failure.to_string()),
             };
-            cosmic::Action::App(Message::Automation(Action::CommandRead {
+            cosmic::Action::App(Message::AutomationUi(Action::CommandRead {
                 id,
                 result: Arc::new(result),
             }))
