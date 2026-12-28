@@ -2668,6 +2668,8 @@ cagents --device desktop resume --all
 `--list` lists a given scope instead of resuming it, as in
 `cagents resume --list --project cagents`. Inside an agent's terminal,
 `--channel` names that terminal's channel, or `--channel CHANNEL` another.
+An agent resumes the chats it started, or any chat on its own computer if it has
+Full permission.
 
 Each reopens with its own account and folder, and waits for your next message;
 nothing is sent again. One that is already running is left alone. Messages that

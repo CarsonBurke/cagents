@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     agent_execution::directory::Scope as Sessions,
     agent_execution::resume::{Resumed, Scope, StoppedSessions},
-    host::agent_execution::resume::{AfterBoot, Pass},
+    host::agent_execution::resume::{AfterBoot, Asker, Pass},
     model::{BootId, CardKind},
 };
 
@@ -308,6 +308,185 @@ fn the_person_resumes_a_stopped_agent_in_place_and_its_pane_and_agent_follow() {
         },
     )
     .unwrap();
+    assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+}
+
+/// A session the person starts in `mode`, once its first run has settled.
+fn session_in_mode(host: &SharedHost, mode: &str) -> Authority {
+    let project = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap())
+        .join("project");
+    let started = submit(
+        host,
+        &Authority::default(),
+        Submit {
+            name: None,
+            destination: Destination::New(Spec {
+                provider: Provider::Claude,
+                account: None,
+                target: Target {
+                    repository: project.clone(),
+                    directory: project,
+                    placement: None,
+                },
+                surface: Surface::Chat,
+                model: None,
+                permission_mode: Some(mode.into()),
+                reasoning_effort: None,
+            }),
+            prompt: "Read the owned fixture".into(),
+            idempotency_key: format!("in-{mode}"),
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(host, started.run.id).state, State::Succeeded);
+    agent_authority(host, started.agent.id)
+}
+
+/// An agent with Full approvals resumes what it didn't start, as the person
+/// does, and leaves it with its owner. One whose approvals are limited, and a
+/// linked computer's session whatever its approvals, resume only their own.
+#[test]
+fn a_full_agent_resumes_another_owners_agent_and_leaves_it_theirs() {
+    if in_child("a_full_agent_resumes_another_owners_agent_and_leaves_it_theirs") {
+        return;
+    }
+    let (host, accepted, conversation) = stopped_agent(crate::daemon::read_boot_id().unwrap());
+    let before = session_of(&host, accepted.agent.id);
+    let full = session_in_mode(&host, "bypassPermissions");
+    let limited = session_in_mode(&host, "default");
+    let token = host.lock().unwrap().peers.issue(
+        91,
+        uuid::Uuid::new_v4(),
+        crate::agent_execution::Lineage(crate::model::TerminalId::new()),
+        crate::agent_execution::permission::Ceiling::confirmed(
+            Provider::Claude,
+            Some("bypassPermissions"),
+        ),
+    );
+    let resume_as = |authority: &Authority| {
+        process(
+            &host,
+            authority.clone(),
+            Operation::Resume(before.id.to_string()),
+        )
+    };
+    let lists = |authority: &Authority| match process(
+        &host,
+        authority.clone(),
+        Operation::Stopped(Scope::Sessions(Sessions::All)),
+    ) {
+        Ok(Reply::Stopped(stopped)) => stopped
+            .sessions
+            .iter()
+            .any(|stopped| stopped.id == before.id),
+        Ok(other) => panic!("{other:?}"),
+        Err(_) => false,
+    };
+    for refused in [&limited, &Authority::session(token)] {
+        assert!(!lists(refused));
+        let error = resume_as(refused).unwrap_err();
+        assert!(error.contains("not yours to resume"), "{error}");
+    }
+    assert!(!host.lock().unwrap().chats.contains_key(&before.id));
+
+    assert!(lists(&full));
+    // What counts is what its approvals are as the provider starts.
+    let asker = Asker::of(&host, &full, super::super::origin(&host, &full).unwrap());
+    let full_session = super::super::caller(&host, &full).unwrap().1.unwrap();
+    let handle = host.chat_presentation().handle(full_session).unwrap();
+    let choose = |mode: &str, full: bool| {
+        handle
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        eventually(
+            || (handle.permission_mode().as_deref() == Some("bypassPermissions")) == full,
+            "the session's mode never changed",
+        );
+    };
+    choose("manual", false);
+    let agent = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(accepted.agent.id)
+        .unwrap();
+    assert!(asker.may_resume(Some(&agent)), "it was read before");
+    let error = asker
+        .begin(&host, &full, before.id, Some(&agent))
+        .err()
+        .expect("lowered approvals resume nothing");
+    assert!(error.contains("not yours to resume"), "{error}");
+    let error = resume_as(&full).unwrap_err();
+    assert!(error.contains("not yours to resume"), "{error}");
+    choose("bypassPermissions", true);
+
+    // The daemon's log names the agent and what came of it, once each.
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    let logged = |outcome: &str| {
+        let log = root.join(format!("resume-{outcome}.log"));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Arc::new(std::fs::File::create(&log).unwrap()))
+            .finish();
+        let reply = tracing::subscriber::with_default(subscriber, || resume_as(&full));
+        let log = std::fs::read_to_string(log).unwrap();
+        let acts = log
+            .lines()
+            .filter(|line| line.contains("request=\"resume_session\""))
+            .collect::<Vec<_>>();
+        if outcome == "none" {
+            assert!(acts.is_empty(), "{log}");
+        } else {
+            let [act] = acts[..] else {
+                panic!("one act: {log}");
+            };
+            assert!(act.contains("agent_lineage="), "{act}");
+            assert!(act.contains(&before.id.to_string()), "{act}");
+            assert!(act.contains(&format!("outcome=\"{outcome}\"")), "{act}");
+        }
+        reply
+    };
+    let (project, away) = (root.join("project"), root.join("project-away"));
+    std::fs::rename(&project, &away).unwrap();
+    let failed = logged("refused");
+    std::fs::rename(&away, &project).unwrap();
+    failed.unwrap_err();
+    let Reply::Resumed(resumed) = logged("done").unwrap() else {
+        panic!("resume reply");
+    };
+    let Reply::Resumed(again) = logged("none").unwrap() else {
+        panic!("resume reply");
+    };
+    assert!(again.already_running);
+    assert_eq!(resumed.session, before.id, "it reopens in place");
+    assert!(!resumed.already_running);
+    assert_eq!(resumed.agent, Some(accepted.agent.id));
+    let after = session_of(&host, accepted.agent.id);
+    assert_eq!(after.launch.session_id, Some(conversation));
+    {
+        let registry = registry(&host).unwrap();
+        let registry = registry.lock().unwrap();
+        assert_eq!(
+            registry.agent(accepted.agent.id).unwrap().origin,
+            Origin::User
+        );
+        assert!(!registry.agent_is_interactive(accepted.agent.id).unwrap());
+    }
+    // Its owner goes on with it, and nobody else does.
+    let next = |authority: &Authority, key: &str| {
+        submit(
+            &host,
+            authority,
+            Submit {
+                name: None,
+                destination: Destination::Existing(accepted.agent.id),
+                prompt: "Carry on".into(),
+                idempotency_key: key.into(),
+            },
+        )
+    };
+    assert!(next(&full, "from-another").is_err());
+    let next = next(&Authority::default(), "from-its-owner").unwrap();
     assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
 }
 
@@ -954,6 +1133,16 @@ fn a_message_to_a_stopped_session_names_resume_only_to_who_may_run_it() {
         "{agent}"
     );
     assert!(!agent.contains("Resume its conversation first"), "{agent}");
+
+    // One with Full approvals may, and is told how.
+    let full = send(session_in_mode(&host, "bypassPermissions"));
+    assert!(
+        full.contains(&format!(
+            "Resume its conversation first with `cagents resume {}`",
+            paned.id
+        )),
+        "{full}"
+    );
 }
 
 /// Whether the person asked for sessions to resume when this computer starts.

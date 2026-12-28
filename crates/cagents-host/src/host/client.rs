@@ -46,6 +46,8 @@ pub(super) mod any_version;
 mod device_files;
 mod dispatch;
 use dispatch::process_admitted_request;
+#[cfg(test)]
+pub(in crate::host) use dispatch::terminals::type_in;
 mod named;
 mod own_admission;
 mod project_sessions;
