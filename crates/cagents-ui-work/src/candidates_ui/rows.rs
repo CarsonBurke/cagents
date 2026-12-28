@@ -12,9 +12,9 @@ use std::{
 };
 
 use crate::{
+    agent::standing::Standing as Doing,
     candidates::{Candidate, State as CandidateState},
     settings::PullRequestFilter,
-    sidebar::AttentionState,
     work::{
         Board, Column, DAY_MS, Forge, Item, ItemKey, PullRequestState, Session, Size,
         WorkSession as _,
@@ -46,6 +46,8 @@ pub struct Row {
     pub fold: Option<Fold>,
     /// An agent is at work on it, or waits there for the person.
     pub worked_on: bool,
+    /// An agent failed there, or a usage limit stopped it.
+    pub stopped: bool,
     /// When it last changed, or zero when nothing says.
     pub touched_ms: u64,
     /// How much there is to read. Work that is not committed yet has only
@@ -110,20 +112,44 @@ pub fn is_open(state: &CandidateState) -> bool {
     matches!(state, CandidateState::Open | CandidateState::Queued { .. })
 }
 
-/// Whether `session` is an agent that waits for the person.
+/// Whether `session` is an agent that waits for the person, whether or not its
+/// provider says so.
 pub fn waits_for_person(session: &Session) -> bool {
-    session.is_agent()
-        && AttentionState::of_activity(session.state).is_some_and(AttentionState::waits_on_user)
+    session.is_agent() && session.waits_on_user()
+}
+
+/// Whether `session` is an agent that failed or that a usage limit stopped.
+pub fn is_stopped(session: &Session) -> bool {
+    session.is_agent() && matches!(session.doing(), Doing::Failed(_) | Doing::Limited)
+}
+
+/// The agent of `item` that needs the person most: one that waits for them,
+/// else one that stopped.
+pub fn agent_to_help(item: &Item) -> Option<&Session> {
+    let sessions = crate::work_ui::urgent_sessions(item);
+    let first = |needs: fn(&Session) -> bool| sessions.iter().copied().find(|s| needs(s));
+    first(waits_for_person).or_else(|| first(is_stopped))
+}
+
+/// The agent of `item` whose chat to open: the one that needs the person most,
+/// else the busiest.
+pub fn agent_to_open(item: &Item) -> Option<&Session> {
+    agent_to_help(item).or_else(|| {
+        (crate::work_ui::urgent_sessions(item).into_iter()).find(|session| session.is_agent())
+    })
 }
 
 /// Whether `item`, which isn't work to go through, is listed for the agent
 /// there: one that waits for the person, who may see that nowhere else, or
-/// one at work in a worktree of its own, whose first change is yet to come.
-/// An agent at work in the project's own checkout may never change it, and
-/// what the person `dismissed` stays out while nothing is asked of them.
+/// one in a worktree of its own that is at work, its first change yet to come,
+/// or stopped before it. An agent in the project's own checkout may never
+/// change it, and what the person `dismissed` stays out while nothing is asked
+/// of them.
 fn listed_for_agent(item: &Item, dismissed: bool) -> bool {
     item.sessions.iter().any(waits_for_person)
-        || (!dismissed && has_linked_worktree(item) && item.has_live_agent())
+        || (!dismissed
+            && has_linked_worktree(item)
+            && (item.has_live_agent() || item.sessions.iter().any(is_stopped)))
 }
 
 /// Every piece of work to go through: the board's candidates, with what was
@@ -170,7 +196,12 @@ pub fn rows(board: &Board, candidates: &[Candidate], summaries: &[Option<String>
         );
         if no_work {
             row.only_agent = only_agent;
-            row.fold = (!only_agent).then_some(Fold::Finished);
+            // One that stopped long ago is as old as other work.
+            row.fold = match row.fold {
+                _ if !only_agent => Some(Fold::Finished),
+                _ if row.worked_on => None,
+                fold => fold,
+            };
             row.size = Size::default();
         }
         rows.push(row);
@@ -271,7 +302,16 @@ pub fn finished_because(item: &Item) -> Option<String> {
         .as_ref()
         .is_some_and(|comparison| comparison.ahead == 0)
         && item.dirty.as_ref().is_some_and(|dirty| dirty.paths == 0);
-    changeless.then(|| "No changes of its own".to_owned())
+    // An agent that is still there may yet begin.
+    let agent = item.sessions.iter().any(|session| session.is_agent());
+    changeless.then(|| {
+        if agent {
+            "No changes yet"
+        } else {
+            "No changes of its own"
+        }
+        .to_owned()
+    })
 }
 
 /// What GitHub says became of the pull request of a branch that is still work
@@ -338,7 +378,8 @@ fn of_item(
         pull_request,
         only_agent: false,
         fold: (item.column == Column::Stale).then_some(Fold::Old),
-        worked_on: item.has_live_agent(),
+        worked_on: item.has_live_agent() || item.sessions.iter().any(waits_for_person),
+        stopped: item.sessions.iter().any(is_stopped),
         touched_ms: item.touched_at_unix_ms().unwrap_or_default(),
         size,
         search,
@@ -363,6 +404,7 @@ fn of_candidate(
         only_agent: false,
         fold: (candidate.updated_ms < old_before).then_some(Fold::Old),
         worked_on: false,
+        stopped: false,
         touched_ms: candidate.updated_ms,
         size: Size::default(),
         search: [
@@ -506,12 +548,8 @@ impl Filter {
             .is_none_or(|project| *project == row.card.project)
     }
 
-    /// Whether a row is of the kind to list. Among the pull requests is also
-    /// what an agent is on without one, which would else go on, or wait for
-    /// the person, where nothing says so.
     fn has_kind(&self, row: &Row) -> bool {
-        self.pull_requests.admits(row.pull_request)
-            || (row.worked_on && self.pull_requests == PullRequestFilter::With)
+        is_of_kind(row, self.pull_requests)
     }
 
     /// The rows that match, one answer per row: every word of the query is
@@ -528,6 +566,14 @@ impl Filter {
             })
             .collect()
     }
+}
+
+/// Whether a row is among those `kind` lists. With the pull requests goes what
+/// an agent is on or stopped on without one, which would else go on, or need
+/// the person, where nothing says so.
+fn is_of_kind(row: &Row, kind: PullRequestFilter) -> bool {
+    kind.admits(row.pull_request)
+        || (kind == PullRequestFilter::With && (row.worked_on || row.stopped))
 }
 
 /// The rows of one project, in order.
@@ -552,6 +598,8 @@ pub struct Listing {
 #[derive(Debug, Clone, Default)]
 pub struct Standing {
     recent: Vec<CardRef>,
+    /// Those of [`Self::recent`] that were listed only for their agent.
+    for_agent: HashSet<CardRef>,
     folded: HashSet<CardRef>,
 }
 
@@ -577,6 +625,13 @@ impl Listing {
         for (index, row) in rows.iter().enumerate() {
             let stood = || standing.is_some_and(|standing| standing.folded.contains(&row.card));
             match (row.fold, places.get(&row.card)) {
+                // An agent that hasn't changed anything ends a turn, and may
+                // soon begin another.
+                (Some(Fold::Finished), Some(place))
+                    if standing.is_some_and(|standing| standing.for_agent.contains(&row.card)) =>
+                {
+                    recent.push((index, *place));
+                }
                 // Work that is done with leaves the rest at once.
                 (Some(Fold::Finished), _) if matches[index] => finished.push(index),
                 (Some(Fold::Finished), _) => {}
@@ -642,6 +697,11 @@ impl Listing {
         let card = |index: &usize| rows[*index].card.clone();
         Standing {
             recent: self.recent().map(|index| card(&index)).collect(),
+            for_agent: self
+                .recent()
+                .filter(|index| !rows[*index].is_work())
+                .map(|index| card(&index))
+                .collect(),
             folded: self.old.iter().map(card).collect(),
         }
     }
@@ -703,7 +763,8 @@ pub struct Counts {
     pub all: usize,
     pub worked_on: usize,
     pub local: usize,
-    pub pull_requests: usize,
+    /// The pull requests, and what else is under way.
+    pub open: usize,
 }
 
 impl Counts {
@@ -715,11 +776,9 @@ impl Counts {
         {
             counts.all += 1;
             counts.worked_on += usize::from(row.worked_on);
-            if row.pull_request {
-                counts.pull_requests += 1;
-            } else {
-                counts.local += 1;
-            }
+            let of_kind = |kind| usize::from(is_of_kind(row, kind));
+            counts.local += of_kind(PullRequestFilter::Without);
+            counts.open += of_kind(PullRequestFilter::With);
         }
         counts
     }
@@ -891,7 +950,7 @@ mod tests {
             because,
             [
                 Some("Merged as #4".to_owned()),
-                Some("No changes of its own".to_owned()),
+                Some("No changes yet".to_owned()),
                 Some("No changes of its own".to_owned())
             ]
         );
@@ -921,7 +980,7 @@ mod tests {
                 all: 1,
                 worked_on: 1,
                 local: 1,
-                pull_requests: 0,
+                open: 1,
             }
         );
         let pull_requests = under(PullRequestFilter::With);
@@ -1175,6 +1234,46 @@ mod tests {
         );
     }
 
+    /// An agent that has changed nothing yet ends a turn, and may soon begin
+    /// another: its row waits where it was.
+    #[test]
+    fn the_row_of_an_agent_stays_as_its_turn_ends() {
+        let turn = |state| {
+            let mut started = branch("atlas", "started", "Just started", 1);
+            started.comparison.as_mut().unwrap().ahead = 0;
+            started.sessions = vec![Session {
+                id: TerminalId::from_uuid(uuid::Uuid::from_u128(7)),
+                provider: None,
+                title: None,
+                state,
+                background: None,
+                standing: None,
+            }];
+            let others = [
+                branch("atlas", "a", "First", 0),
+                branch("atlas", "b", "Last", 2),
+            ];
+            board(&["atlas"], [vec![started], others.to_vec()].concat())
+        };
+        let (at_work, ended) = (turn(ActivityState::Working), turn(ActivityState::Idle));
+        let was = rows(&at_work, &[], &[]);
+        let filter = Filter::default();
+        let listing = Listing::of(&was, &at_work, &filter, None);
+        let before = listed(&was, &listing).0;
+        assert_eq!(before[0].len(), 3);
+        let standing = listing.standing(&was);
+
+        let now = rows(&ended, &[], &[]);
+        let held = Listing::of(&now, &ended, &filter, Some(&standing));
+        assert_eq!(listed(&now, &held).0, before);
+        assert!(held.finished.is_empty());
+        // And through the turns after it.
+        let again = Listing::of(&now, &ended, &filter, Some(&held.standing(&now)));
+        assert_eq!(listed(&now, &again).0, before);
+        let afresh = Listing::of(&now, &ended, &filter, None);
+        assert_eq!(afresh.finished.len(), 1);
+    }
+
     #[test]
     fn old_work_someone_returns_to_joins_the_rest() {
         let mut old = branch("atlas", "old", "Left alone", 24 * 30);
@@ -1263,7 +1362,7 @@ mod tests {
                 all: 2,
                 worked_on: 1,
                 local: 1,
-                pull_requests: 1
+                open: 2,
             }
         );
     }

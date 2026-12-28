@@ -510,11 +510,6 @@ impl Cagents {
                 self.open_listed_worktree(project, path)
             }
             Effect::Board(effect) => self.work_effect(effect),
-            Effect::Reviews(project_id) => {
-                self.dispatch(Message::Sidebar(SidebarAction::BrowsePullRequests {
-                    project_id,
-                }))
-            }
             Effect::SavePullRequestFilter(filter) => self.save_candidates_filter(filter),
             Effect::List(ticket, known) => {
                 let items = self.candidates_ui.items();

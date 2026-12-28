@@ -16,8 +16,8 @@ use cosmic::{
 };
 
 use super::{
-    Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, RowCommand, State,
-    author, candidates, files, fold_id,
+    Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, REVIEWS_CONTROL_ID,
+    RowCommand, State, author, candidates, files, fold_id,
     outbox::{self, Standing},
     row_id,
     rows::{self, Fold, Group, Line, Row},
@@ -39,7 +39,7 @@ use crate::{
         MarkSweep, hover_reveal, icon_button,
         listbox::{listbox, option_id, walked_option_of},
         mark_sweep, owned, placeholder, pointer_moves_focus, popover, popover_choice, row_mark,
-        trailing_keeping,
+        trailing_keeping, trailing_yielding,
     },
     work::{CheckState, Item, PullRequest, Review, Size, WorkSession as _, holders::SendBack},
     work_ui::{self, CardRef, Layout, Toned, sized_glyph},
@@ -49,6 +49,8 @@ use crate::{
 /// beneath.
 const FILTER_MIN_WIDTH: f32 = 176.0;
 const MENU_WIDTH: f32 = 280.0;
+/// Room for the title of most pull requests, which is what tells them apart.
+const REVIEWS_WIDTH: f32 = 440.0;
 
 /// The least a row is tall, which holds its lines at the default text size.
 const ROW_MIN_HEIGHT: f32 = 48.0;
@@ -78,6 +80,9 @@ const MARK_WIDTH: f32 = design::list::INSET + design::list::TEXT_INDENT;
 /// What a row says of its agent that stopped keeps this much room from what
 /// blocks the work beside it.
 const LEAST_HALT_WIDTH: f32 = 48.0;
+/// With less room than this beside what most needs a look, the first words of a
+/// summary say nothing, and it is left out.
+const LEAST_SUMMARY_WIDTH: f32 = 120.0;
 /// Room for the agent on a row's work, whether or not there is one.
 const AGENT_WIDTH: f32 = 22.0;
 /// The most a figure or a sign takes at the caption size.
@@ -151,10 +156,21 @@ impl<'a> View<'a> {
             .line_spacing(space::XS)
             .line_height(design::PRIMARY_CONTROL_SIZE);
         let mut header = vec![toolbar.into()];
-        if state.ready() && !state.rows.is_empty() {
-            header.push(self.kinds());
+        if state.ready() {
+            // One line, so that nothing beneath moves as reviews are asked
+            // for and given.
+            let kinds = (!state.rows.is_empty()).then(|| self.kinds());
+            header.extend(match (kinds, self.reviews()) {
+                (Some(kinds), Some(reviews)) => Some(
+                    ui_controls::pane_toolbar(kinds)
+                        .push(reviews)
+                        .spacing(space::S)
+                        .line_spacing(space::XS)
+                        .into(),
+                ),
+                (kinds, reviews) => kinds.or(reviews),
+            });
         }
-        header.extend(self.reviews());
         header.extend(self.notice());
         header.extend(self.comment_without_row());
         header.extend(
@@ -334,11 +350,11 @@ impl<'a> View<'a> {
                 "Only branches without a pull request",
             ),
             kind(
-                "Pull requests",
-                counts.pull_requests,
+                "Open",
+                counts.open,
                 PullRequestFilter::With,
-                "Only pull requests",
-                "Only pull requests, and what an agent is on",
+                "Open pull requests and agents at work",
+                "Open pull requests and agents at work",
             ),
         ])
         .spacing(space::XXS)
@@ -348,42 +364,80 @@ impl<'a> View<'a> {
     }
 
     /// The pull requests of others that wait for the person's review, which
-    /// aren't work of theirs to list: a line for each project that has any,
-    /// opening them.
+    /// aren't work of theirs to list: how many there are in the projects
+    /// shown, opening the one there is or all of them to choose from.
     fn reviews(&self) -> Option<Element<'a, Action>> {
         let state = self.state;
-        let shown = &state.filter.project;
-        let lines: Vec<_> = (state.facts.reviews.iter())
-            .filter(|reviews| (shown.as_ref()).is_none_or(|project| *project == reviews.repository))
-            .map(|reviews| {
-                let mut words = match reviews.count {
-                    1 => "1 pull request waits for your review".to_owned(),
-                    count => format!("{count} pull requests wait for your review"),
-                };
-                if shown.is_none() && state.facts.projects.len() > 1 {
-                    let project = state.facts.project_name(&reviews.repository);
-                    words.push_str(&format!(" in {project}"));
-                }
-                widget::button::custom(
-                    widget::row::with_children(vec![
-                        sized_glyph(
-                            Icon::PullRequest,
-                            design::accent_color,
-                            design::LEADING_ICON_SIZE,
-                        ),
-                        ui_controls::fade_text(words.clone()).into(),
-                    ])
-                    .spacing(space::S)
-                    .align_y(Alignment::Center),
-                )
-                .name(words)
-                .class(ui_controls::control_style(false, None))
-                .padding([space::XS, space::S])
-                .on_press_maybe(self.gated(Action::Reviews(reviews.project)))
-                .into()
-            })
-            .collect();
-        (!lines.is_empty()).then(|| widget::column::with_children(lines).into())
+        let reviews: Vec<_> = state.reviews().collect();
+        let words = match reviews.len() {
+            0 => return None,
+            1 => "1 pull request waits for your review".to_owned(),
+            count => format!("{count} pull requests wait for your review"),
+        };
+        let only = match reviews[..] {
+            [only] => Some(only.clone()),
+            _ => None,
+        };
+        let open = only.is_none() && state.menu == Some(REVIEWS_CONTROL_ID) && !self.modal_open;
+        let mut label = vec![
+            sized_glyph(
+                Icon::PullRequest,
+                design::accent_color,
+                design::LEADING_ICON_SIZE,
+            ),
+            design::body(words.clone())
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+        ];
+        if only.is_none() {
+            label.push(
+                widget::icon(Icon::ChevronDown.handle())
+                    .size(design::COMPACT_ICON_SIZE)
+                    .into(),
+            );
+        }
+        let anchor = widget::button::custom(
+            widget::row::with_children(label)
+                .spacing(space::XS)
+                .align_y(Alignment::Center),
+        )
+        .name(words)
+        .id(widget::Id::new(REVIEWS_CONTROL_ID))
+        .class(ui_controls::control_style(open, None))
+        .padding([space::XS, space::S])
+        .on_press_maybe(self.gated(match only {
+            Some(only) => Action::OpenReview(only),
+            None => Action::ReviewsMenu(!open),
+        }));
+        Some(popover(
+            anchor,
+            open.then(|| self.review_choices(reviews)),
+            widget::popover::Position::Bottom,
+            Close::new(
+                Action::ReviewsMenu(false),
+                widget::Id::new(REVIEWS_CONTROL_ID),
+                Action::Dismiss,
+            ),
+        ))
+    }
+
+    /// The pull requests that wait for the person's review, to choose from.
+    pub(super) fn review_choices(&self, reviews: Vec<&'a super::Review>) -> Element<'a, Action> {
+        let items = reviews.into_iter().map(|review| {
+            let project = self.state.facts.project_name(&review.project);
+            ui_controls::popover_item(
+                Icon::PullRequest.handle(),
+                review.title.as_str(),
+                format!("{project} #{}", review.number),
+                Action::OpenReview(review.clone()),
+            )
+            .into()
+        });
+        widget::scrollable(pointer_moves_focus(
+            widget::column::with_children(items).width(REVIEWS_WIDTH),
+        ))
+        .height(Length::Shrink)
+        .into()
     }
 
     /// A choice that is on or off, pressed while it narrows the list.
@@ -977,20 +1031,23 @@ impl<'a> View<'a> {
         {
             lead.push(work_ui::name(item).to_owned());
         }
-        let waiting = entry
-            .agent()
-            .and_then(|session| AttentionState::of_activity(session.state))
-            .filter(|state| state.waits_on_user());
+        // Why its agent can't go on says more than that it doesn't.
+        let needs = (entry.item.and_then(rows::agent_to_help))
+            .and_then(|session| AttentionState::of_standing(session.doing()))
+            .filter(|needs| needs.waits_on_user() || halt.is_none())
+            .map(|needs| (needs, needs.look().label));
+        let waiting = needs.filter(|(needs, _)| needs.waits_on_user());
         let unsent = entry
             .filed
             .and_then(|candidate| state.unsent.get(&candidate.id));
         let mut also: Also<'a> = waiting
-            .map(|waiting| (waiting.look().label.into(), design::warning_text as _))
+            .map(|(_, waiting)| (waiting.into(), design::warning_text as _))
             .or_else(|| self.sent_back(entry, halt))
             .or_else(|| {
                 let trouble = entry.trouble().into_iter().next()?;
                 Some((trouble.into(), design::destructive_text as _))
             })
+            .or_else(|| needs.map(|(_, stopped)| (stopped.into(), design::warning_text as _)))
             // Its status mark says so beside any of the others.
             .or_else(|| {
                 (entry.unpushed()).then(|| (UNPUSHED.into(), design::warning_text as TextClass))
@@ -1040,6 +1097,7 @@ impl<'a> View<'a> {
                 ),
             }
         });
+        let mut summary = false;
         let (text, class): (Cow<'a, str>, TextClass) = if let Some(halt) = halt {
             let class: TextClass = match halt {
                 // It goes on without the person once there is usage again.
@@ -1069,6 +1127,8 @@ impl<'a> View<'a> {
             let filed = row
                 .filed
                 .and_then(|filed| state.summaries.get(filed)?.as_deref());
+            // Beside a branch's name it tells which work this is.
+            summary = lead.is_empty();
             let words = rows::summary(entry.item, filed)
                 .filter(|summary| !summary.is_empty())
                 .map(Cow::from)
@@ -1081,10 +1141,12 @@ impl<'a> View<'a> {
         let stands = stands.filter(|_| deletion != Some(&RowDeletion::Deleting));
         let (text, class) = match (deletion_words, comment) {
             (Some(deletion), comment) => {
+                summary = false;
                 also = comment.or(stands);
                 deletion
             }
             (None, Some(comment)) => {
+                summary = false;
                 also = stands;
                 comment
             }
@@ -1099,6 +1161,7 @@ impl<'a> View<'a> {
             text,
             class,
             also,
+            yields: summary,
         })
     }
 
@@ -1184,7 +1247,7 @@ impl<'a> View<'a> {
                 .and_then(|session| session.provider)
                 .map_or_else(|| widget::Space::new().into(), resting);
         };
-        let mark = match AttentionState::of_activity(session.state) {
+        let mark = match AttentionState::of_standing(session.doing()) {
             Some(AttentionState::Working) => match session.provider {
                 Some(provider) => iced::widget::Stack::with_children(vec![
                     ui_controls::activity_spinner(20.0, design::activity_color),
@@ -1234,7 +1297,7 @@ impl<'a> View<'a> {
             && !halted
             && let Some(state @ (AttentionState::Working | AttentionState::Background)) = entry
                 .agent()
-                .and_then(|session| AttentionState::of_activity(session.state))
+                .and_then(|session| AttentionState::of_standing(session.doing()))
         {
             name.push(format!("an agent is {}", state.in_sentence()));
         }
@@ -1707,6 +1770,8 @@ struct Words<'a> {
     /// What most stands in the work's way, beside what it is about or what
     /// took the place of that.
     also: Also<'a>,
+    /// Whether what it is about is left out where little room is left for it.
+    yields: bool,
 }
 
 type Also<'a> = Option<(Cow<'a, str>, TextClass)>;
@@ -1773,12 +1838,12 @@ impl<'a> Words<'a> {
         let also = format!("{dot}{also}");
         let said = dot.len()..also.len();
         let also = FadeText::caption(also).tint(said, cosmic::theme::Text::Custom(class));
-        widget::container(trailing_keeping(
-            sized(line),
-            sized(also),
-            space::XS,
-            LEAST_HALT_WIDTH,
-        ))
+        let (line, also) = (sized(line), sized(also));
+        widget::container(if self.yields {
+            trailing_yielding(line, also, space::XS, LEAST_SUMMARY_WIDTH)
+        } else {
+            trailing_keeping(line, also, space::XS, LEAST_HALT_WIDTH)
+        })
         .width(Length::Fill)
         .into()
     }
@@ -1888,6 +1953,7 @@ mod tests {
                 text: "Out of usage until tomorrow 17:00".into(),
                 class: design::muted_text,
                 also: Some(("Has merge conflicts".into(), design::destructive_text)),
+                yields: false,
             }
             .line();
             let mut tree = Tree::new(line.as_widget());

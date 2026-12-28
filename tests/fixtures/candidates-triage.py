@@ -21,7 +21,8 @@ agents has:
   and one with nothing but uncommitted changes;
 - pull requests that pass, fail, wait for review, are approved, need changes
   or are drafts, some whose branch is only on GitHub;
-- two of a teammate's pull requests that wait for the user's review;
+- three of a teammate's pull requests, in two projects, that wait for the
+  user's review;
 - a worktree with nothing in it yet, for an agent that has only started;
 - branches nobody has touched for weeks, `--leftovers` in each project (40);
 - more filed branches, `--more` in each project (none), for a list at the
@@ -305,6 +306,9 @@ PULL_REQUESTS = {
         (66, "Support quoted phrases in queries", "feat/quoted-phrases", 24 * DAY,
          {"lines": (420, 35), "files": 9, "opened": 4 * DAY, "mergeable": "CONFLICTING",
           "body": "Words in quotes must appear together and in order."}),
+        (72, "Rank recent pages above old ones", "rank-recent", 11 * HOUR,
+         {"here": False, "author": "teammate", "asked": 1, "review": "REVIEW_REQUIRED",
+          "lines": (74, 18), "files": 4, "body": "A page's score halves with every year it wasn't edited."}),
     ],
 }
 

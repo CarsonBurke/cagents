@@ -3952,7 +3952,7 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
         "Candidates",
         "Only what an agent is on, 1 candidate",
         "Only branches without a pull request, 3 candidates",
-        "Only pull requests, 1 candidate",
+        "Open pull requests and agents at work, 1 candidate",
     ] {
         assert!(header.iter().any(|name| name == expected), "{header:?}");
     }
@@ -3990,30 +3990,116 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
 }
 
 /// The pull requests of others are no work of the person's, but those that
-/// wait for their review are a press away.
+/// wait for their review are a press or two away, whatever project they are in.
 #[test]
 fn the_list_leads_to_the_pull_requests_that_wait_for_a_review() {
     let mut state = viewing(two_projects(), Vec::new());
-    let project = crate::model::ProjectId::new();
-    let waiting = |name: &str, count| Reviews {
-        project,
-        repository: format!("/{name}/.git").into(),
-        count,
+    let review = |name: &str, number| Review {
+        project: format!("/{name}/.git").into(),
+        number,
+        title: format!("{name} {number}"),
+        url: format!("https://github.com/fixture/{name}/pull/{number}"),
     };
-    state.facts.reviews = vec![waiting("atlas", 1), waiting("comet", 2)];
-    let of = |name: &str| (format!("/{name}/.git").into(), name.to_owned());
-    state.facts.projects = HashMap::from([of("atlas"), of("comet")]);
-    let one = "1 pull request waits for your review in atlas";
-    let two = "2 pull requests wait for your review in comet";
-    assert!(says(&state, one) && says(&state, two));
-    state.update(Action::Project(Some("/comet/.git".into())));
-    assert!(says(&state, "2 pull requests wait for your review"));
-    assert!(!says(&state, one));
-    let effects = state.update(Action::Reviews(project));
+    state.facts.reviews = vec![review("atlas", 1), review("comet", 2), review("comet", 3)];
+    let all = "3 pull requests wait for your review";
+    assert!(says(&state, all));
+
+    state.update(Action::ReviewsMenu(true));
+    assert_eq!(state.menu, Some(REVIEWS_CONTROL_ID));
+    let work = work_ui::State::default();
+    let view = list::View {
+        state: &state,
+        work: &work,
+        modal_open: false,
+        daemon_health: &crate::daemon_health::State::Responsive,
+    };
+    let choices = nodes_of(view.review_choices(state.reviews().collect()));
+    let names: Vec<_> = choices
+        .iter()
+        .filter(|node| node.node().role() == Role::Button)
+        .filter_map(|node| node.node().label().map(str::to_owned))
+        .collect();
+    assert_eq!(names, ["atlas 1", "comet 2", "comet 3"]);
+    let opened = state.update(Action::OpenReview(review("comet", 3)));
     assert!(
-        matches!(effects[..], [Effect::Reviews(opened)] if opened == project),
-        "{effects:?}"
+        matches!(
+            &opened[..],
+            [Effect::Board(work_ui::Effect::OpenPullRequest {
+                number: 3,
+                ..
+            })]
+        ),
+        "{opened:?}"
     );
+    assert_eq!(state.menu, None);
+
+    state.update(Action::Project(Some("/atlas/.git".into())));
+    assert!(says(&state, "1 pull request waits for your review"));
+    assert!(!says(&state, all));
+
+    // Above a list still being read it would move what comes.
+    let mut unread = State::default();
+    unread.facts.reviews = vec![review("atlas", 1)];
+    assert!(!says(&unread, "1 pull request waits for your review"));
+}
+
+/// An agent on what is no work yet is listed for as long as it is at work or
+/// needs the person, by what the window knows of it rather than what its
+/// provider last reported.
+#[test]
+fn what_an_agent_needs_is_told_by_its_standing() {
+    use crate::agent::standing::{Failure, Standing as Doing};
+    for (reported, standing, says) in [
+        (ActivityState::Working, None, Some("an agent is working")),
+        (
+            ActivityState::Question,
+            None,
+            Some("Waiting for your answer"),
+        ),
+        (
+            ActivityState::Idle,
+            Some(Doing::Approval),
+            Some("Waiting for your permission"),
+        ),
+        (
+            ActivityState::Idle,
+            Some(Doing::Failed(Failure::Crashed)),
+            Some(Failure::Failed.label()),
+        ),
+        (
+            ActivityState::Idle,
+            Some(Doing::Limited),
+            Some("Out of usage"),
+        ),
+        (ActivityState::Idle, None, None),
+    ] {
+        let mut item = branch("atlas", "idea", "idea", 1);
+        item.comparison.as_mut().unwrap().ahead = 0;
+        item.sessions = vec![work::Session {
+            id: session(7),
+            provider: Some(Provider::Claude),
+            title: None,
+            state: reported,
+            background: None,
+            standing,
+        }];
+        let mut state = viewing(board(&["atlas"], vec![item]), Vec::new());
+        state.update(Action::PullRequests(PullRequestFilter::With));
+        assert_eq!(state.counts.open, shown(&state).len(), "{standing:?}");
+        let Some(words) = says else {
+            assert!(shown(&state).is_empty(), "{standing:?}");
+            continue;
+        };
+        assert_eq!(shown(&state).len(), 1, "{standing:?}");
+        let name = row_name(&state);
+        assert!(name.contains(words), "{standing:?}: {name}");
+        state.update(Action::Step(ListStep::Next));
+        let opens = state.update(Action::OpenCurrent);
+        assert!(
+            matches!(opens[..], [Effect::OpenChat(chat)] if chat == session(7)),
+            "{standing:?}: {opens:?}"
+        );
+    }
 }
 
 /// An agent that waits for the person is listed wherever it is, with its chat
@@ -4074,6 +4160,8 @@ fn an_agent_is_listed_where_there_is_no_work_yet() {
             matches!(opens, Some(Action::OpenChat(chat)) if chat == session(7)),
             waits
         );
+        let opens = state.update(Action::OpenCurrent);
+        assert!(matches!(opens[..], [Effect::OpenChat(chat)] if chat == session(7)));
         let card = state.rows[0].card.clone();
         let opens = state.update(Action::OnRow(card, RowCommand::OpenChat));
         assert!(matches!(

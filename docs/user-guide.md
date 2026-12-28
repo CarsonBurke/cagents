@@ -1357,11 +1357,13 @@ The Work pane's fourth view is one list of the work there is to go through: your
 open pull requests, drafts too, and every branch with commits of its own or
 uncommitted changes, in every open project. It opens on the pull requests, or on
 the branches of a project that has no pull request. **Branches** above the list
-shows only those that have no pull request yet, and **Pull requests** only pull
-requests and what an agent is on; press the one that is on for both. Your choice
-is remembered. An agent that waits for you is listed wherever it is, and one at
-work in a worktree of its own before it has changed anything. Where others ask for your review, a line above
-the list says so and opens their pull requests. The
+shows only those that have no pull request yet, and **Open** only open pull
+requests and what an agent is on or stopped on; press the one that is on for
+both. Your choice is remembered. An agent that waits for you is listed wherever
+it is. One in a worktree of its own is listed before it has changed anything,
+while it is at work, or if it failed or ran out of usage. Where others ask for
+your review, a button above the list says how many pull requests wait, and opens
+them. The
 **Candidates** button at the top right of the tab bar, `Ctrl+Shift+K`
 (`Cmd+Shift+K` on macOS) and the command palette's **Open candidates** open the
 pane on it.
@@ -1397,7 +1399,8 @@ that couldn't be marked stay selected, to try again.
 
 `↑` and `↓` move through the list, `Page Up` and `Page Down` by a screenful, and
 `Enter` opens a row: its pull request, or for a branch without one, what the
-branch changes. That page lists its commits and the diff of each file against
+branch changes, or its agent's chat while there is nothing to read yet. The
+branch's page lists its commits and the diff of each file against
 the branch it started from, followed by the files that aren't committed yet,
 marked "Uncommitted". `↓` and `↑` there open the next and the previous branch,
 and `Escape` goes back to the list. **Open worktree** is on the page and in the

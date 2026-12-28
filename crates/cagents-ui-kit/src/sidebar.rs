@@ -2083,6 +2083,14 @@ impl SidebarProject {
             .count()
     }
 
+    /// The pull requests GitHub last said wait for the user's review, however
+    /// long ago that was; none when it lists none.
+    pub fn last_reviews_requested(&self) -> impl Iterator<Item = &SidebarPullRequest> {
+        self.display_pull_requests()
+            .iter()
+            .filter(|pr| self.lists_pull_requests() && pr.needs_review && !pr.is_terminal())
+    }
+
     pub fn display_pull_requests(&self) -> &[SidebarPullRequest] {
         self.cached_display
             .as_ref()
