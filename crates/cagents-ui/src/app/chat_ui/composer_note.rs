@@ -720,6 +720,14 @@ impl Runtime {
         self.composer_notes.attempt = None;
     }
 
+    /// Puts away why the draft wasn't sent: the chat was in no state to take
+    /// it, and no longer is in that one.
+    pub(super) fn withdraw_declined_send(&mut self) {
+        if std::mem::take(&mut self.composer_notes.declined) {
+            self.drop_attempt_note();
+        }
+    }
+
     /// Puts away what answered an earlier send, such as a refused account
     /// switch, once sending again is under way or no longer the way on.
     pub(super) fn withdraw_send_answer(&mut self) {

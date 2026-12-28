@@ -1353,7 +1353,9 @@ impl Cagents {
             runtime.dictation,
             Some(Pane::Session(_) | Pane::Consent(_) | Pane::Downloading(_))
         );
-        let starting = self.chat_start_pending(card) && !self.chat_opens_to_page(card);
+        let starting = self.chat_start_pending(card)
+            && !self.chat_opens_to_page(card)
+            && !self.start_keeps_draft(card);
         if !under_way && (starting || self.chat_composer_read_only(card)) {
             self.say_in_chat(
                 card,

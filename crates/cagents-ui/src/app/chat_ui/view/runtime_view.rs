@@ -2589,6 +2589,7 @@ impl Runtime {
     ) -> Element<'a, Message> {
         let transition = transition.into();
         let transitioning = transition.holds_pane();
+        let read_only = transition.holds_draft();
         let connecting_to_page = matches!(transition, ViewTransition::ConnectingToPage { .. });
         // A page that only waits for its agent says so where the agent's
         // model will be named, so that nothing moves when it connects.
@@ -3326,7 +3327,7 @@ impl Runtime {
             && connecting.is_none()
             && self.queued.is_none()
             && (!matches!(transition, ViewTransition::Resuming) || self.silently_parked())
-            && !(matches!(transition, ViewTransition::Connecting)
+            && !(matches!(transition, ViewTransition::Connecting { .. })
                 && (says_opening || self.says_reconnecting()))
             && !(matches!(transition, ViewTransition::FirstStart) && says_starting)
         {
@@ -3583,8 +3584,8 @@ impl Runtime {
                     .into(),
             );
         }
-        let attachment_tray = self.attachment_tray(target, transitioning);
-        let pictures = self.pictures_above(target, transitioning, pane_height);
+        let attachment_tray = self.attachment_tray(target, read_only);
+        let pictures = self.pictures_above(target, read_only, pane_height);
         if let Some(transfer) = self.attachment_transfer_row(target) {
             content.push(transfer);
         }
@@ -3766,7 +3767,6 @@ impl Runtime {
         } else {
             design::raised
         };
-        let read_only = self.composer_read_only(transitioning);
         let menu_open = self.has_open_menu();
         let editor = crate::ui_controls::field::editor("Message", &self.composer)
             .id(card_control_id(target.card, "chat-composer"))
@@ -3780,7 +3780,7 @@ impl Runtime {
             .class(cosmic::theme::iced::TextEditor::Custom(Box::new(
                 composer_editor_style,
             )))
-            .inline_chips(self.inline_chips(target, transitioning));
+            .inline_chips(self.inline_chips(target, read_only));
         // Held here, an Enter or Escape does no more than its press did: an
         // Enter that was ignored or chose from a list sends nothing after it,
         // and an Escape that closed something stops no turn and cancels no

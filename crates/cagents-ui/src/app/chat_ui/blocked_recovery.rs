@@ -290,6 +290,18 @@ impl Reopen {
     }
 }
 
+/// What reopening `session` asks for `intent` with. One whose helper ended is
+/// only ever resumed: the daemon proves that the helper is gone, and there is
+/// no earlier start of it to repeat.
+fn asked_of(session: &chat::Session, intent: chat::Intent) -> chat::Intent {
+    match intent {
+        chat::Intent::RetryStart if session.native_continuity.is_retained_actor() => {
+            chat::Intent::Resume
+        }
+        intent => intent,
+    }
+}
+
 /// A start refused before a chat runtime exists, kept with the exact source
 /// it refused so a replacement never inherits its diagnostics.
 #[derive(Clone, Debug)]
@@ -830,12 +842,14 @@ impl Cagents {
                 return Task::none();
             }
             runtime.release_start_block();
+            runtime.connect.ask();
             let session = runtime.return_session();
+            let intent = asked_of(&session, intent);
             return self.start_chat(card, session, intent, None, false);
         }
         let Some(intent) = self
             .blocked_failure(card)
-            .and_then(|blocked| blocked.reopen.reopen_intent())
+            .and_then(|blocked| Some(asked_of(&blocked.source, blocked.reopen.reopen_intent()?)))
         else {
             return Task::none();
         };

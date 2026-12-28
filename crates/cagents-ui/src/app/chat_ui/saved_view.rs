@@ -369,6 +369,25 @@ impl Cagents {
             && self.chat_opens_to_page(card)
     }
 
+    /// Whether the reader writes on in `card`'s message box under the start
+    /// that is under way: it only brings back the chat they were writing in,
+    /// and takes the draft over as it stands by then. Typing goes on through
+    /// a restart of the daemon that way, however many attempts it takes. Not
+    /// where a message of theirs waits for that start, which stays as it was
+    /// sent, nor where the chat's page is what its agent is resumed from.
+    pub(in crate::app) fn start_keeps_draft(&self, card: CardId) -> bool {
+        self.chat_rejoins_quietly(card)
+            || (self
+                .page_under_start(card)
+                .is_some_and(|(attempt, runtime)| {
+                    !(attempt.intent == chat::Intent::Resume && runtime.resumes_in_place())
+                        && !runtime.is_draft()
+                        && runtime.queued.is_none()
+                        && runtime.idle_resume.is_none()
+                })
+                && !self.chat_awaiting_admission(card))
+    }
+
     /// Opens the page of each chat on screen that the window goes back to by
     /// itself, under the start that does so. Off screen, one keeps waiting
     /// for its agent alone until it is shown.
