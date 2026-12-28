@@ -160,7 +160,7 @@ GIT_LOCATION = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", 
 # Checks of the whole merged tree, which runs of main kept failing though a
 # checkout tells in seconds: each script, its arguments and what mends it.
 TREE_CHECKS = (
-    ("scripts/script-contracts", ("verify",), "correct the suites' entries in scripts/script-contracts"),
+    ("scripts/script-contracts", ("verify",), "mend the names it gives, or the suites' entries in scripts/script-contracts"),
     ("tests/fixture_home_guard.py", ("Inventory",), "classify each new fixture in tests/fixture_home_guard.py"),
     ("scripts/check-credential-guard", (), "leave credentials and provider services to the providers' own clients"),
 )
@@ -1199,6 +1199,33 @@ def tell_lane_runs(root, repository, number, branch, head, main):
                 f"  scripts/rust-ci request {number} --lanes {','.join(missing)}")
 
 
+def tell_script_suites(root, number, head, main):
+    """Name the script suites that test what HEAD changes, which GitHub runs only once it is on
+    main. Its merge with MAIN says which: a branch can add a suite, or a file to one."""
+    tree, _ = merged_tree(root, head, main)
+    script = "scripts/script-contracts"
+    # A conflict stops the landing anyway.
+    if tree is None or not git(root, "ls-tree", "--name-only", tree, "--", script).stdout:
+        return
+    sweep_trees()
+    try:
+        with unpacked(root, tree, "scripts") as private:
+            told = subprocess.run(
+                [sys.executable, "-I", "-B", private / "tree" / script, "--root", str(root),
+                 "plan", "--base", main, "--head", head, "--names"],
+                env=check_environment(private), capture_output=True, text=True, check=True, timeout=TREE_SECONDS)
+            planned = json.loads(told.stdout)
+            suites, seconds = planned["suites"], planned["seconds"]
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        say(f"could not tell which script suites test #{number}: {error}")
+        return
+    if suites:
+        takes = f"{seconds} s" if seconds < 120 else f"{seconds / 60:.0f} min"
+        say(f"GitHub runs these script suites on #{number} only after it lands: {listing(suites, 12)}. "
+            f"Run them on the branch first, about {takes}:\n"
+            f"  mise run test:scripts --base origin/{BASE}")
+
+
 # ---- Issues the PR closes ----------------------------------------------------
 
 def closing_issues(root, repository, pr, head, main):
@@ -1391,15 +1418,16 @@ def sweep_trees():
 
 
 @contextlib.contextmanager
-def unpacked(root, revision):
-    """A private directory with the whole of REVISION in its `tree`.
+def unpacked(root, revision, *paths):
+    """A private directory with the whole of REVISION, or PATHS of it, in its `tree`.
 
     Whole or an error: a check of part of a tree would report the rest missing."""
     with tempfile.TemporaryDirectory(prefix="land-pr-tree-", dir=TREE_DIRECTORY) as directory:
         private = Path(directory)
         for name in ("tree", "home", "tmp"):
             (private / name).mkdir()
-        with subprocess.Popen(["git", "-C", str(root), "archive", "--format=tar", revision], env=git_environment(),
+        with subprocess.Popen(["git", "-C", str(root), "archive", "--format=tar", revision, "--", *paths],
+                              env=git_environment(),
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as archive:
             subprocess.run(["tar", "-x", "-C", str(private / "tree")], stdin=archive.stdout, capture_output=True,
                            check=True, timeout=TREE_SECONDS)
@@ -1408,12 +1436,17 @@ def unpacked(root, revision):
         yield private
 
 
+def check_environment(private):
+    """What a check from a branch gets: no tokens, and an empty home directory."""
+    return {"PATH": os.environ.get("PATH", os.defpath), "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "HOME": str(private / "home"), "TMPDIR": str(private / "tmp")}
+
+
 def run_tree_checks(private, checks):
     """{check: (exit status, output)} of CHECKS, run at once on the tree in
     PRIVATE; None in place of one that took too long. One the tree lacks finds
     nothing."""
-    environment = {"PATH": os.environ.get("PATH", os.defpath), "LANG": os.environ.get("LANG", "C.UTF-8"),
-                   "HOME": str(private / "home"), "TMPDIR": str(private / "tmp")}
+    environment = check_environment(private)
     running, results = [], {}
     try:
         for check in checks:
@@ -1751,6 +1784,8 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
                     fixes = check_test_sentinel(root, repository, number, pr.get("body"), head, main)
             if attempt == 0:
                 tell_lane_runs(root, repository, number, branch, head, main)
+                if dry_run:
+                    tell_script_suites(root, number, head, main)
             if attempt == 0:
                 closing = closing_issues(root, repository, pr, head, main)
                 kept = sentinel_issues(closing)

@@ -109,13 +109,19 @@ print(json.dumps(answer))
 '''
 
 # Stands in for `scripts/script-contracts verify`: every listed name needs its
-# file under parts/, and every file there needs to be listed.
+# file under parts/, and every file there needs to be listed. Its plan is of SUITES.
 FAKE_CONTRACTS = r'''#!/usr/bin/python3
-import os, sys
+import json, os, sys
 from pathlib import Path
 LISTED = """
 one
 """
+SUITES = []
+if "plan" in sys.argv:
+    assert "GH_TOKEN" not in os.environ
+    assert [part for part in sys.argv if part.startswith("--")] == ["--root", "--base", "--head", "--names"], sys.argv
+    print(json.dumps({"suites": SUITES, "seconds": 45 * len(SUITES)}))
+    sys.exit()
 root = Path(__file__).resolve().parent.parent
 listed, found = set(LISTED.split()), {path.name for path in (root / "parts").iterdir()}
 for name in sorted(listed ^ found):
@@ -766,7 +772,7 @@ class LandTests(unittest.TestCase):
         self.git(other, "push", "-q", "origin", "main")
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("#7 merged with the current main would fail its script contracts", self.output)
-        self.assertIn("`scripts/script-contracts verify` fails; correct the suites' entries", self.output)
+        self.assertIn("`scripts/script-contracts verify` fails; mend the names it gives, or the suites' entries", self.output)
         self.assertIn("  refused: two: unlisted\n", self.output)
         self.assertNotIn("refused: one", self.output)
         self.assertIsNone(self.merged())
@@ -798,6 +804,25 @@ class LandTests(unittest.TestCase):
         self.push_feature(**{"scripts__script-contracts": FAKE_CONTRACTS.replace("one\n", "one\nabsent\n")})
         self.assertEqual(self.run_land("--dry-run"), land.REFUSED, self.output)
         self.assertIn("refused: absent: missing", self.output)
+
+    def test_a_dry_run_names_the_script_suites_that_test_the_change(self):
+        self.tree_checks()
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertNotIn("script suites", self.output)
+        # The branch adds the suite, so main's list doesn't have it.
+        self.push_feature(**{"scripts__script-contracts": FAKE_CONTRACTS.replace("SUITES = []", "SUITES = ['build host', 'doctor']")})
+        with patch.dict(os.environ, {"GH_TOKEN": "secret"}):
+            self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("script suites on #7 only after it lands: build host, doctor. Run them on the branch first, "
+                      "about 90 s:\n  mise run test:scripts --base origin/main\n", self.output)
+        self.assertTidied()
+        # A plan that fails stops nothing, and a landing has no use for the names.
+        self.push_feature(**{"scripts__script-contracts": FAKE_CONTRACTS.replace("SUITES = []", "SUITES = None")})
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("could not tell which script suites test #7", self.output)
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertNotIn("script suites", self.output)
+        self.assertTidied()
 
     def test_a_check_only_the_branch_has_runs_and_one_it_drops_does_not(self):
         self.tree_checks()

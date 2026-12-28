@@ -6,10 +6,11 @@ the files it tests therefore always come from the same commit; there is no
 older-head applicability case to tolerate.
 
   verify            refuse missing, symlinked or unlisted suites, bad shell
-                    syntax, and suites whose source shows them loading a
-                    script that they don't declare; every problem is reported
-                    at once
-  plan [--base REV | --since-passed] [--outputs]
+                    syntax, suites whose source shows them loading a
+                    script that they don't declare, and Python that uses a name
+                    it defines nowhere, unless `# noqa: F821` marks the line;
+                    every problem is reported at once
+  plan [--base REV | --since-passed] [--outputs | --names]
                     print what each CI job runs: the selected suites, a long
                     one split into shards, packed into at most MAX_JOBS jobs
                     that each run WORKERS units at once, by the durations
@@ -21,13 +22,16 @@ older-head applicability case to tolerate.
                     edit here to suites' entries alone gets those suites.
                     --since-passed takes the commit of main that last passed on
                     GitHub for REV, and plans every suite when it learns none.
-                    --outputs prints the plan as the workflow's step outputs
+                    --outputs prints the plan as the workflow's step outputs,
+                    and --names only the suites and how long they take in all
   protocol-base     print the commit the protocol contract compares with
-  run [--verbose] [--workers N] [--units JSON | GROUP]
+  run [--verbose] [--workers N] [--units JSON | --base REV | GROUP]
                     run one group's suites, or the [SUITE, "I/N"] units a
                     planned job lists: shard I of N runs every Nth test of the
                     suite, so its shards cover it exactly, and 1/1 runs it
-                    whole. Without either, run every group, one after another,
+                    whole. --base runs the suites that `plan --base` picks, and
+                    those of the source checks that load a changed file.
+                    Without any of these, run every group, one after another,
                     then the source checks' suites. --workers runs that many
                     units at once: one by default, and WORKERS on GitHub
                     Actions. Each suite that passes gets one line, and one
@@ -46,6 +50,7 @@ older-head applicability case to tolerate.
 
 import argparse
 import ast
+import builtins
 import collections
 import contextlib
 import hashlib
@@ -59,6 +64,7 @@ import resource
 import signal
 import stat
 import subprocess
+import symtable
 import sys
 import tempfile
 import threading
@@ -839,6 +845,66 @@ def undeclared_imports(root, suites):
             if not may_read(suite, path)]
 
 
+# Where the repository's Python is.
+PYTHON = ("scripts", "tests", "packaging")
+
+
+def python_files(root):
+    """The Python scripts and modules under ROOT, by their name or first line."""
+    for top in PYTHON:
+        for directory, _, names in os.walk(root / top):
+            for path in (Path(directory, name) for name in sorted(names)):
+                if path.suffix not in ("", ".py") or path.is_symlink() or not path.is_file():
+                    continue
+                if not path.suffix:
+                    with path.open("rb") as script:
+                        if not re.match(rb"#!.*\bpython", script.readline(200)):
+                            continue
+                yield path
+
+
+def undefined_names(text, name="<script>"):
+    """(name, the function or class using it) for each name that the Python source TEXT uses and
+    defines nowhere, so that running that line fails. A line marked `# noqa: F821` may."""
+    module = symtable.symtable(text, name, "exec")
+    scopes, defined = [(module, ())], set(dir(builtins))
+    for scope, inside in scopes:  # Grows as it goes.
+        scopes += [(child, (*inside, child.get_name())) for child in scope.get_children()]
+        defined |= {symbol.get_name() for symbol in scope.get_symbols()
+                    if (scope is module or symbol.is_declared_global())
+                    and (symbol.is_assigned() or symbol.is_imported() or symbol.is_annotated())}
+    # Python sets those like __file__ itself.
+    unknown = [(symbol.get_name(), scope, inside) for scope, inside in scopes for symbol in scope.get_symbols()
+               if symbol.is_referenced() and (scope is module or symbol.is_global())
+               and symbol.get_name() not in defined and not re.fullmatch("__.*__", symbol.get_name())]
+    if not unknown:
+        return []
+    nodes, lines = [node for node in ast.walk(ast.parse(text)) if hasattr(node, "lineno")], text.split("\n")
+    if any(isinstance(node, ast.ImportFrom) and node.names[0].name == "*" for node in nodes):
+        return []
+    found = []
+    for used, scope, inside in unknown:
+        start = scope.get_lineno()
+        end = len(lines) if scope is module else max(node.end_lineno for node in nodes if node.lineno == start)
+        if any(isinstance(node, ast.Name) and node.id == used and start <= node.lineno <= end
+               and not re.search(r"#\s*noqa:.*\bF821\b", lines[node.lineno - 1]) for node in nodes):
+            found.append((used, ".".join(inside)))
+    return found
+
+
+def name_problems(root):
+    problems = []
+    for path in python_files(root):
+        relative = path.relative_to(root).as_posix()
+        try:
+            # Without a line number: scripts/land-pr compares these with main's, where the line may be another.
+            problems += [f"{relative}: {f'{inside} uses' if inside else 'uses'} `{name}`, which nothing defines or imports"
+                         for name, inside in undefined_names(path.read_text(encoding="utf-8"), relative)]
+        except (SyntaxError, ValueError) as error:
+            problems.append(f"{relative}: Python can't read it: {error}")
+    return problems
+
+
 def files_and_syntax(root, suites, extra_paths=(), extra_syntax=()):
     """Problems with the suites' files and shell syntax; nothing is executed."""
     paths = sorted({path for suite in suites
@@ -874,6 +940,7 @@ def verify(root, jobs=JOBS, unscheduled=UNSCHEDULED, source_fixtures=SOURCE_FIXT
     problems += [f"{suite.name}: reads {glob}, which matches no file" for suite in suites
                  for glob in (*suite.reads, *suite.scans, *suite.unaffected_by) if not any(glob_matches(root, glob))]
     problems += undeclared_imports(root, suites)
+    problems += name_problems(root)
     return problems + files_and_syntax(root, suites, source_fixtures, shell_syntax)
 
 
@@ -1094,6 +1161,13 @@ def select(jobs, changed, unselected=(*SOURCE_FIXTURES, *UNSCHEDULED, DURATIONS.
     paths = f"{len(changed)} changed path{'' if len(changed) == 1 else 's'}"
     return tuple(selected), (f"{count} of {len(suites)} suites test or read {'it' if len(changed) == 1 else 'one'}"
                              f"{' or have a new entry' if entries else ''} ({paths})")
+
+
+def select_since(root, base, head="HEAD"):
+    """`select` for what HEAD changes since BASE, and those paths."""
+    changed = changed_paths(root, base, head) if base else None
+    entries = redeclared(root, base, head) if RUNNER[0] in (changed or ()) else None
+    return *select(JOBS, changed, entries=entries), changed
 
 
 def parse_shard(suite, text, shards):
@@ -1353,6 +1427,19 @@ def run(root, job_name=None, jobs=JOBS, verbose=None, units=None, durations=None
     return failures[0][1] if failures else 0
 
 
+def run_since(root, base, verbose=None, workers=1):
+    """Run the suites that HEAD's changes since it left BASE affect; the first failure's status."""
+    since = merge_base(root, base)
+    if since is None:
+        raise ContractError(f"HEAD has no commit in common with {base}")
+    jobs, reason, changed = select_since(root, since)
+    print(reason, flush=True)
+    imports = script_imports.Imports(root)
+    source = [fixture for fixture in SOURCE_FIXTURES
+              if changed is None or not {fixture, *imports.reached(fixture)}.isdisjoint(changed)]
+    return run_all(root, jobs, source, verbose, workers)
+
+
 def run_all(root, jobs=JOBS, source_fixtures=SOURCE_FIXTURES, verbose=None, workers=1):
     """Run every suite CI runs, continuing past failures; the first failure's status."""
     failures = []
@@ -1457,8 +1544,12 @@ def main():
     since.add_argument("--base", help="plan only what HEAD's committed changes since its merge base with BASE affect")
     since.add_argument("--since-passed", action="store_true",
                        help="plan only what changed since the commit of main that last passed on GitHub")
-    plan_parser.add_argument("--outputs", action="store_true",
-                             help="print the first job's units and a matrix of the other jobs, as a GitHub step's outputs")
+    plan_parser.add_argument("--head", default="HEAD", help="with --base, the commit whose changes to plan for")
+    shape = plan_parser.add_mutually_exclusive_group()
+    shape.add_argument("--outputs", action="store_true",
+                       help="print the first job's units and a matrix of the other jobs, as a GitHub step's outputs")
+    shape.add_argument("--names", action="store_true",
+                       help="print as JSON the names of the suites, and the seconds they take one after another")
     base_parser = commands.add_parser("protocol-base")
     base_parser.add_argument("--event", required=True)
     base_parser.add_argument("--before")
@@ -1469,6 +1560,7 @@ def main():
                             default=WORKERS if default_verbose() else 1,
                             help=f"units to run at once (default 1, and {WORKERS} on GitHub Actions)")
     run_parser.add_argument("--units", type=unit_list, help='a planned job\'s JSON list of [SUITE, "I/N"] units')
+    run_parser.add_argument("--base", help="run what HEAD's committed changes since its merge base with BASE affect")
     run_parser.add_argument("job", nargs="?", metavar="group")
     durations_parser = commands.add_parser("durations")
     durations_parser.add_argument("logs", nargs="*", type=Path)
@@ -1488,12 +1580,16 @@ def main():
             print(protocol_base(root, args.event, args.before))
             return 0
         if args.command == "plan":
-            base = last_passed(root) if args.since_passed else merge_base(root, args.base) if args.base is not None else None
-            changed = changed_paths(root, base) if base else None
-            entries = redeclared(root, base) if RUNNER[0] in (changed or ()) else None
-            jobs, reason = select(JOBS, changed, entries=entries)
+            base = last_passed(root) if args.since_passed \
+                else merge_base(root, args.base, args.head) if args.base is not None else None
+            jobs, reason, _ = select_since(root, base, args.head)
             print(f"Selected {sum(len(job.suites) for job in jobs)} suites{f' since {base}' if base else ''}: {reason}",
                   file=sys.stderr)
+            if args.names:
+                durations, suites = recorded_durations(), [suite for job in jobs for suite in job.suites]
+                print(compact({"suites": [suite.name for suite in suites],
+                               "seconds": round(sum(total_seconds(suite, durations) for suite in suites))}))
+                return 0
             planned_jobs = plan(jobs)
             if args.outputs:
                 first, *others = (compact(job["units"]) for job in planned_jobs)
@@ -1507,8 +1603,10 @@ def main():
             logged = record_durations(lines)
             print(f"Recorded the durations of {len(logged)} suites in {DURATIONS.name}", file=sys.stderr)
             return 0 if logged else 1
-        if args.units is not None and args.job is not None:
-            raise ContractError("--units lists a planned job's suites; give it or a GROUP, not both")
+        if sum(given is not None for given in (args.units, args.base, args.job)) > 1:
+            raise ContractError("--units, --base and a GROUP each say which suites to run; give one")
+        if args.base is not None:
+            return run_since(root, args.base, args.verbose, args.workers)
         if args.units is None and args.job is None:
             return run_all(root, verbose=args.verbose, workers=args.workers)
         return run(root, args.job, verbose=args.verbose, units=args.units, workers=args.workers)
