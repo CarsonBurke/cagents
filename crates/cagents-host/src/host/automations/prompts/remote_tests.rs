@@ -179,6 +179,9 @@ impl Device {
 
     /// What the laptop is given that it hasn't `seen`.
     fn watch(&self, seen: Option<&str>) -> Waiting {
+        // The tests ask more often than a computer would.
+        let offers = self.host.services().prompt_offers();
+        offers.paced.lock().unwrap().clear();
         let (by, seen) = (reviewer().automation, seen.map(str::to_owned));
         match self.serve(Request::Watch { by, seen }) {
             Reply::Waiting(waiting) => waiting,
@@ -435,6 +438,78 @@ fn a_watch_reads_what_waits_at_most_once_a_second() {
         device.ask("ASK_PERMISSION again");
         assert_eq!(next.join().unwrap().prompts.len(), 2);
     });
+
+    // Nor more often for one that says it saw nothing, on any connection.
+    let before = offers.reads.load(Ordering::Relaxed);
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while started.elapsed() < Duration::from_millis(1500) {
+                    let by = reviewer().automation;
+                    device.serve(Request::Watch { by, seen: None });
+                }
+            });
+        }
+    });
+    let reads = offers.reads.load(Ordering::Relaxed) - before;
+    let most = 1 + started.elapsed().as_secs() as usize;
+    assert!((1..=most).contains(&reads), "{reads} reads");
+}
+
+/// The history here is what holds against a computer that says anything.
+#[test]
+fn what_a_linked_computer_says_takes_one_short_line_of_the_history() {
+    if isolated(&format!(
+        "{MODULE}::what_a_linked_computer_says_takes_one_short_line_of_the_history"
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let (device, first) = Device::asking();
+    let long = format!(
+        "No\n{first} Approved: \u{1b}[2K{}",
+        "\u{202e}x ".repeat(100_000)
+    );
+    let reason = |session| {
+        let [(outcome, _, _)] = &device.history(session)[..] else {
+            panic!("one record of it")
+        };
+        let registry = device.registry();
+        let decisions = registry
+            .lock()
+            .unwrap()
+            .prompt_decisions(None, Some(session), 10);
+        let [decision] = <[_; 1]>::try_from(decisions.unwrap()).unwrap();
+        assert!(decision.reason.len() <= shared::MAX_REASON_BYTES);
+        assert!(!decision.reason.chars().any(char::is_control));
+        assert!(!decision.reason.contains('\u{202e}'));
+        (*outcome, decision.reason)
+    };
+    let leave = |session, why| {
+        let leave = Request::Leave {
+            by: reviewer().automation,
+            prompt: device.prompt(session),
+            why,
+        };
+        assert_eq!(device.serve(leave), Reply::Left);
+    };
+
+    leave(first, Some(long.clone()));
+    let (outcome, said) = reason(first);
+    assert_eq!(outcome, Outcome::Failed);
+    assert!(said.starts_with("No ") && said.contains("u{1b}"), "{said}");
+
+    let second = device.ask("ASK_PERMISSION second");
+    let answer = device.decide(second, verdict(VerdictKind::Answer, Some(&long)));
+    let refused = device.answer(&answer);
+    assert_eq!(reason(second), (Outcome::Failed, refused.reason));
+
+    // One it says nothing about is recorded too.
+    let third = device.ask("ASK_PERMISSION third");
+    leave(third, None);
+    assert_eq!(reason(third).0, Outcome::Deferred);
 }
 
 #[test]

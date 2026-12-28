@@ -53,8 +53,9 @@ const REPLY_BYTES: usize = MAX_FRAME_BYTES / 2;
 /// prompt no longer waits.
 const REMEMBERED: usize = 256;
 const NAME_CHARS: usize = 128;
-/// How far apart a watch reads what waits. Every change in any chat wakes it,
-/// many times a second while agents write, and few of them are prompts.
+/// How far apart one computer's watches read what waits. Every change in any
+/// chat wakes one, many times a second while agents write, and few of them are
+/// prompts.
 const PACE: Duration = Duration::from_secs(1);
 
 /// What the linked computers whose automations answer prompts here share.
@@ -74,6 +75,8 @@ pub(in crate::host) struct Offers {
     setting: Mutex<()>,
     /// Whether what an earlier daemon settled was kept for this one.
     restored: Mutex<bool>,
+    /// When each computer's watches last read what waits, or will.
+    paced: Mutex<BTreeMap<Uuid, Instant>>,
     /// How often a watch read what waits.
     #[cfg(test)]
     reads: AtomicUsize,
@@ -136,6 +139,26 @@ impl Offers {
             registry.restore_settled_prompts(now, RESTORED_RETENTION_MS, since)?;
             *restored = true;
         }
+        Ok(())
+    }
+
+    /// Waits until a watch of `peer` may read what waits, [`PACE`] after its
+    /// last one did on whatever connection. The first after a quiet second may
+    /// at once.
+    fn pace(&self, peer: Uuid) -> Result<(), ProtocolError> {
+        let wait = {
+            let mut paced = self.paced.lock().unwrap_or_else(|p| p.into_inner());
+            let now = Instant::now();
+            let next = paced.get(&peer).map_or(now, |last| now.max(*last + PACE));
+            let wait = next - now;
+            // Only a computer that watches over and over gets this far behind.
+            if wait > RELAY_WATCH {
+                return Err(ProtocolError::daemon_busy());
+            }
+            paced.insert(peer, next);
+            wait
+        };
+        std::thread::sleep(wait);
         Ok(())
     }
 
@@ -314,7 +337,7 @@ impl<'a> Asker<'a> {
         let _watching = offers.watch();
         let deadline = Instant::now() + RELAY_WATCH;
         loop {
-            let read = Instant::now();
+            offers.pace(self.peer)?;
             // Read before looking, so a prompt that appears meanwhile ends the
             // wait below.
             let observed = offers.wake.generation().unwrap_or_default();
@@ -338,8 +361,6 @@ impl<'a> Asker<'a> {
                 return Ok(Reply::Unchanged);
             }
             offers.wake.wait(observed, Some(left.min(IDLE_RECHECK)));
-            // The first change after a quiet second is read at once.
-            std::thread::sleep(PACE.saturating_sub(read.elapsed()).min(left));
         }
     }
 
@@ -517,7 +538,7 @@ impl<'a> Asker<'a> {
             }
             other => other,
         };
-        let (ruling, reply) = match ruled {
+        let (mut ruling, reply) = match ruled {
             Ok(resolution) => (
                 shared::Decision {
                     outcome: resolution.outcome,
@@ -529,6 +550,7 @@ impl<'a> Asker<'a> {
             ),
             Err(error) => (failed(&key, &expected, &error, self.by(), now), None),
         };
+        shared::fit_reason(&mut ruling.reason);
         let kept = Kept::record(registry, &key, &expected, now).map_err(internal)?;
         let (ruling, refused) = session::give(
             self.host,
@@ -551,8 +573,10 @@ impl<'a> Asker<'a> {
     }
 
     /// Keeps `decision` in this device's own history, whatever the linked
-    /// computer keeps of it.
-    fn record(&self, registry: &agent_execution::SharedRegistry, decision: shared::Decision) {
+    /// computer keeps of it. Its reason can be that computer's own words, so
+    /// it takes no more than a line of the history.
+    fn record(&self, registry: &agent_execution::SharedRegistry, mut decision: shared::Decision) {
+        shared::fit_reason(&mut decision.reason);
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         if let Err(error) = registry.record_linked_decision(decision, &self.decider) {
             tracing::warn!(%error, "cannot record what a linked computer did about a prompt");
@@ -628,11 +652,19 @@ impl<'a> Asker<'a> {
     ) -> Result<(), ProtocolError> {
         let now = super::now().map_err(internal)?;
         Kept::record(registry, key, request, now).map_err(internal)?;
-        if let Some(why) = why {
-            let left = failed(key, request, why, self.by(), now);
+        let left = if let Some(why) = why {
+            let mut left = failed(key, request, why, self.by(), now);
+            shared::fit_reason(&mut left.reason);
             session::say(self.host, request.clone(), &left, &self.name);
-            self.record(registry, left);
-        }
+            left
+        } else {
+            shared::Decision {
+                outcome: Outcome::Deferred,
+                reason: "It gave no reason".into(),
+                ..decision(key, request, self.by(), now)
+            }
+        };
+        self.record(registry, left);
         Ok(())
     }
 }

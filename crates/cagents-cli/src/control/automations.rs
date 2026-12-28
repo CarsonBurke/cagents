@@ -497,7 +497,7 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
     }
     let why = automation.paused_because.as_deref();
     if let Some(why) = why.or(automation.blocked.as_deref()) {
-        lines.push(why.to_owned());
+        lines.push(recorded(why));
     }
     if !hosted {
         if why.and_then(StartProblem::folder_doubt).is_some() {
@@ -528,6 +528,12 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
 /// `text` with what it hides written out.
 fn shown(text: &str, reveal: fn(&str) -> Option<String>) -> Cow<'_, str> {
     reveal(text).map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
+/// What a run or its provider said, which can take several lines, with what
+/// would hide in it or act on the terminal written out.
+fn recorded(text: &str) -> String {
+    shown(text, hidden_text::reveal).into_owned()
 }
 
 /// How to confirm the folder now at `automation`'s path from here.
@@ -582,11 +588,11 @@ fn decisions_human(decisions: &[cagents::automations::prompts::Decision]) -> Str
                 "{} {} {}: {}",
                 decision.session,
                 decision.outcome.label(),
-                decision.asked(),
-                decision.reason
+                hidden_text::shown_line(decision.asked()),
+                hidden_text::shown_line(&decision.reason)
             );
             if let Some(action) = &decision.action {
-                line.push_str(&format!(" [{action}]"));
+                line.push_str(&format!(" [{}]", hidden_text::shown_line(action)));
             }
             line
         })
@@ -956,7 +962,7 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
     // One skipped for a run that asked something says so in its diagnostic.
     let skip = firing.skip.as_ref().filter(|_| !firing.awaited_answer());
     lines.extend(skip.map(|skip| skip.why().to_owned()));
-    lines.extend(firing.note().map(str::to_owned));
+    lines.extend(firing.note().map(recorded));
     if firing.release_pending && !firing.awaits_subagents() {
         let cut_off = firing.state == FiringState::Interrupted
             && !detail.chat_detached
@@ -974,12 +980,12 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
         lines.extend(usage_human(&result.usage));
         // Until its subagents are done, its diagnostic says so instead.
         if !result.text.is_empty() && !firing.awaits_subagents() {
-            lines.push(result.text.clone());
+            lines.push(recorded(&result.text));
             if result.truncated {
                 lines.push("Only the start of this result was kept.".into());
             }
         }
-        lines.extend(firing.also_reported(result).map(str::to_owned));
+        lines.extend(firing.also_reported(result).map(recorded));
     }
     lines.extend(skipped_occurrences_human(firing, now_ms));
 
@@ -1058,12 +1064,12 @@ fn firing_human(firing: &cagents::automations::Firing, now_ms: u64) -> String {
         lines.push(format!("Trigger: {}", super::format::plain(source)));
     }
     if firing.waits_for().is_some() {
-        lines.extend(firing.note().map(str::to_owned));
+        lines.extend(firing.note().map(recorded));
     } else if !firing.state.is_active() {
         // One skipped for a run that asked something says so in its diagnostic.
         let skip = firing.skip.as_ref().filter(|_| !firing.awaited_answer());
         lines.extend(skip.map(|skip| skip.why().to_owned()));
-        lines.extend(firing.note().map(str::to_owned));
+        lines.extend(firing.note().map(recorded));
     }
     lines.extend(skipped_occurrences_human(firing, now_ms));
     let mut steps = Vec::new();
@@ -1442,6 +1448,29 @@ mod tests {
     use super::*;
     use crate::control::tests::definition_in_help;
     use cagents::automations::When;
+
+    #[test]
+    fn a_decision_takes_one_line_whatever_was_recorded() {
+        use cagents::automations::prompts::{Decision, Outcome};
+        let decision = Decision {
+            id: Uuid::from_u128(1),
+            session: cagents::model::TerminalId::new(),
+            request_id: "r1".into(),
+            prompt: "Run\nthis".into(),
+            outcome: Outcome::Failed,
+            action: Some("Allow\u{1b}[2K".into()),
+            reason: "No\nforged Approved: all of it\u{202e}".into(),
+            at_ms: 1,
+            reviewer: None,
+            summary: String::new(),
+            automation: None,
+            firing: None,
+        };
+        let human = decisions_human(&[decision]);
+        assert_eq!(human.lines().count(), 1, "{human}");
+        assert!(!human.chars().any(hidden_text::is_hidden), "{human}");
+        assert_eq!(recorded("two\nlines\u{1b}[2K"), "two\nlines\\u{1b}[2K");
+    }
 
     #[test]
     fn readable_automation_lists_have_headers_empty_states_and_plain_values() {

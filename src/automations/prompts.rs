@@ -275,6 +275,15 @@ pub fn note(decision: &Decision, by: &str) -> chat::Item {
     }
 }
 
+/// Makes `reason` one line of at most [`MAX_REASON_BYTES`] with what it hides
+/// written out, for one that quotes what another computer sent.
+pub fn fit_reason(reason: &mut String) {
+    // Before anything is written out, so that a long one costs little.
+    crate::agent_execution::truncate(reason, MAX_REASON_BYTES);
+    *reason = shown_line(&one_line(reason));
+    crate::agent_execution::truncate(reason, MAX_REASON_BYTES);
+}
+
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
