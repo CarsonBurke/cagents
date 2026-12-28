@@ -2277,6 +2277,11 @@ pub(crate) struct HostState {
     pub(super) workspace_deferred_native: BTreeMap<TerminalId, uuid::Uuid>,
     #[cfg(target_os = "linux")]
     pub(super) workspace_deferred_interaction: BTreeMap<TerminalId, uuid::Uuid>,
+    /// The attachments a person used before then, if only to allow something
+    /// that lasts, with what
+    /// each ran with before they first did.
+    #[cfg(target_os = "linux")]
+    pub(super) workspace_deferred_use: BTreeMap<TerminalId, (uuid::Uuid, super::model::RanWith)>,
     /// Connections that authenticated as an agent session, and its lineage.
     pub(super) client_standing: SharedClientStanding,
     /// What linked computers' sessions hold on their connections.
@@ -2808,6 +2813,8 @@ impl HostState {
             workspace_deferred_native: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             workspace_deferred_interaction: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            workspace_deferred_use: BTreeMap::new(),
             client_standing: SharedClientStanding::new(Arc::clone(&leaf_watch)),
             peers: Default::default(),
             phone_access: Default::default(),

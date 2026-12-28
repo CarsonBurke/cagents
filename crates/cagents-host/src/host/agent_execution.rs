@@ -45,12 +45,16 @@ pub(super) use directory::{
     Live, everything_live, lineage_home, live_session, live_sessions, named, standings_of, tally,
 };
 pub(super) mod holds;
+mod kept_chat;
 pub(super) mod mailbox;
 mod named_agent;
 pub(super) mod observations;
 pub(super) mod owed_modes;
 mod ownership;
 pub(super) mod presenter;
+pub(super) use kept_chat::{is_at_work, note_answer};
+#[cfg(target_os = "linux")]
+pub(super) use kept_chat::{note_use, runs_with_now};
 pub(super) use observations::{flush_observations, note_provider_ended, observed};
 pub(super) mod prompt_cache;
 mod resume;
@@ -72,10 +76,10 @@ pub(super) use ownership::{
     AutomationRelease, Reconciliation, cancel_agent_run_under_control, interactive_unless,
     reconcile_agent_run_under_control, refuse_widened, take_over,
 };
+#[cfg(target_os = "linux")]
+pub(in crate::host) use ownership::{allows_more, claim_from_owner, claims_deferred_interaction};
 #[cfg(test)]
 pub(super) use ownership::{cancel_agent_run, interactive, reconcile_agent_run};
-#[cfg(target_os = "linux")]
-pub(in crate::host) use ownership::{claim_from_owner, claims_deferred_interaction};
 
 // Client IDs allocated to external sockets begin at one. This subscriber owns
 // only accepted execution sessions and never requests presentation delivery.
@@ -1687,6 +1691,37 @@ fn start_with_interrupt(
         }
         Err(error)
     };
+    // A person used the chat since the automation's last run in it.
+    let put_back = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        // One that was opened for this very run may only have been slow to
+        // start.
+        let opened = matches!(provider, Some(Provider::Ready))
+            && store.agent_dispatch_is_authorized(agent.id, id)?;
+        store.run_puts_chat_back(&agent, id)?.filter(|_| !opened)
+    };
+    if let Some(with) = put_back
+        && matches!(provider, Some(Provider::Ready | Provider::Gone(_)))
+        && let Some(source) = hosted_chat(&agent)
+    {
+        let source = match kept_chat::end_process(host, &registry, &agent, source, &with)? {
+            kept_chat::Ended::Gone(source) => source,
+            kept_chat::Ended::Waits => return Ok((Start::Queued { behind: None }, None)),
+            kept_chat::Ended::GivenAway(why) => return Err(fail(why)),
+        };
+        if let super::model::PutBack::To(with) = &with
+            && let Err(error) = kept_chat::reopen(host, &registry, &agent, &source, id, with)
+        {
+            return give_up(Some(&source), error);
+        }
+        let agent = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent(agent.id)?;
+        dispatch_accepted(host, current(agent))?;
+        host.execution().remember_reopened_run(id, REOPENED_KEPT);
+        return Ok((Start::Sent { resumed: true }, None));
+    }
     match provider {
         Some(Provider::Busy(target)) => Ok((Start::Queued { behind: None }, target)),
         None | Some(Provider::Ready) => {
@@ -2791,9 +2826,11 @@ fn automatic_dispatch_is_authorized(
     #[cfg(target_os = "linux")]
     if let Some(HostedSession::Chat(source)) = &accepted.agent.session {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if ownership::deferred_interactive_record(&state, source.id).is_some_and(|record| {
-            crate::agent_execution::same_chat_process(&record.session(), source)
-        }) {
+        if ownership::deferred_use(&state, source.id)
+            && state.chats.get(&source.id).is_some_and(|record| {
+                crate::agent_execution::same_chat_process(&record.session(), source)
+            })
+        {
             return Ok(false);
         }
     }
@@ -3417,6 +3454,15 @@ fn dispatch_with_claim(
             tracing::warn!(run = %accepted.run.id, %error, "cannot show the automation's conversation");
         }
     }
+    let put_back = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .run_puts_chat_back(&accepted.agent, accepted.run.id)
+        .map_err(before_or_interrupted)?;
+    if let Some(with) = &put_back {
+        kept_chat::confirm(host, &registry, &accepted.agent, &session, &handle, with)
+            .map_err(before_or_interrupted)?;
+    }
     if request
         .idempotency_key
         .starts_with(super::model::command_runs::COMMAND_RUN_KEY)
@@ -3576,6 +3622,18 @@ fn dispatch_with_claim(
             )
         })
     };
+    // Whatever a person sets from here on is for after this run.
+    let goes_on_as_defined = || {
+        if put_back.is_some()
+            && let Err(error) = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .chat_goes_on_as_defined(run)
+        {
+            // The next run puts the chat back once more.
+            tracing::warn!(%run, %error, "cannot save that an automation's chat was put back");
+        }
+    };
     if has_once_name
         && matches!(
             &submission,
@@ -3595,6 +3653,7 @@ fn dispatch_with_claim(
             );
         }
         super::chat::retained_actor::wake(host, session.id);
+        goes_on_as_defined();
         return Ok(());
     }
     if submission
@@ -3611,6 +3670,7 @@ fn dispatch_with_claim(
         Rejection::Refused(error) => before_or_interrupted(error),
         Rejection::Unacknowledged(error) => (State::Interrupted, error),
     })?;
+    goes_on_as_defined();
     if let Some(active) = staged_claim.take()
         && let Err(error) = registry
             .lock()
@@ -6838,6 +6898,14 @@ fn control(
                 })?;
             } else {
                 let chat = target.session().ok_or(NO_LIVE_PROVIDER)?;
+                // What is allowed for longer in an automation's chat isn't for
+                // its next run.
+                if let Target::Agent(agent, _) = &target
+                    && matches!(agent.origin, Origin::Automation { .. })
+                    && widens
+                {
+                    kept_chat::note_use(host, &registry(host)?, agent, None)?;
+                }
                 let answer = || {
                     submit_answer(host, chat, handle, widens, || {
                         if widens {

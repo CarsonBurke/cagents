@@ -393,6 +393,89 @@ impl Completion {
     }
 }
 
+/// What became of a provider that is stopped for its agent's next run.
+pub(in crate::host) enum Parking {
+    Parked,
+    /// Something is under way in its chat or waits there.
+    Waits,
+    /// It can't be stopped and leave a conversation to open again.
+    Unsupported,
+}
+
+/// Stops the provider of the chat `source` of `agent`, whose next run opens it
+/// again, if nothing is under way there. The caller holds the agent's start
+/// gate and shared control admission, and neither the host nor the registry.
+pub(in crate::host) fn park_for_run(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+    agent: crate::model::AgentId,
+    source: &Session,
+) -> Result<Parking, String> {
+    let id = source.id;
+    let retirement = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if registry
+            .agent_for_session(id)?
+            .is_none_or(|bound| bound.id != agent)
+        {
+            return Err("The conversation changed before its next run".into());
+        }
+        // Another agent's message is on its way there.
+        let lineage = registry
+            .session_lineage(id)?
+            .unwrap_or(crate::agent_execution::Lineage(id));
+        if registry.pending_message_lineages()?.contains(&lineage)
+            || registry.exact_feedback_waits(lineage, id)?
+        {
+            return Ok(Parking::Waits);
+        }
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = state.chats.get(&id) else {
+            return Ok(Parking::Waits);
+        };
+        let handle = record.handle();
+        if !serving(&state) || !handle.is_ready() || !handle.is_idle() {
+            return Ok(Parking::Waits);
+        }
+        let stops = match record.session().launch.provider {
+            Provider::Claude | Provider::Antigravity => true,
+            Provider::Codex => {
+                record.session().owns_codex_listener()
+                    && super::super::require_reproducible_codex_account(&record.session(), &handle)
+                        .is_ok()
+            }
+            _ => false,
+        };
+        if !stops
+            || !is_outdated_actor(record) && !handle.supports_provider_retirement()
+            || handle.failure().is_some()
+        {
+            return Ok(Parking::Unsupported);
+        }
+        let Some(candidate) = idle_candidate(&state, id, record) else {
+            return Ok(Parking::Waits);
+        };
+        let current = record.session();
+        let Ok(fence) = Reservation::closing(host, &mut state, &current) else {
+            return Ok(Parking::Waits);
+        };
+        state
+            .retiring_providers
+            .insert(id, Arc::new(Completion::default()));
+        Retirement {
+            candidate,
+            // The person had a part in what it runs.
+            interactive: true,
+            fence,
+        }
+    };
+    Ok(if retirement.close(host) {
+        Parking::Parked
+    } else {
+        Parking::Waits
+    })
+}
+
 struct Retirement {
     candidate: Candidate,
     interactive: bool,

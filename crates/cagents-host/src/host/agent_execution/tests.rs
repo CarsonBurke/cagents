@@ -5,6 +5,7 @@ mod automation_transcript_durability;
 mod browser_panes;
 mod file_opens;
 mod full_access;
+mod kept_chat;
 mod late_stop;
 pub(super) use late_stop::ask_by_name;
 mod lead_mode;

@@ -941,18 +941,26 @@ fn start_publishing_inner(
     if process_launch.provider == Provider::Codex && !saved_history_only {
         super::super::agent_execution::continuation::opens_fork(host, &requested_source);
     }
+    // A person used an automation's chat, and what they set there isn't for the
+    // run that it opens for.
+    let as_defined = host
+        .execution()
+        .opens_as_defined(process_launch.session_id.as_deref());
     if source.is_none() && !saved_history_only {
         // What the last process changed to before it ended counts too, also where
         // only the conversation's own record tells.
         super::super::agent_execution::continuation::last_look(host, requested_source.id);
-        super::super::agent_execution::continuation::narrowed_elsewhere(
-            host,
-            &requested_source,
-            &process_launch,
-            kept_mode_within_limits(host, &requested_source, &process_launch),
-        );
+        if !as_defined {
+            super::super::agent_execution::continuation::narrowed_elsewhere(
+                host,
+                &requested_source,
+                &process_launch,
+                kept_mode_within_limits(host, &requested_source, &process_launch),
+            );
+        }
     }
-    let kept = if !saved_history_only && source.is_none() && restart_launch.is_none() {
+    let kept = if !as_defined && !saved_history_only && source.is_none() && restart_launch.is_none()
+    {
         retained_resume::settings_for_successor(
             host,
             &requested_source,

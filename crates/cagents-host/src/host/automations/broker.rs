@@ -570,13 +570,43 @@ impl Drop for Broker {
 
 /// Starts an accepted run: in `directory`, the automation's own as it was just
 /// confirmed to be, unless the run is about work in another one, which is
-/// opened and checked as for any agent.
+/// opened and checked as for any agent. One that goes on in a chat a person
+/// used waits until nothing is under way there, unless somebody waits for its
+/// answer to a prompt.
 fn dispatch_run(
     host: &SharedHost,
     definition: &crate::automations::Definition,
     accepted: crate::agent_execution::Accepted,
     directory: Arc<std::fs::File>,
 ) -> Result<(), String> {
+    let registry = agent_execution::registry(host)?;
+    let person_used = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .run_puts_chat_back(&accepted.agent, accepted.run.id)?
+        .is_some();
+    if person_used {
+        use crate::agent_execution::Start;
+        return match agent_execution::start(host, &accepted) {
+            Ok(Start::Queued { .. }) if definition.when.answers_prompts() => {
+                Err(agent_execution::CONVERSATION_BUSY.into())
+            }
+            Ok(Start::Queued { .. }) => registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .unsent_run_says(accepted.run.id, agent_execution::CONVERSATION_BUSY),
+            Ok(Start::Sent { .. }) => Ok(()),
+            Err(error) => {
+                // One it ended says so itself, and one it left is tried again.
+                let left = registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .agent_run_is_queued(accepted.run.id)?;
+                tracing::warn!(run = %accepted.run.id, %error, left, "an automation's run did not go on in its chat");
+                Ok(())
+            }
+        };
+    }
     if accepted.agent.spec.target.directory == definition.agent.target.directory {
         agent_execution::dispatch_accepted_in_directory(host, accepted, directory)
     } else {
@@ -2369,6 +2399,13 @@ impl Handle {
                     Availability::Parked | Availability::Exited
                 )
             });
+        // The next run goes on in a chat that a person used as well.
+        let used = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .person_uses_kept_chat(&agent)?;
         let release = match detail.definition.session_mode {
             SessionMode::Reuse if !unopened => AutomationRelease::Reuse,
             SessionMode::Reuse | SessionMode::Fresh => AutomationRelease::Fresh,
@@ -2390,10 +2427,22 @@ impl Handle {
                 when.outlives_interruption() || unsent_interrupted
             }
             crate::agent_execution::State::Failed => {
-                when.answers_prompts() && detail.definition.session_mode == SessionMode::Reuse
+                when.answers_prompts()
+                    && detail.definition.session_mode == SessionMode::Reuse
+                    // It only came while the person was at work there.
+                    && !(used && run.started_ms.is_none())
             }
             _ => false,
         };
+        // Where the next run needs another chat, this one isn't closed on the
+        // person who used it.
+        if used && (release == AutomationRelease::Fresh || replaces) {
+            self.0
+                .registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .give_kept_chat_away(agent.id)?;
+        }
         // Another daemon may have seen them, and closed before their report.
         if detail.firing.awaits_subagents() {
             host.execution().expect_last_report(run.id, Instant::now());
