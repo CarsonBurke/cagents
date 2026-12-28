@@ -11,6 +11,7 @@ import contextlib
 import errno
 import fcntl
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
