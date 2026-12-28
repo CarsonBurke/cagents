@@ -1045,7 +1045,11 @@ fn real_exec_churn_reports_only_explicit_argument_settlement_uncertainty() {
     const NON_DUMPABLE: &str = "CAGENTS_TEST_NON_DUMPABLE_PROCESS";
     if std::env::var_os(NON_DUMPABLE).is_some() {
         // The rerun below: hide this process's executable from its own
-        // user, then live until the scanning test closes stdin.
+        // user, then live until the scanning test closes stdin. Under another
+        // name, as whoever looks for versions in use, like the tests of
+        // `cagents-install` that run beside these, stops at a process of ours
+        // that it can't look at.
+        std::fs::write("/proc/self/comm", "hidden-fixture").unwrap();
         // SAFETY: prctl touches no memory of this process.
         assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) }, 0);
         let _ = io::Read::read(&mut io::stdin(), &mut [0]);

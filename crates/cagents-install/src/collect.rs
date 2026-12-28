@@ -178,7 +178,7 @@ fn in_use(parents: &[&Path]) -> io::Result<BTreeSet<PathBuf>> {
         // One that is ending can't be looked at for some milliseconds before
         // it is gone.
         if !named && ours() && !process.wait_for_exit_until(deadline).unwrap_or(false) {
-            return Err(error);
+            return Err(unseen(&process, &error));
         }
     }
     if listed {
@@ -186,6 +186,15 @@ fn in_use(parents: &[&Path]) -> io::Result<BTreeSet<PathBuf>> {
     } else {
         Err(io::Error::other("the list of processes is incomplete"))
     }
+}
+
+/// Says which process can't be looked at. Until it ends nothing is deleted, so
+/// whoever wonders why old versions stay has to find it.
+fn unseen(process: &PinnedProcess, error: &io::Error) -> io::Error {
+    let name = process.command_name().unwrap_or_default();
+    let (pid, name) = (process.pid(), String::from_utf8_lossy(&name));
+    let message = format!("can't tell which version process {pid} ({name}) runs from: {error}");
+    io::Error::new(error.kind(), message)
 }
 
 /// Adds every folder in one of `parents` that `text` names, and returns
@@ -389,6 +398,19 @@ mod tests {
         // SAFETY: the child is this process's and has not been waited for.
         unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
         used.unwrap();
+    }
+
+    #[test]
+    fn a_process_that_cannot_be_looked_at_is_named() {
+        let process = PinnedProcess::open(std::process::id()).unwrap();
+        let name = String::from_utf8(process.command_name().unwrap()).unwrap();
+        let error = unseen(&process, &ErrorKind::PermissionDenied.into());
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        let named = format!("process {} ({name})", process.pid());
+        assert!(
+            !name.is_empty() && error.to_string().contains(&named),
+            "{error}"
+        );
     }
 
     fn in_use_with(fixture: &Fixture, mut child: Child) -> BTreeSet<PathBuf> {
