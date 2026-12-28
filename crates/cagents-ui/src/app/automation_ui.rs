@@ -15,6 +15,38 @@ pub(super) const PROJECT_NOT_LOADED: &str = "The agent's project and channel are
 pub(super) const WORKTREE_NOT_LOADED: &str =
     "The agent's worktree view is not loaded in this window. Open its project, then try again.";
 
+/// Why a bot needs a look, for its row in the sidebar to be marked with and
+/// to say.
+fn bot_warning(row: &crate::automations::Summary) -> Option<String> {
+    const LONGEST: usize = 200;
+    row.paused_because
+        .clone()
+        .or_else(|| row.blocked.clone())
+        .or_else(|| row.waiting.clone())
+        .or_else(|| {
+            if row.last_state != Some(crate::automations::FiringState::Failed) {
+                return None;
+            }
+            let why = row
+                .failed_because
+                .as_deref()
+                .and_then(|why| why.lines().map(str::trim).find(|line| !line.is_empty()));
+            Some(match why {
+                Some(why) => {
+                    let why = crate::hidden_text::shown_line(why);
+                    let cut = if why.chars().nth(LONGEST).is_some() {
+                        "…"
+                    } else {
+                        ""
+                    };
+                    let why: String = why.chars().take(LONGEST).collect();
+                    format!("Last run failed: {why}{cut}")
+                }
+                None => "Last run failed".into(),
+            })
+        })
+}
+
 #[derive(Clone, Copy)]
 struct HistoryOpen {
     firing: uuid::Uuid,
@@ -292,17 +324,12 @@ impl Cagents {
             .summaries()
             .iter()
             .map(|row| {
-                let warning = row
-                    .paused_because
-                    .clone()
-                    .or_else(|| row.blocked.clone())
-                    .or_else(|| row.waiting.clone());
+                let warning = bot_warning(row);
                 let waiting_for_user =
                     row.last_state == Some(crate::automations::FiringState::Waiting);
                 let unseen_pause = !row.enabled && unseen_pauses.contains(&row.id);
-                let failed = row.last_state == Some(crate::automations::FiringState::Failed);
                 let unread = usize::from(waiting_for_user || unseen_pause);
-                let attention = unread > 0 || warning.is_some() || failed;
+                let attention = unread > 0 || warning.is_some();
                 let working = row.active_firing.is_some()
                     && row.waiting.is_none()
                     && row.last_state != Some(crate::automations::FiringState::Waiting);

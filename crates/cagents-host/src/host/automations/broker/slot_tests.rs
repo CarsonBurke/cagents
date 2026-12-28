@@ -37,6 +37,7 @@ pub(super) fn by_hand(host: &SharedHost, root: &std::path::Path) -> Handle {
         unsent: Mutex::default(),
         unretired: Mutex::default(),
         command_triggers: Default::default(),
+        trigger_file: Default::default(),
         command_in_flight: Default::default(),
     }))
 }

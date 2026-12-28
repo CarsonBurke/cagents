@@ -505,6 +505,13 @@ pub(super) fn edit(
             "This automation changed while you were editing it; reload and try again".into(),
         );
     }
+    if definition.only_looks_unlike(&previous.definition) {
+        // It runs nothing, so its folder and account may be out of reach.
+        return registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .edit_automation(id, revision, definition, now()?, previous_target);
+    }
     let mut cleanup_dir = None;
     if definition.is_project_agnostic() {
         if definition.agent.target.directory.as_os_str().is_empty() {

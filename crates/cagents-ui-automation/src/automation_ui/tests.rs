@@ -9934,3 +9934,21 @@ fn running_from_elsewhere_asks_first_about_the_automation_as_read() {
     read(&mut state, &other);
     assert!(state.confirmation.is_none());
 }
+
+#[test]
+fn removing_a_bot_with_its_own_folder_says_that_the_files_stay() {
+    let mut state = reviewing(Vec::new());
+    for (own_folder, said) in [(false, false), (true, true)] {
+        let selected = state.selected.as_mut().unwrap();
+        selected.definition.bot.project_agnostic = own_folder;
+        state.confirmation = None;
+        state.update(Action::Remove);
+        assert_eq!(
+            Outline::of(&state, 900.0, 2000.0)
+                .texts
+                .iter()
+                .any(|(text, _)| text.contains("The files in its folder stay there.")),
+            said
+        );
+    }
+}

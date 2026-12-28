@@ -50,6 +50,7 @@ fn manual_precheck_fixture() -> (
         unsent: Mutex::default(),
         unretired: Mutex::default(),
         command_triggers: Default::default(),
+        trigger_file: Default::default(),
         command_in_flight: Default::default(),
     }));
     (directory, host, handle, automation)
@@ -1205,6 +1206,7 @@ fn proposal_inspection_does_not_wake_scheduler_but_a_new_decline_does() {
         unsent: Mutex::default(),
         unretired: Mutex::default(),
         command_triggers: Default::default(),
+        trigger_file: Default::default(),
         command_in_flight: Default::default(),
     }));
     host.services().set_automations(Some(handle.clone()));
@@ -1448,6 +1450,7 @@ fn idle_handle(
         unsent: Mutex::default(),
         unretired: Mutex::default(),
         command_triggers: Default::default(),
+        trigger_file: Default::default(),
         command_in_flight: Default::default(),
     }))
 }
@@ -2371,6 +2374,7 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
         unsent: Mutex::default(),
         unretired: Mutex::default(),
         command_triggers: Default::default(),
+        trigger_file: Default::default(),
         command_in_flight: Default::default(),
     }));
     // Exercise both retire-on-idle and retain-for-reuse policies. Each uses
@@ -2649,6 +2653,7 @@ fn scheduler_retries_a_panicked_tick_and_stops() {
         unsent: Mutex::default(),
         unretired: Mutex::default(),
         command_triggers: Default::default(),
+        trigger_file: Default::default(),
         command_in_flight: Default::default(),
     }));
     let (reported, received) = std::sync::mpsc::channel();
@@ -2693,6 +2698,7 @@ fn empty_scheduler_waits_for_an_event_instead_of_a_fixed_tick() {
         unsent: Mutex::default(),
         unretired: Mutex::default(),
         command_triggers: Default::default(),
+        trigger_file: Default::default(),
         command_in_flight: Default::default(),
     }));
     let wake = handle.clone();
@@ -2755,6 +2761,7 @@ fn a_tick_with_nothing_scheduled_or_owned_sets_no_deadline() {
         unsent: Mutex::default(),
         unretired: Mutex::default(),
         command_triggers: Default::default(),
+        trigger_file: Default::default(),
         command_in_flight: Default::default(),
     }));
     assert_eq!(handle.tick(&host).unwrap(), None);
@@ -2836,6 +2843,7 @@ fn update_write_gate_defers_precheck_observation_without_blocking_scheduler_shut
         unsent: Mutex::default(),
         unretired: Mutex::default(),
         command_triggers: Default::default(),
+        trigger_file: Default::default(),
         command_in_flight: Default::default(),
     }));
     save_unconfirmed_owner(&handle.0.root, &claim.firing);
@@ -3068,6 +3076,7 @@ fn stopped_notification_journal_keeps_no_run_receipt_and_scheduler_control_progr
         unsent: Mutex::default(),
         unretired: Mutex::default(),
         command_triggers: Default::default(),
+        trigger_file: Default::default(),
         command_in_flight: Default::default(),
     }));
     let control = host.lock().unwrap().control_gate.clone();
@@ -4124,6 +4133,7 @@ fn already_stuck_unlaunched_precheck_comes_free_without_reboot() {
             unsent: Mutex::default(),
             unretired: Mutex::default(),
             command_triggers: Default::default(),
+            trigger_file: Default::default(),
             command_in_flight: Default::default(),
         }));
 
@@ -4285,6 +4295,7 @@ fn unlaunched_precheck_claim_with_deleted_target_fails_cleanly_without_looping()
         unsent: Mutex::default(),
         unretired: Mutex::default(),
         command_triggers: Default::default(),
+        trigger_file: Default::default(),
         command_in_flight: Default::default(),
     }));
 
@@ -4386,6 +4397,24 @@ fn run_shell_trigger_enforces_timeout_kills_process_group_strips_env_and_handles
     })
     .expect("env check should succeed");
     assert_eq!(PathBuf::from(out.text), root);
+
+    // A command that ended before it was stopped is still heard out.
+    let asked = std::cell::Cell::new(false);
+    let stopped = || {
+        let before = asked.replace(true);
+        if !before {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        before
+    };
+    let out = run_shell_trigger(
+        &root,
+        &identity,
+        "echo work",
+        Duration::from_secs(5),
+        stopped,
+    );
+    assert_eq!(out.unwrap().text, "work");
 
     // 4. A non-zero exit fails with its code; exit 0 with no stdout doesn't fail.
     assert_eq!(
@@ -4705,17 +4734,33 @@ fn command_bot(
     (enabled, folder)
 }
 
+/// Checks what is due, to its end.
+///
+/// No agent can start in these fixtures, so every run fails with nothing sent.
+/// One that a command's output just started takes it up all the same.
+fn poll_triggers(handle: &Handle, host: &SharedHost, bot: Uuid) {
+    let before = runs_of(handle, bot).len();
+    let _ = handle.poll_command_triggers(host);
+    // Apart from the loop: each thread takes this lock as it ends.
+    let threads = handle.0.command_in_flight.lock().unwrap().take_threads();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    let runs = runs_of(handle, bot);
+    if runs.len() > before && runs[0].state == FiringState::Failed {
+        for trigger in handle.0.command_triggers.lock().unwrap().values_mut() {
+            trigger.taken_up(runs[0].id);
+        }
+    }
+}
+
 /// Checks the trigger command of `bot` once, as if it were due, and waits for
 /// what comes of that. Returns how many runs the bot has had.
 fn check_command(handle: &Handle, host: &SharedHost, bot: Uuid) -> usize {
     for trigger in handle.0.command_triggers.lock().unwrap().values_mut() {
         trigger.due = Instant::now();
     }
-    let _ = handle.poll_command_triggers(host);
-    let threads = handle.0.command_in_flight.lock().unwrap().take_threads();
-    for thread in threads {
-        thread.join().unwrap();
-    }
+    poll_triggers(handle, host, bot);
     runs_of(handle, bot).len()
 }
 
@@ -4808,6 +4853,8 @@ fn a_trigger_command_starts_a_run_again_only_for_something_new() {
     // Output whose run was skipped is still new.
     for trigger in handle.0.command_triggers.lock().unwrap().values_mut() {
         trigger.started(skipped.id, blake3::hash(b"two"));
+        // So as not to rest below.
+        trigger.in_a_row = 1;
     }
     assert_eq!(check_command(&handle, &host, bot.id), 6);
     end_runs(&handle, bot.id);
@@ -4868,6 +4915,9 @@ fn let_pass(handle: &Handle, time: Duration) {
     for trigger in handle.0.command_triggers.lock().unwrap().values_mut() {
         let ended = trigger.started.as_mut().unwrap().ended.as_mut().unwrap();
         *ended = ended.checked_sub(time).unwrap();
+        if let Some(since) = &mut trigger.quiet_since {
+            *since = since.checked_sub(time).unwrap();
+        }
     }
 }
 
@@ -4975,12 +5025,37 @@ fn a_command_whose_output_always_changes_rests_after_several_runs() {
     assert_eq!(check_command(&handle, &host, bot.id), 6);
     assert!(rests());
 
-    // A check that finds nothing new ends the row.
+    assert_eq!(notes(&handle, bot.id), [RESTS]);
+
+    // A check that finds nothing new doesn't end the row, as of a command that
+    // prints the time and is checked more often than that changes.
     assert_eq!(check_command(&handle, &host, bot.id), 6);
+    assert_eq!(notes(&handle, bot.id), [UNCHANGED]);
     std::fs::write(&news, "still more").unwrap();
+    assert_eq!(check_command(&handle, &host, bot.id), 7);
+    assert_eq!(check_command(&handle, &host, bot.id), 7);
+    assert!(rests());
+
+    // Nor does one that says there is nothing to do.
+    std::fs::remove_file(&news).unwrap();
     assert_eq!(check_command(&handle, &host, bot.id), 7);
     std::fs::write(&news, "and more").unwrap();
     assert_eq!(check_command(&handle, &host, bot.id), 8);
+    assert_eq!(check_command(&handle, &host, bot.id), 8);
+    assert!(rests());
+
+    // Time without a run does.
+    for trigger in handle.0.command_triggers.lock().unwrap().values_mut() {
+        let since = trigger.quiet_since.as_mut().unwrap();
+        *since = since.checked_sub(REST * 2).unwrap();
+    }
+    for run in 9..=10 {
+        std::fs::write(&news, run.to_string()).unwrap();
+        assert_eq!(check_command(&handle, &host, bot.id), run);
+        assert!(!rests());
+    }
+    assert_eq!(check_command(&handle, &host, bot.id), 10);
+    assert!(rests());
 }
 
 #[test]
@@ -5042,4 +5117,290 @@ fn what_a_trigger_brings_goes_into_the_prompt_as_data() {
     let longest = "\u{200b}".repeat(crate::automations::MAX_TRIGGER_INPUT_BYTES / 3);
     assert!(told(&longest, "x").len() < crate::agent_execution::MAX_PROMPT_BYTES);
     assert_eq!(format_external_trigger(None), (None, None));
+}
+
+/// Asks again for a run for what each trigger holds, as if its wait were over.
+/// The command of the first trigger of `bot`.
+fn command_of(bot: &crate::automations::Automation) -> TriggerCommand {
+    let Some(crate::automations::When::ShellCommand { command, .. }) =
+        bot.definition.all_triggers().next()
+    else {
+        panic!("it has no command");
+    };
+    TriggerCommand {
+        command: command.clone(),
+        directory: bot.definition.agent.target.directory.clone(),
+    }
+}
+
+fn ask_again(handle: &Handle, host: &SharedHost, bot: Uuid) -> usize {
+    for trigger in handle.0.command_triggers.lock().unwrap().values_mut() {
+        if let Some(held) = &mut trigger.held {
+            held.retry = Instant::now();
+        }
+    }
+    poll_triggers(handle, host, bot);
+    runs_of(handle, bot).len()
+}
+
+fn holds(handle: &Handle) -> bool {
+    let timers = handle.0.command_triggers.lock().unwrap();
+    timers.values().any(|trigger| trigger.held.is_some())
+}
+
+/// The command takes what it prints from where it was, so nobody finds it again.
+#[test]
+fn what_a_trigger_command_took_is_held_until_a_run_starts() {
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let (bot, folder) = command_bot(
+        directory.path(),
+        &handle,
+        automation.definition,
+        "echo checked >> checks; cat news && rm news",
+    );
+    let from = || command_of(&bot);
+    let bring = || std::fs::write(folder.join("news"), "work").unwrap();
+    let checks = || {
+        let checks = std::fs::read_to_string(folder.join("checks")).unwrap();
+        checks.lines().count()
+    };
+
+    // An update holds new work back.
+    bring();
+    let control = Arc::clone(host.control_gate());
+    let exclusive = control.exclusive();
+    assert_eq!(check_command(&handle, &host, bot.id), 0);
+    drop(exclusive);
+    assert!(holds(&handle) && !folder.join("news").exists());
+    assert_eq!(ask_again(&handle, &host, bot.id), 1);
+    assert!(!holds(&handle));
+    assert_eq!(checks(), 1, "the command isn't run while its output waits");
+    end_runs(&handle, bot.id);
+
+    // Its run can't start.
+    bring();
+    let key = *handle
+        .0
+        .command_triggers
+        .lock()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap();
+    let away = folder.with_file_name("away");
+    let output = TriggerOutput {
+        text: "more".into(),
+        digest: blake3::hash(b"more"),
+    };
+    let day = Duration::from_secs(24 * 60 * 60);
+    handle.take_up_check(&host, key, day, from(), Ok(output));
+    std::fs::rename(&folder, &away).unwrap();
+    assert_eq!(ask_again(&handle, &host, bot.id), 1);
+    let said = notes(&handle, bot.id);
+    assert!(
+        said[0].starts_with("What it found waits for a run to start. "),
+        "{said:?}"
+    );
+    std::fs::rename(&away, &folder).unwrap();
+
+    // Then another trigger's run comes first.
+    let (_, launching) = handle
+        .claim_manual(
+            bot.id,
+            bot.execution_revision,
+            Uuid::new_v4(),
+            None,
+            true,
+            None,
+            None,
+            None,
+            &AccountRoute::Saved,
+            200,
+        )
+        .unwrap();
+    handle.start_held(&host, key);
+    assert_eq!(ask_again(&handle, &host, bot.id), 2);
+    assert!(holds(&handle));
+    drop(launching);
+    end_runs(&handle, bot.id);
+
+    // And its bot is paused for a while.
+    let switch = |enabled| {
+        let mut registry = handle.0.registry.lock().unwrap();
+        let revision = registry.automation(bot.id).unwrap().revision;
+        registry
+            .set_event_automation_enabled(bot.id, revision, enabled, true, 300)
+            .unwrap();
+    };
+    switch(false);
+    assert_eq!(ask_again(&handle, &host, bot.id), 2);
+    assert!(holds(&handle));
+    switch(true);
+    assert_eq!(ask_again(&handle, &host, bot.id), 3);
+    assert!(!holds(&handle) && notes(&handle, bot.id).is_empty());
+    assert_eq!(checks(), 1);
+    end_runs(&handle, bot.id);
+
+    // A run that ended before anything was sent didn't take it up.
+    let key = {
+        let registry = handle.0.registry.lock().unwrap();
+        (
+            bot.id,
+            registry.automation(bot.id).unwrap().execution_revision,
+            0,
+        )
+    };
+    let last = || {
+        Ok(TriggerOutput {
+            text: "last".into(),
+            digest: blake3::hash(b"last"),
+        })
+    };
+    handle.take_up_check(&host, key, day, from(), last());
+    handle.start_held(&host, key);
+    assert_eq!(runs_of(&handle, bot.id).len(), 4);
+    assert_eq!(runs_of(&handle, bot.id)[0].state, FiringState::Failed);
+    assert!(holds(&handle));
+    assert!(notes(&handle, bot.id)[0].starts_with("What it found waits for a run to start. "));
+    assert_eq!(ask_again(&handle, &host, bot.id), 5);
+    assert!(!holds(&handle));
+    end_runs(&handle, bot.id);
+
+    // Nor is it lost when its bot is paused while the command runs.
+    switch(false);
+    let _ = handle.poll_command_triggers(&host);
+    assert!(handle.0.command_triggers.lock().unwrap().is_empty());
+    handle.take_up_check(&host, key, day, from(), last());
+    let _ = handle.poll_command_triggers(&host);
+    assert!(holds(&handle));
+
+    // Another command, or a bot that is gone, keeps nothing.
+    let mut other = from();
+    other.command = "cat other".into();
+    handle.take_up_check(&host, key, day, other, last());
+    let _ = handle.poll_command_triggers(&host);
+    let held_there = {
+        let timers = handle.0.command_triggers.lock().unwrap();
+        timers.contains_key(&key)
+    };
+    assert!(!held_there && holds(&handle));
+    {
+        let mut registry = handle.0.registry.lock().unwrap();
+        let revision = registry.automation(bot.id).unwrap().revision;
+        registry.remove_automation(bot.id, revision, 600).unwrap();
+    }
+    let _ = handle.poll_command_triggers(&host);
+    assert!(handle.0.command_triggers.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_daemon_that_restarts_goes_on_from_the_last_check_of_each_trigger() {
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let (bot, folder) = command_bot(
+        directory.path(),
+        &handle,
+        automation.definition,
+        "echo checked >> checks; exit 1",
+    );
+    let from = || command_of(&bot);
+    let path = directory.path().join(trigger_file::NAME);
+    *handle.0.trigger_file.lock().unwrap() = Some(path.clone());
+    let restart = |later: u64| {
+        let now = service::now().unwrap() + later;
+        *handle.0.command_triggers.lock().unwrap() =
+            trigger_file::read(&path, Instant::now(), now).unwrap();
+        poll_triggers(&handle, &host, bot.id);
+        handle.save_triggers();
+        let checks = std::fs::read_to_string(folder.join("checks")).unwrap();
+        checks.lines().count()
+    };
+    assert_eq!(check_command(&handle, &host, bot.id), 0);
+    assert!(!path.exists(), "one checked this often isn't written down");
+
+    let hour = Duration::from_secs(60 * 60);
+    let key = (bot.id, bot.execution_revision, 0);
+    let nothing = Err(TriggerFailure::Exited(1));
+    handle.take_up_check(&host, key, hour * 24, from(), nothing);
+    let hours = |hours: u64| hours * 60 * 60 * 1000;
+    assert_eq!(restart(0), 1);
+    assert_eq!(restart(hours(23)), 1);
+    let due = handle.0.command_triggers.lock().unwrap()[&key].due;
+    let left = due.saturating_duration_since(Instant::now());
+    assert!(left <= hour && left > hour / 2, "{left:?}");
+    assert_eq!(restart(hours(24)), 2);
+
+    // So is one that was under way when the daemon ended without a word.
+    let checking = |checking| {
+        let mut timers = handle.0.command_triggers.lock().unwrap();
+        timers.get_mut(&key).unwrap().checking = checking;
+    };
+    checking(true);
+    handle.save_triggers();
+    checking(false);
+    let read = trigger_file::read(&path, Instant::now(), service::now().unwrap()).unwrap();
+    assert!(read[&key].due <= Instant::now());
+
+    // A check that the daemon's end cut short is made again.
+    handle.take_up_check(&host, key, hour * 24, from(), Err(TriggerFailure::Stopped));
+    assert_eq!(restart(0), 3);
+
+    // What no run took up is still there, as the same request.
+    let output = TriggerOutput {
+        text: "work".into(),
+        digest: blake3::hash(b"work"),
+    };
+    handle.take_up_check(&host, key, hour * 24, from(), Ok(output));
+    let request = |handle: &Handle| {
+        let timers = handle.0.command_triggers.lock().unwrap();
+        timers[&key].held.as_ref().map(|held| held.request)
+    };
+    let before = request(&handle).unwrap();
+    let read = trigger_file::read(&path, Instant::now(), 0).unwrap();
+    assert_eq!(read[&key].held.as_ref().unwrap().request, before);
+    assert_eq!(restart(0), 3);
+    assert_eq!(runs_of(&handle, bot.id).len(), 1);
+    assert_eq!(restart(0), 3);
+    assert_eq!(runs_of(&handle, bot.id).len(), 1);
+
+    std::fs::write(&path, "{").unwrap();
+    assert!(trigger_file::read(&path, Instant::now(), 0).is_err());
+}
+
+#[test]
+fn a_due_automation_that_cannot_start_leaves_trigger_commands_their_check() {
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let now = service::now().unwrap();
+    let mut definition = automation.definition.clone();
+    let due = overdue_daily_schedule(&mut definition, now);
+    let database = {
+        let mut registry = handle.0.registry.lock().unwrap();
+        let broken = registry
+            .create_automation(definition, now, automation.target_identity)
+            .unwrap();
+        registry
+            .set_automation_enabled(broken.id, broken.revision, Some(due), true, now)
+            .unwrap();
+        let database = rusqlite::Connection::open(registry.path()).unwrap();
+        database.pragma_update(None, "foreign_keys", false).unwrap();
+        database
+            .execute(
+                "DELETE FROM automation_revisions WHERE automation=?1",
+                [broken.id.to_string()],
+            )
+            .unwrap();
+        database
+    };
+    let (bot, _) = command_bot(
+        directory.path(),
+        &handle,
+        automation.definition,
+        "echo work",
+    );
+    handle.tick(&host).unwrap_err();
+    let threads = handle.0.command_in_flight.lock().unwrap().take_threads();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert_eq!(runs_of(&handle, bot.id).len(), 1);
+    drop(database);
 }

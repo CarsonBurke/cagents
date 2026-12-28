@@ -48,6 +48,8 @@ struct BaselineSummary {
     #[serde(skip)]
     paused_because: Option<String>,
     #[serde(skip)]
+    failed_because: Option<String>,
+    #[serde(skip)]
     trigger_notes: Vec<TriggerNote>,
     #[serde(skip, default = "baseline_visibility")]
     visibility: Visibility,

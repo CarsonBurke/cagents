@@ -1368,6 +1368,12 @@ impl Definition {
         }
     }
 
+    /// Whether it differs from `saved` in presentation settings alone. Saving
+    /// it unchanged isn't that: it confirms the folder as it is now.
+    pub fn only_looks_unlike(&self, saved: &Self) -> bool {
+        self.same_execution_as(saved) && !self.saved_as(saved)
+    }
+
     /// Name, visibility, reuse time and pinned are presentation settings: none
     /// changes what a run may do, so changing one keeps the person's
     /// consent and the automation's schedule.
@@ -2887,6 +2893,9 @@ pub struct Summary {
     /// As [`Automation::paused_because`] has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_because: Option<String>,
+    /// Why its last run failed, if it did. Read from that run for each list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_because: Option<String>,
     /// As [`Automation::trigger_notes`] has it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trigger_notes: Vec<TriggerNote>,
@@ -2941,6 +2950,7 @@ impl Automation {
             waiting: None,
             blocked: self.blocked.clone(),
             paused_because: self.paused_because.clone(),
+            failed_because: None,
             trigger_notes: self.trigger_notes.clone(),
             visibility: self.definition.visibility.unwrap_or_default(),
             event: redacted_when.is_event().then(|| redacted_when.clone()),

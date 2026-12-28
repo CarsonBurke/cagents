@@ -2590,7 +2590,8 @@ impl Registry {
         Ok(summary)
     }
 
-    /// As [`summary_now`](Self::summary_now), with why the system paused it.
+    /// As [`summary_now`](Self::summary_now), with why the system paused it
+    /// and why its last run failed.
     fn listed_summary(&self, record: &str) -> Result<Summary, String> {
         let mut summary = self.summary_now(record)?;
         if !summary.enabled {
@@ -2599,6 +2600,15 @@ impl Registry {
                 summary.blocked.is_some(),
                 summary.active_firing.is_some(),
             );
+        }
+        if summary.last_state == Some(FiringState::Failed) {
+            summary.failed_because = read_automation(&self.db, summary.id)
+                .and_then(|automation| last_told(&self.db, &automation))
+                .unwrap_or_else(|error| {
+                    tracing::warn!(id = %summary.id, %error, "cannot tell why an automation failed");
+                    None
+                })
+                .and_then(|firing| firing.diagnostic);
         }
         Ok(summary)
     }
@@ -2761,15 +2771,17 @@ impl Registry {
         definition.settle_account(Some(&automation.definition));
         settle_question(&tx, &mut definition, Some(&automation.definition));
         fill_in_command(&tx, &mut definition, Some(&automation.definition))?;
+        // What only looks different runs nothing, so it needs no open project.
+        let looks_only = definition.only_looks_unlike(&automation.definition);
         // A place saved earlier may have closed since; the next run replaces it.
         let (chosen, saved) = (
             &definition.agent.target,
             &automation.definition.agent.target,
         );
-        if (&chosen.repository, &chosen.placement) == (&saved.repository, &saved.placement) {
-            require_open_project(&tx, &definition)?;
-        } else {
+        if (&chosen.repository, &chosen.placement) != (&saved.repository, &saved.placement) {
             require_project(&tx, &definition)?;
+        } else if !looks_only {
+            require_open_project(&tx, &definition)?;
         }
         let previous_target = read_target_identity(&tx, id, automation.execution_revision)?;
         let target_changed = !previous_target.matches(&target_identity);
@@ -3396,12 +3408,17 @@ fn told_of(db: &Connection, automation: &Automation) -> Result<Option<Firing>, S
     }))
 }
 
-/// How the run the list tells of stands: one under way, or else the newest
+/// How the run the list tells of stands.
+fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringState>, String> {
+    Ok(last_told(tx, automation)?.map(|firing| firing.state))
+}
+
+/// The run the list tells of: one under way, or else the newest
 /// there was. A time skipped because a run was under way says nothing that run
 /// doesn't, and would hide how it ends.
-fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringState>, String> {
+fn last_told(tx: &Connection, automation: &Automation) -> Result<Option<Firing>, String> {
     if let Some(firing) = told_of(tx, automation)? {
-        return Ok(Some(firing.state));
+        return Ok(Some(firing));
     }
     for which in [
         "json_extract(record,'$.skip') IS NOT 'overlap'",
@@ -3421,8 +3438,8 @@ fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringS
         )?
         .next()
         .transpose()?;
-        if let Some(newest) = newest {
-            return Ok(Some(newest.state));
+        if newest.is_some() {
+            return Ok(newest);
         }
     }
     Ok(None)

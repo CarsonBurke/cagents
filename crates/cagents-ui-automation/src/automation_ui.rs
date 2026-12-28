@@ -5296,7 +5296,7 @@ impl State {
                     },
                     crate::design::body(if remove {
                         format!(
-                            "{} Its finished runs stay in history for {} days. Active or uncertain work must be closed before removal.",
+                            "{}{} Its finished runs stay in history for {} days. Active or uncertain work must be closed before removal.",
                             if answers {
                                 "It stops answering permission prompts."
                             } else if merges {
@@ -5307,6 +5307,11 @@ impl State {
                                 "It stops running on its schedule."
                             } else {
                                 "Nothing starts it any more."
+                            },
+                            if confirmation.automation.definition.is_project_agnostic() {
+                                " The files in its folder stay there."
+                            } else {
+                                ""
                             },
                             crate::automations::REMOVED_HISTORY_RETENTION_DAYS
                         )

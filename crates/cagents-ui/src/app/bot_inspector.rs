@@ -1359,6 +1359,7 @@ mod tests {
             waiting: None,
             blocked: None,
             paused_because: None,
+            failed_because: None,
             trigger_notes: Vec::new(),
             visibility: crate::automations::Visibility::Headfull,
             event: Some(When::External {
@@ -1486,6 +1487,7 @@ mod tests {
             waiting: None,
             blocked: None,
             paused_because: None,
+            failed_because: None,
             trigger_notes: Vec::new(),
             visibility: crate::automations::Visibility::Headfull,
             event: Some(When::External { label: None }),

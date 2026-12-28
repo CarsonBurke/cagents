@@ -141,6 +141,7 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
             unsent: Mutex::default(),
             unretired: Mutex::default(),
             command_triggers: Default::default(),
+            trigger_file: Default::default(),
             command_in_flight: Default::default(),
         }));
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -342,6 +343,7 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
                 unsent: Mutex::default(),
                 unretired: Mutex::default(),
                 command_triggers: Default::default(),
+                trigger_file: Default::default(),
                 command_in_flight: Default::default(),
             }));
             assert!(handle.0.workers.lock().unwrap().is_empty());
@@ -697,6 +699,7 @@ fn history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_liv
             unsent: Mutex::default(),
             unretired: Mutex::default(),
             command_triggers: Default::default(),
+            trigger_file: Default::default(),
             command_in_flight: Default::default(),
         }));
         handle.tick(&host).unwrap();

@@ -6619,3 +6619,74 @@ fn oversized_trigger_input_fails_firing_without_pausing_bot() {
         "a transient oversized trigger payload must not permanently pause the bot"
     );
 }
+
+#[test]
+fn an_automation_whose_project_closed_can_still_change_its_looks() {
+    let (mut registry, _directory, definition) = fixture();
+    let created = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    registry
+        .apply(&ModelEdit::CloseProject {
+            repository: created.definition.agent.target.repository.clone(),
+        })
+        .unwrap();
+    let closed = registry.automation(created.id).unwrap();
+    let mut pinned = closed.definition.clone();
+    pinned.bot.pinned = true;
+    let edited = registry
+        .edit_automation(created.id, closed.revision, pinned, 300, test_identity())
+        .unwrap();
+    assert!(edited.definition.bot.pinned);
+    assert_eq!(edited.execution_revision, closed.execution_revision);
+
+    // Neither what it does nor confirming its folder is only looks.
+    let mut reworded = edited.definition.clone();
+    reworded.prompt = "Something else".into();
+    for definition in [reworded, edited.definition] {
+        let error = registry
+            .edit_automation(
+                created.id,
+                edited.revision,
+                definition,
+                400,
+                test_identity(),
+            )
+            .unwrap_err();
+        assert!(error.contains("no longer open"), "{error}");
+    }
+}
+
+#[test]
+fn the_list_says_why_the_last_run_failed() {
+    let (mut registry, _directory, definition) = fixture();
+    let created = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let because = |registry: &Registry| {
+        let listed = registry.automations(None, 10).unwrap();
+        (listed[0].last_state, listed[0].failed_because.clone())
+    };
+    assert_eq!(because(&registry), (None, None));
+    let claim = registry
+        .claim_automation(
+            created.id,
+            created.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            200,
+        )
+        .unwrap();
+    registry
+        .fail_automation_start(claim.firing.id, "No such folder".into(), 300, None)
+        .unwrap();
+    assert_eq!(
+        because(&registry),
+        (Some(FiringState::Failed), Some("No such folder".into()))
+    );
+}
