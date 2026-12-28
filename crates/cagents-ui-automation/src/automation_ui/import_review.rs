@@ -84,7 +84,7 @@ pub struct Unsaved {
 #[derive(Debug)]
 pub enum Step {
     /// Send this, and answer with [`Message::Saved`] and the same ID.
-    Save { id: Uuid, request: Request },
+    Save { id: Uuid, request: Box<Request> },
     /// Everything chosen was added, the `first` of the `count` the page added
     /// being the one to go on with.
     Done { first: Uuid, count: usize },
@@ -238,10 +238,10 @@ impl ImportReview {
         let bot = &self.bots[*self.queue.first()?];
         Some(Step::Save {
             id: bot.id,
-            request: Request::Create {
+            request: Box::new(Request::Create {
                 id: Some(bot.id),
                 definition: self.definition(bot),
-            },
+            }),
         })
     }
 

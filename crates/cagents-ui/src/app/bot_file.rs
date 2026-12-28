@@ -475,7 +475,7 @@ impl Cagents {
         match self.automation_ui.update_import(message) {
             None => Task::none(),
             Some(Step::Save { id, request }) => cosmic::task::future(async move {
-                let saved = tokio::task::spawn_blocking(move || save(request))
+                let saved = tokio::task::spawn_blocking(move || save(*request))
                     .await
                     .unwrap_or_else(|error| {
                         Err(Unsaved {

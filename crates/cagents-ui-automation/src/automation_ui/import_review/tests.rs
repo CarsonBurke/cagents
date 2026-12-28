@@ -56,15 +56,14 @@ fn web() -> Vec<Place> {
 /// The ID and definition of a step that adds a bot, which is all a step may
 /// ask for.
 fn adds(step: Option<Step>) -> (Uuid, Definition) {
-    match step {
-        Some(Step::Save {
-            id,
-            request:
-                Request::Create {
-                    id: Some(made),
-                    definition,
-                },
-        }) => {
+    let Some(Step::Save { id, request }) = step else {
+        panic!("{step:?} adds no bot");
+    };
+    match *request {
+        Request::Create {
+            id: Some(made),
+            definition,
+        } => {
             assert_eq!(id, made);
             (id, definition)
         }
