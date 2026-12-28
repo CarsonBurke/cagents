@@ -4,7 +4,7 @@ use crate::terminal::{LastAgentHint, ViewportAnchor};
 use std::convert::Infallible;
 
 /// How long a terminal's program waits for the terminal it runs in to be here.
-const LONGEST_START: Duration = Duration::from_secs(2);
+pub(in crate::host) const LONGEST_START: Duration = Duration::from_secs(2);
 
 /// A terminal's directory, its conversation's name, its own title, and who
 /// runs it.
@@ -155,15 +155,24 @@ pub(super) struct PresentationState {
 
 /// Marks a terminal as starting until it is dropped, which is due once its
 /// worker is here or the start has failed.
-pub(super) struct Starting {
+pub(in crate::host) struct Starting {
     presentation: SharedPresentation,
     id: TerminalId,
+    wait: crossbeam_channel::Receiver<Infallible>,
     _over: crossbeam_channel::Sender<Infallible>,
 }
 
 impl Drop for Starting {
     fn drop(&mut self) {
-        self.presentation.lock().starting.remove(&self.id);
+        // The ID of a start that failed is free before this, and another may
+        // have taken it.
+        let starting = &mut self.presentation.lock().starting;
+        if starting
+            .get(&self.id)
+            .is_some_and(|wait| wait.same_channel(&self.wait))
+        {
+            starting.remove(&self.id);
+        }
     }
 }
 
@@ -240,12 +249,13 @@ impl SharedPresentation {
     }
 
     /// Marks `id` as starting. Call it before its program can run.
-    pub(super) fn starting(&self, id: TerminalId) -> Starting {
+    pub(in crate::host) fn starting(&self, id: TerminalId) -> Starting {
         let (over, wait) = crossbeam_channel::bounded(0);
-        self.lock().starting.insert(id, wait);
+        self.lock().starting.insert(id, wait.clone());
         Starting {
             presentation: self.clone(),
             id,
+            wait,
             _over: over,
         }
     }

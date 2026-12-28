@@ -51,8 +51,9 @@ pub(in crate::host) fn observe(
     let root = ancestry.processes.last()?;
     let presentation = host.presentation();
     let (terminal, launch) = presentation.find_started(
-        // Which one a holder belongs to is known only once it has started.
-        |_| true,
+        // Which one a holder belongs to is known only once it has started. No
+        // start concerns a chat's agent.
+        |_| ancestry.in_terminal,
         || presentation.find_live_by_holder(&ancestry.host, root),
     )?;
     let last_index = ancestry.processes.len().saturating_sub(1);

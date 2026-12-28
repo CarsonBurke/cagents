@@ -47,6 +47,9 @@ pub struct HostedAncestry {
     /// The holder or daemon process the last of [`Self::processes`] is a
     /// child of.
     pub host: Process,
+    /// Whether [`Self::host`] holds a terminal. This daemon and the helper of
+    /// a chat hold none.
+    pub in_terminal: bool,
 }
 
 /// The processes from a hosted socket peer up to the cagents holder or daemon
@@ -86,8 +89,14 @@ pub fn hosted_ancestry(socket: &UnixStream, peer: PeerCredentials) -> io::Result
             return Err(io::Error::other("the peer's ancestry changed"));
         }
         if parent == std::process::id() || (ancestor.uid()? == uid && is_host(&ancestor)?) {
+            let in_terminal =
+                parent != std::process::id() && ancestor.command_name()? != b"cagents-native";
             let (host, _) = identify(&ancestor)?;
-            return Ok(HostedAncestry { processes, host });
+            return Ok(HostedAncestry {
+                processes,
+                host,
+                in_terminal,
+            });
         }
         process = ancestor;
     }

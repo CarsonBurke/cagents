@@ -90,6 +90,83 @@ fn a_terminals_first_command_waits_for_its_terminal() {
     assert_eq!(answered.recv().unwrap().unwrap().1, Some(id));
 }
 
+/// Who runs a command in a terminal that is starting is known once that has
+/// started. A chat's agent runs in none, so its commands don't wait for one.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_a_command_in_a_terminal_waits_for_the_terminals_that_are_starting() {
+    use crate::host::state::LONGEST_START;
+    use std::{
+        os::unix::net::UnixListener,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    if isolated(
+        "host::agent_execution::tests::person_shell::only_a_command_in_a_terminal_waits_for_the_terminals_that_are_starting",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let directory = path.parent().unwrap();
+    // A process of that name, whose child connects.
+    let connected = |name: &str| {
+        let program = directory.join(name);
+        std::os::unix::fs::symlink("/usr/bin/python3", &program).unwrap();
+        let socket = directory.join(format!("{name}.sock"));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let hosting = Command::new(program)
+            .args([
+                "-c",
+                "import os, socket, sys
+if os.fork():
+    os.wait()
+else:
+    peer = socket.socket(socket.AF_UNIX)
+    peer.connect(sys.argv[1])
+    peer.recv(1)",
+            ])
+            .arg(socket)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        (listener.accept().unwrap().0, hosting)
+    };
+    let observe = |host: &SharedHost, socket: &std::os::unix::net::UnixStream| {
+        let peer = crate::daemon::peer_credentials(socket).unwrap();
+        presenter::observe(host, socket, peer)
+    };
+    let id = TerminalId::new();
+    let failed = host.presentation().starting(id);
+    // It is tried again under the same ID before the first try is over.
+    let starting = host.presentation().starting(id);
+    drop(failed);
+
+    let (socket, mut hosting) = connected("cagents-native");
+    let asked = Instant::now();
+    assert!(observe(&host, &socket).is_none());
+    assert!(asked.elapsed() < LONGEST_START);
+    drop(socket);
+    hosting.wait().unwrap();
+
+    let (socket, mut hosting) = connected("cagents-holder");
+    std::thread::scope(|scope| {
+        let observed = scope.spawn(|| {
+            assert!(observe(&host, &socket).is_none());
+            Instant::now()
+        });
+        // Time for it to look, which finds no terminal here.
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        drop(starting);
+        assert!(observed.join().unwrap() >= started);
+    });
+    drop(socket);
+    hosting.wait().unwrap();
+}
+
 #[test]
 fn the_persons_shell_acts_for_them_and_an_agents_terminal_inherits_its_standing() {
     if isolated("host::agent_execution::tests::person_shell::the_persons_shell_acts_for_them_and_an_agents_terminal_inherits_its_standing").is_some() {

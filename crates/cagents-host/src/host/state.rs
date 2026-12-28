@@ -48,6 +48,8 @@ pub(in crate::host) mod side_by_side;
 mod subscriptions;
 mod transcript;
 pub(in crate::host) mod watchers;
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use presentation::LONGEST_START;
 pub(super) use presentation::snapshot as client_snapshot;
 #[cfg(test)]
 use std::fs;
