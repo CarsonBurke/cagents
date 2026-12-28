@@ -16538,6 +16538,10 @@ fn carried_queue_survives_daemon_loss_between_close_and_successor_ready_local() 
 /// ready, `exited_queue_archive` holds [P1, P2, P3] on disk and `.final-queue`
 /// is untouched.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn carried_queue_survives_daemon_loss_between_close_and_successor_ready_retained() {
     if isolated_retained() {
         return;
@@ -16805,6 +16809,10 @@ fn carried_queue_unacknowledged_mid_queue_surfaces_exact_message_to_attached_sub
 ///   and `[P2, P3]` are in `exited_queue_archive` and delivered to BOTH
 ///   attached AND reattaching subscribers on retained `started`.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn retained_carried_queue_mid_failure_clears_retired_receipt_and_surfaces_on_successor() {
     if isolated_retained() {
         return;
@@ -16960,6 +16968,10 @@ fn retained_carried_queue_mid_failure_clears_retired_receipt_and_surfaces_on_suc
 /// brings back both: [P2] as it is prepared, and [P3] once it has started,
 /// without waiting for a window to attach.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn a_reopened_chat_gets_its_helpers_queue_beside_an_untaken_receipt() {
     if isolated_retained() {
         return;
@@ -17098,6 +17110,10 @@ fn a_reopened_chat_gets_its_helpers_queue_beside_an_untaken_receipt() {
 /// `recover_account` return `Err(AccountSwitchSourceClosed)`, starts zero
 /// successors, sends zero `CONTINUE_ON_ACCOUNT`, and leaves `.final` untouched.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn corrupt_retained_final_queue_stops_account_move_without_starting_successor() {
     if isolated_retained() {
         return;
