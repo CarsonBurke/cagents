@@ -1,7 +1,7 @@
-//! The pane's two long lists, automations and runs. What each row says is
-//! derived once per change to what it is drawn from, and the rows' widgets
-//! are kept while that stays the same, so an update from elsewhere in the
-//! window, a scroll or a hover neither formats, builds nor lays them out.
+//! The pane's long list: runs. What each row says is derived once per change to
+//! what it is drawn from, and the rows' widgets are kept while that stays the
+//! same, so an update from elsewhere in the window, a scroll or a hover neither
+//! formats, builds nor lays them out.
 
 use super::*;
 use std::{
@@ -100,14 +100,6 @@ fn minute(calendar: &Calendar) -> Minute {
 }
 
 #[derive(PartialEq)]
-pub(super) struct AutomationsKey {
-    rows: u64,
-    unseen_pauses: u64,
-    search: String,
-    minute: Minute,
-}
-
-#[derive(PartialEq)]
 pub(super) struct RunsKey {
     history: u64,
     named: bool,
@@ -116,59 +108,20 @@ pub(super) struct RunsKey {
     minute: Minute,
 }
 
-/// What a row says at its end, where it isn't cut off. One that runs and needs
-/// nobody is the rule and says nothing.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum End {
-    /// The system paused it and nobody has looked at that yet.
-    UnseenPause,
-    /// Its run asks something and waits for the answer, which one started by
-    /// hand does under a paused automation as well.
-    WaitsForInput,
-    /// Its last run failed.
-    Failed,
-    Paused,
-}
-
-/// What a listed automation's row says.
-#[derive(PartialEq, Eq)]
-pub(super) struct AutomationRow {
-    id: Uuid,
-    /// Its name as it shows, with anything hidden in it written out.
-    name: String,
-    end: Option<End>,
-    /// What tells it apart at a glance, on one line: where, how its last run
-    /// went, and when it runs next or what starts it.
-    facts: String,
-    /// The same with the whole path, for the row's tip.
-    told: String,
-    /// Why the system paused it, or what it is blocked over.
-    held_up: Option<String>,
-    offers: bot_action::Offers,
-}
-
-#[cfg(test)]
-impl AutomationRow {
-    pub(super) fn name(&self) -> &str {
-        &self.name
-    }
-}
-
 /// What a listed run's row says.
 #[derive(PartialEq, Eq)]
 pub(super) struct RunRow {
     id: Uuid,
-    label: String,
+    state: crate::automations::FiringState,
+    /// How it went, or whose run it is where runs of several are listed.
+    title: String,
     /// What came of it, on a line: what it said, or why it said nothing.
     pub(super) outcome: Option<String>,
-}
-
-#[derive(PartialEq, Eq)]
-struct AutomationsProps {
-    /// The automation whose row is marked as the one shown.
-    current: Option<Uuid>,
-    busy: bool,
-    rows: Rc<Vec<AutomationRow>>,
+    caption: String,
+    /// When it ran, unless its state says so.
+    at: String,
+    /// All of that, as it is spoken.
+    name: String,
 }
 
 #[derive(PartialEq, Eq)]
@@ -188,98 +141,6 @@ fn retained<P: PartialEq + 'static>(
 }
 
 impl State {
-    /// The loaded automations the search matches.
-    pub(super) fn automation_rows(&self, calendar: &Calendar) -> Rc<Vec<AutomationRow>> {
-        let key = AutomationsKey {
-            rows: self.rows.version,
-            unseen_pauses: self.unseen_pauses.version,
-            search: self.search.clone(),
-            minute: minute(calendar),
-        };
-        self.automations_derived.get(key, || {
-            let query = Query::new(&self.search);
-            self.rows
-                .iter()
-                .filter(|row| {
-                    query.finds(
-                        &[
-                            &row.name,
-                            &row.directory.to_string_lossy(),
-                            &scope_label(row),
-                        ],
-                        &[
-                            if row.enabled { "" } else { "paused" },
-                            if row.waiting.is_some() { "waiting" } else { "" },
-                            last_label(row).unwrap_or_default(),
-                        ],
-                    )
-                })
-                .map(|row| self.automation_row(row, calendar))
-                .collect()
-        })
-    }
-
-    fn automation_row(&self, row: &Summary, calendar: &Calendar) -> AutomationRow {
-        use crate::automations::FiringState;
-        // One held back before it started says what for among the facts.
-        let last = row.last_state.filter(|_| row.waiting.is_none());
-        let end = match last {
-            // A pause the system made and nobody has looked at is what
-            // Automations counts: it says so, with the unread mark, until the
-            // row is opened.
-            _ if !row.enabled && self.unseen_pauses.contains(&row.id) => Some(End::UnseenPause),
-            Some(FiringState::Waiting) => Some(End::WaitsForInput),
-            _ if !row.enabled => Some(End::Paused),
-            Some(FiringState::Failed) => Some(End::Failed),
-            _ => None,
-        };
-        // Where comes first: it tells apart two of one name. The folder's own
-        // name does that, and the row's tip has the whole path.
-        let scope = scope_label(row);
-        let place = scope.rsplit('/').next().unwrap_or(&scope);
-        let facts = |place: &str| {
-            [
-                Some(place.to_owned()),
-                // The row's end says these.
-                last_label(row)
-                    .filter(|_| !matches!(end, Some(End::WaitsForInput | End::Failed)))
-                    .map(str::to_owned),
-                match end {
-                    Some(End::UnseenPause) => Some(UNSEEN_PAUSE.to_owned()),
-                    Some(End::WaitsForInput) if !row.enabled => Some("Paused".to_owned()),
-                    _ => None,
-                },
-                // An event or arbitrary trigger says what starts it; a schedule, when.
-                // Pausing ends the run that waits then, so one waiting under a paused
-                // automation was started by hand since, and goes on.
-                match row.event.as_ref().and_then(When::event_summary) {
-                    _ if !row.enabled && row.waiting.is_some() => {
-                        Some("Started by hand".to_owned())
-                    }
-                    Some(event) => Some(event.to_owned()),
-                    None => row
-                        .next
-                        .as_ref()
-                        .map(|next| format!("Next: {}", moment(calendar, next.due_ms)))
-                        .or_else(|| row.trigger_label.clone()),
-                },
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ")
-        };
-        AutomationRow {
-            id: row.id,
-            name: crate::hidden_text::shown_line(&row.name).into_owned(),
-            end,
-            facts: facts(place),
-            told: facts(&scope),
-            held_up: row.paused_because.clone().or_else(|| row.blocked.clone()),
-            offers: bot_action::Offers::of(row),
-        }
-    }
-
     /// Whether the open automation's runs show as the decisions they made.
     pub(super) fn lists_decisions(&self) -> bool {
         self.selected
@@ -305,53 +166,49 @@ impl State {
                 .filter(|firing| {
                     !decisions_listed || firing.state != crate::automations::FiringState::Succeeded
                 })
-                .map(|firing| RunRow {
-                    id: firing.id,
-                    label: run_label(firing, named, calendar),
-                    outcome: run_outcome(firing),
-                })
+                .map(|firing| run_row(firing, named, calendar))
                 .collect()
         })
     }
 }
 
-/// The words of a search, each to be found somewhere in a row.
-pub(super) struct Query(Vec<String>);
-
-/// As short as a word may be to stand for the state it begins, so that the
-/// first letters of a name don't list every automation that is paused.
-const STATE_PREFIX: usize = 3;
-
-impl Query {
-    pub(super) fn new(search: &str) -> Self {
-        Self(
-            search
-                .to_lowercase()
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect(),
-        )
+fn run_row(firing: &Firing, named: bool, calendar: &Calendar) -> RunRow {
+    use crate::automations::Trigger;
+    let mut state = firing_state_label(firing, calendar);
+    if firing.release_pending {
+        state.push_str(" · Session still closing");
     }
-
-    /// Whether each word is part of one of `texts`, or begins one of `states`.
-    pub(super) fn finds(&self, texts: &[&str], states: &[&str]) -> bool {
-        self.0.iter().all(|word| {
-            texts.iter().any(|text| text.to_lowercase().contains(word))
-                || (word.chars().count() >= STATE_PREFIX
-                    && states
-                        .iter()
-                        .any(|state| state.to_lowercase().starts_with(word)))
-        })
-    }
-}
-
-/// How an automation's newest run reads, if it has run: one that waits says
-/// what for.
-pub(super) fn last_label(row: &Summary) -> Option<&str> {
-    match (&row.waiting, row.last_state) {
-        (Some(waiting), _) => Some(waiting),
-        (None, Some(state)) => Some(state.label()),
-        (None, None) => None,
+    // The run is known by the time it was due, which a late start would
+    // otherwise shift. A group's state label already gives its time range.
+    let at = match &firing.trigger {
+        Trigger::Scheduled { .. } if firing.skipped_occurrences.is_some() => String::new(),
+        Trigger::Scheduled { occurrence } => ago(calendar, occurrence.due_ms),
+        _ => ago(calendar, firing.created_ms),
+    };
+    // Its schedule is the rule and goes without saying.
+    let origin = (!matches!(firing.trigger, Trigger::Scheduled { .. })).then(|| started_by(firing));
+    let outcome = run_outcome(firing);
+    let (title, state) = if named {
+        let name = crate::hidden_text::shown_line(&firing.name).into_owned();
+        (name, Some(state))
+    } else {
+        (state, None)
+    };
+    RunRow {
+        id: firing.id,
+        state: firing.state,
+        title,
+        caption: [state, origin, outcome.clone()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · "),
+        name: std::iter::once(run_label(firing, named, calendar))
+            .chain(outcome.clone())
+            .collect::<Vec<_>>()
+            .join(". "),
+        outcome,
+        at,
     }
 }
 
@@ -449,151 +306,54 @@ fn run_outcome(firing: &Firing) -> Option<String> {
     why.or_else(|| firing.said.clone())
 }
 
-/// The automations' rows, with `current`'s marked as the one shown. While
-/// `busy`, none can be chosen.
-pub(super) fn automations(
-    rows: Rc<Vec<AutomationRow>>,
-    current: Option<Uuid>,
-    busy: bool,
-) -> Element<'static, Action> {
-    retained(
-        AutomationsProps {
-            current,
-            busy,
-            rows,
-        },
-        build_automations,
-    )
-}
-
 /// The runs' rows. While `busy`, none can be chosen.
 pub(super) fn runs(rows: Rc<Vec<RunRow>>, busy: bool) -> Element<'static, Action> {
     retained(RunsProps { busy, rows }, build_runs)
 }
 
-fn build_automations(props: &AutomationsProps) -> Element<'static, Action> {
-    #[cfg(test)]
-    BUILDS.with(|count| count.set(count.get() + 1));
-    widget::column::with_children(
-        props
-            .rows
-            .iter()
-            .map(|row| automation_button(row, props.current == Some(row.id), props.busy)),
-    )
-    .spacing(space::XXS)
-    .width(Length::Fill)
-    .into()
-}
-
-fn automation_button(row: &AutomationRow, selected: bool, busy: bool) -> Element<'static, Action> {
-    use crate::automations::FiringState;
-    let mut line = crate::ui_controls::list_row(None, row.name.clone())
-        .caption(row.facts.clone())
-        .name(if row.end == Some(End::UnseenPause) {
-            format!(
-                "Select automation {}, {}",
-                row.name,
-                UNSEEN_PAUSE.to_lowercase()
-            )
-        } else {
-            format!("Select automation {}", row.name)
-        })
-        .description(match row.end {
-            Some(End::WaitsForInput) => format!("{} · {}", FiringState::Waiting.label(), row.told),
-            Some(End::Failed) => format!("{} · {}", FiringState::Failed.label(), row.told),
-            _ => row.told.clone(),
-        })
-        .selected(selected)
-        .on_press_maybe((!busy).then_some(Action::Select(row.id)));
-    line = match row.end {
-        Some(End::UnseenPause) => line.title_trailing(crate::sidebar::attention_mark(
-            crate::sidebar::AttentionState::Unread,
-            crate::design::ROW_ICON_SIZE,
-        )),
-        Some(End::WaitsForInput) => line.title_trailing(
-            crate::design::caption(FiringState::Waiting.label())
-                .class(cosmic::theme::Text::Custom(crate::design::warning_text)),
-        ),
-        Some(End::Failed) => line.title_trailing(
-            crate::design::caption(FiringState::Failed.label())
-                .class(cosmic::theme::Text::Custom(crate::design::destructive_text)),
-        ),
-        Some(End::Paused) => line.title_trailing(paused(row, selected, busy)),
-        None => line,
+/// How a run stands, as a glyph.
+fn state_icon(state: crate::automations::FiringState) -> Element<'static, Action> {
+    use crate::{automations::FiringState, ui_controls::Icon};
+    let (icon, colour): (_, fn(&cosmic::Theme) -> cosmic::iced::Color) = match state {
+        FiringState::Succeeded => (Icon::Check, crate::design::muted_icon_color),
+        FiringState::Failed => (Icon::Error, crate::design::destructive_color),
+        FiringState::Interrupted => (Icon::Unconfirmed, crate::design::muted_icon_color),
+        FiringState::Skipped | FiringState::Cancelled => {
+            (Icon::Cancel, crate::design::muted_icon_color)
+        }
+        FiringState::Waiting => (Icon::Question, crate::design::warning_color),
+        FiringState::Prechecking | FiringState::Accepted | FiringState::Running => {
+            return crate::ui_controls::activity_spinner(
+                crate::design::ROW_ICON_SIZE.into(),
+                crate::design::muted_color,
+            );
+        }
     };
-    let content = widget::column::with_capacity(2)
-        // The name and the facts are cut to a line each.
-        .push(crate::interaction::tooltip(
-            line,
-            crate::interaction::RichTip::new(row.name.clone()).note(row.told.clone()),
-        ))
-        .push_maybe(row.held_up.clone().map(|why| {
-            widget::container(crate::design::caption(why)).padding([
-                0.0,
-                crate::design::list::INSET,
-                space::XS,
-                crate::design::list::INSET,
-            ])
+    widget::icon(icon.handle())
+        .size(crate::design::ROW_ICON_SIZE)
+        .class(cosmic::theme::Svg::custom(move |theme| {
+            cosmic::iced::widget::svg::Style {
+                color: Some(colour(theme)),
+            }
         }))
-        .width(Length::Fill);
-    let offers = row.offers;
-    crate::ui_controls::owned(
-        row.id,
-        crate::interaction::context_menu_lazy(content, move || offers.menu(busy)),
-    )
-}
-
-/// What says a row's automation is paused, and turns it on. It is as tall as the
-/// name's line, so the row reads as it does without it.
-fn paused(row: &AutomationRow, selected: bool, busy: bool) -> Element<'static, Action> {
-    let blocked = row.offers.enable_refused();
-    let button = widget::button::custom(
-        widget::container(crate::design::caption("Paused"))
-            .class(crate::design::transparent())
-            .center_y(Length::Fill),
-    )
-    .name(format!("Paused. Enable {}", row.name))
-    .id(widget::Id::new(format!("automations.paused.{}", row.id)))
-    .class(crate::ui_controls::button::secondary_class())
-    .padding([0.0, space::XS])
-    .height(crate::design::line_body())
-    .on_press_maybe((!busy && blocked.is_none()).then_some(Action::Bot(row.id, BotAction::Enable)));
-    let button = match blocked {
-        Some(reason) => crate::interaction::disabled_tooltip(button, reason),
-        None => crate::interaction::tooltip(button, BotAction::Enable.label()),
-    };
-    // Its press opens the page, whose own button takes a press of its own:
-    // neither a double click nor a held Enter goes on to that.
-    let button = crate::interaction::closes_whole(
-        widget::Id::new(format!("automations.paused.{}.{selected}", row.id)),
-        crate::interaction::presses_once(button),
-    );
-    // The word ends where the other rows' do. Space presses it rather than
-    // the row around it.
-    widget::container(crate::interaction::space_presses(button))
-        .class(crate::design::transparent())
-        .padding(cosmic::iced::Padding::ZERO.right(-space::XS))
         .into()
 }
 
 fn run_button(row: &RunRow, busy: bool) -> Element<'static, Action> {
-    let mut lines = widget::column::with_capacity(2)
-        .spacing(space::XXS)
-        .push(crate::design::body(row.label.clone()));
-    let mut name = row.label.clone();
-    if let Some(outcome) = &row.outcome {
-        lines = lines.push(crate::ui_controls::FadeText::caption(outcome.clone()));
-        name.push_str(". ");
-        name.push_str(outcome);
+    let mut line = crate::ui_controls::list_row(None, row.title.clone())
+        .icon_element(state_icon(row.state))
+        .name(row.name.clone())
+        .on_press_maybe((!busy).then_some(Action::Run(row.id)));
+    if !row.caption.is_empty() {
+        line = line.caption(row.caption.clone());
     }
-    widget::button::custom(lines)
-        .name(name)
-        .padding([space::XS, crate::design::list::INSET])
-        .class(crate::sidebar::sidebar_button_style(false))
-        .height(Length::Shrink)
-        .width(Length::Fill)
-        .on_press_maybe((!busy).then_some(Action::Run(row.id)))
-        .into()
+    if !row.at.is_empty() {
+        line = line.title_trailing(
+            crate::design::caption(row.at.clone())
+                .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
+        );
+    }
+    line.into()
 }
 
 fn build_runs(props: &RunsProps) -> Element<'static, Action> {
@@ -605,7 +365,6 @@ fn build_runs(props: &RunsProps) -> Element<'static, Action> {
             .iter()
             .map(|row| crate::ui_controls::owned(row.id, run_button(row, props.busy))),
     )
-    .spacing(space::XXS)
     .width(Length::Fill)
     .into()
 }
@@ -724,7 +483,7 @@ mod tests {
         let mut state = populated();
         let cache = frame(&state, 900.0, Cache::new(), &mut renderer);
         let (built, derived) = (builds(), derivations());
-        assert!(built > 0 && derived > 0, "both lists were drawn");
+        assert!(built > 0 && derived > 0, "the runs were drawn");
 
         let mut cache = frame(&state, 900.0, cache, &mut renderer);
         state.set_labels(Vec::new(), true);
@@ -739,31 +498,9 @@ mod tests {
         assert_eq!((builds(), derivations()), (built, derived));
 
         // Something they say changing does.
-        let paused = state.rows[1].id;
-        state.rows[1].enabled = false;
-        state.set_unseen_pauses(BTreeSet::from([paused]));
+        state.history[1].state = FiringState::Failed;
         frame(&state, 900.0, cache, &mut renderer);
-        assert_eq!(derivations(), derived + 1, "only the automations' rows");
-        assert_eq!(builds(), built + 1);
-    }
-
-    #[test]
-    fn rows_follow_the_search_and_the_minute() {
-        let mut state = populated();
-        let at = |second| {
-            Calendar::new(
-                jiff::Timestamp::from_second(second).unwrap(),
-                jiff::tz::TimeZone::UTC,
-            )
-        };
-        let first = state.automation_rows(&at(6_000));
-        assert_eq!(first.len(), PAGE);
-        assert!(Rc::ptr_eq(&first, &state.automation_rows(&at(6_059))));
-        assert!(!Rc::ptr_eq(&first, &state.automation_rows(&at(6_060))));
-        state.update(Action::Search("automation 07".into()));
-        let found = state.automation_rows(&at(6_060));
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].name, "Automation 07");
+        assert_eq!((builds(), derivations()), (built + 1, derived + 1));
     }
 
     fn received(state: &mut State, sequence: u64, response: Response) -> Option<Effect> {
@@ -793,15 +530,15 @@ mod tests {
     }
 
     /// What the pane goes on to ask for is known when it asks for the
-    /// automation, so it can all be read in one round trip. The row is
-    /// marked before that.
+    /// automation, so it can all be read in one round trip. Its name
+    /// shows before that.
     #[test]
     fn an_automation_opens_with_only_the_reads_foreseen() {
         let mut state = populated();
         state.selected = None;
         let opened = owner(3);
         let effect = state.update(Action::Select(opened.id));
-        assert_eq!(state.current_row(), Some(opened.id));
+        assert_eq!(state.opening(), Some(opened.id));
         let foreseen = state.read_with();
         let asked = answered(&mut state, effect, &opened);
         assert_eq!(asked[0], Request::Show { id: opened.id });
@@ -846,7 +583,7 @@ mod tests {
         // Opening it once more doesn't lift that.
         state.reopened();
         assert!(!editable(&state));
-        assert_eq!(state.header_progress(false), Some("Refreshing automation…"));
+        assert_eq!(state.header_progress(false), Some("Refreshing bot…"));
         let shown = state.selected.clone().unwrap();
         answered(&mut state, effect, &shown);
         assert!(editable(&state));

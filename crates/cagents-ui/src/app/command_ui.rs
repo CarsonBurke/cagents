@@ -283,7 +283,6 @@ impl Cagents {
                 super::palette_ui::command_run::Chosen::from_command(&command),
             ),
             Some(Effect::OpenAgent(id)) => self.open_command_agent(id),
-            Some(Effect::Show(section)) => self.update_automation_ui(section.enter()),
             Some(Effect::Reload) => {
                 self.commands.catalog = Catalog::Reading;
                 let _ = self

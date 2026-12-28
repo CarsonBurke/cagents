@@ -3349,6 +3349,7 @@ impl Cagents {
             Message::CandidatesSelection(action) => self.update_candidates_selection(action),
             Message::MergePullRequest(action) => self.update_merge_pull_request(action),
             Message::Steward(action) => self.update_steward_ui(action),
+            Message::BotChatFound(found) => self.bot_chat_found(found),
             Message::BranchUi(action) => self.update_branch_ui(action),
             Message::AccountUi(action) => {
                 let task = self.update_account_ui(action);

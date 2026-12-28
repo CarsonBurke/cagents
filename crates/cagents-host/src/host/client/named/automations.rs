@@ -323,6 +323,7 @@ mod tests {
             project_agnostic: false,
             trigger_label: None,
             trigger_count: 0,
+            runs_by_hand: None,
             channel: None,
             reuse_agent: None,
         };

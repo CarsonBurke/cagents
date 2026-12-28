@@ -2939,6 +2939,10 @@ pub struct Summary {
     /// Reused persistent agent owned by this bot, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reuse_agent: Option<AgentId>,
+    /// As [`Definition::can_run_manually`] has it. Absent from a daemon that
+    /// doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_by_hand: Option<bool>,
 }
 
 fn is_zero_usize(value: &usize) -> bool {
@@ -2971,6 +2975,7 @@ impl Automation {
             project_agnostic: self.definition.bot.project_agnostic,
             trigger_label: Some(redacted_when.trigger_summary()),
             trigger_count: 1 + self.definition.bot.extra_triggers.len(),
+            runs_by_hand: Some(self.definition.can_run_manually()),
             channel: self.channel,
             reuse_agent: self.reuse_agent,
         }

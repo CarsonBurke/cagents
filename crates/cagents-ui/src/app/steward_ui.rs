@@ -254,46 +254,46 @@ impl Cagents {
                 }
             },
             Action::OpenedRun { place, result } => match result {
-                Ok(OpenedRun::Saved(entry)) => {
-                    if self.workspace_inputs_blocked() || self.navigation_completion_blocked() {
-                        Task::none()
-                    } else {
-                        self.resume_saved_conversation(*entry)
-                    }
+                Ok(opened) => self.show_opened_run(opened),
+                Err(error) => {
+                    self.steward_change_failed(place, "The run’s chat couldn’t be opened.", error)
                 }
-                Ok(OpenedRun::Run { agent, active }) => {
-                    if self.workspace_inputs_blocked() || self.navigation_completion_blocked() {
-                        Task::none()
-                    } else {
-                        let card_id = CardId::from_uuid(agent.id.as_uuid());
-                        let returning_as_chat = matches!(
-                            agent.session,
-                            Some(crate::agent_execution::HostedSession::Chat(_))
-                        ) && agent.console.is_none();
-                        if let Some(closed) = self
-                            .closed_pane(card_id)
-                            .filter(|card| {
-                                !(if returning_as_chat {
-                                    cagents_window_store::card_may_return_as_chat(card)
-                                } else {
-                                    cagents_window_store::chat_may_return(card)
-                                })
+            },
+        }
+    }
+
+    /// Shows the chat a run was found to have, or says why it has none.
+    pub(super) fn show_opened_run(&mut self, opened: OpenedRun) -> Task<Message> {
+        match opened {
+            OpenedRun::Saved(entry) => {
+                if self.workspace_inputs_blocked() || self.navigation_completion_blocked() {
+                    Task::none()
+                } else {
+                    self.resume_saved_conversation(*entry)
+                }
+            }
+            OpenedRun::Run { agent, active } => {
+                if self.workspace_inputs_blocked() || self.navigation_completion_blocked() {
+                    Task::none()
+                } else {
+                    let card_id = CardId::from_uuid(agent.id.as_uuid());
+                    let returning_as_chat = matches!(
+                        agent.session,
+                        Some(crate::agent_execution::HostedSession::Chat(_))
+                    ) && agent.console.is_none();
+                    if let Some(closed) = self
+                        .closed_pane(card_id)
+                        .filter(|card| {
+                            !(if returning_as_chat {
+                                cagents_window_store::card_may_return_as_chat(card)
+                            } else {
+                                cagents_window_store::chat_may_return(card)
                             })
-                            .cloned()
-                        {
-                            if active || self.steward_run_is_active(agent.id) {
-                                if let Some(task) = self.reveal_closed_chat_elsewhere(&closed) {
-                                    task
-                                } else {
-                                    self.status = Some(TransientNotice::warning(
-                                        Raised::Asked,
-                                        "This agent's pane was closed in this window.",
-                                    ));
-                                    Task::none()
-                                }
-                            } else if let Some(saved) = self.saved_chat_of_agent(&agent) {
-                                self.resume_saved_conversation(saved)
-                            } else if let Some(task) = self.try_reopen_closed_chat(&closed, true) {
+                        })
+                        .cloned()
+                    {
+                        if active || self.steward_run_is_active(agent.id) {
+                            if let Some(task) = self.reveal_closed_chat_elsewhere(&closed) {
                                 task
                             } else {
                                 self.status = Some(TransientNotice::warning(
@@ -302,19 +302,26 @@ impl Cagents {
                                 ));
                                 Task::none()
                             }
+                        } else if let Some(saved) = self.saved_chat_of_agent(&agent) {
+                            self.resume_saved_conversation(saved)
+                        } else if let Some(task) = self.try_reopen_closed_chat(&closed, true) {
+                            task
                         } else {
-                            self.open_agent_pane(&agent, "").unwrap_or_else(Task::none)
+                            self.status = Some(TransientNotice::warning(
+                                Raised::Asked,
+                                "This agent's pane was closed in this window.",
+                            ));
+                            Task::none()
                         }
+                    } else {
+                        self.open_agent_pane(&agent, "").unwrap_or_else(Task::none)
                     }
                 }
-                Ok(OpenedRun::Unavailable(reason)) => {
-                    self.status = Some(TransientNotice::warning(Raised::Asked, reason));
-                    Task::none()
-                }
-                Err(error) => {
-                    self.steward_change_failed(place, "The run’s chat couldn’t be opened.", error)
-                }
-            },
+            }
+            OpenedRun::Unavailable(reason) => {
+                self.status = Some(TransientNotice::warning(Raised::Asked, reason));
+                Task::none()
+            }
         }
     }
 
@@ -445,7 +452,7 @@ impl Cagents {
         let allow_saved = !run_active;
         iced::Task::future(async move {
             tokio::task::spawn_blocking(move || {
-                open_steward_run(
+                find_run_chat(
                     store.as_deref(),
                     context,
                     card_id,
@@ -461,25 +468,12 @@ impl Cagents {
             })
         })
         .then(move |outcome| match outcome {
-            Ok((opened, labels, opened_model)) => {
-                let labels = if labels.is_empty() {
-                    Task::none()
-                } else {
-                    cosmic::task::message(Message::WorkspaceModelObserved(Box::new(
-                        super::workspace_model_sync::ModelUpdate::AgentLabels(labels),
-                    )))
-                };
-                let model = opened_model.map_or_else(Task::none, |model| {
-                    cosmic::task::message(Message::WorkspaceModelObserved(Box::new(
-                        super::workspace_model_sync::ModelUpdate::Read(model),
-                    )))
-                });
-                let done = cosmic::task::message(Message::Steward(Action::OpenedRun {
+            Ok((opened, labels, opened_model)) => seen_with_run(labels, opened_model).chain(
+                cosmic::task::message(Message::Steward(Action::OpenedRun {
                     place: place.clone(),
                     result: Ok(opened),
-                }));
-                labels.chain(model).chain(done)
-            }
+                })),
+            ),
             Err(error) => cosmic::task::message(Message::Steward(Action::OpenedRun {
                 place: place.clone(),
                 result: Err(error),
@@ -565,7 +559,7 @@ fn marked_notice(label: &str, queue: &Queue, item: &ItemRef) -> TransientNotice 
                 ))
                 .with_details(note.clone()),
                 (None, _) => warning(format!(
-                    "Queued “{label}”{how}, but no automation that is on takes it."
+                    "Queued “{label}”{how}, but no bot that is on takes it."
                 )),
             }
         }
@@ -618,23 +612,40 @@ fn mark_worktree(
     Err("Work doesn’t list this worktree.".to_owned())
 }
 
-type StewardRunLookup = (
+pub(super) type RunChatLookup = (
     OpenedRun,
     Vec<(crate::model::AgentId, String)>,
     Option<crate::workspace_model::WorkspaceModel>,
 );
 
-/// Looks up a steward run's chat off the update thread: first in this window's
-/// saved chats, then via the background service's firing detail so finished
-/// runs that were never opened in this window can still be opened.
-fn open_steward_run(
+/// Takes in what was read along with a run's chat, which has to be here before
+/// that is shown.
+pub(super) fn seen_with_run(
+    labels: Vec<(crate::model::AgentId, String)>,
+    opened_model: Option<crate::workspace_model::WorkspaceModel>,
+) -> Task<Message> {
+    use super::workspace_model_sync::ModelUpdate;
+    let observed =
+        |update| cosmic::task::message(Message::WorkspaceModelObserved(Box::new(update)));
+    let labels = if labels.is_empty() {
+        Task::none()
+    } else {
+        observed(ModelUpdate::AgentLabels(labels))
+    };
+    labels.chain(opened_model.map_or_else(Task::none, |model| observed(ModelUpdate::Read(model))))
+}
+
+/// Looks up a run's chat off the update thread: first in this window's saved
+/// chats, then via the background service's firing detail so finished runs that
+/// were never opened in this window can still be opened.
+pub(super) fn find_run_chat(
     store: Option<&crate::persistence::StateStore>,
     context: super::automation_ui::transport::Context,
     card_id: CardId,
     firing: uuid::Uuid,
     opens_writable_pane: bool,
     allow_saved: bool,
-) -> Result<StewardRunLookup, String> {
+) -> Result<RunChatLookup, String> {
     if allow_saved
         && let Some(store) = store
         && let Ok(saved) = store.saved_conversations()
@@ -687,8 +698,10 @@ fn unavailable_steward_run(detail: &crate::automations::RunDetail) -> &'static s
         return "This run's chat is still starting.";
     }
     match &detail.agent {
-        None => "This run ended before its chat started. Check Automations for its details.",
-        Some(_) => "This run has no saved chat to open. Check Automations for its details.",
+        None => {
+            "This run ended before its chat started. Its details are in Run history under Bots."
+        }
+        Some(_) => "This run has no saved chat to open. Its details are in Run history under Bots.",
     }
 }
 
@@ -872,7 +885,7 @@ mod tests {
         };
         assert_eq!(
             said(&entry),
-            "Queued “fix/zoom”, but no automation that is on takes it."
+            "Queued “fix/zoom”, but no bot that is on takes it."
         );
         entry.automation = Some(Taker {
             id: uuid::Uuid::new_v4(),
@@ -1017,7 +1030,7 @@ mod tests {
         }));
 
         let unavailable =
-            "This run ended before its chat started. Check Automations for its details.";
+            "This run ended before its chat started. Its details are in Run history under Bots.";
         drop(app.update_steward_ui(Action::OpenedRun {
             place: Place::Candidates(Vec::new()),
             result: Ok(OpenedRun::Unavailable(unavailable)),

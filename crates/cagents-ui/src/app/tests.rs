@@ -20079,6 +20079,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
     core.window.border_padding = Some(0);
 
     Cagents {
+        bot_chat_sought: None,
         startup_gate: startup_gate::State::default(),
         decision_inbox: decision_inbox::State::default(),
         workspace,

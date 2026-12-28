@@ -634,7 +634,7 @@ fn placement_description(proposal: &crate::automations::Proposal) -> String {
                 .as_deref()
                 .unwrap_or("Selected channel")
         ),
-        None => "New channel named after this automation".into(),
+        None => "New channel named after this bot".into(),
     }
 }
 
@@ -1101,8 +1101,8 @@ impl Cagents {
         }
     }
 
-    /// Synchronizes the Commands and Automations panes' waiting lists and
-    /// shared section-tab badges from the single `available` proposal list.
+    /// Gives the Commands view and the sidebar's list of bots what waits for
+    /// approval, from the single `available` proposal list.
     pub(super) fn sync_pending_proposal_views(&mut self) {
         let mut automation_summaries = Vec::new();
         let mut command_summaries = Vec::new();
@@ -1120,13 +1120,9 @@ impl Cagents {
                 }
             }
         }
-        let automation_count = automation_summaries.len();
-        let command_count = command_summaries.len();
-        self.commands
-            .pane
-            .set_proposals(&command_summaries, automation_count);
-        self.automation_ui
-            .set_pending_requests(&automation_summaries, command_count);
+        self.commands.pane.set_proposals(&command_summaries);
+        self.automation_ui.set_proposals(&automation_summaries);
+        self.sync_sidebar_bots();
     }
 
     /// Finds the pane each offered request shows in, the one holding the
@@ -1876,14 +1872,14 @@ impl Cagents {
                                 TransientNotice::success(
                                     Raised::Asked,
                                     shown_line(format!(
-                                        "Enabled automation {}",
+                                        "Enabled bot {}",
                                         automation.definition.name
                                     )),
                                 )
                             }
                             (Proposal::Automation(_), _) => TransientNotice::warning(
                                 Raised::Asked,
-                                "Automation request declined; no schedule was created",
+                                "Request declined; no bot was created",
                             ),
                             (Proposal::Command(command), ProposalState::Approved { .. }) => {
                                 TransientNotice::success(
@@ -2601,7 +2597,7 @@ pub(super) mod tests {
         let mut proposal = proposal();
         assert_eq!(
             placement_description(&proposal),
-            "New channel named after this automation"
+            "New channel named after this bot"
         );
         let id = crate::model::ChannelId::new();
         proposal.definition.agent.target.placement = Some(Placement::Channel(id));

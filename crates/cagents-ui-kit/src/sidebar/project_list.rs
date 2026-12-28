@@ -327,10 +327,10 @@ pub(super) fn view_inner<'a>(
 
     if state.nav.bot_mode {
         content = content.push(
-            widget::container(bots::bot_mode_header(&model.bots, compact, modal_open))
+            widget::container(bots::bot_mode_header(&state.nav, compact, modal_open))
                 .padding([0.0, space::XS]),
         );
-        if !compact {
+        if !compact && state.nav.bot_search_open {
             content = content.push(
                 widget::container(bots::bot_mode_search(&model.bots, state, modal_open))
                     .class(theme::Container::Primary)
@@ -342,6 +342,7 @@ pub(super) fn view_inner<'a>(
         }
         content = content.push(bots::bot_mode_list(
             &model.bots,
+            &model.bot_list,
             &state.nav,
             compact,
             modal_open,
@@ -448,6 +449,7 @@ pub(super) fn view_inner<'a>(
     let search_open = !compact && !modal_open && state.nav.controls_expanded;
     let bot_mode_open = !modal_open && state.nav.bot_mode;
     let bot_query_non_empty = bot_mode_open && !state.nav.bot_query.is_empty();
+    let bot_search_open = bot_mode_open && !compact && state.nav.bot_search_open;
     design::docked_primary_layer(
         crate::interaction::layer(
             crate::interaction::focused_unclaimed_key(
@@ -460,6 +462,8 @@ pub(super) fn view_inner<'a>(
                     }
                     if bot_query_non_empty {
                         Some(SidebarAction::BotSearchChanged(String::new()))
+                    } else if bot_search_open {
+                        Some(SidebarAction::Bots(BotsAction::ToggleSearch))
                     } else if bot_mode_open {
                         Some(SidebarAction::ExitBotMode)
                     } else if search_open {

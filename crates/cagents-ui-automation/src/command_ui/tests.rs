@@ -399,31 +399,6 @@ fn routing_names_the_account_and_why_it_was_chosen() {
     assert_eq!(account_label(&[], &account), "Codex signed-in account");
 }
 
-#[test]
-fn the_commands_view_heads_the_pane_with_the_automation_views_tabs() {
-    let state = State::default();
-    let tabs = state.view_tabs();
-    let labels: Vec<_> = tabs.iter().map(|tab| tab.label.as_ref()).collect();
-    assert_eq!(labels, ["Automations", "Run history", "Commands"]);
-    assert_eq!(
-        tabs.iter().map(|tab| tab.selected).collect::<Vec<_>>(),
-        [false, false, true]
-    );
-    assert!(matches!(
-        tabs[0].on_press,
-        Some(Action::Show(Section::Automations))
-    ));
-    assert!(matches!(
-        tabs[1].on_press,
-        Some(Action::Show(Section::RunHistory))
-    ));
-    assert!(
-        tabs[2].on_press.is_none(),
-        "with nothing open, Commands has nothing to return from"
-    );
-    assert_eq!(tabs[2].description, "Saved commands");
-}
-
 /// #3424: iced's own responsive wrapper offers nothing to assistive
 /// technology, which hid the whole pane from it.
 #[test]
@@ -432,8 +407,8 @@ fn the_commands_pane_is_in_the_accessibility_tree() {
     assert!(names.iter().any(|name| name == "New command"), "{names:?}");
 }
 
-/// #7962: in a pane beside a chat, the view tabs keep their room, and New
-/// command moves beneath them rather than run past the pane's edge.
+/// #7962: in a pane beside a chat, the title and New
+/// command keep their room rather than run past the pane's edge.
 #[test]
 fn every_header_control_stays_whole_inside_a_narrow_pane() {
     let state = State::default();
@@ -442,17 +417,10 @@ fn every_header_control_stays_whole_inside_a_narrow_pane() {
         1200.0,
         &[900.0, 360.0, 285.0, 220.0],
     );
-    for expected in [
-        "Automations and their schedules",
-        "Runs of every automation",
-        "Saved commands",
-        "New command",
-    ] {
-        assert!(
-            names.iter().any(|name| name.starts_with(expected)),
-            "{expected}: {names:?}"
-        );
-    }
+    assert!(
+        names.iter().any(|name| name.starts_with("New command")),
+        "{names:?}"
+    );
 }
 
 #[test]
@@ -467,19 +435,7 @@ fn selecting_a_command_proposal_delegates_to_shared_review_and_preserves_drafts(
         name: "Release check".into(),
         state: crate::proposals::ProposalState::Pending,
     };
-    state.set_proposals(std::slice::from_ref(&summary), 2);
-    let tabs = state.view_tabs();
-    assert_eq!(
-        tabs[0].count.as_ref().map(|(count, _)| count.as_ref()),
-        Some("2")
-    );
-    assert!(tabs[0].description.contains("2 waiting for approval"));
-    assert_eq!(
-        tabs[2].count.as_ref().map(|(count, _)| count.as_ref()),
-        Some("1")
-    );
-    assert!(tabs[2].description.contains("1 waiting for approval"));
-
+    state.set_proposals(std::slice::from_ref(&summary));
     // Reviewing a proposal via the shared modal does not clobber an active draft.
     state.start_new();
     type_name(&mut state, "Unsaved work");

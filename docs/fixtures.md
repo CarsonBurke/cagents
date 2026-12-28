@@ -1026,7 +1026,7 @@ scripts/native-evidence env sh -c 'touch "$CAGENTS_EVIDENCE_FIXTURE/drop-automat
 The development daemon records the run as usual, consumes the marker and
 closes the UI's request connection before sending the acknowledgement.
 Wait for the accepted run to finish in **Run history**. Return to the
-automation and choose **Retry run…** to check that history still has one
+automation and choose **Retry run** to check that history still has one
 row for that run. The marker
 applies to the next successful **Run now** from the native UI. Failed
 requests, CLI commands and subsequent retries keep their normal replies.

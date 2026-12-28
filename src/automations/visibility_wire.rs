@@ -71,6 +71,8 @@ struct BaselineSummary {
     channel: Option<ChannelId>,
     #[serde(skip)]
     reuse_agent: Option<AgentId>,
+    #[serde(skip)]
+    runs_by_hand: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -97,6 +97,11 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
                 })
     }
 
+    /// Its row, for a card that isn't a [`group`]'s.
+    pub fn shown(self) -> Element<'a, Message> {
+        self.view("")
+    }
+
     /// One row: the name, with what the choice depends on beneath it, and
     /// the control at the end of the line, centred on the two. The control
     /// moves beneath the name where the line can't hold both. The parts are
@@ -463,7 +468,7 @@ impl<'a, Message: Clone + 'a> Group<'a, Message> {
 }
 
 /// The settings of a group on one raised surface, parted by rules.
-fn card<'a, Message: 'a>(settings: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+pub fn card<'a, Message: 'a>(settings: Vec<Element<'a, Message>>) -> Element<'a, Message> {
     let mut rows = Vec::with_capacity(settings.len() * 2);
     for setting in settings {
         if !rows.is_empty() {
@@ -476,7 +481,35 @@ fn card<'a, Message: 'a>(settings: Vec<Element<'a, Message>>) -> Element<'a, Mes
                 .into(),
         );
     }
-    widget::container(widget::column::with_children(rows).width(Length::Fill))
+    surface(widget::column::with_children(rows).width(Length::Fill))
+}
+
+/// Rows that are pressed whole, such as runs, on a surface like a group's. Each
+/// brings its own padding, and its text starts where a setting's does.
+pub fn list_card<'a, Message: 'a>(rows: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    surface(widget::container(rows).padding(LIST_INSET))
+}
+
+/// What is left around the rows of a [`list_card`].
+const LIST_INSET: f32 = space::M - design::list::INSET;
+
+/// `content` under `title`, set apart as a [`group`]'s card is from its own.
+pub fn titled<'a, Message: 'a>(
+    title: &'a str,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    widget::column::with_children([
+        design::title(title).width(Length::Fill).into(),
+        content.into(),
+    ])
+    .spacing(space::S)
+    .width(Length::Fill)
+    .into()
+}
+
+/// The raised, bordered surface a card is.
+fn surface<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    widget::container(content)
         .padding(design::BORDER_WIDTH)
         .class(cosmic::theme::Container::custom(|theme| {
             widget::container::Style {

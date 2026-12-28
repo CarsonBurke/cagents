@@ -148,6 +148,10 @@ pub enum Action {
     OpenHistory {
         id: Uuid,
     },
+    /// It can't be turned on without the person reading its page.
+    ReviewBeforeEnabling {
+        id: Uuid,
+    },
     ToggleInstructions(Uuid),
     CopyCliCommand(Uuid),
     StartAddTrigger(Uuid),
@@ -177,14 +181,45 @@ pub enum Action {
     },
 }
 
-fn trigger_icon(when: &When) -> Icon {
-    match when {
-        When::Schedule(_) => Icon::Alarm,
-        When::PermissionPrompt { .. } => Icon::Permission,
-        When::PullRequestMerged { .. } => Icon::MergedPullRequest,
-        When::StewardQueue { .. } => Icon::List,
-        When::External { .. } => Icon::Send,
-        When::ShellCommand { .. } => Icon::Terminal,
+/// Turns on bot `id` if the person has agreed to just that before, and gives
+/// it as it then is; nothing where its page has to be read first.
+fn enable_agreed(
+    context: transport::Context,
+    id: Uuid,
+    saw: u64,
+) -> Result<Option<Automation>, String> {
+    let automation = send_show_request(context.clone(), id)?;
+    let send = |request: Request| {
+        let activity = super::request_failure::Activity::automation(&request);
+        let scoped = context.is_scoped();
+        let failed = |error| super::request_failure::message(error, activity, scoped);
+        let mut client = context.clone().connect(activity)?;
+        client.request_with_visibility(request).map_err(failed)
+    };
+    // A record that can't be read says nothing, so the page is.
+    let events = match send(Request::Audit {
+        id,
+        before: None,
+        limit: crate::automation_ui::AGREEMENT_EVENTS,
+    }) {
+        Ok(Response::Audit(page)) => page.events,
+        _ => return Ok(None),
+    };
+    if !crate::automation_ui::enables_unread(&automation, saw, &events) {
+        return Ok(None);
+    }
+    match send(Request::SetEnabled {
+        id,
+        revision: automation.revision,
+        enabled: true,
+        confirmed: true,
+        shown_command: None,
+    })? {
+        Response::Automation(updated) => Ok(Some(*updated)),
+        other => {
+            tracing::warn!(bot_id = %id, response = ?other, "unexpected daemon response while enabling bot");
+            Err("Couldn't enable the bot.".into())
+        }
     }
 }
 
@@ -468,11 +503,93 @@ impl Cagents {
         )
     }
 
+    /// The revision of bot `id` that its inspector shows.
+    fn drawn_revision(&self, id: Uuid) -> Option<u64> {
+        self.bot_inspector.cache.get(&id).map(|bot| bot.revision)
+    }
+
+    /// Opens bot `id`'s page with the keyboard on Enable, beside what that
+    /// would run.
+    fn review_before_enabling(&mut self, id: Uuid) -> Task<Message> {
+        let open = self.open_automation(id);
+        self.automation_ui.do_once_read(id, BotAction::Enable, None);
+        open
+    }
+
+    /// Turns on bot `id`, wherever the person is, if they agreed before to just
+    /// what it is and `saw` it so; otherwise its page shows what that would run.
+    pub(super) fn enable_bot(&mut self, id: Uuid, saw: u64) -> Task<Message> {
+        if self.refuse_workspace_write() || !self.bot_inspector.mutating.insert(id) {
+            return Task::none();
+        }
+        self.bot_inspector.errors.remove(&id);
+        let context = transport::Context::capture();
+        iced::Task::future(async move {
+            let result = tokio::task::spawn_blocking(move || enable_agreed(context, id, saw))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+            Message::BotInspector(match result {
+                Ok(None) => Action::ReviewBeforeEnabling { id },
+                result => Action::MutationFinished {
+                    id,
+                    was_enabled: false,
+                    changed_triggers: false,
+                    result: Arc::new(result),
+                },
+            })
+        })
+        .map(cosmic::Action::App)
+    }
+
+    /// Pauses bot `id`, wherever the person is.
+    pub(super) fn pause_bot(&mut self, id: Uuid) -> Task<Message> {
+        if self.refuse_workspace_write() || !self.bot_inspector.mutating.insert(id) {
+            return Task::none();
+        }
+        self.bot_inspector.errors.remove(&id);
+        let context = transport::Context::capture();
+        iced::Task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let automation = send_show_request(context.clone(), id)?;
+                let request = Request::SetEnabled {
+                    id,
+                    revision: automation.revision,
+                    enabled: false,
+                    confirmed: false,
+                    shown_command: None,
+                };
+                let activity = super::request_failure::Activity::automation(&request);
+                let scoped = context.is_scoped();
+                let failed =
+                    |error| super::request_failure::message(error, activity, scoped);
+                let mut client = context.connect(activity)?;
+                match client.request_with_visibility(request).map_err(failed)? {
+                    Response::Automation(updated) => Ok(Some(*updated)),
+                    other => {
+                        tracing::warn!(bot_id = %id, response = ?other, "unexpected daemon response while pausing bot");
+                        Err("Couldn't pause the bot.".into())
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+            Message::BotInspector(Action::MutationFinished {
+                id,
+                was_enabled: true,
+                changed_triggers: false,
+                result: Arc::new(result),
+            })
+        })
+        .map(cosmic::Action::App)
+    }
+
     pub(super) fn handle_bot_inspector(&mut self, action: Action) -> Task<Message> {
         if self.modal_is_open()
             && !matches!(
                 action,
-                Action::Loaded { .. } | Action::MutationFinished { .. }
+                Action::Loaded { .. }
+                    | Action::MutationFinished { .. }
+                    | Action::ReviewBeforeEnabling { .. }
             )
         {
             return Task::none();
@@ -535,55 +652,21 @@ impl Cagents {
                     })
                     .unwrap_or(false);
                 if !currently_enabled {
-                    // What it runs with is reviewed where every bot is turned on.
-                    let open = self.open_automation(id);
-                    self.automation_ui.do_once_read(id, BotAction::Enable);
-                    return open;
+                    return match self.drawn_revision(id) {
+                        Some(revision) => self.enable_bot(id, revision),
+                        None => self.review_before_enabling(id),
+                    };
                 }
-                self.bot_inspector.mutating.insert(id);
-                self.bot_inspector.errors.remove(&id);
-                let context = transport::Context::capture();
-                iced::Task::future(async move {
-                    let result = tokio::task::spawn_blocking(move || {
-                        let automation = send_show_request(context.clone(), id)?;
-                        let request = Request::SetEnabled {
-                            id,
-                            revision: automation.revision,
-                            enabled: false,
-                            confirmed: false,
-                            shown_command: None,
-                        };
-                        let activity = super::request_failure::Activity::automation(&request);
-                        let scoped = context.is_scoped();
-                        let failed =
-                            |error| super::request_failure::message(error, activity, scoped);
-                        let mut client = context.connect(activity)?;
-                        match client.request_with_visibility(request).map_err(failed)? {
-                            Response::Automation(updated) => Ok(Some(*updated)),
-                            other => {
-                                tracing::warn!(bot_id = %id, response = ?other, "unexpected daemon response while pausing bot");
-                                Err("Couldn't pause the bot.".into())
-                            }
-                        }
-                    })
-                    .await
-                    .unwrap_or_else(|error| Err(error.to_string()));
-                    Message::BotInspector(Action::MutationFinished {
-                        id,
-                        was_enabled: true,
-                        changed_triggers: false,
-                        result: Arc::new(result),
-                    })
-                })
-                .map(cosmic::Action::App)
+                self.pause_bot(id)
             }
             Action::RunNow { id } => {
                 if self.refuse_workspace_write() {
                     return Task::none();
                 }
                 // What it runs with is reviewed where every run by hand is.
+                let seen = self.drawn_revision(id);
                 let open = self.open_automation(id);
-                self.automation_ui.do_once_read(id, BotAction::Run);
+                self.automation_ui.do_once_read(id, BotAction::Run, seen);
                 open
             }
             Action::OpenEditor { id } => {
@@ -612,6 +695,10 @@ impl Cagents {
                 }
             }
             Action::OpenHistory { id } => self.open_automation(id),
+            Action::ReviewBeforeEnabling { id } => {
+                self.bot_inspector.mutating.remove(&id);
+                self.review_before_enabling(id)
+            }
             Action::ToggleInstructions(id) => {
                 if !self.bot_inspector.instructions_open.remove(&id) {
                     self.bot_inspector.instructions_open.insert(id);
@@ -816,6 +903,16 @@ impl Cagents {
                     }
                     Err(error) => {
                         self.bot_inspector.errors.insert(id, error.clone());
+                        // Asked from the sidebar, nothing in view may say so.
+                        if self.focused_bot_id() != Some(id) {
+                            self.status = Some(
+                                TransientNotice::warning(
+                                    Raised::Asked,
+                                    "The bot couldn’t be changed.",
+                                )
+                                .with_details(design::failure_cause(error)),
+                            );
+                        }
                     }
                 }
                 Task::none()
@@ -863,23 +960,31 @@ impl Cagents {
                 && a.definition.can_run_manually()
         });
 
-        // Keep the section header uncluttered at narrow inspector widths;
-        // primary quick actions sit in a compact wrapping row in the body.
+        // What is done with the bot is in the body, as on its page.
+        let (pin, pins) = if pinned {
+            ("Unpin", Icon::Check)
+        } else {
+            ("Pin", Icon::Pin)
+        };
+        let press =
+            |action, held: bool| (!modal_open && !held).then_some(Message::BotInspector(action));
         let controls: Vec<Element<'_, Message>> = vec![
-            crate::ui_controls::icon_button(Icon::Edit, "Edit bot")
+            crate::ui_controls::icon_button(pins, pin)
                 .compact()
-                .on_press_maybe(
-                    (!modal_open)
-                        .then_some(Message::BotInspector(Action::OpenEditor { id: bot_id })),
-                )
+                .on_press_maybe(press(
+                    Action::TogglePin {
+                        id: bot_id,
+                        pinned: !pinned,
+                    },
+                    busy,
+                ))
+                .into(),
+            crate::ui_controls::icon_button(Icon::Open, "Open the bot's page")
+                .compact()
+                .on_press_maybe(press(Action::OpenHistory { id: bot_id }, false))
                 .into(),
         ];
 
-        let count_tone = if !enabled {
-            CountTone::Warning
-        } else {
-            CountTone::Neutral
-        };
         let count_label = if !enabled {
             "Paused".to_owned()
         } else {
@@ -893,7 +998,6 @@ impl Cagents {
                 summary,
                 busy,
                 modal_open,
-                pinned,
                 enabled,
                 can_run_now,
             )
@@ -906,7 +1010,7 @@ impl Cagents {
                 .map(|a| crate::hidden_text::shown_line(&a.definition.name).into_owned())
                 .or_else(|| summary.map(|s| crate::hidden_text::shown_line(&s.name).into_owned())),
             spoken: Some("Bot settings and triggers".into()),
-            count: Some((count_label, count_tone)),
+            count: Some((count_label, CountTone::Neutral)),
             scope: None,
             description: Some(if enabled {
                 format!(
@@ -931,7 +1035,6 @@ impl Cagents {
         summary: Option<&'a crate::automations::Summary>,
         busy: bool,
         modal_open: bool,
-        pinned: bool,
         enabled: bool,
         can_run_now: bool,
     ) -> Element<'a, Message> {
@@ -940,41 +1043,30 @@ impl Cagents {
             .padding([space::XXS, design::list::GUTTER])
             .width(Length::Fill);
 
-        // Quick action row at the top of the body so narrow inspectors never
-        // crowd the section heading and badge.
+        let press =
+            |action, held: bool| (!modal_open && !held).then_some(Message::BotInspector(action));
+        // As its page has them.
         let mut actions: Vec<Element<'_, Message>> = Vec::with_capacity(3);
         if can_run_now {
             actions.push(
-                crate::ui_controls::button::secondary("Run now")
-                    .compact()
-                    .icon(Icon::Send)
-                    .on_press_maybe(
-                        (!busy && !modal_open)
-                            .then_some(Message::BotInspector(Action::RunNow { id: bot_id })),
-                    )
+                crate::ui_controls::button::secondary(BotAction::Run.label())
+                    .on_press_maybe(press(Action::RunNow { id: bot_id }, busy))
                     .into(),
             );
         }
         actions.push(
-            crate::ui_controls::button::secondary(if enabled { "Pause" } else { "Resume" })
-                .compact()
-                .icon(if enabled { Icon::Stop } else { Icon::Refresh })
-                .on_press_maybe(
-                    (!busy && !modal_open)
-                        .then_some(Message::BotInspector(Action::ToggleEnabled { id: bot_id })),
-                )
+            crate::ui_controls::button::secondary(BotAction::Edit.label())
+                .on_press_maybe(press(Action::OpenEditor { id: bot_id }, false))
                 .into(),
         );
+        let turns = if enabled {
+            crate::ui_controls::button::secondary(BotAction::Pause.label())
+        } else {
+            crate::ui_controls::button::primary(BotAction::Enable.label())
+        };
         actions.push(
-            crate::ui_controls::button::secondary(if pinned { "Unpin" } else { "Pin" })
-                .compact()
-                .icon(if pinned { Icon::Check } else { Icon::Plus })
-                .on_press_maybe((!busy && !modal_open).then_some(Message::BotInspector(
-                    Action::TogglePin {
-                        id: bot_id,
-                        pinned: !pinned,
-                    },
-                )))
+            turns
+                .on_press_maybe(press(Action::ToggleEnabled { id: bot_id }, busy))
                 .into(),
         );
         column = column.push(
@@ -986,105 +1078,67 @@ impl Cagents {
         if let Some(error) = self.bot_inspector.errors.get(&bot_id) {
             column = column.push(design::failure(error));
         }
-
-        // Concise identity & status line (no redundant pill clutter).
-        let mut meta = Vec::new();
-        if let Some(automation) = cached
-            && automation.definition.session_mode == crate::automations::SessionMode::Reuse
-        {
-            meta.push("Persistent chat");
-        }
         if let Some(reason) = cached
             .and_then(|a| a.paused_because.as_deref().or(a.blocked.as_deref()))
             .or_else(|| summary.and_then(|s| s.paused_because.as_deref().or(s.blocked.as_deref())))
         {
-            column = column.push(design::failure(reason));
-        }
-        if !meta.is_empty() {
-            column = column.push(
-                design::caption(meta.join(" · "))
-                    .class(cosmic::theme::Text::Custom(design::muted_text)),
-            );
+            column = column.push(design::body(reason));
         }
 
-        // Triggers list.
-        column = column.push(design::section_heading("Triggers"));
         if let Some(automation) = cached {
-            for (index, trigger) in automation.definition.all_triggers().enumerate() {
-                let label = trigger.trigger_summary();
-                let mut row = widget::row::with_capacity(3)
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill)
-                    .push(
-                        widget::icon(trigger_icon(trigger).handle())
-                            .size(design::ROW_ICON_SIZE)
-                            .class(cosmic::theme::Svg::custom(|theme| {
-                                cosmic::iced::widget::svg::Style {
-                                    color: Some(design::muted_icon_color(theme)),
-                                }
-                            })),
-                    )
-                    .push(
-                        widget::container(design::body(label))
-                            .width(Length::Fill)
-                            .align_x(Alignment::Start),
+            let calendar = crate::ui_controls::Calendar::now();
+            let facts = self.automation_ui.facts(automation, &calendar);
+            column = column.push(crate::automation_ui::facts_card(facts, |fact| {
+                let Some(index) = fact.trigger() else {
+                    return Vec::new();
+                };
+                let mut controls: Vec<Element<'_, Message>> = Vec::with_capacity(3);
+                let found = automation
+                    .trigger_notes
+                    .iter()
+                    .find(|note| note.index == index)
+                    .and_then(|note| note.holds.clone());
+                if let Some(found) = found {
+                    controls.push(
+                        crate::ui_controls::button::secondary("Discard what it found")
+                            .on_press_maybe(press(Action::DiscardFound { id: bot_id, found }, busy))
+                            .into(),
                     );
-                if trigger.is_external() {
-                    row = row.push(
+                }
+                let external = automation
+                    .definition
+                    .all_triggers()
+                    .nth(index)
+                    .is_some_and(When::is_external);
+                if external {
+                    controls.push(
                         crate::ui_controls::icon_button(
                             Icon::Copy,
                             "Copy `cagents bot trigger` command",
                         )
                         .compact()
-                        .on_press_maybe(
-                            (!modal_open)
-                                .then_some(Message::BotInspector(Action::CopyCliCommand(bot_id))),
-                        ),
+                        .on_press_maybe(press(Action::CopyCliCommand(bot_id), false))
+                        .into(),
                     );
                 }
-                if index > 0 {
-                    row = row.push(
+                if let Some(extra_index) = index.checked_sub(1) {
+                    let remove = Action::RemoveExtraTrigger {
+                        id: bot_id,
+                        expected_revision: automation.revision,
+                        extra_index,
+                    };
+                    controls.push(
                         crate::ui_controls::icon_button(Icon::Close, "Remove trigger")
                             .compact()
-                            .on_press_maybe((!busy && !modal_open).then_some(
-                                Message::BotInspector(Action::RemoveExtraTrigger {
-                                    id: bot_id,
-                                    expected_revision: automation.revision,
-                                    extra_index: index - 1,
-                                }),
-                            )),
+                            .on_press_maybe(press(remove, busy))
+                            .into(),
                     );
                 }
-                column = column.push(row);
-                if let Some(note) = automation
-                    .trigger_notes
-                    .iter()
-                    .find(|note| note.index == index)
-                {
-                    column = column.push(design::caption(note.said.as_str()));
-                    if let Some(found) = &note.holds {
-                        column = column.push(
-                            crate::ui_controls::button::secondary("Discard what it found")
-                                .on_press_maybe((!busy && !modal_open).then(|| {
-                                    Message::BotInspector(Action::DiscardFound {
-                                        id: bot_id,
-                                        found: found.clone(),
-                                    })
-                                })),
-                        );
-                    }
-                }
-            }
-        } else if let Some(summary) = summary {
-            let label = summary
-                .trigger_label
-                .clone()
-                .unwrap_or_else(|| "Loading triggers…".into());
-            column = column.push(design::caption(label));
+                controls
+            }));
         } else {
             column = column.push(
-                design::caption("Loading bot details…")
+                design::caption("Loading the bot…")
                     .class(cosmic::theme::Text::Custom(design::muted_text)),
             );
         }
@@ -1110,7 +1164,7 @@ impl Cagents {
             ));
         } else if supports_extra_triggers {
             column = column.push(
-                crate::ui_controls::button::secondary("+ Add trigger").on_press_maybe(
+                crate::ui_controls::button::secondary("Add trigger").on_press_maybe(
                     (!busy && !modal_open)
                         .then_some(Message::BotInspector(Action::StartAddTrigger(bot_id))),
                 ),
@@ -1132,25 +1186,6 @@ impl Cagents {
                 ),
             );
             if open_instructions {
-                if let Some(cmd) = &automation.definition.command {
-                    let name = crate::hidden_text::shown_line(&cmd.name);
-                    let line = match cmd
-                        .input
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        Some(input) => format!(
-                            "Command: {name} ({})",
-                            crate::hidden_text::shown_line(input)
-                        ),
-                        None => format!("Command: {name}"),
-                    };
-                    column = column.push(
-                        design::caption(line)
-                            .class(cosmic::theme::Text::Custom(design::muted_text)),
-                    );
-                }
                 let prompt = format_instructions_preview(&automation.definition.prompt);
                 if !prompt.is_empty() {
                     column = column.push(
@@ -1158,21 +1193,11 @@ impl Cagents {
                             .class(cosmic::theme::Text::Custom(design::muted_text)),
                     );
                 }
-                let dir = &automation.definition.agent.target.directory;
-                if !dir.as_os_str().is_empty() {
-                    column = column.push(
-                        design::caption(format!(
-                            "Workspace: {}",
-                            crate::ui_controls::display_path(dir)
-                        ))
-                        .class(cosmic::theme::Text::Custom(design::muted_text)),
-                    );
-                }
             }
         }
 
         column = column.push(
-            crate::ui_controls::button::secondary("View run history").on_press_maybe(
+            crate::ui_controls::button::secondary("See its runs").on_press_maybe(
                 (!modal_open).then_some(Message::BotInspector(Action::OpenHistory { id: bot_id })),
             ),
         );
@@ -1434,6 +1459,7 @@ mod tests {
             project_agnostic: true,
             trigger_label: Some("wacli-ai".into()),
             trigger_count: 2,
+            runs_by_hand: None,
             channel: None,
             reuse_agent: None,
         };
@@ -1560,6 +1586,7 @@ mod tests {
             project_agnostic: true,
             trigger_label: None,
             trigger_count: 1,
+            runs_by_hand: None,
             channel: None,
             reuse_agent: Some(crate::model::AgentId::from_uuid(pa_card.as_uuid())),
         };
@@ -1699,65 +1726,77 @@ mod tests {
     #[test]
     fn starting_a_bot_from_its_inspector_goes_by_what_was_agreed_to() {
         use crate::automations::{LifecycleActor, LifecycleCause, LifecycleEvent, LifecyclePage};
-        for resumes in [true, false] {
-            for agreed in [true, false] {
-                let mut app = crate::app::tests::context_inspector_test_app(true);
-                let mut bot = crate::automation_ui::test_support::automation();
-                bot.enabled = false;
-                app.bot_inspector.cache.insert(bot.id, bot.clone());
-                drop(app.handle_bot_inspector(if resumes {
-                    Action::ToggleEnabled { id: bot.id }
-                } else {
-                    Action::RunNow { id: bot.id }
-                }));
-                assert!(app.bot_inspector.mutating.is_empty(), "nothing is sent yet");
-                assert!(app.automation_ui.showing_for_test());
+        for agreed in [true, false] {
+            let mut app = crate::app::tests::context_inspector_test_app(true);
+            let mut bot = crate::automation_ui::test_support::automation();
+            bot.enabled = false;
+            app.bot_inspector.cache.insert(bot.id, bot.clone());
+            drop(app.handle_bot_inspector(Action::RunNow { id: bot.id }));
+            assert!(app.bot_inspector.mutating.is_empty(), "nothing is sent yet");
+            assert!(app.automation_ui.showing_for_test());
 
-                let event = LifecycleEvent {
-                    sequence: 1,
-                    automation: bot.id,
-                    revision: bot.revision,
-                    occurred_ms: 1,
-                    cause: if agreed {
-                        LifecycleCause::Enabled
-                    } else {
-                        LifecycleCause::Edited
-                    },
-                    actor: LifecycleActor::UserManagement,
-                    enabled: agreed,
-                    blocked: false,
-                    firing: None,
-                };
-                let sequence = app.automation_ui.in_flight_for_test().expect("it is read");
-                let receive = |app: &mut Cagents, sequence, response| {
-                    drop(app.update(Message::AutomationReceived {
-                        sequence,
-                        result: Arc::new(Ok(response)),
-                        receipt_source: None,
-                        open_from: None,
-                    }));
-                };
-                receive(
-                    &mut app,
+            let event = LifecycleEvent {
+                sequence: 1,
+                automation: bot.id,
+                revision: bot.revision,
+                occurred_ms: 1,
+                cause: if agreed {
+                    LifecycleCause::Enabled
+                } else {
+                    LifecycleCause::Edited
+                },
+                actor: LifecycleActor::UserManagement,
+                enabled: agreed,
+                blocked: false,
+                firing: None,
+            };
+            let sequence = app.automation_ui.in_flight_for_test().expect("it is read");
+            let receive = |app: &mut Cagents, sequence, response| {
+                drop(app.update(Message::AutomationReceived {
                     sequence,
-                    Response::Automation(Box::new(bot.clone())),
-                );
-                let record = app
-                    .automation_ui
-                    .in_flight_for_test()
-                    .expect("and its record");
-                assert_ne!(record, sequence);
-                assert!(!app.automation_ui.starting_for_test());
-                let page = LifecyclePage {
-                    events: vec![event],
-                    next: None,
-                    earlier_events_unavailable: false,
-                };
-                receive(&mut app, record, Response::Audit(page));
-                assert_eq!(app.automation_ui.starting_for_test(), agreed);
-                assert!(app.automation_ui.question().is_none());
-            }
+                    result: Arc::new(Ok(response)),
+                    receipt_source: None,
+                    open_from: None,
+                }));
+            };
+            receive(
+                &mut app,
+                sequence,
+                Response::Automation(Box::new(bot.clone())),
+            );
+            let record = app
+                .automation_ui
+                .in_flight_for_test()
+                .expect("and its record");
+            assert_ne!(record, sequence);
+            assert!(!app.automation_ui.starting_for_test());
+            let page = LifecyclePage {
+                events: vec![event],
+                next: None,
+                earlier_events_unavailable: false,
+            };
+            receive(&mut app, record, Response::Audit(page));
+            assert_eq!(app.automation_ui.starting_for_test(), agreed);
+            assert!(app.automation_ui.question().is_none());
         }
+    }
+
+    /// Enable from a row or the inspector leaves the pane alone, unless what it
+    /// would run has to be read first.
+    #[test]
+    fn enabling_a_bot_opens_its_page_only_to_read_it() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let mut bot = crate::automation_ui::test_support::automation();
+        bot.enabled = false;
+        app.bot_inspector.cache.insert(bot.id, bot.clone());
+        drop(app.handle_bot_inspector(Action::ToggleEnabled { id: bot.id }));
+        assert!(app.bot_inspector.mutating.contains(&bot.id));
+        assert!(!app.automation_ui.showing_for_test());
+
+        drop(app.handle_bot_inspector(Action::ReviewBeforeEnabling { id: bot.id }));
+        assert!(app.bot_inspector.mutating.is_empty());
+        assert!(app.automation_ui.showing_for_test());
+        assert!(!app.automation_ui.starting_for_test(), "nothing is sent");
     }
 
     /// That another bot's draft is in the way is said until it isn't.

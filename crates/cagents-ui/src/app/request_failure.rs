@@ -81,12 +81,12 @@ impl Activity {
 
     fn verb(self) -> &'static str {
         match self {
-            Self::ViewAutomations => "view automations",
-            Self::ChangeAutomations => "change automations",
-            Self::ViewApprovals => "view automation requests",
-            Self::DecideApproval => "approve or decline automation requests",
-            Self::ViewLifecycle => "view this automation's history",
-            Self::RunAutomations => "run or cancel automations",
+            Self::ViewAutomations => "view bots",
+            Self::ChangeAutomations => "change bots",
+            Self::ViewApprovals => "view requests for new bots",
+            Self::DecideApproval => "approve or decline requests for new bots",
+            Self::ViewLifecycle => "view this bot's history",
+            Self::RunAutomations => "run or cancel bots",
             Self::ViewWork => "view Work",
             Self::PinWork => "change Work",
             Self::MergePullRequest => "merge this pull request",
@@ -339,23 +339,23 @@ mod tests {
         for (activity, expected) in [
             (
                 Activity::ViewAutomations,
-                "This window's agent session isn't allowed to view automations.",
+                "This window's agent session isn't allowed to view bots.",
             ),
             (
                 Activity::ChangeAutomations,
-                "This window's agent session isn't allowed to change automations.",
+                "This window's agent session isn't allowed to change bots.",
             ),
             (
                 Activity::ViewApprovals,
-                "This window's agent session isn't allowed to view automation requests.",
+                "This window's agent session isn't allowed to view requests for new bots.",
             ),
             (
                 Activity::DecideApproval,
-                "This window's agent session isn't allowed to approve or decline automation requests.",
+                "This window's agent session isn't allowed to approve or decline requests for new bots.",
             ),
             (
                 Activity::ViewLifecycle,
-                "This window's agent session isn't allowed to view this automation's history.",
+                "This window's agent session isn't allowed to view this bot's history.",
             ),
             (
                 Activity::PinWork,
@@ -403,13 +403,13 @@ mod tests {
             (Activity::PinWork, "Couldn't pin this card."),
             (
                 Activity::ViewApprovals,
-                "Couldn't view automation requests.",
+                "Couldn't view requests for new bots.",
             ),
             (
                 Activity::DecideApproval,
-                "Couldn't approve or decline automation requests.",
+                "Couldn't approve or decline requests for new bots.",
             ),
-            (Activity::ViewAutomations, "Couldn't view automations."),
+            (Activity::ViewAutomations, "Couldn't view bots."),
         ] {
             let internal = || ControlError::Remote {
                 code: ProtocolErrorCode::Internal,
@@ -489,9 +489,9 @@ mod tests {
             retryable: false,
         };
         let failure = Failure::control(error(), Activity::ChangeAutomations, true);
-        assert_eq!(failure.message, "Couldn't change automations.");
+        assert_eq!(failure.message, "Couldn't change bots.");
         assert!(failure.details.as_deref().unwrap().contains(store));
-        assert_eq!(failure.to_string(), "Couldn't change automations.");
+        assert_eq!(failure.to_string(), "Couldn't change bots.");
         let text = message(error(), Activity::ViewCandidates, false);
         assert_eq!(
             crate::design::failure_parts(&text),
@@ -515,7 +515,7 @@ mod tests {
             false,
         );
         let (sentence, report) = crate::design::failure_parts(&text);
-        assert_eq!(sentence, "Couldn't change automations.");
+        assert_eq!(sentence, "Couldn't change bots.");
         assert_eq!(report, Some(guidance));
         assert!(crate::design::failure_cause(&text).contains(guidance));
     }
@@ -543,7 +543,7 @@ mod tests {
         ];
         for (activity, expected) in [
             (Activity::ViewWork, "Couldn't view Work."),
-            (Activity::ChangeAutomations, "Couldn't change automations."),
+            (Activity::ChangeAutomations, "Couldn't change bots."),
             (Activity::ViewCandidates, "Couldn't view candidates."),
             (
                 Activity::ControlBrowser,

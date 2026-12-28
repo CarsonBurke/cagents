@@ -1,40 +1,25 @@
-//! What a row in the list offers to do with its automation: what the
+//! What a row in the sidebar offers to do with its automation: what the
 //! automation's own page does. A row says little of it, so it is read first,
 //! and what the person hasn't agreed to before is shown there to be agreed to.
 
 use super::*;
-use cosmic::widget::menu::{self, Item};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BotAction {
-    Run,
-    Enable,
-    Pause,
-    Edit,
-    Duplicate,
-    Remove,
+/// What a page does for a [`BotAction`].
+pub(super) trait OnPage {
+    fn opens_form(self) -> bool;
+    fn on_page(self, automation: &Automation) -> Option<Action>;
+    fn agreement(self, automation: &Automation) -> Agreement;
+    fn button_id(self) -> Option<widget::Id>;
 }
 
-impl BotAction {
-    /// What its control says.
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Run => "Run now",
-            Self::Enable => "Enable",
-            Self::Pause => "Pause",
-            Self::Edit => "Edit",
-            Self::Duplicate => "Duplicate",
-            Self::Remove => "Remove…",
-        }
-    }
-
-    pub(super) fn opens_form(self) -> bool {
+impl OnPage for BotAction {
+    fn opens_form(self) -> bool {
         matches!(self, Self::Edit | Self::Duplicate)
     }
 
     /// What the page of `automation` does for this, unless its control there
     /// can't be pressed.
-    pub(super) fn on_page(self, automation: &Automation) -> Option<Action> {
+    fn on_page(self, automation: &Automation) -> Option<Action> {
         let definition = &automation.definition;
         let blocked = automation.blocked.is_some();
         let active = automation.active_firing.is_some();
@@ -57,21 +42,8 @@ impl BotAction {
                 .then_some(Action::Remove),
         }
     }
-}
 
-/// Whether pressing for it away from the automation's page is enough to do it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Agreement {
-    /// It starts nothing, or what already runs unattended.
-    Given,
-    /// The person may have agreed to exactly this before.
-    OnRecord,
-    /// The person has to see it first.
-    Wanted,
-}
-
-impl BotAction {
-    pub(super) fn agreement(self, automation: &Automation) -> Agreement {
+    fn agreement(self, automation: &Automation) -> Agreement {
         if !matches!(self, Self::Run | Self::Enable) {
             Agreement::Given
         } else if automation.definition.command.is_some() {
@@ -85,13 +57,62 @@ impl BotAction {
     }
 
     /// Its button on the page, if what it starts is agreed to there.
-    pub(super) fn button_id(self) -> Option<widget::Id> {
+    fn button_id(self) -> Option<widget::Id> {
         match self {
             Self::Run => Some(run_button_id()),
             Self::Enable => Some(enable_button_id()),
             _ => None,
         }
     }
+}
+
+/// What is done with an automation once it is read, and at which revision the
+/// person saw it. What they haven't seen, they haven't agreed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Asked {
+    pub(super) action: BotAction,
+    pub(super) seen: Option<u64>,
+}
+
+impl Asked {
+    pub(super) fn agreement(self, automation: &Automation) -> Agreement {
+        let starts = matches!(self.action, BotAction::Run | BotAction::Enable);
+        if starts && self.seen != Some(automation.revision) {
+            Agreement::Wanted
+        } else {
+            self.action.agreement(automation)
+        }
+    }
+}
+
+/// How many of the newest lifecycle events say whether something was agreed to.
+pub const AGREEMENT_EVENTS: usize = PAUSE_CAUSE_EVENTS;
+
+/// Whether `automation` can be turned on without its page: it is what the
+/// person `saw`, and by its newest `events` they agreed to just that before.
+pub fn enables_unread(
+    automation: &Automation,
+    saw: u64,
+    events: &[crate::automations::LifecycleEvent],
+) -> bool {
+    let asked = Asked {
+        action: BotAction::Enable,
+        seen: Some(saw),
+    };
+    BotAction::Enable.on_page(automation).is_some()
+        && asked.agreement(automation) == Agreement::OnRecord
+        && agreed_before(automation, events)
+}
+
+/// Whether pressing for it away from the automation's page is enough to do it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Agreement {
+    /// It starts nothing, or what already runs unattended.
+    Given,
+    /// The person may have agreed to exactly this before.
+    OnRecord,
+    /// The person has to see it first.
+    Wanted,
 }
 
 /// Whether a person turned `automation` on as it is now, by its newest
@@ -138,111 +159,10 @@ impl Seen {
     }
 }
 
-/// What a listed automation's menu offers, as far as the list knows it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Offers {
-    id: Uuid,
-    enabled: bool,
-    blocked: bool,
-    /// Whether a run can be started by hand, unless it is blocked.
-    runs: Runs,
-    /// Why it can't be run by hand or removed now.
-    held: Option<&'static str>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Runs {
-    ByHand,
-    /// One that answers prompts looks for them, once it is on.
-    WhileOn,
-    /// Only what starts it says what a run is about.
-    No,
-}
-
-impl Offers {
-    pub(super) fn of(row: &Summary) -> Self {
-        use crate::automations::LifecycleCause::PrecheckInterrupted;
-        let blocked = row.blocked.is_some();
-        let interrupted = row.paused_because.is_some()
-            && row.paused_because.as_deref() == PrecheckInterrupted.why_paused(None);
-        let runs = match &row.event {
-            Some(When::PermissionPrompt { .. }) => Runs::WhileOn,
-            // One that an event starts may have a schedule beside that.
-            Some(When::PullRequestMerged { .. } | When::StewardQueue { .. })
-                if row.next.is_none() =>
-            {
-                Runs::No
-            }
-            _ => Runs::ByHand,
-        };
-        Self {
-            id: row.id,
-            enabled: row.enabled,
-            blocked,
-            runs,
-            held: held_reason(
-                blocked,
-                row.active_firing.is_some(),
-                interrupted.then_some(PrecheckInterrupted),
-            ),
-        }
-    }
-
-    /// Why it can't be turned on.
-    pub(super) fn enable_refused(self) -> Option<&'static str> {
-        self.held.filter(|_| self.blocked)
-    }
-
-    /// Its menu. While `busy`, nothing in it can be chosen.
-    pub(super) fn menu(self, busy: bool) -> Vec<menu::Tree<Action>> {
-        menu::items(&HashMap::new(), self.items(busy))
-    }
-
-    fn items(self, busy: bool) -> Vec<Item<Choice, &'static str>> {
-        let item = |action: BotAction, offered: bool| {
-            let choice = Choice(self.id, action);
-            if offered && !busy {
-                Item::Button(action.label(), None, choice)
-            } else {
-                Item::ButtonDisabled(action.label(), None, choice)
-            }
-        };
-        let mut items = Vec::with_capacity(7);
-        match self.runs {
-            Runs::ByHand => items.push(item(BotAction::Run, self.held.is_none())),
-            Runs::WhileOn => items.push(item(BotAction::Run, self.enabled && !self.blocked)),
-            Runs::No => {}
-        }
-        items.push(if self.enabled {
-            item(BotAction::Pause, true)
-        } else {
-            item(BotAction::Enable, !self.blocked)
-        });
-        items.extend([
-            item(BotAction::Edit, true),
-            item(BotAction::Duplicate, true),
-            Item::Divider,
-            item(BotAction::Remove, self.held.is_none()),
-        ]);
-        items
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Choice(Uuid, BotAction);
-
-impl menu::Action for Choice {
-    type Message = Action;
-
-    fn message(&self) -> Action {
-        Action::Bot(self.0, self.1)
-    }
-}
-
 impl State {
     /// Does `action` with the automation `id` at once where its page is
     /// open, and otherwise opens that and does it once it is read.
-    pub(super) fn act_on(&mut self, id: Uuid, action: BotAction) -> Option<Effect> {
+    pub(super) fn act_on(&mut self, id: Uuid, revision: u64, action: BotAction) -> Option<Effect> {
         let open = self
             .selected
             .as_ref()
@@ -250,12 +170,17 @@ impl State {
             .filter(|_| self.draft.is_none() && self.run.is_none() && !self.selected_unconfirmed());
         let Some(open) = open else {
             let read = self.apply(Action::Select(id));
-            self.do_once_read(id, action);
+            self.do_once_read(id, action, Some(revision));
             return read;
         };
-        // What it would start is on that page.
-        let asked = action.on_page(open)?;
-        self.apply(asked)
+        let pressed = action.on_page(open)?;
+        let starts = matches!(action, BotAction::Run | BotAction::Enable);
+        if starts && open.revision != revision {
+            // The page may show what the menu was drawn too early to know of.
+            self.focus = action.button_id();
+            return None;
+        }
+        self.apply(pressed)
     }
 
     /// Turns the open automation on, or runs it once, as it was `shown`.
@@ -335,22 +260,7 @@ const CHANGED_MEANWHILE: &str =
 #[cfg(test)]
 mod tests {
     use super::{super::test_support::automation, *};
-
-    /// What `automation`'s menu offers, and whether each can be chosen.
-    fn offered(automation: &Automation) -> Vec<(&'static str, bool)> {
-        Offers::of(&automation.summary(None))
-            .items(false)
-            .into_iter()
-            .filter_map(|item| match item {
-                Item::Button(label, _, choice) => {
-                    assert_eq!((choice.0, choice.1.label()), (automation.id, label));
-                    Some((label, true))
-                }
-                Item::ButtonDisabled(label, ..) => Some((label, false)),
-                _ => None,
-            })
-            .collect()
-    }
+    use cagents_ui_kit::bot::Offers;
 
     /// Whatever a row offers, the page does, and what it holds back, the page
     /// does too.
@@ -383,10 +293,10 @@ mod tests {
                 automation.enabled = enabled;
                 automation.active_firing = active.then(Uuid::new_v4);
                 automation.blocked = blocked.then(|| "Its run may still go on".into());
-                let offered = offered(&automation);
+                let offered: Vec<_> = Offers::of(&automation.summary(None)).listed().collect();
                 assert_eq!(offered.len(), 5, "{offered:?}");
                 for action in actions {
-                    let listed = offered.iter().find(|(label, _)| *label == action.label());
+                    let listed = offered.iter().find(|(listed, _)| *listed == action);
                     let page = action.on_page(&automation).is_some();
                     assert_eq!(
                         listed.is_some_and(|(_, on)| *on),
@@ -396,11 +306,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn nothing_in_a_rows_menu_can_be_chosen_while_the_pane_is_busy() {
-        let items = Offers::of(&automation().summary(None)).items(true);
-        assert!(!items.iter().any(|item| matches!(item, Item::Button(..))));
     }
 }
