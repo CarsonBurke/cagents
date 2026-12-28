@@ -415,7 +415,9 @@ def fetch_bundle(artifact, sha, work):
                    check=True, stdin=subprocess.DEVNULL)
     # Its file list says which older versions it can be told apart from, which its source knows.
     if subprocess.run(["git", "-C", SCRIPTS, "cat-file", "-e", f"{sha}^{{commit}}"], stderr=subprocess.DEVNULL).returncode:
-        subprocess.run(["git", "-C", SCRIPTS, "fetch", "-q", "--no-tags", "origin", sha], check=True, timeout=300)
+        # Its maintenance would go on in the background, in the service that has ended.
+        subprocess.run(["git", "-C", SCRIPTS, "-c", "maintenance.auto=false", "fetch", "-q", "--no-tags", "origin", sha],
+                       check=True, timeout=300)
     # It unpacks a gigabyte, where whatever is left of it goes with the rest.
     tool("release-files", "make", "--source-commit", sha, "--protocol", protocol, "--output", release, archive,
          env={**os.environ, "TMPDIR": str(work)})
