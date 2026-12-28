@@ -221,6 +221,8 @@ class Commands(unittest.TestCase):
             with patch.object(proof.Traffic, "KINDS", ("look",)):
                 traffic.check_waits(10.0, 300)
             self.assertEqual([kind for kind, _ in failures], expected)
+        self.assertEqual(failures[0][1], "one look took 20100 ms, and 150 ms before the switch; "
+                                         "it began -100 ms from the press")
         failures = []
         traffic.done = [("look", 9.9, 30.0, 0, "")]
         with patch.object(proof.Traffic, "KINDS", ("look",)):
@@ -1208,6 +1210,34 @@ class Restart(unittest.TestCase):
                 self.assertRaises(SystemExit) as refused:
             proof.main(["--version", "a=/nowhere", "--route", "a,a", "--restart"])
         self.assertEqual(refused.exception.code, 2)
+
+
+class Busy(unittest.TestCase):
+    """What the computer had to wait for, and the wait for it to have less to do."""
+
+    def test_the_shares_are_of_the_time_since(self):
+        totals = iter(({"cpu": 10.0, "io": 5.0}, {"cpu": 12.0, "io": 5.5, "memory": 1.0}))
+        clock = iter((100.0, 104.0))
+        with patch.object(proof.Stalls, "read", staticmethod(lambda: next(totals))), \
+                patch.object(proof.time, "monotonic", lambda: next(clock)):
+            self.assertEqual(proof.Stalls().shares(), {"cpu_stalled": 0.5, "io_stalled": 0.12})
+
+    def quiet(self, shares, patience):
+        now, left = [0.0], list(shares)
+
+        class Stalls:
+            def shares(self):
+                return left.pop(0)
+        with patch.object(proof, "Stalls", Stalls), patch.object(proof.time, "monotonic", lambda: now[0]), \
+                patch.object(proof.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds)):
+            return proof.wait_for_quiet(patience), len(left)
+
+    def test_a_switch_waits_for_a_quiet_moment_and_not_for_ever(self):
+        busy, calm = {"cpu_stalled": 0.5}, {"cpu_stalled": 0.1}
+        self.assertEqual(self.quiet([calm, busy], 60.0), ({"waited_s": 5, **calm}, 1))
+        self.assertEqual(self.quiet([busy, busy, calm], 60.0), ({"waited_s": 15, **calm}, 0))
+        self.assertEqual(self.quiet([busy] * 9, 20.0), ({"waited_s": 20, **busy}, 5))
+        self.assertEqual(self.quiet([{}, busy], 60.0), ({"waited_s": 5}, 1))  # nothing says how busy it is
 
 
 class Trial(unittest.TestCase):

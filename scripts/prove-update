@@ -68,6 +68,10 @@ FIRST_ANSWER_MS = 300
 # What an agent with too much to do answers, whether or not there is an update.
 QUEUE_FULL = re.compile(r"already has \d+ prompts waiting")
 USABLE_MS = 2000
+# From this share of the time on in which something waited for a CPU, what a switch takes says more about the computer
+# than about the version. The same two releases switched in 137 to 179 ms below it and in up to 478 ms above.
+BUSY = 0.2
+QUIET_SECONDS = 5.0
 # How long a new version is on trial: `TRIAL` in crates/cagents-host/src/supervisor.rs.
 TRIAL_SECONDS = 60.0
 # Maximum automatic switch tries before stopping: `MAX_SWITCH_TRIES` in crates/cagents-host/src/host/network.rs.
@@ -673,12 +677,14 @@ class Traffic:
             before, since = [], []
             for kind, started, ended, *_ in self.done:
                 if kind == what:
-                    (since if ended > pressed else before).append((ended - started) * 1000.0)
+                    (since if ended > pressed else before).append(((ended - started) * 1000.0, started - pressed))
             if not before:
                 self.fail("nothing_asked", f"no {what} ended before the switch, so none shows what it usually takes")
-            elif since and max(since) > 2 * max(before) + limit_ms:
+            elif since and max(since)[0] > 2 * max(before)[0] + limit_ms:
+                took, began = max(since)
                 self.fail("command_waited_too_long",
-                          f"one {what} took {max(since):.0f} ms, and {max(before):.0f} ms before the switch")
+                          f"one {what} took {took:.0f} ms, and {max(before)[0]:.0f} ms before the switch; "
+                          f"it began {began * 1000.0:+.0f} ms from the press")
 
     def first_success(self, after):
         """When a command that began after `after` was first answered well."""
@@ -959,12 +965,40 @@ class LinkWatch(threading.Thread):
         self.sample()
 
 
-def cpu_stall_ms():
-    """How long something on this computer has waited for a CPU since it started, or None if it doesn't say."""
-    try:
-        return int(re.search(r"^some .*total=(\d+)", Path("/proc/pressure/cpu").read_text())[1]) / 1000.0
-    except (OSError, TypeError):
-        return None
+class Stalls:
+    """The share of the time since this was made in which something on the computer waited for a CPU, the disk or
+    memory. Without those it doesn't say."""
+
+    def __init__(self):
+        self.began, self.before = time.monotonic(), self.read()
+
+    @staticmethod
+    def read():
+        totals = {}
+        for what in ("cpu", "io", "memory"):
+            try:
+                said = Path("/proc/pressure", what).read_text()
+                totals[what] = int(re.search(r"^some .*total=(\d+)", said)[1]) / 1e6
+            except (OSError, TypeError):
+                pass
+        return totals
+
+    def shares(self):
+        took = max(time.monotonic() - self.began, 1e-6)
+        return {f"{what}_stalled": round((total - self.before[what]) / took, 2)
+                for what, total in self.read().items() if what in self.before}
+
+
+def wait_for_quiet(patience):
+    """Wait until hardly anything has waited for a CPU for a while, at most `patience` seconds. Says how long it took
+    and how busy the computer was at last."""
+    began = time.monotonic()
+    while True:
+        stalls = Stalls()
+        time.sleep(QUIET_SECONDS)
+        shares, waited = stalls.shares(), time.monotonic() - began
+        if shares.get("cpu_stalled", 0.0) < BUSY or waited >= patience:
+            return {"waited_s": round(waited), **shares}
 
 
 def turns_in_hand(events, tokens, at=None):
@@ -1277,10 +1311,15 @@ class Proof(torture.TortureRun):
 
     def before_snapshots(self, kill_index):
         self.get_ready(kill_index)
+        self.before_switch = wait_for_quiet(self.options.quiet) if self.options.quiet and self.has_limits() else None
         self.hold_turns(kill_index)
         if self.options.way == "kill":
             # Not right before it, where torture-restart sends a prompt for the kill to meet.
             self.type_across(kill_index, "before")
+
+    def has_limits(self):
+        """Whether it matters how long the next switch takes."""
+        return True
 
     def get_ready(self, kill_index):
         """What takes longer than a turn and comes before the switch."""
@@ -1463,7 +1502,7 @@ class Proof(torture.TortureRun):
             striker = Striker(strike, self.root, pinned_pid, watch, begun, family) if strike else None
             if striker:
                 striker.start()
-            began, stalled = time.monotonic(), cpu_stall_ms()
+            stalls = Stalls()
             begun.set()
             if installer and not self.asks_itself and not installer.at_work.wait(10.0):
                 raise RuntimeError("the installer didn't get the launch fence within 10 s")
@@ -1473,8 +1512,11 @@ class Proof(torture.TortureRun):
                 pid = self.settled(watch)
             else:
                 usable, pid = self.switched(leg, target, watch, pressed, pinned_pid, installer)
-            if stalled is not None:
-                leg["cpu_stalled"] = round((cpu_stall_ms() - stalled) / (time.monotonic() - began) / 1000.0, 2)
+            leg.update(stalls.shares())
+        if "cpu_stalled" in leg:
+            leg["busy"] = leg["cpu_stalled"] >= BUSY
+        if self.before_switch:
+            leg["quiet"] = self.before_switch
         leg["processes"] = family.summary(pressed)
         self.pressed(leg)
         if installer:
@@ -2604,6 +2646,9 @@ class InstalledProof(Proof):
                                     f"broken cagentsd was tried {cagentsd_tries} times, exceeding cap {MAX_SWITCH_TRIES}",
                                     kill_index=kill_index - 1)
 
+    def has_limits(self):
+        return "prepare" in self.asks()
+
     def asks(self):
         """What any version may ask of the running service. Up to 0.2.19 it hangs up instead of answering."""
         try:
@@ -3000,6 +3045,8 @@ def build_parser():
     parser.add_argument("--computers", type=int, choices=(2, 3), metavar="N",
                         help="on this many linked computers, 2 or 3, by one press on the first (--install)")
     parser.add_argument("--windows", action="store_true", help="with a window open (--install)")
+    parser.add_argument("--quiet", type=float, default=0.0, metavar="SECONDS",
+                        help="before a switch with limits, wait this long at most for the computer to be less busy")
     parser.add_argument("--way", choices=("kill", "update"), default="kill",
                         help="kill the service and start the other version, or ask it to update (default: kill)")
     parser.add_argument("--strikes", type=int, nargs="?", const=1, metavar="FROM",

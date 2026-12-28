@@ -4967,9 +4967,12 @@ serves is the most, 2 s after a strike, and a command may take that much longer 
 twice what it took before. Updates from 0.2.19 are timed without a limit, and a command that
 was told to try again shortly, or whose service had just gone, is sent again.
 `--report FILE` keeps every number, with the share of a switch in which something on the
-computer waited for a CPU (`cpu_stalled`), `--keep` the private user's files, with what the
-service said in `service.log` (`--way update` or `--steps`, up to a strike after
-which a client started it).
+computer waited for a CPU, the disk or memory (`cpu_stalled`, `io_stalled`,
+`memory_stalled`). From a CPU share of 0.2 on it calls the switch `busy`, as the same two
+releases then took up to three times as long; the limits stay the same. `--quiet SECONDS`
+waits at most that long before a switch for a moment below it. `--keep` keeps the
+private user's files, with what the service said in `service.log` (`--way update` or
+`--steps`, up to a strike after which a client started it).
 
 `scripts/prove-network` presses Update on one of three linked private users, each
 with a release installed and a service of its own, and puts something in the way:

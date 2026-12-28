@@ -60,7 +60,8 @@ TARGET = "x86_64-unknown-linux-gnu"
 # What a verdict covers: the version, what it was updated from and the Linux archive.
 COVERS = re.compile(r"(\d+\.\d+\.\d+) from (\d+\.\d+\.\d+(?: \d+\.\d+\.\d+)?) ([0-9a-f]{64})")
 PASSED, FAILED, UNKNOWN, NO_VERDICT = 0, 1, 2, 3
-# A run that broke off by itself says nothing of the commit, so it is tried again, this often in all.
+# A run that broke off by itself, or was only too slow on a busy host, says nothing of the commit, so it is tried
+# again, this often in all.
 TRIES = 3
 TOO_SLOW = ("client_waited_too_long", "command_waited_too_long")
 GAVE_UP = "Gave up."
@@ -75,7 +76,9 @@ REPORTS = 20
 # People's own sessions come first: unless somebody asked, this many native slots stay free beside the one taken.
 SPARE_SLOTS = 2
 MEMORY_KIB = 8 << 20
-PROOF_SECONDS = 1500
+# How long an update waits at most for the host to be less busy.
+QUIET_SECONDS = 600
+PROOF_SECONDS = 1500 + QUIET_SECONDS
 # All of a rehearsal, and when a verdict that is still pending will never come: ending one takes a while.
 REHEARSAL_SECONDS = 2 * 3600
 OVERDUE = timedelta(seconds=REHEARSAL_SECONDS + 900)
@@ -83,6 +86,10 @@ OVERDUE = timedelta(seconds=REHEARSAL_SECONDS + 900)
 
 class Broken(Exception):
     """It couldn't be found out."""
+
+
+class Busy(Broken):
+    """It was only too slow, on a host that was too busy to tell why."""
 
 
 def key_of(version):
@@ -149,7 +156,7 @@ def judge(state, says, since, bundle, offered, releases):
     if state is None:
         return NO_VERDICT, "nobody has rehearsed it"
     if state == "ERROR" and says.startswith(GAVE_UP):
-        return UNKNOWN, (f"its rehearsal broke off {TRIES} times, which says nothing of the update: "
+        return UNKNOWN, (f"it can't be told whether the update works: {TRIES} rehearsals ended without a verdict. The last one: "
                          f"{says.removeprefix(GAVE_UP).strip()}. To have it tried again: scripts/release-rehearsal ask SHA")
     if state == "PENDING" and datetime.now(timezone.utc) - since > OVERDUE:
         return UNKNOWN, f"its rehearsal began at {since:%Y-%m-%d %H:%M} UTC and never ended; {LOOK}"
@@ -157,7 +164,7 @@ def judge(state, says, since, bundle, offered, releases):
         return NO_VERDICT, "its rehearsal is going on"
     covers = COVERS.search(says)
     if state not in ("SUCCESS", "FAILURE") or not covers:
-        return NO_VERDICT, f"its rehearsal broke off: {says}"
+        return NO_VERDICT, f"its rehearsal ended without a verdict: {says}"
     version, came_from, digest = covers.groups()
     if digest != bundle:
         return NO_VERDICT, f"another bundle of it was rehearsed, {digest}"
@@ -451,7 +458,8 @@ def prove(source, feed, report, log):
     report.unlink(missing_ok=True)
     with log.open("w") as stream:
         proof = subprocess.Popen([SCRIPTS / "prove-update", "--install", source, "--feed", feed, "--windows",
-                                  "--restart", "--providers", "codex", "--report", report],
+                                  "--restart", "--providers", "codex", "--quiet", str(QUIET_SECONDS),
+                                  "--report", report],
                                  stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
         try:
             proof.wait(PROOF_SECONDS)
@@ -479,14 +487,27 @@ def update_from(source, feed, kept):
     """What failed in the update from `source`, or None if nothing could be said.
 
     The host is everybody's, so one update that only took too long is done once more. It
-    passes only if that one met every limit."""
+    passes only if that one met every limit. If the host was too busy both times, that says
+    nothing."""
     report, log = (kept / f"from-{source}.{kind}" for kind in ("json", "log"))
     failures = prove(trusting(source), feed, report, log)
     if failures and all(failure["kind"] in TOO_SLOW for failure in failures):
+        busy = [stall_of(report)]
         for path in (report, log):
             path.replace(path.with_stem(f"{path.stem}-slow"))
         failures = prove(trusting(source), feed, report, log)
+        if failures and all(failure["kind"] in TOO_SLOW for failure in failures):
+            busy.append(stall_of(report))
+            if None not in busy:
+                raise Busy(f"only too slow from {source}, while something waited for a CPU "
+                           f"{' and '.join(f'{share:.0%}' for share in busy)} of the time")
     return failures
+
+
+def stall_of(report):
+    """How much of its switch something waited for a CPU, if that was too much to judge how long it took."""
+    legs = [leg for leg in json.loads(report.read_text())["legs"] if leg.get("failures")]
+    return max(leg["cpu_stalled"] for leg in legs) if legs and all(leg.get("busy") for leg in legs) else None
 
 
 def record(sha, state, says):
@@ -522,19 +543,25 @@ def rehearse(sha, artifact):
             took["bundle"] = time.monotonic() - began
             came_from = sources(version, *released(query(RELEASES)))
             prune(came_from)
-            failed = {}
+            failed, unclear = {}, None
             for source in came_from:
                 since = time.monotonic()
-                failures = update_from(source, feed, kept)
+                try:
+                    failures = update_from(source, feed, kept)
+                except Busy as error:
+                    unclear, failures = error, []
                 took[source] = time.monotonic() - since
                 if failures is None:
                     raise Broken(f"the update from {source} broke off; see {kept / f'from-{source}.log'}")
                 if failures:
                     failed[source] = [f"{failure['kind']}: {failure['detail'][:200]}" for failure in failures]
+            if unclear and not failed:
+                raise unclear
         signal.alarm(0)
     except BaseException as error:
         signal.alarm(0)
-        said = "It broke off:" if tries_of(sha, artifact) < TRIES else GAVE_UP
+        ended = "Can't tell:" if isinstance(error, Busy) else "It broke off:"
+        said = ended if tries_of(sha, artifact) < TRIES else f"{GAVE_UP} {ended}"
         record(sha, "error", f"{said} {' '.join(str(error).split())}")
         raise
     covers = f"{version} from {' '.join(came_from)} {found}"

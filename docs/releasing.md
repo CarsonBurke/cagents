@@ -978,11 +978,16 @@ scripts/release-rehearsal ready SHA                    # exits 0 if it has a pas
 
 `require` exits 1 when the update failed, and 3 when there is no verdict that counts (none
 yet, other bytes, or people have another release by now). It exits 2 when it can't tell:
-GitHub couldn't be asked, the rehearsal broke off three times, or it began over two hours
-ago and never ended. A run that broke off by itself says nothing about the update and is
-tried again, three times in all; `ask` allows three more. An update that only took longer than allowed is done
-once more, as others use the host too, and passes only if that one met every limit; the
-first one's report ends in `-slow.json`. A commit that qualified again has another bundle.
+GitHub couldn't be asked, three rehearsals ended without a verdict, or one began over two
+hours ago and never ended. A run that broke off by itself says nothing about the update and
+is tried again, three times in all; `ask` allows three more.
+
+Others use the host too. Before each switch the rehearsal waits up to ten minutes for a
+quiet moment. An update that only took longer than allowed is done once more, and passes
+only if that one met every limit; the first one's report ends in `-slow.json`. If both were
+too slow, it failed, unless something waited for a CPU for a fifth or more of the time in
+both switches: then the status says "Can't tell" with the shares, which is no pass, and
+counts as one of the three tries. A commit that qualified again has another bundle.
 `ask` with the digest of its archive has that one rehearsed, as `ship` does. `ship` first
 checks with `ready`, before it asks for confirmation or waits for builds. Reports and output are in
 `~/.local/state/cagents-release-rehearsal/reports/SHA/` on fw16.
