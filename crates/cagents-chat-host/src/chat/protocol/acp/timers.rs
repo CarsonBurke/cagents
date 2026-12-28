@@ -67,8 +67,11 @@ impl Runs {
         };
         match (given("DurationSeconds"), given("CronExpression")) {
             (Some(seconds), None) => {
-                let length = Duration::try_from_secs_f64(seconds.as_f64()?).ok()?;
-                Some(Self::Once(length))
+                // Models also give it as text.
+                let seconds = seconds
+                    .as_f64()
+                    .or_else(|| seconds.as_str()?.trim().parse().ok())?;
+                Some(Self::Once(Duration::try_from_secs_f64(seconds).ok()?))
             }
             (None, Some(_)) => Some(Self::Repeatedly),
             _ => None,
@@ -312,6 +315,27 @@ mod tests {
             other["name"] = json!(name);
             other["title"] = json!(format!("Run {name}"));
             assert!(!after([(Duration::ZERO, other)]).pending());
+        }
+    }
+
+    #[test]
+    fn a_length_is_also_read_from_text() {
+        for (length, read) in [
+            (json!("300"), true),
+            (json!(" 300.0 "), true),
+            (json!(300.0), true),
+            (json!("5m"), false),
+            (json!(""), false),
+            (json!("-300"), false),
+            (json!("NaN"), false),
+            (json!("inf"), false),
+            (json!([300]), false),
+        ] {
+            let input = json!({"DurationSeconds": length, "Prompt": "Look"});
+            let begun = (Duration::ZERO, frame("tool_call", "in_progress", &input));
+            let over = (MINUTE * 5, frame("tool_call_update", "completed", &input));
+            let seen = after([begun, over]);
+            assert_eq!((!seen.pending(), !seen.told), (read, read), "{input}");
         }
     }
 
