@@ -288,26 +288,39 @@ class LockHolders(unittest.TestCase):
         self.assertIn(f"waiting for {other},", text)
         self.assertNotIn("nothing holding this used CPU", text)
 
-    def test_a_share_held_with_a_place_in_its_own_line_gets_no_note(self):
+    def test_a_place_in_a_shares_own_line_is_noted_only_when_a_command_waits_there(self):
+        """The process that took a share may keep a place in line that it no longer
+        needs. A command it started there waits for a share while this one is held."""
         base = self.root / "gate.lock"
         queue = self.root / "gate.lock.queue"
         self.lock = queue
         self.start("flock", str(queue), "sleep", "infinity")
         self.wait_for(self.holds, "the head of the line")
-        for share in (base, self.root / "gate.lock.3"):
-            with self.subTest(share=share.name):
-                self.lock = share
-                self.start("flock", "--close", str(share), "flock", str(queue), "true")
-                self.wait_for(self.holds, "the share's holder")
 
-                def report(lock):
-                    return subprocess.run(
-                        [sys.executable, "-I", "-B", str(TOOL), str(lock)], capture_output=True, text=True,
-                        timeout=HANG_GUARD, env=os.environ | {"CAGENTS_BUILD_LOCK": str(base)},
-                    ).stdout
-                self.wait_for(lambda: "waiting:" in report(queue), "its place in line")
-                self.assertIn("holder", report(share))
-                self.assertNotIn("keeping this lock meanwhile", report(share))
+        def report(lock):
+            return subprocess.run(
+                [sys.executable, "-I", "-B", str(TOOL), str(lock)], capture_output=True, text=True,
+                timeout=HANG_GUARD, env=os.environ | {"CAGENTS_BUILD_LOCK": str(base)},
+            ).stdout
+
+        keeps_its_place = """
+            import fcntl, sys, threading
+            share, queue = open(sys.argv[1], "a"), open(sys.argv[2], "a")
+            fcntl.flock(share, fcntl.LOCK_EX)
+            threading.Thread(target=fcntl.flock, args=(queue, fcntl.LOCK_EX)).start()
+        """
+        for waiting, (name, command, noted) in enumerate((
+            ("gate.lock", [sys.executable, "-c", textwrap.dedent(keeps_its_place), "SHARE", queue], False),
+            ("gate.lock.1", ["flock", "--close", "SHARE", "flock", queue, "true"], True),
+            ("gate.lock.2", ["flock", "SHARE", "flock", queue, "true"], True),
+        ), start=1):
+            with self.subTest(share=name):
+                self.lock = self.root / name
+                self.start(*(str(self.lock if word == "SHARE" else word) for word in command))
+                self.wait_for(self.holds, "the share's holder")
+                self.wait_for(lambda: f"  {waiting} waiting:" in report(queue), "its place in line")
+                (self.assertIn if noted else self.assertNotIn)(
+                    f"waiting for {queue}, keeping this lock", report(self.lock))
 
     def test_a_gates_queue_head_waiting_for_a_slot_gets_no_note(self):
         other = self.root / "slot.lock"
