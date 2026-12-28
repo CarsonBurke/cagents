@@ -1,5 +1,26 @@
 [
   {
+    "tag": "v0.2.23",
+    "date": "2026-12-28",
+    "headline": "Automations become bots you keep in the sidebar, crashed chats can go on where they stopped, and finished worktrees go together.",
+    "new": [
+      "Automations are now bots: pin them above your projects, open one to talk to it, and let it work with no project open.",
+      "Edit an earlier message to Claude or Codex and go on from there in a new chat; the one you had stays as it was.",
+      "Choose the fonts and sizes of the window and of your chats in Settings.",
+      "Delete finished worktrees together from Candidates, which first says what each one would lose and which ones stay.",
+      "Write what should change on a pull request in Candidates, and if no chat made it, a new one starts on it."
+    ],
+    "fixed": [
+      "Messages waiting for Claude no longer fail one after another when you're signed out or out of usage; they go once Claude can answer.",
+      "A Codex, Antigravity or Muse chat that crashed can be resumed, with your unsent messages kept.",
+      "Updates go through while a Codex chat is running, and a message sent at that moment arrives once.",
+      "Aborting a rebase, merge or cherry-pick saves your other uncommitted changes first, and offers to restore them."
+    ],
+    "install": [
+      "From 0.2.19 or older, this update also brings everything since and still closes cagents briefly."
+    ]
+  },
+  {
     "tag": "v0.2.22",
     "date": "2026-12-27",
     "headline": "A calmer window: closed tabs stay closed, rows end in one mark that says how an agent stands, long names fade instead of being cut, and a diff's controls fit on one line.",
