@@ -112,6 +112,19 @@ pub fn held_listbox<'a, Message: 'a>(
     })
 }
 
+/// `list`, a [`listbox`] or a [`held_listbox`], as one that several options
+/// can be chosen from. Each [`option`] is then selected when it is chosen,
+/// wherever the highlight is.
+pub fn choosing_many<'a, Message: 'a>(
+    list: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(Semantics {
+        content: list.into(),
+        role: Kind::Many,
+        passed: false,
+    })
+}
+
 /// `content`, a column of [`menu_item`]s, as a menu named `label`.
 pub fn menu<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
@@ -241,6 +254,8 @@ pub fn passed_by_tab<'a, Message: 'a>(
 enum Kind<'a> {
     /// Whatever the content says it is.
     Own,
+    /// A list box that several options can be chosen from.
+    Many,
     List {
         /// A list box or a menu.
         role: Role,
@@ -489,6 +504,16 @@ impl<Message> Widget<Message, Theme, Renderer> for Semantics<'_, Message> {
             .a11y_nodes(layout, &tree.children[0], cursor);
         match &self.role {
             Kind::Own => accessible,
+            Kind::Many => {
+                if let Some(list) = accessible
+                    .root_mut()
+                    .iter_mut()
+                    .find(|node| node.node().role() == Role::ListBox)
+                {
+                    list.node_mut().set_multiselectable();
+                }
+                accessible
+            }
             Kind::List {
                 role,
                 id,

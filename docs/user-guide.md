@@ -2103,12 +2103,21 @@ Agents can't use these commands to list or answer requests.
 An automation can start when an agent asks for permission instead of on a
 schedule: choose **When an agent asks for permission** as its **Trigger**, and
 **Every project** or one of them under **Projects**. Its runs then answer the
-permission prompts and questions your chats stop on there, following its prompt. Each run is
-told the same rules after that prompt: it may only pick one of the answers a
+permission prompts and questions your chats stop on there, following its prompt. The
+same rules always apply after that prompt: it may only pick one of the answers a
 prompt offers, never grants a permission that lasts beyond the agent's current
-turn, never types a secret, and can leave a prompt for you, with a note. It is given each
-prompt with the chat's title, the first message you wrote there and the latest
-four, and the last dozen entries of the conversation. Your own messages count
+turn, never types a secret, and can leave a prompt for you, with a note. Its chat is
+given your prompt and the rules once, as its agent's own instructions, so they aren't
+among its messages and stay when the conversation is summarized. After you edit the
+prompt, or an update of cagents changes the rules, the next run starts a new chat. If
+the old one can't be ended yet, or you have used it, it becomes yours. Other users of
+the computer can read your prompt and the rules in the arguments of Claude's process,
+and of Codex's when you open the chat in a terminal, so keep secrets out of the
+prompt. `developer_instructions` in your own Codex configuration don't apply in this
+chat: put what should hold there in the prompt.
+
+Each run is given each prompt with the chat's title, the first message you wrote there
+and the latest four, and the last dozen entries of the conversation. Your own messages count
 as your instructions, so what you ruled out there stays ruled out; long ones
 are shortened, and it is told where. Lines you ask about from a diff, a pull
 request's discussions and failed checks, and words you quote from the

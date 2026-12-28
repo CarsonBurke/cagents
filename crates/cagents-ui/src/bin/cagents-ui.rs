@@ -1737,14 +1737,14 @@ impl cosmic::Application for ComponentGalleryApp {
         match message {
             ComponentGalleryMsg::Gallery(msg) => {
                 let prev = self.state.theme;
-                self.state.update(msg);
+                let task = self.state.update(msg);
                 if self.state.theme != prev {
                     return cosmic::command::set_theme(cagents_ui_kit::theme::resolve_theme(
                         self.state.theme,
                         &self.system,
                     ));
                 }
-                cosmic::app::Task::none()
+                task.map(|msg| cosmic::Action::App(ComponentGalleryMsg::Gallery(msg)))
             }
             ComponentGalleryMsg::Close => iced::exit().map(cosmic::Action::App),
         }

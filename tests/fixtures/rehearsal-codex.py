@@ -267,7 +267,7 @@ PERMISSION_PROMPT = "Permission rehearsal"
 def answering_peer(review):
     """The tool-rows peer, except where the Permission reviewer is involved.
 
-    The reviewer's own turns, which start with its instructions, get
+    The reviewer's own turns, which its thread's instructions or their start tell, get
     codex-permission-review.py's verdicts, and a prompt naming
     PERMISSION_PROMPT asks to run the tests and waits on the approval. Every
     other conversation plays the tool rows exactly as before.
@@ -281,6 +281,7 @@ def answering_peer(review):
 
         def _request(self, frame, codex_home):
             method, identifier = frame.get("method"), frame.get("id")
+            self.note_instructions(frame)
             if method is None and identifier is not None:
                 if self.approval is not None and identifier == self.approval[0]:
                     return self._answered(identifier, frame)
@@ -288,7 +289,7 @@ def answering_peer(review):
                 return review.Scenario._request(self, frame, codex_home)
             elif method == "turn/start":
                 text = review.prompt_text(frame.get("params") or {})
-                if review.ANSWERING in text or PERMISSION_PROMPT in text:
+                if self.answers(text) or PERMISSION_PROMPT in text:
                     return review.Scenario._request(self, frame, codex_home)
             return base.Scenario._request(self, frame, codex_home)
 

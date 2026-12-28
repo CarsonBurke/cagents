@@ -384,8 +384,7 @@ impl Work {
             .is_some_and(|last| u128::from(now.saturating_sub(last)) >= FORGET_EVERY.as_millis())
     }
 
-    /// Has the store forget the settled prompts too old to remember, which
-    /// otherwise waits for the next one settled.
+    /// Has the store forget the settled prompts too old to remember.
     fn forget_settled(&mut self, registry: &agent_execution::SharedRegistry, now: u64) {
         let last = *self.forgot_ms.get_or_insert(now);
         if u128::from(now.saturating_sub(last)) < FORGET_EVERY.as_millis() {
@@ -720,6 +719,8 @@ impl Handle {
             && let Err(error) = remote::keep_left(host, &registry, now)
         {
             tracing::warn!(%error, "cannot keep the prompts left for the person");
+            // Nothing is forgotten until they are kept.
+            work.forgot_ms = Some(now);
         }
         if answerers.is_empty() {
             self.asked().clear();
@@ -1771,7 +1772,9 @@ fn keep_settled(
     }
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     for ((session, _), request) in settled {
-        registry.settle_prompt(*session, request, now, SETTLED_RETENTION_MS)?;
+        // Those of the last day are forgotten apart, once the ones that still
+        // wait were kept: see [`Work::forget_settled`].
+        registry.settle_prompt(*session, request, now, RESTORED_RETENTION_MS)?;
     }
     Ok(())
 }

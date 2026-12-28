@@ -2124,6 +2124,24 @@ pub fn scrolling_popover<'a, Message: Clone + 'static>(
     )
 }
 
+/// A [`popover`] whose content runs to its border on every side, for one in
+/// parts that rules part from edge to edge. The parts keep their own insets.
+pub(super) fn parted_popover<'a, Message: Clone + 'static>(
+    anchor: impl Into<Element<'a, Message>>,
+    content: Option<Element<'a, Message>>,
+    position: widget::popover::Position,
+    close: Close<Message>,
+) -> Element<'a, Message> {
+    framed(
+        anchor,
+        content,
+        position,
+        close,
+        iced::Padding::new(design::BORDER_WIDTH),
+        design::elevated(),
+    )
+}
+
 /// A [`scrolling_popover`]'s frame padding: its scroll region runs to the
 /// border above and below, and keeps [`SCROLLING_FRAME`] at the sides.
 const SCROLLING_PADDING: iced::Padding = iced::Padding {

@@ -472,3 +472,14 @@ would leave the toolkit's buttons and menus in another.
 
 `the_interface_font_is_the_toolkits_too` in
 `crates/cagents-ui-kit/tests/typography.rs` covers it.
+
+# Popovers that open beside their control
+
+`widget::popover::Position` has `BelowEnd { gap, room }`: below the content with
+their trailing edges aligned, or above it where the room below is short, and
+never over it. Upstream's `Bottom` centres the popup and clamps it to the
+window, so one at the end of a row hung past the row, and one near the foot of
+the window covered the control that opened it. The kit's multi-select uses it.
+
+`it_opens_under_the_value_at_its_right_and_above_where_there_is_no_room` in
+`crates/cagents-ui-kit/src/ui_controls/multi_select/tests.rs` covers it.

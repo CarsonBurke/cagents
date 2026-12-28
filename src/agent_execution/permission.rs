@@ -1710,14 +1710,12 @@ fn launched_mode(
                 return Some(Mode::Codex(Approval::Never, Sandbox::DangerFullAccess));
             }
             // A profile or configuration override may set either, so only
-            // a command line naming both is known. The reasoning effort an
-            // agent's launch names is the one override that sets neither.
+            // a command line naming both is known. The reasoning effort and
+            // the instructions an agent's launch names set neither.
             if switch(&["-p", "--profile"])
                 || options.iter().any(|(flag, value)| {
                     matches!(*flag, "-c" | "--config")
-                        && value
-                            .and_then(crate::chat::fresh::codex_config_effort)
-                            .is_none()
+                        && !value.is_some_and(crate::chat::fresh::codex_config_carries)
                 })
             {
                 return None;

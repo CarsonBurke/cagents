@@ -14,7 +14,7 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use uuid::Uuid;
@@ -37,7 +37,7 @@ use crate::{
     host::{
         agent_execution::mailbox::{self, relay::relaying},
         device_trust as trust,
-        model::automation_prompts::Answerer,
+        model::automation_prompts::{Answerer, LinkedDecider},
         state::{ClientId, SharedHost},
         wake::Wake,
     },
@@ -53,6 +53,10 @@ const REPLY_BYTES: usize = MAX_FRAME_BYTES / 2;
 /// prompt no longer waits.
 const REMEMBERED: usize = 256;
 const NAME_CHARS: usize = 128;
+/// How far apart one computer's watches read what waits. Every change in any
+/// chat wakes one, many times a second while agents write, and few of them are
+/// prompts.
+const PACE: Duration = Duration::from_secs(1);
 
 /// What the linked computers whose automations answer prompts here share.
 #[derive(Default)]
@@ -71,6 +75,11 @@ pub(in crate::host) struct Offers {
     setting: Mutex<()>,
     /// Whether what an earlier daemon settled was kept for this one.
     restored: Mutex<bool>,
+    /// When each computer's watches last read what waits, or will.
+    paced: Mutex<BTreeMap<Uuid, Instant>>,
+    /// How often a watch read what waits.
+    #[cfg(test)]
+    reads: AtomicUsize,
 }
 
 /// What a computer was shown of one prompt's session, as a [`Look`].
@@ -133,6 +142,26 @@ impl Offers {
         Ok(())
     }
 
+    /// Waits until a watch of `peer` may read what waits, [`PACE`] after its
+    /// last one did on whatever connection. The first after a quiet second may
+    /// at once.
+    fn pace(&self, peer: Uuid) -> Result<(), ProtocolError> {
+        let wait = {
+            let mut paced = self.paced.lock().unwrap_or_else(|p| p.into_inner());
+            let now = Instant::now();
+            let next = paced.get(&peer).map_or(now, |last| now.max(*last + PACE));
+            let wait = next - now;
+            // Only a computer that watches over and over gets this far behind.
+            if wait > RELAY_WATCH {
+                return Err(ProtocolError::daemon_busy());
+            }
+            paced.insert(peer, next);
+            wait
+        };
+        std::thread::sleep(wait);
+        Ok(())
+    }
+
     fn watch(&self) -> Watching<'_> {
         self.watching.fetch_add(1, Ordering::AcqRel);
         Watching(self)
@@ -189,15 +218,23 @@ pub(in crate::host) fn set_allowed(
         .collect();
     let offers = host.services().prompt_offers();
     let _setting = offers.setting.lock().unwrap_or_else(|p| p.into_inner());
-    let mut gains = false;
-    for decider in &deciders {
-        gains |= trust::prompt_decider(peer, decider.automation)?.is_none();
-    }
+    let Some(allowed) = trust::prompt_deciders(peer)? else {
+        return if deciders.is_empty() {
+            Ok(Reply::Set)
+        } else {
+            Err(trust::not_linked())
+        };
+    };
+    let was = |decider: &Decider| {
+        let mut allowed = allowed.iter();
+        allowed.any(|allowed| allowed.automation == decider.automation)
+    };
+    let gains = !deciders.iter().all(was);
     // Before it is allowed, so that nothing waiting now is offered to it.
     if gains {
         let registry = agent_execution::registry(host).map_err(internal)?;
         let now = super::now().map_err(internal)?;
-        let waiting = Sorted::of(host, &registry, now).map_err(internal)?.offered;
+        let waiting = offered(host, &registry, now).map_err(internal)?;
         keep_settled(&registry, &waiting, now).map_err(internal)?;
         offers.looks().retain(|(looked, _), _| *looked != peer);
     }
@@ -242,6 +279,8 @@ struct Asker<'a> {
     client: ClientId,
     peer: Uuid,
     automation: Uuid,
+    /// How the history here names it.
+    decider: LinkedDecider,
     /// How the notes here call it.
     name: String,
     /// The most a look at one prompt may take.
@@ -265,6 +304,12 @@ impl<'a> Asker<'a> {
             peer,
             automation,
             name: format!("{} on {computer}", decider.name),
+            decider: LinkedDecider {
+                peer,
+                computer,
+                automation,
+                name: decider.name,
+            },
             look_bytes: REPLY_BYTES,
         }))
     }
@@ -292,6 +337,7 @@ impl<'a> Asker<'a> {
         let _watching = offers.watch();
         let deadline = Instant::now() + RELAY_WATCH;
         loop {
+            offers.pace(self.peer)?;
             // Read before looking, so a prompt that appears meanwhile ends the
             // wait below.
             let observed = offers.wake.generation().unwrap_or_default();
@@ -304,9 +350,9 @@ impl<'a> Asker<'a> {
                 return Err(ProtocolError::daemon_shutdown_committed());
             }
             let now = super::now().map_err(internal)?;
-            let sorted = Sorted::of(self.host, registry, now).map_err(internal)?;
-            sorted.keep(registry, now).map_err(internal)?;
-            let waiting = waiting(&sorted.offered);
+            #[cfg(test)]
+            offers.reads.fetch_add(1, Ordering::Relaxed);
+            let waiting = waiting(&offered(self.host, registry, now).map_err(internal)?);
             if seen != Some(waiting.seen.as_str()) {
                 return Ok(Reply::Waiting(waiting));
             }
@@ -325,8 +371,9 @@ impl<'a> Asker<'a> {
         named: &Named,
     ) -> Result<Option<(Key, chat::Request)>, ProtocolError> {
         let now = super::now().map_err(internal)?;
-        let sorted = Sorted::of(self.host, registry, now).map_err(internal)?;
-        let mut offered = sorted.offered.into_iter();
+        let mut offered = offered(self.host, registry, now)
+            .map_err(internal)?
+            .into_iter();
         Ok(offered.find(|prompt| name(prompt) == *named))
     }
 
@@ -437,17 +484,32 @@ impl<'a> Asker<'a> {
         answer: Answer,
     ) -> Result<Option<Answered>, ProtocolError> {
         let Some((key, expected)) = self.offered(registry, &answer.prompt)? else {
-            return Ok(Some(if still_waits(self.host, &answer.prompt) {
-                unanswered(
-                    Outcome::Withdrawn,
-                    "The prompt is no longer another computer's to answer",
-                )
-            } else {
-                unanswered(
-                    Outcome::Superseded,
-                    "The prompt was answered before the automation's answer reached it",
-                )
-            }));
+            return Ok(Some(
+                if let Some((key, request)) = waits(self.host, &answer.prompt) {
+                    let why = "The prompt is no longer another computer's to answer";
+                    // Once for each look, so that no computer can fill the history.
+                    let place = (self.peer, answer.prompt.clone());
+                    if self.shown(&answer).is_some() {
+                        self.host.services().prompt_offers().looks().remove(&place);
+                        let now = super::now().map_err(internal)?;
+                        let by = self.by();
+                        self.record(
+                            registry,
+                            shared::Decision {
+                                outcome: Outcome::Withdrawn,
+                                reason: why.into(),
+                                ..decision(&key, &request, by, now)
+                            },
+                        );
+                    }
+                    unanswered(Outcome::Withdrawn, why)
+                } else {
+                    unanswered(
+                        Outcome::Superseded,
+                        "The prompt was answered before the automation's answer reached it",
+                    )
+                },
+            ));
         };
         let now = super::now().map_err(internal)?;
         let ruled = match shared::resolve(&expected, &answer.verdict) {
@@ -476,10 +538,9 @@ impl<'a> Asker<'a> {
             }
             other => other,
         };
-        let (ruling, reply) = match ruled {
+        let (mut ruling, reply) = match ruled {
             Ok(resolution) => (
                 shared::Decision {
-                    id: answer.id,
                     outcome: resolution.outcome,
                     action: resolution.action,
                     reason: resolution.reason,
@@ -487,14 +548,9 @@ impl<'a> Asker<'a> {
                 },
                 resolution.answer,
             ),
-            Err(error) => (
-                shared::Decision {
-                    id: answer.id,
-                    ..failed(&key, &expected, &error, self.by(), now)
-                },
-                None,
-            ),
+            Err(error) => (failed(&key, &expected, &error, self.by(), now), None),
         };
+        shared::fit_reason(&mut ruling.reason);
         let kept = Kept::record(registry, &key, &expected, now).map_err(internal)?;
         let (ruling, refused) = session::give(
             self.host,
@@ -507,11 +563,24 @@ impl<'a> Asker<'a> {
         if refused {
             session::say(self.host, expected, &ruling, &self.name);
         }
-        Ok(Some(Answered {
+        let answered = Answered {
             outcome: ruling.outcome,
-            action: ruling.action,
-            reason: ruling.reason,
-        }))
+            action: ruling.action.clone(),
+            reason: ruling.reason.clone(),
+        };
+        self.record(registry, ruling);
+        Ok(Some(answered))
+    }
+
+    /// Keeps `decision` in this device's own history, whatever the linked
+    /// computer keeps of it. Its reason can be that computer's own words, so
+    /// it takes no more than a line of the history.
+    fn record(&self, registry: &agent_execution::SharedRegistry, mut decision: shared::Decision) {
+        shared::fit_reason(&mut decision.reason);
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(error) = registry.record_linked_decision(decision, &self.decider) {
+            tracing::warn!(%error, "cannot record what a linked computer did about a prompt");
+        }
     }
 
     /// What this computer was shown in the look `answer` was decided on, if
@@ -583,10 +652,19 @@ impl<'a> Asker<'a> {
     ) -> Result<(), ProtocolError> {
         let now = super::now().map_err(internal)?;
         Kept::record(registry, key, request, now).map_err(internal)?;
-        if let Some(why) = why {
-            let left = failed(key, request, why, self.by(), now);
+        let left = if let Some(why) = why {
+            let mut left = failed(key, request, why, self.by(), now);
+            shared::fit_reason(&mut left.reason);
             session::say(self.host, request.clone(), &left, &self.name);
-        }
+            left
+        } else {
+            shared::Decision {
+                outcome: Outcome::Deferred,
+                reason: "It gave no reason".into(),
+                ..decision(key, request, self.by(), now)
+            }
+        };
+        self.record(registry, left);
         Ok(())
     }
 }
@@ -641,42 +719,33 @@ fn waiting(offered: &[(Key, chat::Request)]) -> Waiting {
     }
 }
 
-fn still_waits(host: &SharedHost, named: &Named) -> bool {
-    let handle = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chats
-        .get(&named.session)
-        .map(|record| record.handle());
-    handle.is_some_and(|handle| {
-        let requests = handle.requests();
-        requests
-            .iter()
-            .any(|request| digest(request) == named.digest)
-    })
+/// The prompt `named` names while it waits, whoever may answer it.
+fn waits(host: &SharedHost, named: &Named) -> Option<(Key, chat::Request)> {
+    let (session, _, requests) = waiting_prompts(host)
+        .into_iter()
+        .find(|(session, _, _)| *session == named.session)?;
+    let mut requests = requests.into_iter();
+    let request = requests.find(|request| digest(request) == named.digest)?;
+    Some(((session, request.id.clone()), request))
 }
 
-/// The prompts waiting here that no automation here covers.
-#[derive(Default)]
-struct Sorted {
-    /// Those an automation elsewhere may decide.
-    offered: Vec<(Key, chat::Request)>,
-    /// Those to keep as the person's: ones it never may decide, and ones kept
-    /// already that would soon be forgotten.
-    keep: Vec<(Key, chat::Request)>,
-}
-
-impl Sorted {
-    fn of(
-        host: &SharedHost,
-        registry: &agent_execution::SharedRegistry,
-        now: u64,
-    ) -> Result<Self, String> {
-        let mut sorted = Self::default();
-        let waiting = waiting_prompts(host);
-        if waiting.is_empty() {
-            return Ok(sorted);
-        }
+/// The prompts waiting here that an automation elsewhere may decide: those no
+/// automation here covers and nobody left for the person.
+///
+/// It keeps the others the person's first, so that none is ever forgotten and
+/// offered while it waits: the ones no automation may decide, and the ones
+/// kept long enough ago that they would soon be forgotten.
+fn offered(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+    now: u64,
+) -> Result<Vec<(Key, chat::Request)>, String> {
+    let (mut offered, mut keep) = (Vec::new(), Vec::new());
+    let waiting = waiting_prompts(host);
+    if waiting.is_empty() {
+        return Ok(offered);
+    }
+    {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let offers = host.services().prompt_offers();
         offers.restore_settled(&registry, now)?;
@@ -701,20 +770,17 @@ impl Sorted {
                 let theirs = off || prompt.1.only_a_person_answers() || !complete;
                 match settled_ms {
                     Some(at) if now.saturating_sub(at) >= SETTLED_RETENTION_MS / 2 => {
-                        sorted.keep.push(prompt);
+                        keep.push(prompt);
                     }
                     Some(_) => {}
-                    None if theirs => sorted.keep.push(prompt),
-                    None => sorted.offered.push(prompt),
+                    None if theirs => keep.push(prompt),
+                    None => offered.push(prompt),
                 }
             }
         }
-        Ok(sorted)
     }
-
-    fn keep(&self, registry: &agent_execution::SharedRegistry, now: u64) -> Result<(), String> {
-        keep_settled(registry, &self.keep, now)
-    }
+    keep_settled(registry, &keep, now)?;
+    Ok(offered)
 }
 
 /// Which sessions' prompts go to an automation elsewhere.
@@ -792,7 +858,7 @@ pub(super) fn keep_left(
     now: u64,
 ) -> Result<(), String> {
     if trust::prompts_decided_elsewhere().map_err(|error| error.message)? {
-        Sorted::of(host, registry, now)?.keep(registry, now)?;
+        offered(host, registry, now)?;
     }
     Ok(())
 }
