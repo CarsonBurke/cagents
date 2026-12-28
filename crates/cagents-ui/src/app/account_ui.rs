@@ -2967,11 +2967,13 @@ impl ChipTone {
 
     /// A figure where only an account in trouble says so, such as the status
     /// bar's: there a healthy account is one quiet figure, so the words take
-    /// the warning too and can be read from across the window.
+    /// the warning too and can be read from across the window. A state such as
+    /// "Signed out" says it in words already and stays quiet.
     pub(super) fn alert_class(self) -> cosmic::theme::Text {
         match self {
-            Self::Low | Self::Attention => cosmic::theme::Text::Custom(design::warning_text),
+            Self::Low => cosmic::theme::Text::Custom(design::warning_text),
             Self::Exhausted => cosmic::theme::Text::Custom(design::destructive_text),
+            Self::Attention => cosmic::theme::Text::Custom(design::muted_text),
             Self::Current | Self::Stale => self.text_class(),
         }
     }

@@ -321,8 +321,8 @@ fn another_comparison_goes_on_from_what_is_on_screen() {
     assert!(top + height > shown.offset && top < shown.offset + shown.height);
 }
 
-/// The match Find is on keeps its own ground and outline though stepping
-/// also selects it, in either theme.
+/// The match Find is on keeps its own ground though stepping also selects it,
+/// in either theme, and has no accent outline.
 #[test]
 fn the_current_match_stands_out_from_the_others() {
     let mut pane = Pane::new(BEFORE, AFTER);
@@ -339,8 +339,8 @@ fn the_current_match_stands_out_from_the_others() {
         };
         assert!(count(crate::design::find_match_wash(&theme)) > 100);
         assert!(count(crate::design::find_current_wash(&theme)) > 100);
-        assert!(count(crate::design::accent_color(&theme)) > 50);
         // A blended edge can come to the same color by chance.
+        assert!(count(crate::design::accent_color(&theme)) < 10);
         assert!(count(crate::design::selection_wash(&theme)) < 10);
     }
 }

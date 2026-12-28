@@ -1344,11 +1344,9 @@ fn the_match_the_reader_is_at_is_painted_apart_from_the_others() {
         let [mark] = marks[..] else {
             panic!("one word is marked: {marks:?}")
         };
-        assert!(
-            mark == (design::find_current_wash(&theme).into(), 1.0)
-                || mark == (design::find_match_wash(&theme).into(), 0.0)
-        );
-        mark.1 > 0.0
+        let current = (design::find_current_wash(&theme).into(), 0.0);
+        assert!(mark == current || mark == (design::find_match_wash(&theme).into(), 0.0));
+        mark == current
     };
     let marked = &app.chat_runtime(target).unwrap().find_navigation.marked;
     marked.land(&[(1, 2..8)].into());
