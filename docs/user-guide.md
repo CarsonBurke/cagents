@@ -1699,7 +1699,9 @@ and **Show it here** moves it as it is.
 
 Open **Automations** from the clock button at the top of the sidebar. Choose
 **New bot**, say what the agent should do, when, and in which project or
-worktree, then choose **Save**. It stays paused until you enable it. It can
+worktree, then choose **Save and enable**, or **Save** to leave it paused. With
+**None** as its **Project**, its runs share a folder of their own, and it goes on
+with no project open. It can
 start every hour, day, weekday or week, or on a cron expression. A time can be
 typed as `9`, `9:30`, `21:30` or `9:30 pm`. The timezone starts as the system's,
 and typing a city or region searches the known ones. The form shows when the
@@ -1707,7 +1709,7 @@ schedule as entered runs next, in its timezone and, if that differs, in yours.
 
 Under **Instructions** you can choose a [saved command](#saved-commands) instead
 of writing them. Each run then follows the command as it is when the run starts,
-and the run's page names it. Only the instructions come from the command: the
+and the run's page names it. The form shows what the command says now. Only the instructions come from the command: the
 agent, its account and its permissions are the automation's own, so editing the
 command never lets the automation do more. **Enable** and **Run now** agree to
 the command as the page shows it: if it was changed since, nothing starts until
@@ -1744,14 +1746,25 @@ there keeps the account it is on. Choose an account to keep every run on it. A l
 under the account says so where runs may still move, as they can for automations
 saved by an older cagents; choose the account again there to keep every run on it.
 
-New automations are paused. **Enable…** and **Run now…** show what the
-automation will do, with the settings it was saved with, before confirmation; changing those settings or the schedule
-pauses future runs until you confirm again. Renaming preserves the existing
-execution settings. **Remove…** is in the **⋯** menu beside them.
+A paused automation's page shows what it will do and with which settings, and
+**Enable** or **Run now** there starts it at once. Saving a change to one that is
+on leaves it on, and one that is paused stays paused unless you choose **Save and
+enable**. When it is saved but can't be turned on, its page says why. If another
+folder is now where it works, the form says so before it saves anything.
+**Duplicate** and **Remove…** are in the **⋯** menu beside them. **Duplicate**
+opens the new bot form filled in from this one, under a name of its own, and
+makes nothing until you save.
+
+Right-click an automation in the list for the same actions. **Enable** and
+**Run now** there, and **Paused** at the end of its row, start it at once if you
+enabled it before and it hasn't been changed since. Otherwise its page opens, for you to
+read and press **Enable** there; one that follows a saved command always opens.
+**Filter automations** finds a name, a folder or a state: try `paused`, `failed`
+or `waiting`.
 
 When cagents pauses an automation itself, it says why and what to do next: on
 the automation's page, in its row, in a notification that opens it, and in
-`cagents automation list` and `show`. Once that is seen to, **Enable…** carries on.
+`cagents automation list` and `show`. Once that is seen to, **Enable** carries on.
 
 ### Where an automation's runs appear
 
@@ -1837,7 +1850,7 @@ An automation runs only in the folder it was saved with. If a different folder i
 that path, or a restart leaves cagents unable to tell that it is the same one, the
 automation pauses and its page says which. If the folder there is the right one,
 press **Use this folder and resume**. If it was paused for another reason, such as
-by you, press **Enable…**: the button there is **Use this folder**, which leaves it
+by you, press **Enable**: the button there is **Use this folder**, which leaves it
 paused. An automation that answers permission prompts stays on, but its runs fail
 until you press **Use this folder**. Agents can't confirm a folder.
 
@@ -1845,7 +1858,7 @@ A run moves to another account only where the automation's account is **Auto**, 
 was saved by an older cagents on your default account, and its project has no account
 of its own. Any other waits for the account you chose. To
 use another for a run yet to start, press **Cancel run**, choose Auto, then press
-**Run now…**. A run's page says which account it went to and why. A run that was
+**Run now**. A run's page says which account it went to and why. A run that was
 stopped continues in the same chat with a short prompt saying what happened; its own
 prompt is never sent twice.
 
@@ -1854,7 +1867,7 @@ also one that was to go on by itself later. It ends at once and says why, and
 resuming the automation doesn't bring it back. A run that is working goes on, but if
 something stops it before it is done, it ends there instead of waiting, even if you
 have resumed the automation by then. A run you start with
-**Run now…** while the automation is paused still goes on after its wait,
+**Run now** while the automation is paused still goes on after its wait,
 also when you enable the automation meanwhile.
 
 If the waiting run was cut off in the middle of its work, such as by a restart, it
@@ -2050,9 +2063,9 @@ Agents can't use these commands to list or answer requests.
 ### Automations that answer permission prompts
 
 An automation can start when an agent asks for permission instead of on a
-schedule: choose **When an agent asks for permission** under **Starts** in its
-editor. Its runs then answer the permission prompts and questions your chats
-stop on, in every project or only its own, following its prompt. Each run is
+schedule: choose **When an agent asks for permission** as its **Trigger**, and
+**Every project** or one of them under **Projects**. Its runs then answer the
+permission prompts and questions your chats stop on there, following its prompt. Each run is
 told the same rules after that prompt: it may only pick one of the answers a
 prompt offers, never grants a permission that lasts beyond the agent's current
 turn, never types a secret, and can leave a prompt for you, with a note. It is given each
@@ -2075,10 +2088,11 @@ When more than one is on, a chat's prompts go to one for its own project
 before one for every project.
 
 One that answers in every project belongs to no single project; its row in the
-Automations list says **Every project**. Its agent runs in an open project,
-and when that project closes it moves to another open one and keeps answering.
-It turns off only when you close the last open project, and moves to the next
-project you open, still off until you turn it on.
+Automations list says **Every project**. Its agent runs in a folder of its own.
+The one cagents adds for you, and one saved by an older cagents, may run in an open
+project instead: when that project closes it moves to another open one and keeps
+answering. It turns off only when you close the last open project, and moves to the
+next project you open, still off until you turn it on.
 
 A run can't answer its own permission prompts, so its mode never asks. That is so in
 a project you [turned off](#turn-a-project-off) too, also one with Codex command
@@ -2118,8 +2132,10 @@ says how many; add `--all` to list them.
 ### Automations that run when a pull request merges
 
 An automation can also start when the pull request of one of your worktrees
-merges: choose **When a pull request merges** under **Starts**, then
-whether merges in every open project count or only those in its own. The background service
+merges: choose **When a pull request merges** as its **Trigger**, then
+**Every project** or the one whose merges count under **Projects**. With every
+project, its runs share a folder of their own; one that was saved in a project's
+checkout keeps working there, and **Projects** says which. The background service
 watches for them through the Work board, so they run with no window open. A
 merge counts when the pull request's branch is checked out in a worktree other
 than the project's main checkout, and that worktree is still at the commit that
@@ -2147,7 +2163,7 @@ request's page, in a worktree's menu in the sidebar or in Worktrees, or with
 **Steward**, which leaves merging to you, or **Steward and merge**. The phone app
 has **Steward** on the page of a branch or pull request. Marking
 starts nothing by itself: an automation of yours does, once you choose **When
-the steward queue has items** under **Starts** in its editor and turn it on.
+the steward queue has items** as its **Trigger** and turn it on.
 
 Each run takes one item, in the order you queued them, and works in that item's
 worktree. What stewarding means is up to your prompt, which is sent as you wrote
@@ -2164,8 +2180,8 @@ One that an item has nothing for reads `none`, such as `{pull_request}` before
 one is opened. The folder and the branch are given after your prompt, marked as
 data, and your prompt names them there as `<worktree>` and `<branch>`. To hand an
 item to a slash command, give it `{pull_request}`, which is filled in where it
-stands. An item without a worktree is worked on in the automation's own
-folder, or for one of another project, in that project's main checkout. No two
+stands. An item without a worktree is worked on in its project's main checkout, or
+in the **Worktree** you chose for that project. No two
 runs work in the same folder at a time.
 
 One item is taken at a time unless you raise **At once**, to at most 8. An

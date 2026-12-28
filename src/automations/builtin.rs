@@ -211,6 +211,7 @@ pub fn upgraded(definition: &Definition) -> Option<Definition> {
     upgraded.agent.account = definition.agent.account.clone();
     upgraded.account_chosen = definition.account_chosen;
     upgraded.visibility = definition.visibility;
+    upgraded.bot = definition.bot.clone();
     if upgraded.session_mode == SessionMode::Reuse
         && chose_reuse_time(
             reference,
@@ -297,8 +298,12 @@ mod tests {
         let mut first = default_at(PERMISSION_REVIEWER, 1, target()).unwrap();
         first.agent.account = Some("codex/system".parse().unwrap());
         first.visibility = Some(Visibility::Headfull);
+        first.bot.pinned = true;
+        first.bot.project_agnostic = true;
         assert_eq!(first.reuse_minutes, None);
         let next = upgraded(&first).unwrap();
+        // A folder of its own stays its own, and a pin stays.
+        assert_eq!(next.bot, first.bot);
         assert_eq!(next.reuse_minutes, Some(REVIEWER_REUSE_MINUTES));
         assert_eq!(next.builtin.as_ref().unwrap().version, 2);
         assert_eq!(next.agent.account, first.agent.account);

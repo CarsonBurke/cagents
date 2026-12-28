@@ -26,7 +26,7 @@ impl State {
         busy: bool,
     ) -> Element<'a, Action> {
         // The question whether to remove it returns the keyboard here.
-        let id = question_opener_id(Question::RemoveAutomation);
+        let id = remove_opener_id();
         let open = self.menu_open == Some(selected.id) && !busy;
         let anchor = icon_button(Icon::More, "More actions")
             .id(id.clone())
@@ -46,7 +46,13 @@ impl State {
 }
 
 fn more_choices<'a>(selected: &Automation, held: Option<&'static str>) -> Element<'a, Action> {
-    let mut choices: Vec<Element<'a, Action>> = Vec::with_capacity(2);
+    let mut choices: Vec<Element<'a, Action>> = Vec::with_capacity(3);
+    choices.push(keyboard_list_row(popover_item(
+        Icon::Copy.handle(),
+        BotAction::Duplicate.label(),
+        "",
+        Action::Duplicate,
+    )));
     if selected.definition.builtin.is_some() && !builtin::unedited(&selected.definition) {
         choices.push(keyboard_list_row(popover_item(
             Icon::Undo.handle(),
@@ -55,7 +61,7 @@ fn more_choices<'a>(selected: &Automation, held: Option<&'static str>) -> Elemen
             Action::RestoreDefault,
         )));
     }
-    let (icon, title) = (Icon::Delete.handle(), "Remove…");
+    let (icon, title) = (Icon::Delete.handle(), BotAction::Remove.label());
     choices.push(keyboard_list_row(match held {
         Some(reason) => popover_item_unavailable(icon, title, reason),
         None => popover_item(icon, title, "Its past runs stay in history", Action::Remove),

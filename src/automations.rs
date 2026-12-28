@@ -1388,6 +1388,13 @@ impl Definition {
             && self.precheck == other.precheck
     }
 
+    /// Whether saving it in place of `saved` pauses the automation until the
+    /// person agrees to it again. `folder_replaced` is whether another folder
+    /// is now where `saved` runs: saving it unchanged then confirms that one.
+    pub fn needs_consent_again(&self, saved: &Self, folder_replaced: bool) -> bool {
+        !self.same_execution_as(saved) || (folder_replaced && self.saved_as(saved))
+    }
+
     /// Whether `saved` is what the daemon kept of this one: it fills in what
     /// a saved command is called and says, a daemon-assigned project-agnostic
     /// bot workspace, and a visibility left out.

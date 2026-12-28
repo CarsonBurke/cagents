@@ -1,5 +1,5 @@
 use super::*;
-use crate::automation_ui::{Action, Effect, TargetChoice, openable_run_agent};
+use crate::automation_ui::{Action, BotAction, Effect, TargetChoice, openable_run_agent};
 use cosmic::iced::futures::SinkExt;
 
 mod kept;
@@ -811,7 +811,7 @@ impl Cagents {
         } else {
             Task::none()
         };
-        let sends = matches!(action, Action::Save);
+        let sends = matches!(action, Action::Save | Action::SaveAndEnable);
         let task = self.apply_automation_ui(action, None, None);
         if sends {
             self.save_unsent_text();
@@ -833,6 +833,27 @@ impl Cagents {
             self.automation_ui.set_session_titles(titles);
         }
         Task::batch([task, answering, self.save_unsent_text_soon()])
+    }
+
+    /// Reads the saved command that the automation form open here shows the
+    /// text of, unless it has it.
+    pub(super) fn read_automation_command(&mut self) -> Task<Message> {
+        use crate::commands::{Request, Response};
+        let Some(id) = self.automation_ui.command_to_read() else {
+            return Task::none();
+        };
+        super::command_ui::send(Request::Show { id }).map(move |result| {
+            let result = match result {
+                Ok(Response::Command(command)) => Ok(*command),
+                Ok(Response::Refused(error)) => Err(error.to_string()),
+                Ok(_) => Err("The background service answered with something else".into()),
+                Err(failure) => Err(failure.to_string()),
+            };
+            cosmic::Action::App(Message::AutomationUi(Action::CommandRead {
+                id,
+                result: Arc::new(result),
+            }))
+        })
     }
 
     /// Applies a daemon's reply. One that shows a run on an account added
@@ -866,9 +887,10 @@ impl Cagents {
         receipt_source: Option<(CardId, HostSessionProof)>,
         open_from: Option<(CardId, u64)>,
     ) -> Task<Message> {
-        let starts_work = matches!(action, Action::RunNow | Action::CancelRun { .. })
-            || matches!(action, Action::Confirm(token)
-                if self.automation_ui.question() == Some((token, crate::question::Question::RunAutomationNow)));
+        let starts_work = matches!(
+            action,
+            Action::RunNow(_) | Action::CancelRun { .. } | Action::Bot(_, BotAction::Run)
+        );
         if starts_work && self.refuse_workspace_write() {
             return Task::none();
         }
@@ -884,8 +906,9 @@ impl Cagents {
                 Action::Tick
                     | Action::Refresh
                     | Action::Select(_)
-                    | Action::Enable
-                    | Action::RunNow
+                    | Action::Bot(..)
+                    | Action::Enable(_)
+                    | Action::RunNow(_)
             )
         {
             self.refresh_automation_labels();
@@ -915,6 +938,7 @@ impl Cagents {
             _ => None,
         };
         let effect = self.automation_ui.update(action);
+        let reads_command = self.read_automation_command();
         if let Some(selected) = self.automation_ui.selected_automation() {
             self.bot_inspector
                 .cache
@@ -934,6 +958,14 @@ impl Cagents {
         if !listed.is_empty() {
             self.acknowledge_listed_failures(&listed);
         }
+        // A press elsewhere opened the page, whose button agrees to it.
+        let next_focus = self
+            .automation_ui
+            .take_focus()
+            .filter(|_| !self.modal_is_open())
+            .map_or_else(Task::none, |control| {
+                iced::widget::operation::focus(control).map(cosmic::Action::App)
+            });
         let restores_draft_dialog_focus = was_draft_dialog
             && !self.automation_ui.draft_dialog_open()
             && !self.modal_covers(ModalLayer::AutomationDraft)
@@ -955,10 +987,8 @@ impl Cagents {
             // asked it, not nowhere.
             None if cancels_question && self.automation_ui.question().is_none() => match was_asking
             {
-                Some((_, question)) => iced::widget::operation::focus(
-                    crate::automation_ui::question_opener_id(question),
-                )
-                .map(cosmic::Action::App),
+                Some(_) => iced::widget::operation::focus(crate::automation_ui::remove_opener_id())
+                    .map(cosmic::Action::App),
                 None => Task::none(),
             },
             None if !was_draft_dialog
@@ -1086,9 +1116,9 @@ impl Cagents {
                     self.synchronize_workspace_scroll(),
                 ])
             };
-            Task::batch([focus, task, refresh_inspector])
+            Task::batch([focus, task, refresh_inspector, reads_command])
         } else {
-            Task::batch([task, refresh_inspector])
+            Task::batch([task, next_focus, refresh_inspector, reads_command])
         }
     }
 
