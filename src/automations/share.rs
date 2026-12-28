@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
-use super::{BotOptions, CommandChoice, Definition, PromptScope, SessionMode, When};
+use super::{BotOptions, CommandChoice, Definition, PromptScope, SessionMode, When, schedule};
 use crate::{
     agent::Provider,
     agent_execution::{Spec, Surface, Target},
@@ -27,15 +27,18 @@ pub const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_AUTOMATIONS: usize = 100;
 
 const FORMAT: &str = "cagents-automations";
+/// Raise it when what is already in a file changes its meaning. A new field or
+/// kind needn't: a version that doesn't know it refuses the file and says to
+/// update.
 const VERSION: u32 = 1;
 /// For what is only matched or read, such as a project's name.
 const MAX_LINE_BYTES: usize = 512;
 /// A refusal quotes the file, which may hold anything.
 const MAX_REFUSAL_CHARS: usize = 300;
 
-/// Said once to whoever exports: these are the person's own words.
-pub const HOLDS_AS_WRITTEN: &str =
-    "The file has their instructions and commands as written. Read it before you share it.";
+/// Said once to whoever exports: all of it that may be private.
+pub const HOLDS_AS_WRITTEN: &str = "The file names their projects and Git remotes, and has their \
+     instructions and commands as written. Read it before you share it.";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,7 +93,7 @@ pub struct Project {
 pub struct Command {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    input: Option<String>,
+    pub input: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     question: Option<String>,
 }
@@ -229,7 +232,16 @@ fn read_file(bytes: &[u8]) -> Result<Vec<Shared>, String> {
             format!("Unknown file version {}", header.version)
         });
     }
-    let file: File = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    let file: File = serde_json::from_slice(bytes).map_err(|error| {
+        let error = error.to_string();
+        if error.starts_with("unknown ") {
+            format!(
+                "The file has something this cagents doesn't know. Update cagents if a newer one wrote it: {error}"
+            )
+        } else {
+            error
+        }
+    })?;
     if file.automations.is_empty() {
         return Err("The file has no automations".into());
     }
@@ -241,7 +253,7 @@ fn read_file(bytes: &[u8]) -> Result<Vec<Shared>, String> {
     }
     for (at, shared) in file.automations.iter().enumerate() {
         shared
-            .validate()
+            .check()
             .map_err(|why| format!("Automation {}, “{}”: {why}", at + 1, shared.name))?;
     }
     Ok(file.automations)
@@ -353,18 +365,22 @@ impl Shared {
             named.input.as_deref(),
             named.question.as_deref(),
         );
+        let asks = command.definition.input_label.is_some();
         (named.name == command.definition.name && says.as_ref() == Ok(&self.instructions)).then(
             || CommandChoice {
                 id: command.id,
                 name: named.name.clone(),
                 revision: Some(command.revision),
-                input: named.input.clone(),
-                question: named.question.clone(),
+                // One that asks nothing leaves these out of what it says, and
+                // would use them unseen if it came to ask.
+                input: named.input.clone().filter(|_| asks),
+                question: named.question.clone().filter(|_| asks),
             },
         )
     }
 
-    fn validate(&self) -> Result<(), String> {
+    /// Whether it could be saved, once it has a folder.
+    pub fn check(&self) -> Result<(), String> {
         if self.triggers.is_empty() {
             return Err("nothing starts it".into());
         }
@@ -402,7 +418,12 @@ impl Shared {
                 question: command.question.clone(),
             });
         }
-        definition.validate()
+        definition.validate()?;
+        let now = crate::chat::now_ms().unwrap_or_default();
+        for schedule in definition.all_triggers().filter_map(When::schedule) {
+            schedule::Compiled::new(schedule)?.next_after(now)?;
+        }
+        Ok(())
     }
 }
 
@@ -557,30 +578,40 @@ impl Project {
     /// only one of its name. One of that name known to be another repository
     /// isn't it. `None` leaves the choice to the person.
     pub fn find(&self, open: &[OpenProject]) -> Option<usize> {
-        let only = |mut found: Vec<usize>| {
-            if found.len() == 1 { found.pop() } else { None }
-        };
-        let named = |at: &usize| open[*at].name == self.name;
-        let all = 0..open.len();
+        let same = self.with_remote(open);
+        if !same.is_empty() {
+            return self.only(same, open);
+        }
+        let named = (0..open.len()).filter(|at| {
+            open[*at].name == self.name && (self.remote.is_none() || open[*at].remotes.is_empty())
+        });
+        self.only(named.collect(), open)
+    }
+
+    /// [`Self::find`] by its remote alone, where the person said what is to
+    /// be done with the rest.
+    pub fn find_by_remote(&self, open: &[OpenProject]) -> Option<usize> {
+        self.only(self.with_remote(open), open)
+    }
+
+    fn with_remote(&self, open: &[OpenProject]) -> Vec<usize> {
         let Some(remote) = &self.remote else {
-            return only(all.filter(named).collect());
+            return Vec::new();
         };
-        let same: Vec<_> = all
-            .clone()
+        (0..open.len())
             .filter(|at| {
                 let remotes = &open[*at].remotes;
                 remotes.iter().any(|open| open.eq_ignore_ascii_case(remote))
             })
-            .collect();
-        match same.len() {
-            0 => only(
-                all.filter(named)
-                    .filter(|at| open[*at].remotes.is_empty())
-                    .collect(),
-            ),
-            1 => only(same),
-            _ => only(same.into_iter().filter(named).collect()),
+            .collect()
+    }
+
+    /// The only one `found`, or the only one of them with this name.
+    fn only(&self, mut found: Vec<usize>, open: &[OpenProject]) -> Option<usize> {
+        if found.len() > 1 {
+            found.retain(|at| open[*at].name == self.name);
         }
+        if found.len() == 1 { found.pop() } else { None }
     }
 }
 

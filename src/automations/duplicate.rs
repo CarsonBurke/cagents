@@ -7,7 +7,8 @@ impl Definition {
     /// A new automation that does what this one does, under the first name
     /// for a copy that isn't `taken`. What only suits the original stays with
     /// it: the built-in it began as, its place in the sidebar, the channel its
-    /// runs show in, and a folder cagents made for it alone.
+    /// runs show in, a folder cagents made for it alone, and an account that
+    /// nobody chose, which naming it would make a choice.
     pub fn duplicate(&self, taken: impl Fn(&str) -> bool) -> Self {
         let mut copy = self.clone();
         copy.name = copy_name(&self.name, taken);
@@ -15,6 +16,9 @@ impl Definition {
         copy.visibility = None;
         copy.bot.pinned = false;
         copy.agent.target.placement = None;
+        if !self.account_chosen {
+            copy.agent.account = None;
+        }
         if copy.bot.project_agnostic {
             // The daemon makes the copy a folder of its own.
             copy.agent.target.repository = PathBuf::new();
@@ -90,6 +94,13 @@ mod tests {
         expected.bot.pinned = false;
         expected.agent.target.placement = None;
         assert_eq!(copy, expected);
+
+        original.agent.account = Some("claude/system".parse().unwrap());
+        assert_eq!(original.duplicate(|_| false).agent.account, None);
+        original.account_chosen = true;
+        let copy = original.duplicate(|_| false);
+        assert_eq!(copy.agent.account, original.agent.account);
+        assert!(copy.account_chosen);
 
         original.bot.project_agnostic = true;
         let copy = original.duplicate(|_| false);

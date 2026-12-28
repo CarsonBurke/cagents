@@ -256,9 +256,11 @@ resumes it: `cagents resume SESSION`, which reopens the conversation as its
 pane's Resume does in the app. A session ID names that session; a lineage
 ID, which is also its first session's ID, names the lineage's latest stopped
 conversation, the one a listing offers. `cagents resume --channel`, `--project` and
-`--all` resume every stopped session in that scope; a session may resume only
-the agents it started. With `--json` it returns `data.sessions`, a row per
-session with its `session`, the `running` session that now carries the
+`--all` resume every stopped session in that scope. A session on this computer
+with Full permission may resume any of them, as it was: each keeps its owner,
+agent, account and settings, and the daemon's log names the session that resumed
+it and whether that worked. Any other session may resume only the agents it started. With `--json` it
+returns `data.sessions`, a row per session with its `session`, the `running` session that now carries the
 conversation, `provider`, `title`, `agent`, `state` (`resumed`, `starting`,
 `already_running` or `failed`, whose row has only `session`, `state` and
 `error`), and `note`, which says when the session's agent did not take the reopened
@@ -516,7 +518,7 @@ or the app.
 Hosted sessions can list, snapshot and wait on any terminal. A session whose
 approvals are limited can close only terminals its lineage controls. These
 include its own terminal, terminals it started, and the sessions and consoles
-of delegated agents. A limited agent can use `cagents agent message` to reach
+of delegated agents. A limited agent can use `cagents send` to reach
 another session; anything else outside its lineage is refused with "its
 approvals are limited". The daemon records terminal ownership across
 reconnects, restarts and relaunches in the same card.
@@ -620,21 +622,32 @@ from taking the person's decision or voice. They are:
   permission mode, permission settings or whether automations answer its
   prompts;
 - prompts, slash commands and side questions in another session's
-  conversation, sending or starting the person's queued messages there, and
-  typing into a terminal the agent doesn't control, any of which would read
-  as the person's own;
+  conversation, and sending or starting the person's queued messages there,
+  any of which would read as the person's own;
+- typing into the person's own shell, or a program they run in a terminal,
+  where what is typed acts as them (`cagents terminal spawn` gives the agent
+  a terminal of its own);
 - operating a cagents agent from its conversation, such as interrupting it,
   which takes it over from the session that started it as the person; its
   owner, or any agent with Full permission, uses `cagents agent interrupt`,
   `answer` and `close`, which don't;
 - the window's own starting, resuming and handing over of conversations and
   terminals, and writing the session a pane starts or resumes, which the
-  window would launch as the person's (`cagents agent spawn`, `cagents agent
+  window would launch as the person's (`cagents agent spawn`, `cagents
   resume` and `cagents terminal spawn` replace these; renaming, moving and
   closing panes stays open);
 - reporting where the person is watching or what they have seen, such as
   notification presence and acknowledgement or having viewed a candidate,
   which decides whether a request for their decision reaches them.
+
+A session on this computer with Full permission types with `cagents terminal
+write` into any terminal that an agent CLI runs in or that an agent started,
+as the person can, and the daemon's log names it. What it types can answer that
+agent's prompts, as `cagents agent answer` does for a cagents agent. It doesn't
+type into another session's cagents agent, or into a terminal that shows a
+conversation a chat also shows: those would record it as the owner's or the
+person's words. The refusal names `cagents agent answer`, `cagents agent
+interrupt` or `cagents send`, which record the agent.
 
 A session with Full permission links devices and says whether agents may use
 them, manages provider accounts, says which phones may act for the person,
@@ -1240,12 +1253,15 @@ resumes reading that chat's request.
 
 `cagents automation export` prints a [shared file](user-guide.md#share-automations-as-a-file),
 which `import` reads back; `--json` has it as `data.file`, and with `--output`
-`data.exported` lists the IDs written. The file has a `format`, a `version` and
+`data.exported` lists the IDs written. What to know of the file before sharing it
+goes to standard error when the file itself is the output. `data.failed` has the
+`name` and `error` of each that couldn't be exported, and it then exits 4. The file has a `format`, a `version` and
 `automations`; `import` refuses a version or a field it doesn't know. With
 `--json`, `import` gives the added ones as `data.automations`, the rest as
 `data.failed` with a `name` and `error` each, and `data.request_id`. It exits 4
 if any failed. Repeat it with that `--request-id` and the unchanged file to add
-only what is missing.
+only what is missing; `data.imported_before` has the `name` of each the person has
+since `changed` or `removed`, which is left as it is.
 
 `cagents automation audit` returns one receipt for each committed change:
 

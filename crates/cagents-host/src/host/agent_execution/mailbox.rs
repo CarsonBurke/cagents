@@ -1499,6 +1499,7 @@ fn leave_as(
     )?;
     let live = directory::live_sessions(host);
     let hooked = hook::hooked_terminals(host);
+    let asker = super::resume::Asker::of(host, authority, origin.clone());
     let registry = registry(host)?;
     let now = super::now();
     // The linked computers that take their sessions' mail now.
@@ -1522,7 +1523,7 @@ fn leave_as(
             (None, To::Session(handle)) => {
                 let find = |handle: &str| resolve(&registry, &live, &lineage_of, &origin, handle);
                 let stopped =
-                    |handle: &str| stopped(&listing, &registry, &origin, &model.agents, handle);
+                    |handle: &str| stopped(&listing, &registry, &asker, &model.agents, handle);
                 let lineage = if let Some(lineage) = find(handle)? {
                     lineage
                 } else if let Some(reason) = stopped(handle) {
@@ -1908,19 +1909,19 @@ fn recipient(
 /// Why `handle` names no live session when it names one whose provider
 /// exited: such a session cannot take a message until it is resumed. It
 /// names the session `cagents resume` would reopen for the same handle, and
-/// offers the command only to a sender `origin` that may resume it.
+/// offers the command only to a `sender` that may resume it.
 fn stopped(
     listing: &directory::Listing,
     registry: &crate::host::model::Registry,
-    origin: &Origin,
+    sender: &super::resume::Asker,
     agents: &[crate::agent_execution::Agent],
     handle: &str,
 ) -> Option<String> {
-    let mine = |id| super::resume::may_resume(origin, super::resume::open_agent(agents, id));
+    let mine = |id| sender.may_resume(super::resume::open_agent(agents, id));
     let super::resume::Resolved::Stopped(id, _) = super::resume::resolve(
         listing.members(),
         agents,
-        origin,
+        &sender.origin,
         handle,
         |lineage| registry.lineage_succession(lineage),
         mine,

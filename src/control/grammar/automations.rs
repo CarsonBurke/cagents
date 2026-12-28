@@ -101,7 +101,7 @@ pub enum AutomationCommand {
     },
     /// Write automations to a file that `import` reads, here or on another computer.
     #[command(
-        after_help = "The file says what each automation does, with its instructions and commands as written: read it before you share it. It has no account, history or folder of this computer."
+        after_help = "The file names their projects and Git remotes, and has their instructions and commands as written: read it before you share it. It has no account, history or folder of this computer."
     )]
     Export {
         /// The automations to export. Omit to export all of them.
@@ -118,7 +118,7 @@ pub enum AutomationCommand {
     Import {
         /// The file to import; use - for standard input.
         file: PathBuf,
-        /// The project folder for automations whose own project isn't open here.
+        /// The project folder for automations whose Git remote no open project has.
         #[arg(long, value_name = "FOLDER")]
         project: Option<PathBuf>,
         #[arg(long)]

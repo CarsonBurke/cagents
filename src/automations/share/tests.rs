@@ -225,6 +225,14 @@ fn a_saved_command_goes_along_as_its_words_and_is_followed_only_if_it_says_the_s
         other.definition.name = "Look at".into();
         assert_eq!(shared.follows(&other), None);
     }
+
+    // Words for a question it doesn't ask are left behind.
+    let mut plain = saved_command("Look around.");
+    plain.definition.input_label = None;
+    definition.prompt = "Look around.".into();
+    let shared = Shared::new(&definition, Some(web()));
+    let followed = shared.follows(&plain).unwrap();
+    assert_eq!((followed.input, followed.question), (None, None));
 }
 
 #[test]
@@ -277,6 +285,7 @@ fn what_a_file_says_that_this_version_does_not_know_is_refused() {
     ] {
         let refusal = refusal(change);
         assert!(refusal.contains(&format!("`{field}`")), "{refusal}");
+        assert!(refusal.contains("Update cagents"), "{refusal}");
     }
 }
 
@@ -316,6 +325,14 @@ fn a_hostile_file_is_refused_in_one_short_plain_line() {
         file(|file| file["automations"][0]["project"]["name"] = json!("web\u{1b}[2K")),
         file(|file| file["automations"][0]["permission_mode"] = json!("workspace-write-never")),
         file(|file| file["automations"][0]["effort"] = json!("low --yolo")),
+        // What the daemon would refuse only once others were added.
+        file(|file| {
+            file["automations"][0]["triggers"][0]["schedule"]["timezone"] = json!("Mars/Olympus");
+        }),
+        file(|file| {
+            file["automations"][0]["triggers"][0]["schedule"]["pattern"] =
+                json!({"cron": {"expression": "0 9 31 2 *"}});
+        }),
         // Answering prompts can't be tucked in behind another trigger.
         file(|file| {
             let triggers = file["automations"][0]["triggers"].as_array_mut().unwrap();
@@ -413,4 +430,8 @@ fn a_project_is_found_by_its_remote_then_by_a_name_only_it_has() {
     };
     assert_eq!(unnamed.find(&[open("web", &[other])]), Some(0));
     assert_eq!(unnamed.find(&[]), None);
+    // Where the person gave a folder, a name decides nothing.
+    assert_eq!(unnamed.find_by_remote(&[open("web", &[])]), None);
+    assert_eq!(web().find_by_remote(&[open("web", &[])]), None);
+    assert_eq!(web().find_by_remote(&[open("site", &[ours])]), Some(0));
 }
