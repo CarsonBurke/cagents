@@ -6577,7 +6577,12 @@ fn a_queue_of_only_anothers_messages_is_no_unsent_work() {
         assert!(app.recoverable_queued_draft(&entry).is_none());
         assert!(!app.offers_unsent_work(&entry));
         list_kept(&mut app);
-        assert!(app.resume_ui.rows.is_empty(), "confirmed: {confirmed}");
+        // Its conversation is listed as any other is.
+        let rows = &app.resume_ui.rows;
+        let listed: Vec<_> = rows.iter().map(|row| (row.card, &row.title)).collect();
+        assert_eq!(listed, [(entry.card, &entry.title)]);
+        assert!(rows[0].unsent.is_none(), "confirmed: {confirmed}");
+        assert_eq!(row_label(&app, entry.card), None);
 
         let drafts = &mut Arc::make_mut(&mut app.durable).kept_chat_drafts;
         drafts.get_mut(&entry.card).unwrap().text = "And the pier".into();
