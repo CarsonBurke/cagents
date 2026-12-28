@@ -475,6 +475,11 @@ pub enum Request {
     SetHidden {
         pane: PaneId,
         hidden: bool,
+        /// It is hidden only behind something of the window's own, such as a
+        /// PDF shown in its place: the person still has the pane there, so an
+        /// agent's page stays.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        covered: bool,
     },
     /// Bring the pane's page here from the window that has it: see
     /// [`Event::Elsewhere`].

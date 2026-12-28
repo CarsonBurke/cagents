@@ -76,6 +76,8 @@ struct Pane {
     scale: f32,
     /// Its window shows it.
     shown: bool,
+    /// Its window has it on screen behind something of its own.
+    covered: bool,
     /// It runs as hidden: not shown, and no agent drives it.
     hidden: bool,
     focused: bool,
@@ -309,6 +311,7 @@ impl Pane {
             size,
             scale,
             shown: true,
+            covered: false,
             hidden: false,
             focused: false,
             pending_url: None,
@@ -1024,6 +1027,7 @@ fn handle(client: ClientId, request: Request) {
                         size,
                         scale,
                         shown: !hidden,
+                        covered: false,
                         focused,
                         driven,
                         software,
@@ -1167,10 +1171,15 @@ fn handle(client: ClientId, request: Request) {
                 }
             }
         }
-        Request::SetHidden { pane, hidden } => {
+        Request::SetHidden {
+            pane,
+            hidden,
+            covered,
+        } => {
             let Some((hidden, id)) = with_host(|host| {
                 let state = host.panes.get_mut(&pane)?;
                 state.shown = !hidden;
+                state.covered = covered;
                 Some((hidden && !state.driven, state.id))
             }) else {
                 return;

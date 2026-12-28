@@ -456,6 +456,12 @@ impl Card {
         }
     }
 
+    /// Whether the pane is on screen with something of the window's own over the
+    /// page, such as a PDF.
+    fn covered(&self) -> bool {
+        self.residency && !self.presentation
+    }
+
     /// Says whether its page is in another window, when that changed. A page
     /// that comes from one brings its history, and one that goes takes all
     /// that is known of it but where it was.
@@ -813,10 +819,14 @@ impl Client {
         card.software = software;
         card.opener = opener;
         let (size, scale) = (size(card.restore.viewport), card.restore.scale_factor);
-        let (hidden, focused) = (!card.visible, card.focused);
+        let (hidden, covered, focused) = (!card.visible, card.covered(), card.focused);
         self.opened(index, pane, surface);
         self.send(index, |pane| Request::Resize { pane, size, scale });
-        self.send(index, |pane| Request::SetHidden { pane, hidden });
+        self.send(index, |pane| Request::SetHidden {
+            pane,
+            hidden,
+            covered,
+        });
         if focused {
             self.send(index, |pane| Request::SetFocus { pane, focused });
         }
@@ -919,7 +929,15 @@ impl Client {
             fds,
         );
         card.software = self.software;
+        let covered = card.covered();
         self.opened(index, pane, surface);
+        if covered {
+            self.send(index, |pane| Request::SetHidden {
+                pane,
+                hidden: true,
+                covered,
+            });
+        }
         Ok(())
     }
 
@@ -1736,6 +1754,7 @@ impl Client {
 
         let card = &mut self.cards[index];
         if commands.residency.is_some() || commands.presented.is_some() {
+            let was_covered = card.covered();
             if let Some(residency) = commands.residency {
                 card.residency = residency;
             }
@@ -1743,7 +1762,14 @@ impl Client {
                 card.presentation = presented;
             }
             let visible = card.residency && card.presentation;
-            if visible != card.visible {
+            let covered = card.covered();
+            if visible == card.visible && covered != was_covered {
+                self.send(index, |pane| Request::SetHidden {
+                    pane,
+                    hidden: !visible,
+                    covered,
+                });
+            } else if visible != card.visible {
                 // A hibernation that waits still does: only the window's
                 // `Restore` ends that, and it sends none for a pane the
                 // camera merely crosses.
@@ -1769,6 +1795,7 @@ impl Client {
                     self.send(index, |pane| Request::SetHidden {
                         pane,
                         hidden: !visible,
+                        covered,
                     });
                 } else if visible && !card.closed_by_page {
                     self.restore(index);

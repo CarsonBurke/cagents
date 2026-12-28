@@ -3,7 +3,7 @@
 //!
 //! Every window opens the pages agents are at work in, shown or not, so each
 //! would otherwise load and run them again. A page moves to a window that
-//! shows it once its own doesn't, to the one where the person asks for it, and
+//! has it on screen once its own doesn't, to the one where the person asks for it, and
 //! to one that waits when its own lets go of it. It goes on running as it
 //! moves: the host's pane stays, and only which window it is in changes.
 
@@ -31,6 +31,8 @@ pub(super) struct Apart {
     pub scale: f32,
     /// The window shows the pane.
     pub shown: bool,
+    /// The window has the pane on screen behind something of its own.
+    pub covered: bool,
     pub focused: bool,
     pub driven: bool,
     /// The window can show only frames drawn in software.
@@ -38,6 +40,10 @@ pub(super) struct Apart {
 }
 
 impl Apart {
+    fn on_screen(&self) -> bool {
+        self.shown || self.covered
+    }
+
     /// Whether its window can have the page of `state`: it is the same agent's,
     /// and draws frames that window can show.
     fn fits(&self, state: &Pane) -> bool {
@@ -91,7 +97,12 @@ pub(super) fn received(request: Request) -> Option<Request> {
                 apart.size = *size;
                 apart.scale = *scale;
             }
-            Request::SetHidden { hidden, .. } => apart.shown = !hidden,
+            Request::SetHidden {
+                hidden, covered, ..
+            } => {
+                apart.shown = !hidden;
+                apart.covered = *covered;
+            }
             Request::SetFocus { focused, .. } => apart.focused = *focused,
             Request::SetDriven { driven, .. } => apart.driven = *driven,
             _ => {}
@@ -131,12 +142,13 @@ fn drop_apart(pane: PaneId) {
 pub(super) fn settle(id: BrowserId) {
     let Some(page) = with_host(|host| {
         page(host, id)
-            .filter(|(_, state)| !state.shown)
+            .filter(|(_, state)| !state.shown && !state.covered)
             .map(|(pane, _)| pane)
     }) else {
         return;
     };
-    if let Some(pane) = with_host(|host| next(host, id).filter(|pane| host.apart[pane].shown)) {
+    if let Some(pane) = with_host(|host| next(host, id).filter(|pane| host.apart[pane].on_screen()))
+    {
         take(pane, page);
     }
 }
@@ -147,7 +159,7 @@ fn next(host: &Host, id: BrowserId) -> Option<PaneId> {
     host.apart
         .iter()
         .filter(|(_, apart)| apart.id == id && page.is_none_or(|page| apart.fits(page)))
-        .min_by_key(|(pane, apart)| (!apart.shown, **pane))
+        .min_by_key(|(pane, apart)| (!apart.on_screen(), **pane))
         .map(|(pane, _)| *pane)
 }
 
@@ -242,6 +254,11 @@ fn open_anew(pane: PaneId) {
         apart.software,
         None,
     );
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.covered = apart.covered;
+        }
+    });
 }
 
 /// The agent's page `id` is at `url` now.
@@ -270,6 +287,7 @@ fn take(pane: PaneId, page: PaneId) {
             size: state.size,
             scale: state.scale,
             shown: state.shown,
+            covered: state.covered,
             focused: false,
             driven: state.driven,
             software: state.software,
@@ -277,6 +295,7 @@ fn take(pane: PaneId, page: PaneId) {
         state.size = arriving.size;
         state.scale = arriving.scale;
         state.shown = arriving.shown;
+        state.covered = arriving.covered;
         state.focused = arriving.focused;
         host.apart.insert(pane, left);
         Some(arriving)

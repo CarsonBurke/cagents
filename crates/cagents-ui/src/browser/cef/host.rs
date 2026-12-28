@@ -633,7 +633,11 @@ mod tests {
             });
         }
         for hidden in [true, false, true] {
-            host.send(Request::SetHidden { pane: kept, hidden });
+            host.send(Request::SetHidden {
+                pane: kept,
+                hidden,
+                covered: false,
+            });
         }
         host.send(Request::Wheel {
             pane: kept,

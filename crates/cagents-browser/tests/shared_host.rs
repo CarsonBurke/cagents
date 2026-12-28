@@ -272,7 +272,13 @@ fn an_agents_page_is_in_the_window_that_asks_for_it() {
 #[test]
 fn an_agents_page_goes_to_the_window_that_shows_it() {
     let (one, two, _) = agents_page("shared-host-shown", [true, false]);
-    let hides = |window: &Host, hidden| window.send(Request::SetHidden { pane: PANE, hidden });
+    let hides = |window: &Host, hidden| {
+        window.send(Request::SetHidden {
+            pane: PANE,
+            hidden,
+            covered: false,
+        });
+    };
     hides(&one, true);
     let moved = two.within(A_WHILE, |event| {
         matches!(event, Event::Elsewhere { .. }).then_some(())
@@ -281,6 +287,28 @@ fn an_agents_page_goes_to_the_window_that_shows_it() {
     hides(&two, false);
     assert!(!is_elsewhere(&two));
     two.until(|event| titled(event, "load 1"));
+    assert!(is_elsewhere(&one));
+}
+
+/// Each window shows a PDF in the page's place, which must not send the page
+/// back and forth between them.
+#[test]
+fn an_agents_page_stays_behind_what_its_window_shows_in_its_place() {
+    let (one, two, _) = agents_page("shared-host-covered", [true, true]);
+    let sets = |covered| {
+        one.send(Request::SetHidden {
+            pane: PANE,
+            hidden: true,
+            covered,
+        });
+    };
+    sets(true);
+    let moved = two.within(A_WHILE, |event| {
+        matches!(event, Event::Elsewhere { .. }).then_some(())
+    });
+    assert_eq!(moved, None, "the person has it on screen there");
+    sets(false);
+    assert!(!is_elsewhere(&two));
     assert!(is_elsewhere(&one));
 }
 

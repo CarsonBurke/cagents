@@ -159,8 +159,9 @@ Chromium's subprocesses.
 - An agent's page runs in one window at a time, for every window opens the pages
   agents are at work in, shown or not. The first to open it has it, and the
   others' panes wait for it (`Event::Elsewhere`). It moves as it is, with its
-  DevTools target, once its own window doesn't show it and another does, when the
-  person asks for it there (`Request::Take`), or when its window lets go of it.
+  DevTools target, once its own window doesn't have it on screen and another
+  does, when the person asks for it there (`Request::Take`), or when its window
+  lets go of it. A PDF or anything else its window draws over it doesn't move it.
   What an agent's page is saving goes on. One that crashed opens anew, and one
   that closed itself doesn't. A window that can show only software frames opens
   its own if the page's are drawn on the GPU.
