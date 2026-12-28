@@ -236,8 +236,8 @@ impl NavigationState {
     /// replacing any page that has not committed yet.
     pub(super) fn navigate(&mut self, url: Url) {
         self.forward.clear();
-        self.url = url.clone();
         if let Some(pending) = &mut self.pending {
+            self.url = url.clone();
             let replaced = std::mem::replace(&mut pending.url, url);
             // It leaves from where the replaced load did.
             pending.replaced.push(replaced);
@@ -246,6 +246,7 @@ impl NavigationState {
         let (mut entries, current) = self.all_entries();
         entries.truncate(current + 1);
         self.back = entries;
+        self.url = url.clone();
         self.pending = Some(PendingLoad {
             url,
             window_start: (self.engine_index == self.reported_index).then_some(self.window_start),
