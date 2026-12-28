@@ -1319,7 +1319,7 @@ fn prompts(state: &Path) -> usize {
 }
 
 /// Where Muse keeps its login, which its account is known by.
-fn install_muse_account() {
+pub(super) fn install_muse_account() {
     let config = std::env::var_os("XDG_CONFIG_HOME").unwrap();
     std::fs::create_dir_all(Path::new(&config).join("muse")).unwrap();
 }

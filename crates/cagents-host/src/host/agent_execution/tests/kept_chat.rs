@@ -59,7 +59,11 @@ impl Kept {
         eventually(
             || {
                 let store = registry(&host).unwrap();
-                let agent = store.lock().unwrap().agent(first.agent.id).unwrap();
+                let store = store.lock().unwrap();
+                let run = store.agent_run(first.run.id).unwrap();
+                assert_ne!(run.state, State::Failed, "{run:?}");
+                let agent = store.agent(first.agent.id).unwrap();
+                drop(store);
                 agent
                     .session
                     .is_some_and(|session| host.lock().unwrap().chats.contains_key(&session.id()))
@@ -516,6 +520,7 @@ fn a_one_time_answer_leaves_an_acp_automation_its_chat() {
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
     acp_mode::install_fixture_scripts(&root);
     acp_mode::install_fixture_provider(&root, "muse", "muse");
+    acp_mode::install_muse_account();
     let kept = Kept::started_by(Provider::Muse, "Ask for permission", Some("manual"));
     let request_id = kept.asked();
     kept.attach();
