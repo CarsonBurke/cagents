@@ -5,14 +5,16 @@
     "headline": "Web pages open in every cagents window, a tab's close button works again, and words you type while the background service restarts are kept.",
     "new": [
       "Open web pages in several cagents windows at once; an agent's page stays in one of them at a time. If the browser stops responding, every window says so and Retry starts another.",
-      "On your phone, messages between agents, finished work and status each take one line, and math in answers is drawn as math.",
-      "A bot whose last run failed has a red mark in the sidebar, and one you paused is greyed instead of asking for attention."
+      "A bot whose last run failed has a red mark in the sidebar, and pointing at it says why."
     ],
     "fixed": [
       "Clicking the x on a tab closes it again.",
-      "Words you type into a chat while the background service restarts are no longer lost.",
-      "What a bot's trigger command finds is kept until a run takes it up, even after a restart.",
-      "Closing the window while worktrees you dismissed are still to be deleted asks first. If you close anyway, the ones not started are kept."
+      "Words you type into a chat while the background service restarts are no longer lost, and Reopen chat brings back a Claude chat that stopped with it.",
+      "After an update, agents can go on working in web pages that were already open.",
+      "What a bot's trigger command finds is kept until a run takes it up, even after a restart."
+    ],
+    "install": [
+      "From 0.2.19 or older, this update also brings everything since and still closes cagents briefly."
     ]
   },
   {
