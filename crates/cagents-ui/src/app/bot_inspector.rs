@@ -214,14 +214,6 @@ fn edit_bot_on_client(
         revision: automation.revision,
         definition: automation.definition,
     };
-    change_bot_on_client(context, id, request)
-}
-
-fn change_bot_on_client(
-    context: transport::Context,
-    id: Uuid,
-    request: Request,
-) -> Result<Option<Automation>, String> {
     let activity = super::request_failure::Activity::automation(&request);
     let scoped = context.is_scoped();
     let failed = |error| super::request_failure::message(error, activity, scoped);
@@ -233,6 +225,22 @@ fn change_bot_on_client(
             Err("Couldn't save bot changes.".into())
         }
     }
+}
+
+/// Gives up what a trigger command found, then reads the bot as it is after.
+fn discard_found_on_client(
+    context: transport::Context,
+    id: Uuid,
+    found: String,
+) -> Result<Option<Automation>, String> {
+    let activity = super::request_failure::Activity::ChangeAutomations;
+    let scoped = context.is_scoped();
+    context
+        .clone()
+        .connect(activity)?
+        .discard_found(id, found)
+        .map_err(|error| super::request_failure::message(error, activity, scoped))?;
+    send_show_request(context, id).map(Some)
 }
 
 /// Formats a bot's prompt for the collapsible Instructions preview, preserving
@@ -755,7 +763,7 @@ impl Cagents {
                 let context = transport::Context::capture();
                 iced::Task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        change_bot_on_client(context, id, Request::DiscardFound { id, found })
+                        discard_found_on_client(context, id, found)
                     })
                     .await
                     .unwrap_or_else(|error| Err(error.to_string()));

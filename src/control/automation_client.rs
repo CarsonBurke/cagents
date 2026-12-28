@@ -35,6 +35,35 @@ impl ControlClient {
             .map(|opened| opened.0))
     }
 
+    /// Gives up what a trigger command of bot `id` found and no run took up,
+    /// by its [`crate::automations::TriggerNote::holds`].
+    pub fn discard_found(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        id: uuid::Uuid,
+        found: String,
+    ) -> Result<(), ControlError> {
+        use crate::terminal_ipc::{
+            ProtocolErrorCode, capabilities::Capability, named::AutomationDiscardFound,
+        };
+
+        let too_old = || ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            message: "Update the daemon to discard what a trigger found".into(),
+            retryable: false,
+        };
+        if !self.supports(Capability::AutomationDiscardFound) {
+            return Err(too_old());
+        }
+        let authority = self.device_authority(authority)?;
+        self.request_named(AutomationDiscardFound {
+            authority,
+            id,
+            found,
+        })?
+        .ok_or_else(too_old)
+    }
+
     pub fn automation(
         &mut self,
         authority: crate::agent_execution::Authority,
@@ -317,7 +346,6 @@ fn baseline_lacks(operation: &Request) -> Option<&'static str> {
         Request::RunNow {
             external: Some(_), ..
         } => Some("bot triggers with event input"),
-        Request::DiscardFound { .. } => Some("bot triggers"),
         Request::Create { definition, .. }
         | Request::Edit { definition, .. }
         | Request::Propose { definition, .. } => {

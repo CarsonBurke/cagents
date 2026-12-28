@@ -5469,10 +5469,24 @@ fn what_a_trigger_holds_follows_its_place_and_can_be_discarded() {
 
     let note = handle.trigger_notes(bot.id, false).pop().unwrap();
     assert_eq!((note.index, note.said.as_str()), (1, WAITS_FOR_BOT));
-    handle.discard_found(&host, bot.id, "something else");
+    // Asked for as a window asks.
+    host.services().set_automations(Some(handle.clone()));
+    let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let daemon_host = Arc::clone(&host);
+    let daemon = std::thread::spawn(move || {
+        crate::host::client::serve_fixture_user(peer, 1, daemon_host);
+    });
+    let mut client = crate::control::ControlClient::from_stream(stream).unwrap();
+    let mut discard = |found: String| {
+        let person = crate::agent_execution::Authority::default();
+        client.discard_found(person, bot.id, found).unwrap();
+    };
+    discard("something else".into());
     assert_eq!(held(&handle).len(), 1);
-    handle.discard_found(&host, bot.id, &note.holds.unwrap());
+    discard(note.holds.unwrap());
     assert!(held(&handle).is_empty());
+    drop(client);
+    daemon.join().unwrap();
     assert!(handle.trigger_notes(bot.id, false).is_empty());
 }
 
