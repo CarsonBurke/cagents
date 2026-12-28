@@ -1286,11 +1286,9 @@ not ok 4 - a title
         for path, name in github_runs.WORKFLOWS.items():
             text = (ROOT / path).read_text()
             self.assertRegex(text, rf"(?m)^name: {re.escape(name)}$")
-            # Runs of Rust that a push started are from before its workflow changed.
-            for event in ("workflow_run",) if path == RUST else github_runs.EVENTS.get(path, ("push",)):
+            # Runs of Rust that `Rust compile` started are from before its workflow changed.
+            for event in ("push",) if path == RUST else github_runs.EVENTS.get(path, ("push",)):
                 self.assertRegex(text, {"push": r"(?m)^  push:\n    branches:\n      - main$",
-                                        "workflow_run": r"(?m)^  workflow_run:\n    workflows:\n      - Rust compile\n"
-                                                        r"    types:\n      - completed\n    branches:\n      - main$",
                                         # GitHub runs a schedule on the default branch alone.
                                         "schedule": rf"(?m)^  schedule:\n{github_runs.DAILY.pattern[1:-1]}$",
                                         "workflow_dispatch": r"(?m)^  workflow_dispatch:$"}[event])

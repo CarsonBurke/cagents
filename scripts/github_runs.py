@@ -23,10 +23,11 @@ is of the whole workflow, so one pass clears all that failed. Some workflows run
 only for a push that touches what they cover: no other push has a run, and what
 the last one said stands, also once GitHub's list no longer reaches it.
 
-Where a lane doesn't compile, a Rust run tests the others and fails that lane's
-job at once. It adds to what the newest one of every lane said, and is judged after
-it, whichever ends first. While no lane is known to fail its tests it leaves nothing
-to say, as `Rust compile` tells of the one untested.
+For some days from December 24, 2026, `Rust compile` started the Rust runs. Where
+a lane didn't compile, one tested the others and failed that lane's job at once. It
+adds to what the newest one of every lane said, and is judged after it, whichever
+ends first. While no lane is known to fail its tests it leaves nothing to say, as
+`Rust compile` tells of the one untested.
 
 Beside them, `rust` keeps by commit how the Rust workflow's runs stand; see
 `rust`. `going` has the runs on main that had yet to end, by their IDs, so that
@@ -78,18 +79,18 @@ LANE_JOBS = {RUST: "Rust ", COMPILES: "Compile "}
 # What starts the runs on main that count, where that isn't a push alone. The
 # website's, the Mac's and every script suite's are of main as it then is: the
 # website's also by hand or for a release, and the others each day or by hand.
-# `Rust compile` starts Rust's at the commit it checked; a push did before that.
+# `Rust compile` started Rust's for some days from December 24, 2026, at the commit it had checked.
 EVENTS = {RUST: ("push", "workflow_run"),
           ".github/workflows/pages.yml": ("push", "workflow_dispatch"),
           ".github/workflows/script-contracts-daily.yml": ("schedule", "workflow_dispatch"),
           ".github/workflows/macos.yml": ("schedule", "workflow_dispatch")}
 # Those that GitHub is to start each day, and `read` where it hasn't.
 DAILIES = [path for path, events in EVENTS.items() if "schedule" in events]
-# As rust.yml titles a run that one started: the commit it checked, and whether only some lanes compile there.
+# As rust.yml titled a run that one started: the commit it checked, and whether only some lanes compile there.
 RUN_TITLE = re.compile(r"Rust at ([0-9a-f]{40})(, where it compiles)?")
 # The steps of its jobs that fail for the code, when no log says why.
 CODE_STEPS = {"Build and lint", "Test", "Check and lint every target", "Check the executable as it ships"}
-# The files a push may change without a Rust run, as `Rust compile` has them.
+# The files a push may change without a Rust run, as both workflows have them.
 RUST_IGNORES = ("docs/**.md", "website/**", "mobile/**")
 # How many of its runs are remembered.
 RUST_KEPT = 200
@@ -544,7 +545,8 @@ def judge(checkout, repository, run, before, logs):
 def tested(run):
     """RUN with the commit it tests, and whether it may leave lanes out: a pass tested them
     all, as where one failed only for warnings. GitHub lists a Rust run that `Rust compile`
-    started at main's newest commit, and its title has the one that was checked."""
+    started at main's newest commit, and its title has the one that was checked.
+    One that a push starts has it as its own."""
     if run["path"] == RUST and run["event"] == "workflow_run" and (at := RUN_TITLE.fullmatch(run["display_title"])):
         return run | {"head_sha": at[1], "partly": bool(at[2]) and run["conclusion"] != "success"}
     return run
