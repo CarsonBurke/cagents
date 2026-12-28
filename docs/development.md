@@ -4916,6 +4916,12 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --restart --pro
 - `--steps` keeps how the old service let go and what each part of the new one's start
   took, by their own account. With `--install`, for releases from 0.2.20 on, it starts
   the installed service again, as only one that is started here writes `service.log`.
+- With `--install` on Linux, both versions take `scripts/prove_update_github.py` for
+  github.com. A published service from 0.2.20 on asks GitHub itself, whatever
+  `CAGENTS_UPDATE_FEED` says, and the version it updates to asks once more whether it is
+  still offered. Both honour `HTTPS_PROXY` and `SSL_CERT_FILE`, so they download the feed
+  over HTTPS as people do, and nothing here reaches the network. The report's
+  `github_bytes` says how much they fetched, which a rehearsal of a release requires.
 - `--restart` closes the window in the end, stops the service and starts both again, as
   after a reboot. The bots and channels from before must all be there and every chat's
   conversation whole. Terminals end with a service that is stopped, so a new one must
@@ -4936,7 +4942,8 @@ during the switch, none may fail, and none may wait: 300 ms without a service th
 serves is the most, 2 s after a strike, and a command may take that much longer than
 twice what it took before. Updates from 0.2.19 are timed without a limit, and a command that
 was told to try again shortly, or whose service had just gone, is sent again.
-`--report FILE` keeps every number, `--keep` the private user's files, with what the
+`--report FILE` keeps every number, with the share of a switch in which something on the
+computer waited for a CPU (`cpu_stalled`), `--keep` the private user's files, with what the
 service said in `service.log` (`--way update` or `--steps`, up to a strike after
 which a client started it).
 

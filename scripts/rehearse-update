@@ -97,12 +97,16 @@ DIR holds one private user. Its path must be short (sockets live below it).
                        --successor-fault sqlite|fence,
                        --expect-terminal-restart-failure (before example).
                        See run --help.
-  feed DIR             Serve updates from the file feed DIR (see
+  feed DIR [PROXY CERTIFICATES]
+                       Serve updates from the file feed DIR (see
                        scripts/release feed). Rehearsal builds
                        (CAGENTS_UPDATE_REHEARSAL_KEYS) and development builds
                        read it as CAGENTS_UPDATE_FEED; for a published build
                        the private user's curl answers github.com's release
-                       URLs from it. That curl refuses other URLs.
+                       URLs from it. That curl refuses other URLs. A
+                       published service asks github.com without curl: through
+                       PROXY, whose CERTIFICATES it then trusts (see
+                       scripts/prove_update_github.py).
   feed --github [REPO] Allow the private user's curl to reach published
                        GitHub Releases under REPO (default CarsonBurke/cagents)
                        directly, with no file feed override. Refuses other URLs.
@@ -257,6 +261,12 @@ user_env() {
     if [ -f "$root/feed" ]; then
         passed+=("CAGENTS_UPDATE_FEED=file://$(cat -- "$root/feed")")
     fi
+    # What answers for github.com where a published build asks it by itself.
+    if [ -f "$root/web" ]; then
+        local proxy certificates
+        { read -r proxy && read -r certificates; } <"$root/web"
+        passed+=("HTTPS_PROXY=$proxy" "SSL_CERT_FILE=$certificates")
+    fi
     if [ "$is_darwin" -eq 1 ]; then
         (
             cd -- "$user_home" &&
@@ -407,8 +417,9 @@ cmd_feed() {
         [ "$#" -le 2 ] || die 'feed --github takes at most one repository argument' 2
         [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "invalid GitHub repository: $repo" 2
         require_fixture_home 'rehearsal feed' "$root/feed"
+        require_fixture_home 'rehearsal web' "$root/web"
         require_fixture_home 'rehearsal curl' "$bin/curl"
-        rm -f -- "$root/feed"
+        rm -f -- "$root/feed" "$root/web"
         local tmp_curl
         tmp_curl=$(mktemp "$bin/.curl.XXXXXX")
         { printf '#!/bin/bash\ngithub=https://github.com/%s/releases/\n' "$repo"; cat <<'CURL'
@@ -444,6 +455,7 @@ CURL
     fi
     local feed
     feed=$(resolve_path -e "${1:?feed needs a directory}") || die 'feed directory not found' 2
+    [ "$#" -eq 1 ] || [ "$#" -eq 3 ] || die 'feed takes a directory, or one with a proxy and its certificates' 2
     [ -d "$feed/latest/download" ] || die "not a release feed (no latest/download): $feed" 2
     [[ $feed =~ ^/[A-Za-z0-9._/-]+$ ]] || die "feed path has unsupported characters: $feed" 2
     # The updater refuses a release whose checksums omit the installer, as
@@ -473,6 +485,12 @@ CURL
     printf '%s\n' "$feed" >"$tmp_feed"
     chmod 600 "$tmp_feed"
     mv -f -- "$tmp_feed" "$root/feed"
+    require_fixture_home 'rehearsal web' "$root/web"
+    if [ "$#" -eq 3 ]; then
+        printf '%s\n' "$2" "$3" >"$root/web"
+    else
+        rm -f -- "$root/web"
+    fi
     tmp_curl=$(mktemp "$bin/.curl.XXXXXX")
     { printf '#!/bin/bash\nfeed=%s\n' "$feed"; cat <<'CURL'
 # Only this feed's file:// URLs, and github.com's release URLs it stands in for.

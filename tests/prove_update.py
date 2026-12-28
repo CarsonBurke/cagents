@@ -7,6 +7,7 @@ sys.dont_write_bytecode = True
 
 from collections import Counter
 import fcntl
+import http.client
 import json
 import os
 from pathlib import Path
@@ -75,6 +76,57 @@ class Flushes(unittest.TestCase):
         self.assertEqual(proof.flushes.summary(proof.flushes.calls_of(lines), root, 99.5, 150.0), {
             "count": 2, "ms": 260.0, "of": {"home/lineage/HASH.json": 1, "home/store-wal": 1},
             "looks_through_processes": 1})
+
+
+class GitHub(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(dir="/var/tmp")
+        self.addCleanup(folder.cleanup)
+        self.feed = Path(folder.name) / "feed"
+        (self.feed / "download/v0.2.4").mkdir(parents=True)
+        (self.feed / "download/v0.2.4/pieces").write_bytes(b"0123456789")
+        (self.feed / "secret").write_text("not a release")
+        self.github = proof.github.GitHub(self.feed, lambda: "0.2.4", Path(folder.name) / "github")
+        self.addCleanup(self.github.close)
+
+    def ask(self, path, host="github.com", **headers):
+        """What a service gets that knows the proxy and the certificates from its environment alone."""
+        web = self.github.environment
+        proxy = web["HTTPS_PROXY"].removeprefix("http://")
+        tls = proof.github.ssl.create_default_context(cafile=web["SSL_CERT_FILE"])
+        client = http.client.HTTPSConnection(proxy, context=tls, timeout=10)
+        self.addCleanup(client.close)
+        client.set_tunnel(host, 443)
+        client.request("GET", path, headers=headers)
+        answer = client.getresponse()
+        return answer.status, answer.read(), answer.headers
+
+    def test_a_published_version_reads_the_feed_as_from_github(self):
+        releases = "/CarsonBurke/cagents/releases"
+        status, _, headers = self.ask(f"{releases}/latest/download/release-metadata-2.json")
+        self.assertEqual((status, headers["Location"]),
+                         (302, f"https://github.com{releases}/download/v0.2.4/release-metadata-2.json"))
+        self.assertEqual(self.ask(f"{releases}/download/v0.2.4/pieces")[:2], (200, b"0123456789"))
+        for wanted, piece in (("2-4", b"234"), ("7-", b"789"), ("8-99", b"89")):
+            status, body, headers = self.ask(f"{releases}/download/v0.2.4/pieces", Range=f"bytes={wanted}")
+            self.assertEqual((status, body), (206, piece))
+            self.assertRegex(headers["Content-Range"], rf"^bytes {wanted[0]}-[0-9]/10$")
+        self.assertEqual(self.ask(f"{releases}/download/v0.2.4/pieces", Range="bytes=10-12")[0], 416)
+        self.assertEqual(self.github.bytes, 18)
+
+    def test_nothing_else_is_there(self):
+        releases = "/CarsonBurke/cagents/releases"
+        for path in (f"{releases}/download/nightly/cagents-nightly.json", f"{releases}/download/../secret",
+                     f"{releases}/download/v0.2.4/..", f"{releases}/download/../../secret", "/"):
+            self.assertEqual(self.ask(path)[0], 404, path)
+        with self.assertRaisesRegex(OSError, "403"):
+            self.ask("/", host="example.com")
+        with self.assertRaises(proof.github.ssl.SSLError):  # nobody else trusts it
+            context = proof.github.ssl.create_default_context()
+            client = http.client.HTTPSConnection(self.github.proxy.removeprefix("http://"), context=context, timeout=10)
+            self.addCleanup(client.close)
+            client.set_tunnel("github.com", 443)
+            client.request("GET", "/")
 
 
 class Commands(unittest.TestCase):

@@ -55,6 +55,7 @@ CHANGED_MODES = ("acceptEdits", "plan")
 
 sys.path.insert(0, str(SCRIPTS_DIR))
 import prove_update_flushes as flushes
+import prove_update_github as github
 import prove_update_providers as counting
 from prove_update_past import add_past, count_past
 import script_loader
@@ -946,6 +947,14 @@ class LinkWatch(threading.Thread):
         self.sample()
 
 
+def cpu_stall_ms():
+    """How long something on this computer has waited for a CPU since it started, or None if it doesn't say."""
+    try:
+        return int(re.search(r"^some .*total=(\d+)", Path("/proc/pressure/cpu").read_text())[1]) / 1000.0
+    except (OSError, TypeError):
+        return None
+
+
 def turns_in_hand(events, tokens, at=None):
     """The held prompts that had started and not finished, by the provider's own record, now or `at` a time."""
     events = [e for e in events if at is None or e["at"] <= at]
@@ -1442,6 +1451,7 @@ class Proof(torture.TortureRun):
             striker = Striker(strike, self.root, pinned_pid, watch, begun, family) if strike else None
             if striker:
                 striker.start()
+            began, stalled = time.monotonic(), cpu_stall_ms()
             begun.set()
             if installer and not self.asks_itself and not installer.at_work.wait(10.0):
                 raise RuntimeError("the installer didn't get the launch fence within 10 s")
@@ -1451,6 +1461,8 @@ class Proof(torture.TortureRun):
                 pid = self.settled(watch)
             else:
                 usable, pid = self.switched(leg, target, watch, pressed, pinned_pid, installer)
+            if stalled is not None:
+                leg["cpu_stalled"] = round((cpu_stall_ms() - stalled) / (time.monotonic() - began) / 1000.0, 2)
         leg["processes"] = family.summary(pressed)
         self.pressed(leg)
         if installer:
@@ -1767,6 +1779,7 @@ class InstalledProof(Proof):
     at_desktop = threading.Lock()  # one look or picture at a time
     draft_left = False  # whether the chat's composer holds DRAFT
     restarted_ms = None  # how long the restart after the update took, with its checks
+    github = None  # what both versions take for github.com
 
     def __init__(self, options):
         old, new = installed_versions(options.install, options.feed)
@@ -1785,10 +1798,14 @@ class InstalledProof(Proof):
             self.rehearse_in(root, "init")
             if len(self.feeds) > 1:
                 point_feed(self.active_feed, self.feeds[0])
-            self.rehearse_in(root, "feed", self.active_feed)  # before the service starts, which reads it by itself
+            if not torture.is_darwin():  # its certificates are the login keychain's, which is somebody's own
+                self.github = github.GitHub(self.active_feed, lambda: feed_version(self.active_feed), Path(root) / "github")
+            self.point_at_feed(root)  # before the service starts, which reads it by itself
             self.rehearse_in(root, "install", options.install, old, f"{options.install}/{platform_installer()}")
         except BaseException:
             torture.end_root_processes(Path(root))  # an installer that gave up may have started a service all the same
+            if self.github:
+                self.github.close()
             if not options.keep:
                 shutil.rmtree(root, ignore_errors=True)
             raise
@@ -1831,6 +1848,10 @@ class InstalledProof(Proof):
                                f"{(result.stderr.strip() or result.stdout.strip())[-600:]}")
         return result.stdout
 
+    def point_at_feed(self, root):
+        web = (self.github.proxy, self.github.authority) if self.github else ()
+        self.rehearse_in(root, "feed", self.active_feed, *web)
+
     def rehearse(self, *arguments, **options):
         return self.rehearse_in(self.root, *arguments, **options)
 
@@ -1856,6 +1877,7 @@ class InstalledProof(Proof):
             "CAGENTS_REHEARSAL_ROOT": str(self.root),
             "CAGENTS_UPDATE_FEED": self.active_feed.resolve().as_uri(),
             "PATH": f"{self.root}/bin:{self.command.parent}:{sys_path}",
+            **(self.github.environment if self.github else {}),
             **(extra or {}),
         })
         return result
@@ -2375,7 +2397,8 @@ class InstalledProof(Proof):
         return True
 
     def report(self):
-        return {**super().report(), "restarted_ms": self.restarted_ms, "draft_left": self.draft_left}
+        return {**super().report(), "restarted_ms": self.restarted_ms, "draft_left": self.draft_left,
+                "github_bytes": self.github and self.github.bytes}
 
     def verify_windows_end(self):
         if not self.has_desktop:
@@ -2460,7 +2483,7 @@ class InstalledProof(Proof):
                 self.cli_bin = self.command
                 if len(self.feeds) > 1:
                     point_feed(self.active_feed, self.feeds[-1])
-                    self.rehearse("feed", self.active_feed)
+                    self.point_at_feed(self.root)
                     self.wait_until_ready(target)
                 else:
                     nxt = install_link(self.prefix, "next")
@@ -2471,7 +2494,7 @@ class InstalledProof(Proof):
             return
         if len(self.feeds) > 1 and 1 < kill_index <= len(self.feeds):
             point_feed(self.active_feed, self.feeds[kill_index - 1])
-            self.rehearse("feed", self.active_feed)
+            self.point_at_feed(self.root)
         target = self.route[kill_index]
         if target not in self.gone_from and "prepare" in self.asks():
             self.wait_until_ready(target)
@@ -2805,7 +2828,11 @@ class InstalledProof(Proof):
                 self.rehearse("desktop", "stop")
             except (RuntimeError, subprocess.TimeoutExpired) as error:
                 self.record_failure("desktop_left", "harness", str(error))
-        super().teardown()
+        try:
+            super().teardown()
+        finally:
+            if self.github:
+                self.github.close()
 
 
 class Computers:
