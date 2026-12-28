@@ -288,7 +288,8 @@ cagents daemon stop --confirm
   is started again after a restart of the computer.
 - `terminal write ID 'npm test' --enter` types a line and submits it; without `--enter` or a line break it is only typed. `--enter` alone presses Enter, `--` passes text beginning with `-`, and `-` or `--file FILE` gives longer text. The text arrives once even if the background service is replaced meanwhile; where nobody can tell whether it arrived, the command says so and types nothing again.
 - Inside a hosted session, `terminal write` and `close` reach only the
-  terminals that session controls; see
+  terminals that session controls, unless it has Full permission: then `close`
+  reaches any, and `terminal write` those that agents run in; see
   [Hosted agent execution](agent-execution.md#finding-other-sessions).
 - `project close` asks for `--yes` before deleting the channels a project
   still holds, since closing a project removes them in every window, and before
