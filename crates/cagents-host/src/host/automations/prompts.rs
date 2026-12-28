@@ -17,6 +17,7 @@
 //! history, and stop when it is turned off.
 
 mod ledger;
+pub(in crate::host) mod remote;
 mod session;
 mod written;
 
@@ -35,7 +36,7 @@ use uuid::Uuid;
 pub(super) use self::{ledger::SETTLED_RETENTION_MS, session::waiting_prompts};
 use self::{
     ledger::{Claim, Key, Ledger, Routed, Turn, Why},
-    session::{Undescribed, answer_session, answerable, context, wrote_since},
+    session::{Kept, Undescribed, answerable, context, wrote_since},
     written::{Marks, Shown, Since},
 };
 use crate::{
@@ -110,6 +111,7 @@ pub(in crate::host) fn start(host: &SharedHost) -> Result<Answering, String> {
 /// Tells it a session's prompts or activity may have changed. Nothing while
 /// no automation answers prompts: it has nothing to watch.
 pub(in crate::host) fn wake(host: &SharedHost) {
+    host.services().prompt_offers().changed();
     if let Some(handle) = handle(host).filter(|handle| handle.0.watching.load(Ordering::Acquire)) {
         handle.wake();
     }
@@ -117,6 +119,7 @@ pub(in crate::host) fn wake(host: &SharedHost) {
 
 /// Tells it the automations may have changed: one turned on, off or edited.
 pub(in crate::host) fn automations_changed(host: &SharedHost) {
+    host.services().prompt_offers().changed();
     if let Some(handle) = handle(host) {
         handle.wake();
     }
@@ -375,6 +378,12 @@ impl Work {
         self.ledger.settle_untracked(waiting, now)
     }
 
+    /// Whether [`Self::forget_settled`] is about to forget.
+    fn may_forget(&self, now: u64) -> bool {
+        self.forgot_ms
+            .is_some_and(|last| u128::from(now.saturating_sub(last)) >= FORGET_EVERY.as_millis())
+    }
+
     /// Has the store forget the settled prompts too old to remember, which
     /// otherwise waits for the next one settled.
     fn forget_settled(&mut self, registry: &agent_execution::SharedRegistry, now: u64) {
@@ -420,15 +429,25 @@ enum Tick {
 struct PendingAnswer {
     key: Key,
     expected: chat::Request,
-    /// What the automation was shown of the session, for a verdict that lets
-    /// it go on. Its prompt is claimed only once the session was read again;
-    /// any other is claimed already.
-    shown: Option<Shown>,
+    standing: Standing,
+    ruling: Ruling,
+}
+
+/// What an automation decided about a prompt.
+struct Ruling {
     answer: Option<chat::Command>,
     decision: Decision,
     /// The automation's edit it was decided under, and its name.
     revision: u64,
     name: String,
+}
+
+/// Whether a verdict's prompt is claimed yet.
+enum Standing {
+    /// What the automation was shown of the session, for a verdict that lets
+    /// it go on: its prompt is claimed only once the session was read again.
+    Shown(Shown),
+    Claimed(Kept),
 }
 
 /// Who decided, or would have decided, a prompt.
@@ -586,8 +605,9 @@ impl Handle {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             let settled_generation = registry.prompt_settled_generation();
             let restored = if needs_restore {
-                if let Err(error) = registry.forget_settled_prompts(now, RESTORED_RETENTION_MS) {
-                    tracing::warn!(%error, "cannot forget the permission prompts settled long ago");
+                let offers = host.services().prompt_offers();
+                if let Err(error) = offers.restore_settled(&registry, now) {
+                    tracing::warn!(%error, "cannot restore the permission prompts already settled");
                 }
                 Some((
                     registry.settled_prompts(now, RESTORED_RETENTION_MS),
@@ -693,6 +713,14 @@ impl Handle {
         self.0
             .watching
             .store(!answerers.is_empty(), Ordering::Release);
+        // Before anything below forgets old ones: what was left for the person
+        // stays theirs, also while the computer that decides the prompts here
+        // is away.
+        if work.may_forget(now)
+            && let Err(error) = remote::keep_left(host, &registry, now)
+        {
+            tracing::warn!(%error, "cannot keep the prompts left for the person");
+        }
         if answerers.is_empty() {
             self.asked().clear();
             work.looked = true;
@@ -1067,7 +1095,9 @@ impl Handle {
             });
             let shown = (goes_on && work.ledger.is_current(key, expected))
                 .then(|| turn.shown.get(key).cloned().unwrap_or_default());
-            if shown.is_none() {
+            let standing = if let Some(shown) = shown {
+                Standing::Shown(shown)
+            } else {
                 if let Err(error) =
                     adopt_external_settled_prompt(registry, work, key, expected, now)
                 {
@@ -1080,10 +1110,9 @@ impl Handle {
                     continue;
                 }
                 match work.ledger.claim(key, expected, now) {
-                    Claim::Current => {
-                        if let Err(error) =
-                            keep_settled(registry, &[(key.clone(), expected.clone())], now)
-                        {
+                    Claim::Current => match Kept::record(registry, key, expected, now) {
+                        Ok(kept) => Standing::Claimed(kept),
+                        Err(error) => {
                             tracing::warn!(
                                 %error,
                                 session = %key.0,
@@ -1091,14 +1120,14 @@ impl Handle {
                             );
                             continue;
                         }
-                    }
+                    },
                     Claim::Settled => continue,
                     Claim::Gone => {
                         record(registry, &superseded(key, expected, by, now));
                         continue;
                     }
                 }
-            }
+            };
             let resolution = match resolution {
                 Ok(resolution) => resolution,
                 Err(error) => {
@@ -1119,11 +1148,13 @@ impl Handle {
             answers.push(PendingAnswer {
                 key: key.clone(),
                 expected: expected.clone(),
-                shown,
-                answer: resolution.answer,
-                decision,
-                revision: answerer.revision,
-                name: answerer.name.clone(),
+                standing,
+                ruling: Ruling {
+                    answer: resolution.answer,
+                    decision,
+                    revision: answerer.revision,
+                    name: answerer.name.clone(),
+                },
             });
         }
         answers
@@ -1137,9 +1168,9 @@ impl Handle {
         pending: PendingAnswer,
         unread: &mut BTreeSet<TerminalId>,
     ) {
-        if let Some(pending) = self.take_up(host, registry, pending, unread) {
-            let (session, request_id) = pending.key.clone();
-            let decision = self.deliver(host, registry, pending);
+        if let Some((ruling, kept)) = self.take_up(host, registry, pending, unread) {
+            let (session, request_id) = kept.key().clone();
+            let decision = self.deliver(host, registry, ruling, kept);
             let forget = matches!(
                 decision.outcome,
                 Outcome::Approved | Outcome::Denied | Outcome::Answered
@@ -1161,20 +1192,27 @@ impl Handle {
         &self,
         host: &SharedHost,
         registry: &agent_execution::SharedRegistry,
-        mut pending: PendingAnswer,
+        pending: PendingAnswer,
         unread: &mut BTreeSet<TerminalId>,
-    ) -> Option<PendingAnswer> {
-        let Some(shown) = pending.shown.take() else {
-            return Some(pending);
+    ) -> Option<(Ruling, Kept)> {
+        let PendingAnswer {
+            key,
+            expected,
+            standing,
+            mut ruling,
+        } = pending;
+        let shown = match standing {
+            Standing::Shown(shown) => shown,
+            Standing::Claimed(kept) => return Some((ruling, kept)),
         };
         // With no lock held: a session in another process can be slow to
         // answer.
-        let wrote = if unread.contains(&pending.key.0) {
+        let wrote = if unread.contains(&key.0) {
             Err(UNREAD.to_owned())
         } else {
-            wrote_since(host, registry, pending.key.0, &pending.expected.id, &shown)
+            wrote_since(host, registry, key.0, &expected.id, &shown)
         };
-        let (key, expected, at) = (&pending.key, &pending.expected, pending.decision.at_ms);
+        let (key, expected, at) = (&key, &expected, ruling.decision.at_ms);
         if let Err(error) = &wrote {
             tracing::warn!(%error, session = %key.0, "a prompt's session could not be read before answering it");
             unread.insert(key.0);
@@ -1184,7 +1222,7 @@ impl Handle {
             Ok(Since::Unknown) => Some(Why::Other),
             Ok(Since::Theirs | Since::TakenBack) | Err(_) => Some(Why::Person),
         };
-        {
+        let kept = {
             let mut work = self.work();
             if let Err(error) =
                 adopt_external_settled_prompt(registry, &mut work, key, expected, at)
@@ -1202,24 +1240,26 @@ impl Handle {
             {
                 return None;
             }
-            let by = By::decided(&pending.decision);
+            let by = By::decided(&ruling.decision);
             match work.ledger.claim(key, expected, at) {
                 Claim::Current => {
-                    if let Err(error) =
-                        keep_settled(registry, &[(key.clone(), expected.clone())], at)
-                    {
-                        tracing::warn!(
-                            %error,
-                            session = %key.0,
-                            "cannot keep a prompt settled before answering it"
-                        );
-                        return None;
-                    }
+                    let kept = match Kept::record(registry, key, expected, at) {
+                        Ok(kept) => kept,
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                session = %key.0,
+                                "cannot keep a prompt settled before answering it"
+                            );
+                            return None;
+                        }
+                    };
                     if wrote.is_err() {
                         let unread = failed(key, expected, UNREAD, by, at);
                         work.leave_undecided(registry, expected, unread);
                         return None;
                     }
+                    kept
                 }
                 Claim::Settled => return None,
                 Claim::Gone => {
@@ -1227,17 +1267,17 @@ impl Handle {
                     return None;
                 }
             }
-        }
+        };
         let reason = match wrote {
             Ok(Since::Theirs) => WROTE,
             Ok(Since::TakenBack) => TOOK_BACK,
-            _ => return Some(pending),
+            _ => return Some((ruling, kept)),
         };
-        pending.answer = None;
-        pending.decision.outcome = Outcome::Deferred;
-        pending.decision.action = None;
-        pending.decision.reason = reason.into();
-        Some(pending)
+        ruling.answer = None;
+        ruling.decision.outcome = Outcome::Deferred;
+        ruling.decision.action = None;
+        ruling.decision.reason = reason.into();
+        Some((ruling, kept))
     }
 
     /// Sends a verdict to its session, unless the automation was turned
@@ -1252,19 +1292,18 @@ impl Handle {
         &self,
         host: &SharedHost,
         registry: &agent_execution::SharedRegistry,
-        pending: PendingAnswer,
+        ruling: Ruling,
+        kept: Kept,
     ) -> Decision {
-        let PendingAnswer {
-            ref key,
-            ref expected,
-            shown: _,
+        let Ruling {
             answer,
             decision,
             revision,
-            ref name,
-        } = pending;
-        let by = By::decided(&decision);
-        let still_on = {
+            name,
+        } = ruling;
+        let automation = By::decided(&decision).automation;
+        let expected = kept.expected().clone();
+        let still_on = |key: &Key| {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             let lineage = registry
                 .session_lineage(key.0)
@@ -1272,20 +1311,15 @@ impl Handle {
                 .flatten()
                 .map_or(key.0, |lineage| lineage.0);
             registry
-                .automation(by.automation)
+                .automation(automation)
                 .is_ok_and(|automation| automation.enabled && automation.revision == revision)
                 && registry.prompt_opt_outs().is_ok_and(|opt_outs| {
                     !opt_outs.contains(&key.0) && !opt_outs.contains(&lineage)
                 })
         };
-        if !still_on {
-            return withdrawn(key, expected, by, decision.at_ms);
-        }
-        let (decision, left) = session::give(host, key, expected, answer, decision, name);
+        let (decision, left) = session::give(host, kept, still_on, answer, decision, &name);
         if left {
-            self.work()
-                .undecided
-                .push((expected.clone(), decision.clone()));
+            self.work().undecided.push((expected, decision.clone()));
         }
         decision
     }
@@ -1303,24 +1337,10 @@ impl Handle {
                 let automation = registry.automation(automation).ok()?;
                 Some(automation.definition.name)
             });
-            let (Some(name), Some(sent)) = (name, chat::now_ms()) else {
+            let Some(name) = name else {
                 continue;
             };
-            let said = answer_session(
-                host,
-                decision.session,
-                chat::ReviewedAnswer {
-                    expected,
-                    answer: None,
-                    declines: false,
-                    note: shared::note(&decision, &name),
-                    expires_at_ms: sent.saturating_add(ANSWER_DELIVERY_MS),
-                },
-            );
-            if let Err(error) = said {
-                let error = String::from(error);
-                tracing::debug!(%error, session = %decision.session, "a session wasn't told that its prompt couldn't be decided");
-            }
+            session::say(host, expected, &decision, &name);
         }
     }
 

@@ -72,6 +72,42 @@ pub(super) fn relay(
     reply::<crate::device_trust::Relay>(frame, proof, relayed, Vec::new())
 }
 
+/// Answers the prompts here with a linked computer's automations; see
+/// [`crate::automations::prompts::remote`].
+pub(super) fn prompts(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::{
+        automations::prompts::remote::Request,
+        host::{
+            agent_execution::terminals::{Guardrail, admit_person_only},
+            automations::prompts::remote,
+        },
+    };
+    let DevicePrompts(request) = payload::<DevicePrompts>(frame)?;
+    let reply_with =
+        |answer| reply::<DevicePrompts>(frame, proof, DevicePromptsReply(answer), Vec::new());
+    if let Request::SetAllowed { peer, deciders } = request {
+        // The person's alone, whatever an agent's approvals are.
+        admit_person_only(host, client_id, Guardrail::LinkedAnswerers)?;
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        super::super::ensure_control_open(host)?;
+        return reply_with(remote::set_allowed(host, client_id, peer, deciders)?);
+    }
+    // The rest proves its own standing, as a relay does. Watching and looking
+    // only read, and an answer takes its own admission as it is sent.
+    if matches!(request, Request::Watch { .. } | Request::Look { .. }) {
+        crate::host::parting::owes_nothing();
+    }
+    super::super::ensure_control_open(host)?;
+    crate::host::recovery_admission::admit_device_prompts(host, &request)?;
+    reply_with(remote::serve(host, client_id, request)?)
+}
+
 pub(super) fn sessions(
     host: &SharedHost,
     client_id: ClientId,

@@ -15,6 +15,8 @@
 //! long as its decision takes: the person can answer it at any time, and an
 //! answer is taken only while that very prompt still waits.
 
+pub mod remote;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -361,9 +363,10 @@ fn excerpt_line(item: &chat::Item) -> Option<String> {
 }
 
 /// Everything the automation is told about one prompt.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptContext {
     /// How the automation's reply names this prompt.
+    #[serde(skip)]
     pub reference: String,
     pub request: chat::Request,
     pub provider: Provider,
@@ -389,11 +392,21 @@ pub struct PromptContext {
     pub transcript: String,
 }
 
+/// `request` without what its secret fields are filled in with, which is never
+/// shown to anyone, an automation included.
+pub fn without_secrets(request: &chat::Request) -> chat::Request {
+    let mut request = request.clone();
+    for field in request.fields.iter_mut().filter(|field| field.secret) {
+        field.initial.clear();
+    }
+    request
+}
+
 /// The most of a task that is shown.
 const TASK_BYTES: usize = 1_500;
 
 /// What another agent or an automation started a session to do.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
     pub text: String,
     /// Whether an automation wrote it, rather than another agent.
@@ -405,7 +418,7 @@ const MAIL_ENTRY_BYTES: usize = 4_000;
 const MAIL_BYTES: usize = 12_000;
 
 /// A message to a session's agent that isn't known to be the person's.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mail {
     /// Who sent it, as cagents knows them.
     pub from: String,
@@ -723,14 +736,14 @@ fn fenced(text: &str) -> String {
     format!("{fence}\n{}\n{fence}", text.trim_end())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerdictKind {
     Answer,
     Defer,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verdict {
     #[serde(rename = "ref")]
     pub reference: String,

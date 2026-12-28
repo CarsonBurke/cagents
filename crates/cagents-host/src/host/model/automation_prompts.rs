@@ -631,6 +631,26 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
+    /// Keeps what was settled within `retention_ms` of `now_ms` as if it was
+    /// settled at `since_ms` at the earliest, and forgets the rest. A daemon
+    /// that was away kept none of it fresh, and a session that is slow to come
+    /// back may still show it once the next one settled forgets the old.
+    pub(crate) fn restore_settled_prompts(
+        &self,
+        now_ms: u64,
+        retention_ms: u64,
+        since_ms: u64,
+    ) -> Result<(), String> {
+        self.forget_settled_prompts(now_ms, retention_ms)?;
+        self.db
+            .execute(
+                "UPDATE automation_prompt_settled SET at_ms = ?1 WHERE at_ms < ?1",
+                [since_ms as i64],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
     /// The prompts settled within `retention_ms` of `now_ms`, and whether
     /// that is all of them: false when one kept can't be read.
     pub(crate) fn settled_prompts(
