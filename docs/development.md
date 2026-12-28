@@ -2791,7 +2791,9 @@ frontend and its retry on one thread after a crash. The log then has a
 `cargo-gate:` note naming the crate. The tests' temporary files are on an ext4
 image in memory, where a sync costs nothing.
 
-Nothing runs on a pull request. Every push to `main` starts two workflows, unless it
+Nothing runs on a pull request but
+[one check that it compiles for a Mac](#whether-a-change-compiles-for-a-mac), which the
+landing asks for. Every push to `main` starts two workflows, unless it
 changes only guides, the website or the mobile clients, which no lane builds or
 reads; `tests/lane_reads.py` holds them to that. `Rust compile`,
 `.github/workflows/rust-compile.yml`, says within minutes whether `main` compiles.
@@ -2835,7 +2837,8 @@ started again: the command names the run and how it ended, with the
 are cancelled if none of their lanes had started and the new request names them
 all. `scripts/land-pr` names what failed.
 
-The jobs branches ask for take turns on 12 of the account's 20 runners. GitHub
+The jobs branches ask for take turns on 12 of the account's 20 runners, two of which
+only check for a Mac. GitHub
 gives a free one to any job that waits, not to the one that has waited longest, so
 `main`'s lanes would otherwise wait among all of them. The command puts each lane
 where the fewest such jobs run or wait, in a concurrency group, and says how many go
@@ -2881,6 +2884,26 @@ is missing or can't be read, the lane does too; its "Start from main's build
 output" step says which it was. To rule the warm start out as the cause of a
 failure, delete the repository's `rust-warm-LANE` or `rust-warm-compile-LANE`
 artifacts and run the lane again.
+
+#### Whether a change compiles for a Mac
+
+Code that only a Mac compiles, or that stops compiling only there, looks fine in every
+Linux lane, and a release then stops when its Mac build does. `Rust for a Mac`,
+`.github/workflows/rust-macos.yml`, finds it before the landing. One Linux runner
+compiles what a release ships of the `cli`, `host` and `ui` lanes for Apple Silicon, as
+`mise run check:macos:LANE -- --lib --bins` does on `fw16`. It leaves warnings and
+tests' code, which stop no release, to the main build sentinel.
+
+`scripts/land-pr NUMBER --dry-run` starts it at the branch's head when the change touches
+one of those lanes, and says on its next run what came of it. From what `main`'s last
+run built, compiling takes half a minute for a change to the app or the daemon alone and
+four minutes for one to the crate they share, after about a minute of setup; from nothing
+it takes nine. The branch needs this version of the workflow, so merge `main` into an
+older one. A newer head's run replaces an older one's. What was found, and when it stops
+the landing, is under [Landing a pull request](#landing-a-pull-request).
+
+Each push to `main` runs it too, only to leave its output, `rust-warm-macos`: the sentinel
+is what reports `main`.
 
 #### Script contracts
 
@@ -3531,6 +3554,15 @@ it changes the head, which then has to be reviewed again. A hold or a failing
 For a change of 200 lines or more to what a lane builds, it also gives the
 `scripts/rust-ci request` command for the lanes no run has tested. Start them then:
 they take GitHub up to 20 minutes, beside the review. Nothing waits for them.
+
+For a change of any size to what the `cli`, `host` or `ui` lane builds, it starts
+[the check for a Mac](#whether-a-change-compiles-for-a-mac). Run it again a few minutes
+later for the answer. The landing refuses a change with an error there, unless `main`
+already failed where the branch left it. A pass holds for later heads until the change
+to those lanes differs; an error only for the head that has it. If the check is still
+running, the landing waits for it, six minutes at most. After that, or when a run ended
+without judging the code, it says that nothing is known and lands. `--allow-red-main`
+lands without asking.
 
 ```sh
 scripts/land-pr 1234 -R CarsonBurke/cagents --expect-head FULL_SHA
