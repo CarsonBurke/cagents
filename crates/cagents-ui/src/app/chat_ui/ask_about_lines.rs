@@ -436,7 +436,7 @@ impl Cagents {
         if self.chat_awaiting_admission(card)
             || (self.chat_start_pending(card)
                 && !self.chat_opens_to_page(card)
-                && !(self.chat_rejoins_quietly(card) && !self.chat_composer_read_only(card)))
+                && !(self.start_keeps_draft(card) && !self.chat_composer_read_only(card)))
         {
             return false;
         }
@@ -513,8 +513,13 @@ mod tests {
             "nothing is sent"
         );
         // A message box that can't be written in isn't quoted into either.
-        chat_runtime_mut(&mut app, chat).start_blocked =
-            Some(crate::app::chat_ui::blocked_recovery::Reopen::UpdateStopped);
+        app.chat_ui.phases.insert(
+            chat,
+            crate::app::chat_ui::Phase::Closing {
+                target,
+                restart: None,
+            },
+        );
         drop(app.handle_chat_ui(Action::QuoteWords(target, "Two.".into())));
         assert_eq!(draft(&app, chat).trim_end(), both);
     }

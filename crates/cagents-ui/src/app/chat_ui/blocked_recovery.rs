@@ -830,6 +830,7 @@ impl Cagents {
                 return Task::none();
             }
             runtime.release_start_block();
+            runtime.connect.ask();
             let session = runtime.return_session();
             return self.start_chat(card, session, intent, None, false);
         }

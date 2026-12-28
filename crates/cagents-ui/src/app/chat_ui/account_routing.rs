@@ -231,7 +231,7 @@ impl Cagents {
             self.cards.get(&card),
             Some(CardRuntime::Chat(runtime)) if !runtime.awaiting_admission()
         ) && (!self.chat_ui.phases.contains_key(&card)
-            || ((self.chat_opens_to_page(card) || self.chat_rejoins_quietly(card))
+            || ((self.chat_opens_to_page(card) || self.start_keeps_draft(card))
                 && !self.chat_composer_read_only(card)))
     }
 

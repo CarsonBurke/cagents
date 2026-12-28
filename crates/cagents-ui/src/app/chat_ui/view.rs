@@ -51,7 +51,11 @@ enum ViewTransition<'a> {
         send: Option<PendingSend>,
     },
     /// Attaching to the conversation again.
-    Connecting,
+    Connecting {
+        /// The reader writes on in the message box meanwhile, where no message
+        /// waits for it. See [`Cagents::start_keeps_draft`].
+        writes: bool,
+    },
     /// The conversation's agent is connecting while its page is there to read
     /// and its message box to write in. See [`Cagents::chat_opens_to_page`].
     ConnectingToPage {
@@ -98,6 +102,12 @@ impl ViewTransition<'_> {
             Self::Idle | Self::ConnectingToPage { sends: false, .. }
         )
     }
+
+    /// Whether it keeps the draft as it is too. What the draft holds stays
+    /// readable and copyable then.
+    fn holds_draft(&self) -> bool {
+        self.holds_pane() && !matches!(self, Self::Connecting { writes: true })
+    }
 }
 
 impl From<Option<&Phase>> for ViewTransition<'_> {
@@ -131,7 +141,7 @@ impl From<Option<&Phase>> for ViewTransition<'_> {
             {
                 Self::FirstStart
             }
-            Some(Phase::Starting(_)) => Self::Connecting,
+            Some(Phase::Starting(_)) => Self::Connecting { writes: false },
             Some(Phase::Returning { .. }) => Self::Returning,
             Some(Phase::Closing { .. }) => Self::Closing,
         }
@@ -179,7 +189,7 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
                 ""
             },
         ),
-        ViewTransition::Connecting => "Connecting to this chat…".into(),
+        ViewTransition::Connecting { .. } => "Connecting to this chat…".into(),
         ViewTransition::ConnectingToPage {
             provider,
             sends,
@@ -3962,9 +3972,16 @@ impl Cagents {
             ViewTransition::Idle
         } else if self.waits_for_chat_return(card) {
             // One thing to read, whether or not an attempt is out right now.
-            ViewTransition::Connecting
+            ViewTransition::Connecting { writes: false }
         } else {
-            self.chat_view_transition(card)
+            match self.chat_view_transition(card) {
+                ViewTransition::FirstStart | ViewTransition::Connecting { .. }
+                    if self.start_keeps_draft(card) =>
+                {
+                    ViewTransition::Connecting { writes: true }
+                }
+                transition => transition,
+            }
         }
     }
 
@@ -3980,11 +3997,8 @@ impl Cagents {
 
     /// Whether `card`'s composer is drawn read-only now.
     pub(in crate::app) fn chat_composer_read_only(&self, card: CardId) -> bool {
-        let transitioning = self.chat_pane_transition(card).holds_pane();
-        matches!(
-            self.cards.get(&card),
-            Some(CardRuntime::Chat(runtime)) if runtime.composer_read_only(transitioning)
-        )
+        matches!(self.cards.get(&card), Some(CardRuntime::Chat(_)))
+            && self.chat_pane_transition(card).holds_draft()
     }
 
     /// What Enter and Send say while `card`'s pane is in the middle of a
@@ -4003,7 +4017,7 @@ impl Cagents {
             ViewTransition::WaitingForWorkspace => SendRefusal::WaitingForWorkspace,
             ViewTransition::FirstStart
             | ViewTransition::Resuming
-            | ViewTransition::Connecting
+            | ViewTransition::Connecting { .. }
             | ViewTransition::ConnectingToPage { .. } => SendRefusal::Starting,
             ViewTransition::Closing => SendRefusal::PaneClosing,
             _ => SendRefusal::ConversationTransition,
@@ -4059,7 +4073,7 @@ impl Cagents {
                 "This chat is moving to {}. Try sending once it has moved; your message is kept.",
                 account.unwrap_or("another account")
             ),
-            ViewTransition::Connecting => {
+            ViewTransition::Connecting { .. } => {
                 "Connecting to this chat. Try sending in a moment; your message is kept."
                     .into()
             }

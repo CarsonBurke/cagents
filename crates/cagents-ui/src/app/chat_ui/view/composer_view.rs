@@ -359,9 +359,8 @@ impl Runtime {
     pub(in crate::app::chat_ui) fn inline_chips(
         &self,
         target: Target,
-        transitioning: bool,
+        fixed: bool,
     ) -> Vec<crate::ui_controls::field::InlineChip<'_, Message>> {
-        let fixed = self.composer_read_only(transitioning);
         let (undo, redo) = if fixed {
             (None, None)
         } else {
@@ -412,10 +411,10 @@ impl Runtime {
                 )
                 .inline()
                 .marked(marked)
-                .on_open((!transitioning).then(|| action(Action::OpenAttachment(target, index))))
+                .on_open((!fixed).then(|| action(Action::OpenAttachment(target, index))))
                 .on_history(undo.clone(), redo.clone());
                 // Only a chip that opens its image says so.
-                let element = if transitioning {
+                let element = if fixed {
                     tile.into()
                 } else {
                     crate::interaction::tooltip_above(tile, "Preview")
@@ -438,14 +437,14 @@ impl Runtime {
     pub(super) fn attachment_tray(
         &self,
         target: Target,
-        transitioning: bool,
+        fixed: bool,
     ) -> Option<Element<'_, Message>> {
         let tiles: Vec<_> = self
             .composer
             .quotes()
             .iter()
             .enumerate()
-            .map(|(index, quote)| self.quote_tile(target, index, quote, transitioning))
+            .map(|(index, quote)| self.quote_tile(target, index, quote, fixed))
             .chain(
                 self.attachments
                     .iter()
@@ -455,7 +454,7 @@ impl Runtime {
                             && !(self.pictures_above && is_image_attachment(attachment))
                     })
                     .map(|(index, attachment)| {
-                        self.attachment_tile(target, index, attachment, transitioning)
+                        self.attachment_tile(target, index, attachment, fixed)
                     }),
             )
             .collect();
@@ -594,13 +593,12 @@ impl Runtime {
     pub(super) fn pictures_above(
         &self,
         target: Target,
-        transitioning: bool,
+        fixed: bool,
         height: f32,
     ) -> Option<Element<'_, Message>> {
         if !self.shows_pictures() {
             return None;
         }
-        let fixed = self.composer_read_only(transitioning);
         let history = |redo| {
             (!fixed)
                 .then(|| self.composer_history(target, redo))
@@ -630,7 +628,7 @@ impl Runtime {
                     removal(Removal::Key),
                 )
                 .close_shown()
-                .on_open((!transitioning).then(|| action(Action::OpenAttachment(target, index))))
+                .on_open((!fixed).then(|| action(Action::OpenAttachment(target, index))))
                 .on_history(history(false), history(true))
                 .into()
             });
@@ -667,9 +665,8 @@ impl Runtime {
         target: Target,
         index: usize,
         quote: &'a quotes::Quote,
-        transitioning: bool,
+        fixed: bool,
     ) -> Element<'a, Message> {
-        let fixed = self.composer_read_only(transitioning);
         let history = |redo| {
             (!fixed)
                 .then(|| self.composer_history(target, redo))
@@ -703,21 +700,6 @@ impl Runtime {
         crate::interaction::tooltip_above(tile, quote_tip(open))
     }
 
-    /// Whether the draft is fixed: while the provider starts or changes
-    /// session, and in a saved conversation the update refused, which takes
-    /// no message in this pane until it reopens (#2905), so the box would
-    /// take typing with nowhere to send it. What it holds stays readable and
-    /// copyable. A pane that can start a new conversation in its place,
-    /// which takes the message along, and a refused first message stay
-    /// editable.
-    pub(in crate::app::chat_ui) fn composer_read_only(&self, transitioning: bool) -> bool {
-        transitioning
-            || (self
-                .start_blocked
-                .is_some_and(|reopen| !reopen.offers_fresh())
-                && !self.is_draft())
-    }
-
     /// The message's undo, or redo with `redo`, when its history has a step
     /// that way; a chord with none is left to the workspace.
     pub(super) fn composer_history(&self, target: Target, redo: bool) -> Option<Message> {
@@ -734,12 +716,11 @@ impl Runtime {
         target: Target,
         index: usize,
         attachment: &'a Attachment,
-        transitioning: bool,
+        fixed: bool,
     ) -> Element<'a, Message> {
         let label = attachment_title(attachment);
         // While the draft is fixed, so are its attachments, for the keyboard
         // as for the ×, and the message's history.
-        let fixed = self.composer_read_only(transitioning);
         let (undo, redo) = if fixed {
             (None, None)
         } else {
@@ -796,7 +777,7 @@ impl Runtime {
             name,
             remove,
         )
-        .on_open((!transitioning).then(|| action(Action::OpenAttachment(target, index))))
+        .on_open((!fixed).then(|| action(Action::OpenAttachment(target, index))))
         .on_history(undo, redo)
         .marked(marked);
         match full {

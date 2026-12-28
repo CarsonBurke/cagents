@@ -460,9 +460,14 @@ fn a_read_only_drafts_tiles_neither_remove_nor_step_its_history() {
         assert!(removes(&sent[0]) && undoes(&sent[1]));
         assert!(description.unwrap().contains("Delete removes it"));
 
-        // A refused saved conversation that can't start fresh fixes it.
-        let runtime = app.chat_runtime_mut(target).unwrap();
-        runtime.start_blocked = Some(blocked_recovery::Reopen::UpdateStopped);
+        // A chat that is closing fixes it.
+        app.chat_ui.phases.insert(
+            card,
+            Phase::Closing {
+                target,
+                restart: None,
+            },
+        );
         let (sent, description) = tile_keys(&app, card, chip_id(&app, target, 0, 0), &keys);
         assert!(!removes(&sent[0]), "Delete removes nothing");
         assert!(!undoes(&sent[1]), "Ctrl+Z is left to the workspace");

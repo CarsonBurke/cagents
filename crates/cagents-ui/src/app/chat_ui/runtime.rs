@@ -3773,6 +3773,7 @@ impl Runtime {
     pub(in crate::app) fn release_start_block(&mut self) {
         if self.start_blocked.take().is_some() {
             self.error = None;
+            self.withdraw_declined_send();
         }
     }
     /// Close the account picker and forget its search, so nothing reads a

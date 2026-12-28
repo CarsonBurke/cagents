@@ -592,6 +592,7 @@ impl Cagents {
                         runtime.terminal_handoff_stopped = false;
                     }
                     runtime.start_blocked = None;
+                    runtime.withdraw_declined_send();
                     if !keeps_place {
                         runtime.logical_prose.release();
                     }

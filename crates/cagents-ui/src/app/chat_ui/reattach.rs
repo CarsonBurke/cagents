@@ -3786,6 +3786,89 @@ pub(super) mod tests {
         );
     }
 
+    /// Types `text` after what `card`'s message box holds, as keys do.
+    fn type_on(app: &mut Cagents, card: CardId, text: &str) {
+        use cosmic::iced::widget::text_editor::{Action as Editing, Edit, Motion};
+        let target = chat_runtime(app, card).target;
+        let keys = text.chars().map(|key| Editing::Edit(Edit::Insert(key)));
+        for editing in std::iter::once(Editing::Move(Motion::DocumentEnd)).chain(keys) {
+            drop(app.update(Message::ChatUi(Action::Composer(target, editing))));
+        }
+    }
+
+    /// Someone typing while the daemon restarts loses nothing of it (#11793):
+    /// not while the window tries again after the pane says that the chat is
+    /// lost, nor as an attempt is refused, nor under the start they ask for.
+    #[test]
+    fn typing_goes_on_through_a_restart_of_the_daemon() {
+        for refusal in [
+            None,
+            Some(chat::Recovery::Retry),
+            Some(chat::Recovery::DaemonLost),
+        ] {
+            let mut app = test_app();
+            let card = working_chat_quietly_lost(&mut app, Instant::now());
+            type_on(&mut app, card, "One");
+            make_attempt(&mut app, card);
+            type_on(&mut app, card, " two");
+            end_the_silence(&mut app);
+            type_on(&mut app, card, " three");
+            assert!(!app.chat_composer_read_only(card), "{refusal:?}");
+            if let Some(refusal) = refusal {
+                refuse(&mut app, card, refusal);
+                type_on(&mut app, card, " four");
+                assert!(!app.chat_composer_read_only(card), "{refusal:?}");
+                if refusal == chat::Recovery::DaemonLost {
+                    drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
+                } else {
+                    make_attempt(&mut app, card);
+                }
+            } else {
+                type_on(&mut app, card, " four");
+            }
+            assert!(app.chat_start_pending(card), "{refusal:?}");
+            type_on(&mut app, card, " five");
+            assert!(!app.chat_composer_read_only(card), "{refusal:?}");
+            assert!(app.chat_input_drawn(card), "{refusal:?}");
+            reconnect(&mut app, card);
+            type_on(&mut app, card, " six");
+            assert_eq!(
+                chat_runtime(&app, card).composer.text().trim_end(),
+                "One two three four five six",
+                "{refusal:?}"
+            );
+        }
+    }
+
+    /// Reopening a chat whose agent ended with its daemon says that it
+    /// connects, no longer that the connection was lost, nor that the message
+    /// is to wait for the reopen it now has (#11793).
+    #[test]
+    fn reopening_puts_away_what_was_said_before_it() {
+        let mut app = test_app();
+        let card = working_chat_quietly_lost(&mut app, Instant::now());
+        make_attempt(&mut app, card);
+        end_the_silence(&mut app);
+        refuse(&mut app, card, chat::Recovery::DaemonLost);
+        type_on(&mut app, card, "Go on.");
+        submit(&mut app, card);
+        assert!(chat_runtime(&app, card).declined_send_note().is_some());
+
+        drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
+        assert_eq!(chat_runtime(&app, card).declined_send_note(), None);
+        let shown = visible_text(&app, card).join("\n");
+        assert!(!shown.contains("Lost the connection"), "{shown}");
+        assert!(!shown.contains("Reopen this chat"), "{shown}");
+        assert!(app.chat_opens_to_page(card), "it connects to its page");
+
+        reconnect(&mut app, card);
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim_end(),
+            "Go on."
+        );
+    }
+
     /// A managed Codex conversation's reconnect says that its closed project
     /// may pass. Its pane offers the way back at once instead.
     #[test]

@@ -743,7 +743,7 @@ impl Cagents {
                 || (self.chat_start_pending(target.card)
                     && !self.page_takes_while_connecting(target.card, &action)
                     && !(action.only_writes()
-                        && self.chat_rejoins_quietly(target.card)
+                        && self.start_keeps_draft(target.card)
                         && (!action.writes_draft() || !self.chat_composer_read_only(target.card)))
                     && !(matches!(action, Action::Interrupt(_))
                         && self.quiet_reconnect_takes_stop(target.card)))
