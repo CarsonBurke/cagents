@@ -1291,6 +1291,12 @@ class ReleaseActions(unittest.TestCase):
         (self.root / "rust-runs").unlink()
         self.assertNotEqual(self.run_actions("test-verdicts", passed_sha).returncode, 0)
 
+    def landed(self):
+        """A new commit of main, which only origin has yet."""
+        self.git("commit", "-q", "--allow-empty", "-m", "land")
+        self.git("push", "-q", "origin", "HEAD:refs/heads/main")
+        return self.git("rev-parse", "HEAD")
+
     def qualification(self, sha, run_id, *, attempt=1, status="completed", conclusion="success", title="Release", made=()):
         """A qualification run whose artifacts are MADE, as (name, ID) pairs; its jobs are for `files_job`."""
         self.write_artifacts(run_id, *(self.artifact(sha, run_id, name, number) for name, number in made))
@@ -1345,7 +1351,7 @@ class ReleaseActions(unittest.TestCase):
         return listed.stdout.splitlines()
 
     def test_the_complete_bundle_is_found_with_its_metadata_from_the_attempt_that_made_it(self):
-        sha = "a" * 40
+        sha = self.landed()
         # Attempt 3 ran only a job that no bundle needs, so it kept none of its own.
         self.files_job(sha, 27, attempt=2)
         self.write_runs(self.qualification(sha, 27, attempt=3, conclusion="failure", made=(
@@ -1364,7 +1370,7 @@ class ReleaseActions(unittest.TestCase):
         self.assertEqual(self.outputs()["artifact_id"], "501")
 
     def test_what_is_not_a_complete_bundle_fails_and_says_what_it_lacks(self):
-        sha = "a" * 40
+        sha = self.landed()
         page = "https://github.com/CarsonBurke/cagents/actions/runs/27"
         job = 'the job "Compress the files updates fetch" of its qualification run'
         built = (("qualified-linux-1", 101),)
@@ -1404,7 +1410,7 @@ class ReleaseActions(unittest.TestCase):
         self.assertEqual(self.list_commits(), [f"{sha}\ttrue"])
 
     def test_only_this_repositorys_runs_and_artifacts_of_main_count(self):
-        sha = "a" * 40
+        sha = self.landed()
         run = self.whole(sha, 27)
         for field, invalid in {
             "head_sha": "0" * 40, "head_branch": "feature", "event": "push", "path": ".github/workflows/other.yml",
@@ -1432,8 +1438,20 @@ class ReleaseActions(unittest.TestCase):
         self.write_artifacts(27, bundle, metadata)
         self.assertEqual(self.find_bundle(sha).returncode, 0)
 
+    def test_a_run_at_a_tag_named_main_is_none_of_main(self):
+        self.git("commit", "-q", "--allow-empty", "-m", "changes the workflow and never lands")
+        stray = self.git("rev-parse", "HEAD")
+        self.git("tag", "main")
+        self.git("push", "-q", "origin", "refs/tags/main")
+        self.git("reset", "-q", "--hard", "HEAD^")
+        sha = self.landed()
+        # GitHub shows it like one of the branch.
+        self.write_runs(self.whole(stray, 27, title=f"Qualify {sha}"))
+        self.assert_no_bundle(sha, self.NEVER_BUILT)
+        self.assertEqual(self.list_commits(), [])
+
     def test_a_run_named_for_a_commit_counts_for_it_and_not_for_the_one_it_ran_at(self):
-        sha, ran_at = "a" * 40, "b" * 40
+        sha, ran_at = self.landed(), self.landed()
         named = self.whole(ran_at, 27, title=f"Qualify {sha}")
         self.write_runs(named)
         self.assertEqual(self.find_bundle(sha).returncode, 0)
@@ -1502,7 +1520,7 @@ class ReleaseActions(unittest.TestCase):
         self.assertEqual(qualify(changed, running=changed), (0, ""))
 
     def test_an_api_failure_is_not_an_answer(self):
-        sha = "a" * 40
+        sha = self.landed()
         run = self.qualification(sha, 27, made=self.complete(1, 100))
         for missing, reason in (("prepared-jobs-27-1", "cannot list the jobs of qualification run 27 attempt 1"),
                                 ("prepared-artifacts-27", "cannot list the artifacts of qualification run 27"),
@@ -1518,10 +1536,10 @@ class ReleaseActions(unittest.TestCase):
     def test_the_commits_listed_are_the_newest_and_their_reading_is_bounded(self):
         waiting = [self.qualification("4" * 40, 200 + n, status="pending") for n in range(30)]
         cancelled = [self.qualification("5" * 40, 150 + n, conclusion="cancelled") for n in range(12)]
-        partial = "3" * 40
+        partial = self.landed()
         self.files_job(partial, 110)
         runs = [*waiting, *cancelled, self.qualification(partial, 110, made=(("qualified-linux-1", 1),))]
-        good = [str(n) * 40 for n in (6, 7, 8, 9)]
+        good = [self.landed() for _ in range(4)]
         for n, sha in enumerate(good):
             runs.append(self.whole(sha, 100 - n, first=10 * (n + 1)))
         self.write_runs(*reversed(runs))
@@ -1536,7 +1554,7 @@ class ReleaseActions(unittest.TestCase):
         self.assertEqual(self.list_commits(repository_id=""), lines)
 
         # However many runs made nothing, only so many are read.
-        self.write_runs(*(self.qualification("5" * 40, 300 + n, conclusion="failure") for n in range(40)), runs[-1])
+        self.write_runs(*(self.qualification(partial, 300 + n, conclusion="failure") for n in range(40)), runs[-1])
         (self.root / "gh.log").unlink(missing_ok=True)
         self.assertEqual(self.list_commits(), [])
         self.assertEqual(self.log_gh().count("/artifacts"), 25)

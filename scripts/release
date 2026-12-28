@@ -2017,7 +2017,8 @@ release_state() {
 }
 
 # Why TAG's draft is not ready yet, if it is not: the release workflow run of
-# the tag must have finished and succeeded.
+# the tag must have finished and succeeded. Of one that did not, all jobs run
+# again: later ones take from the first which bundle to use.
 draft_not_ready() {
     local runs run_id status conclusion url jobs ended
     runs=$(gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --branch "$TAG" --event push --limit 1 \
@@ -2036,8 +2037,9 @@ draft_not_ready() {
         ended=$(jq -r '
             [.jobs[] | select(.conclusion | IN("failure", "cancelled", "timed_out")) | "\"\(.name)\" ended \(.conclusion)"]
             | if length == 0 then "" else " (\(join(", ")))" end' <<< "$jobs" 2>/dev/null) || ended=
-        printf 'the release workflow run of %s ended %s%s, so its draft is missing, or may be incomplete or unverified; rerun its failed jobs: gh run rerun %s --failed -R %s (%s)' \
-            "$TAG" "$conclusion" "$ended" "$run_id" "$GITHUB_REPOSITORY" "$url"
+        printf 'the release workflow run of %s ended %s%s, so its draft is missing, or may be incomplete or unverified; rerun all its jobs: gh run rerun %s -R %s (%s). If it had no complete bundle it could use, make one first: gh workflow run release.yml -R %s --ref main -f commit=%s -f verify_macos=true' \
+            "$TAG" "$conclusion" "$ended" "$run_id" "$GITHUB_REPOSITORY" "$url" "$GITHUB_REPOSITORY" \
+            "$(repository_git rev-parse --verify --quiet "refs/tags/$TAG^{commit}" || echo SHA)"
     fi
 }
 

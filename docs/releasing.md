@@ -504,8 +504,8 @@ those who get nightlies and starts the next version on main. Each step says how 
 - `--dry-run` shows what it would release and changes nothing. `--commit SHA`
   names the commit, and `--yes` asks nothing.
 - Interrupted or refused, run the same command again: it reads on GitHub where
-  the release stands and goes on from there, on any computer. A failed job of
-  the workflow is run again once by itself.
+  the release stands and goes on from there, on any computer. A failed run of
+  the workflow is started again once by itself.
 - If a canary could not update, it gives the version up, as
   [below](#canaries), and says where the logs are. Canaries that never got a
   machine or broke off say nothing about the release: `ship` starts them once
@@ -1092,8 +1092,8 @@ because the workflow only admits commits in main's history.
    is replaced only by a newer commit (an older `Rust` run leaves any waiting,
    active, or succeeded qualification of a newer commit alone). You can also
    dispatch it by hand; without `commit` it qualifies the tip. The run refuses
-   a commit that is not on `main`, that the newest release tag contains, or
-   whose `release.yml` differs from the one running.
+   a commit that is not on `main`, that is older than the newest release tag's
+   own, or whose `release.yml` differs from the one running.
 
    `mise run release -- cut --actions` picks the newest `main` commit with both
    a passing six-lane GitHub `Rust` verdict and a complete Actions bundle,
@@ -1110,7 +1110,8 @@ because the workflow only admits commits in main's history.
    a tag's own run builds nothing. The message says what the commit lacks, with
    the page that shows it, and the command that starts a qualification run.
    That run refuses the commit if `release.yml` on `main` has changed since; cut
-   a newer one then. Bundles are kept for three days. If eligible, it
+   a newer one then, or sign one whose tag is pushed with a key of your own
+   (`cut --commit SHA --key KEY`). Bundles are kept for three days. If eligible, it
    requires the tagged commit's passing six-lane GitHub `Rust` run and records
    the `cagents/fw16-tests` commit status before pushing the tag. The
    publishing account needs write access to commit statuses. The push starts
@@ -1122,7 +1123,7 @@ because the workflow only admits commits in main's history.
    VERSION --from-draft` rehearses the in-app update to it, as
    [Publishing](#publishing) describes. It refuses while the tag's workflow
    run is still going, or if it did not succeed, and then names the jobs that
-   ended it and the `gh run rerun RUN_ID --failed` that runs those again. The
+   ended it and the `gh run rerun RUN_ID` that runs it again. The
    build host downloads the draft itself, so `gh` there must be logged in with
    access to the repository's drafts (push access). It serves the draft in a
    file feed under its published names, so the published build reads the same
@@ -1177,10 +1178,11 @@ a qualification runs the other jobs:
   bundle it takes only the metadata, which lists every file's size and digest, and
   gives it the notes of [this release](#release-notes). Without one, it fails and
   says what is missing, and nothing has been signed. To go on, qualify the tag's
-  commit, which is allowed until a newer version is tagged, and rerun the tag's
-  failed jobs. That is also the way back if the bundle is older than three days,
-  or if **publish** can't use it: delete that run's `qualified-release-N` artifact
-  first.
+  commit, which is allowed until a newer version is tagged, and rerun all jobs
+  of the tag's run (`gh run rerun RUN_ID`, without `--failed`): **admit** chooses
+  the bundle for the others. That is also the way back if the bundle is older than
+  three days, or if **publish** can't use it: delete that run's
+  `qualified-release-N` artifact first.
 
   The release is cut, signed and published locally for 0.2.4, for any change
   of trusted keys or generation, and when no Actions key is configured.

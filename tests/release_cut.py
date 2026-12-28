@@ -2796,8 +2796,8 @@ exec /usr/bin/git "$@"
                            f"the release workflow run of v0.2.4 is still in_progress: its draft is not finished yet ({url})"),
                           (f'[{{"databaseId": 7, "status": "completed", "conclusion": "failure", "url": "{url}"}}]',
                            f"the release workflow run of v0.2.4 ended failure, so its draft is missing, or may be "
-                           f"incomplete or unverified; rerun its failed jobs: gh run rerun 7 --failed "
-                           f"-R CarsonBurke/cagents ({url})"),
+                           f"incomplete or unverified; rerun all its jobs: gh run rerun 7 "
+                           f"-R CarsonBurke/cagents ({url}). "),
                           ("[]", "no release workflow run of v0.2.4 is found")):
             runs.write_text(run)
             for command in (("rehearse", "0.2.4", "--from-draft"), ("publish", "0.2.4", "--actions", "--yes")):
@@ -3159,7 +3159,7 @@ exec /usr/bin/git "$@"
         refused = self.release("publish", "0.2.4", "--actions", "--yes")
         self.assertEqual(refused.returncode, 1)
         self.assertIn(f"v0.2.4 is pushed and has no draft yet: {said}", refused.stderr)
-        self.assertIn("gh run rerun 77 --failed -R CarsonBurke/cagents", refused.stderr)
+        self.assertIn("gh run rerun 77 -R CarsonBurke/cagents", refused.stderr)
 
         self.state("draft")
         accepted = rehearse("success")
@@ -3279,7 +3279,7 @@ exec /usr/bin/git "$@"
         self.assertEqual(self.publications(), [])
         self.assertEqual(sum(line.startswith("land-pr") for line in self.log("calls.log")), 2)
 
-    def test_ship_runs_the_workflows_failed_jobs_again_once(self):
+    def test_ship_runs_a_failed_workflow_again_once(self):
         self.shippable()
         (self.root / "signs").unlink()
         run = {"databaseId": 7, "attempt": 1, "status": "completed", "conclusion": "failure", "displayTitle": "Release",
@@ -3291,7 +3291,7 @@ exec /usr/bin/git "$@"
         self.assertEqual(refused.returncode, 1)
         self.assertIn("ended failure", refused.stderr)
         self.assertIn("scripts/release abandon 0.2.4 --reason TEXT", refused.stderr)
-        self.assertEqual(sum(line.startswith("run rerun 7 --failed") for line in self.log("gh.log")), 1)
+        self.assertEqual(sum(line.startswith("run rerun 7 -R") for line in self.log("gh.log")), 1)
         self.assertEqual(self.publications(), [])
 
     def test_a_canary_that_cannot_update_has_ship_give_the_version_up(self):
@@ -3339,7 +3339,7 @@ exec /usr/bin/git "$@"
         (self.root / "run-jobs-7").write_text(json.dumps({"jobs": [{"name": "Sign", "status": "completed", "conclusion": "cancelled"}]}))
         result = self.release("ship", "--yes")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(sum(line.startswith("run rerun 7 --failed") for line in self.log("gh.log")), 1)
+        self.assertEqual(sum(line.startswith("run rerun 7 -R") for line in self.log("gh.log")), 1)
         self.assertEqual((self.root / "early-run-list").read_text(), "")
 
     def test_a_draft_whose_run_cannot_be_read_is_not_made_again(self):

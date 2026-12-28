@@ -717,6 +717,21 @@ QUALIFIED_READY_LIMIT=3
 # The job whose last steps keep the complete bundle.
 FILES_JOB='Compress the files updates fetch'
 
+# Whether the run at commit HEAD that GitHub shows on "main" ran on that branch:
+# it shows a run at a tag of that name alike, whose workflow anybody who can push
+# could have changed.
+MAIN_READ=
+ran_on_main() {
+    if [[ -z $MAIN_READ ]]; then
+        MAIN_READ=$(repository_git ls-remote --refs origin refs/heads/main | cut -f 1) && [[ -n $MAIN_READ ]] \
+            || fail 'cannot read main on origin'
+        repository_git cat-file -e "$MAIN_READ^{commit}" 2>/dev/null \
+            || repository_git fetch --quiet --no-tags --no-write-fetch-head --refmap= origin "$MAIN_READ" \
+            || fail 'cannot fetch main from origin'
+    fi
+    repository_git merge-base --is-ancestor "$1" "$MAIN_READ" 2>/dev/null
+}
+
 # main's qualification runs that may have made something, newest first, or those
 # of ONLY, as tab-separated `RUN ATTEMPTS STATUS COMMIT HEAD`. A run may have
 # started at a later commit of main than the one it built, so GitHub cannot
@@ -799,7 +814,7 @@ complete_bundle() {
     repository_id=$(github_repository_id) || exit 1
     runs=$(qualification_runs "$commit" "$repository_id") || exit 1
     while IFS=$'\t' read -r run attempts status _ head; do
-        [[ -n $run ]] || continue
+        [[ -n $run ]] && ran_on_main "$head" || continue
         read_qualification "$run" "$attempts" "$status" "$head" "$repository_id"
         if [[ $QUALIFICATION == complete ]]; then
             output "run_id=$run" "artifact_id=$BUNDLE_ID" "metadata_artifact_id=$METADATA_ID"
@@ -809,7 +824,7 @@ complete_bundle() {
         # The newest run says it best.
         reason=${reason:-$QUALIFICATION}
     done <<< "$runs"
-    fail "$commit has no complete bundle: ${reason:-no recent qualification run on GitHub has built it}; unless a run of it is still going, start one: gh workflow run release.yml -R $REPOSITORY --ref main -f commit=$commit -f verify_macos=true. It refuses a commit whose release.yml is not main's any more; cut a newer one then"
+    fail "$commit has no complete bundle: ${reason:-no recent qualification run on GitHub has built it}; unless a run of it is still going, start one: gh workflow run release.yml -R $REPOSITORY --ref main -f commit=$commit -f verify_macos=true. It refuses a commit whose release.yml is not main's any more: cut a newer one then, or sign one whose tag is pushed with a key of your own: scripts/release cut --commit $commit --key KEY"
 }
 
 qualified_commits() {
@@ -818,7 +833,7 @@ qualified_commits() {
     repository_id=$(github_repository_id) || exit 1
     runs=$(qualification_runs "$only" "$repository_id") || exit 1
     while IFS=$'\t' read -r run attempts status sha head; do
-        [[ -n $run && $complete != *$'\n'"$sha"$'\n'* ]] || continue
+        [[ -n $run && $complete != *$'\n'"$sha"$'\n'* ]] && ran_on_main "$head" || continue
         read_qualification "$run" "$attempts" "$status" "$head" "$repository_id"
         [[ -n $QUALIFICATION ]] || continue
         [[ $seen == *$'\n'"$sha"$'\n'* ]] || seen+="$sha"$'\n'
