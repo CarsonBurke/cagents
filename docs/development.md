@@ -2788,27 +2788,19 @@ frontend and its retry on one thread after a crash. The log then has a
 `cargo-gate:` note naming the crate. The tests' temporary files are on an ext4
 image in memory, where a sync costs nothing.
 
-Nothing runs on a pull request. `main` is checked first and then tested:
-`.github/workflows/rust-compile.yml`, `Rust compile`, runs for every push to it,
-unless the push changes only guides, the website or the mobile clients, which no
-lane builds or reads; `tests/lane_reads.py` holds the workflow to that. When it
-passes, `Rust` runs all six lanes at the commit it checked. GitHub lists that run
-at `main`'s newest commit, so its title, `Rust at COMMIT`, names the one tested. Two
-runs go at a time, even and odd by number, so one compiles what landed while the
-other tests, and each always finishes. Commits that compile meanwhile wait: GitHub
-keeps only the newest queued run of each kind, so it tests everything that landed
-before it. A failure therefore belongs to one of the commits after the last run
-that passed. After a check that was cancelled, `Rust` has a run whose jobs were all
-skipped. Running `Rust compile` again for a commit starts the tests only while that
-commit is `main`'s newest, so that no older one is judged after a newer one.
+Nothing runs on a pull request. Every push to `main` starts two workflows, unless it
+changes only guides, the website or the mobile clients, which no lane builds or
+reads; `tests/lane_reads.py` holds them to that. `Rust compile`,
+`.github/workflows/rust-compile.yml`, says within minutes whether `main` compiles.
+`Rust` runs all six lanes beside it and doesn't wait for it. Two runs of `Rust` go at a
+time, even and odd by number, so one compiles what landed while the other tests, and
+each always finishes. Commits that land meanwhile wait: GitHub keeps only the newest
+queued run of each kind, so it tests everything that landed before it. A failure
+therefore belongs to one of the commits after the last run that passed.
 
-When a lane doesn't compile, the others are tested all the same, in a run titled
-`Rust at COMMIT, where it compiles`, so that a broken `main` still hears of its
-failed tests. The job of the lane that doesn't compile ends at once and says so,
-which fails the run, so that it neither passes `main` nor stands in for a run of
-every lane. A lane that fails for warnings alone, or only as a release selects it,
-is tested. These runs go one at a time beside the others and replace only each
-other.
+A lane that doesn't compile fails `Rust` in its build, and the others are tested all
+the same, so that a broken `main` still hears of its failed tests. A lane that fails
+for warnings alone is tested too.
 
 For each lane `Rust compile` checks and lints every target, then the executable as a
 release selects it, which its verdict calls `shipped`. It links no executable and

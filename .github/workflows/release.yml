@@ -1,6 +1,6 @@
 name: Release
 
-# Run on main (by qualify-main.yml once a commit compiles, or by hand for one
+# Run on main (by qualify-main.yml once a commit's tests start, or by hand for one
 # somebody chose), it qualifies one commit: it builds and smoke-tests the tip, or
 # the one named by `commit`, makes its file lists and pieces, and joins all of it
 # into the complete bundle that a release of the commit is.

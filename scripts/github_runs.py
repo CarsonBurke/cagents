@@ -11,7 +11,8 @@ asks for the newest finished runs, at most once an INTERVAL, and keeps in
   lanes            the Rust lanes whose code that run, or one before it, found
                    failing and that have not passed since
   failed_at        the commit each of those lanes last failed at
-  unbuilt          those whose tests did not compile there
+  unbuilt          those whose tests did not compile there, unless they failed
+                   before that: such a lane still has those to repair
   warned           the lanes that failed only for warnings and have not passed since
   found            each thing that failed, by what makes it the same in another
                    run, with what `remark` says of it
@@ -23,10 +24,11 @@ is of the whole workflow, so one pass clears all that failed. Some workflows run
 only for a push that touches what they cover: no other push has a run, and what
 the last one said stands, also once GitHub's list no longer reaches it.
 
-Where a lane doesn't compile, a Rust run tests the others and fails that lane's
-job at once. It adds to what the newest one of every lane said, and is judged after
-it, whichever ends first. While no lane is known to fail its tests it leaves nothing
-to say, as `Rust compile` tells of the one untested.
+For some days from December 24, 2026, `Rust compile` started the Rust runs. Where
+a lane didn't compile, one tested the others and failed that lane's job at once. It
+adds to what the newest one of every lane said, and is judged after it, whichever
+ends first. While no lane is known to fail its tests it leaves nothing to say, as
+`Rust compile` tells of the one untested.
 
 Beside them, `rust` keeps by commit how the Rust workflow's runs stand; see
 `rust`. `going` has the runs on main that had yet to end, by their IDs, so that
@@ -78,18 +80,18 @@ LANE_JOBS = {RUST: "Rust ", COMPILES: "Compile "}
 # What starts the runs on main that count, where that isn't a push alone. The
 # website's, the Mac's and every script suite's are of main as it then is: the
 # website's also by hand or for a release, and the others each day or by hand.
-# `Rust compile` starts Rust's at the commit it checked; a push did before that.
+# `Rust compile` started Rust's for some days from December 24, 2026, at the commit it had checked.
 EVENTS = {RUST: ("push", "workflow_run"),
           ".github/workflows/pages.yml": ("push", "workflow_dispatch"),
           ".github/workflows/script-contracts-daily.yml": ("schedule", "workflow_dispatch"),
           ".github/workflows/macos.yml": ("schedule", "workflow_dispatch")}
 # Those that GitHub is to start each day, and `read` where it hasn't.
 DAILIES = [path for path, events in EVENTS.items() if "schedule" in events]
-# As rust.yml titles a run that one started: the commit it checked, and whether only some lanes compile there.
+# As rust.yml titled a run that one started: the commit it checked, and whether only some lanes compile there.
 RUN_TITLE = re.compile(r"Rust at ([0-9a-f]{40})(, where it compiles)?")
 # The steps of its jobs that fail for the code, when no log says why.
 CODE_STEPS = {"Build and lint", "Test", "Check and lint every target", "Check the executable as it ships"}
-# The files a push may change without a Rust run, as `Rust compile` has them.
+# The files a push may change without a Rust run, as both workflows have them.
 RUST_IGNORES = ("docs/**.md", "website/**", "mobile/**")
 # How many of its runs are remembered.
 RUST_KEPT = 200
@@ -504,16 +506,19 @@ def failure(checkout, repository, run, jobs, before, logs):
     lane_passed = before.get("lane_passed") or {}
     bring(checkout, sha)
     named = {finding.same: {"says": finding.says, "search": [*finding.search], "passed": lane_passed.get(lane, passed),
-                            "lane": lane, "sha": sha, "run": f"{link_to(run)} at `{sha}`"} for lane, finding in found}
+                            "lane": lane, "sha": sha, "run": f"{link_to(run)} at `{sha}`"}
+                           | ({"unbuilt": True} if lanes.get(lane) == "unbuilt" else {}) for lane, finding in found}
     untested = [lane for lane, how in lanes.items() if how == "untested"]
-    stay = {same: entry for same, entry in (before.get("found") or {}).items() if entry.get("lane") in untested}
+    stands = lanes_after(before, now, green.union(now["warned"]))
+    unjudged = {*untested, *(lane for lane in now["unbuilt"] if lane not in stands["unbuilt"])}
+    stay = {same: entry for same, entry in (before.get("found") or {}).items()
+            if entry.get("lane") in unjudged and not entry.get("unbuilt")}
     if stay:
         said_of += ["", "Failed before in a lane not tested since:", *(f"  {line}" for line in listed([*stay.values()]))]
     likely = suspects(checkout, sha, [(lane_passed.get(lane, passed), finding.search) for lane, finding in found])
     # What failed can be long, and an issue keeps only the start.
     detail = [f"Run {run['run_number']}, attempt {run['run_attempt']}, at {sha}" + (", not finished" if going else ""), "",
               *likely, *([""] if likely else []), *commits_since(checkout, passed, sha), "", *said_of]
-    stands = lanes_after(before, now, green.union(now["warned"]))
     entry = {"sha": sha, "detail": "\n".join(detail), **stands, "found": stay | named, "lane_passed": lane_passed | dict.fromkeys(sorted(green), sha),
              "opening": f"GitHub's {link_to(run)} of main failed at `{sha}`.{' It has not finished, so more may fail.' if going else ''}"
                         f"{compare} This closes once a later run passes."}
@@ -544,7 +549,8 @@ def judge(checkout, repository, run, before, logs):
 def tested(run):
     """RUN with the commit it tests, and whether it may leave lanes out: a pass tested them
     all, as where one failed only for warnings. GitHub lists a Rust run that `Rust compile`
-    started at main's newest commit, and its title has the one that was checked."""
+    started at main's newest commit, and its title has the one that was checked.
+    One that a push starts has it as its own."""
     if run["path"] == RUST and run["event"] == "workflow_run" and (at := RUN_TITLE.fullmatch(run["display_title"])):
         return run | {"head_sha": at[1], "partly": bool(at[2]) and run["conclusion"] != "success"}
     return run
@@ -637,11 +643,15 @@ def last_failures(said):
 
 
 def lanes_after(before, now, cleared=()):
-    """The lanes failing by what NOW says, and by what BEFORE said except of those CLEARED since."""
-    failed_at = {lane: at for lane, at in last_failures(before).items() if lane not in cleared} | last_failures(now)
+    """The lanes failing by what NOW says, and by what BEFORE said except of those CLEARED since.
+    One whose tests failed before, and now don't compile, still has those to repair."""
+    stood = {lane: at for lane, at in last_failures(before).items() if lane not in cleared}
+    untold = {lane for lane in now.get("unbuilt", []) if lane in stood and lane not in before.get("unbuilt", [])}
+    failed_at = stood | {lane: at for lane, at in last_failures(now).items() if lane not in untold}
     warned = [lane for lane in before.get("warned", []) if lane not in cleared] + now.get("warned", [])
     return {"lanes": list(failed_at), "failed_at": failed_at,
-            "unbuilt": [lane for lane in failed_at if lane in (now if lane in now["lanes"] else before).get("unbuilt", [])],
+            "unbuilt": [lane for lane in failed_at if lane not in untold
+                        and lane in (now if lane in now["lanes"] else before).get("unbuilt", [])],
             "warned": [lane for lane in dict.fromkeys(warned) if lane not in failed_at]}
 
 
