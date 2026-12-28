@@ -33,6 +33,7 @@ pub enum Request {
     /// The linked computer this device knows as `peer` may answer the prompts
     /// here with exactly `deciders`, so none stops it. It is the person's, so
     /// it comes over a connection of their own, never one that proved a relay.
+    /// What waits as one is added stays the person's to answer.
     SetAllowed { peer: Uuid, deciders: Vec<Decider> },
     /// The prompts waiting here for automation `by`, as soon as they are no
     /// longer those the reply `seen` named, or [`Reply::Unchanged`] after
@@ -43,15 +44,12 @@ pub enum Request {
     /// What an automation decided about one prompt.
     Answer(Answer),
     /// No automation will decide this prompt: it stays the person's, and isn't
-    /// offered again. Its session says `why`, if that is given.
+    /// offered again. No linked computer can take that back. Its session says `why`, if that is given.
     Leave {
         by: Uuid,
         prompt: Named,
         why: Option<String>,
     },
-    /// Gives `by` the prompts waiting now that were left for the person, who
-    /// asked for that.
-    TakeWaiting { by: Uuid },
 }
 
 /// An automation on a linked computer that may decide a device's prompts.
@@ -89,8 +87,6 @@ pub enum Reply {
     /// waits, to be looked at and decided again.
     DecideAgain,
     Left,
-    /// How many prompts [`Request::TakeWaiting`] gave.
-    Taken(usize),
 }
 
 /// The prompts waiting on a device for an automation elsewhere.

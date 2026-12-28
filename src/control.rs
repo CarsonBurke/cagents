@@ -4146,6 +4146,19 @@ impl ControlClient {
         }
     }
 
+    /// Asks a device about the prompts waiting there: a person whom to let
+    /// answer them, a connection [`Self::prove_relay`] proved the rest. `None`
+    /// from a device whose daemon predates it.
+    pub fn device_prompts(
+        &mut self,
+        request: crate::automations::prompts::remote::Request,
+        deadline: Instant,
+    ) -> Result<Option<crate::automations::prompts::remote::Reply>, ControlError> {
+        let request = crate::terminal_ipc::named::DevicePrompts(request);
+        let reply = self.request_named_until(request, deadline)?;
+        Ok(reply.map(|crate::terminal_ipc::named::DevicePromptsReply(reply)| reply))
+    }
+
     /// Reads this daemon's current mail-relay state for each linked device
     /// whose agents are allowed, or `None` when the daemon predates the query.
     pub fn device_relay_statuses(

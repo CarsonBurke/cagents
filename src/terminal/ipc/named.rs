@@ -2852,7 +2852,6 @@ mod tests {
                 prompt: prompt.clone(),
                 why: Some("Its run failed".into()),
             },
-            Request::TakeWaiting { by },
         ];
         let waits = Waits { prompt, request };
         let waiting = Reply::Waiting(Waiting {
@@ -2874,7 +2873,6 @@ mod tests {
             }),
             Reply::DecideAgain,
             Reply::Left,
-            Reply::Taken(2),
         ];
         let proof = HostSessionProof {
             host_session_id: "session".into(),

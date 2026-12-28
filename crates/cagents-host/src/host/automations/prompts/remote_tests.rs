@@ -29,6 +29,8 @@ struct Device {
     submit: Submit,
     root: std::path::PathBuf,
     laptop: Uuid,
+    /// The laptop's connection.
+    client: ClientId,
     /// The key it was last linked with.
     key: LinkKey,
     _answering: Handle,
@@ -73,6 +75,7 @@ impl Device {
             host,
             submit,
             laptop,
+            client: CLIENT,
             key,
             _answering: answering,
         }
@@ -97,12 +100,37 @@ impl Device {
     /// Connects and proves itself as the laptop's daemon.
     fn connect(&self) {
         let trust = trust::trust_path().unwrap();
-        let _delivery = self.host.lock().unwrap().register_client(CLIENT);
-        let nonce = trust::challenge(&self.host, CLIENT).unwrap();
+        let _delivery = self.host.lock().unwrap().register_client(self.client);
+        let nonce = trust::challenge(&self.host, self.client).unwrap();
         let proof = relay_proof(&self.key, &nonce, self.laptop);
         let peer = self.laptop;
         let request = Relay::Authenticate { peer, proof };
-        mailbox::relay::serve_at(&trust, &self.host, CLIENT, request).unwrap();
+        mailbox::relay::serve_at(&trust, &self.host, self.client, request).unwrap();
+    }
+
+    /// The same device as another linked computer has it.
+    fn another_computers(&self) -> Self {
+        let mut other = Self {
+            host: self.host.clone(),
+            submit: self.submit.clone(),
+            root: self.root.clone(),
+            laptop: Uuid::new_v4(),
+            client: CLIENT + 10,
+            key: self.key.clone(),
+            _answering: self._answering.clone(),
+        };
+        other.link();
+        other
+    }
+
+    /// The laptop's reviewer, as the record allows it now.
+    fn asker(&self) -> Asker<'_> {
+        let asker = Asker::proved(&self.host, self.client, reviewer().automation);
+        asker.unwrap().unwrap()
+    }
+
+    fn registry(&self) -> agent_execution::SharedRegistry {
+        agent_execution::registry(&self.host).unwrap()
     }
 
     fn set(&self, deciders: Vec<Decider>) {
@@ -146,7 +174,7 @@ impl Device {
     }
 
     fn serve(&self, request: Request) -> Reply {
-        serve(&self.host, CLIENT, request).unwrap()
+        serve(&self.host, self.client, request).unwrap()
     }
 
     /// What the laptop is given that it hasn't `seen`.
@@ -253,7 +281,6 @@ impl Device {
                 prompt,
                 why: None,
             },
-            Request::TakeWaiting { by },
         ] {
             assert_eq!(self.serve(request), Reply::NotAllowed);
         }
@@ -505,9 +532,9 @@ fn an_answer_the_device_restarted_under_is_decided_on_a_new_look() {
 }
 
 #[test]
-fn what_waits_as_it_is_allowed_is_offered_only_once_the_person_asks() {
+fn what_waits_as_it_is_allowed_stays_the_persons() {
     if isolated(&format!(
-        "{MODULE}::what_waits_as_it_is_allowed_is_offered_only_once_the_person_asks"
+        "{MODULE}::what_waits_as_it_is_allowed_stays_the_persons"
     ))
     .is_some()
     {
@@ -520,7 +547,7 @@ fn what_waits_as_it_is_allowed_is_offered_only_once_the_person_asks() {
     let after = device.ask("ASK_PERMISSION after");
     assert_eq!(device.offered(), [after]);
 
-    // Running it now takes both, but nothing answering is off for.
+    // Nor is what waited while answering was off for its session.
     let off = device.ask("ASK_PERMISSION off");
     let answered = |on| {
         super::super::process(
@@ -534,13 +561,9 @@ fn what_waits_as_it_is_allowed_is_offered_only_once_the_person_asks() {
     };
     answered(false);
     assert_eq!(device.offered(), [after]);
-    let by = reviewer().automation;
-    assert_eq!(device.serve(Request::TakeWaiting { by }), Reply::Taken(1));
-    let offered: BTreeSet<_> = device.offered().into_iter().collect();
-    assert_eq!(offered, BTreeSet::from([waiting, after]));
-    // What waited while it was off stays the person's when it is on again.
     answered(true);
-    assert_eq!(device.offered().len(), 2);
+    assert_eq!(device.offered(), [after]);
+    assert_eq!(device.sessions(), BTreeSet::from([waiting, after, off]));
 }
 
 #[test]
@@ -656,17 +679,167 @@ fn a_computer_stopped_before_its_answer_is_applied_decides_nothing() {
     let (device, session) = Device::asking();
     let approval = device.decide(session, yes());
     let offers = device.host.services().prompt_offers();
+    let other = device.ask("ASK_PERMISSION other");
+    let quick = device.decide(other, yes());
     std::thread::scope(|scope| {
-        // Another computer's answer is being applied.
-        let applying = offers.answered.lock().unwrap();
+        // Another computer's answer to the same prompt is being applied, by a
+        // session that is slow to take it.
+        let slow = Arc::<Mutex<()>>::default();
+        let applying = slow.lock().unwrap();
+        let prompt = approval.prompt.clone();
+        offers.applying.lock().unwrap().insert(prompt, slow.clone());
         let late = scope.spawn(|| device.serve(Request::Answer(approval)));
-        std::thread::sleep(Duration::from_millis(50));
+        // It holds up no other prompt's.
+        assert_eq!(device.answer(&quick).outcome, Outcome::Approved);
         device.set(Vec::new());
         drop(applying);
         assert_eq!(late.join().unwrap(), Reply::NotAllowed);
     });
-    assert_eq!(device.sessions().len(), 1);
+    assert_eq!(device.sessions(), BTreeSet::from([session]));
+    eventually(
+        || device.decisions() == "allow\n",
+        "the other session never went on",
+    );
+}
+
+/// The person can stop it at any moment, and each part looks again before it
+/// tells the computer anything or answers for it.
+#[test]
+fn a_stop_while_it_looks_or_answers_counts() {
+    if isolated(&format!(
+        "{MODULE}::a_stop_while_it_looks_or_answers_counts"
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let (device, session) = Device::asking();
+    let approval = device.decide(session, yes());
+    let registry = device.registry();
+    // It was allowed as it asked.
+    let asker = device.asker();
+    device.set(Vec::new());
+    let look = asker.look(&registry, approval.prompt.clone()).unwrap();
+    assert_eq!(look, Reply::NotAllowed);
+    // Stopped after its turn came and before the answer was sent.
+    let became = asker.apply(&registry, approval).unwrap().unwrap();
+    assert_eq!(became.outcome, Outcome::Withdrawn, "{became:?}");
+    assert_eq!(device.sessions(), BTreeSet::from([session]));
     assert_eq!(device.decisions(), "");
+}
+
+#[test]
+fn a_prompt_too_long_to_send_is_left_for_the_person() {
+    if isolated(&format!(
+        "{MODULE}::a_prompt_too_long_to_send_is_left_for_the_person"
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let (device, session) = Device::asking();
+    let prompt = device.decide(session, yes()).prompt;
+    let mut asker = device.asker();
+    asker.look_bytes = 1;
+    let look = asker.look(&device.registry(), prompt).unwrap();
+    assert_eq!(look, Reply::Gone);
+    assert!(device.offered().is_empty());
+    eventually(
+        || {
+            let notes = device.notes(session);
+            notes.iter().any(|note| note.contains("too long to send"))
+        },
+        "the session never said why",
+    );
+    assert_eq!(device.sessions(), BTreeSet::from([session]));
+}
+
+#[test]
+fn what_waits_stays_the_persons_as_another_computer_is_allowed() {
+    if isolated(&format!(
+        "{MODULE}::what_waits_stays_the_persons_as_another_computer_is_allowed"
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let (first, waiting) = Device::asking();
+    let second = first.another_computers();
+    second.gives_nothing(&first.decide(waiting, yes()));
+    second.allow();
+    assert!(first.offered().is_empty());
+    assert!(second.offered().is_empty());
+
+    // Stopping one and allowing it again starts over, whoever else is allowed:
+    // what it decided before the stop answers nothing.
+    let next = first.ask("ASK_PERMISSION next");
+    let before = first.decide(next, yes());
+    assert_eq!(second.offered(), [next]);
+    first.set(Vec::new());
+    assert_eq!(second.offered(), [next]);
+    first.allow();
+    assert!(first.offered().is_empty());
+    assert_eq!(first.answer(&before).outcome, Outcome::Withdrawn);
+    assert_eq!(first.sessions(), BTreeSet::from([waiting, next]));
+
+    // Allowing what is allowed, under a new name, takes nothing from it.
+    let last = first.ask("ASK_PERMISSION last");
+    let decided = first.decide(last, yes());
+    first.set(vec![Decider {
+        name: "Renamed".into(),
+        ..reviewer()
+    }]);
+    assert_eq!(first.answer(&decided).outcome, Outcome::Approved);
+    let notes = first.notes(last);
+    assert!(notes[0].starts_with("Approved by Renamed"), "{notes:?}");
+}
+
+/// A daemon that was away kept nothing fresh, and forgets what is old as it
+/// next settles something, before each session had time to come back.
+#[test]
+fn what_was_left_for_the_person_outlasts_a_long_time_away() {
+    if isolated(&format!(
+        "{MODULE}::what_was_left_for_the_person_outlasts_a_long_time_away"
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let (device, slow) = Device::asking();
+    let quick = device.ask("ASK_PERMISSION quick");
+    for session in [slow, quick] {
+        let leave = Request::Leave {
+            by: reviewer().automation,
+            prompt: device.prompt(session),
+            why: None,
+        };
+        assert_eq!(device.serve(leave), Reply::Left);
+    }
+    let registry = device.registry();
+    let two_days: i64 = 2 * 24 * 60 * 60 * 1000;
+    registry
+        .lock()
+        .unwrap()
+        .fixture_connection()
+        .execute(
+            "UPDATE automation_prompt_settled SET at_ms = at_ms - ?1",
+            [two_days],
+        )
+        .unwrap();
+    // The next daemon starts, and only one of the sessions is back.
+    let offers = device.host.services().prompt_offers();
+    *offers.restored.lock().unwrap() = false;
+    let now = super::super::now().unwrap();
+    offers
+        .restore_settled(&registry.lock().unwrap(), now)
+        .unwrap();
+    let (key, request) = waiting_prompts(&device.host)
+        .into_iter()
+        .find(|(session, _, _)| *session == quick)
+        .map(|(session, _, requests)| ((session, requests[0].id.clone()), requests[0].clone()))
+        .unwrap();
+    keep_settled(&registry, &[(key, request)], now).unwrap();
+    assert!(device.offered().is_empty());
 }
 
 #[test]

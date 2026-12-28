@@ -378,11 +378,10 @@ impl Work {
         self.ledger.settle_untracked(waiting, now)
     }
 
-    /// Whether [`Self::forget_settled`] is due, or this daemon has yet to look
-    /// at what an earlier one settled.
+    /// Whether [`Self::forget_settled`] is about to forget.
     fn may_forget(&self, now: u64) -> bool {
         self.forgot_ms
-            .is_none_or(|last| u128::from(now.saturating_sub(last)) >= FORGET_EVERY.as_millis())
+            .is_some_and(|last| u128::from(now.saturating_sub(last)) >= FORGET_EVERY.as_millis())
     }
 
     /// Has the store forget the settled prompts too old to remember, which
@@ -606,8 +605,9 @@ impl Handle {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             let settled_generation = registry.prompt_settled_generation();
             let restored = if needs_restore {
-                if let Err(error) = registry.forget_settled_prompts(now, RESTORED_RETENTION_MS) {
-                    tracing::warn!(%error, "cannot forget the permission prompts settled long ago");
+                let offers = host.services().prompt_offers();
+                if let Err(error) = offers.restore_settled(&registry, now) {
+                    tracing::warn!(%error, "cannot restore the permission prompts already settled");
                 }
                 Some((
                     registry.settled_prompts(now, RESTORED_RETENTION_MS),

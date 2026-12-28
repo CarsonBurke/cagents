@@ -11,7 +11,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
-        Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicUsize, Ordering},
     },
     time::Instant,
@@ -64,6 +64,13 @@ pub(in crate::host) struct Offers {
     /// What each computer was last shown of each prompt it may decide.
     looks: Mutex<BTreeMap<(Uuid, Named), Looked>>,
     answered: Mutex<VecDeque<((Uuid, Uuid), Answered)>>,
+    /// The prompts an answer is being applied to. Each is held apart, so that
+    /// a session slow to take its answer holds up no other's.
+    applying: Mutex<BTreeMap<Named, Arc<Mutex<()>>>>,
+    /// Held while whom the person allows changes.
+    setting: Mutex<()>,
+    /// Whether what an earlier daemon settled was kept for this one.
+    restored: Mutex<bool>,
 }
 
 /// What a computer was shown of one prompt's session, as a [`Look`].
@@ -87,6 +94,43 @@ impl Offers {
 
     fn looks(&self) -> MutexGuard<'_, BTreeMap<(Uuid, Named), Looked>> {
         self.looks.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn answered(&self) -> MutexGuard<'_, VecDeque<((Uuid, Uuid), Answered)>> {
+        self.answered.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Calls `apply` once no other answer to `prompt` is being applied.
+    fn one_at_a_time<T>(&self, prompt: &Named, apply: impl FnOnce() -> T) -> T {
+        let applying = || self.applying.lock().unwrap_or_else(|p| p.into_inner());
+        let turn = Arc::clone(applying().entry(prompt.clone()).or_default());
+        let applied = {
+            let _turn = turn.lock().unwrap_or_else(|p| p.into_inner());
+            apply()
+        };
+        let mut applying = applying();
+        // Only this one and the map's own are left: nobody waits for it.
+        if Arc::strong_count(&turn) == 2 {
+            applying.remove(prompt);
+        }
+        applied
+    }
+
+    /// Keeps what an earlier daemon settled from being forgotten before every
+    /// session it is about had time to come back. Once for each daemon, before
+    /// anything is settled or offered.
+    pub(super) fn restore_settled(
+        &self,
+        registry: &crate::host::model::Registry,
+        now: u64,
+    ) -> Result<(), String> {
+        let mut restored = self.restored.lock().unwrap_or_else(|p| p.into_inner());
+        if !*restored {
+            let since = now.saturating_sub(SETTLED_RETENTION_MS / 2);
+            registry.restore_settled_prompts(now, RESTORED_RETENTION_MS, since)?;
+            *restored = true;
+        }
+        Ok(())
     }
 
     fn watch(&self) -> Watching<'_> {
@@ -113,8 +157,11 @@ fn denied(message: &str) -> ProtocolError {
 
 /// Records which automations of `peer` may answer the prompts here, as the
 /// person asked over `client`. The caller has already refused a connection
-/// that acts for an agent. What waits when the first is allowed stays the
-/// person's.
+/// that acts for an agent.
+///
+/// What waits as one is allowed that wasn't stays the person's, as when one
+/// here is turned on, also if another computer was deciding it. So stopping one
+/// and allowing it again starts over.
 pub(in crate::host) fn set_allowed(
     host: &SharedHost,
     client: ClientId,
@@ -140,15 +187,22 @@ pub(in crate::host) fn set_allowed(
             ..decider
         })
         .collect();
-    // Before it is allowed, so that nothing waiting now is ever offered.
-    if !deciders.is_empty() && !trust::prompts_decided_elsewhere()? {
+    let offers = host.services().prompt_offers();
+    let _setting = offers.setting.lock().unwrap_or_else(|p| p.into_inner());
+    let mut gains = false;
+    for decider in &deciders {
+        gains |= trust::prompt_decider(peer, decider.automation)?.is_none();
+    }
+    // Before it is allowed, so that nothing waiting now is offered to it.
+    if gains {
         let registry = agent_execution::registry(host).map_err(internal)?;
         let now = super::now().map_err(internal)?;
         let waiting = Sorted::of(host, &registry, now).map_err(internal)?.offered;
         keep_settled(&registry, &waiting, now).map_err(internal)?;
+        offers.looks().retain(|(looked, _), _| *looked != peer);
     }
     trust::set_prompt_deciders(peer, deciders)?;
-    host.services().prompt_offers().changed();
+    offers.changed();
     Ok(Reply::Set)
 }
 
@@ -167,7 +221,6 @@ pub(in crate::host) fn serve(
         Request::Watch { by, .. }
         | Request::Look { by, .. }
         | Request::Leave { by, .. }
-        | Request::TakeWaiting { by }
         | Request::Answer(Answer { by, .. }) => *by,
     };
     let Some(asker) = Asker::proved(host, client, by)? else {
@@ -180,7 +233,6 @@ pub(in crate::host) fn serve(
         Request::Look { prompt, .. } => asker.look(&registry, prompt),
         Request::Answer(answer) => asker.answer_once(&registry, answer),
         Request::Leave { prompt, why, .. } => asker.leave(&registry, &prompt, why),
-        Request::TakeWaiting { .. } => take_waiting(host, &registry),
     }
 }
 
@@ -192,6 +244,8 @@ struct Asker<'a> {
     automation: Uuid,
     /// How the notes here call it.
     name: String,
+    /// The most a look at one prompt may take.
+    look_bytes: usize,
 }
 
 impl<'a> Asker<'a> {
@@ -211,6 +265,7 @@ impl<'a> Asker<'a> {
             peer,
             automation,
             name: format!("{} on {computer}", decider.name),
+            look_bytes: REPLY_BYTES,
         }))
     }
 
@@ -315,10 +370,15 @@ impl<'a> Asker<'a> {
         };
         let id = Uuid::new_v4();
         let look = Look { id, context };
-        if serde_json::to_vec(&look).map_err(internal)?.len() > REPLY_BYTES {
+        if serde_json::to_vec(&look).map_err(internal)?.len() > self.look_bytes {
             let why = "It is too long to send to another computer";
             self.leave_for_person(registry, &key, &request, Some(why))?;
             return Ok(Reply::Gone);
+        }
+        // Reading the session can take a while, and a stop meanwhile was
+        // acknowledged.
+        if !self.is_allowed()? {
+            return Ok(Reply::NotAllowed);
         }
         let waiting: BTreeSet<Named> = waiting_prompts(self.host)
             .into_iter()
@@ -343,27 +403,31 @@ impl<'a> Asker<'a> {
     ) -> Result<Reply, ProtocolError> {
         let offers = self.host.services().prompt_offers();
         let id = (self.peer, answer.id);
-        // Held until it is applied, so one sent again meanwhile finds it, and
-        // of two computers' the second finds the prompt answered.
-        let mut answered = offers.answered.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((_, answered)) = answered.iter().find(|(known, _)| *known == id) {
-            return Ok(Reply::Answered(answered.clone()));
-        }
-        // It may have been stopped while another's was applied.
-        if !self.is_allowed()? {
-            return Ok(Reply::NotAllowed);
-        }
-        if mailbox::refuses_for_update(self.host) {
-            return Err(ProtocolError::daemon_busy());
-        }
-        let Some(became) = self.apply(registry, answer)? else {
-            return Ok(Reply::DecideAgain);
-        };
-        if answered.len() >= REMEMBERED {
-            answered.pop_front();
-        }
-        answered.push_back((id, became.clone()));
-        Ok(Reply::Answered(became))
+        let prompt = answer.prompt.clone();
+        // One at a time, so one sent again meanwhile finds what became of the
+        // first, and of two computers' the second finds the prompt answered.
+        offers.one_at_a_time(&prompt, || {
+            let known = |(known, _): &&((Uuid, Uuid), Answered)| *known == id;
+            if let Some((_, answered)) = offers.answered().iter().find(known) {
+                return Ok(Reply::Answered(answered.clone()));
+            }
+            // It may have been stopped while another's was applied.
+            if !self.is_allowed()? {
+                return Ok(Reply::NotAllowed);
+            }
+            if mailbox::refuses_for_update(self.host) {
+                return Err(ProtocolError::daemon_busy());
+            }
+            let Some(became) = self.apply(registry, answer)? else {
+                return Ok(Reply::DecideAgain);
+            };
+            let mut answered = offers.answered();
+            if answered.len() >= REMEMBERED {
+                answered.pop_front();
+            }
+            answered.push_back((id, became.clone()));
+            Ok(Reply::Answered(became))
+        })
     }
 
     /// What became of `answer`, or `None` when it has to be decided again.
@@ -597,8 +661,6 @@ fn still_waits(host: &SharedHost, named: &Named) -> bool {
 struct Sorted {
     /// Those an automation elsewhere may decide.
     offered: Vec<(Key, chat::Request)>,
-    /// Those it might, but for having been left for the person.
-    left: Vec<(Key, chat::Request)>,
     /// Those to keep as the person's: ones it never may decide, and ones kept
     /// already that would soon be forgotten.
     keep: Vec<(Key, chat::Request)>,
@@ -616,6 +678,8 @@ impl Sorted {
             return Ok(sorted);
         }
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let offers = host.services().prompt_offers();
+        offers.restore_settled(&registry, now)?;
         let sessions = Sessions::read(host, &registry)?;
         let (settled, complete) = registry.settled_prompts(now, RESTORED_RETENTION_MS)?;
         for (session, directory, requests) in waiting {
@@ -636,14 +700,10 @@ impl Sorted {
                 // that this wasn't.
                 let theirs = off || prompt.1.only_a_person_answers() || !complete;
                 match settled_ms {
-                    Some(at) => {
-                        if now.saturating_sub(at) >= SETTLED_RETENTION_MS / 2 {
-                            sorted.keep.push(prompt.clone());
-                        }
-                        if !theirs {
-                            sorted.left.push(prompt);
-                        }
+                    Some(at) if now.saturating_sub(at) >= SETTLED_RETENTION_MS / 2 => {
+                        sorted.keep.push(prompt);
                     }
+                    Some(_) => {}
                     None if theirs => sorted.keep.push(prompt),
                     None => sorted.offered.push(prompt),
                 }
@@ -722,38 +782,6 @@ fn is_elsewheres(
     Sessions::read(host, &registry)
         .and_then(|sessions| sessions.off(&registry, session, &directory))
         .is_ok_and(|off| off == Some(false))
-}
-
-/// Offers again what waits now and was left for the person.
-fn take_waiting(
-    host: &SharedHost,
-    registry: &agent_execution::SharedRegistry,
-) -> Result<Reply, ProtocolError> {
-    let now = super::now().map_err(internal)?;
-    let left = Sorted::of(host, registry, now).map_err(internal)?.left;
-    // By how each was kept, which an update may have done under another ID.
-    let given: Vec<Key> = {
-        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let (settled, _) = registry
-            .settled_prompts(now, RESTORED_RETENTION_MS)
-            .map_err(internal)?;
-        let given = settled
-            .into_iter()
-            .filter(|kept| {
-                left.iter().any(|((session, _), request)| {
-                    kept.session == *session
-                        && ledger::stays_settled(&kept.request_id, &kept.request, request)
-                })
-            })
-            .map(|kept| (kept.session, kept.request_id))
-            .collect::<Vec<_>>();
-        registry.unsettle_prompts(&given).map_err(internal)?;
-        given
-    };
-    if !given.is_empty() {
-        host.services().prompt_offers().changed();
-    }
-    Ok(Reply::Taken(left.len()))
 }
 
 /// Keeps what was left for the person from being forgotten while it waits, as

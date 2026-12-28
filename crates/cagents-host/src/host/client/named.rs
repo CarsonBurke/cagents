@@ -1087,7 +1087,6 @@ mod tests {
             by: id(3),
             seen: None
         }));
-        assert!(may(Request::TakeWaiting { by: id(3) }));
         assert!(!may(Request::SetAllowed {
             peer: id(1),
             deciders: Vec::new()
