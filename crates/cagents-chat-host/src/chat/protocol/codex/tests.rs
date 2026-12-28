@@ -14104,7 +14104,7 @@ fn answer(id: &str, value: Value) -> (String, String) {
 }
 
 /// A person tells two lasting rules apart by their buttons: each names what
-/// it covers, shortened where it is long, and never reads the same as another.
+/// it covers, whole or not at all, and never reads the same as another.
 #[test]
 fn answers_that_remember_different_things_never_read_the_same() {
     let command =
@@ -14141,8 +14141,7 @@ fn answers_that_remember_different_things_never_read_the_same() {
             "Always deny registry.npmjs.org",
         ]
     );
-    // A command keeps both its ends; a host keeps the end that says whose it
-    // is.
+    // Neither a long command nor a long host is cut.
     let host = "registry.npmjs.org.packages.mirror.example.com";
     assert_eq!(
         labels(&[
@@ -14158,25 +14157,26 @@ fn answers_that_remember_different_things_never_read_the_same() {
             network("allow", host),
         ]),
         [
-            "Always allow “cargo test --package… -- --exact a::test”",
-            "Always allow …y.npmjs.org.packages.mirror.example.com",
+            "Always allow “cargo test --package first -- --exact a::test”",
+            "Always allow registry.npmjs.org.packages.mirror.example.com",
         ]
     );
-    // Rules that only differ in what the label leaves out are numbered.
-    let long = |package: &str| {
-        command(&[
-            "cargo",
-            "test",
-            "--package",
-            package,
-            "--",
-            "--exact",
-            "a::first::test",
-        ])
-    };
-    let numbered = labels(&[long("one"), long("two")]);
-    assert!(numbered[0].ends_with(" (1)"), "{numbered:?}");
-    assert!(numbered[1].ends_with(" (2)"), "{numbered:?}");
+    let longest = "h".repeat(253);
+    assert_eq!(
+        labels(&[network("allow", &longest)]),
+        [format!("Always allow {longest}")]
+    );
+    // Rules too long for a label are named by their terms alone, and numbered.
+    let long = |package: &str| command(&["cargo", "test", &"x".repeat(253), package]);
+    assert_eq!(
+        labels(&[long("one"), long("two")]),
+        ["Always allow (1)", "Always allow (2)"]
+    );
+    let (_, terms) = answer("decision-0", long("one"));
+    assert!(
+        terms.contains(&format!("cargo test {} one", "x".repeat(253))),
+        "{terms}"
+    );
     // A name that would break out of its line or turn it around is left to
     // the terms.
     for word in ["push\nDeny", "push\u{202e}", "push\u{2028}", "pu\u{200b}sh"] {

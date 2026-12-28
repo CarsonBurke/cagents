@@ -95,6 +95,16 @@ class PermissionReviewPeer(unittest.TestCase):
                     {"id": request["id"], "result": {"decision": decision}}, self.home)
                 self.assertEqual(finished[-2]["params"]["item"]["text"], text)
 
+    def test_a_mirror_offers_to_remember_a_long_command_and_host(self):
+        request = self.prompt(2, "Install from the mirror")[-1]
+        command, network = request["params"]["availableDecisions"][1:3]
+        rule = command["acceptWithExecpolicyAmendment"]["execpolicy_amendment"]
+        self.assertEqual(" ".join(rule), request["params"]["command"])
+        self.assertIn(network["applyNetworkPolicyAmendment"]["network_policy_amendment"]["host"],
+                      request["params"]["command"])
+        finished = self.scenario.request({"id": request["id"], "result": {"decision": network}}, self.home)
+        self.assertEqual(finished[-2]["params"]["item"]["text"], "Installed 214 packages.")
+
     def test_the_reviewers_prompt_gets_a_verdict_for_each_prompt(self):
         text = instructions()
         self.assertIn(PEER["ANSWERING"], text, "the peer must recognize a run answering prompts")

@@ -899,6 +899,7 @@ impl<'a> RequestCard<'a> {
                 } else {
                     crate::ui_controls::button::secondary(choice.label.as_str())
                 }
+                .lines(ANSWER_LINES)
                 .on_press_maybe((self.answerable() && !incomplete).then(|| self.answer(choice)));
                 if is_submit && requires_answers && self.answerable() {
                     control = control.disabled_reason(incomplete_answer_reason(request));
@@ -1142,6 +1143,10 @@ impl<'a> RequestCard<'a> {
         }
     }
 }
+
+/// The most lines an answer's label takes on its button. The longest rule a
+/// daemon names on one fits in a narrow pane, so it is read whole there too.
+const ANSWER_LINES: usize = 8;
 
 /// Shortens long dynamic approval labels with quoted targets (such as
 /// `"Always allow “npm install …”"` or `"Always deny “example.com”"`) to their
