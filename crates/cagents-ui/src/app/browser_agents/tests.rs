@@ -1058,6 +1058,23 @@ fn a_page_its_agent_left_warns_of_the_agents_code_until_the_person_loads_it_anew
             "Ada has finished, but code it ran on this page may still be running and could see what you type. Reload before entering anything private."
         )
     );
+    // In another window the person may load anything in it, unseen here.
+    drop(app.update(Message::BrowserReload(card)));
+    app.browser_document_started(card, Reload);
+    assert_eq!(app.agent_code_warning(card, browser), None);
+    report(
+        &mut app,
+        card,
+        crate::browser::BrowserEvent::Elsewhere(true),
+    );
+    // While it is there, this pane has no page to warn about.
+    assert_eq!(app.agent_code_warning(card, browser), None);
+    report(
+        &mut app,
+        card,
+        crate::browser::BrowserEvent::Elsewhere(false),
+    );
+    assert!(app.agent_code_warning(card, browser).is_some());
     // An address the person opens ends it once its document arrives; a
     // link or going back doesn't.
     if let Some(CardRuntime::Browser(runtime)) = app.cards.get_mut(&card) {
@@ -1852,4 +1869,34 @@ fn a_page_another_window_comes_back_to_is_the_saved_one_again() {
     // Without a page there is nothing to keep, and it opens where the tab is.
     app.cards.insert(card, CardRuntime::Loading);
     assert!(!app.keep_browser_page(card, &here, &there));
+}
+
+/// The page's new address can come before the word that it left, and its
+/// engine follows only a page it knows to be elsewhere.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agents_page_that_left_is_followed_again_once_it_is_known() {
+    use crate::browser::BrowserEvent;
+    let (mut app, card, _) = running_agent_page();
+    let there = Url::parse("https://other.test/plan").unwrap();
+    goes_elsewhere_in_another_window(&mut app, card, &there);
+    assert_eq!(follows(&app, card), [there.clone()]);
+    report(&mut app, card, BrowserEvent::Elsewhere(true));
+    assert_eq!(follows(&app, card), [there.clone()]);
+    report(&mut app, card, BrowserEvent::Followed);
+    assert_eq!(app.browser_session(card).unwrap().current_url, there);
+}
+
+/// A page this window never saw its agent leave has no warning to bring back.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_that_never_warned_comes_back_without_a_warning() {
+    use crate::browser::BrowserEvent;
+    let (mut app, card, browser) = app_with_agent_page(BrowserControl::Ended);
+    let profile = profile(app.workspace_model.browser_agents[0].lineage);
+    run_page(&mut app, card, profile);
+    drop(app.settle_browser_agents());
+    report(&mut app, card, BrowserEvent::Elsewhere(true));
+    report(&mut app, card, BrowserEvent::Elsewhere(false));
+    assert_eq!(app.agent_code_warning(card, browser), None);
 }

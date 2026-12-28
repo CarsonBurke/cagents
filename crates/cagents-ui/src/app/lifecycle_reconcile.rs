@@ -1499,6 +1499,7 @@ impl Cagents {
                     browser.elsewhere = elsewhere;
                 }
                 if elsewhere {
+                    self.browser_page_left(id);
                     // They were about the page as it was here.
                     self.put_browser_document_away(id);
                     self.refuse_browser_clipboard_read(id);

@@ -856,7 +856,8 @@ impl Cagents {
     /// tab. Opening the page again there would lose what the person typed in
     /// it, and two windows whose page changes its address as it loads would
     /// send each other on without end. A pane whose page isn't open, such as
-    /// one that hibernated, follows. Answers whether the pane has a browser.
+    /// one that hibernated, or is in another window, follows. Answers whether
+    /// the pane has a browser.
     #[cfg(target_os = "linux")]
     pub(super) fn keep_browser_page(
         &mut self,
@@ -893,6 +894,26 @@ impl Cagents {
         {
             browser.follow_page(saved);
         }
+    }
+
+    /// The page of browser pane `card`, an agent's, is in another window now.
+    /// The tab's saved session may have said where it went before this. What
+    /// the person does with it there isn't told here, so one that no longer
+    /// warns of its agent's code warns again when it comes back.
+    #[cfg(target_os = "linux")]
+    pub(super) fn browser_page_left(&mut self, card: CardId) {
+        self.follow_kept_page(card);
+        let Some(CardKind::Browser(saved)) = self.card_state(card).map(|state| &state.kind) else {
+            return;
+        };
+        let browser = saved.id;
+        let state = &mut self.browser_agents;
+        let cleaned = state.clean.remove(&browser).is_some();
+        if cleaned || state.lingering.contains_key(&browser) {
+            state.lingering.insert(browser, None);
+        }
+        state.typed_clean.remove(&browser);
+        state.followed.remove(&browser);
     }
 
     /// Browser pane `card` has no page of its own any more, and opens where
@@ -1801,8 +1822,11 @@ impl Cagents {
     /// What browser pane showing page `browser` says about code its agent ran
     /// there, while it may still run: see [`Self::warns_of_agent_code`].
     #[cfg(target_os = "linux")]
-    pub(super) fn agent_code_warning(&self, _card: CardId, browser: BrowserId) -> Option<String> {
-        if !self.warns_of_agent_code(browser) {
+    pub(super) fn agent_code_warning(&self, card: CardId, browser: BrowserId) -> Option<String> {
+        // In another window it is that window's to say.
+        let elsewhere = matches!(self.cards.get(&card),
+            Some(CardRuntime::Browser(runtime)) if runtime.elsewhere);
+        if elsewhere || !self.warns_of_agent_code(browser) {
             return None;
         }
         let agent = self.browser_agent(browser)?;

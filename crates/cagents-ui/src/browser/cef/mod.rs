@@ -1403,7 +1403,7 @@ impl Client {
                 current,
             } => {
                 let card = &mut self.cards[index];
-                if card.pane.is_none() {
+                if card.pane.is_none() || card.elsewhere {
                     card.history
                         .follow(&mut card.restore, url, history, current);
                     card.events.semantic(BrowserEvent::Followed);
@@ -4211,6 +4211,34 @@ mod tests {
                 .any(|event| matches!(event, BrowserEvent::Elsewhere(false))),
             "{said:?}"
         );
+    }
+
+    /// An agent's page goes on in the window that has it, so this one opens it
+    /// where it went. Once it is here, it says where it is itself.
+    #[test]
+    fn a_page_in_another_window_is_followed_until_it_comes_here() {
+        let pane = PaneId(1);
+        let (mut client, _teardown) = test_client_with_card(pane, true);
+        let next: Url = "https://next.test/".parse().unwrap();
+        let later: Url = "https://later.test/".parse().unwrap();
+        let follow = |url: &Url| Command::Follow {
+            url: url.clone(),
+            history: vec![url.clone()],
+            current: 0,
+        };
+        let elsewhere = |elsewhere| Event::Elsewhere { pane, elsewhere };
+        client.host_event(elsewhere(true), Vec::new());
+        client.command(0, follow(&next));
+        assert_eq!(client.cards[0].restore.url, next);
+        assert!(
+            std::iter::from_fn(|| client.cards[0].events.try_recv().ok())
+                .any(|event| matches!(event, BrowserEvent::Followed))
+        );
+        client.host_event(elsewhere(false), Vec::new());
+        client.command(0, follow(&later));
+        let card = &mut client.cards[0];
+        card.history.close(&mut card.restore);
+        assert_eq!(card.restore.url, next);
     }
 
     /// A page and the window it opened, both off screen, and what the host is

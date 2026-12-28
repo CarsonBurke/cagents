@@ -814,8 +814,9 @@ impl BrowserHandle {
     }
 
     /// Another window went to `url` with the tab, entry `current` of
-    /// `history`. A pane with no page open opens there, and answers with
-    /// [`BrowserEvent::Followed`]; one that has a page keeps it.
+    /// `history`. A pane with no page open, or whose page is in another window,
+    /// opens there, and answers with [`BrowserEvent::Followed`]; one that has a
+    /// page keeps it.
     pub fn follow_page(
         &self,
         url: Url,

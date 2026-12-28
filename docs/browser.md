@@ -158,7 +158,8 @@ Chromium's subprocesses.
   own drawn in software.
 - An agent's page runs in one window at a time, for every window opens the pages
   agents are at work in, shown or not. The first to open it has it, and the
-  others' panes wait for it (`Event::Elsewhere`). It moves as it is, with its
+  others' panes wait for it (`Event::Elsewhere`), at the address it goes to
+  (`BrowserHandle::follow_page`). It moves as it is, with its
   DevTools target, once its own window doesn't have it on screen and another
   does, when the person asks for it there (`Request::Take`), or when its window
   lets go of it. A PDF or anything else its window draws over it doesn't move it.
