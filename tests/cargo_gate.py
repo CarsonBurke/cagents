@@ -1090,7 +1090,6 @@ class HeldCommand(unittest.TestCase):
         self.env = os.environ | {
             "CAGENTS_BUILD_LOCK": str(self.lock),
             "CAGENTS_BUILD_SLOTS": "1",
-            "CAGENTS_BUILD_EXTRA_SHARES": "0",
             "CAGENTS_BUILD_YIELD": "0",
             "CARGO_BUILD_JOBS": "1",
             # This copy of the gate, not a newer installed one, building here.
