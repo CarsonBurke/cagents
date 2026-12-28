@@ -100,6 +100,10 @@ LANES = {
     "ui-work": _lane("cagents-ui-work"),
     "window-keeper": _lane("cagents-window-keeper"),
 }
+# Features --clippy lints a lane's tests with beside those they are built with,
+# since main's check of every target has them on. `measurements` turns on test
+# code in the application's library.
+LINTED_WITH = {"ui": ("--features", "cagents-ui/measurements")}
 # The mise lane each is checked in with --clippy: built only under cfg(test),
 # or with test code's features, an item only tests may use looks usable, so once
 # the tests pass the lane's libraries and executables are checked as they ship.
@@ -339,7 +343,8 @@ def main():
     os.execv(ROOT / "scripts/cargo-lane", [
         str(ROOT / "scripts/cargo-lane"), "--gate", str(ROOT / "scripts/cargo-gate"),
         "--then", shlex.join(["clippy", *lane, "--lib", "--bins"]),
-        "clippy", "--locked", "--no-default-features", "--package", package, "--lib", "--profile", "test", *features])
+        "clippy", "--locked", "--no-default-features", "--package", package, "--lib", "--profile", "test", *features,
+        *LINTED_WITH.get(args.lane, ())])
 
 
 def terminal():

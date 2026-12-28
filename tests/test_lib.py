@@ -728,7 +728,9 @@ class TestLib(unittest.TestCase):
                 self.assertEqual(check[:3], ["--gate", str(self.root / "scripts/cargo-gate"), "--then"])
                 self.assertEqual(shlex.split(check[3]), ["clippy", *selection, "--lib", "--bins"])
                 self.assertEqual(check[4:], ["clippy", "--locked", "--no-default-features", "--package", package,
-                                             "--lib", "--profile", "test", *features])
+                                             "--lib", "--profile", "test", *features,
+                                             # Test code main's check covers and the tests' own build leaves out.
+                                             *(["--features", "cagents-ui/measurements"] if lane == "ui" else [])])
         # Its status is the task's.
         (self.root / "checked.jsonl").unlink()
         self.configure(check_exit=1)

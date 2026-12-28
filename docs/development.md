@@ -2758,8 +2758,9 @@ switch builds that second set, and alternating rebuilds the shared library
 both ways. The same holds between `test:ui` and `scripts/test-lib shared-ui`,
 which builds the shared library's harness without `test-support`. Keep to one
 while iterating.
-`test-lib`'s test build does not deny warnings, so finish with `--clippy`, or with
-the lane task, which also covers the lane's other test targets.
+`test-lib`'s test build does not deny warnings, so finish with `--clippy`. It
+leaves out integration tests, the executables' own tests and the tests of the
+lane's other packages. After changing any of those, finish with the lane task.
 
 Use actual full test names, or repeat `--prefix MODULE::` for literal module
 groups. Prefixes expand to ordinary full names and overlapping selections run
