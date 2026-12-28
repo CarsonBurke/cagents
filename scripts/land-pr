@@ -95,6 +95,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from typing import NamedTuple
@@ -188,8 +189,8 @@ CHECKOUT = "CAGENTS_LAND_PR_CHECKOUT"
 BESIDE = ("mise.toml", "crates/cagents-repository/src/github/merging/ai_credit.txt")
 # How long fetching main may take before the version here runs.
 MAIN_SECONDS = 60
-# The longest GitHub gets for each question about the script suites, and how many of main's runs are read.
-SCRIPTS_SECONDS, SCRIPT_RUNS = 20, 30
+# The longest a landing waits for all that GitHub is asked of the script suites, and how many of main's runs are read.
+SCRIPTS_SECONDS, SCRIPT_RUNS = 30, 30
 # Run with the rules here, so they come from the same commit.
 SENTINEL_READER = f"{SCRIPTS}/gh-test-sentinel"
 EVIDENCE_REMOTE = f"{SCRIPTS}/native-evidence-remote"
@@ -988,10 +989,10 @@ def touched_lanes(root, base, head):
     return set(lane_paths(root, base, head))
 
 
-def read_sentinel(repository, *options):
+def read_sentinel(repository, *options, timeout=120):
     try:
         result = subprocess.run([str(SENTINEL_READER), "-R", repository, *options],
-                                capture_output=True, text=True, timeout=120)
+                                capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as error:
         return {"error": f"gh-test-sentinel did not answer: {error}"}
     try:
@@ -1370,25 +1371,44 @@ def tell_script_suites(root, repository, number, branch, head, planned):
     if not (kept := planned.get("persons")):
         return
     ask = rust_ci.NamedScriptRequests(root, repository)
-    ask.timeout = SCRIPTS_SECONDS
     skipped = f"An agent's session skips tests of {lane_list(kept)}, so a run there doesn't show that they pass"
     if "inputs.suites" not in git(root, "show", f"{head}:{ask.WORKFLOW}", check=False).stdout:
         say(f"{skipped}. GitHub can run them on the branch once {BASE} is merged into it")
         return
-    try:
+
+    def read():
         run = ask.of(branch, head, kept)
+        return run, failed_scripts(ask, run) if run and run["conclusion"] in sentinel.github_runs.FAILED else []
+
+    try:
+        run, failed = beside(read).result(SCRIPTS_SECONDS)
         if run and run["conclusion"] == "success":
             say(f"GitHub ran {lane_list(kept)} at {head[:12]}, with the tests an agent's session skips, and they pass: {run['html_url']}")
         elif run and run["status"] != "completed":
             say(f"{skipped}. GitHub is running them at {head[:12]}: {run['html_url']}")
         elif run:
             say(f"{skipped}, and on GitHub they fail at {head[:12]}, {run['html_url']}:"
-                + "".join(f"\n  {line}" for line in failed_scripts(ask, run)))
+                + "".join(f"\n  {line}" for line in failed))
         else:
             say(f"{skipped}. Nothing has run them at {head[:12]}. Have GitHub do it before the review, then run this again:\n"
                 f"  gh workflow run {ask.workflow} -R {repository} --ref {shlex.quote(branch)} -f suites={shlex.quote(','.join(kept))}")
     except (rust_ci.Refused, sentinel.github_runs.Refused, OSError, ValueError, KeyError) as error:
-        say(f"{skipped}. GitHub could not be asked about them: {error}")
+        say(f"{skipped}. GitHub could not be asked about them: {str(error) or f'it took over {SCRIPTS_SECONDS} s'}")
+
+
+def beside(call, *arguments):
+    """The future of CALL, which goes on in a thread that ends with this process: unlike an executor's,
+    one that GitHub keeps waiting holds nothing up."""
+    future = concurrent.futures.Future()
+
+    def run():
+        try:
+            future.set_result(call(*arguments))
+        except Exception as error:
+            future.set_exception(error)
+
+    threading.Thread(target=run, daemon=True).start()
+    return future
 
 
 def failed_scripts(ask, run):
@@ -1409,35 +1429,34 @@ class RedScripts(NamedTuple):
 
 
 def red_scripts(root, repository):
-    """The RedScripts of main, None when its newest finished run passed, or the error that kept it from
-    being read. GitHub is asked, as the sentinel writes its issue minutes after a run ends, and #11861
+    """The RedScripts of main, or None when its newest finished run passed. GitHub is asked, as the sentinel writes its issue minutes after a run ends, and #11861
     landed in between."""
     ask = rust_ci.ScriptRequests(root, repository)
-    ask.timeout = SCRIPTS_SECONDS
-    try:
-        runs = ask.runs(per_page=SCRIPT_RUNS, event="push", branch=BASE)
-        judged = [run for run in runs if run["conclusion"] in ("success", *sentinel.github_runs.FAILED)]
-        streak = list(itertools.takewhile(lambda run: run["conclusion"] != "success", judged))
-        if not streak:
-            return None
-        return RedScripts(streak[0], streak[-1]["head_sha"], judged[len(streak)]["head_sha"] if len(judged) > len(streak) else None,
-                          failed_scripts(ask, streak[0]),
-                          next((run for run in runs if run["status"] != "completed"), None))
-    except (rust_ci.Refused, sentinel.github_runs.Refused, OSError, ValueError, KeyError) as error:
-        return error
+    runs = ask.runs(per_page=SCRIPT_RUNS, event="push", branch=BASE)
+    judged = [run for run in runs if run["conclusion"] in ("success", *sentinel.github_runs.FAILED)]
+    streak = list(itertools.takewhile(lambda run: run["conclusion"] != "success", judged))
+    if not streak:
+        return None
+    return RedScripts(streak[0], streak[-1]["head_sha"], judged[len(streak)]["head_sha"] if len(judged) > len(streak) else None,
+                      failed_scripts(ask, streak[0]),
+                      next((run for run in runs if run["status"] != "completed"), None))
 
 
-def check_script_contracts(root, repository, number, description, head, main, red, suites_of, allow_red_main):
+def check_script_contracts(root, repository, number, description, head, main, reading, deadline, suites_of, allow_red_main):
     """Refuse to change what a script suite that fails on main reads, unless the PR repairs it: nobody
     would see what else the change breaks there. SUITES_OF says which suites those are. A change that
     runs every suite, as one to a file none declares does, isn't refused: that says nothing of this one.
+    READING is the future of red_scripts, and nothing of GitHub's is waited for past DEADLINE.
 
     Returns what to say last of main's failure, and the issues that only DESCRIPTION says it repairs."""
+    try:
+        red = reading.result(max(0, deadline - clock()))
+    except (rust_ci.Refused, sentinel.github_runs.Refused, OSError, ValueError, KeyError) as error:
+        why = str(error) or f"GitHub took over {SCRIPTS_SECONDS} s"
+        return f"whether {BASE}'s script contracts pass could not be read: {why}", []
     if red is None:
         return "", []
-    if isinstance(red, Exception):
-        return f"whether {BASE}'s script contracts pass could not be read: {red}", []
-    report = read_sentinel(repository, "--script-contracts")
+    report = read_sentinel(repository, "--script-contracts", timeout=max(1, deadline - clock()))
     issue, snapshot = report.get("issue"), report.get("snapshot") or {}
     listed = git(root, "log", "--format=%h %s", f"{red.passed}..{red.first}", check=False) if red.passed else None
     commits = listed.stdout.splitlines() if listed and not listed.returncode else []
@@ -1449,21 +1468,20 @@ def check_script_contracts(root, repository, number, description, head, main, re
               + f", last at {red.run['head_sha'][:12]}, {red.run['html_url']}:"
               + "".join(f"\n  {line}" for line in [*red.lines[:FAILURES_SHOWN], *more])
               + (f"\nGitHub is running them again at {red.newer['head_sha'][:12]}" if red.newer else ""))
-    failed = {re.sub(r" \d+/\d+$", "", found[1]) for line in red.lines
-              if (found := sentinel.github_runs.FAILED_SUITE.match(line))}
-    planned = suites_of() if failed else None
-    touched = sorted(failed & set(planned["suites"])) if planned and not planned.get("every") else []
-    if not touched:
-        return notice, []
     if issue:
+        # First, and whatever suites the plan has: the squash message must say so for the next landings.
         suspects = suspected(root, snapshot.get("likely", []), red.run["head_sha"])
-        if repair := next(repairs_since(root, repository, (issue,), red.run["head_sha"], main, suspects), None):
-            return f"{notice}\n{repair[:12]} on {BASE} says it repairs that, and awaits a run", []
         messages = git(root, "log", "--format=%B", f"{main}..{head}").stdout
         for text in (messages, description or ""):
             if says_it_repairs(text, repository, (issue,), suspects):
                 return f"{notice}\n#{number} says it repairs that", [issue] if text is not messages else []
-    if allow_red_main:
+        if repair := next(repairs_since(root, repository, (issue,), red.run["head_sha"], main, suspects), None):
+            return f"{notice}\n{repair[:12]} on {BASE} says it repairs that, and awaits a run", []
+    failed = {re.sub(r" \d+/\d+$", "", found[1]) for line in red.lines
+              if (found := sentinel.github_runs.FAILED_SUITE.match(line))}
+    planned = suites_of() if failed and not allow_red_main else None
+    touched = sorted(failed & set(planned["suites"])) if planned and not planned.get("every") else []
+    if not touched:
         return notice, []
     repairs = f'if this PR is the fix, add "Repairs #{issue}" to its description; ' if issue else "if this PR is the fix, or "
     raise Stop(REFUSED, f"{notice}\n#{number} changes what {lane_list(touched)} tests, where nobody would see what else it "
@@ -2019,9 +2037,7 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
     fixes = []
     asked_macos = False
     # Read beside the other checks, so that no landing takes longer for it.
-    reading = concurrent.futures.ThreadPoolExecutor(1)
-    red = reading.submit(red_scripts, root, repository)
-    reading.shutdown(wait=False)
+    reading, deadline = beside(red_scripts, root, repository), clock() + SCRIPTS_SECONDS
     with landing_lock(root, repository, number), last_words() as last, refusals.told():
         for attempt in range(SYNC_ROUNDS):
             pr = settled(repository, number)
@@ -2050,7 +2066,7 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
                     tell_script_suites(root, repository, number, branch, head, planned)
                 with refusals.gather():
                     notice, mended = check_script_contracts(root, repository, number, pr.get("body"), head, main,
-                                                            red.result(), suites_of, allow_red_main)
+                                                            reading, deadline, suites_of, allow_red_main)
                     last.append(notice)
                     fixes = [*fixes, *mended]
             if attempt == 0:
