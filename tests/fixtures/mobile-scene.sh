@@ -14,6 +14,7 @@
 #   tests/fixtures/mobile-scene.sh stream       # the working chat streams its answer
 #   tests/fixtures/mobile-scene.sh decisions    # optional: more kinds of decision
 #   tests/fixtures/mobile-scene.sh timeline     # optional: longer finished and failed turns
+#   tests/fixtures/mobile-scene.sh math         # optional: answers with formulas
 #   tests/fixtures/mobile-scene.sh history      # optional: conversations nothing has open
 #
 # Then pair the phone with scripts/mobile-pair-fixture start ...
@@ -365,6 +366,25 @@ JSON
     rm -f -- "$frames"
 }
 
+# An answer with math: in its lines, on lines of its own, in a list and a
+# table, one formula no typesetter knows, and dollar signs that are none; and
+# one whose formulas are wider than a phone.
+cmd_math() {
+    cat >"$frames" <<'JSON'
+{"type": "assistant", "uuid": "m-math-@TURN@-a", "message": {"id": "m-math-@TURN@-a", "role": "assistant", "content": [{"type": "text", "text": "Warmup matters because Adam's second moment starts from few samples. With $\\beta_2 = 0.999$, the estimate at step $t$ is biased by a factor of $1 - \\beta_2^t$:\n\n$$\n\\hat{v}_t = \\frac{v_t}{1 - \\beta_2^t}, \\qquad\nv_t = (1 - \\beta_2) \\sum_{i=1}^{t} \\beta_2^{t-i} g_i^2\n$$\n\n## What I set\n\n1. Scale the step by \\(\\min(1, t / T_w)\\), so $\\eta_t \\le \\eta_{\\max}$ until step $T_w$.\n2. Keep `$LR_MAX` in the run's config, beside `$HOME/runs`.\n3. The two sweeps cost $5 and $10.\n\nThe loss is the usual one:\n\n\\[\n\\mathcal{L}(\\theta) = -\\frac{1}{N} \\sum_{n=1}^{N} \\log p_\\theta(y_n \\mid x_n) + \\frac{\\lambda}{2} \\lVert \\theta \\rVert_2^2\n\\]\n\n| Warmup | Loss at $t = 10^4$ | Spread $\\sigma$ |\n|---|---:|---:|\n| $T_w = 500$ | 2.31 | 0.04 |\n| $T_w = 2000$ | 2.27 | 0.01 |\n\nOne I can't typeset stays as written: $\\notacommand{x}$.\\\nSo 2,000 steps it is, where $\\frac{\\partial \\mathcal{L}}{\\partial \\theta}$ stays bounded."}]}}
+{"type":"result","uuid":"m-math-@TURN@-r","subtype":"success","is_error":false,"result":"Set a warmup of 2,000 steps."}
+{"_end":true}
+JSON
+    chat glacier-ml "Eval harness" "Work out how long the learning rate should warm up"
+    cat >"$frames" <<'JSON'
+{"type": "assistant", "uuid": "m-wide-@TURN@-a", "message": {"id": "m-wide-@TURN@-a", "role": "assistant", "content": [{"type": "text", "text": "Yes. With the scores left as they are, every row of the weights still sums to one:\n\n$$\n\\operatorname{Attention}(Q, K, V) = \\operatorname{softmax}\\left(\\frac{Q K^\\top}{\\sqrt{d_k}} + M\\right) V, \\qquad \\sum_{j=1}^{n} \\frac{\\exp(q_i^\\top k_j / \\sqrt{d_k})}{\\sum_{l=1}^{n} \\exp(q_i^\\top k_l / \\sqrt{d_k})} = 1\n$$\n\nIn one line, $\\operatorname{Var}(q^\\top k) = \\sum_{i=1}^{d_k} \\operatorname{Var}(q_i k_i) = \\sum_{i=1}^{d_k} \\operatorname{Var}(q_i) \\operatorname{Var}(k_i) = d_k$, so dividing by $\\sqrt{d_k}$ keeps the scores near one."}]}}
+{"type":"result","uuid":"m-wide-@TURN@-r","subtype":"success","is_error":false,"result":"The weights still sum to one."}
+{"_end":true}
+JSON
+    chat glacier-ml "Tokenizer drift" "Do the attention weights still sum to one with the mask added?"
+    rm -f -- "$frames"
+}
+
 # saved ID AGE DIRECTORY TITLE [PROMPT REPLY]...: a conversation Claude Code
 # keeps of DIRECTORY, last changed AGE ago, which no agent or pane has open.
 saved() {
@@ -413,7 +433,8 @@ case ${1:-} in
     live) cmd_live ;;
     decisions) cmd_decisions ;;
     timeline) cmd_timeline ;;
+    math) cmd_math ;;
     history) cmd_history ;;
     stream) touch "$config/fixture-release.mobile-stream" ;;
-    *) sed -n '2,27p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,28p' "$0" >&2; exit 2 ;;
 esac

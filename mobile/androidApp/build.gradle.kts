@@ -69,6 +69,9 @@ android {
     }
 
     packaging {
+        // Compressed in the APK, which people download whole: RaTeX's library is
+        // three megabytes for each kind of processor.
+        jniLibs.useLegacyPackaging = true
         resources {
             excludes += setOf(
                 "META-INF/versions/9/OSGI-INF/MANIFEST.MF",
@@ -78,6 +81,12 @@ android {
             )
         }
     }
+}
+
+androidComponents {
+    // No phone has an x86 processor; the emulator, which has, runs the other
+    // builds. Math shows as its source there.
+    onVariants(selector().withBuildType("release")) { it.packaging.jniLibs.excludes.add("lib/x86_64/libratex_ffi.so") }
 }
 
 kotlin {
@@ -123,6 +132,9 @@ dependencies {
     implementation(libs.unifiedpush.connector)
     implementation(libs.unifiedpush.embedded.fcm)
     implementation(libs.work.runtime)
+
+    // Typesets math: the desktop's engine, at the version it has (Cargo.toml).
+    implementation(libs.ratex)
 
     implementation(libs.sshj)
     implementation(libs.bouncycastle.prov)
