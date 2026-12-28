@@ -181,6 +181,15 @@ class BuildHostFixture(unittest.TestCase):
         return self.scope.run([str(self.build_host), kind, *arguments], env=env or self.env,
                               cwd=self.root, capture_output=True, text=True, timeout=HANG_GUARD)
 
+    def opens(self, pid, path):
+        target = os.path.realpath(path)
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            for descriptor in Path(f"/proc/{pid}/fd").iterdir():
+                with contextlib.suppress(FileNotFoundError):
+                    if os.readlink(descriptor) == target:
+                        return True
+        return False
+
     def held_build(self, name, shares, *options):
         """A `build` holding `shares` until the file `name` exists."""
         return self.start("build", "--shares", str(shares), *options, "--",
@@ -236,7 +245,7 @@ class Admission(BuildHostFixture):
     def test_a_build_needing_two_waits_while_one_is_free_and_starts_when_freed(self):
         first, second = self.hold(self.share(0)), self.hold(self.share(1))
         build = self.held_build("build", 2)
-        self.wait_for(lambda: self.is_locked(self.share(2)), "the build to take the free share")
+        self.wait_for(lambda: self.is_locked(f"{self.lock}.queue"), "the build at the head")
         time.sleep(0.4)
         self.assertFalse(self.started("build"), "two shares were needed and one was free")
         first.close()
@@ -250,7 +259,30 @@ class Admission(BuildHostFixture):
         self.assertFalse(self.is_locked(self.share(0)) or self.is_locked(self.share(2)))
         second.close()
 
-    def test_the_head_of_the_queue_is_not_overtaken_by_a_smaller_build(self):
+    def test_a_lone_share_the_head_cannot_use_goes_to_a_smaller_build(self):
+        first, second = self.hold(self.share(0)), self.hold(self.share(1))
+        head = self.held_build("head", 2)
+        self.wait_for(lambda: self.is_locked(f"{self.lock}.queue"), "the head")
+        self.wait_for(lambda: not self.is_locked(self.share(2)), "the head to leave the lone share")
+        behind = self.held_build("behind", 1)
+        self.wait_for(lambda: self.started("behind"), "the smaller build on the lone share")
+        self.assertFalse(self.started("head"))
+        # Two free shares are the head's, and the place the smaller build left
+        # in line holds nobody up.
+        waiting = self.held_build("waiting", 1)
+        self.wait_for(lambda: self.opens(waiting.pid, f"{self.lock}.queue"), "another build to queue")
+        first.close()
+        second.close()
+        self.wait_for(lambda: self.started("head"), "the head")
+        self.assertFalse(self.started("waiting"))
+        self.assertEqual(self.finish(head, "head")[0], 0)
+        self.wait_for(lambda: self.started("waiting"), "the build after the head")
+        self.assertEqual(self.finish(waiting, "waiting")[0], 0)
+        self.assertFalse(self.is_locked(f"{self.lock}.queue"), "the smaller build kept its place in line")
+        self.assertEqual(self.finish(behind, "behind")[0], 0)
+
+    def test_the_head_of_the_queue_keeps_what_it_gets_once_it_has_waited(self):
+        self.env |= {"CAGENTS_BUILD_PASS_SECONDS": "0"}
         for options in ((), ("--wait-seconds", str(10 * HANG_GUARD))):
             with self.subTest(waiting_with_a_deadline=bool(options)):
                 (self.root / "calls.jsonl").unlink(missing_ok=True)
@@ -308,15 +340,6 @@ class Admission(BuildHostFixture):
         with contextlib.suppress(FileNotFoundError, ProcessLookupError):
             return (self.opens(pid, f"{self.lock}.queue")
                     and "lock" in Path(f"/proc/{pid}/wchan").read_text())
-        return False
-
-    def opens(self, pid, path):
-        target = os.path.realpath(path)
-        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
-            for descriptor in Path(f"/proc/{pid}/fd").iterdir():
-                with contextlib.suppress(FileNotFoundError):
-                    if os.readlink(descriptor) == target:
-                        return True
         return False
 
     def test_a_deadline_expires_with_124_and_gives_back_only_what_it_took(self):
@@ -847,8 +870,7 @@ class ExtraShares(BuildHostFixture):
         head = self.held_build("head", 2)
         self.wait_for(lambda: self.is_locked(f"{self.lock}.queue"), "the head")
         behind = self.held_build("behind", 1)
-        self.wait_for(lambda: "lock" in Path(f"/proc/{behind.pid}/wchan").read_text(),
-                      "the smaller build to queue behind it")
+        self.wait_for(lambda: self.opens(behind.pid, f"{self.lock}.queue"), "the smaller build to queue behind it")
         # Memory enough for the smaller build alone goes to neither.
         self.memory(available=(4 + 8) * self.GiB)
         self.assert_waits("behind", "a smaller build overtook the head on extra shares")
@@ -1520,6 +1542,7 @@ while True:
         self.signalled_at_its_start(lambda command: probe.run(command, self.env))
 
     def test_a_signal_while_waiting_ends_the_wait_and_releases_only_its_own(self):
+        self.env |= {"CAGENTS_BUILD_PASS_SECONDS": "0"}
         other = self.hold(self.lock)
         directory = self.root / "shims"
         directory.mkdir()
