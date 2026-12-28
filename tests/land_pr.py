@@ -1071,6 +1071,19 @@ unittest.main()
         self.assertEqual(self.run_land(), 0, self.output)
         self.assertEqual(len(self.sleeps), land.SETTLE_READS - 1)
 
+    def test_a_pr_made_a_draft_while_this_pushes_is_not_landed(self):
+        self.advance_main("unrelated.txt", "x\n")
+        original = land.push
+
+        def withdrawn(root, branch, commit):
+            original(root, branch, commit)
+            self.pr(draft=True)
+
+        with patch.object(land, "push", withdrawn):
+            self.assertEqual(self.run_land("--update"), land.REFUSED, self.output)
+        self.assertIn("is a draft", self.output)
+        self.assertEqual(self.merge_attempts(), [])
+
     def test_a_push_by_someone_else_after_this_runs_own_is_not_landed(self):
         self.advance_main("unrelated.txt", "x\n")
         original = land.push
@@ -1118,6 +1131,21 @@ unittest.main()
         (self.repo / "feature.txt").write_text("edited\n")
         self.assertEqual(self.run_land("--dry-run"), land.CONFLICT, self.output)
         self.assertIn("uncommitted", self.output)
+
+    def test_a_dry_run_says_what_it_found_when_something_else_ends_it(self):
+        (self.repo / "feature.txt").write_text("edited\n")
+        for error, status in ((land.Stop(1, "GitHub is down"), 1), (OSError("no space"), 1)):
+            with self.subTest(error=error), patch.object(land, "check_merged_tree", side_effect=error):
+                self.assertEqual(self.run_land("--dry-run"), status, self.output)
+                self.assertEqual(self.output.count("uncommitted"), 1, self.output)
+                self.assertIn(str(error), self.output)
+
+    def test_a_dry_run_says_that_a_pinned_landing_would_be_refused(self):
+        self.advance_main("unrelated.txt", "x\n")
+        self.pr(mergeable_state="dirty")
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("--expect-head refuses", self.output)
+        self.assertEqual(self.run_land("--expect-head", self.remote_head()), land.CONFLICT, self.output)
 
     def test_a_refused_landing_pushes_nothing(self):
         head = self.remote_head()

@@ -3534,8 +3534,9 @@ scripts/land-pr 1234 -R CarsonBurke/cagents --dry-run
 ```
 
 It names everything that would stop the landing, not only the first thing, and
-works on a draft. What it finds after the review changes the head, which then has
-to be reviewed again.
+works on a draft. Fix what the branch causes before the review: fixed afterwards,
+it changes the head, which then has to be reviewed again. A hold or a failing
+`main` only delays the landing.
 
 ```sh
 scripts/land-pr 1234 -R CarsonBurke/cagents --expect-head FULL_SHA

@@ -109,6 +109,17 @@ class Refusals(list):
             if str(stop) not in self:
                 self.append(str(stop))
 
+    @contextlib.contextmanager
+    def told(self):
+        """Says what was gathered when something else ends the run."""
+        try:
+            yield
+        except Exception as error:
+            for refusal in self:
+                if refusal not in str(error):
+                    say(refusal)
+            raise
+
     def stop(self):
         if self:
             raise Stop(REFUSED, "\n\n".join(self))
@@ -1612,7 +1623,7 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
         refusals.stop()
     superseded = set()
     fixes = []
-    with landing_lock(root, repository, number):
+    with landing_lock(root, repository, number), refusals.told():
         for attempt in range(SYNC_ROUNDS):
             pr = settled(repository, number)
             branch, head = pr["head"]["ref"], pr["head"]["sha"]
@@ -1644,13 +1655,13 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
             # Before sync can push anything for a branch that would be refused.
             if not dry_run:
                 refusals.stop()
-            try:
-                target = sync(root, branch, head, main, expect_head is None and (update or dirty), dry_run)
-            except Stop as stop:
-                raise Stop(stop.status, "\n\n".join([str(stop), *refusals])) from None
+            target = sync(root, branch, head, main, expect_head is None and (update or dirty), dry_run)
             if dirty and expect_head is not None:
                 raise Stop(CONFLICT, f"GitHub reports #{number} at {head[:12]} conflicting with {BASE}, though Git "
                            "merges it cleanly; run without --expect-head to have it merged in")
+            if dry_run and dirty and not update:
+                say(f"--expect-head refuses {head[:12]}, which GitHub reports as conflicting with {BASE}: merge {BASE} "
+                    "in and push before the review")
             with refusals.gather():
                 title, body = squash_message(number, pr["title"], pr_commits(root, main, target))
                 # Main's history then says a fix landed, for landings before the retest.
@@ -1661,7 +1672,7 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
                 refusals.stop()
                 if target != head:
                     superseded.add(head)
-                    settled(repository, number, target, superseded)
+                    check_draft(settled(repository, number, target, superseded))
             with refusals.gather():
                 if check_merged_tree(root, number, target, allow_same_name) == "conflict":
                     continue
