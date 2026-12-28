@@ -63,8 +63,7 @@ print_passed_over() {
         repository_git merge-base --is-ancestor "$sha" "$MAIN" 2>/dev/null || continue
         if [[ -n $chosen ]] && repository_git merge-base --is-ancestor "$sha" "$chosen"; then continue; fi
         case $state in
-            unchecked) ;;
-            false) reason='it has no Apple Silicon bundle yet' ;;
+            false) ;;
             *)
                 case $(jq -r --arg sha "$sha" '.verdicts[$sha]' <<< "$verdicts") in
                     true)
@@ -235,7 +234,7 @@ read_draft() {
     done
 }
 
-# Waits for the workflow's signed draft, whose failed jobs it runs again once,
+# Waits for the workflow's signed draft, whose jobs it runs again once,
 # and publishes it as a nightly, which nobody is offered until its canaries passed.
 ship_draft() {
     local digest
@@ -244,8 +243,8 @@ ship_draft() {
         || fail "GitHub has started no release workflow run for $TAG: https://github.com/$GITHUB_REPOSITORY/actions/workflows/release.yml"
     read_draft
     if [[ -n $DRAFT_REASON ]]; then
-        gh run rerun "$RUN_ID" --failed -R "$GITHUB_REPOSITORY" >/dev/null || fail "$DRAFT_REASON"
-        printf 'Running the failed jobs of the release workflow again.\n'
+        gh run rerun "$RUN_ID" -R "$GITHUB_REPOSITORY" >/dev/null || fail "$DRAFT_REASON"
+        printf 'Running the release workflow again.\n'
         await_run "${run[@]}" "$RUN_ID $RUN_ATTEMPT" || fail "$DRAFT_REASON"
         read_draft
         [[ -z $DRAFT_REASON ]] || fail "$DRAFT_REASON. If the fault is in $TAG itself, give it up, and ship releases the next version: scripts/release abandon $VERSION --reason TEXT"

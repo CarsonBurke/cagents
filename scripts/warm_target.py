@@ -257,7 +257,7 @@ def write_state_atomic(state, payload):
 
 
 def start(root, target, state, lane, github, *, renews, branch="main", ref="HEAD",
-          date_root=None, builder=None, check_settings=True, fallback_lanes=()):
+          date_root=None, builder=None, check_settings=True):
     """Fills TARGET for LANE and dates the files below ROOT (or DATE_ROOT) by it.
     STATE gets what `keep` needs of it. Pass date_root=False when the caller will
     export and date the source later via `give_state`. RENEWS says that this run's
@@ -273,31 +273,18 @@ def start(root, target, state, lane, github, *, renews, branch="main", ref="HEAD
     found = contents(root, ref=ref)
     record = {"clean": now}
     try:
-        kept = age = None
-        last_reason = None
-        for candidate in (lane, *fallback_lanes):
-            try:
-                artifact = github.newest(candidate, branch)
-                github.download(artifact, packed)
-                candidate_record = peek(packed)
-                candidate_age = (now - candidate_record["clean"]) / 3.6e12
-                if renews and candidate_age > CLEAN_HOURS:
-                    raise Cold(f"the output goes back {candidate_age:.0f} hours, and main starts over after {CLEAN_HOURS}")
-                if builder is not None and candidate_record.get("builder") != builder:
-                    raise Cold("the builder changed")
-                if check_settings and settings(found) != settings(candidate_record["files"]):
-                    raise Cold("Clippy's settings came or went")
-                # Aside, so that a step stopped halfway leaves nothing to build on.
-                shutil.rmtree(aside, ignore_errors=True)
-                kept = unpack(packed, aside)
-                age = candidate_age
-                break
-            except Exception as reason:
-                packed.unlink(missing_ok=True)
-                shutil.rmtree(aside, ignore_errors=True)
-                last_reason = reason
-        if kept is None:
-            raise last_reason or Cold(f"no run of {branch} left any output for this lane")
+        github.download(github.newest(lane, branch), packed)
+        kept = peek(packed)
+        age = (now - kept["clean"]) / 3.6e12
+        if renews and age > CLEAN_HOURS:
+            raise Cold(f"the output goes back {age:.0f} hours, and main starts over after {CLEAN_HOURS}")
+        if builder is not None and kept.get("builder") != builder:
+            raise Cold("the builder changed")
+        if check_settings and settings(found) != settings(kept["files"]):
+            raise Cold("Clippy's settings came or went")
+        # Aside, so that a step stopped halfway leaves nothing to build on.
+        shutil.rmtree(aside, ignore_errors=True)
+        kept = unpack(packed, aside)
         dated = times(found, kept["files"], now)
         if date_root is not False:
             give(root if date_root is None else date_root, dated)

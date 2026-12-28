@@ -149,15 +149,15 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    update before publishing (docs/releasing.md#rehearsing).
   cut --actions [--wait] [--commit SHA]
                    Choose the newest main commit with passing GitHub Rust tests
-                   and qualified Actions bundles (falling back to fw16's newest
+                   and a complete Actions bundle (falling back to fw16's newest
                    prebuilt bundle), or select SHA on main with passing GitHub
-                   Rust tests. Tag it here so GitHub Actions can reuse or
-                   qualify the bundle and sign after the tag is pushed.
+                   Rust tests. Tag it here. GitHub Actions signs only a commit
+                   that it has a complete bundle of.
   publish VERSION --actions [--yes] [--build-host HOST]
                    Verify the tagged commit's passing GitHub Rust run and
-                   record its test status, then push the tag to start the
-                   release workflow. It leaves
-                   the signed release as a draft. Run again after rehearse
+                   complete bundle, record its test status, then push the tag
+                   to start the release workflow, which signs that bundle and
+                   leaves it as a draft. Run again after rehearse
                    VERSION --from-draft passes on HOST to publish the draft
                    as a nightly, which nobody is offered until ship has
                    had the canaries update to it. --yes skips typing the
@@ -866,37 +866,24 @@ newest_bundle() {
     [[ -n $best ]] && printf '%s %s\n' "$best" "$fewest"
 }
 
-# Pick the newest main commit that has both a passing test verdict and a
-# qualified GitHub Actions bundle (preferring commits where both Linux and
-# Apple Silicon are ready) for an unreleased version.
+# Pick the newest main commit with both a passing test verdict and a complete
+# GitHub Actions bundle, for an unreleased version.
 newest_qualified_actions() {
     local qualified_rows=$1 status=$2 released=$3
-    local sha has_macos version behind
-    local best_both='' fewest_both='' best_linux='' fewest_linux=''
-    while IFS=$'\t' read -r sha has_macos _; do
-        [[ $sha =~ ^[0-9a-f]{40}$ && ( $has_macos == true || $has_macos == false ) ]] || continue
+    local sha state version behind best='' fewest=''
+    while IFS=$'\t' read -r sha state _; do
+        [[ $sha =~ ^[0-9a-f]{40}$ && $state == true ]] || continue
         repository_git merge-base --is-ancestor "$sha" "$MAIN" 2>/dev/null || continue
         jq -e --arg sha "$sha" '.verdicts[$sha] == true' <<< "$status" >/dev/null || continue
         version=$(version_at "$sha" 2>/dev/null) || continue
         jq -e --arg v "$version" 'index($v) == null' <<< "$released" >/dev/null || continue
         behind=$(repository_git rev-list --count --first-parent "$sha..$MAIN")
-        if [[ $has_macos == true ]]; then
-            if [[ -z $fewest_both ]] || ((behind < fewest_both)); then
-                best_both=$sha
-                fewest_both=$behind
-            fi
-        elif [[ -z $fewest_linux ]] || ((behind < fewest_linux)); then
-            best_linux=$sha
-            fewest_linux=$behind
+        if [[ -z $fewest ]] || ((behind < fewest)); then
+            best=$sha
+            fewest=$behind
         fi
     done <<< "$qualified_rows"
-    if [[ -n $best_both ]]; then
-        printf '%s %s true\n' "$best_both" "$fewest_both"
-    elif [[ -n $best_linux ]]; then
-        printf '%s %s false\n' "$best_linux" "$fewest_linux"
-    else
-        return 1
-    fi
+    [[ -n $best ]] && printf '%s %s\n' "$best" "$fewest"
 }
 
 # The commits newer than CHOSEN, or all when it is empty, that Actions built but
@@ -904,7 +891,7 @@ newest_qualified_actions() {
 print_unqualified() {
     local qualified_rows=$1 chosen=$2 sha state reason
     while IFS=$'\t' read -r sha state reason; do
-        [[ $state == unchecked ]] || continue
+        [[ $state == false ]] || continue
         repository_git merge-base --is-ancestor "$sha" "$MAIN" 2>/dev/null || continue
         if [[ -z $chosen ]] || ! repository_git merge-base --is-ancestor "$sha" "$chosen"; then
             printf 'GitHub Actions has not qualified %s: %s.\n' "${sha:0:12}" "$reason"
@@ -1002,7 +989,7 @@ tag_commit() {
 # Named apart from the cut command, which it would otherwise shadow.
 cut_release() {
     local status='' released selected sha behind tip answer bundle protocol key building=''
-    local prebuild_status=0 tip_version qualified_rows='' qualified_has_macos='' qualified_selected=false actions_verdicts=''
+    local prebuild_status=0 tip_version qualified_rows='' qualified_selected=false actions_verdicts=''
     local -a qualified_shas=()
     trap cut_cleanup EXIT
     trap 'exit 129' HUP
@@ -1018,7 +1005,7 @@ cut_release() {
         }
         local qualified_state
         while IFS=$'\t' read -r sha qualified_state _; do
-            [[ $sha =~ ^[0-9a-f]{40}$ && ( $qualified_state == true || $qualified_state == false ) ]] || continue
+            [[ $sha =~ ^[0-9a-f]{40}$ && $qualified_state == true ]] || continue
             qualified_shas+=("$sha")
         done <<< "$qualified_rows"
         sha=
@@ -1040,7 +1027,7 @@ cut_release() {
         fi
     elif [[ $ACTIONS == true && $WAIT == false && -n $actions_verdicts ]] \
         && selected=$(newest_qualified_actions "$qualified_rows" "$actions_verdicts" "$released"); then
-        read -r sha behind qualified_has_macos <<< "$selected"
+        read -r sha behind <<< "$selected"
         qualified_selected=true
     else
         status=$(prebuilt "$tip") || fail "cannot read the prebuilt bundles on $BUILD_HOST"
@@ -1095,11 +1082,7 @@ cut_release() {
         [[ -n $CUT_LINUX_ARCHIVE ]] || pin_bundle "$sha"
     fi
     if [[ $qualified_selected == true ]]; then
-        if [[ $qualified_has_macos == true ]]; then
-            printf 'Selected GitHub Actions qualified commit %s (Linux and Apple Silicon bundles ready).\n' "${sha:0:12}"
-        else
-            printf 'Selected GitHub Actions qualified commit %s (Linux bundle ready).\n' "${sha:0:12}"
-        fi
+        printf 'Selected GitHub Actions qualified commit %s (Linux and Apple Silicon bundles ready).\n' "${sha:0:12}"
     fi
     VERSION=$(version_at "$sha")
     TAG=v$VERSION
@@ -1130,14 +1113,13 @@ cut_release() {
     require_update_sources "$sha"
     choose_notes_since
     if [[ $ACTIONS == true ]]; then
-        # Actions qualifies its own bundle for the exact tested commit.
         [[ $qualified_selected == true ]] || require_fw16_verdict "$sha" >/dev/null
         unpin_bundle
         tag_commit "$sha"
-        printf '\nTagged %s at %s for GitHub Actions to qualify and sign. Its notes will be:\n\n' "$TAG" "$sha"
+        printf '\nTagged %s at %s for GitHub Actions to sign. Its notes will be:\n\n' "$TAG" "$sha"
         cut_notes "$sha" | sed 's/^/  /'
         if [[ $qualified_selected == false ]] \
-            && ! CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY "$ROOT_DIR/scripts/release-actions" require-checked-files "$sha"; then
+            && ! CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY "$ROOT_DIR/scripts/release-actions" complete-bundle "$sha"; then
             printf 'scripts/release publish pushes %s only after that.\n' "$TAG" >&2
         fi
         printf '\nPush it, which has the release workflow leave a signed draft; rehearse that draft; then publish it:\n  scripts/release publish %s --actions\n  scripts/release rehearse %s --from-draft\n  scripts/release publish %s --actions\n' \
@@ -1720,8 +1702,8 @@ publish_in_actions() {
         fail "$TAG is pushed and $sha has no passing GitHub Rust run yet; wait for https://github.com/$GITHUB_REPOSITORY/actions/workflows/rust.yml and rerun the failed Release workflow"
     else
         CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
-            "$ROOT_DIR/scripts/release-actions" require-checked-files "$sha" \
-            || fail "$TAG would use up its version if its files then failed; nothing is pushed"
+            "$ROOT_DIR/scripts/release-actions" complete-bundle "$sha" \
+            || fail "GitHub signs only what a qualification built, and a pushed tag uses up its version; nothing is pushed"
     fi
     require_admission "$sha"
     if [[ $YES == false ]]; then
@@ -1731,7 +1713,7 @@ publish_in_actions() {
     fi
     record_fw16_tests "$sha"
     repository_git push --quiet origin "$tag_object:refs/tags/$TAG" || fail "cannot push $TAG to origin"
-    printf 'Pushed %s. The release workflow qualifies the Linux and Apple Silicon packages for the tag and leaves a signed draft:\n' "$TAG"
+    printf 'Pushed %s. The release workflow signs its Linux and Apple Silicon packages and leaves them as a draft:\n' "$TAG"
     printf '  https://github.com/%s/actions/workflows/release.yml\n' "$GITHUB_REPOSITORY"
     printf 'Then rehearse its update, and publish it as a nightly:\n  scripts/release rehearse %s --from-draft\n  scripts/release publish %s --actions\n' \
         "$VERSION" "$VERSION"
@@ -2035,11 +2017,8 @@ release_state() {
 }
 
 # Why TAG's draft is not ready yet, if it is not: the release workflow run of
-# the tag must have finished and succeeded. A run in which GitHub had no runner
-# for a Mac job, or in which one racing Mac twin failed while its sibling
-# produced the shard or bundle, never concludes `success` even once the publish
-# job left the signed draft; such a run counts when its publish job succeeded
-# and every failed job is a Mac shard/bundle twin covered by a successful one.
+# the tag must have finished and succeeded. Of one that did not, all jobs run
+# again: later ones take from the first which bundle to use.
 draft_not_ready() {
     local runs run_id status conclusion url jobs ended
     runs=$(gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --branch "$TAG" --event push --limit 1 \
@@ -2055,37 +2034,12 @@ draft_not_ready() {
     elif [[ $conclusion != success ]]; then
         jobs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" -F per_page=100 2>/dev/null) \
             || { printf 'cannot read the jobs of the release workflow run of %s (%s)' "$TAG" "$url"; return; }
-        if jq -e '
-                (.jobs // []) as $jobs
-                | def succeeded_work:
-                    .status == "completed" and .conclusion == "success"
-                    and (any((.steps // [])[]; .name == "Check out the release source" and .conclusion == "skipped") | not)
-                    and (any((.steps // [])[]; .name == "Keep the verified Apple Silicon assets" and .conclusion == "skipped") | not);
-                def has_bundle:
-                    any($jobs[]; (.name | startswith("Qualify the Apple Silicon bundle")) and succeeded_work);
-                def covered_mac_failure:
-                    if (.name | startswith("Qualify the Apple Silicon bundle")) then
-                        has_bundle
-                    elif (.name | startswith("Build Apple Silicon shard (ui")) then
-                        has_bundle or any($jobs[]; (.name | startswith("Build Apple Silicon shard (ui")) and succeeded_work)
-                    elif (.name | startswith("Build Apple Silicon shard (core")) then
-                        has_bundle or any($jobs[]; (.name | startswith("Build Apple Silicon shard (core")) and succeeded_work)
-                    else
-                        false
-                    end;
-                ([ $jobs[] | select(.name == "Leave the release as a draft" and .status == "completed" and .conclusion == "success") ] | length == 1)
-                and all($jobs[] | select(.conclusion == "failure"); covered_mac_failure)
-            ' <<< "$jobs" >/dev/null 2>&1; then
-            return 0
-        fi
-        # A cancelled job without a step, in a run nobody cancelled, never had a runner.
-        ended=$(jq -r --arg run "$conclusion" '
-            [.jobs[] | select(.conclusion | IN("failure", "cancelled", "timed_out"))
-                | "\"\(.name)\" " + if $run == "failure" and .conclusion == "cancelled" and (.steps // [] | length) == 0
-                    then "got no runner" else "ended \(.conclusion)" end]
+        ended=$(jq -r '
+            [.jobs[] | select(.conclusion | IN("failure", "cancelled", "timed_out")) | "\"\(.name)\" ended \(.conclusion)"]
             | if length == 0 then "" else " (\(join(", ")))" end' <<< "$jobs" 2>/dev/null) || ended=
-        printf 'the release workflow run of %s ended %s%s, so its draft is missing, or may be incomplete or unverified; rerun its failed jobs: gh run rerun %s --failed -R %s (%s)' \
-            "$TAG" "$conclusion" "$ended" "$run_id" "$GITHUB_REPOSITORY" "$url"
+        printf 'the release workflow run of %s ended %s%s, so its draft is missing, or may be incomplete or unverified; rerun all its jobs: gh run rerun %s -R %s (%s). If it had no complete bundle it could use, make one first: gh workflow run release.yml -R %s --ref main -f commit=%s -f verify_macos=true' \
+            "$TAG" "$conclusion" "$ended" "$run_id" "$GITHUB_REPOSITORY" "$url" "$GITHUB_REPOSITORY" \
+            "$(repository_git rev-parse --verify --quiet "refs/tags/$TAG^{commit}" || echo SHA)"
     fi
 }
 

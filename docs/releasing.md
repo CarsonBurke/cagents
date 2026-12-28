@@ -504,8 +504,8 @@ those who get nightlies and starts the next version on main. Each step says how 
 - `--dry-run` shows what it would release and changes nothing. `--commit SHA`
   names the commit, and `--yes` asks nothing.
 - Interrupted or refused, run the same command again: it reads on GitHub where
-  the release stands and goes on from there, on any computer. A failed job of
-  the workflow is run again once by itself.
+  the release stands and goes on from there, on any computer. A failed run of
+  the workflow is started again once by itself.
 - If a canary could not update, it gives the version up, as
   [below](#canaries), and says where the logs are. Canaries that never got a
   machine or broke off say nothing about the release: `ship` starts them once
@@ -1092,28 +1092,26 @@ because the workflow only admits commits in main's history.
    is replaced only by a newer commit (an older `Rust` run leaves any waiting,
    active, or succeeded qualification of a newer commit alone). You can also
    dispatch it by hand; without `commit` it qualifies the tip. The run refuses
-   a commit that is not on `main`, that the newest release tag contains, or
-   whose `release.yml` differs from the one running.
+   a commit that is not on `main`, that is older than the newest release tag's
+   own, or whose `release.yml` differs from the one running.
 
    `mise run release -- cut --actions` picks the newest `main` commit with both
-   a passing six-lane GitHub `Rust` verdict and qualified Actions bundles
-   (preferring commits where both Linux and Apple Silicon are ready), falling
-   back to fw16's newest prebuilt bundle when none is qualified on Actions yet.
-   From 0.2.20, a qualification run counts only if its **files** job passed
-   too; the cut names each newer commit it passes over for that, and what
-   became of the job. Pass `--commit SHA` to tag a specific `main` commit
+   a passing six-lane GitHub `Rust` verdict and a complete Actions bundle,
+   falling back to fw16's newest prebuilt bundle when there is none on Actions
+   yet. A complete bundle has both platforms' files, and the run's **files** job
+   made and checked their lists and pieces. The cut names each newer commit it
+   passes over for lacking one, and why. Pass `--commit SHA` to tag a specific `main` commit
    `vVERSION` locally, even if main has moved: the cut requires the exact
    passing GitHub `Rust` verdict. From 0.2.5, the source must include the
    workflow that builds both desktop packages. The cut copies and signs
    nothing.
 2. `mise run release -- publish VERSION --actions` checks the tag as the
-   workflow's admission will. From 0.2.20 it also refuses a commit without a
-   qualification run whose **files** job passed, however the commit was chosen:
-   the tag's own run would fail at the same fault, with the tag already pushed.
-   The message names the job's page and the command that starts such a run,
-   which refuses the commit if `release.yml` on `main` has changed since: cut a
-   newer one then;
-   bundles of a run older than three days no longer count. If eligible, it
+   workflow's admission will, which refuses a commit without a complete bundle:
+   a tag's own run builds nothing. The message says what the commit lacks, with
+   the page that shows it, and the command that starts a qualification run.
+   That run refuses the commit if `release.yml` on `main` has changed since; cut
+   a newer one then, or sign one whose tag is pushed with a key of your own
+   (`cut --commit SHA --key KEY`). Bundles are kept for three days. If eligible, it
    requires the tagged commit's passing six-lane GitHub `Rust` run and records
    the `cagents/fw16-tests` commit status before pushing the tag. The
    publishing account needs write access to commit statuses. The push starts
@@ -1125,7 +1123,7 @@ because the workflow only admits commits in main's history.
    VERSION --from-draft` rehearses the in-app update to it, as
    [Publishing](#publishing) describes. It refuses while the tag's workflow
    run is still going, or if it did not succeed, and then names the jobs that
-   ended it and the `gh run rerun RUN_ID --failed` that runs those again. The
+   ended it and the `gh run rerun RUN_ID` that runs it again. The
    build host downloads the draft itself, so `gh` there must be logged in with
    access to the repository's drafts (push access). It serves the draft in a
    file feed under its published names, so the published build reads the same
@@ -1154,9 +1152,9 @@ because the workflow only admits commits in main's history.
    version's bump, and `mise run release -- offer VERSION` offers it to everybody
    once you decide that, as [Publishing](#publishing) describes.
 
-The workflow's jobs, of which a tag runs only **admit**, **sign** and
-**publish** when a qualification run on main has made its commit's complete
-bundle:
+A qualification run on main builds; a tag's run only signs and publishes what one
+built. A tag runs **admit**, **sign** and **publish**, which take a few minutes, and
+a qualification runs the other jobs:
 
 - **admit** proceeds only for a tag on a commit on main whose manifests declare
   the tag's version, which is newer than every published release and not
@@ -1174,89 +1172,51 @@ bundle:
     lanes (`cli`, `editor`, `ui`, `host`, `dictate`, `cef`); a lane skipped
     because nothing in it changed counts as green.
 
-  It then looks for the complete bundle that **files** kept in a manual run on
-  main of exactly this commit. Of that it takes only the metadata, which lists
-  every file's size and digest, and gives it the notes of
-  [this release](#release-notes). Without such a bundle, or if anything about this step fails, the jobs
-  below make one in the tag's own run. If **publish** can't use the bundle that
-  was found, delete the qualification run's `qualified-release-N` artifact and
-  rerun all jobs of the tag's run, which then make their own.
+  It then requires the complete bundle that **files** kept in a qualification run
+  of exactly this commit, on this repository's `main`. A run named "Qualify SHA"
+  built that commit, and one named "Release" built the commit it ran at. Of the
+  bundle it takes only the metadata, which lists every file's size and digest, and
+  gives it the notes of [this release](#release-notes). Without one, it fails and
+  says what is missing, and nothing has been signed. To go on, qualify the tag's
+  commit, which is allowed until a newer version is tagged, and rerun all jobs
+  of the tag's run (`gh run rerun RUN_ID`, without `--failed`): **admit** chooses
+  the bundle for the others. That is also the way back if the bundle is older than
+  three days, or if **publish** can't use it: delete that run's
+  `qualified-release-N` artifact first.
 
   The release is cut, signed and published locally for 0.2.4, for any change
   of trusted keys or generation, and when no Actions key is configured.
-- **build** has no signing secrets. It uses the qualified bundle of a manual
-  Release run on this repository's `main` branch that built the exact tagged
-  commit and whose "Qualify the Linux bundle" job succeeded, whatever became of
-  its Apple Silicon job or the run as a whole. A run named "Qualify SHA" built
-  that commit, and one named "Release" built the commit it ran at. It reads the
-  jobs of each attempt, newest
-  first, to find the attempt that ran that job. A rerun attempt lists the jobs
-  it did not rerun under its own number with their original start and end, so
-  a success belongs to the earliest of the consecutive attempts listing it
-  with the same times.
-  Rerunning only a cancelled or failed Apple Silicon job therefore keeps the
-  Linux bundle of the attempt that built it. It considers the five newest
-  such runs, reading at most ten attempts' jobs between them, and takes the
-  newest qualification. It selects that attempt's unexpired artifact by ID,
-  checks all Linux assets and checksums, including both AppImage names, and
-  writes the notes of [this release](#release-notes). When the prepared artifact is
-  missing or fails verification, it builds, packages and smoke-tests the
-  admitted commit with `scripts/build-release-linux`. A cold build and smoke
-  took 96 minutes in a workflow rehearsal. Prepare Linux before pushing the
-  tag to move that time off the signing path.
-  [November 24 rehearsal](https://github.com/CarsonBurke/cagents/actions/runs/45322015183)
-- **build-macos** (and **build-macos-fallback**) have no signing secrets. Like
-  **build**, they first look for the unexpired `qualified-macos-*` artifact of
-  the attempt that ran a successful "Qualify the Apple Silicon bundle" (or its
-  fallback) job in a Release qualification run (`verify_macos=true`) from this
-  repository's `main` branch that built the exact tagged commit, whatever became
-  of its Linux job. They select the artifact by ID, verify its asset inventory,
-  `SHA256SUMS-macos`, disk image alias and mounted disk image (code signature,
-  version metadata, launcher, bundled archive and installer), and reuse it
-  without rebuilding when every check passes. When no valid prepared artifact
-  exists, they export the admitted commit on an Apple Silicon runner, build and
-  smoke-test the archive and verify the disk image. When GitHub has no
-  `macos-15` runner to give, it ends the job after about 15 minutes, and
-  **build-macos-fallback** runs on `macos-26`, reusing the shards if both are
-  complete, or the prepared bundle. It does not run after a step failed, but it
-  does after a job hit its time limit, which looks the same as no runner. The
-  whole run still ends as failed, though its release is complete; `rehearse
-  --from-draft` and `publish --actions` look at the jobs. If there is no
-  `macos-26` runner either, rerun the failed jobs later. The artifact contains
-  the archive, installer, checksums, and both disk image names. The app bundle
-  uses macOS ad hoc code signing.
-- **files** has no signing secrets. It takes both artifacts by ID, and makes and
-  checks the [file lists and pieces](#file-lists-and-pieces) of both platforms.
-  A manual Release run does the same with what it built, and `publish --actions`
-  pushes no tag of a commit that didn't pass there, so a fault in them shows
-  before a tag is pushed. With both platforms' bundles, that run also joins them
-  and these files into the complete bundle a tag signs and publishes, and keeps
-  it for three days. It makes them of the Linux archive alone, and keeps
-  nothing, when it has no Apple Silicon one.
+- **build-linux-shard** and **build** have no signing secrets. They build the
+  commit's binaries in three parts, then package and smoke-test them with
+  `scripts/build-release-linux`.
+- **build-macos-…** have no signing secrets. They build the Apple Silicon binaries
+  in two parts, then package them, smoke-test the archive and verify the mounted
+  disk image: its code signature, version, launcher, bundled archive and
+  installer. When GitHub has no Mac to give, it ends a job after about 15 minutes,
+  so each is asked of both `macos-15` and `macos-26`, and once more if neither
+  comes; the first Mac to start does the work. Without any, the run ends as failed
+  and its commit has no complete bundle; rerun the failed jobs later. The app
+  bundle uses macOS ad hoc code signing.
+- **files** has no signing secrets. It makes and checks the [file lists and
+  pieces](#file-lists-and-pieces) of both platforms, then joins them and both
+  platforms' files into the complete bundle a tag signs and publishes, and keeps it
+  for three days. When the run has no Apple Silicon files, it checks those of the
+  Linux archive alone, and keeps nothing.
 - **sign** signs the metadata of the complete bundle, after checking that it
-  lists all of a release's files; **publish** compares the files with it.
-  Otherwise it takes the three artifacts by ID and verifies them as one
-  inventory before signing its metadata. The `release` environment exposes
+  lists all of a release's files; **publish** compares the files with it. The `release` environment exposes
   `RELEASE_SIGNING_KEY` to this job's signing step on `v*` tags. The step uses
   memory-backed storage and checks the result against
   `RELEASE_SIGNING_PUBLIC_KEY`. The job uploads what it signed with its
   signature in one artifact.
 - **publish** downloads that signed artifact by ID, and the complete bundle from
   the run that made it, and pins the metadata digest to the signing job's
-  output. Every file must have the size and digest that were signed. It installs
-  and runs the Linux files offline first, except those of a complete bundle:
-  its qualification did that, and mounted and checked its disk image. It checks
+  output. Every file must have the size and digest that were signed. It does not
+  install and run them: their qualification did that, and mounted and checked the
+  disk image. It checks
   the files, trust history and bridges, then creates a draft and compares what
   GitHub serves against the verified bytes. Draft verification and promotion
   require that same desktop inventory from 0.2.5 onward, with the file lists and
   pieces from 0.2.20. Earlier drafts retain their original asset contract.
-
-Manual Release runs qualify unsigned packages. A run on `refs/heads/main`
-can supply its Linux bundle—and, when run with `verify_macos=true`, its Apple
-Silicon bundle—for a later release tag. Each platform's bundle counts once its
-own job and, from 0.2.20, the run's **files** job succeed: when GitHub has no Mac
-runner, the Linux bundle still qualifies, and rerunning the failed jobs can
-qualify Apple Silicon too without rebuilding Linux.
 
 One-time setup, by the repository owner. First make a fine-grained personal
 access token at <https://github.com/settings/personal-access-tokens/new>:

@@ -23,14 +23,12 @@ cleanup_mount() {
 }
 
 verify_mounted_dmg() {
-    local dist=$1 version=$2 temp=$3 prefix=$4 check_dmg_sig=${5:-false}
+    local dist=$1 version=$2 temp=$3 prefix=$4
     local archive="cagents-$version-aarch64-apple-darwin.tar.gz"
     local mount app resources
     (cd "$dist" && shasum -a 256 --check --strict SHA256SUMS-macos)
     cmp "$dist/Cagents-$version-arm64.dmg" "$dist/Cagents-arm64.dmg"
-    if [[ $check_dmg_sig == true ]]; then
-        codesign --verify --strict "$dist/Cagents-$version-arm64.dmg"
-    fi
+    codesign --verify --strict "$dist/Cagents-$version-arm64.dmg"
     mount=$(mktemp -d "$temp/$prefix.XXXXXX")
     hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$dist/Cagents-$version-arm64.dmg"
     MOUNTED_DMG=$mount
@@ -45,33 +43,6 @@ verify_mounted_dmg() {
     cmp "$resources/$archive" "$dist/$archive"
     cmp "$resources/install-macos.sh" "$dist/install-macos.sh"
     (cd "$resources" && shasum -a 256 "$archive" install-macos.sh) | cmp - "$resources/SHA256SUMS-macos"
-}
-
-verify_prepared_inner() {
-    local dist="$RUNNER_TEMP/prepared-macos-dist"
-    local archive="cagents-$VERSION-aarch64-apple-darwin.tar.gz"
-    local expected_assets expected_all actual_all actual_entries listed_assets
-    test "$(git rev-parse HEAD)" = "$COMMIT"
-    expected_assets=$(printf '%s\n' "Cagents-$VERSION-arm64.dmg" Cagents-arm64.dmg "$archive" install-macos.sh | LC_ALL=C sort)
-    expected_all=$(printf '%s\n%s\n' "$expected_assets" SHA256SUMS-macos | LC_ALL=C sort)
-    actual_all=$(cd "$dist" && find . -mindepth 1 -maxdepth 1 -type f | sed 's|^\./||' | LC_ALL=C sort)
-    test "$actual_all" = "$expected_all"
-    actual_entries=$(cd "$dist" && find . -mindepth 1 -maxdepth 1 | sed 's|^\./||' | LC_ALL=C sort)
-    test "$actual_entries" = "$expected_all"
-    test -s "$dist/$archive"
-    test -s "$dist/install-macos.sh"
-    test -s "$dist/Cagents-$VERSION-arm64.dmg"
-    listed_assets=$(awk 'length($1) != 64 || $0 !~ /^[0-9a-f]+  [-A-Za-z0-9_.]+$/ { exit 1 } { print $2 }' "$dist/SHA256SUMS-macos" | LC_ALL=C sort)
-    test "$listed_assets" = "$expected_assets"
-    verify_mounted_dmg "$dist" "$VERSION" "$RUNNER_TEMP" cagents-prepared-disk-image true
-}
-
-verify_prepared() {
-    if ! bash -euo pipefail "$0" _verify-prepared-inner; then
-        echo '::warning::The prepared Apple Silicon bundle failed verification. Building from source.'
-        return 0
-    fi
-    echo 'valid=true' >> "$GITHUB_OUTPUT"
 }
 
 install_toolchains() {
@@ -134,7 +105,6 @@ export_clean_source() {
     test "$(git rev-parse HEAD)" = "$COMMIT"
     version=$(sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}' Cargo.toml)
     test -n "$version"
-    test "$version" = "${ADMITTED_VERSION:-$version}"
     SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$COMMIT")
     export SOURCE_DATE_EPOCH
     if [[ -z ${GHOSTTY_VT_CACHE_DIR:-} ]]; then unset GHOSTTY_VT_CACHE_DIR; fi
@@ -201,12 +171,10 @@ verify_dmg() {
 }
 
 case ${1:-} in
-    verify-prepared) (($# == 1)) || fail 'usage: verify-prepared'; verify_prepared ;;
-    _verify-prepared-inner) (($# == 1)) || fail 'usage: _verify-prepared-inner'; verify_prepared_inner ;;
     install-toolchains) (($# == 1)) || fail 'usage: install-toolchains'; install_toolchains ;;
     warm-builder) (($# == 1)) || fail 'usage: warm-builder'; warm_builder ;;
     build-shard) (($# == 1)) || fail 'usage: build-shard'; build_shard ;;
     package) (($# == 1)) || fail 'usage: package'; package_release ;;
     verify-dmg) (($# == 1)) || fail 'usage: verify-dmg'; verify_dmg ;;
-    *) fail 'usage: release-macos-steps <verify-prepared|install-toolchains|warm-builder|build-shard|package|verify-dmg>' ;;
+    *) fail 'usage: release-macos-steps <install-toolchains|warm-builder|build-shard|package|verify-dmg>' ;;
 esac
