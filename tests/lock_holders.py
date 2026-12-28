@@ -288,6 +288,27 @@ class LockHolders(unittest.TestCase):
         self.assertIn(f"waiting for {other},", text)
         self.assertNotIn("nothing holding this used CPU", text)
 
+    def test_a_share_held_with_a_place_in_its_own_line_gets_no_note(self):
+        base = self.root / "gate.lock"
+        queue = self.root / "gate.lock.queue"
+        self.lock = queue
+        self.start("flock", str(queue), "sleep", "infinity")
+        self.wait_for(self.holds, "the head of the line")
+        for share in (base, self.root / "gate.lock.3"):
+            with self.subTest(share=share.name):
+                self.lock = share
+                self.start("flock", "--close", str(share), "flock", str(queue), "true")
+                self.wait_for(self.holds, "the share's holder")
+
+                def report(lock):
+                    return subprocess.run(
+                        [sys.executable, "-I", "-B", str(TOOL), str(lock)], capture_output=True, text=True,
+                        timeout=HANG_GUARD, env=os.environ | {"CAGENTS_BUILD_LOCK": str(base)},
+                    ).stdout
+                self.wait_for(lambda: "waiting:" in report(queue), "its place in line")
+                self.assertIn("holder", report(share))
+                self.assertNotIn("keeping this lock meanwhile", report(share))
+
     def test_a_gates_queue_head_waiting_for_a_slot_gets_no_note(self):
         other = self.root / "slot.lock"
         other.touch()

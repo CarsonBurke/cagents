@@ -267,19 +267,44 @@ class Admission(BuildHostFixture):
         behind = self.held_build("behind", 1)
         self.wait_for(lambda: self.started("behind"), "the smaller build on the lone share")
         self.assertFalse(self.started("head"))
-        # Two free shares are the head's, and the place the smaller build left
-        # in line holds nobody up.
-        waiting = self.held_build("waiting", 1)
-        self.wait_for(lambda: self.opens(waiting.pid, f"{self.lock}.queue"), "another build to queue")
         first.close()
         second.close()
         self.wait_for(lambda: self.started("head"), "the head")
-        self.assertFalse(self.started("waiting"))
+        # The place the smaller build left in line holds nobody up.
+        waiting = self.held_build("waiting", 1)
+        self.assert_waiting_for_share(waiting)
         self.assertEqual(self.finish(head, "head")[0], 0)
         self.wait_for(lambda: self.started("waiting"), "the build after the head")
         self.assertEqual(self.finish(waiting, "waiting")[0], 0)
         self.assertFalse(self.is_locked(f"{self.lock}.queue"), "the smaller build kept its place in line")
         self.assertEqual(self.finish(behind, "behind")[0], 0)
+
+    def test_only_a_share_free_from_one_look_to_the_next_is_taken_ahead_of_the_head(self):
+        self.hold(f"{self.lock}.queue")
+        held = {index: self.hold(self.share(index)) for index in range(self.slots)}
+        # The shares free at each look: one just freed, another, a pair the
+        # head is about to take, the first again, then the same one twice.
+        looks = iter(({0}, {1}, {0, 1}, {0}, set(), {2}, {2}))
+        looked = []
+
+        def look(_seconds):
+            free = next(looks)
+            looked.append(free)
+            for index in range(self.slots):
+                if index in free and index in held:
+                    held.pop(index).close()
+                elif index not in free and index not in held:
+                    held[index] = self.hold(self.share(index))
+            return False
+
+        place = types.SimpleNamespace(is_set=lambda: False, wait=look)
+        with unittest.mock.patch.dict(os.environ, self.env), \
+                unittest.mock.patch.object(build_host, "in_line", lambda _queue: place), \
+                contextlib.redirect_stderr(io.StringIO()), build_host.shares(1, None):
+            self.assertEqual(looked[-2:], [{2}, {2}])
+            self.assertEqual(len(looked), 7)
+            self.assertTrue(self.is_locked(self.share(2)))
+        self.assertFalse(self.is_locked(self.share(2)))
 
     def test_the_head_of_the_queue_keeps_what_it_gets_once_it_has_waited(self):
         self.env |= {"CAGENTS_BUILD_PASS_SECONDS": "0"}
