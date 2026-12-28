@@ -177,6 +177,20 @@ pub(super) fn is_settled(kept: &SettledRequest, shown: &chat::Request) -> bool {
     }
 }
 
+/// Whether `shown` is the prompt kept as `kept` under `id`, for a reader that
+/// keeps no ledger. One that another version kept may be shown under another ID
+/// since, so any it may be stays settled.
+pub(super) fn stays_settled(id: &str, kept: &SettledRequest, shown: &chat::Request) -> bool {
+    if id == shown.id {
+        return is_settled(kept, shown);
+    }
+    let older = match kept {
+        SettledRequest::Digest(kept) => !kept.is_of_this_version(),
+        SettledRequest::Whole(_) => true,
+    };
+    older && may_be_settled(id, kept, shown)
+}
+
 /// Whether `shown` may be the prompt that was settled as `kept` under `id`,
 /// though an update shows it under another. A provider's own IDs were shown
 /// before; an ID made here changes with the words a version puts it in.

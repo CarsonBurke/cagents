@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::host::agent_execution::console_operator::{Ends, typing};
-use crate::host::agent_execution::terminals::typing_elsewhere;
+use crate::host::agent_execution::terminals::acting_elsewhere;
 use crate::terminal::{
     Claimed, InputClaim, InputNumber, TerminalHandle, TerminalSendError, typing::TypedInput,
 };
@@ -161,7 +161,7 @@ pub(in crate::host) fn type_in(
         TypedInput::Mouse(_) | TypedInput::HeldButton(_) => None,
     };
     let pasted = matches!(&input, TypedInput::Paste { text, .. } if !text.is_empty());
-    let act = typing_elsewhere(host, client_id, terminal_id);
+    let act = acting_elsewhere(host, client_id, terminal_id, "type_in_terminal");
     let send = || handle.type_in(input, claim);
     let sent = match ends {
         Some(ends) => typing(host, client_id, terminal_id, ends, send),
@@ -239,8 +239,14 @@ pub(super) fn focus(
     terminal_id: TerminalId,
     focused: bool,
 ) -> Result<RequestOutcome, ProtocolError> {
-    host.presentation()
-        .focus_client(client_id, terminal_id, focused)?;
+    let act = acting_elsewhere(host, client_id, terminal_id, "focus_terminal");
+    let sent = host
+        .presentation()
+        .focus_client(client_id, terminal_id, focused);
+    if let Some(act) = act {
+        act.end_with(&sent);
+    }
+    sent?;
     Ok((ServerResponse::Accepted, Vec::new(), false))
 }
 

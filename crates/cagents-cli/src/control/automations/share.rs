@@ -338,11 +338,47 @@ struct Import {
     width: usize,
 }
 
-/// The ID that import `request` gives the automation at `index` of its file.
-fn id_in(request: Uuid, index: usize) -> Uuid {
-    let digest = cagents::digest::sha256_hex(format!("automation import {request} {index}"));
-    let bytes = u128::from_str_radix(&digest[..32], 16).expect("a digest is hexadecimal");
-    uuid::Builder::from_custom_bytes(bytes.to_be_bytes()).into_uuid()
+/// The IDs that import `request` gives the automations of a file: the first
+/// half says which import it is, the rest what was imported.
+struct Ids {
+    request: Uuid,
+    /// The digest of the file's automations and the folder given for them.
+    of: String,
+}
+
+impl Ids {
+    fn new(request: Uuid, shared: &[Shared], folder: Option<&Path>) -> Result<Self, AppError> {
+        let of = serde_json::to_string(&(shared, folder.map(Path::to_string_lossy)))
+            .map_err(|error| AppError::new("automation_import", error))?;
+        Ok(Self {
+            request,
+            of: cagents::digest::sha256_hex(of),
+        })
+    }
+
+    fn at(&self, index: usize) -> Uuid {
+        let half = |of: String| {
+            u64::from_str_radix(&cagents::digest::sha256_hex(of)[..16], 16)
+                .expect("a digest is hexadecimal")
+        };
+        let request = half(format!("automation import {} {index}", self.request));
+        let of = half(format!("{} {index}", self.of));
+        let bytes = (u128::from(request) << 64) | u128::from(of);
+        uuid::Builder::from_custom_bytes(bytes.to_be_bytes()).into_uuid()
+    }
+
+    /// Whether one of `saved` came of this request with something else to
+    /// import.
+    fn reused(&self, saved: impl IntoIterator<Item = Uuid>) -> bool {
+        let ours: std::collections::HashMap<_, _> = (0..MAX_AUTOMATIONS)
+            .map(|index| self.at(index))
+            .map(|id| (id.as_u64_pair().0, id))
+            .collect();
+        saved.into_iter().any(|id| {
+            ours.get(&id.as_u64_pair().0)
+                .is_some_and(|ours| *ours != id)
+        })
+    }
 }
 
 /// Where each of `shared` works, all of them found before any is added.
@@ -420,6 +456,16 @@ fn import_with(asked: Import, service: &mut impl Service) -> Result<CommandOutpu
         again,
         width,
     } = asked;
+    let ids = Ids::new(request, &shared, folder.as_deref())?;
+    if ids.reused(all(service)?.into_iter().map(|(id, _)| id)) {
+        return Err(AppError::new(
+            "automation_import",
+            format!(
+                "Nothing was imported: request {request} imported another file, or for another \
+                 --project. Leave out --request-id to import this one."
+            ),
+        ));
+    }
     let places = places(&shared, folder.as_deref(), service)?;
     let mut definitions = Vec::with_capacity(shared.len());
     // Whether there is a command of the name each one's has.
@@ -453,7 +499,7 @@ fn import_with(asked: Import, service: &mut impl Service) -> Result<CommandOutpu
             continue;
         }
         let create = Request::Create {
-            id: Some(id_in(request, index)),
+            id: Some(ids.at(index)),
             definition,
         };
         match service.send_again(create) {
@@ -551,6 +597,13 @@ fn added(shared: &Shared, has_command: bool, automation: &Automation, width: usi
             "Project",
             &super::super::format::project_location(&agent.target.repository),
         );
+        let directory = &agent.target.directory;
+        if *directory != super::super::format::project_folder(&agent.target.repository) {
+            facts.fact(
+                "Directory",
+                &super::super::format::location(directory, None),
+            );
+        }
     }
     if let Some(command) = &shared.command {
         let follows = if definition.command.is_some() {

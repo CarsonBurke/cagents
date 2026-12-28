@@ -68,7 +68,10 @@ pub(in crate::host) fn serve(
 }
 
 /// The peer `client` relays for, while it may.
-fn relaying(host: &SharedHost, client: ClientId) -> Result<uuid::Uuid, ProtocolError> {
+pub(in crate::host) fn relaying(
+    host: &SharedHost,
+    client: ClientId,
+) -> Result<uuid::Uuid, ProtocolError> {
     let peers = host.peers().lock();
     match peers.relay_peer(client) {
         Some(peer) => Ok(peer),

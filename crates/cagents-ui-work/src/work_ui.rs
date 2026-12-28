@@ -795,7 +795,7 @@ impl State {
             Action::StartAgent(card, number) => {
                 let item = self.item(&card)?;
                 if item.pull_request.as_ref()?.number != number
-                    || self.send_back(item) != Some(&SendBack::AgentClosed)
+                    || self.sent_back(item) != Some(&SendBack::AgentClosed)
                 {
                     return None;
                 }
@@ -1862,7 +1862,7 @@ impl State {
 
     /// What became of the problems of the card's pull request, while it is
     /// open.
-    fn send_back(&self, item: &Item) -> Option<&SendBack> {
+    pub(crate) fn sent_back(&self, item: &Item) -> Option<&SendBack> {
         let pull_request = item
             .pull_request
             .as_ref()
@@ -1878,7 +1878,7 @@ impl State {
         item: &'a Item,
         wraps: bool,
     ) -> Option<(Element<'a, Action>, Option<Element<'a, Action>>)> {
-        let state = self.send_back(item)?;
+        let state = self.sent_back(item)?;
         let label = state.label()?;
         let ink: fn(&Theme) -> iced::widget::text::Style = if state.needs_you() {
             design::warning_text
@@ -1920,7 +1920,7 @@ impl State {
     /// What pressing the card opens and how it stands, aloud.
     fn open_name(&self, item: &Item, holds: Holds) -> String {
         let name = open_name(item, holds);
-        match self.send_back(item).and_then(SendBack::label) {
+        match self.sent_back(item).and_then(SendBack::label) {
             Some(label) => format!("{name}. {label}"),
             None => name,
         }

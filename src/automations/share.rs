@@ -37,8 +37,9 @@ const MAX_LINE_BYTES: usize = 512;
 const MAX_REFUSAL_CHARS: usize = 300;
 
 /// Said once to whoever exports: all of it that may be private.
-pub const HOLDS_AS_WRITTEN: &str = "The file names their projects and Git remotes, and has their \
-     instructions and commands as written. Read it before you share it.";
+pub const HOLDS_AS_WRITTEN: &str = "The file names their projects and Git remotes, with the path of one on \
+     a server of your own, and has their instructions and commands as written. Read it before you \
+     share it.";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,13 +122,13 @@ enum Trigger {
         timezone: String,
     },
     PermissionPrompt {
-        scope: PromptScope,
+        scope: Scope,
     },
     PullRequestMerged {
-        scope: PromptScope,
+        scope: Scope,
     },
     StewardQueue {
-        scope: PromptScope,
+        scope: Scope,
         at_once: u32,
     },
     External {
@@ -139,6 +140,14 @@ enum Trigger {
         interval_seconds: u32,
         timeout_seconds: u32,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Scope {
+    /// Its own project.
+    Project,
+    Everywhere,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -509,6 +518,24 @@ fn without_folder(instructions: &str, folder: &Path) -> String {
     }
 }
 
+impl From<PromptScope> for Scope {
+    fn from(scope: PromptScope) -> Self {
+        match scope {
+            PromptScope::Project => Self::Project,
+            PromptScope::Everywhere => Self::Everywhere,
+        }
+    }
+}
+
+impl From<Scope> for PromptScope {
+    fn from(scope: Scope) -> Self {
+        match scope {
+            Scope::Project => Self::Project,
+            Scope::Everywhere => Self::Everywhere,
+        }
+    }
+}
+
 impl From<&When> for Trigger {
     fn from(when: &When) -> Self {
         use super::SchedulePattern;
@@ -533,9 +560,16 @@ impl From<&When> for Trigger {
                 },
                 timezone: schedule.timezone,
             },
-            When::PermissionPrompt { scope } => Self::PermissionPrompt { scope },
-            When::PullRequestMerged { scope } => Self::PullRequestMerged { scope },
-            When::StewardQueue { scope, at_once } => Self::StewardQueue { scope, at_once },
+            When::PermissionPrompt { scope } => Self::PermissionPrompt {
+                scope: scope.into(),
+            },
+            When::PullRequestMerged { scope } => Self::PullRequestMerged {
+                scope: scope.into(),
+            },
+            When::StewardQueue { scope, at_once } => Self::StewardQueue {
+                scope: scope.into(),
+                at_once,
+            },
             When::External { label } => Self::External { label },
             When::ShellCommand {
                 command,
@@ -574,9 +608,16 @@ impl From<&Trigger> for When {
                 },
                 timezone,
             }),
-            Trigger::PermissionPrompt { scope } => Self::PermissionPrompt { scope },
-            Trigger::PullRequestMerged { scope } => Self::PullRequestMerged { scope },
-            Trigger::StewardQueue { scope, at_once } => Self::StewardQueue { scope, at_once },
+            Trigger::PermissionPrompt { scope } => Self::PermissionPrompt {
+                scope: scope.into(),
+            },
+            Trigger::PullRequestMerged { scope } => Self::PullRequestMerged {
+                scope: scope.into(),
+            },
+            Trigger::StewardQueue { scope, at_once } => Self::StewardQueue {
+                scope: scope.into(),
+                at_once,
+            },
             Trigger::External { label } => Self::External { label },
             Trigger::ShellCommand {
                 command,
@@ -592,9 +633,11 @@ impl From<&Trigger> for When {
 }
 
 /// Which repository a remote's `address` is, as `host/path`, the same over
-/// HTTPS and SSH. It can hold no sign-in, query or folder. `None` for an
-/// address that means something only on this computer or its network, such as
-/// a folder, an alias in the SSH configuration or an IP address.
+/// HTTPS and SSH. It can hold no sign-in or query. On a server of the person's
+/// own the path is a folder there: nothing tells it from a Git host's, and
+/// without it the project isn't found again. `None` for an address that means
+/// something only on this computer or its network, such as a folder, an alias
+/// in the SSH configuration or an IP address.
 pub fn remote_identity(address: &str) -> Option<String> {
     let url = if address.contains("://") {
         Url::parse(address).ok()?
