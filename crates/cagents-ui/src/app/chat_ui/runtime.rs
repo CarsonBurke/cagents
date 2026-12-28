@@ -2381,6 +2381,7 @@ impl Runtime {
             limit_ways: Default::default(),
             model_catalogs: Default::default(),
             continuing: Default::default(),
+            read_only_is_default: Default::default(),
             has_keyboard: Default::default(),
             under_toggle: Default::default(),
             cut_off: Default::default(),
@@ -2919,6 +2920,11 @@ impl Runtime {
         self.merge_attachments(written);
         if let Some(recipe) = queued.device_draft_recipe.take() {
             queued.draft.launch.recipe = recipe;
+        } else if let Some(arguments) = queued.unnamed_arguments.take() {
+            queued.draft.launch.recipe.arguments = arguments;
+            if self.session.id == queued.draft.id {
+                self.session.launch.recipe = queued.draft.launch.recipe.clone();
+            }
         }
         // The effort the start put in the launch is the draft's to change.
         if queued.draft.launch.provider == Provider::Claude
@@ -3374,7 +3380,8 @@ impl Runtime {
         match row {
             ComposerRow::Attach => Action::Attach(target),
             ComposerRow::Plan => {
-                Action::PermissionMode(target, self.plan_toggle().unwrap_or(PLAN_MODE).to_owned())
+                let mode = self.plan_toggle().unwrap_or(PLAN_MODE).to_owned();
+                Action::PermissionMode(target, mode, false)
             }
             ComposerRow::Steering => {
                 let wait = self.snapshot.interrupt_mode.as_deref() == Some("wait");
@@ -3782,6 +3789,26 @@ impl Runtime {
         })
     }
 
+    /// Whether the composer offers to let this Codex chat edit files in one
+    /// press: it is known to be read-only, nobody made that the default, and
+    /// the press changes nothing else, such as when Codex asks.
+    pub(super) fn offers_edits(&self) -> bool {
+        self.session.launch.provider == Provider::Codex
+            && !self.read_only_is_default.get()
+            && self.snapshot.read_only_reason.is_none()
+            && self.draft_permission.pending.is_none()
+            && self.draft_permission.checking_start.is_none()
+            && self.chosen_permission_mode().is_some_and(|mode| {
+                chat::permission_mode::codex_only_adds_edits(mode, EDITING_MODE)
+            })
+            && self
+                .snapshot
+                .capabilities
+                .permission_modes
+                .iter()
+                .any(|mode| mode == EDITING_MODE)
+    }
+
     /// Why the turn under way keeps `mode` from being chosen.
     pub(in crate::app) fn permission_mode_refusal(&self, mode: &str) -> Option<String> {
         let provider = self.session.launch.provider;
@@ -3969,7 +3996,8 @@ impl Runtime {
         self.prepare_again();
     }
 
-    /// Whether a turn runs, as the provider last said.
+    /// Whether a turn runs in the snapshot shown, which only a chat on screen
+    /// keeps up to date: see [`Cagents::turn_runs`].
     pub(in crate::app) fn turn_runs(&self) -> bool {
         self.snapshot.busy
     }

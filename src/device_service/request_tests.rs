@@ -949,13 +949,14 @@ fn a_bridge_dropping_the_connection_unread_is_a_lost_device_connection() {
         let dropper = thread::spawn(move || {
             let (peer, _) = listener.accept().unwrap();
             // Wait for the Connect frame to arrive, then drop it unread.
-            let mut poll = libc::pollfd {
-                fd: std::os::fd::AsRawFd::as_raw_fd(&peer),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: one live pollfd for the call.
-            assert_eq!(unsafe { libc::poll(&mut poll, 1, 3000) }, 1);
+            assert!(
+                crate::descriptor::wait_for_activity(
+                    std::os::fd::AsFd::as_fd(&peer),
+                    libc::POLLIN,
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
+                )
+                .unwrap()
+            );
             drop(peer);
         });
         let failure = super::request_described(

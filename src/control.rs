@@ -297,6 +297,13 @@ pub fn is_daemon_stopping(code: ProtocolErrorCode, message: &str) -> bool {
         && message.starts_with(crate::terminal_ipc::DAEMON_STOPPING)
 }
 
+/// Whether a refusal is that of a daemon that has yet to finish taking over
+/// from another, given before it did anything.
+fn is_daemon_taking_over(code: ProtocolErrorCode, message: &str) -> bool {
+    code == ProtocolErrorCode::TerminalUnavailable
+        && message == crate::terminal_ipc::DAEMON_TAKING_OVER
+}
+
 /// Whether the daemon wrote this refusal for the person to act on. Its other
 /// answers may pass on a store, file or parse error in that error's own words.
 pub fn written_for_a_person(code: ProtocolErrorCode, message: &str, retryable: bool) -> bool {
@@ -357,11 +364,24 @@ impl ControlError {
             Self::Remote { code, message, .. } | Self::ConnectionRejected { code, message, .. } => {
                 *code == ProtocolErrorCode::DaemonShutdownCommitted
                     || is_daemon_stopping(*code, message)
-                    || *code == ProtocolErrorCode::TerminalUnavailable
-                        && message == crate::terminal_ipc::DAEMON_TAKING_OVER
+                    || is_daemon_taking_over(*code, message)
             }
             _ => self.is_connection_closed(),
         }
+    }
+
+    /// Whether the daemon refused before it did anything because it is still
+    /// taking up the sessions an earlier one left. The same daemon does what
+    /// was asked once it is done with them.
+    ///
+    /// [`Self::ConnectionRejected`] answers no request in particular, so it
+    /// doesn't say that of one.
+    pub fn is_taking_over(&self) -> bool {
+        matches!(
+            self,
+            Self::Remote { code, message, retryable: true }
+                if is_daemon_taking_over(*code, message)
+        )
     }
 
     /// Whether the connection to the daemon or remote device was lost, timed
@@ -398,8 +418,7 @@ impl ControlError {
             Self::Remote { code, message, .. } => {
                 *code == ProtocolErrorCode::DaemonShutdownCommitted
                     || is_daemon_stopping(*code, message)
-                    || *code == ProtocolErrorCode::TerminalUnavailable
-                        && message == crate::terminal_ipc::DAEMON_TAKING_OVER
+                    || is_daemon_taking_over(*code, message)
             }
             _ => false,
         }

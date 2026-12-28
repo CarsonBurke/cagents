@@ -7,14 +7,14 @@ use crate::{
     workspace_model::ModelEdit,
 };
 
-fn test_identity() -> crate::automations::DirectoryIdentity {
+pub(super) fn test_identity() -> crate::automations::DirectoryIdentity {
     crate::automations::DirectoryIdentity {
         device: 1,
         inode: 1,
     }
 }
 
-fn fixture() -> (Registry, tempfile::TempDir, Definition) {
+pub(super) fn fixture() -> (Registry, tempfile::TempDir, Definition) {
     let parent = std::env::temp_dir().canonicalize().unwrap();
     let directory = tempfile::tempdir_in(parent).unwrap();
     let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();

@@ -4641,9 +4641,15 @@ impl Runtime {
             })
         } else {
             widget::row::with_children(
-                [controls.model, permissions_control, spend]
-                    .into_iter()
-                    .flatten(),
+                [
+                    // First, where the room it leaves is no gap between others.
+                    controls.allow_edits,
+                    controls.model,
+                    permissions_control,
+                    spend,
+                ]
+                .into_iter()
+                .flatten(),
             )
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center)

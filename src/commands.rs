@@ -568,6 +568,7 @@ pub enum RunOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(remote = "Self")]
 pub enum RunError {
     #[error("Commands are not yet supported")]
     Unsupported,
@@ -607,6 +608,43 @@ pub enum RunError {
     Unavailable(String),
     #[error("A command named {name:?} already exists")]
     CommandNameTaken { name: String },
+    /// The run's record is missing or can't be read, and asking again won't
+    /// change that. Carried in JSON only (such as
+    /// [`crate::terminal_ipc::named::CommandJson`]): the numbered protocol
+    /// recorded its variants without it, so there it is [`Self::Unavailable`].
+    #[error("{0}")]
+    #[serde(skip_deserializing)]
+    RunUnreadable(String),
+}
+
+impl Serialize for RunError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::RunUnreadable(reason) if !serializer.is_human_readable() => {
+                RunError::serialize(&Self::Unavailable(reason.clone()), serializer)
+            }
+            error => RunError::serialize(error, serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RunError {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        enum Json {
+            RunUnreadable(String),
+            #[serde(untagged)]
+            Recorded(#[serde(deserialize_with = "RunError::deserialize")] RunError),
+        }
+
+        if !deserializer.is_human_readable() {
+            return RunError::deserialize(deserializer);
+        }
+        Ok(match Json::deserialize(deserializer)? {
+            Json::RunUnreadable(reason) => Self::RunUnreadable(reason),
+            Json::Recorded(error) => error,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -873,6 +911,33 @@ mod tests {
             command: Uuid::new_v4(),
         };
         assert_eq!(error.to_string(), "This command was removed");
+    }
+
+    #[test]
+    fn an_unreadable_run_is_unavailable_to_a_reader_of_the_numbered_protocol() {
+        let reason = || "This run's record is missing".to_owned();
+        let refused = Response::Refused(RunError::RunUnreadable(reason()));
+        let json = serde_json::to_string(&refused).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), refused);
+
+        let older = Response::Refused(RunError::Unavailable(reason()));
+        let bytes = postcard::to_stdvec(&refused).unwrap();
+        assert_eq!(bytes, postcard::to_stdvec(&older).unwrap());
+        assert_eq!(postcard::from_bytes::<Response>(&bytes).unwrap(), older);
+
+        // The recorded variants read as they did, whatever their kind.
+        for error in [
+            RunError::Unsupported,
+            RunError::Unavailable(reason()),
+            RunError::CommandChanged {
+                current_revision: 3,
+            },
+        ] {
+            let json = serde_json::to_string(&error).unwrap();
+            assert_eq!(serde_json::from_str::<RunError>(&json).unwrap(), error);
+            let bytes = postcard::to_stdvec(&error).unwrap();
+            assert_eq!(postcard::from_bytes::<RunError>(&bytes).unwrap(), error);
+        }
     }
 
     #[test]

@@ -2700,9 +2700,15 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             let mut client =
                 match cagents::device::take_prepared_client(&socket, &effective_authority()) {
                     Some(client) => client,
-                    None => ControlClient::connect(&socket).map_err(protocol_error)?,
+                    None => patience::until_taken_up(DAEMON_STOP_TIMEOUT, || {
+                        ControlClient::connect(&socket)
+                    })
+                    .map_err(protocol_error)?,
                 };
-            let preflight = client.shutdown_preflight().map_err(protocol_error)?;
+            // A script's stop begins with this, so it waits as the stop does.
+            let preflight =
+                patience::until_taken_up(DAEMON_STOP_TIMEOUT, || client.shutdown_preflight())
+                    .map_err(protocol_error)?;
             let capability = serde_json::to_string(&preflight.capability)
                 .map_err(|error| AppError::new("serialization", error))?;
             Ok(CommandOutput {
@@ -2922,7 +2928,7 @@ fn stop_daemon_at_with_report_delay(
 ) -> Result<CommandOutput, AppError> {
     let mut reached = match cagents::device::take_prepared_client(socket, &effective_authority()) {
         Some(client) => Ok(client),
-        None => ControlClient::connect(socket),
+        None => patience::until_taken_up(timeout, || ControlClient::connect(socket)),
     };
     if matches!(reached, Err(ControlError::UnsupportedVersion { .. }))
         && !cagents::device::is_remote()
@@ -2932,7 +2938,7 @@ fn stop_daemon_at_with_report_delay(
         if cagents::update::finish_package_upgrade()
             .map_err(|error| AppError::new("update", error))?
         {
-            reached = ControlClient::connect(socket);
+            reached = patience::until_taken_up(timeout, || ControlClient::connect(socket));
         }
     }
     let mut client = match reached {
@@ -2962,8 +2968,7 @@ fn stop_daemon_at_with_report_delay(
                         ),
                     )
                 })?;
-            client
-                .confirm_shutdown(capability)
+            patience::until_taken_up(timeout, || client.confirm_shutdown(capability.clone()))
                 .map_err(protocol_error)?
         }
         Some(None) => {
@@ -2973,7 +2978,8 @@ fn stop_daemon_at_with_report_delay(
                     "interactive confirmation requires a terminal; pass a capability from `cagents daemon preflight` to --confirm, or use --require-empty",
                 ));
             }
-            let preflight = client.shutdown_preflight().map_err(protocol_error)?;
+            let preflight = patience::until_taken_up(timeout, || client.shutdown_preflight())
+                .map_err(protocol_error)?;
             // Naming them must not stand in the way of the stop.
             let commands: Vec<String> = client
                 .chat_running_commands()
@@ -3003,13 +3009,15 @@ fn stop_daemon_at_with_report_delay(
                     human: "Shutdown cancelled; no termination requested".into(),
                 });
             }
-            client
-                .confirm_shutdown(preflight.capability)
-                .map_err(protocol_error)?
+            patience::until_taken_up(timeout, || {
+                client.confirm_shutdown(preflight.capability.clone())
+            })
+            .map_err(protocol_error)?
         }
-        None => client
-            .shutdown_with_policy(require_empty, expected_generation)
-            .map_err(protocol_error)?,
+        None => patience::until_taken_up(timeout, || {
+            client.shutdown_with_policy(require_empty, expected_generation)
+        })
+        .map_err(protocol_error)?,
     };
     drop(client);
     finish_daemon_stop(socket, outcome, target, timeout, report_delay)

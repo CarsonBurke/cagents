@@ -331,7 +331,9 @@ impl Runtime {
                 self.idle_resume,
                 Some((
                     _,
-                    IdleResumeAction::PermissionMode { .. } | IdleResumeAction::Command(_)
+                    IdleResumeAction::PermissionMode { .. }
+                        | IdleResumeAction::AllowEdits
+                        | IdleResumeAction::Command(_)
                 ))
             )
     }
@@ -991,7 +993,9 @@ impl Runtime {
                         self.idle_resume,
                         Some((
                             _,
-                            IdleResumeAction::PermissionMode { .. } | IdleResumeAction::Command(_)
+                            IdleResumeAction::PermissionMode { .. }
+                                | IdleResumeAction::AllowEdits
+                                | IdleResumeAction::Command(_)
                         ))
                     ) {
                         "Wait for the pending chat command to finish first."

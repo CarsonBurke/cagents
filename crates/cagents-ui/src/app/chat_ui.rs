@@ -960,6 +960,12 @@ struct DraftStartCheckpoint {
     model: Option<(String, Option<String>)>,
     /// The permission mode to verify before giving the draft to the provider.
     expected_permission: Option<String>,
+    /// The candidate's arguments before its start named the read-only mode
+    /// the draft shows, which nobody chose.
+    unnamed_arguments: Option<Vec<String>>,
+    /// Whether the draft goes to another account whose configuration wasn't
+    /// read for the permissions it starts with.
+    unread_account: bool,
     automatic_account: bool,
 }
 
@@ -1163,8 +1169,9 @@ impl PendingCompletedChatQueues {
 pub(super) struct State {
     channel_names: HashMap<Target, ChannelNameObservation>,
     /// What the full projection last read of each chat for the rows that
-    /// speak for it.
-    pub(super) projected_readings: HashMap<CardId, super::standing::ChatReading>,
+    /// speak for it, or nothing where some rows were refreshed since from
+    /// something else.
+    pub(super) projected_readings: HashMap<CardId, Option<super::standing::ChatReading>>,
     /// Opening-name reads belonging to each pane's conversation.
     opening_names: HashMap<(CardId, String), opening_name::ReadState>,
     /// The Muse conversations whose saved titles were checked.
@@ -1292,6 +1299,9 @@ pub(super) struct State {
     /// in, where this window knows it. The saved checkpoint doesn't name it, so
     /// after a restart it is known only while the pane still has that chat.
     returned_queue_conversations: HashMap<(CardId, ExitedQueueKey), kept_draft::QueueConversation>,
+    /// The messages of those receipts by ID, since this window opened. Another
+    /// receipt of the conversation can hold some of them among others.
+    returned_queue_messages: HashMap<kept_draft::QueueConversation, HashSet<String>>,
     /// An authenticated exit can be delivered before its start installs the runtime.
     completed_queues: HashMap<CardId, PendingCompletedChatQueues>,
     /// The chats whose docked queue the reader folded, so that each action
@@ -1448,6 +1458,7 @@ impl Default for State {
             restored_queues: HashMap::new(),
             pending_queue_checkpoints: HashSet::new(),
             returned_queue_conversations: HashMap::new(),
+            returned_queue_messages: HashMap::new(),
             completed_queues: HashMap::new(),
             folded_queues: HashSet::new(),
             confirmed_losses: HashMap::new(),
@@ -1629,6 +1640,7 @@ impl State {
             held_ready: _,
             pending_queue_checkpoints: _,
             returned_queue_conversations: _,
+            returned_queue_messages: _,
             update_recovery: _,
             reattach: _,
             held_workspace_transitions: _,
@@ -3888,6 +3900,9 @@ struct Queued {
     model: Option<(String, Option<String>)>,
     expected_permission: Option<String>,
     device_draft_recipe: Option<LaunchRecipe>,
+    /// The arguments the draft goes back to where its start named the
+    /// read-only mode it showed, so that it doesn't come back as one chosen.
+    unnamed_arguments: Option<Vec<String>>,
     /// The draft as its start was asked for, which the card goes back to if
     /// the conversation never takes the message.
     draft: chat::Session,
@@ -4602,6 +4617,9 @@ pub(super) enum IdleResumeAction {
     RetrySideQuestion,
     /// Apply a permission mode chosen from the mode picker or `+` menu Plan toggle.
     PermissionMode { mode: String, remember: bool },
+    /// Let a read-only Codex chat edit files, if its mode is still one that
+    /// this changes nothing else about.
+    AllowEdits,
     /// Send a provider command once the resumed provider is live and ready.
     Command(Command),
 }
@@ -4698,6 +4716,9 @@ pub(super) struct Runtime {
     /// Whether the person was having the conversation continue on another
     /// account when the pane was last drawn, which sends nothing again.
     continuing: std::cell::Cell<bool>,
+    /// Whether the person made "Read only" the default for new Codex chats,
+    /// when the pane was last drawn.
+    read_only_is_default: std::cell::Cell<bool>,
     /// Whether the keyboard belonged to the pane when it was last drawn.
     has_keyboard: std::cell::Cell<bool>,
     /// How far the inspector's toggle, floating at the pane's top right,
@@ -5297,6 +5318,10 @@ pub(super) fn matching_accounts<'a>(
 }
 pub(super) const MODEL_PICKER_CONTROL: &str = "chat-model-picker";
 pub(super) const PERMISSION_PICKER_CONTROL: &str = "chat-permission-picker";
+/// The button beside a read-only Codex chat's mode that lets it edit files.
+const ALLOW_EDITS_CONTROL: &str = "chat-allow-edits";
+/// The Codex mode that button changes to.
+const EDITING_MODE: &str = "workspaceWrite";
 /// The footer's control for permissions a conversation was refused.
 pub(super) const PERMISSION_RESOLVE_CONTROL: &str = "chat-permission-resolve";
 /// The `+` menu's search field.

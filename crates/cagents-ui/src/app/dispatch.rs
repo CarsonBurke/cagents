@@ -3926,6 +3926,37 @@ impl Cagents {
                 );
                 handled!(self.index_mutation_settled(key, operation, report, false))
             }
+            Message::SourceControlAborted {
+                key,
+                operation,
+                kind,
+                report,
+                snapshot,
+                restorable_files,
+                conflicted,
+            } => {
+                let finished = report.is_none();
+                let settled =
+                    handled!(self.source_control_mutated(key.clone(), operation, report, false));
+                if let Some(snapshot) = snapshot {
+                    self.offer_abort_restore(
+                        key,
+                        kind,
+                        finished,
+                        snapshot,
+                        restorable_files,
+                        &conflicted,
+                    );
+                }
+                settled
+            }
+            Message::RestoreAbortSnapshot(offer) => self.restore_abort_snapshot(offer),
+            Message::AbortSnapshotRestored {
+                offer,
+                operation,
+                data,
+                result,
+            } => self.abort_snapshot_restored(offer, operation, *data, result),
             Message::StageNeedsConfirmation {
                 key,
                 operation,

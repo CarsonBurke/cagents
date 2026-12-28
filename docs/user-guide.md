@@ -97,7 +97,7 @@ The answers belong to the computer the chats run on. In a window that works with
 
 - cagents trusts the project for that one chat and doesn't change the agent's own record. Turning the setting off therefore leaves nothing to undo, and applies to chats started or resumed afterwards.
 - If you already answered in the agent, that answer stands, including one not to trust the project in Codex or Muse, unless you turned the project off in cagents. Off in cagents comes before a yes in the agent, also one for a folder above the project.
-- Trusting a project, or not, doesn't change a chat's permissions by itself: it starts in the mode shown beside the message box. A project you trust can set one in its own configuration, as it can add rules. In Codex, a chat whose mode nothing sets stays read-only until you choose another, where Codex's terminal lets a trusted project be edited. A new Codex chat of a project that cagents doesn't trust still takes a stricter sandbox mode or approval policy from the project's `.codex/config.toml`. Where cagents can't tell which is stricter, yours stays and the chat names the project's setting.
+- Trusting a project, or not, doesn't change a chat's permissions by itself: it starts in the mode shown beside the message box. A project you trust can set one in its own configuration, as it can add rules. In Codex, a chat whose mode nothing sets stays read-only until you choose another, where Codex's terminal lets a trusted project be edited. **Allow edits** below the message box of a chat in **Read only** changes that chat alone to **Workspace write**: Codex may then change files in the chat's folder, and run commands that do. Its approval policy stays the same, so it still asks before going beyond that, and nothing changes for your other chats. The button isn't there during a turn, in a narrow pane, in a mode with another approval policy, such as one that asks before unknown commands or never asks, or when **Read only** is your default; choose permissions from the menu there. A project you already trusted in Codex itself starts in **Workspace write**, unless you turned it off in cagents. A new Codex chat of a project that cagents doesn't trust still takes a stricter sandbox mode or approval policy from the project's `.codex/config.toml`. Where cagents can't tell which is stricter, yours stays and the chat names the project's setting.
 - A terminal is the agent's own app, so its own question appears there.
 - An agent that may write in the project can change what it brings, so the next chat you start there has those rules too, as it would in the agent's own terminal.
 - Codex can't start in a project it trusts while the project's `.codex/config.toml` isn't valid TOML or holds a value Codex doesn't accept. Such a chat starts without the project's trust instead. It names the file to correct, and the setting or what Codex said about it. That also goes for a project you trusted in Codex itself.
@@ -550,6 +550,16 @@ back. **Resolve in the file** opens the text at its first conflict instead. Abov
 you keep one side's lines or both for the conflict the caret is in, and `Alt+J` and
 `Alt+K` go to the next and previous one. Each choice is an ordinary edit, so Undo
 takes it back. When no conflict is left, choose **Save** and then **Mark resolved**.
+
+**Abort** ends a stopped merge, rebase, cherry-pick or revert. The files Git tracks are
+saved in a Git snapshot first. If you changed some yourself in the meantime, **Restore**
+in the notice puts back what doesn't clash with the files as they are after the abort.
+The notice's details name the snapshot, which stays; ceditor names it in its notice and
+has no **Restore**. When cagents can't tell your changes from the operation's, as after
+`git stash pop` in the middle of it, it saves both. Files that were in conflict, resolved
+or not, may stay in the snapshot; the details say how to read them. Abort changes nothing, and names the
+files, when Git would delete some that it ignores or doesn't track, or would lose what a
+filter such as `nbstripout` leaves out of Git. Files inside submodules stay as they are.
 
 `Alt+J` and `Alt+K` (or `F7` and `Shift+F7`) go to the next and previous change,
 and past a file's last or first change to the file after or before it. With no file

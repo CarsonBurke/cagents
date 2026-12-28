@@ -1487,6 +1487,33 @@ impl AccountSelection {
         })
     }
 
+    /// As [`Self::signed_in_since`], and to `login`.
+    pub(in crate::host) fn signed_in_as(
+        &self,
+        account: &Account,
+        login: &Identity,
+        since: u64,
+    ) -> bool {
+        self.signed_in_since(account, since, None)
+            && self
+                .reading(account)
+                .and_then(RoutingEntry::identity)
+                .is_some_and(|identity| login.same_login(identity))
+    }
+
+    /// The login `account` had at `at`, in Unix milliseconds: the one it was
+    /// added with or, for the system's, the one read by then. `None` where
+    /// that isn't known, as after a reading that found it signed out.
+    pub(in crate::host) fn login_before(&self, account: &Account, at: u64) -> Option<Identity> {
+        self.recorded_login(account).or_else(|| {
+            self.reading(account)
+                .filter(|reading| reading.snapshot().observed_at <= at)
+                .and_then(RoutingEntry::identity)
+                .filter(|login| login.email.is_some())
+                .cloned()
+        })
+    }
+
     /// Whether each use of `account` may have been billed when it was last
     /// read. `None` where nothing said how it was signed in, or it was never
     /// read.

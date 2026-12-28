@@ -700,6 +700,49 @@ fn a_message_a_lost_provider_may_have_taken_is_not_taken_for_delivered() {
     }
 }
 
+/// What was written after a message that isn't confirmed may rest on it, so it
+/// doesn't go to the next provider alone: it is the reader's again, in order,
+/// ahead of what was written since. The rest still goes.
+#[test]
+fn messages_behind_a_lost_one_return_to_the_composer() {
+    for (fate, lost) in [(Fate::Unknown, true), (Fate::NotTaken, false)] {
+        let mut chat = Chat::with(NativeContinuity::ReconnectOnly);
+        chat.publish(|snapshot| snapshot.capabilities.queue = true);
+        chat.say("Read the plan");
+        for text in ["Now carry it out", "Then run the tests"] {
+            write(&mut chat.app, chat.card, text);
+            chat.update(Action::Submit(chat.target(), PromptMode::Queue));
+            assert_eq!(chat.runtime().composer.text().trim(), "");
+        }
+        let model = Command::SetModel {
+            model: "opus".into(),
+            reasoning: None,
+        };
+        chat.give(model.clone());
+        chat.service_goes(fate, true);
+        write(&mut chat.app, chat.card, "And commit");
+        chat.is_back(|_| {});
+        let runtime = chat.runtime();
+        if lost {
+            assert!(chat.goes(&model));
+            assert_eq!(runtime.commands.unconfirmed().len(), 1);
+            assert!(runtime.followups.is_empty());
+            assert_eq!(
+                runtime.composer.text().trim(),
+                "Now carry it out\nThen run the tests\nAnd commit"
+            );
+            assert_eq!(runtime.composer_note(), Some(EARLIER_UNCONFIRMED));
+        } else {
+            assert!(
+                matches!(&chat.going()[..], [(Command::Prompt { text, .. }, _)]
+                if text.trim() == "Read the plan")
+            );
+            assert_eq!(runtime.composer.text().trim(), "And commit");
+            assert_eq!(runtime.composer_note(), None);
+        }
+    }
+}
+
 /// A Stop pressed while the chat was away reaches the turn it was pressed
 /// for, once, along with what was caught before it.
 #[test]

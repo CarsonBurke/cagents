@@ -222,6 +222,19 @@ pub enum RepositoryRequest {
         worktree: PathBuf,
         recovery: String,
     },
+    /// [`Self::Abort`], answered with [`RepositoryReply::Aborted`] so the
+    /// caller receives the snapshot saved before aborting. A device from
+    /// before it refuses the request and aborts nothing. Appended.
+    AbortWithSnapshot {
+        worktree: PathBuf,
+        kind: OperationKind,
+    },
+    /// Restores uncommitted edits from `snapshot`, saved before an abort,
+    /// answered with [`RepositoryReply::Mutation`]. Appended.
+    RestoreAbortSnapshot {
+        worktree: PathBuf,
+        snapshot: String,
+    },
 }
 
 /// Work put aside in the stash, which all worktrees of a repository share.
@@ -290,6 +303,27 @@ pub enum RepositoryReply {
     InHistory(Option<bool>),
     KeptDiscards(KeptDiscards),
     DiscardDismissed,
+    /// What [`RepositoryRequest::AbortWithSnapshot`] did, with the snapshot
+    /// saved before aborting. Appended.
+    Aborted(AbortedOperation),
+}
+
+/// What aborting a stopped Git operation did, and the snapshot saved before
+/// running `git <operation> --abort`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbortedOperation {
+    pub outcome: MutationOutcome,
+    /// The `refs/cagents/snapshots/...` snapshot saved before aborting, unless
+    /// it holds nothing of the user's or the abort changed nothing.
+    pub snapshot: Option<crate::worktree_content::Snapshot>,
+    /// How many files of the snapshot
+    /// [`RepositoryRequest::RestoreAbortSnapshot`] puts back.
+    #[serde(default)]
+    pub restorable_files: u32,
+    /// Files that were in conflict, resolved or not, which restoring leaves in
+    /// the snapshot because they don't fit the files from before.
+    #[serde(default)]
+    pub conflicted: Vec<RepoPath>,
 }
 
 /// One discard whose files can be put back.
@@ -369,6 +403,8 @@ impl RepositoryRequest {
             | Self::CommitFiles { worktree, .. }
             | Self::BranchComparison { worktree, .. }
             | Self::Abort { worktree, .. }
+            | Self::AbortWithSnapshot { worktree, .. }
+            | Self::RestoreAbortSnapshot { worktree, .. }
             | Self::Continue { worktree, .. }
             | Self::Skip { worktree, .. }
             | Self::GitHub { worktree, .. }
@@ -458,6 +494,8 @@ impl RepositoryRequest {
             Self::Push(request) | Self::PushCommit { request, .. } => &mut request.worktree,
             Self::WriteFile(request) => &mut request.worktree,
             Self::Abort { worktree, .. }
+            | Self::AbortWithSnapshot { worktree, .. }
+            | Self::RestoreAbortSnapshot { worktree, .. }
             | Self::Continue { worktree, .. }
             | Self::Skip { worktree, .. }
             | Self::RestoreDiscarded { worktree, .. }
@@ -652,6 +690,13 @@ impl RepositoryReply {
         match self {
             Self::Mutation(outcome) => Ok(outcome),
             _ => Err(unexpected("a change's outcome")),
+        }
+    }
+
+    pub fn into_aborted(self) -> Result<AbortedOperation, String> {
+        match self {
+            Self::Aborted(aborted) => Ok(aborted),
+            _ => Err(unexpected("an abort's outcome")),
         }
     }
 

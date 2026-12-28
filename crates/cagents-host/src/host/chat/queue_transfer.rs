@@ -17,7 +17,7 @@ use std::{
     io::{self, Read, Seek, Write},
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
@@ -212,6 +212,26 @@ impl SharedArchive {
 
     pub(in crate::host) fn replace(&self, archive: std::sync::Arc<Archive>) {
         *self.0.write().unwrap_or_else(|p| p.into_inner()) = archive;
+    }
+}
+
+/// A move's custody of what the conversation's ended provider left queued.
+/// Meanwhile no window is told of it or given it. Dropping this ends that,
+/// however the move ends.
+#[must_use]
+pub(super) struct MoveHold {
+    archive: Arc<Archive>,
+    execution: Uuid,
+}
+
+impl Drop for MoveHold {
+    fn drop(&mut self) {
+        self.archive
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .held_for_move
+            .remove(&self.execution);
     }
 }
 
@@ -1083,20 +1103,18 @@ impl Archive {
             .remove(&execution);
     }
 
-    pub(super) fn hold_for_move(&self, execution: Uuid) {
+    /// Keeps what `execution` left queued for a move of its conversation, for
+    /// as long as the hold lives.
+    pub(super) fn hold_for_move(self: Arc<Self>, execution: Uuid) -> MoveHold {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .held_for_move
             .insert(execution);
-    }
-
-    pub(super) fn release_from_move(&self, execution: Uuid) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .held_for_move
-            .remove(&execution);
+        MoveHold {
+            archive: self,
+            execution,
+        }
     }
 
     pub(super) fn is_held_for_move(&self, execution: Uuid) -> bool {

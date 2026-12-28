@@ -555,6 +555,7 @@ fn refusal(error: RunError, named: Option<String>) -> AppError {
         RunError::PermissionDenied(_) => "permission_denied",
         RunError::IdempotencyConflict => "idempotency_conflict",
         RunError::Unavailable(_) => "unavailable",
+        RunError::RunUnreadable(_) => "run_unreadable",
     };
     AppError {
         kind,

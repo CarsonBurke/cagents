@@ -3501,6 +3501,7 @@ pub enum GitConfirmation {
     AbortOperation {
         key: ActiveWorktreeKey,
         kind: OperationKind,
+        extra_changed_files: u32,
     },
     /// Deleting a stash and the changes in it.
     DropStash {
@@ -3542,7 +3543,7 @@ impl GitConfirmation {
                     selection: selection.clone(),
                 }
             }
-            Self::AbortOperation { key, kind } => SidebarAction::ConfirmAbortOperation {
+            Self::AbortOperation { key, kind, .. } => SidebarAction::ConfirmAbortOperation {
                 key: key.clone(),
                 kind: *kind,
             },
@@ -5139,6 +5140,7 @@ pub enum SidebarAction {
     RequestAbortOperation {
         key: ActiveWorktreeKey,
         kind: OperationKind,
+        extra_changed_files: u32,
     },
     ConfirmAbortOperation {
         key: ActiveWorktreeKey,

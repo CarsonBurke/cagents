@@ -203,7 +203,8 @@ fn open_existing(path: &Path) -> Result<(Connection, i64), String> {
         return Err("SQLite synchronous mode could not be set to FULL".into());
     }
     if current {
-        // All that is written then is which build opens the store. A power cut
+        // All that is written then is which build opens the store, and what the
+        // one before it left out of date, in one transaction. A power cut
         // may undo it: the next commit that waits for the disk takes it along,
         // so whatever this build wrote is there only with it. A start that
         // waited for a busy disk here would keep everyone waiting.
@@ -248,6 +249,9 @@ fn open_existing(path: &Path) -> Result<(Connection, i64), String> {
         current.cookie
     };
     let other = additions::note_opening(&tx)?;
+    if other.is_some() || !current {
+        super::automations::resume(&tx)?;
+    }
     // Path-based chmod does not open/close an additional database descriptor.
     // External namespace replacement is outside this same-file admission scope.
     if std::fs::symlink_metadata(path)
@@ -365,10 +369,14 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
         match step {
             // An older daemon opens a store only with exactly the tables it
             // knows, and would start what waits for a later version. A store
-            // that no daemon of this schema opened yet lacks its tables.
+            // that no daemon of this schema opened yet lacks its tables. Nor
+            // does it know bots that something other than a schedule starts.
             73 => {
                 additions::add(&tx)?;
                 super::execution::holds::downgrade(&tx)?;
+                super::automations::settle_unsent(&tx, super::automations::TRIGGERED)?;
+                super::automations::settle_unstarted(&tx, super::automations::TRIGGERED)?;
+                super::automations::set_aside(&tx)?;
                 additions::remove(&tx)?;
             }
             // An older daemon keeps no sandbox setting with an agent, nor what
@@ -377,14 +385,14 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
             // An older daemon knows no steward queue, and never takes back that
             // a run's subagents are still at work.
             71 => {
-                super::automations::settle_unsent(&tx, true)?;
+                super::automations::settle_unsent(&tx, super::steward_queue::STEWARDS)?;
                 super::automations::settle_subagents(&tx)?;
                 super::steward_queue::downgrade(&tx)?;
             }
             // An older daemon lets no automation's run wait for a sign-in, or
             // unsent, and sends no notice of a session that can't be released.
             70 => {
-                super::automations::settle_unsent(&tx, false)?;
+                super::automations::settle_unsent(&tx, "1")?;
                 super::automation_sign_ins::downgrade(&tx)?;
                 super::automation_notifications::downgrade(&tx)?;
             }

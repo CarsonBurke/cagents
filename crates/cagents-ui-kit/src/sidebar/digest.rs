@@ -567,6 +567,7 @@ mod tests {
         state.apply(&SidebarAction::RequestAbortOperation {
             key: secondary.clone(),
             kind: OperationKind::Rebase,
+            extra_changed_files: 0,
         });
         assert!(state.pending_git_confirmation().is_some());
         state.apply(&SidebarAction::CancelGitConfirmation);
@@ -580,6 +581,7 @@ mod tests {
         state.apply(&SidebarAction::RequestAbortOperation {
             key: unknown,
             kind: OperationKind::Rebase,
+            extra_changed_files: 0,
         });
         assert!(state.pending_git_confirmation().is_none());
     }

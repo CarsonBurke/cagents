@@ -2078,7 +2078,11 @@ fn a_muse_drafts_chosen_mode_is_saved_and_used_for_the_terminal() {
         let card = app.workspace.focused().unwrap();
         assert!(app.chat_is_unused_default(card));
         let target = chat_runtime(&app, card).target;
-        drop(app.update(Message::ChatUi(Action::PermissionMode(target, mode.into()))));
+        drop(app.update(Message::ChatUi(Action::PermissionMode(
+            target,
+            mode.into(),
+            true,
+        ))));
 
         let saved = app.persistent_workspace();
         let mut restored = reload_draft_model_workspace(&saved);
@@ -2105,6 +2109,7 @@ fn a_muse_permission_choice_keeps_its_draft_when_muse_is_missing() {
     drop(app.update(Message::ChatUi(Action::PermissionMode(
         target,
         "auto".into(),
+        true,
     ))));
     let session = chat_runtime(&app, card).session.clone();
     assert!(!app.chat_is_unused(card));
@@ -2553,6 +2558,23 @@ fn scrolling_a_stopping_chat_away_changes_its_row() {
     assert!(chat_runtime(&app, card).is_visible());
     assert_eq!(row_says(&app, card), "1 agent stopping");
     assert_eq!(projections(), before + 2);
+}
+
+/// Another chat's change can refresh the rows alone while this one's snapshot
+/// is away. Once it is back it says what the full projection last read, though
+/// not what its row does.
+#[test]
+fn a_row_refreshed_while_a_stopping_chat_was_away_is_corrected_on_its_return() {
+    use crate::app::projection_oracle::disable_settling;
+    let (mut app, card, target) = stopping_app();
+    drop(app.project_workspace(false));
+    disable_settling();
+    let _ = chat_runtime_mut(&mut app, card).set_visible(false);
+    app.refresh_sidebar_channels();
+    assert_eq!(row_says(&app, card), "1 agent working");
+    let _ = chat_runtime_mut(&mut app, card).set_visible(true);
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Activity))));
+    assert_eq!(row_says(&app, card), "1 agent stopping");
 }
 
 /// The client is dead before the window hears that its connection ended, so
@@ -9052,8 +9074,14 @@ fn a_device_window_draft_starts_where_the_device_s_daemon_routes_it() {
     answer(&mut app, target, route_draft_reply(&alternate));
     assert_eq!(started(&app, card), Some(alternate.clone()));
 
+    // Routing reads the other account first, and finds that it starts drafts
+    // in another mode.
     let (card, target) = draft(&mut app, "Permissions only its own account has");
-    answer(&mut app, target, route_draft_reply(&alternate));
+    assert!(
+        app.permissions_elsewhere(chat_runtime(&app, card))
+            .is_some()
+    );
+    answer(&mut app, target, CapacityRouteOutcome::OtherPermissions);
     assert_eq!(started(&app, card), Some(shown.clone()));
 
     let (card, target) = draft(&mut app, "An older device");
@@ -10855,6 +10883,15 @@ fn automatic_first_send_refuses_a_different_inherited_permission_mode_on_the_bac
     drop(app.update(Message::ChatUi(Action::DraftStartCheckpointed(
         target, attempt, result,
     ))));
+    // Codex on the backup is told the sandbox the draft showed.
+    assert!(
+        chat_runtime(&app, card)
+            .session
+            .launch
+            .recipe
+            .arguments
+            .ends_with(&["--sandbox".to_owned(), "read-only".to_owned()])
+    );
     let start = chat_runtime_attempt(&app, card);
     let handle = fixture_handle(&app, card, None);
     handle.replace_snapshot_for_test(Snapshot {
@@ -10879,6 +10916,73 @@ fn automatic_first_send_refuses_a_different_inherited_permission_mode_on_the_bac
             .as_deref()
             .is_some_and(|error| error.contains("different permissions"))
     );
+    assert_eq!(
+        recipe_permission_mode(&runtime.session.launch.recipe, Provider::Codex),
+        PermissionPreview::ReadConfig,
+        "the draft comes back with no mode chosen"
+    );
+    assert!(
+        !runtime
+            .session
+            .launch
+            .recipe
+            .arguments
+            .contains(&"--sandbox".to_owned())
+    );
+}
+
+/// A draft that shows no mode, as in a project that is off, starts on another
+/// account as it did before: nothing is named for it, and nothing it reports
+/// sends the message back.
+#[test]
+fn a_draft_that_shows_no_mode_goes_to_the_backup_unnamed_and_unchecked() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
+    write(&mut app, card, "Start as the project leaves it");
+    let runtime = chat_runtime_mut(&mut app, card);
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = None;
+    let arguments = runtime.session.launch.recipe.arguments.clone();
+    report_codex_quota(&mut app, &Account::system(Provider::Codex).id(), false);
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
+    drop(app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        route_draft_reply(&backup),
+    )));
+    let pending = &app.chat_ui.draft_checkpoints[&card];
+    assert_eq!(pending.candidate.launch.recipe.arguments, arguments);
+    assert_eq!(pending.unnamed_arguments, None);
+    assert_eq!(pending.expected_permission, None);
+}
+
+/// An account the window finds by itself may have a stricter configuration
+/// than the draft shows, which naming the draft's mode would replace.
+#[test]
+fn a_read_only_draft_names_no_mode_on_an_account_nobody_read() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let backup = app.known_account(&backup).unwrap();
+    let card = draft_chat(&mut app);
+    write(&mut app, card, "Ask as this account does");
+    let runtime = chat_runtime_mut(&mut app, card);
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("readOnly".into());
+    let target = runtime.target;
+
+    drop(app.start_chat_draft_for_account(target, Some(backup)));
+    let pending = &app.chat_ui.draft_checkpoints[&card];
+    assert_eq!(
+        recipe_permission_mode(&pending.candidate.launch.recipe, Provider::Codex),
+        PermissionPreview::ReadConfig
+    );
+    // Codex says what it started in before it gets the message.
+    assert_eq!(pending.expected_permission.as_deref(), Some("readOnly"));
 }
 
 #[test]
@@ -16046,7 +16150,7 @@ fn permission_keyboard_traverses_visible_approvals_pages_retry_and_close_both_wa
             }
             Message::ChatUi(Action::PermissionRetry(_, id)) => format!("retry:{id}"),
             Message::ChatUi(Action::PermissionDismiss(_, id)) => format!("dismiss:{id}"),
-            Message::ChatUi(Action::PermissionMode(_, mode)) => format!("mode:{mode}"),
+            Message::ChatUi(Action::PermissionMode(_, mode, _)) => format!("mode:{mode}"),
             _ => panic!("unexpected popup action"),
         }
     };
@@ -16209,7 +16313,7 @@ fn permission_picker_keyboard_navigation_selects_a_mode_on_enter() {
             &viewport,
         );
     }
-    assert!(messages.iter().any(|message| matches!(message, Message::ChatUi(Action::PermissionMode(_, mode)) if mode == &chosen)));
+    assert!(messages.iter().any(|message| matches!(message, Message::ChatUi(Action::PermissionMode(_, mode, _)) if mode == &chosen)));
     for message in messages {
         drop(app.update(message));
     }
@@ -25579,7 +25683,7 @@ fn a_parked_chat_wakes_to_send_with_an_attachment() {
 fn a_parked_chat_wakes_to_change_its_permission_mode() {
     let (mut app, card, target) = parked_claude_chat();
     app.chat_runtime_mut(target).unwrap().permission_picker = true;
-    drop(app.handle_chat_ui(Action::PermissionMode(target, "plan".into())));
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "plan".into(), true)));
     assert_eq!(chat_runtime(&app, card).composer_note(), None);
     let _live = finish_parked_resume(&mut app, card, true);
     let runtime = chat_runtime(&app, card);
@@ -39532,7 +39636,7 @@ fn composer_menu_plan_row_enters_and_leaves_plan_mode() {
         Some(PLAN_MODE.into());
     assert_eq!(toggle(&app).as_deref(), Some("acceptEdits"));
     // Choosing plan again while in it keeps the mode to return to.
-    drop(app.handle_chat_ui(Action::PermissionMode(target, PLAN_MODE.into())));
+    drop(app.handle_chat_ui(Action::PermissionMode(target, PLAN_MODE.into(), false)));
     assert_eq!(toggle(&app).as_deref(), Some("acceptEdits"));
 
     // A mode the provider no longer offers falls back to its default.
@@ -44648,7 +44752,7 @@ fn a_provisional_discovery_moves_no_draft() {
 fn a_draft_with_chosen_permissions_stays_on_an_agent_that_goes_missing() {
     let (mut app, card, target) = draft_app_for(Provider::Codex);
     drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
-    drop(app.handle_chat_ui(Action::PermissionMode(target, "readOnly".into())));
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "readOnly".into(), true)));
     assert!(chat_runtime(&app, card).draft_mode_chosen);
     app.account_ui.set_cli_for_test(Provider::Codex, false);
     app.account_ui.set_cli_for_test(Provider::Claude, true);
@@ -46223,6 +46327,41 @@ fn a_reopened_chat_does_not_return_a_receipt_read_under_its_earlier_id() {
             "Refused by a move",
             "kept: {kept}"
         );
+    }
+}
+
+/// A move to another account saves what an earlier process left with what it
+/// holds itself. Where it then sends only some of it, the rest is offered as
+/// one receipt under the chat's new ID, also what the draft took before the
+/// service heard of it.
+#[test]
+fn a_receipt_merged_by_a_move_returns_only_what_the_draft_has_not_taken() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let (mut app, card, _) = live_app_for(provider, Some(KNOWN_THREAD));
+        let source = chat_runtime(&app, card).session.clone();
+        let taken = provider_message("left-1", "Left by an earlier process");
+        let unsent = provider_message("held-2", "Not sent by the move");
+        let mut earlier = source.clone();
+        earlier.id = TerminalId::new();
+        chat_runtime_mut(&mut app, card).session.id = earlier.id;
+        let receipt = CompletedChatQueue::new(earlier, vec![taken.clone()], false).unwrap();
+        drop(app.restore_completed_chat_queues(card, vec![receipt], true));
+        chat_runtime_mut(&mut app, card).session.id = source.id;
+
+        let merged = vec![taken, unsent];
+        let key = completed_queue_key(source.id, &merged).unwrap();
+        let receipt = CompletedChatQueue::new(source, merged, false).unwrap();
+        drop(app.restore_completed_chat_queues(card, vec![receipt], true));
+        let text = chat_runtime(&app, card).composer.text();
+        let mut lines: Vec<_> = text.trim().lines().collect();
+        lines.sort_unstable();
+        assert_eq!(
+            lines,
+            ["Left by an earlier process", "Not sent by the move"],
+            "{provider:?}"
+        );
+        // The service lets go of all of it.
+        assert!(app.returned_chat_queue(card, key));
     }
 }
 
@@ -48520,7 +48659,7 @@ fn a_choice_a_disconnected_conversation_cannot_take_says_why_at_the_composer() {
     for action in [
         Action::Model(target, "other-model".into()),
         Action::Reasoning(target, "fixture-model".into(), Some("low".into())),
-        Action::PermissionMode(target, "auto".into()),
+        Action::PermissionMode(target, "auto".into(), true),
     ] {
         let name = action.name();
         drop(app.handle_chat_ui(action));
@@ -48548,7 +48687,7 @@ fn a_refused_permission_choice_says_why_and_changes_nothing() {
     snapshot.permission_mode = Some("default".into());
     runtime.mode_before_plan = Some("auto".into());
     runtime.disconnected = true;
-    drop(app.handle_chat_ui(Action::PermissionMode(target, PLAN_MODE.into())));
+    drop(app.handle_chat_ui(Action::PermissionMode(target, PLAN_MODE.into(), false)));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
         runtime.composer_note(),
@@ -48558,7 +48697,11 @@ fn a_refused_permission_choice_says_why_and_changes_nothing() {
     assert!(runtime.commands.is_idle());
 
     app.chat_runtime_mut(target).unwrap().disconnected = false;
-    drop(app.handle_chat_ui(Action::PermissionMode(target, "bypassPermissions".into())));
+    drop(app.handle_chat_ui(Action::PermissionMode(
+        target,
+        "bypassPermissions".into(),
+        true,
+    )));
     let runtime = chat_runtime(&app, card);
     assert!(
         runtime
@@ -48718,7 +48861,7 @@ fn a_permission_choice_racing_a_codex_turn_explains_the_wait() {
     snapshot.permission_mode = Some("workspaceWrite".into());
     runtime.permission_picker = true;
 
-    drop(app.handle_chat_ui(Action::PermissionMode(target, "yolo".into())));
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "yolo".into(), true)));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
         runtime.composer_note(),
@@ -48731,7 +48874,7 @@ fn a_permission_choice_racing_a_codex_turn_explains_the_wait() {
     assert_eq!(runtime.chosen_permission_mode(), Some("workspaceWrite"));
 
     // One that allows less is taken, for the next turn.
-    drop(app.handle_chat_ui(Action::PermissionMode(target, "readOnly".into())));
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "readOnly".into(), true)));
     let runtime = chat_runtime(&app, card);
     assert!(!runtime.commands.is_idle());
     assert_eq!(runtime.permission_mode_from_next_turn(), Some("readOnly"));

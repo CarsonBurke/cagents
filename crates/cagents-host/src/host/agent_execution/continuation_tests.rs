@@ -13811,6 +13811,77 @@ fn a_narrower_mode_chosen_after_the_process_ended_counts_for_the_next_one() {
     assert_eq!(modes.kept(&conversation).as_deref(), Some("workspaceWrite"));
 }
 
+/// A Codex chat started in Read only and widened to Workspace write keeps
+/// Workspace write across a service restart and an update, even though its
+/// saved launch arguments still name Read only.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_only_codex_chat_widened_to_workspace_write_keeps_it_across_restart_and_update() {
+    if isolated("host::agent_execution::continuation::tests::a_read_only_codex_chat_widened_to_workspace_write_keeps_it_across_restart_and_update").is_some() {
+        return;
+    }
+    let reads = ["--ask-for-approval", "on-request", "--sandbox", "read-only"];
+    let read_only = r#"{"approvalPolicy":"on-request","sandbox":{"type":"readOnly"},"forgetsPermissions":true}"#;
+    let mut chat = Limited::codex_launched(&reads, read_only);
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    eventually("Codex becoming ready", || handle.is_ready());
+    assert_eq!(chat.mode(id).as_deref(), Some("readOnly"));
+    chat.prompt(id, "Hello");
+    eventually("the turn ending", || {
+        handle.finished_at().is_some() && handle.is_idle()
+    });
+    chat.choose_mode(id, "workspaceWrite");
+    let conversation = chat.named(id);
+    eventually("the choice being saved", || {
+        let next = owed_modes::OwedModes::default();
+        with_registry(&chat.host, |registry| next.load(registry)).unwrap();
+        next.chose(&conversation, |mode| mode == "workspaceWrite")
+    });
+    let session = chat.session(id);
+    let home = chat.accounts.default.resolved_home().unwrap();
+
+    // Codex records the mode change in its rollout; the launch still names
+    // Read only and the fixture configuration still defaults to Read only.
+    let applied = serde_json::json!({
+        "timestamp": "2020-01-01T00:00:00.000Z", "type": "event_msg", "payload": {
+            "type": "thread_settings_applied", "thread_id": &conversation, "thread_settings": {
+                "approval_policy": "on-request", "sandbox_policy": {"type": "workspace-write"},
+            },
+        },
+    });
+    record(&home, &conversation, &applied.to_string());
+    chat.reboot_into("after-restart");
+    let reopened = chat.opened_from_before(&session);
+    chat.attach(reopened);
+    chat.settles_in_its_mode(reopened);
+    assert_eq!(chat.mode(reopened).as_deref(), Some("workspaceWrite"));
+
+    // Through an update, EndedMode notes Workspace write (as_launched = false)
+    // and owe_modes_had saves it as owed; on reopen that wins over both the
+    // Read only launch arguments and an older Read only rollout record.
+    let snapshot = chat.handle(reopened).snapshot(None).unwrap();
+    let current = chat.session(reopened);
+    let mut hosted = crate::update::Hosted::default();
+    hosted.note(None, &current, &snapshot);
+    assert_eq!(hosted.modes.len(), 1);
+    assert_eq!(hosted.modes[0].mode, "workspaceWrite");
+    assert!(!hosted.modes[0].as_launched);
+    let note = chat.root.join("hosted-read-only.json");
+    std::fs::write(&note, serde_json::to_vec(&hosted).unwrap()).unwrap();
+    record_read_only(&home, &conversation, "2020-01-01T00:00:01.000Z");
+    chat.reboot_into("after-update");
+    crate::host::update_recovery::continue_ended(&chat.host, &note).unwrap();
+    assert_eq!(
+        chat.mode_kept(&conversation).as_deref(),
+        Some("workspaceWrite")
+    );
+    let updated = chat.opened_from_before(&current);
+    chat.attach(updated);
+    chat.settles_in_its_mode(updated);
+    assert_eq!(chat.mode(updated).as_deref(), Some("workspaceWrite"));
+}
+
 /// The one file whose name ends in `name` somewhere in `directory`.
 #[cfg(target_os = "linux")]
 fn file_named(directory: &Path, name: &str) -> PathBuf {
@@ -16467,6 +16538,10 @@ fn carried_queue_survives_daemon_loss_between_close_and_successor_ready_local() 
 /// ready, `exited_queue_archive` holds [P1, P2, P3] on disk and `.final-queue`
 /// is untouched.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn carried_queue_survives_daemon_loss_between_close_and_successor_ready_retained() {
     if isolated_retained() {
         return;
@@ -16734,6 +16809,10 @@ fn carried_queue_unacknowledged_mid_queue_surfaces_exact_message_to_attached_sub
 ///   and `[P2, P3]` are in `exited_queue_archive` and delivered to BOTH
 ///   attached AND reattaching subscribers on retained `started`.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn retained_carried_queue_mid_failure_clears_retired_receipt_and_surfaces_on_successor() {
     if isolated_retained() {
         return;
@@ -16889,6 +16968,10 @@ fn retained_carried_queue_mid_failure_clears_retired_receipt_and_surfaces_on_suc
 /// brings back both: [P2] as it is prepared, and [P3] once it has started,
 /// without waiting for a window to attach.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn a_reopened_chat_gets_its_helpers_queue_beside_an_untaken_receipt() {
     if isolated_retained() {
         return;
@@ -17025,8 +17108,13 @@ fn a_reopened_chat_gets_its_helpers_queue_beside_an_untaken_receipt() {
 
 /// Deleting or corrupting a retained helper's `.final-queue` makes
 /// `recover_account` return `Err(AccountSwitchSourceClosed)`, starts zero
-/// successors, sends zero `CONTINUE_ON_ACCOUNT`, and leaves `.final` untouched.
+/// successors, sends zero `CONTINUE_ON_ACCOUNT`, leaves `.final` untouched, and
+/// lets go of the queue, which the windows on the original are told of.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn corrupt_retained_final_queue_stops_account_move_without_starting_successor() {
     if isolated_retained() {
         return;
@@ -17056,6 +17144,14 @@ fn corrupt_retained_final_queue_stops_account_move_without_starting_successor() 
     );
     chat.settled();
 
+    let subscriber = 9_301;
+    let announcements = chat.watch_queue_ended(subscriber);
+    let execution = {
+        let state = chat.host.lock().unwrap();
+        let record = &state.chats[&chat.chat.id];
+        record.stream().subscribers.insert(subscriber, true);
+        record.execution_instance()
+    };
     let source = chat.session(chat.chat.id);
     let generation = original.snapshot(None).unwrap().generation;
     let mut replacement = source.account_successor();
@@ -17094,6 +17190,10 @@ fn corrupt_retained_final_queue_stops_account_move_without_starting_successor() 
     let error = result.expect_err("corrupt .final-queue must stop the account move");
     assert_eq!(error.code, ProtocolErrorCode::AccountSwitchSourceClosed);
     assert!(carried_queue.is_none());
+    let (announced, ended, _) = announcements
+        .recv_timeout(Duration::from_secs(5))
+        .expect("windows on the original are told that its queue is theirs again");
+    assert_eq!((announced.id, ended), (chat.chat.id, execution));
     assert_eq!(
         chat.starts(&chat.accounts.other),
         0,
@@ -17160,6 +17260,117 @@ fn sign_in_held_queue_continue_on_refusal_mentions_sign_in_and_waiting_messages(
         !refusal.contains("Try again once it stops"),
         "idle held queue refusal must not tell the person to wait for it to stop: {refusal}"
     );
+}
+
+impl Limited {
+    /// A Claude conversation whose login ran out in its first turn, with "P1"
+    /// queued behind it.
+    fn signed_out_with_queue() -> (Self, runtime::Handle) {
+        let chat = Self::held("0", |accounts, root| {
+            std::fs::write(root.join("takes-steers"), "").unwrap();
+            accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+        });
+        let handle = chat.handle(chat.chat.id);
+        eventually("the provider becoming ready", || handle.is_ready());
+        chat.prompt(chat.chat.id, "SIGNED_OUT SIGNED_OUT_ONCE_RELEASED");
+        eventually("turn 1 open", || chat.root.join("turn-open").is_file());
+        chat.queue_prompt(chat.chat.id, "P1");
+        std::fs::write(chat.root.join("limit-release"), "").unwrap();
+        eventually("P1 waiting for a sign-in", || {
+            handle.is_idle()
+                && super::signed_out(Provider::Claude, &handle)
+                && chat.queued_texts(&handle) == ["P1"]
+        });
+        chat.scan();
+        (chat, handle)
+    }
+
+    fn queued_texts(&self, handle: &runtime::Handle) -> Vec<String> {
+        let snapshot = handle.snapshot(None).unwrap();
+        let messages = snapshot.queued_messages.iter();
+        messages.map(|message| message.text.clone()).collect()
+    }
+
+    /// Whether the provider was asked about the login since its turn ended.
+    fn was_asked_about_login(&self, handle: &runtime::Handle) -> bool {
+        let courier = self.continuations();
+        let state = courier.continuations().state();
+        state
+            .signed_out
+            .get(&self.chat.id)
+            .is_none_or(|waits| Some(waits.since) != handle.finished_at())
+    }
+}
+
+/// No window has to show the conversation: the daemon sees the account signed
+/// in again, and what waited for that goes once.
+#[test]
+fn a_queue_held_for_a_sign_in_goes_once_the_account_is_signed_in_again() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_queue_held_for_a_sign_in_goes_once_the_account_is_signed_in_again",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (chat, handle) = Limited::signed_out_with_queue();
+    let account = &chat.accounts.default;
+    std::fs::write(chat.root.join("signed-in"), "").unwrap();
+    // It was last read before the login ran out.
+    chat.scan();
+    assert!(!chat.was_asked_about_login(&handle));
+
+    // Someone else signed in there.
+    let mut entry = crate::account::cache::Cache::installation()
+        .unwrap()
+        .load(now())
+        .remove(&account.cache_key().unwrap())
+        .unwrap();
+    entry.identity.as_mut().unwrap().email = Some("someone-else@example.invalid".into());
+    entry.snapshot.observed_at = now() + 1;
+    crate::account::cache::Cache::installation()
+        .unwrap()
+        .store_account(account, entry)
+        .unwrap();
+    chat.scan();
+    assert!(!chat.was_asked_about_login(&handle));
+    assert_eq!(chat.queued_texts(&handle), ["P1"]);
+
+    let accounts = &chat.accounts;
+    accounts.reported(account, UsageStatus::Ok, 0.1, 0.0, now() + 2);
+    chat.scan();
+    eventually("P1 going to the provider", || {
+        chat.prompt_texts().len() == 2 && handle.takes_courier()
+    });
+    accounts.reported(account, UsageStatus::Ok, 0.1, 0.0, now() + 3);
+    chat.scan();
+    chat.scan();
+    assert_eq!(
+        chat.prompt_texts(),
+        ["SIGNED_OUT SIGNED_OUT_ONCE_RELEASED", "P1"]
+    );
+}
+
+/// The person stopped the conversation, so a sign-in sends nothing of theirs.
+#[test]
+fn a_queue_stopped_while_it_waited_for_a_sign_in_stays() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_queue_stopped_while_it_waited_for_a_sign_in_stays",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (chat, handle) = Limited::signed_out_with_queue();
+    chat.command(chat.chat.id, Command::Interrupt);
+    std::fs::write(chat.root.join("signed-in"), "").unwrap();
+    let accounts = &chat.accounts;
+    accounts.reported(&accounts.default, UsageStatus::Ok, 0.1, 0.0, now() + 1);
+    chat.scan();
+    eventually("the login being accepted", || handle.failure().is_none());
+    chat.scan();
+    assert_eq!(chat.queued_texts(&handle), ["P1"]);
+    assert_eq!(chat.prompt_texts(), ["SIGNED_OUT SIGNED_OUT_ONCE_RELEASED"]);
 }
 
 /// An earlier unreturned archived prompt `[E1]` for the same Claude

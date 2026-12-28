@@ -37,7 +37,7 @@ use super::{
 };
 use crate::{
     account::{
-        Account, AccountId,
+        Account, AccountId, Identity,
         registry::Choosable,
         routing::{CapacityScore, Hold, Reach, Selected},
     },
@@ -236,9 +236,23 @@ struct State {
     /// The look taken last at each open conversation for a mode that
     /// [isn't kept](find_mode).
     unfound: BTreeMap<TerminalId, Unfound>,
+    /// The conversations with messages the person queued that wait for their
+    /// account to be signed in again.
+    signed_out: BTreeMap<TerminalId, SignedOut>,
     /// The conversation a test keeps where it is while it arranges the rest.
     #[cfg(test)]
     kept: Option<TerminalId>,
+}
+
+/// A conversation whose queue waits for a sign-in.
+struct SignedOut {
+    /// The turn that the login ended.
+    turn: Turn,
+    /// The login its account had then, if known.
+    login: Option<Identity>,
+    /// Only a reading later than this tells of a sign-in: when that turn
+    /// ended, or when its provider was last asked about the login.
+    since: u64,
 }
 
 /// A conversation that may have gone to a mode of which nothing is kept.
@@ -887,6 +901,9 @@ impl Continuations {
         if let Some(at) = modes {
             due = sooner(due, at);
         }
+        if let Some(at) = self.check_signed_in(host, now) {
+            due = sooner(due, at);
+        }
         for (chat, stop) in open {
             if held.get(&chat).is_some_and(|held| {
                 held.is_automation()
@@ -1214,6 +1231,92 @@ impl Continuations {
             return true;
         }
         false
+    }
+
+    /// Has the provider of each conversation whose queue waits for a sign-in
+    /// check its login, once its account was read signed in again as who it
+    /// was. The provider sends the queue where the login works, except what a
+    /// Stop holds, so that needs no window to show the conversation. Returns
+    /// when to look again.
+    fn check_signed_in(&self, host: &SharedHost, now: u64) -> Option<u64> {
+        let mut before = std::mem::take(&mut self.state().signed_out);
+        let mut waiting = BTreeMap::new();
+        let mut accounts = None;
+        for open in open_chats(host) {
+            let Open { chat, handle, .. } = &open;
+            // Idle, and yet closed to the courier: the person queued messages.
+            if !handle.is_idle() || handle.takes_courier() {
+                continue;
+            }
+            let Some(session) = host.chat_presentation().session(*chat) else {
+                continue;
+            };
+            let provider = session.launch.provider;
+            // Those that read their sign-in again while they run, and whose
+            // readings say who is signed in.
+            if !matches!(provider, Provider::Claude | Provider::Codex) {
+                continue;
+            }
+            let Some(failure) = handle
+                .failure()
+                .filter(|failure| chat::requires_sign_in(provider, failure))
+            else {
+                continue;
+            };
+            let Some(finished) = handle.finished_at() else {
+                continue;
+            };
+            if accounts.is_none() {
+                match AccountSelection::current(host) {
+                    Ok(current) => accounts = Some(current),
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot read whether an account is signed in again");
+                        self.state().signed_out = before;
+                        return Some(after(now, RETRY));
+                    }
+                }
+            }
+            let Some(accounts) = &accounts else { continue };
+            let Some(account) = accounts
+                .running(host, &session)
+                .or_else(|| accounts.bound(&session.launch))
+            else {
+                continue;
+            };
+            let turn = Turn::new(open.instance, open.turn.0);
+            let mut waits = before
+                .remove(chat)
+                .filter(|waits| waits.turn == turn)
+                .unwrap_or_else(|| SignedOut {
+                    turn,
+                    login: accounts.login_before(&account, finished),
+                    since: finished,
+                });
+            if let Some(login) = &waits.login
+                && accounts.stops(&account, None, None) != Some(Cause::SignIn)
+                && accounts.signed_in_as(&account, login, waits.since)
+            {
+                let command = Command::ResumeAfterLogin {
+                    failure,
+                    expected: Some(login.clone()),
+                };
+                let asked = mailbox::with_open_control(host, || {
+                    super::submit_work(Some(host), *chat, handle, || handle.try_command(command))
+                });
+                match asked {
+                    // An update holds it, or a window asks just now.
+                    None => {}
+                    Some(Err(runtime::Rejection::Refused(error))) => {
+                        tracing::debug!(%chat, %error, "cannot check a new sign-in yet");
+                    }
+                    Some(Ok(()) | Err(runtime::Rejection::Unacknowledged(_))) => waits.since = now,
+                }
+            }
+            waiting.insert(*chat, waits);
+        }
+        let next = (!waiting.is_empty()).then(|| after(now, RECHECK));
+        self.state().signed_out = waiting;
+        next
     }
 
     /// Decides a non-automation held `Cause::Usage` run for providers without
@@ -2014,7 +2117,7 @@ impl Kept {
             provider == Provider::Codex
                 && !modes.chose(&conversation, |chosen| same_mode(provider, chosen, mode))
                 && acts_unasked(provider, mode) != Some(false)
-                && !chat::draft_permission::draft(&session.launch.recipe, provider)
+                && !cagents_project_trust::draft_permission::draft(&session.launch.recipe, provider)
                     .is_some_and(|starts| allows_no_more(provider, &starts, mode))
         });
         kept
