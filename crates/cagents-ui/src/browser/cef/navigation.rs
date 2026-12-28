@@ -101,6 +101,14 @@ impl PaneHistory {
         self.live = self.live.take().map(|_| there);
     }
 
+    /// Starts over for a page that comes from another window, whose browser
+    /// says what it went through there.
+    pub(super) fn arrived(&mut self, restore: &mut BrowserRestoreState) {
+        self.live = Some(NavigationState::restored(&restore.url, &[], 0));
+        self.keep_scroll = false;
+        self.departed = None;
+    }
+
     /// Keeps where the pane's browser was, now that it closes.
     pub(super) fn close(&mut self, restore: &mut BrowserRestoreState) {
         store(self.live.take().as_ref(), restore);

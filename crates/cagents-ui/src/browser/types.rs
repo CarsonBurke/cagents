@@ -590,6 +590,9 @@ pub enum BrowserEvent {
     /// The pane has no page open, and opens the one its window last said to
     /// follow: see [`BrowserHandle::follow_page`](super::BrowserHandle::follow_page).
     Followed,
+    /// Whether the page, an agent's, is in another window: it runs in one at a
+    /// time.
+    Elsewhere(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

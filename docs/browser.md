@@ -156,6 +156,14 @@ Chromium's subprocesses.
   doesn't notice. A window gives a host that doesn't answer thirty seconds.
   The first window's compositor decides how frames are drawn, and a window on another compositor has its
   own drawn in software.
+- An agent's page runs in one window at a time, for every window opens the pages
+  agents are at work in, shown or not. The first to open it has it, and the
+  others' panes wait for it (`Event::Elsewhere`). It moves as it is, with its
+  DevTools target, once its own window doesn't show it and another does, when the
+  person asks for it there (`Request::Take`), or when its window lets go of it.
+  What an agent's page is saving goes on. One that crashed opens anew, and one
+  that closed itself doesn't. A window that can show only software frames opens
+  its own if the page's are drawn on the GPU.
 - Windows and hosts of different versions run side by side during an update
   and share nothing. The host answers such a window with its own version and
   serves it nothing. A host started beside a 0.2.23 or older one, which doesn't

@@ -128,6 +128,8 @@ const MAX_TYPED_PAGES: usize = 4;
 const DOWNLOAD_CLOSED: &str = "The download stopped when its page closed.";
 const DOWNLOAD_CLOSED_BY_PAGE: &str = "The page closed itself, which stopped the download.";
 const DOWNLOAD_PAGE_STOPPED: &str = "The page stopped, and the download with it.";
+/// Why a PDF fetch ended. What an agent's page saves goes on as it moves.
+const PAGE_MOVED: &str = "The page moved to another window before the PDF finished loading.";
 const DOWNLOAD_HOST_GONE: &str = "The browser stopped unexpectedly, and the download with it.";
 
 /// The last [`DownloadId`] given out.
@@ -365,6 +367,8 @@ struct Card {
     connected: bool,
     /// Its page opens once another version's window lets go of the browser.
     waiting: bool,
+    /// Its page, an agent's, is in another window.
+    elsewhere: bool,
     /// The agent controls it. It stays open and shown to the browser while
     /// off screen, so the agent's page runs on, and opens no input method,
     /// dialog or prompt.
@@ -448,9 +452,44 @@ impl Card {
     fn set_waiting(&mut self, waiting: bool) {
         if std::mem::replace(&mut self.waiting, waiting) != waiting {
             self.events.semantic(BrowserEvent::Waiting(waiting));
-            let change = self.loading.set_waiting(waiting);
-            self.emit_loading(change);
+            self.settle_waiting();
         }
+    }
+
+    /// Says whether its page is in another window, when that changed. A page
+    /// that comes from one brings its history, and one that goes takes all
+    /// that is known of it but where it was.
+    fn set_elsewhere(&mut self, elsewhere: bool) {
+        if std::mem::replace(&mut self.elsewhere, elsewhere) == elsewhere {
+            return;
+        }
+        if elsewhere {
+            self.set_connected(false);
+            self.pdf_fetch_lost(PAGE_MOVED);
+            self.requests.clear();
+            self.typed = None;
+            self.field_focused = false;
+            for event in [
+                BrowserEvent::InputMethod(None),
+                BrowserEvent::CursorChanged(Interaction::Idle),
+                BrowserEvent::Dialog(None),
+                BrowserEvent::CutOff(false),
+            ] {
+                self.events.semantic(event);
+            }
+        } else {
+            self.history.arrived(&mut self.restore);
+            // Whether the person typed in it there isn't known.
+            self.typed = Some(Instant::now());
+        }
+        self.events.semantic(BrowserEvent::Elsewhere(elsewhere));
+        self.settle_waiting();
+    }
+
+    /// A page that isn't here to load isn't loading.
+    fn settle_waiting(&mut self) {
+        let change = self.loading.set_waiting(self.waiting || self.elsewhere);
+        self.emit_loading(change);
     }
 
     /// Its active PDF fetch ends, `reason` being why its browser stopped.
@@ -458,6 +497,8 @@ impl Card {
         if let Some((job, _)) = self.pdf_fetch.take() {
             let pdf_reason = if reason == DOWNLOAD_HOST_GONE {
                 "The browser stopped unexpectedly before the PDF finished loading."
+            } else if reason == PAGE_MOVED {
+                PAGE_MOVED
             } else {
                 "The page stopped before the PDF finished loading."
             };
@@ -517,12 +558,6 @@ impl Card {
     fn lifecycle_changed(&self) {
         self.events
             .semantic(BrowserEvent::LifecycleChanged(self.lifecycle.state()));
-    }
-
-    /// Whether the browser runs as hidden: off screen, and no agent drives
-    /// it.
-    fn hidden(&self) -> bool {
-        !self.visible && !self.driven
     }
 
     /// Whether the card wants a browser in the host.
@@ -728,6 +763,7 @@ impl Client {
             browser,
             connected: false,
             waiting: false,
+            elsewhere: false,
             driven,
             hibernation_deferred: false,
             field_focused: false,
@@ -777,7 +813,7 @@ impl Client {
         card.software = software;
         card.opener = opener;
         let (size, scale) = (size(card.restore.viewport), card.restore.scale_factor);
-        let (hidden, focused) = (card.hidden(), card.focused);
+        let (hidden, focused) = (!card.visible, card.focused);
         self.opened(index, pane, surface);
         self.send(index, |pane| Request::Resize { pane, size, scale });
         self.send(index, |pane| Request::SetHidden { pane, hidden });
@@ -870,7 +906,7 @@ impl Client {
                 url,
                 size: size(card.restore.viewport),
                 scale: card.restore.scale_factor,
-                hidden: card.hidden(),
+                hidden: !card.visible,
                 focused: card.focused,
                 profile: card.profile.clone(),
                 // Another device's daemon knows its agents' panes, and no
@@ -952,6 +988,11 @@ impl Client {
             if pane.is_some() {
                 card.set_connected(false);
                 card.set_waiting(false);
+                // Not as if its page came: its history stays closed.
+                if std::mem::take(&mut card.elsewhere) {
+                    card.events.semantic(BrowserEvent::Elsewhere(false));
+                    card.settle_waiting();
+                }
                 card.pdf_fetch_lost(downloads);
                 // A closed browser has no text field for an input method, and
                 // its pointer shape goes with it.
@@ -1349,6 +1390,7 @@ impl Client {
                     card.events.semantic(BrowserEvent::Followed);
                 }
             }
+            Command::Take => self.send(index, |pane| Request::Take { pane }),
             Command::Stop => self.send(index, |pane| Request::Stop { pane }),
             Command::Find {
                 text,
@@ -1444,6 +1486,15 @@ impl Client {
     /// history, which its browser may not hold.
     fn traverse(&mut self, index: usize, delta: isize) {
         let card = &mut self.cards[index];
+        // The page comes here for it, and its history is what it went through
+        // there.
+        if card.elsewhere {
+            self.send(index, |pane| match delta {
+                ..0 => Request::Back { pane },
+                _ => Request::Forward { pane },
+            });
+            return;
+        }
         let Some(step) = card.with_history(|history, restore| history.traverse(restore, delta))
         else {
             return;
@@ -1697,11 +1748,12 @@ impl Client {
                 // `Restore` ends that, and it sends none for a pane the
                 // camera merely crosses.
                 card.visible = visible;
+                let elsewhere = card.elsewhere;
                 if card.pane.is_some() {
                     let released = card
                         .surface
                         .as_mut()
-                        .and_then(|surface| surface.set_visible(visible));
+                        .and_then(|surface| surface.set_visible(visible && !elsewhere));
                     if card.lifecycle.set_visible(visible).is_ok() {
                         card.lifecycle_changed();
                     }
@@ -1714,8 +1766,10 @@ impl Client {
                             index: index_in_pool,
                         });
                     }
-                    let hidden = self.cards[index].hidden();
-                    self.send(index, |pane| Request::SetHidden { pane, hidden });
+                    self.send(index, |pane| Request::SetHidden {
+                        pane,
+                        hidden: !visible,
+                    });
                 } else if visible && !card.closed_by_page {
                     self.restore(index);
                 }
@@ -1755,9 +1809,7 @@ impl Client {
             }
             return;
         }
-        let hidden = card.hidden();
         self.send(index, |pane| Request::SetDriven { pane, driven });
-        self.send(index, |pane| Request::SetHidden { pane, hidden });
         let card = &mut self.cards[index];
         if !driven && std::mem::take(&mut card.hibernation_deferred) && !card.visible {
             self.hibernate(index);
@@ -2545,6 +2597,15 @@ impl Client {
                     }));
             }
             Event::Connected { connected, .. } => card.set_connected(connected),
+            Event::Elsewhere { elsewhere, .. } => {
+                card.set_elsewhere(elsewhere);
+                if let Some(surface) = &mut card.surface {
+                    released.extend(surface.set_visible(card.visible && !elsewhere));
+                }
+                if elsewhere {
+                    rehibernate = true;
+                }
+            }
             Event::SoftwareNeeded { reason, .. } if !card.software => {
                 reopen = Some(reason);
             }
@@ -3347,6 +3408,7 @@ mod tests {
             browser: None,
             connected: false,
             waiting: false,
+            elsewhere: false,
             driven: false,
             hibernation_deferred: false,
             field_focused: false,
@@ -4075,6 +4137,52 @@ mod tests {
         assert_eq!(restore.history, [before.clone(), next.clone()]);
         assert_eq!(restore.history_index, 1);
         assert!(followed(&client));
+    }
+
+    /// What was known of the page goes with it, and it comes with its own
+    /// history, not after the one this window kept.
+    #[test]
+    fn a_page_that_moves_takes_what_it_waits_on_and_brings_its_history() {
+        let pane = PaneId(1);
+        let (mut client, _teardown) = test_client_with_card(pane, true);
+        client.cards[0].typed = Some(Instant::now());
+        client.cards[0].set_connected(true);
+        client.host_event(
+            Event::Elsewhere {
+                pane,
+                elsewhere: true,
+            },
+            Vec::new(),
+        );
+        let card = &client.cards[0];
+        assert!(card.elsewhere && !card.connected && card.typed.is_none());
+        client.host_event(
+            Event::Elsewhere {
+                pane,
+                elsewhere: false,
+            },
+            Vec::new(),
+        );
+        client.host_event(
+            Event::History {
+                pane,
+                entries: vec!["https://one.test/".into(), "https://two.test/".into()],
+                current: 1,
+                first: 0,
+            },
+            Vec::new(),
+        );
+        let card = &client.cards[0];
+        assert!(!card.elsewhere && card.typed.is_some());
+        let history: Vec<_> = card.restore.history.iter().map(Url::as_str).collect();
+        assert_eq!(history, ["https://one.test/", "https://two.test/"]);
+        assert_eq!(card.restore.history_index, 1);
+        let said: Vec<_> = std::iter::from_fn(|| card.events.try_recv().ok()).collect();
+        assert!(
+            said.iter()
+                .any(|event| matches!(event, BrowserEvent::Elsewhere(false))),
+            "{said:?}"
+        );
     }
 
     /// A page and the window it opened, both off screen, and what the host is

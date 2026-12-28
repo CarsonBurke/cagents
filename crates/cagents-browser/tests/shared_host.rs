@@ -8,7 +8,11 @@ mod support;
 
 use std::time::Duration;
 
-use cagents_browser::protocol::{Event, PROTOCOL_VERSION, PaneId, Request};
+use cagents_browser::{
+    agent::Profile,
+    protocol::{Event, PROTOCOL_VERSION, PaneId, Request},
+};
+use cagents_ids::BrowserId;
 use support::{Host, PANE};
 
 /// Longer than an idle host takes to end, and the start of another.
@@ -189,4 +193,125 @@ fn a_host_that_crashes_leaves_the_profile_to_the_next() {
     assert!(two.is_let_go(SOON));
     let next = two.beside();
     shows(&next, &base, "next");
+}
+
+/// A page whose title says how often it was loaded, and which adds to it when
+/// it is asked to go to `#more`: a page that moved goes on from there, and one
+/// that was loaded again doesn't.
+fn counted() -> String {
+    let loads = std::sync::atomic::AtomicU32::new(0);
+    support::serve(move |path| match path {
+        "/counted" => {
+            let load = loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            format!(
+                "<title>load {load}</title><script>onhashchange = () => \
+                 document.title += ' ' + location.hash.slice(1)</script>"
+            )
+        }
+        path => format!("<title>{path}</title>"),
+    })
+}
+
+fn agent() -> Profile {
+    Profile::new("agent").unwrap()
+}
+
+fn is_elsewhere(window: &Host) -> bool {
+    window.until(|event| match event {
+        Event::Elsewhere {
+            pane: PANE,
+            elsewhere,
+        } => Some(*elsewhere),
+        _ => None,
+    })
+}
+
+/// Two windows with one agent's page, which the first has. `shown` is whether
+/// each shows it.
+fn agents_page(name: &str, shown: [bool; 2]) -> (Host, Host, String) {
+    let url = format!("{}counted", counted());
+    let page = BrowserId::new();
+    let one = Host::start(name);
+    one.open_agents(url.clone(), agent(), page, shown[0]);
+    one.until(|event| titled(event, "load 1"));
+    let two = one.beside();
+    two.open_agents(url.clone(), agent(), page, shown[1]);
+    assert!(is_elsewhere(&two));
+    (one, two, url)
+}
+
+/// It moves as it is, and moves only when asked while its window shows it.
+#[test]
+fn an_agents_page_is_in_the_window_that_asks_for_it() {
+    let (one, two, url) = agents_page("shared-host-take", [true, true]);
+    let moved = two.within(A_WHILE, |event| {
+        matches!(event, Event::Elsewhere { .. } | Event::Title { .. }).then(|| format!("{event:?}"))
+    });
+    assert_eq!(moved, None);
+
+    navigate(&one, format!("{url}#one"));
+    one.until(|event| titled(event, "load 1 one"));
+    two.send(Request::Take { pane: PANE });
+    assert!(is_elsewhere(&one));
+    assert!(!is_elsewhere(&two));
+    two.until(|event| {
+        matches!(event, Event::Address { pane: PANE, url } if url.ends_with("#one")).then_some(())
+    });
+    two.until(|event| titled(event, "load 1 one"));
+    two.until(|event| matches!(event, Event::Frame { pane: PANE, .. }).then_some(()));
+    navigate(&two, format!("{url}#two"));
+    two.until(|event| titled(event, "load 1 one two"));
+
+    // Going somewhere in it brings it back.
+    navigate(&one, format!("{url}#three"));
+    assert!(!is_elsewhere(&one));
+    one.until(|event| titled(event, "load 1 one two three"));
+    assert!(is_elsewhere(&two));
+}
+
+#[test]
+fn an_agents_page_goes_to_the_window_that_shows_it() {
+    let (one, two, _) = agents_page("shared-host-shown", [true, false]);
+    let hides = |window: &Host, hidden| window.send(Request::SetHidden { pane: PANE, hidden });
+    hides(&one, true);
+    let moved = two.within(A_WHILE, |event| {
+        matches!(event, Event::Elsewhere { .. }).then_some(())
+    });
+    assert_eq!(moved, None, "neither shows it");
+    hides(&two, false);
+    assert!(!is_elsewhere(&two));
+    two.until(|event| titled(event, "load 1"));
+    assert!(is_elsewhere(&one));
+}
+
+#[test]
+fn an_agents_page_stays_when_its_window_lets_go() {
+    let (one, two, url) = agents_page("shared-host-hand-over", [true, true]);
+    one.send(Request::Close { pane: PANE });
+    one.until(|event| matches!(event, Event::Closed { pane: PANE }).then_some(()));
+    assert!(!is_elsewhere(&two));
+    two.until(|event| titled(event, "load 1"));
+
+    let three = two.beside();
+    let page = BrowserId::new();
+    three.open_agents(url.clone(), agent(), page, true);
+    three.until(|event| titled(event, "load 2"));
+    let four = two.beside();
+    four.open_agents(url, agent(), page, false);
+    assert!(is_elsewhere(&four));
+    // As when the window closes or crashes.
+    three.leave();
+    assert!(!is_elsewhere(&four));
+    four.until(|event| titled(event, "load 2"));
+}
+
+/// The one that ends isn't handed on: a window that waits opens its own.
+#[test]
+fn an_agents_page_that_crashed_opens_anew_where_it_is_awaited() {
+    let (one, two, _) = agents_page("shared-host-page-crash", [true, true]);
+    one.kill_pages();
+    one.until(|event| matches!(event, Event::Terminated { pane: PANE, .. }).then_some(()));
+    one.send(Request::Close { pane: PANE });
+    assert!(!is_elsewhere(&two));
+    two.until(|event| titled(event, "load 2"));
 }

@@ -1494,6 +1494,18 @@ impl Cagents {
                 }
             }
             BrowserEvent::Followed => self.browser_followed(id),
+            BrowserEvent::Elsewhere(elsewhere) => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.elsewhere = elsewhere;
+                }
+                if elsewhere {
+                    // They were about the page as it was here.
+                    self.put_browser_document_away(id);
+                    self.refuse_browser_clipboard_read(id);
+                    tasks.push(self.browser_menu_document_started(id));
+                    tasks.push(self.update_browser_view(id, browser_view::Action::CloseFind));
+                }
+            }
             BrowserEvent::CutOff(cut_off) => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
                     browser.cut_off = cut_off;

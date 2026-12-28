@@ -25,7 +25,7 @@ use cagents_ids::BrowserId;
 /// a window of the new version waits for the old engine to end rather than keep
 /// it running. The UI and the host it starts are built together; a mismatch
 /// means that an update left an older or newer one of either running.
-pub const PROTOCOL_VERSION: u32 = 31;
+pub const PROTOCOL_VERSION: u32 = 32;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -470,10 +470,16 @@ pub enum Request {
         size: Size,
         scale: f32,
     },
-    /// A hidden pane paints nothing and gives up its buffers.
+    /// Whether the window shows the pane. One it doesn't show paints nothing
+    /// and gives up its buffers, unless an agent drives it.
     SetHidden {
         pane: PaneId,
         hidden: bool,
+    },
+    /// Bring the pane's page here from the window that has it: see
+    /// [`Event::Elsewhere`].
+    Take {
+        pane: PaneId,
     },
     SetFocus {
         pane: PaneId,
@@ -1291,6 +1297,13 @@ pub enum Event {
         pane: PaneId,
         connected: bool,
     },
+    /// Whether the pane's page, an agent's, is in another window, when that
+    /// changed. It runs in one window at a time, and a pane without it hears
+    /// nothing else of it. A new pane has its own.
+    Elsewhere {
+        pane: PaneId,
+        elsewhere: bool,
+    },
     /// The pane can't go on: its page's process ended, or its frames can't
     /// be shown. `reason` is for the person using the app.
     Terminated {
@@ -1454,6 +1467,7 @@ macro_rules! request_pane {
             | Request::Zoom { pane, .. }
             | Request::Resize { pane, .. }
             | Request::SetHidden { pane, .. }
+            | Request::Take { pane, .. }
             | Request::SetFocus { pane, .. }
             | Request::Released { pane, .. }
             | Request::Close { pane, .. }
@@ -1542,6 +1556,16 @@ impl Request {
         request_pane!(self)
     }
 
+    /// The same request of `pane`, if it names one at all.
+    #[cfg(any(feature = "engine", test))]
+    #[must_use]
+    pub fn of_pane(mut self, pane: PaneId) -> Self {
+        if let Some(named) = self.pane_mut() {
+            *named = pane;
+        }
+        self
+    }
+
     /// Whether it is what the person does in a page, which means nothing to a
     /// page they haven't seen.
     pub fn is_input(&self) -> bool {
@@ -1587,6 +1611,7 @@ macro_rules! event_pane {
             | Event::ClipboardPermission { pane, .. }
             | Event::Dialog { pane, .. }
             | Event::Connected { pane, .. }
+            | Event::Elsewhere { pane, .. }
             | Event::Terminated { pane, .. }
             | Event::SoftwareNeeded { pane, .. }
             | Event::Download { pane, .. }

@@ -33,6 +33,9 @@ use cagents_os::browser_devtools::Notice;
 use cef::*;
 
 use crate::{client, links, shm, vk};
+use moving::Apart;
+
+mod moving;
 
 pub use crate::links::send;
 
@@ -71,6 +74,9 @@ struct Pane {
     browser: Option<Browser>,
     size: wire::Size,
     scale: f32,
+    /// Its window shows it.
+    shown: bool,
+    /// It runs as hidden: not shown, and no agent drives it.
     hidden: bool,
     focused: bool,
     /// A navigation asked for before the browser existed.
@@ -78,6 +84,10 @@ struct Pane {
     /// Where to scroll the page it opened on once that commits, unless the
     /// UI moves it elsewhere first.
     restore_scroll: Option<wire::Scroll>,
+    /// Where its document was last scrolled to.
+    scroll: Option<wire::Scroll>,
+    /// What was said of its document, if that is a PDF the pane can't show.
+    pdf: Option<Event>,
     closing: bool,
     /// Retired from its UI card while active downloads finish; hidden, muted,
     /// navigated to `about:blank`, and closed automatically once its last
@@ -101,6 +111,9 @@ struct Pane {
     committed: bool,
     /// Its main frame finished loading, after which one is due soon.
     loaded: bool,
+    /// It is loading, and the title its page wrote, as last reported.
+    loading: bool,
+    title: Option<String>,
     /// Its frames can't be shown; the UI was told once, with
     /// [`Event::Terminated`] or [`Event::SoftwareNeeded`].
     stopped: bool,
@@ -295,10 +308,13 @@ impl Pane {
             browser: None,
             size,
             scale,
+            shown: true,
             hidden: false,
             focused: false,
             pending_url: None,
             restore_scroll: None,
+            scroll: None,
+            pdf: None,
             closing: false,
             retiring: false,
             frames: Frames::default(),
@@ -309,6 +325,8 @@ impl Pane {
             frames_check: 0,
             committed: false,
             loaded: false,
+            loading: false,
+            title: None,
             stopped: false,
             copy_failures: 0,
             waiting_for_gpu: false,
@@ -610,6 +628,8 @@ struct Host {
     /// them.
     accelerated: bool,
     panes: HashMap<PaneId, Pane>,
+    /// The panes that wait for an agent's page another window has.
+    apart: HashMap<PaneId, Apart>,
     /// Each agent profile's request context, created with its first pane and
     /// kept until [`Releases::GRACE_MS`] after the UI releases the profile,
     /// so the lineage's later panes, and a pane retried after a crash, share
@@ -752,6 +772,7 @@ pub fn received(client: ClientId, request: Option<Request>) {
 /// `client` closed its end: its panes close, and nobody else's. The host ends
 /// with the last window.
 fn left(client: ClientId) {
+    moving::leaving(client);
     let Some(Left { panes, profiles }) = links::leave(client) else {
         return;
     };
@@ -795,6 +816,9 @@ fn end_if_idle() -> bool {
 /// numbers.
 fn handle(client: ClientId, request: Request) {
     let Some(request) = hold_while_checking(client, request) else {
+        return;
+    };
+    let Some(request) = moving::received(request) else {
         return;
     };
     let Some(request) = hold_during_paste(request) else {
@@ -991,8 +1015,29 @@ fn handle(client: ClientId, request: Request) {
                 links::hold(client, profile);
             }
             let software = software || with_host(|host| host.frames_apart.contains(&client));
+            let (profile, url) = match (profile, browser) {
+                (Some(profile), Some(id)) => {
+                    let apart = Apart {
+                        id,
+                        profile,
+                        url,
+                        size,
+                        scale,
+                        shown: !hidden,
+                        focused,
+                        driven,
+                        software,
+                    };
+                    match moving::join(pane, apart) {
+                        Ok(()) => return,
+                        Err(Apart { profile, url, .. }) => (Some(profile), url),
+                    }
+                }
+                (profile, _) => (profile, url),
+            };
             open(
-                pane, url, size, scale, hidden, focused, profile, browser, driven, software, scroll,
+                pane, url, size, scale, !hidden, focused, profile, browser, driven, software,
+                scroll,
             );
         }
         Request::Navigate { pane, url, fresh } => {
@@ -1123,6 +1168,13 @@ fn handle(client: ClientId, request: Request) {
             }
         }
         Request::SetHidden { pane, hidden } => {
+            let Some((hidden, id)) = with_host(|host| {
+                let state = host.panes.get_mut(&pane)?;
+                state.shown = !hidden;
+                Some((hidden && !state.driven, state.id))
+            }) else {
+                return;
+            };
             if hidden {
                 cancel_drag(pane, false);
                 drag_files(pane, None);
@@ -1130,7 +1182,12 @@ fn handle(client: ClientId, request: Request) {
                 cancel_touches(pane);
             }
             set_hidden(pane, hidden);
+            if let Some(id) = id {
+                moving::settle(id);
+            }
         }
+        // It is here already.
+        Request::Take { .. } => {}
         Request::SetFocus { pane, focused } => {
             // The button that holds a drag is released elsewhere.
             if !focused {
@@ -1161,8 +1218,16 @@ fn handle(client: ClientId, request: Request) {
                 browser.invalidate(PaintElementType::VIEW);
             }
         }
-        Request::Close { pane } => close(pane),
-        Request::Retire { pane } => retire(pane),
+        Request::Close { pane } => {
+            if !moving::hand_over(pane) {
+                close(pane);
+            }
+        }
+        Request::Retire { pane } => {
+            if !moving::hand_over(pane) {
+                retire(pane);
+            }
+        }
         Request::ReleaseProfile { profile } => {
             if links::release(client, &profile) {
                 release_profile(&profile);
@@ -1317,15 +1382,14 @@ fn handle(client: ClientId, request: Request) {
             password,
         } => sign_in(pane, id, name, password),
         Request::SetDriven { pane, driven } => {
-            let changed = with_host(|host| {
-                let state = host.panes.get_mut(&pane)?;
-                let driven = driven && state.profile.is_some();
-                (state.driven != driven).then(|| state.driven = driven)
+            set_driven(pane, driven);
+            let hidden = with_host(|host| {
+                let state = host.panes.get(&pane)?;
+                let hidden = !state.shown && !state.driven;
+                (state.hidden != hidden).then_some(hidden)
             });
-            if changed.is_some() {
-                // Whoever it waited for no longer answers it.
-                dismiss_dialog(pane, false);
-                guard_workers(pane);
+            if let Some(hidden) = hidden {
+                set_hidden(pane, hidden);
             }
         }
         Request::DownloadDecision { pane, id, decision } => {
@@ -3351,7 +3415,7 @@ fn open(
     url: String,
     size: wire::Size,
     scale: f32,
-    hidden: bool,
+    shown: bool,
     focused: bool,
     profile: Option<Profile>,
     id: Option<BrowserId>,
@@ -3371,7 +3435,8 @@ fn open(
         host.panes.insert(
             pane,
             Pane {
-                hidden,
+                shown,
+                hidden: !shown && !(driven && profile.is_some()),
                 focused,
                 restore_scroll: scroll.filter(|scroll| !scroll.is_origin()),
                 software,
@@ -3478,6 +3543,7 @@ pub fn popup_opening(
         host.panes.insert(
             pane,
             Pane {
+                shown: false,
                 hidden: true,
                 software,
                 opening: Some(Opening {
@@ -3506,6 +3572,20 @@ pub fn popup_aborted(opener: PaneId, popup: i32) {
     });
     if let Some(pane) = pane {
         closed(pane);
+    }
+}
+
+/// Whether `pane`'s agent drives it, as the window it is in says.
+fn set_driven(pane: PaneId, driven: bool) {
+    let changed = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let driven = driven && state.profile.is_some();
+        (state.driven != driven).then(|| state.driven = driven)
+    });
+    if changed.is_some() {
+        // Whoever it waited for no longer answers it.
+        dismiss_dialog(pane, false);
+        guard_workers(pane);
     }
 }
 
@@ -3646,6 +3726,11 @@ fn retire(pane: PaneId) {
         if let Some(frame) = browser.main_frame() {
             frame.load_url(Some(&CefString::from("about:blank")));
         }
+    }
+    // What it saves goes on without its page.
+    let id = with_host(|host| host.panes.get(&pane)?.id);
+    if let Some(id) = id {
+        moving::gone(id);
     }
 }
 
@@ -4833,8 +4918,23 @@ pub fn has_committed(pane: PaneId) -> bool {
     with_host(|host| host.panes.get(&pane).is_some_and(|state| state.committed))
 }
 
+/// The document of `pane` is a PDF the pane can't show, as `event` says.
+pub fn found_pdf(pane: PaneId, event: Event) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.pdf = Some(event.clone());
+        }
+    });
+    send(event, Vec::new());
+}
+
 /// The page's main frame says where it is scrolled to now.
 pub fn scrolled(pane: PaneId, scroll: wire::Scroll) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.scroll = Some(scroll);
+        }
+    });
     send(Event::Scrolled { pane, scroll }, Vec::new());
 }
 
@@ -4859,16 +4959,22 @@ pub fn closed(pane: PaneId) {
     target_gone(pane);
     dialog_gone(pane);
     forget_sign_in(pane);
-    let (last, retired, pending_downloads) = with_host(|host| {
-        let (retired, pending_downloads) = match host.panes.remove(&pane) {
+    let (last, id, retired, pending_downloads) = with_host(|host| {
+        let (id, retired, pending_downloads) = match host.panes.remove(&pane) {
             Some(mut state) => {
                 let pending = std::mem::take(&mut state.pending_downloads);
-                (release_targets(host, &mut state), pending)
+                // One that closed itself, or that its agent closed, is over
+                // for the windows that wait for it too.
+                let id = state
+                    .id
+                    .filter(|_| state.closing || state.stopped || state.retiring);
+                (id, release_targets(host, &mut state), pending)
             }
-            None => (None, Vec::new()),
+            None => (None, None, Vec::new()),
         };
         (
             host.quitting && host.panes.is_empty() && host.checker.is_none(),
+            id,
             retired,
             pending_downloads,
         )
@@ -4887,6 +4993,9 @@ pub fn closed(pane: PaneId) {
         send(Event::PoolRetired { pane, pool }, Vec::new());
     }
     send(Event::Closed { pane }, Vec::new());
+    if let Some(id) = id {
+        moving::gone(id);
+    }
     if last {
         quit_message_loop();
     }
@@ -5867,8 +5976,41 @@ pub fn address_changed(pane: PaneId, url: &str) {
     with_host(|host| {
         if let Some(state) = host.panes.get_mut(&pane) {
             state.asked_address.take_if(|asked| *asked == url);
+            if let Some(id) = state.id {
+                moving::at(host, id, url);
+            }
         }
     });
+}
+
+/// Reports that `pane` is loading, or that it finished.
+pub fn loading(pane: PaneId, loading: bool) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.loading = loading;
+        }
+    });
+    send(Event::Loading { pane, loading }, Vec::new());
+}
+
+/// Reports the title `pane`'s page wrote.
+pub fn titled(pane: PaneId, title: Option<String>) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.title.clone_from(&title);
+        }
+    });
+    send(Event::Title { pane, title }, Vec::new());
+}
+
+/// The process that showed `pane`'s page ended, and the page with it.
+pub fn crashed(pane: PaneId, reason: String) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.stopped = true;
+        }
+    });
+    send(Event::Terminated { pane, reason }, Vec::new());
 }
 
 /// The pane's main frame committed a document.
@@ -5882,6 +6024,8 @@ pub fn committed(pane: PaneId) {
         if let Some(state) = host.panes.get_mut(&pane) {
             state.stands_at = None;
             state.cut_off = false;
+            state.scroll = None;
+            state.pdf = None;
         }
     });
     // As is the document that asked.

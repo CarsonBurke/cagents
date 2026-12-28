@@ -838,6 +838,7 @@ mod tests {
                 unverified: false,
                 cut_off: false,
                 waiting: false,
+                elsewhere: false,
                 cursor: None,
                 load_state: None,
                 title: None,

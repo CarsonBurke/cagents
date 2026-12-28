@@ -54,6 +54,8 @@ pub(crate) enum Command {
     ReloadPastCache,
     /// See [`BrowserHandle::reload_fresh`].
     FreshReload,
+    /// See [`BrowserHandle::take_page`].
+    Take,
     Stop,
     Find {
         text: String,
@@ -432,6 +434,7 @@ enum EventKind {
     Crashed,
     Waiting,
     Followed,
+    Elsewhere,
     Closed,
     Lifecycle,
     Refused,
@@ -469,6 +472,7 @@ fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
         BrowserEvent::Crashed { .. } | BrowserEvent::Unreached { .. } => Some(EventKind::Crashed),
         BrowserEvent::Waiting(_) => Some(EventKind::Waiting),
         BrowserEvent::Followed => Some(EventKind::Followed),
+        BrowserEvent::Elsewhere(_) => Some(EventKind::Elsewhere),
         BrowserEvent::ClosedByContent => Some(EventKind::Closed),
         BrowserEvent::LifecycleChanged(_) => Some(EventKind::Lifecycle),
         _ => None,
@@ -494,6 +498,7 @@ fn is_critical(event: &BrowserEvent) -> bool {
             | BrowserEvent::Unreached { .. }
             | BrowserEvent::Waiting(_)
             | BrowserEvent::Followed
+            | BrowserEvent::Elsewhere(_)
             | BrowserEvent::ClosedByContent
             // The page waits until it is answered.
             | BrowserEvent::Dialog(_)
@@ -822,6 +827,12 @@ impl BrowserHandle {
             history,
             current,
         })
+    }
+
+    /// Brings the page here from the window that has it: see
+    /// [`BrowserEvent::Elsewhere`].
+    pub fn take_page(&self) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::Take)
     }
 
     pub fn stop(&self) -> Result<(), BrowserError> {
