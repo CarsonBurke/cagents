@@ -1400,6 +1400,28 @@ impl Operation for DevicePrompts {
     }
 }
 
+/// Chooses which linked devices' prompts an automation answers: see
+/// [`crate::automations::prompts::devices`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptDevices(
+    #[serde(with = "automation_reply_json")] pub crate::automations::prompts::devices::Request,
+);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptDevicesReply(
+    #[serde(with = "automation_reply_json")] pub crate::automations::prompts::devices::Reply,
+);
+
+impl Operation for PromptDevices {
+    const CAPABILITY: Capability = Capability::PromptDevices;
+    type Reply = PromptDevicesReply;
+
+    /// Choosing the same devices again changes nothing.
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
 /// Lists this computer's current mail-relay link states for linked devices:
 /// see [`crate::device_trust::RelayStatuses`].
 impl Operation for crate::device_trust::RelayStatuses {
@@ -2798,6 +2820,7 @@ mod tests {
             digest: "digest".into(),
         };
         let context = PromptContext {
+            device: None,
             reference: String::new(),
             request: request.clone(),
             provider: crate::agent::Provider::Claude,
@@ -5285,6 +5308,96 @@ mod tests {
             assert_eq!(encoded, vec![3, wire_index, 1]);
             assert_eq!(postcard::from_bytes::<RelayReply>(&encoded).unwrap(), reply);
         }
+    }
+
+    #[test]
+    fn prompt_devices_frames_match_the_recording() {
+        use crate::{
+            automations::prompts::devices::{Device, Devices, Linked, Reply, Request, Standing},
+            device_trust::RelayState,
+        };
+
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. The payload is JSON, so
+        // a field added later must be one an older peer can go without.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/automation.prompt_devices.v1.json");
+        let automation = uuid::Uuid::from_u128(1);
+        let requests = [
+            Request::Read { automation },
+            Request::Choose {
+                automation,
+                every: true,
+                devices: vec!["laptop".into()],
+            },
+            Request::Linked {
+                device: "laptop".into(),
+            },
+        ];
+        let device = |standing, connection| Device {
+            device: format!("{standing:?}"),
+            standing,
+            connection,
+        };
+        let replies = [
+            Reply::Devices(Devices {
+                every: true,
+                devices: vec![
+                    device(Standing::NotChosen, None),
+                    device(Standing::Unconfirmed, None),
+                    device(Standing::Telling, Some(RelayState::NeedsUpdate)),
+                    device(Standing::Allowed, Some(RelayState::Connected)),
+                    device(Standing::Stopped, None),
+                ],
+            }),
+            Reply::Linked(Linked {
+                automations: vec!["Permission reviewer".into()],
+                confirmed: true,
+            }),
+        ];
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = PromptDevices::CAPABILITY;
+        let framed = |envelope: &NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let requests: Vec<String> = requests
+            .into_iter()
+            .map(|request| {
+                let payload = PromptDevices(request.clone());
+                let sent = NamedEnvelope::new(311, 42, proof.clone(), feature, payload).unwrap();
+                assert_eq!(sent.decode_payload::<PromptDevices>().unwrap().0, request);
+                framed(&sent)
+            })
+            .collect();
+        let responses: Vec<String> = replies
+            .into_iter()
+            .map(|reply| {
+                let payload = PromptDevicesReply(reply.clone());
+                let sent = NamedEnvelope::new(311, 42, proof.clone(), feature, payload).unwrap();
+                assert_eq!(
+                    sent.decode_payload::<PromptDevicesReply>().unwrap().0,
+                    reply
+                );
+                framed(&sent)
+            })
+            .collect();
+        let current = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests,
+            "responses": responses,
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, text).unwrap();
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(recorded, current);
     }
 
     #[test]

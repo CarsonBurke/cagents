@@ -82,6 +82,7 @@ fn request(id: &str) -> chat::Request {
 
 fn decision(session: TerminalId, automation: Option<Uuid>, at_ms: u64) -> Decision {
     Decision {
+        device: None,
         id: Uuid::new_v4(),
         session,
         request_id: format!("r{at_ms}"),

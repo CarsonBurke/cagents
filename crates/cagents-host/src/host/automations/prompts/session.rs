@@ -247,6 +247,7 @@ pub(super) fn context(
             .map_err(Undescribed::MovedOn)?
     };
     let described = shared::PromptContext {
+        device: None,
         reference,
         request: shared::without_secrets(request),
         provider: launch.provider,

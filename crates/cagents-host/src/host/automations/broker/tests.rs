@@ -138,6 +138,7 @@ fn a_tick_leaves_a_merges_first_command_to_the_thread_starting_it() {
             automation.execution_revision,
             merge.trigger(Uuid::new_v4()),
             &merge.input(),
+            None,
             &AccountRoute::Saved,
         )
         .unwrap();
@@ -183,6 +184,7 @@ fn an_unsent_prompt_answering_firing_is_skipped_while_launching_and_failed_once_
                 prompts: 1,
             },
             "Review pending prompt",
+            None,
             &AccountRoute::Saved,
         )
         .unwrap();

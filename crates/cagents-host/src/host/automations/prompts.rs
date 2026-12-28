@@ -16,6 +16,7 @@
 //! other: they reuse its agent or start a new one as it says, show in its
 //! history, and stop when it is turned off.
 
+mod devices;
 mod ledger;
 pub(in crate::host) mod remote;
 mod session;
@@ -95,6 +96,7 @@ pub(in crate::host) fn start(host: &SharedHost) -> Result<Answering, String> {
         marks: Mutex::default(),
         started_ms: chat::now_ms().unwrap_or(u64::MAX),
         asked: Mutex::default(),
+        devices: Default::default(),
     }));
     let owner = handle.clone();
     let thread = std::thread::Builder::new()
@@ -121,8 +123,37 @@ pub(in crate::host) fn wake(host: &SharedHost) {
 pub(in crate::host) fn automations_changed(host: &SharedHost) {
     host.services().prompt_offers().changed();
     if let Some(handle) = handle(host) {
+        handle.0.devices.changed();
         handle.wake();
     }
+}
+
+/// Tells it which linked devices' prompts to decide may have changed. Nothing
+/// more is asked of one no longer chosen once this returns.
+pub(in crate::host) fn devices_changed(host: &SharedHost) {
+    let Some(handle) = handle(host) else {
+        return;
+    };
+    handle.0.devices.changed();
+    let followed = agent_execution::registry(host).and_then(|registry| {
+        let answerers = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .prompt_answerers()?;
+        handle.0.devices.follow(&handle, &registry, &answerers);
+        Ok(())
+    });
+    if let Err(error) = followed {
+        tracing::warn!(%error, "cannot tell which devices' prompts to answer; trying again");
+        handle.wake();
+    }
+}
+
+/// How the connection to each device whose prompts are decided here stands.
+pub(in crate::host) fn device_connections(
+    host: &SharedHost,
+) -> BTreeMap<String, crate::device_trust::RelayState> {
+    handle(host).map_or_else(BTreeMap::new, |handle| handle.0.devices.connections())
 }
 
 fn handle(host: &SharedHost) -> Option<Handle> {
@@ -141,6 +172,7 @@ impl Drop for Answering {
             host.services()
                 .clear_prompt_answering_if(|handle| Arc::ptr_eq(&handle.0, &self.handle.0));
         }
+        self.handle.0.devices.close();
         self.handle.0.wake.stop();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -166,6 +198,8 @@ struct Inner {
     /// The automations the person asked to answer what waits now, until the
     /// next look gives it to them.
     asked: Mutex<BTreeSet<Uuid>>,
+    /// The linked devices whose prompts the automations here decide.
+    devices: devices::Devices,
 }
 
 /// A message on its way to a session from a person's client.
@@ -628,6 +662,7 @@ impl Handle {
                 settled_generation,
             )
         };
+        self.0.devices.follow(self, &registry, &answerers);
         let broker = host.services().automations();
         let mut work = self.work();
         // One turned off, edited or removed since the last look stops; what
@@ -1031,6 +1066,7 @@ impl Handle {
             answerer.execution_revision,
             count,
             &shared::input(&contexts),
+            None,
         )?;
         if !firing.state.is_active() {
             let state = firing.state_label().to_lowercase();
@@ -1830,6 +1866,7 @@ fn still_shown(host: &SharedHost, settled: Vec<Settled>) -> Vec<PromptRef> {
 fn decision(key: &Key, request: &chat::Request, by: By, now: u64) -> Decision {
     Decision {
         id: Uuid::new_v4(),
+        device: None,
         session: key.0,
         request_id: request.id.clone(),
         prompt: shared::title(request),
@@ -2255,6 +2292,7 @@ mod tests {
             marks: Default::default(),
             started_ms,
             asked: Default::default(),
+            devices: Default::default(),
         }));
         host.services()
             .set_prompt_answering(Some(answering.clone()));

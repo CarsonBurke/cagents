@@ -525,7 +525,7 @@ pub(super) fn interruption_pauses(db: &Connection, firing: &Firing) -> Result<bo
     {
         return Ok(false);
     }
-    let definition = read_definition(db, firing.automation, firing.revision)?;
+    let definition = firing_definition(db, firing)?;
     Ok(!definition.when.outlives_interruption())
 }
 
@@ -1165,7 +1165,7 @@ impl Registry {
             .map_err(|e| e.to_string())?
             .ok_or(RUN_DETAILS_EXPIRED)?;
         let mut firing = read_firing(&self.db, id)?;
-        let mut definition = read_definition(&self.db, firing.automation, firing.revision)?;
+        let mut definition = firing_definition(&self.db, &firing)?;
         if firing.name.is_empty() {
             firing.name = definition.name.clone();
         }
@@ -1595,7 +1595,7 @@ impl Registry {
                     "Automation session changed before its ownership could be released".into(),
                 );
             }
-            let definition = read_definition(&tx, automation.id, firing.revision)?;
+            let definition = firing_definition(&tx, &firing)?;
             // Its chat is let go of as a fresh run's is.
             let fresh = definition.session_mode == SessionMode::Fresh || unopened;
             let fresh_chat = fresh
@@ -3845,7 +3845,7 @@ impl Registry {
                     "This request ID already belongs to another automation revision".into(),
                 );
             }
-            let definition = read_definition(&tx, id, firing.revision)?;
+            let definition = firing_definition(&tx, &firing)?;
             let target_identity = read_target_identity(&tx, id, firing.revision)?;
             return Ok(Claimed {
                 firing,
@@ -3989,7 +3989,8 @@ impl Registry {
             agreed_command,
             trigger_source: trigger_source.map(str::to_owned),
         };
-        let definition = automation.definition.clone();
+        let mut definition = automation.definition.clone();
+        keep_apart(&mut definition, &firing);
         let was_enabled = automation.enabled;
         if !project_open {
             firing.state = FiringState::Failed;
@@ -4171,7 +4172,7 @@ impl Registry {
             firing.diagnostic = None;
             None
         } else {
-            let definition = read_definition(&tx, firing.automation, firing.revision)?;
+            let definition = firing_definition(&tx, &firing)?;
             let key = read_occurrence_key(&tx, firing.id)?;
             accept_firing(
                 &tx,
@@ -4315,7 +4316,7 @@ impl Registry {
             tx.commit().map_err(|error| error.to_string())?;
             return Ok(UnlaunchedPrecheck::Settled);
         }
-        let definition = read_definition(&tx, firing.automation, firing.revision)?;
+        let definition = firing_definition(&tx, &firing)?;
         if definition.precheck.is_none() {
             return Err("Precheck firing has no precheck command in its definition".into());
         }
@@ -4393,7 +4394,7 @@ impl Registry {
         }
         let waiting = firing.diagnostic.clone();
         let accepted = if still_current(&automation, &firing) {
-            let definition = read_definition(&tx, firing.automation, firing.revision)?;
+            let definition = firing_definition(&tx, &firing)?;
             let key = read_occurrence_key(&tx, firing.id)?;
             accept_firing(
                 &tx,
@@ -5233,6 +5234,21 @@ fn read_target_identity(
         )
         .map_err(|error| error.to_string())?;
     decode(&record)
+}
+
+/// The definition `firing` runs with.
+fn firing_definition(db: &Connection, firing: &Firing) -> Result<Definition, String> {
+    let mut definition = read_definition(db, firing.automation, firing.revision)?;
+    keep_apart(&mut definition, firing);
+    Ok(definition)
+}
+
+/// Another computer's prompts get a conversation of their own: what it says
+/// there never reaches the run that decides this one's, or a third's.
+fn keep_apart(definition: &mut Definition, firing: &Firing) {
+    if firing.asked_by().is_some() {
+        definition.session_mode = crate::automations::SessionMode::Fresh;
+    }
 }
 
 fn read_definition(db: &Connection, id: Uuid, revision: u64) -> Result<Definition, String> {

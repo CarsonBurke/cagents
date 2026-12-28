@@ -67,6 +67,7 @@ impl Device {
             marks: Default::default(),
             started_ms: 0,
             asked: Default::default(),
+            devices: Default::default(),
         }));
         host.services()
             .set_prompt_answering(Some(answering.clone()));
@@ -496,7 +497,19 @@ fn what_a_linked_computer_says_takes_one_short_line_of_the_history() {
         assert_eq!(device.serve(leave), Reply::Left);
     };
 
-    leave(first, Some(long.clone()));
+    // Sent on several connections at once, it is still one record.
+    std::thread::scope(|scope| {
+        let prompt = device.prompt(first);
+        for _ in 0..4 {
+            let (prompt, why) = (prompt.clone(), Some(long.clone()));
+            let by = reviewer().automation;
+            let device = &device;
+            scope.spawn(move || {
+                let left = device.serve(Request::Leave { by, prompt, why });
+                assert_eq!(left, Reply::Left);
+            });
+        }
+    });
     let (outcome, said) = reason(first);
     assert_eq!(outcome, Outcome::Failed);
     assert!(said.starts_with("No ") && said.contains("u{1b}"), "{said}");
