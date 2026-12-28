@@ -12,7 +12,7 @@ use crate::{
     worktree_content::{Blocker, Verdict},
     worktree_deletion::{Confirmed, Content, Reply, Request, Review, SessionKind},
 };
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Reviews and deletions this window has running at once. Each review reads a
 /// whole worktree, and the daemon refuses more removals than it can reserve,
