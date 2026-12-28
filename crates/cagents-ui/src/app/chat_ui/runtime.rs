@@ -751,12 +751,16 @@ impl Runtime {
     }
 
     /// The draft's attachments leave with the draft, when it is sent or held,
-    /// and so does what the restored-messages notice said about it.
+    /// and so does what the restored-messages notice said about it. What the
+    /// notice says stayed out of the draft hasn't gone anywhere, so that stays.
     /// Their previews stay: the message they leave with shows them until
     /// the conversation has it, and the next sync lets them go.
     pub(in crate::app) fn take_attachments(&mut self) -> Vec<Attachment> {
         self.clear_composer_notes();
-        self.restored_waiting = None;
+        self.restored_waiting = self
+            .restored_waiting
+            .take()
+            .and_then(RestoredWaiting::without_draft);
         self.opening_attachment = None;
         let attachments = std::mem::take(&mut self.attachments);
         self.forget_unused_reference_counts();

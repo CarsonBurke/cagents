@@ -4281,9 +4281,7 @@ impl Cagents {
                 } else {
                     "Copied messages"
                 };
-                text_copy::invalidate();
-                self.status = Some(TransientNotice::success(Raised::Asked, said));
-                return iced::clipboard::write(text).map(cosmic::Action::App);
+                return copy_saying(text, said);
             }
             Action::DismissRestoredWaiting(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {

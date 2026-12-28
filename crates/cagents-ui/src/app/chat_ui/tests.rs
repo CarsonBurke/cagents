@@ -27570,6 +27570,7 @@ fn prompt_worded(id: &str, frame: TaskFrame) -> chat::QueuedMessage {
 /// pass it off as theirs. The composer says only that it was there.
 #[test]
 fn a_message_another_agent_sent_stays_out_of_the_draft() {
+    let _context = text_copy::isolated_context();
     let mut queue = saved_queue();
     // An earlier helper words it as it was.
     queue.insert(1, prompt_worded("queued-3", TaskFrame::Short));
@@ -27598,19 +27599,39 @@ fn a_message_another_agent_sent_stays_out_of_the_draft() {
     );
     // The person can have pasted it, so it can be copied as it was.
     let copy = app.handle_chat_ui(Action::CopyLeftOutMessages(target));
-    let mut effects = iced::runtime::task::into_stream(copy).unwrap();
-    assert!(matches!(
-        cosmic::iced::futures::executor::block_on(cosmic::iced::futures::StreamExt::next(
-            &mut effects
-        )),
-        Some(iced::runtime::Action::Clipboard(iced::runtime::clipboard::Action::Write { contents, .. }))
-            if contents == sent.text
-    ));
+    assert_eq!(answer_text_write(&mut app, copy, Ok(())), sent.text);
     let runtime = app.chat_runtime_mut(target).unwrap();
     // It says nothing of the draft, so it stays when that is cleared.
     runtime.composer_action(text_editor::Action::SelectAll);
     runtime.composer_action(text_editor::Action::Edit(text_editor::Edit::Backspace));
     assert!(runtime.restored_waiting.is_some());
+}
+
+/// Sending the draft takes with it only what the notice said of the draft. What
+/// was left out of it is still there to copy.
+#[test]
+fn a_left_out_message_can_be_copied_after_the_draft_is_sent() {
+    let _context = text_copy::isolated_context();
+    let sent = prompt_of_its_owner("queued-3");
+    let mut queue = saved_queue();
+    queue.push(sent.clone());
+    let (mut app, card) = reopen_with_saved_queue("old", queue, vec![]);
+    let target = chat_runtime(&app, card).target;
+    assert_eq!(
+        chat_runtime(&app, card)
+            .restored_waiting
+            .as_ref()
+            .map(|notice| (notice.count, notice.others.len())),
+        Some((2, 1))
+    );
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+    settle(&mut app, card, Ok(()));
+    let notice = chat_runtime(&app, card).restored_waiting.as_ref().unwrap();
+    assert_eq!(notice.count, 0);
+    assert_eq!(notice.others, [sent.text.as_str()]);
+    let copy = app.handle_chat_ui(Action::CopyLeftOutMessages(target));
+    assert_eq!(answer_text_write(&mut app, copy, Ok(())), sent.text);
 }
 
 /// The person's own words beside a sender's come back: a message counts as
