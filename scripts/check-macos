@@ -9,11 +9,12 @@
 # The `mise run check:macos:LANE` tasks pass the lane's arguments from
 # mise.toml's [vars], followed by --all-targets or the caller's own. With
 # --gate, as scripts/rust-ci runs it on GitHub's machines, PATH takes the build
-# gate's place and warnings are named without failing the check.
+# gate's place, and it only compiles: lints are left out, and warnings are named
+# without failing the check.
 set -eu
-gate=
+gate= does=clippy
 if [ "${1-}" = --gate ] && [ "$#" -ge 2 ]; then
-    gate=$2
+    gate=$2 does=check
     shift 2
 fi
 [ "$#" -ge 1 ] || { echo "usage: scripts/check-macos CARGO ARGS... (see mise run check:macos:host)" >&2; exit 2; }
@@ -21,7 +22,7 @@ fi
 # and runs on the build host in that host's copy of this directory, so run
 # from the checkout root, where the wrappers' paths below hold.
 cd "$(dirname "$0")/.."
-exec scripts/cargo-lane ${gate:+--allow-warnings --gate "$gate"} clippy --target aarch64-apple-darwin \
+exec scripts/cargo-lane ${gate:+--allow-warnings --gate "$gate"} "$does" --target aarch64-apple-darwin \
     --config 'env.CC_aarch64_apple_darwin.value="scripts/darwin-cc"' \
     --config 'env.CC_aarch64_apple_darwin.relative=true' \
     --config 'env.AR_aarch64_apple_darwin.value="scripts/darwin-ar"' \

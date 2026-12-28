@@ -24,8 +24,8 @@ quickly, and nothing here waits for tests. One check runs on the branch first:
 whether what a release ships of it still compiles for a Mac, which nobody sees on
 Linux and which stops a release for as long as it takes to mend. --dry-run starts
 it on GitHub, after each push, for a change to what the cli, host or ui lane
-builds. A landing refuses an error main doesn't have, and waits up to six minutes for
-an answer; without one it says so and lands. Everything else this checks takes
+builds. A landing refuses an error main doesn't have, and waits up to a minute for
+an answer on its way; without one it says so and lands. Everything else this checks takes
 seconds and is what a later test of main would not undo.
 
 The merge is pinned to the head it read, or --expect-head's, and the merge with
@@ -223,6 +223,10 @@ def say(message):
 
 def sleep(seconds):
     time.sleep(seconds)
+
+
+def clock():
+    return time.monotonic()
 
 
 def git_environment():
@@ -718,9 +722,9 @@ SENTINEL_MAX_AGE = 24 * 60 * 60
 # A change to a lane of at least this many lines is worth a run of it before it lands. None of 12
 # that broke main's tests in December 2026 was smaller, as almost half of all landings were.
 LARGE_CHANGE = 200
-# How often a landing looks whether its change compiles for a Mac, in seconds, and how many times.
-# From main's output that takes one to five minutes with the machine's setup.
-MACOS_LOOK, MACOS_LOOKS = 20, 18
+# How often a landing looks for an answer on its way whether its change compiles for a Mac, and for
+# how long, in seconds. Most have one by then: the median PR lands 13 minutes after its last push.
+MACOS_LOOK, MACOS_WAIT = 20, 60
 # Of a failed run's tests or errors, how many are named.
 FAILURES_SHOWN = 8
 DEPENDENCY_KINDS = ("dependencies", "dev-dependencies", "build-dependencies")
@@ -1176,27 +1180,44 @@ class Change:
 
 
 def errors_for_a_mac(ask, run):
-    """The errors RUN of rust-macos.yml found in the code, or None when it judged nothing."""
+    """What RUN of rust-macos.yml says of the errors it found in the code, and each one's file and
+    message, or None when it judged nothing."""
     _, lines, verdict = sentinel.github_runs.job_log(ask.repository, ask.job(run), {})
-    return lines if verdict and verdict["result"] == "failed" else None
+    if not verdict or verdict["result"] != "failed":
+        return None
+    return lines, {(error["path"], error["message"]) for error in verdict["diagnostics"]}
 
 
-def main_fails_for_a_mac(root, ask, base):
-    """Whether main already failed at BASE, by the newest run of it that judged what BASE has."""
-    for run in ask.runs(event="push", branch=BASE, status="completed"):
-        if run["conclusion"] not in ("success", "failure") or git(
-                root, "merge-base", "--is-ancestor", run["head_sha"], base, check=False).returncode:
+def main_for_a_mac(root, ask, base, errors):
+    """Whether ERRORS are main's own: `failed` if so, `passed` if not, and `unknown` while no run has
+    judged a main with BASE, where the branch left it, but one is going to. Commits that land
+    together share a run, so BASE itself seldom has one."""
+    def reaches(older, newer):
+        return git(root, "merge-base", "--is-ancestor", older, newer, check=False).returncode
+
+    unfinished = covered = False
+    for run in ask.runs(event="push", branch=BASE):
+        commit = run["head_sha"]
+        has_base = reaches(base, commit) != 1  # A commit that isn't here yet landed since, so it has.
+        if run["status"] != "completed":
+            unfinished |= has_base
             continue
-        if run["conclusion"] == "success":
-            return False
-        if errors_for_a_mac(ask, run):
-            return True
-    return False
+        found = errors_for_a_mac(ask, run) if run["conclusion"] == "failure" else None
+        if not found and run["conclusion"] != "success":
+            continue
+        # What main had before the branch left it broke the branch too, whatever that shows of it.
+        before = reaches(commit, base) == 0
+        if found and (before or errors <= found[1]):
+            return "failed"
+        covered |= has_base
+        if before:
+            break
+    return "unknown" if unfinished and not covered else "passed"
 
 
 def check_macos(root, repository, number, branch, change, dry_run):
     """Refuse a change that no longer compiles for a Mac though main does. A dry run has GitHub
-    find out, and a landing waits a while for the answer."""
+    find out. A landing uses the answer that is there, and waits a moment for one on its way."""
     touched = set(change.lanes) & set(rust_ci.MACOS_LANES)
     if not touched:
         return
@@ -1204,7 +1225,7 @@ def check_macos(root, repository, number, branch, change, dry_run):
     if git(root, "cat-file", "-e", f"{change.head}:{workflow}", check=False).returncode:
         say(f"#{number}'s branch is from before {workflow}, so nothing says whether it compiles for a Mac; merge {BASE} into it")
         return
-    ask, started = rust_ci.MacosRequests(root, repository), False
+    ask = rust_ci.MacosRequests(root, repository)
 
     def answers(run):
         """Whether what RUN says holds for the head. An error it found in another commit may have
@@ -1215,38 +1236,46 @@ def check_macos(root, repository, number, branch, change, dry_run):
 
     without = f"so nothing says whether #{number} compiles for a Mac"
     try:
-        for look in range(MACOS_LOOKS + 1):
-            run = next(filter(answers, ask.runs(event="workflow_dispatch", branch=branch)), None)
-            if run and run["status"] == "completed":
-                break
-            if not run and not started:
-                ask.start(branch)
-                started = True
-                say(f"having GitHub see whether #{number} compiles for a Mac, which takes one to five minutes")
-            if dry_run:
-                if run:
-                    say(f"GitHub is still seeing whether #{number} compiles for a Mac: {run['html_url']}")
+        run = next(filter(answers, ask.runs(event="workflow_dispatch", branch=branch)), None)
+        if not run and dry_run:
+            ask.start(branch)
+            say(f"having GitHub see whether #{number} compiles for a Mac; run this again in one to five minutes for the answer")
+            return
+        if not run:
+            say(f"no dry run had GitHub check this head, {without}")
+            return
+        if dry_run and run["status"] != "completed":
+            say(f"GitHub is still seeing whether #{number} compiles for a Mac: {run['html_url']}")
+            return
+        deadline = clock() + MACOS_WAIT
+        while run["status"] != "completed":
+            if (left := deadline - clock()) <= 0:
+                say(f"GitHub is not done yet, {without}: {run['html_url']}")
                 return
-            if look == MACOS_LOOKS:
-                say(f"GitHub had no answer in {MACOS_LOOK * MACOS_LOOKS // 60} minutes, {without}" + (f": {run['html_url']}" if run else ""))
-                return
-            sleep(MACOS_LOOK)
+            sleep(min(MACOS_LOOK, left))
+            # One that is slow to answer doesn't make the landing wait longer.
+            ask.timeout = max(1, min(rust_ci.GITHUB_TIMEOUT, deadline - clock()))
+            run = ask.read(f"actions/runs/{run['id']}")
+        ask.timeout = rust_ci.GITHUB_TIMEOUT
         if run["conclusion"] == "success":
             return
-        if not (errors := errors_for_a_mac(ask, run)):
+        if not (failed := errors_for_a_mac(ask, run)):
             say(f"{run['html_url']} ended without a verdict, {without}. To repeat it: gh run rerun {run['id']} -R {repository}")
             return
-        inherited = main_fails_for_a_mac(root, ask, change.base)
+        lines, errors = failed
+        main = main_for_a_mac(root, ask, change.base, errors)
     except (rust_ci.Refused, sentinel.github_runs.Refused, OSError, ValueError, KeyError, IndexError) as error:
         say(f"GitHub could not be asked, {without}: {error}")
         return
-    more = [f"and {len(errors) - FAILURES_SHOWN} more"] if len(errors) > FAILURES_SHOWN else []
-    found = f"#{number} does not compile for a Mac, {run['html_url']}:" + "".join(f"\n  {line}" for line in [*errors[:FAILURES_SHOWN], *more])
-    if inherited:
-        say(f"{found}\nThis stops no landing, as {BASE} failed too where this branch left it")
-        return
-    raise Stop(REFUSED, f"{found}\nNo release could be made with it. Mend it and push; "
-               "`mise run check:macos:LANE` finds the same. --allow-red-main lands it anyway")
+    more = [f"and {len(lines) - FAILURES_SHOWN} more"] if len(lines) > FAILURES_SHOWN else []
+    found = f"#{number} does not compile for a Mac, {run['html_url']}:" + "".join(f"\n  {line}" for line in [*lines[:FAILURES_SHOWN], *more])
+    if main == "failed":
+        say(f"{found}\nThis stops no landing, as {BASE} fails too")
+    elif main == "unknown":
+        say(f"{found}\nThis stops no landing, as nothing says yet whether {BASE} fails too")
+    else:
+        raise Stop(REFUSED, f"{found}\nNo release could be made with it. Mend it and push; `mise run check:macos:LANE` finds the "
+                   f"same. If this isn't yours, merge {BASE}. --allow-red-main lands it anyway")
 
 
 def tell_lane_runs(root, repository, number, branch, change):
@@ -1853,6 +1882,7 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
         refusals.stop()
     superseded = set()
     fixes = []
+    asked_macos = False
     with landing_lock(root, repository, number), refusals.told():
         for attempt in range(SYNC_ROUNDS):
             pr = settled(repository, number)
@@ -1890,12 +1920,6 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
             # Before sync can push anything for a branch that would be refused.
             if not dry_run:
                 refusals.stop()
-            if attempt == 0 and not allow_red_main:
-                # Last, as a landing may wait for it.
-                with refusals.gather():
-                    check_macos(root, repository, number, branch, change, dry_run)
-                if not dry_run:
-                    refusals.stop()
             target = sync(root, branch, head, main, expect_head is None and (update or dirty), dry_run)
             if dirty and expect_head is not None:
                 raise Stop(CONFLICT, f"GitHub reports #{number} at {head[:12]} conflicting with {BASE}, though Git "
@@ -1917,6 +1941,13 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
             with refusals.gather():
                 if check_merged_tree(root, number, target, allow_same_name) == "conflict":
                     continue
+            if not dry_run:
+                refusals.stop()
+            if not allow_red_main and not asked_macos:
+                asked_macos = True
+                # Last, as a landing may wait for it.
+                with refusals.gather():
+                    check_macos(root, repository, number, branch, change, dry_run)
             refusals.stop()
             if dry_run:
                 say(f"dry run: would merge {target[:12]} as:")

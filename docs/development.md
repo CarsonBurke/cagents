@@ -2897,8 +2897,8 @@ Code that only a Mac compiles, or that stops compiling only there, looks fine in
 Linux lane, and a release then stops when its Mac build does. `Rust for a Mac`,
 `.github/workflows/rust-macos.yml`, finds it before the landing. One Linux runner
 compiles what a release ships of the `cli`, `host` and `ui` lanes for Apple Silicon, as
-`mise run check:macos:LANE -- --lib --bins` does on `fw16`. It leaves warnings and
-tests' code, which stop no release, to the main build sentinel.
+`mise run check:macos:LANE -- --lib --bins` does on `fw16`, but without Clippy. It leaves
+lints, warnings and tests' code, which stop no release, to the main build sentinel.
 
 `scripts/land-pr NUMBER --dry-run` starts it at the branch's head when the change touches
 one of those lanes, and says on its next run what came of it. From what `main`'s last
@@ -3564,10 +3564,12 @@ they take GitHub up to 20 minutes, beside the review. Nothing waits for them.
 For a change of any size to what the `cli`, `host` or `ui` lane builds, it starts
 [the check for a Mac](#whether-a-change-compiles-for-a-mac). Run it again a few minutes
 later for the answer. The landing refuses a change with an error there, unless `main`
-already failed where the branch left it. A pass holds for later heads until the change
-to those lanes differs; an error only for the head that has it. If the check is still
-running, the landing waits for it, six minutes at most. After that, or when a run ended
-without judging the code, it says that nothing is known and lands. `--allow-red-main`
+failed before the branch left it, or a run of `main` since found the same errors. It
+also lands while the first run of `main` that has the branch's base is still going. If the
+error isn't yours, merge `main` in. A pass holds for later heads until the change to
+those lanes differs; an error only for the head that has it. The landing doesn't start
+the check. It waits a minute at most for one that is running, and without an answer it
+says so and lands: the sentinel then finds what slipped through. `--allow-red-main`
 lands without asking.
 
 ```sh

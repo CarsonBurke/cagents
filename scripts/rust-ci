@@ -262,15 +262,16 @@ class Requests:
     """What GitHub says of the Rust workflow's runs, for `request`."""
 
     WORKFLOW = warm_target.WORKFLOW
+    timeout = GITHUB_TIMEOUT
 
     def __init__(self, root, repository=REPOSITORY):
         self.root, self.repository, self.workflow = root, repository, Path(self.WORKFLOW).name
 
     def github(self, *arguments):
         try:
-            result = subprocess.run(["gh", *arguments], cwd=self.root, capture_output=True, text=True, timeout=GITHUB_TIMEOUT)
+            result = subprocess.run(["gh", *arguments], cwd=self.root, capture_output=True, text=True, timeout=self.timeout)
         except subprocess.TimeoutExpired as error:
-            raise Unread(f"gh {arguments[0]} did not answer in {GITHUB_TIMEOUT} seconds") from error
+            raise Unread(f"gh {arguments[0]} did not answer in {self.timeout:.0f} seconds") from error
         if result.returncode:
             raise Unread(result.stderr.strip() or f"gh {arguments[0]} exited {result.returncode}")
         return result.stdout
@@ -462,8 +463,8 @@ def shipped_command(root, lane):
 
 
 def macos_command(root, lane):
-    """What `mise run check:macos:LANE` runs for what ships, with the machine's own Cargo.
-    Tests' code and warnings stop no release, and main's sentinel reports them."""
+    """What `mise run check:macos:LANE` runs for what ships, with the machine's own Cargo and
+    without Clippy. Tests' code and lints stop no release, and main's sentinel reports them."""
     return [str(root / "scripts/check-macos"), "--gate", "cargo",
             *lane_manifest.load_lanes(root)[lane].raw_args, "--lib", "--bins"]
 
@@ -474,8 +475,10 @@ def check_macos(root, out):
     statuses, logs = [], []
     for lane in MACOS_LANES:
         log = out / f"{MACOS}-{lane}.log"
+        environment = {**lane_environment(lane), "CARGO_BUILD_JOBS": str(os.cpu_count())}
+        del environment["RUSTC_WORKSPACE_WRAPPER"]  # Clippy, whose errors no release has.
         # One target directory serves all three, so they go in turn, on every core.
-        statuses.append(run(macos_command(root, lane), log, {**lane_environment(lane), "CARGO_BUILD_JOBS": str(os.cpu_count())}))
+        statuses.append(run(macos_command(root, lane), log, environment))
         logs.append(read(log))
     found = macos_verdict(git(root, "rev-parse", "HEAD").strip(), statuses, logs)
     print(json.dumps(found), flush=True)

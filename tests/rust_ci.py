@@ -423,7 +423,8 @@ class Running(unittest.TestCase):
             return status
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, \
                 mock.patch.dict(os.environ, {"RUST_CI_OUT": out, "GITHUB_STEP_SUMMARY": f"{out}/summary"}), \
-                mock.patch.object(ci, "lane_environment", lambda lane: {"LANE": lane, "CARGO_BUILD_JOBS": "2"}), \
+                mock.patch.object(ci, "lane_environment", lambda lane: {
+                    "LANE": lane, "CARGO_BUILD_JOBS": "2", "RUSTC_WORKSPACE_WRAPPER": "clippy-driver"}), \
                 mock.patch.object(ci, "run", run), contextlib.redirect_stdout(io.StringIO()) as shown:
             status = ci.main(["macos"])
             self.assertIn("### macos: ", Path(out, "summary").read_text())
@@ -468,7 +469,7 @@ class Running(unittest.TestCase):
                 return subprocess.run([str(scripts / "check-macos"), *arguments], capture_output=True, text=True, check=True).stdout.split("\n")
             self.assertEqual(lane("--locked")[:3], ["clippy", "--target", "aarch64-apple-darwin"])
             gated = lane("--gate", "my cargo", "--locked", "--lib")
-            self.assertEqual(gated[:4], ["--allow-warnings", "--gate", "my cargo", "clippy"])
+            self.assertEqual(gated[:4], ["--allow-warnings", "--gate", "my cargo", "check"])
             self.assertEqual(gated[-3:], ["--locked", "--lib", ""])
 
     def test_the_build_leaves_warnings_to_the_test_step_which_fails_on_them(self):
