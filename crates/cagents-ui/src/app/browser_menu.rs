@@ -337,18 +337,13 @@ impl Cagents {
 
     /// Whether the page under `card` has history to go back or forward in.
     fn browser_menu_history(&self, card: CardId) -> (bool, bool) {
-        let session = self
-            .browser_stand_in(card)
-            .or_else(|| match &self.card_state(card)?.kind {
-                CardKind::Browser(session) => Some(session),
-                _ => None,
-            });
-        session.map_or((false, false), |session| {
-            (
-                session.history_index > 0,
-                session.history_index.saturating_add(1) < session.history.len(),
-            )
-        })
+        self.browser_session(card)
+            .map_or((false, false), |session| {
+                (
+                    session.history_index > 0,
+                    session.history_index.saturating_add(1) < session.history.len(),
+                )
+            })
     }
 
     /// The menu drawn in popup `popup`, while it is the open one's.
@@ -788,6 +783,7 @@ pub(super) mod tests {
                 driven: false,
                 agent_connected: false,
                 opener: None,
+                kept: None,
             })),
         );
         (app, card)

@@ -953,6 +953,7 @@ mod tests {
                 driven: false,
                 agent_connected: false,
                 opener: None,
+                kept: None,
             })),
         );
         let opened = Arc::default();
@@ -1103,6 +1104,7 @@ mod tests {
                 driven: false,
                 agent_connected: false,
                 opener: None,
+                kept: None,
             })),
         );
 

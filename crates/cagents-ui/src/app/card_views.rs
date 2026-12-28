@@ -395,7 +395,7 @@ impl Cagents {
         };
         let browser_session = card.and_then(|card| match &card.kind {
             #[cfg(target_os = "linux")]
-            CardKind::Browser(session) => Some(self.browser_stand_in(id).unwrap_or(session)),
+            CardKind::Browser(session) => Some(self.browser_own_session(id).unwrap_or(session)),
             #[cfg(not(target_os = "linux"))]
             CardKind::Browser(session) => Some(session),
             _ => None,

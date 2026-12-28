@@ -1245,6 +1245,7 @@ impl Cagents {
                     && session.current_url != url
                 {
                     session.current_url = url;
+                    self.save_kept_page(id);
                     durable_changed = true;
                 }
                 // The person may have gone somewhere in a pane that stood in
@@ -1272,6 +1273,7 @@ impl Cagents {
                 {
                     session.history = entries;
                     session.history_index = current;
+                    self.save_kept_page(id);
                     durable_changed = true;
                 }
             }

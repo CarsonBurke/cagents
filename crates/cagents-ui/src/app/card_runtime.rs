@@ -152,6 +152,10 @@ pub(super) struct BrowserRuntime {
     pub(super) agent_connected: bool,
     /// The pane whose page opened this one's as a window.
     pub(super) opener: Option<CardId>,
+    /// Where the page is, once another window went somewhere else with the
+    /// tab and the saved session followed that window. It is `None` while the
+    /// saved session is where the page is.
+    pub(super) kept: Option<Box<crate::model::BrowserSession>>,
 }
 
 /// A control of a browser pane's toolbar or find bar.

@@ -2970,6 +2970,7 @@ fn spawn_browser(
             driven,
             agent_connected: false,
             opener: None,
+            kept: None,
             typing: None,
             address_error: false,
             unverified: false,

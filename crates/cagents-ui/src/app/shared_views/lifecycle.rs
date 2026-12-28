@@ -138,7 +138,7 @@ impl Cagents {
     }
 
     #[cfg(test)]
-    pub(super) fn project_shared_view(
+    pub(in crate::app) fn project_shared_view(
         &mut self,
         view: &View,
         owned: &HashSet<CardId>,
@@ -956,6 +956,10 @@ impl Cagents {
                             && match (&*saved, &pane.kind) {
                                 (CardKind::Terminal(a), CardKind::Terminal(b)) => a.id == b.id,
                                 (CardKind::Chat(a), CardKind::Chat(b)) => a.id == b.id,
+                                #[cfg(target_os = "linux")]
+                                (CardKind::Browser(a), CardKind::Browser(b)) if a.id == b.id => {
+                                    self.keep_browser_page(pane.id, a, b)
+                                }
                                 (a, b) => a == b,
                             };
                         if !keeps_reopening

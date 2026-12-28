@@ -146,6 +146,10 @@ Chromium's subprocesses.
   waits for its launcher, the daemon's child, to exit. Each window numbers its own panes, and the host
   translates: a request reaches only panes of the window that sent it, and an
   event only the window its pane is in.
+- A tab open in several windows has a page of its own in each. Going somewhere in
+  one leaves the others' pages, and what was typed in them, where they are
+  (`BrowserRuntime::kept`). The tab's saved session is where a window last went
+  with it, and where a window that opens it later starts.
 - The host ends when the last window closes its socket, and kills its own
   process group if that takes ten seconds, or if its message loop is stuck and
   doesn't notice. A window gives a host that doesn't answer thirty seconds.

@@ -1687,9 +1687,10 @@ selection, pane widths, inspector and scroll positions. Every window shows the s
 chats and terminals, so typing in one, or ending it, shows in all of them. Closing
 a window leaves them running.
 
-Web pages show in every window, with the same sign-ins. Right after an update, a
-window of the old version may still be using the browser. Web pages in the new
-version's windows say so, and open once you close it.
+Web pages show in every window, with the same sign-ins. A web page open in two
+windows is separate in each: going somewhere in one leaves the other where it is.
+Right after an update, a window of the old version may still be using the browser.
+Web pages in the new version's windows say so, and open once you close it.
 
 ## Scheduled automations
 

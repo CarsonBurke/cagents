@@ -765,6 +765,7 @@ fn run_page(app: &mut Cagents, card: CardId, profile: Option<crate::browser::Pro
             profile,
             agent_connected: false,
             opener: None,
+            kept: None,
         })),
     );
 }
@@ -1731,4 +1732,90 @@ fn browser_agent_label_never_falls_back_to_bare_browser() {
             "{unusable:?}"
         );
     }
+}
+
+/// Lists `card` in a view whose pane for it is at `url`, where another window
+/// went, and has the window take that in.
+#[cfg(target_os = "linux")]
+fn goes_elsewhere_in_another_window(app: &mut Cagents, card: CardId, url: &Url) {
+    let mut pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
+    let CardKind::Browser(session) = &mut pane.kind else {
+        unreachable!()
+    };
+    session.current_url = url.clone();
+    session.history.push(url.clone());
+    session.history_index = session.history.len() - 1;
+    let channel = crate::model::ChannelId::new();
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(crate::model::ProjectChannel {
+            id: channel,
+            project_id: crate::model::ProjectId::new(),
+            title: "Preview".into(),
+            title_source: Default::default(),
+            ordinal: 1,
+            shared: true,
+            cards: vec![card],
+            focused: None,
+            checkout: None,
+        });
+    let mut view = View::empty(channel);
+    view.panes.push(pane);
+    drop(app.project_shared_view(&view, &HashSet::from([card])));
+}
+
+#[cfg(target_os = "linux")]
+fn saved_url(app: &Cagents, card: CardId) -> Url {
+    match &app.card_state(card).unwrap().kind {
+        CardKind::Browser(session) => session.current_url.clone(),
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_stays_where_it_is_while_another_window_goes_on_with_its_tab() {
+    use crate::browser::BrowserEvent;
+    let (mut app, card) = running_persons_page();
+    let here = saved_url(&app, card);
+    let mailbox = |app: &Cagents| match app.cards.get(&card) {
+        Some(CardRuntime::Browser(browser)) => std::sync::Arc::as_ptr(&browser.handle.mailbox),
+        _ => panic!("the page must keep running"),
+    };
+    let page = mailbox(&app);
+
+    let there = Url::parse("https://other.test/plan").unwrap();
+    goes_elsewhere_in_another_window(&mut app, card, &there);
+    assert_eq!(mailbox(&app), page, "it is the same page");
+    assert_eq!(saved_url(&app, card), there);
+    assert_eq!(app.browser_session(card).unwrap().current_url, here);
+
+    // The page says again where it is, which sends no window back there.
+    report(&mut app, card, BrowserEvent::UrlChanged(here.clone()));
+    assert_eq!(saved_url(&app, card), there);
+
+    // The person goes on in this window, and the tab with them.
+    let next = Url::parse("https://example.test/next").unwrap();
+    report(&mut app, card, BrowserEvent::UrlChanged(next.clone()));
+    assert_eq!(saved_url(&app, card), next);
+    assert!(app.browser_own_session(card).is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_another_window_comes_back_to_is_the_saved_one_again() {
+    let (mut app, card) = running_persons_page();
+    let CardKind::Browser(here) = app.card_state(card).unwrap().kind.clone() else {
+        unreachable!()
+    };
+    let mut there = here.clone();
+    there.current_url = Url::parse("https://other.test/").unwrap();
+    assert!(app.keep_browser_page(card, &here, &there));
+    assert_eq!(app.browser_own_session(card), Some(&here));
+    assert!(app.keep_browser_page(card, &there, &here));
+    assert!(app.browser_own_session(card).is_none());
+
+    // Without a page there is nothing to keep, and it opens where the tab is.
+    app.cards.insert(card, CardRuntime::Loading);
+    assert!(!app.keep_browser_page(card, &here, &there));
 }

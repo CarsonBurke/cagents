@@ -931,7 +931,7 @@ impl Cagents {
             return CaptionSource::Directory(Cow::Borrowed(directory));
         }
         #[cfg(target_os = "linux")]
-        if let Some(session) = self.browser_stand_in(card.id) {
+        if let Some(session) = self.browser_own_session(card.id) {
             return CaptionSource::Location(Cow::Borrowed(&session.current_url));
         }
         match &card.kind {
@@ -1158,7 +1158,7 @@ impl Cagents {
             // agent's pane is, and any other for the site it shows.
             return self.browser_agent_title(session.id).unwrap_or_else(|| {
                 #[cfg(target_os = "linux")]
-                let session = self.browser_stand_in(card.id).unwrap_or(session);
+                let session = self.browser_own_session(card.id).unwrap_or(session);
                 session.site()
             });
         }

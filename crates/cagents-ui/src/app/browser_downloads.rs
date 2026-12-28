@@ -849,6 +849,7 @@ mod tests {
                 driven: false,
                 agent_connected: false,
                 opener: None,
+                kept: None,
             })),
         );
         (app, card)
