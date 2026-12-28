@@ -16,6 +16,9 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/rust-follow-up.yml"
 COMMIT = "a" * 40
+OTHER_COMMIT = "b" * 40
+RETRY = "Retry lanes lost to runner shutdown"
+CANCEL = "Cancel the automatic release run of a commit whose tests failed"
 RUN_STARTED_AT = "2026-12-26T01:00:00Z"
 
 
@@ -30,7 +33,7 @@ def extract_step_script(workflow_path: Path, step_name: str) -> str:
 
 
 FAKE_GH = r"""#!/usr/bin/python3
-import json, os, sys
+import json, os, subprocess, sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 state = Path(os.environ["FAKE_GH_DIR"])
@@ -38,6 +41,8 @@ args = sys.argv[1:]
 with (state / "calls.jsonl").open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(args) + "\n")
 cfg = json.loads((state / "config.json").read_text(encoding="utf-8"))
+if args[:2] == ["run", "cancel"]:
+    sys.exit(1 if args[2] in cfg.get("uncancellable", []) else 0)
 if args[0] != "api":
     print(f"unexpected gh: {args}", file=sys.stderr)
     sys.exit(1)
@@ -45,9 +50,20 @@ method = "GET"
 if "--method" in args:
     method = args[args.index("--method") + 1]
 slurp = "--slurp" in args
+if "--jq" in args:
+    endpoint = args[1]
+    if endpoint.endswith("/actions/runs/200"):
+        listed = cfg["tests_now"]
+    elif "/release.yml/runs?" in endpoint:
+        listed = {"workflow_runs": cfg["builds"]}
+    elif "/release-macos.yml/runs?" in endpoint:
+        listed = {"workflow_runs": cfg["macs"]}
+    else:
+        sys.exit(f"unexpected endpoint: {endpoint}")
+    sys.exit(subprocess.run(["jq", "-r", args[args.index("--jq") + 1]], input=json.dumps(listed), text=True).returncode)
 endpoint = args[-1]
 if method == "POST" and endpoint.endswith("/rerun-failed-jobs"):
-    sys.exit(0)
+    sys.exit(cfg.get("rerun_exit", 0))
 if method == "POST" and "/issues/" in endpoint and endpoint.endswith("/comments"):
     body = json.loads(sys.stdin.read())
     with (state / "posted.jsonl").open("a", encoding="utf-8") as fh:
@@ -125,9 +141,13 @@ class RustFollowUpWorkflowTests(unittest.TestCase):
                 "RUN_STARTED_AT": started_at,
                 "DISPLAY_TITLE": title,
                 "HEAD_SHA": COMMIT,
+                "COMMIT": COMMIT,
+                "TESTS": str(run_id),
+                "GITHUB_OUTPUT": str(tmp_path / "output"),
                 "REPOSITORY": "CarsonBurke/cagents",
             }
             res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+            self.outputs = (tmp_path / "output").read_text(encoding="utf-8") if (tmp_path / "output").exists() else ""
             calls = (
                 [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
                 if (tmp_path / "calls.jsonl").exists() else []
@@ -232,6 +252,12 @@ class RustFollowUpWorkflowTests(unittest.TestCase):
         res, calls, _ = self._run_step("Retry lanes lost to runner shutdown", cfg)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue(any(c[-1].endswith("/rerun-failed-jobs") for c in calls))
+        self.assertEqual(self.outputs, "reran=true\n")
+
+        # A rerun that GitHub refuses is not said to have started.
+        res_r, _, _ = self._run_step(RETRY, cfg | {"rerun_exit": 1})
+        self.assertNotEqual(res_r.returncode, 0)
+        self.assertEqual(self.outputs, "")
 
         # A cancelled run where all jobs had 0 steps (manual cancel while queued) is NOT retried.
         queued_cancel = {
@@ -290,6 +316,7 @@ class RustFollowUpWorkflowTests(unittest.TestCase):
                 res, calls, _ = self._run_step("Retry lanes lost to runner shutdown", cfg)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertFalse(any(c[-1].endswith("/rerun-failed-jobs") for c in calls))
+                self.assertEqual(self.outputs, "")
 
     def test_does_not_retry_when_superseded_by_newer_full_rust_run(self):
         shutdown_log = (
@@ -312,6 +339,55 @@ class RustFollowUpWorkflowTests(unittest.TestCase):
                 res, calls, _ = self._run_step("Retry lanes lost to runner shutdown", cfg)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertFalse(any(c[-1].endswith("/rerun-failed-jobs") for c in calls))
+                self.assertEqual(self.outputs, "")
+
+    def test_a_build_is_cancelled_only_for_tests_that_failed_and_were_not_rerun(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        # What the retry did is known only after it.
+        self.assertEqual(re.findall(r"(?m)^      - name: (.*)$", text)[-2:], [RETRY, CANCEL])
+        self.assertIn(f"      - name: {RETRY}\n        id: retry\n", text)
+        step = text.split(f"      - name: {CANCEL}\n", 1)[1]
+        condition = " ".join(re.search(r"(?m)^        if: >-\n((?:          .*\n)+)", step).group(1).split())
+        for field, name in (("!cancelled()", "True"), ("github.event.workflow_run.event", "event"),
+                            ("github.event.workflow_run.conclusion", "conclusion"),
+                            ("steps.retry.outcome", "retry"), ("steps.retry.outputs.reran", "reran"), ("&&", "and")):
+            self.assertIn(field, condition)
+            condition = condition.replace(field, name)
+        failed = {"event": "push", "conclusion": "failure", "retry": "success", "reran": ""}
+        for name, changed, cancels in (
+            ("a real failure", {}, True),
+            ("tried three times", {"retry": "skipped"}, True),
+            ("a lost lane that is rerun", {"reran": "true"}, False),
+            ("the retry broke off", {"retry": "failure"}, False),
+            ("passed", {"conclusion": "success", "retry": "skipped"}, False),
+            ("left out or stopped", {"conclusion": "cancelled"}, False),
+            ("not a push's", {"event": "workflow_run"}, False),
+        ):
+            with self.subTest(name):
+                self.assertEqual(eval(condition, {"__builtins__": {}}, failed | changed), cancels)
+
+    def test_failed_tests_cancel_the_automatic_build_of_their_commit_with_its_macs(self):
+        build = {"id": 80, "display_title": f"Qualify {COMMIT}", "status": "in_progress", "triggering_actor": {"type": "Bot"}}
+        mac = {"id": 90, "display_title": f"Apple Silicon {COMMIT} for run 80", "status": "in_progress"}
+        usual = {"tests_now": {"status": "completed", "conclusion": "failure"}, "builds": [build], "macs": [mac]}
+        for name, changed, cancelled in (
+            ("at work", {}, ["80", "90"]),
+            ("waiting its turn", {"builds": [build | {"status": "pending"}], "macs": []}, ["80"]),
+            ("ended", {"builds": [build | {"status": "completed"}]}, []),
+            ("somebody's own", {"builds": [build | {"triggering_actor": {"type": "User"}}]}, []),
+            ("another commit's", {"builds": [build | {"display_title": f"Qualify {OTHER_COMMIT}"}]}, []),
+            ("a run for the tip", {"builds": [build | {"display_title": "Release", "head_sha": COMMIT}]}, []),
+            ("its Macs ended", {"macs": [mac | {"status": "completed"}]}, ["80"]),
+            ("another run's Macs", {"macs": [mac | {"display_title": f"Apple Silicon {COMMIT} for run 81"}]}, ["80"]),
+            ("it just ended", {"uncancellable": ["80"]}, ["80", "90"]),
+            ("the tests were run again", {"tests_now": {"status": "in_progress", "conclusion": None}}, []),
+            ("and passed", {"tests_now": {"status": "completed", "conclusion": "success"}}, []),
+        ):
+            with self.subTest(name):
+                res, calls, _ = self._run_step(CANCEL, usual | changed)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual([c[2:] for c in calls if c[:2] == ["run", "cancel"]],
+                                 [[run, "-R", "CarsonBurke/cagents"] for run in cancelled])
 
 
 if __name__ == "__main__":
