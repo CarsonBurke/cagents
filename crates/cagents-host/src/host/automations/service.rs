@@ -588,8 +588,14 @@ fn retire_reuse_under_control(
     };
     let registry = agent_execution::registry(host)?;
     let run = {
-        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        if registry.agent(agent)?.closed {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let kept = registry.agent(agent)?;
+        if kept.closed {
+            return Ok(());
+        }
+        // A person who used the chat may still be at it.
+        if registry.person_uses_kept_chat(&kept)? {
+            registry.give_kept_chat_away(agent)?;
             return Ok(());
         }
         registry.latest_agent_run(agent)?
@@ -684,7 +690,8 @@ pub(in crate::host) struct ReuseRetirement {
 
 /// Stops the idle agents automations keep for their next run once they
 /// have waited longer than their automation's reuse time, as a fresh run's
-/// agent is stopped, so that next run starts a new conversation; `only`
+/// agent is stopped, so that next run starts a new conversation. A chat that a
+/// person used becomes theirs instead, once nothing is under way there. `only`
 /// narrows it to one automation. The caller holds shared control admission.
 pub(in crate::host) fn retire_expired_reuse(
     host: &SharedHost,
@@ -702,6 +709,23 @@ pub(in crate::host) fn retire_expired_reuse(
         ..Default::default()
     };
     for (automation, run) in expired {
+        let used = {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let agent = registry.agent(run.agent)?;
+            registry.person_uses_kept_chat(&agent)?.then_some(agent)
+        };
+        if let Some(agent) = used {
+            if agent_execution::is_at_work(host, &agent) {
+                done.held = true;
+            } else if let Err(error) = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .give_kept_chat_away(agent.id)
+            {
+                done.failed.push((agent.id, error));
+            }
+            continue;
+        }
         // Fenced on this exact run: one a new run reached first is left to
         // that run, and reused.
         match agent_execution::reconcile_agent_run_under_control(

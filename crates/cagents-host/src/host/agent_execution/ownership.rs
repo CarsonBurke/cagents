@@ -250,9 +250,9 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
     // Answering what an automation's run asks is what the person was asked for.
     // The conversation stays the automation's, whose next run may go on with
     // it, until they send a message of their own.
+    let answers = answers_request(&request) && matches!(agent.origin, Origin::Automation { .. });
     let claims = claims
-        && !(answers_request(&request)
-            && matches!(agent.origin, Origin::Automation { .. })
+        && !(answers
             && !registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -350,6 +350,9 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
             person_chose_mode(&registry, agent.id);
             return Ok(applied);
         }
+    } else if answers {
+        // What they allow is for this run, and noted before they do.
+        kept_chat::note_use(host, &registry, &agent).map_err(unavailable)?;
     }
     apply(request)
 }
@@ -395,9 +398,10 @@ pub(in crate::host) fn take_over(
     Ok(())
 }
 
-/// Gives the conversation of `agent` to the person who operates it, and says
-/// whether that took it from its automation. Requires the agent's gate, and
-/// neither the host's nor the registry's lock.
+/// Lets the person who operates the conversation of `agent` direct it, and says
+/// whether that changed whose it is or where it shows. One that an automation
+/// goes on in from run to run stays with it all the same. Requires the agent's
+/// gate, and neither the host's nor the registry's lock.
 ///
 /// A run that waits to go on after it was cut off won't any more. What its
 /// turn did is read now, before what the person does: Claude's transcript
@@ -428,10 +432,11 @@ pub(in crate::host) fn claim_from_owner(
             tracing::warn!(agent = %agent.id, %error, "cannot find a run that was cut off");
         }
     }
+    let before = kept_chat::before_use(host, registry, agent)?;
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .claim_chat_interaction(agent)
+        .claim_chat_interaction(agent, &before, now())
 }
 
 fn chat_command_takes_control(host: &SharedHost, command: &Command) -> bool {
@@ -597,13 +602,17 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
     let exited = release == AutomationRelease::Reuse && expected.provider_exit().is_some();
     // A run given up with nothing sent.
     let unsent = expected.state == State::Failed && expected.started_ms.is_none();
-    let (agent, keep_pane, keep_history, stopped) = {
+    let (agent, keep_pane, keep_history, stopped, used) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let agent = registry.agent(expected.agent)?;
         if !matches!(agent.origin, Origin::Automation { .. }) {
             return Err("Automatic cleanup requires an automation-owned agent".into());
         }
+        // A person may use the chat that the next run goes on in, which is let
+        // go of whatever they are at.
+        let used = release == AutomationRelease::Reuse && registry.person_uses_kept_chat(&agent)?;
         if !agent.closed
+            && !used
             && (registry.automation_chat_detached(agent.id)?
                 || registry.agent_is_interactive(agent.id)?)
         {
@@ -638,7 +647,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 && agent.spec.surface == Surface::Chat
                 && matches!(&agent.session, Some(HostedSession::Chat(_))));
         let stopped = (keep_history || exited) && registry.agent_process_ended(agent.id)?;
-        (agent, keep_pane, keep_history, stopped)
+        (agent, keep_pane, keep_history, stopped, used)
     };
     if let Some(source) = &agent.session {
         let HostedSession::Chat(source) = source else {
@@ -655,6 +664,12 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             }
             // Settled before, by an earlier try or as this daemon started.
             if exited && stopped {
+                return Ok(Reconciliation::Idle);
+            }
+            // The next run opens it again before it goes on there, so nothing
+            // is held for the person's turn or for a process that ended. How
+            // the run's own process ended is still settled below.
+            if used && (!exited || state.chat_availability(source.id) == Availability::Running) {
                 return Ok(Reconciliation::Idle);
             }
             // Where the chat of a run given up unsent still isn't open, it
@@ -984,6 +999,7 @@ pub(in crate::host) fn cancel_agent_run_under_control(
             || !matches!(agent.origin, Origin::Automation { .. })
             || registry.automation_chat_detached(agent.id)?
             || registry.agent_is_interactive(agent.id)?
+                && !registry.automation_keeps_chat(&agent)?
         {
             return Err("This automation no longer owns the provider controls".into());
         }

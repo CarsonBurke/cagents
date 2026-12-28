@@ -15,9 +15,11 @@ use super::{
 
 mod going_back;
 mod history;
+mod kept_chat;
 mod unsent;
 
 pub(super) use going_back::{settle_subagents, settle_unsent};
+pub(in crate::host) use kept_chat::{PutBack, RanWith};
 pub(crate) use unsent::Unsent as UnsentRun;
 
 pub(super) fn workspace_title(name: &str) -> String {
@@ -528,49 +530,70 @@ fn forget_automatic_pane(db: &Connection, id: crate::model::AgentId) -> Result<(
     .map_err(|error| error.to_string())
 }
 
-/// Hands an existing chat pane to the user in the transaction that accepted
-/// their action. A running firing keeps its history slot until its own result,
-/// but can no longer close or reuse this conversation.
+/// Has the workspace of a person who opened, moved or used the chat of `agent`
+/// keep it. The chat of a run that starts one of its own is theirs from here
+/// on, and a running firing keeps its history slot until its own result, but
+/// can no longer close this conversation. One that the automation goes on in
+/// stays with it as well, unless it waits for the person to look into it.
+/// Whether anything changed.
 pub(super) fn detach_automation_chat(
     db: &Connection,
     agent: &crate::agent_execution::Agent,
 ) -> Result<bool, String> {
     use crate::agent_execution::{Origin, Surface};
-    let Origin::Automation { id } = agent.origin else {
-        return Ok(false);
-    };
-    if agent.closed || agent.spec.surface != Surface::Chat {
+    if !matches!(agent.origin, Origin::Automation { .. })
+        || agent.closed
+        || agent.spec.surface != Surface::Chat
+        || automation_removed(db, agent)?
+    {
         return Ok(false);
     }
-    let record: Option<String> = db
-        .query_row(
-            "SELECT record FROM automations WHERE id=?1",
-            [id.to_string()],
-            |row| row.get(0),
-        )
-        .optional()
+    if !kept_chat::is_kept(db, agent)? || kept_chat::awaits_person(db, agent)? {
+        return kept_chat::give_away(db, agent);
+    }
+    let put_there = db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM automation_auto_panes WHERE agent=?1)")
+        .and_then(|mut query| query.query_row([agent.id.to_string()], |row| row.get(0)))
         .map_err(|error| error.to_string())?;
-    let Some(record) = record else {
-        return Ok(false);
-    };
-    let changed = db
-        .execute(
-            "INSERT OR IGNORE INTO automation_detached_agents(agent) VALUES(?1)",
-            [agent.id.to_string()],
-        )
-        .map_err(|error| error.to_string())?
-        != 0;
-    if changed {
-        let mut automation: Automation = decode(&record)?;
-        if automation.reuse_agent == Some(agent.id) {
-            automation.reuse_agent = None;
-            write_automation(db, &automation)?;
-        }
-        forget_automatic_pane(db, agent.id)?;
-        super::execution::set_workspace_agent_visible(db, agent.id, true)?;
-        super::execution_deltas::record_agent(db, agent.id)?;
+    if put_there {
+        kept_chat::show(db, agent.id)?;
+    }
+    Ok(put_there)
+}
+
+/// As [`detach_automation_chat`], for a person who directs the chat of `agent`,
+/// whose process ran with `before`. One whose automation could no longer put it
+/// back is theirs from here on.
+pub(super) fn person_directs_automation_chat(
+    db: &Connection,
+    agent: &crate::agent_execution::Agent,
+    before: &RanWith,
+    now_ms: u64,
+) -> Result<bool, String> {
+    if kept_chat::is_kept(db, agent)? && !kept_chat::stays(db, agent, before)? {
+        return kept_chat::give_away(db, agent);
+    }
+    let changed = detach_automation_chat(db, agent)?;
+    if kept_chat::is_kept(db, agent)? {
+        kept_chat::note_use(db, agent, before, now_ms)?;
     }
     Ok(changed)
+}
+
+/// Whether no automation is known any more for `agent`, one's.
+fn automation_removed(
+    db: &Connection,
+    agent: &crate::agent_execution::Agent,
+) -> Result<bool, String> {
+    let crate::agent_execution::Origin::Automation { id } = agent.origin else {
+        return Ok(true);
+    };
+    db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM automations WHERE id=?1)",
+        [id.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn ensure_automation_pane(
@@ -1531,6 +1554,7 @@ impl Registry {
                 return Err("The automation session still requires a proved close".into());
             }
             if !agent.closed
+                && !kept_chat::is_kept(&tx, &agent)?
                 && tx
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM agent_policies WHERE agent=?1 AND interactive=1)",
@@ -1942,8 +1966,9 @@ impl Registry {
     /// automation and the run it last finished, and when the next of the
     /// others will have. `only` narrows it to one automation.
     ///
-    /// An agent is left out while its automation has a run going or one
-    /// waiting to be resolved, while the person has taken it over, and while
+    /// One whose chat a person used since counts from then. An agent is left
+    /// out while its automation has a run going or one waiting to be resolved,
+    /// while the person has taken it over for good, and while
     /// its last run is unfinished or ended uncertainly: those aren't idle.
     /// One whose records can't be read is left out too, so it doesn't hold
     /// up the others.
@@ -1999,9 +2024,11 @@ impl Registry {
         else {
             return Ok(None);
         };
-        if self.agent(agent)?.closed
+        let kept = self.agent(agent)?;
+        let used = kept_chat::used_at(&self.db, &kept)?;
+        if kept.closed
             || self.automation_chat_detached(agent)?
-            || self.agent_is_interactive(agent)?
+            || used.is_none() && self.agent_is_interactive(agent)?
         {
             return Ok(None);
         }
@@ -2012,7 +2039,8 @@ impl Registry {
         else {
             return Ok(None);
         };
-        let expires = finished.saturating_add(u64::from(minutes) * 60_000);
+        let last = used.map_or(finished, |used| used.max(finished));
+        let expires = last.saturating_add(u64::from(minutes) * 60_000);
         Ok(Some((automation.id, run, expires)))
     }
 
@@ -4472,6 +4500,16 @@ fn accept_firing(
         && agent_closed(tx, agent)?
     {
         automation.reuse_agent = None;
+    }
+    // Nor does a run go on in a chat whose provider can't be put back to what
+    // the automation is to run with. A person who used it keeps it.
+    if let Some(id) = automation.reuse_agent {
+        let agent = super::execution::read_agent(tx, id).map_err(|error| error.to_string())?;
+        if kept_chat::put_back(tx, automation, &agent)? == Some(PutBack::Impossible) {
+            kept_chat::give_away(tx, &agent)?;
+            super::execution::claim_agent_interaction_in(tx, id, None)?;
+            automation.reuse_agent = None;
+        }
     }
     // One of the steward queue works in its item's worktree, and is shown in
     // that worktree's channel rather than one the automation keeps.

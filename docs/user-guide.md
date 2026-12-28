@@ -1750,9 +1750,12 @@ have looked at it.
 Every run is shown in that channel as it starts, in place of the last one's, and
 **Next decision** reaches one that waits for you. Reading it and answering what it
 asks leave the chat with the automation, and one you are looking at stays until you
-leave it. **Run history** has the earlier ones. Writing a message of your own in a
-run's chat, or opening an earlier run again, makes that chat yours: it stays, and
-the next run starts a new one. So does selecting a run that works in a terminal.
+leave it. **Run history** has the earlier ones. With **Continue in the same chat**,
+you can also write in the chat, and the next run goes on in it (see
+[Keep one chat across runs](#keep-one-chat-across-runs)). Where each run has a chat
+of its own, writing a message in one, or opening an earlier run again, makes that
+chat yours: it stays, and the next run starts a new one. So does selecting a run
+that works in a terminal.
 Closing the tab while the run waits only puts the tab away; **End chat** ends it.
 
 ### When runs start, wait or are skipped
@@ -1857,6 +1860,31 @@ automation on. If the chat's agent stops by itself after a run, the next run
 opens the same chat again. If it can't after five tries, that run fails without
 sending anything, and the one after it starts a new chat.
 
+You can talk to the agent in that chat between runs, for example to tell it what to
+leave out from now on. The chat stays the automation's, and the next run knows what
+you said. A run that comes due while the agent works on your message, waits for your
+answer or has messages of yours queued starts once that is done.
+
+What you set in the chat is for your own messages. Before each run, cagents opens
+the agent again with the permissions and model the automation was saved with, so
+neither a wider permission mode nor an **Always allow** you gave for the session
+carries over to a run nobody is watching. Rules you saved to the project's or your
+own settings apply to every chat there, and so to runs too. If those permissions can't
+be confirmed, nothing is sent. Afterwards the chat keeps the automation's settings
+until you change them again.
+
+The chat becomes yours, and the next run starts a new one, when you:
+
+- move it to another account
+- write in it, or open it again, after a run was interrupted or while the automation
+  is paused over a problem
+- change the automation in a way that needs a new chat, delete it, or let
+  **Start over when idle for** pass after you used the chat
+- write in the chat of an agent cagents can't open again with the automation's
+  settings: any but Claude Code, and Codex on Linux
+
+A fork of the chat is always yours, and the automation goes on in the original.
+
 If the chat's agent crashes in the middle of a run, that run fails, its prompt
 isn't sent again, and the automation stays on. The next run opens the same chat
 again in the same way. After two such runs in a row the automation pauses, since
@@ -1873,7 +1901,7 @@ are stopped at once, where the agent can. If one is still there five minutes lat
 the automation pauses and names it.
 
 **Session still closing** in the history means that a run's chat is being closed.
-If you take over the chat, cagents no longer closes or reuses it. Closing the
+If the chat has become yours, cagents no longer closes or reuses it. Closing the
 automation's chat does not stop the schedule: the next run starts a new one. If
 the account you chose or the folder is gone, runs never move to another by
 themselves. Closing a project pauses its automations.

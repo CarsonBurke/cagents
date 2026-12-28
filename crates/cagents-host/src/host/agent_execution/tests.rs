@@ -5,6 +5,7 @@ mod automation_transcript_durability;
 mod browser_panes;
 mod file_opens;
 mod full_access;
+mod kept_chat;
 mod late_stop;
 mod lead_mode;
 mod lost_helper;

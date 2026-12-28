@@ -12,6 +12,7 @@ pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
 pub(super) use admission::{
     awaits_slot, limit_reached, rehome_automation_agent, slot_occupancy_in,
 };
+pub(super) use limits::choose_mode;
 pub(in crate::host) use limits::{Cause, CutRun, HeldRun, PromptAtRisk};
 
 use super::super::chat::{CodexListenerRoots, replays};
@@ -2685,9 +2686,13 @@ impl Registry {
         claim_agent_interaction_in(&self.db, id, run)
     }
 
+    /// Lets a person direct `agent`, whose process ran with `before`. Whether
+    /// that changed what the workspace or its automation has of its chat.
     pub(in crate::host) fn claim_chat_interaction(
         &mut self,
         agent: &Agent,
+        before: &super::RanWith,
+        now_ms: u64,
     ) -> Result<bool, String> {
         if !matches!(agent.origin, Origin::Automation { .. }) {
             self.claim_agent_interaction(agent.id, None)?;
@@ -2704,7 +2709,8 @@ impl Registry {
         {
             return Err("The conversation changed before taking interactive control".into());
         }
-        let detached = super::automations::detach_automation_chat(&tx, &current)?;
+        let detached =
+            super::automations::person_directs_automation_chat(&tx, &current, before, now_ms)?;
         claim_agent_interaction_in(&tx, agent.id, None)?;
         if detached {
             tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
@@ -2718,14 +2724,34 @@ impl Registry {
         agent_is_interactive_in(&self.db, id)
     }
 
+    /// Whether `run` may be sent to `id`: nobody took the agent over, or the
+    /// run is the one its chat was opened for. A run of an automation whose
+    /// chat a person used, if only to answer it, isn't until then.
     pub(crate) fn agent_dispatch_is_authorized(
         &self,
         id: AgentId,
         run: RunId,
     ) -> Result<bool, String> {
-        self.db.query_row("SELECT interactive = 0 OR interactive_run = ?2 FROM agent_policies WHERE agent = ?1",
-            params![id.to_string(), run.to_string()], |row| row.get::<_, Option<bool>>(0))
-            .optional().map(|value| value.map(|value| value.unwrap_or(false)).unwrap_or(true)).map_err(|error| error.to_string())
+        let policy: Option<(bool, Option<String>)> = self
+            .db
+            .query_row(
+                "SELECT interactive, interactive_run
+                 FROM agent_policies WHERE agent = ?1",
+                [id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        if let Some((interactive, opened_for)) = policy {
+            if opened_for == Some(run.to_string()) {
+                return Ok(true);
+            }
+            if interactive {
+                return Ok(false);
+            }
+        }
+        let agent = self.agent(id)?;
+        Ok(self.run_puts_chat_back(&agent, run)?.is_none())
     }
 
     /// Whether `turn` of provider `instance` already belongs to a non-interactive
@@ -5136,7 +5162,7 @@ impl Registry {
 
     /// Saves `agent` with the stop recorded of it, which only the stored
     /// record holds: see [`process_ended`].
-    fn save_agent_console(tx: &Transaction<'_>, agent: &Agent) -> Result<(), String> {
+    pub(super) fn save_agent_console(tx: &Transaction<'_>, agent: &Agent) -> Result<(), String> {
         tx.execute(
             "UPDATE agents SET record = CASE
                  WHEN json_extract(record, '$.process_end') IS NULL THEN ?2
@@ -8168,7 +8194,7 @@ pub(super) fn agent_for_session_at(
     .transpose()
 }
 
-fn claim_agent_interaction_in(
+pub(super) fn claim_agent_interaction_in(
     db: &Connection,
     id: AgentId,
     run: Option<RunId>,

@@ -41,7 +41,9 @@ impl Registry {
     ) -> Result<bool, String> {
         if run.state != State::Accepted
             || run.started_ms.is_some()
-            || !self.agent_dispatch_is_authorized(run.agent, run.id)?
+            // It waits for the person who uses the chat it goes on in.
+            || !(self.agent_dispatch_is_authorized(run.agent, run.id)?
+                || self.automation_keeps_chat(&self.agent(run.agent)?)?)
         {
             return Ok(false);
         }
@@ -140,6 +142,12 @@ impl Registry {
         }
         say(&tx, &mut firing, why)?;
         tx.commit().map_err(|error| error.to_string())
+    }
+
+    /// As [`Self::unsent_firing_says`], by its `run`.
+    pub(in crate::host) fn unsent_run_says(&mut self, run: RunId, why: &str) -> Result<(), String> {
+        let firing = firing_of(&self.db, run)?.ok_or("The run is not an automation's")?;
+        self.unsent_firing_says(firing.id, why)
     }
 
     /// Moves the agent of `run`, which its automation still has to start or

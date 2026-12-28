@@ -2598,21 +2598,49 @@ fn a_waiting_run_the_person_ended_or_opened_stays_that_way() {
     }
 }
 
+/// Claims the next run of `automation`, which a person asks for.
+fn next_run(
+    registry: &mut Registry,
+    automation: &Automation,
+    now: u64,
+) -> crate::agent_execution::Accepted {
+    let automation = registry.automation(automation.id).unwrap();
+    registry
+        .claim_automation(
+            automation.id,
+            automation.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            now,
+        )
+        .unwrap()
+        .accepted
+        .unwrap()
+}
+
+/// Opening the chat an automation goes on in keeps it in the workspace, and
+/// with the automation. A run's own chat becomes the person's.
 #[test]
-fn explicitly_opening_a_reused_automation_chat_detaches_it() {
+fn opening_an_automations_chat_takes_only_that_of_a_fresh_run() {
     use crate::{agent_execution::Origin, model::CardId};
-    for visibility in [Visibility::Headfull, Visibility::Headless] {
+    for (visibility, session_mode) in [
+        (Visibility::Headfull, SessionMode::Reuse),
+        (Visibility::Headless, SessionMode::Reuse),
+        (Visibility::Headfull, SessionMode::Fresh),
+    ] {
+        let reuse = session_mode == SessionMode::Reuse;
         let (mut registry, directory, mut definition) = fixture();
         definition.visibility = Some(visibility);
+        definition.session_mode = session_mode;
         let (automation, firing, agent) = completed_run(&mut registry, definition);
         registry
             .publish_automation_dispatch(agent.id, firing.run.unwrap())
             .unwrap();
-        assert!(
-            registry
-                .automation_chat_boot_resumable(automation.id, agent.id)
-                .unwrap()
-        );
         let source = agent.session.as_ref().unwrap();
         let card = CardId::from_uuid(agent.id.as_uuid());
         let opened = registry.open_automation_pane(agent.id, source).unwrap();
@@ -2621,42 +2649,230 @@ fn explicitly_opening_a_reused_automation_chat_detaches_it() {
             opened
         );
         assert!(!registry.agent_is_interactive(agent.id).unwrap());
+        if !reuse {
+            registry.stop_agent_process(source, 225).unwrap();
+        }
         registry
             .finish_automation_release(firing.id, &agent, 230)
             .unwrap();
         drop(registry);
 
         let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
-        let next = registry
-            .claim_automation(
-                automation.id,
-                automation.execution_revision,
-                None,
-                crate::automations::Trigger::Manual {
-                    request: Uuid::new_v4(),
-                },
-                None,
-                true,
-                None,
-                300,
-            )
-            .unwrap()
-            .accepted
-            .unwrap();
-        assert_ne!(next.agent.id, agent.id);
+        let next = next_run(&mut registry, &automation, 300);
+        assert_eq!(next.agent.id == agent.id, reuse);
         assert_eq!(registry.pane_view(card).unwrap().unwrap().panes, [opened]);
-        assert_eq!(
-            registry
-                .model()
-                .unwrap()
-                .agents
-                .iter()
-                .find(|item| item.id == agent.id)
-                .unwrap()
-                .origin,
-            Origin::User,
-        );
+        assert_eq!(registry.automation_chat_detached(agent.id), Ok(!reuse));
+        let model = registry.model().unwrap();
+        let shown = model.agents.iter().find(|item| item.id == agent.id);
+        assert_eq!(shown.unwrap().origin == Origin::User, !reuse);
     }
+}
+
+/// What a chat ran with before a person set anything in it.
+fn before_use() -> RanWith {
+    RanWith {
+        permission_mode: Some("manual".into()),
+        model: Some("resolved-model".into()),
+        reasoning_effort: Some("high".into()),
+        fast: Some(false),
+        account: None,
+    }
+}
+
+/// A run in a chat a person wrote in may be sent only once the chat was opened
+/// again for it, with what the automation is defined to run with.
+#[test]
+fn an_automation_goes_on_in_the_chat_a_person_wrote_in() {
+    let (mut registry, directory, mut definition) = fixture();
+    definition.agent.permission_mode = Some("plan".into());
+    let (automation, firing, agent) = completed_run(&mut registry, definition);
+    registry
+        .finish_automation_release(firing.id, &agent, 230)
+        .unwrap();
+
+    registry
+        .claim_chat_interaction(&agent, &before_use(), 240)
+        .unwrap();
+    // What they set since isn't what it ran with before.
+    let widened = RanWith {
+        permission_mode: Some("bypassPermissions".into()),
+        model: Some("another-model".into()),
+        ..before_use()
+    };
+    registry
+        .claim_chat_interaction(&agent, &widened, 250)
+        .unwrap();
+    assert!(registry.automation_keeps_chat(&agent).unwrap());
+    assert!(registry.person_uses_kept_chat(&agent).unwrap());
+    assert!(!registry.automation_chat_detached(agent.id).unwrap());
+    drop(registry);
+
+    let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+    let next = next_run(&mut registry, &automation, 300);
+    assert_eq!(next.agent.id, agent.id);
+    let with = RanWith {
+        permission_mode: Some("plan".into()),
+        ..before_use()
+    };
+    assert_eq!(
+        registry.run_puts_chat_back(&next.agent, next.run.id),
+        Ok(Some(PutBack::To(with.clone())))
+    );
+    let authorized = |registry: &Registry| {
+        registry
+            .agent_dispatch_is_authorized(agent.id, next.run.id)
+            .unwrap()
+    };
+    assert!(!authorized(&registry), "the chat has what the person set");
+
+    registry
+        .open_chat_as_defined(agent.id, next.run.id, &with)
+        .unwrap();
+    assert!(authorized(&registry));
+    assert_eq!(
+        registry.agent_chosen_mode(agent.id).unwrap().as_deref(),
+        Some("plan")
+    );
+    // They write once more before it was sent.
+    registry
+        .claim_chat_interaction(&agent, &widened, 310)
+        .unwrap();
+    assert!(!authorized(&registry));
+    registry.chat_goes_on_as_defined(next.run.id).unwrap();
+    assert!(registry.person_uses_kept_chat(&agent).unwrap());
+
+    registry
+        .open_chat_as_defined(agent.id, next.run.id, &with)
+        .unwrap();
+    registry.chat_goes_on_as_defined(next.run.id).unwrap();
+    assert!(!registry.person_uses_kept_chat(&agent).unwrap());
+    assert!(!registry.agent_is_interactive(agent.id).unwrap());
+    assert!(authorized(&registry));
+}
+
+/// What a person allows as they answer a run must not hold for the next one,
+/// though they took nothing over.
+#[test]
+fn an_answer_alone_has_the_chat_opened_again_for_the_next_run() {
+    let (mut registry, _directory, definition) = fixture();
+    let (automation, firing, agent) = completed_run(&mut registry, definition);
+    registry
+        .note_person_use(agent.id, &before_use(), 215)
+        .unwrap();
+    assert!(!registry.agent_is_interactive(agent.id).unwrap());
+    registry
+        .finish_automation_release(firing.id, &agent, 230)
+        .unwrap();
+    let next = next_run(&mut registry, &automation, 300);
+    assert_eq!(next.agent.id, agent.id);
+    assert!(
+        !registry
+            .agent_dispatch_is_authorized(agent.id, next.run.id)
+            .unwrap()
+    );
+}
+
+/// Where the chat can't be put back, the person who wrote in it keeps it and
+/// the next run starts one.
+#[test]
+fn a_chat_that_cannot_be_put_back_becomes_the_persons() {
+    // Its permission mode is neither defined nor known, so nothing says what a
+    // run may do there.
+    let (mut registry, _directory, definition) = fixture();
+    let (automation, firing, agent) = completed_run(&mut registry, definition);
+    registry
+        .finish_automation_release(firing.id, &agent, 230)
+        .unwrap();
+    assert!(
+        registry
+            .claim_chat_interaction(&agent, &RanWith::default(), 240)
+            .unwrap()
+    );
+    assert!(registry.automation_chat_detached(agent.id).unwrap());
+    let next = next_run(&mut registry, &automation, 300);
+    assert_ne!(next.agent.id, agent.id);
+
+    // They moved it to another account. Opening it again has its agent name the
+    // one it was on, which is no move.
+    let (mut registry, directory, definition) = fixture();
+    let (automation, firing, agent) = completed_run(&mut registry, definition);
+    registry
+        .finish_automation_release(firing.id, &agent, 230)
+        .unwrap();
+    registry
+        .claim_chat_interaction(&agent, &before_use(), 240)
+        .unwrap();
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    let moved = crate::account::Account::linked(
+        Provider::Claude,
+        Uuid::new_v4(),
+        directory.path().join("another-account"),
+    );
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE agents SET record=json_set(record,'$.spec.account',json(?2)) WHERE id=?1",
+            rusqlite::params![
+                agent.id.to_string(),
+                serde_json::to_string(&moved.id()).unwrap()
+            ],
+        )
+        .unwrap();
+    let mut registry = Registry::at(&path).unwrap();
+    let next = next_run(&mut registry, &automation, 300);
+    assert_ne!(next.agent.id, agent.id);
+    assert!(registry.automation_chat_detached(agent.id).unwrap());
+    assert!(!registry.agent(agent.id).unwrap().closed);
+}
+
+/// Going to a chat whose automation is paused over a problem settles that, and
+/// the next run starts anew.
+#[test]
+fn writing_in_the_chat_of_a_blocked_automation_takes_it() {
+    let (mut registry, _directory, definition) = fixture();
+    let (_, firing, agent) = completed_run(&mut registry, definition);
+    registry
+        .block_automation_release(firing.id, "It crashed twice".into(), 225)
+        .unwrap();
+    assert!(
+        registry
+            .claim_chat_interaction(&agent, &before_use(), 240)
+            .unwrap()
+    );
+    assert!(registry.automation_chat_detached(agent.id).unwrap());
+}
+
+/// A chat taken over under a version that gave it to the person stays theirs.
+#[test]
+fn a_chat_taken_before_stays_the_persons() {
+    let (mut registry, directory, definition) = fixture();
+    let (automation, firing, agent) = completed_run(&mut registry, definition);
+    registry
+        .finish_automation_release(firing.id, &agent, 230)
+        .unwrap();
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "INSERT INTO automation_detached_agents(agent) VALUES(?1)",
+        [agent.id.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE automations SET record=json_set(record,'$.reuse_agent',NULL) WHERE id=?1",
+        [automation.id.to_string()],
+    )
+    .unwrap();
+    drop(db);
+    let mut registry = Registry::at(&path).unwrap();
+    registry
+        .claim_chat_interaction(&agent, &before_use(), 240)
+        .unwrap();
+    assert!(!registry.automation_keeps_chat(&agent).unwrap());
+    assert!(!registry.person_uses_kept_chat(&agent).unwrap());
+    let next = next_run(&mut registry, &automation, 300);
+    assert_ne!(next.agent.id, agent.id);
 }
 
 /// Saves the read-only attachment a window opened under a later daemon, while
@@ -2924,7 +3140,11 @@ fn taking_control_before_a_fresh_run_finishes_preserves_the_next_deadline() {
         .publish_automation_dispatch(agent.id, accepted.run.id)
         .unwrap();
     registry.discard_execution_delta().unwrap();
-    assert!(registry.claim_chat_interaction(&agent).unwrap());
+    assert!(
+        registry
+            .claim_chat_interaction(&agent, &RanWith::default(), 203)
+            .unwrap()
+    );
     let detail = registry.automation_detail_for_run(accepted.run.id).unwrap();
     assert!(detail.firing.state.is_active());
     assert!(detail.chat_detached);
@@ -3553,33 +3773,24 @@ fn moving_a_reused_agent_keeps_the_automations_channel_for_future_agents() {
             },
         })
         .unwrap();
-    // Moving the run's chat takes it over (#7600): it is the person's
-    // now, and the scheduler can no longer reuse or close it. A move may
-    // race the scheduler's idle proof; release still settles the firing.
-    assert!(registry.automation_chat_detached(agent.id).unwrap());
-    assert_eq!(
-        registry.automation(automation.id).unwrap().reuse_agent,
-        None
-    );
+    // Where the person has it is theirs to choose, and the next run goes on
+    // there. The automation keeps its own channel for a chat it starts later.
+    assert!(!registry.automation_chat_detached(agent.id).unwrap());
     registry
         .finish_automation_release(firing.id, &agent, 230)
         .unwrap();
-    let next = registry
-        .claim_automation(
-            automation.id,
-            automation.execution_revision,
-            None,
-            crate::automations::Trigger::Manual {
-                request: Uuid::new_v4(),
-            },
-            None,
-            true,
-            None,
-            300,
-        )
-        .unwrap()
-        .accepted
+    let next = next_run(&mut registry, &automation, 300);
+    assert_eq!(next.agent.id, agent.id);
+    assert_eq!(next.agent.placement, destination);
+    let kept = registry.automation(automation.id).unwrap();
+    assert_eq!(kept.channel, Some(owned_channel));
+
+    let firing = finish_run(&mut registry, &next.run, 305);
+    let closed = registry.close_agent(&agent.origin, agent.id).unwrap();
+    registry
+        .finish_automation_release(firing.id, &closed, 330)
         .unwrap();
+    let next = next_run(&mut registry, &automation, 400);
     assert_ne!(next.agent.id, agent.id);
     assert_eq!(next.agent.channel(), Some(owned_channel));
     let automation = registry.automation(automation.id).unwrap();
@@ -3587,19 +3798,16 @@ fn moving_a_reused_agent_keeps_the_automations_channel_for_future_agents() {
     assert_eq!(automation.reuse_agent, Some(next.agent.id));
     let model = registry.model().unwrap();
     assert_eq!(model.channel(owned_channel).unwrap().title, "Review daily");
-    let moved = model
-        .agents
-        .iter()
-        .find(|moved| moved.id == agent.id)
-        .unwrap();
-    assert_eq!(moved.placement, destination);
-    assert_eq!(moved.origin, crate::agent_execution::Origin::User);
 }
 
 #[test]
 fn interactive_takeover_between_idle_receipt_and_release_keeps_the_firing_owned() {
-    let (mut registry, _directory, definition) = fixture();
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.session_mode = SessionMode::Fresh;
     let (automation, firing, agent) = completed_run(&mut registry, definition);
+    registry
+        .stop_agent_process(agent.session.as_ref().unwrap(), 225)
+        .unwrap();
     registry.claim_agent_interaction(agent.id, None).unwrap();
     assert!(
         registry
