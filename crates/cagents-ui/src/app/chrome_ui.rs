@@ -3754,7 +3754,7 @@ impl Cagents {
                     .spacing(0.0),
             )
             .padding(Padding::ZERO.right(space::XXS));
-            body = body.tab_actions(actions, &region, focused, tab_hovered);
+            body = body.tab_actions(actions, &region, id, focused, tab_hovered);
         }
         let tab_content: Element<'_, Message> = match stop_dictating {
             Some(mic) => widget::row::with_children(vec![body.into(), mic])

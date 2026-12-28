@@ -140,6 +140,112 @@ fn mounted_header(
     (bounds.0, bounds.1.expect("native tab viewport"))
 }
 
+/// What `app`'s header, mounted in a window `width` wide, does with a pointer
+/// that rests at the first of `path`, presses there, moves along the rest and
+/// lets go at the last. A frame follows every event, as it does on screen.
+fn pressed_along(app: &Cagents, width: f32, path: &[iced::Point]) -> Vec<Message> {
+    use iced::runtime::{UserInterface, user_interface::Cache};
+    use iced::{Event, mouse, window};
+
+    let mut renderer = super::super::tests::headless_renderer();
+    let theme = cosmic::Theme::dark();
+    let mut ui = UserInterface::build(
+        app.workspace_chrome(widget::Space::new().height(Length::Fill).into()),
+        iced::Size::new(width, 600.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let mut messages = Vec::new();
+    let (first, last) = (path[0], path[path.len() - 1]);
+    let moved = |position| (mouse::Event::CursorMoved { position }, position);
+    let events = [
+        moved(first),
+        (mouse::Event::ButtonPressed(mouse::Button::Left), first),
+    ]
+    .into_iter()
+    .chain(path[1..].iter().copied().map(moved))
+    .chain([(mouse::Event::ButtonReleased(mouse::Button::Left), last)]);
+    for (event, at) in events {
+        let cursor = mouse::Cursor::Available(at);
+        for event in [
+            Event::Mouse(event),
+            Event::Window(window::Event::RedrawRequested(Instant::now())),
+        ] {
+            let _ = ui.update(
+                &[event],
+                cursor,
+                &mut renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut messages,
+            );
+        }
+        ui.draw(&mut renderer, &theme, &Default::default(), cursor);
+    }
+    // Hovering is reported too, which is not what a press does.
+    messages.retain(|message| {
+        matches!(
+            message,
+            Message::CloseCard(_) | Message::FocusCard(_) | Message::Viewport { .. }
+        )
+    });
+    messages
+}
+
+#[test]
+fn a_tabs_close_button_takes_the_press_from_the_title_beneath_it() {
+    const WIDTH: f32 = 1_200.0;
+    let app = tab_fixture(3, WIDTH);
+    let order: Vec<_> = app.workspace.shown().collect();
+    let (bounds, _) = mounted_header(&app, WIDTH);
+    let title = |card| bounds[&app.card_header_widget_id(card).to_string()];
+    let close = |card| bounds[&card_control_id(card, "close").to_string()].center();
+    let start = |card| {
+        let title = title(card);
+        iced::Point::new(title.x + 8.0, title.center_y())
+    };
+    let end = |card| {
+        let title = title(card);
+        iced::Point::new(title.x + title.width - 1.0, title.center_y())
+    };
+    assert_eq!(app.workspace.focused(), Some(order[0]));
+
+    // The tab in focus, and one that isn't.
+    for (card, other) in [(order[0], order[2]), (order[1], order[2])] {
+        let (close, start) = (close(card), start(card));
+        assert!(
+            title(card).contains(close),
+            "the title, which the tab is dragged by, runs under the button"
+        );
+        let done = pressed_along(&app, WIDTH, &[close]);
+        assert!(
+            matches!(done[..], [Message::CloseCard(closed)] if closed == card),
+            "a click on the button closes the tab: {done:?}"
+        );
+        // One that leaves the button before it ends does nothing, neither on
+        // the tab's own title nor over another tab.
+        for away in [start, end(other)] {
+            let done = pressed_along(&app, WIDTH, &[close, away]);
+            assert!(done.is_empty(), "to {away:?}: {done:?}");
+        }
+        let done = pressed_along(&app, WIDTH, &[start]);
+        assert!(
+            matches!(done[..], [Message::FocusCard(chosen)] if chosen == card),
+            "a click on the title chooses the tab: {done:?}"
+        );
+        let done = pressed_along(&app, WIDTH, &[start, end(other)]);
+        assert!(
+            matches!(
+                done[..],
+                [Message::Viewport {
+                    event: WorkspaceViewportEvent::Reordered { card: moved, before: None },
+                    ..
+                }] if moved == card
+            ),
+            "the title still drags the tab: {done:?}"
+        );
+    }
+}
+
 #[test]
 fn narrow_header_mounts_readable_complete_tabs() {
     for (width, expected) in [(640.0, 3), (900.0, 4)] {

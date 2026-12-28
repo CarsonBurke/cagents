@@ -26,6 +26,7 @@ use cosmic::iced::{Color, Event, Length, Point, Rectangle, Size, Vector, mouse, 
 use cosmic::{Element, Renderer, Theme};
 
 use super::hover_reveal::Region;
+use crate::model::CardId;
 
 const TITLE: usize = 0;
 const MARKS: usize = 1;
@@ -68,6 +69,7 @@ enum CoverFill {
     /// hold their selected tint under hover, unfocused tabs lift on hover,
     /// and both rest on the header's [`design::base`](crate::design::base).
     Tab {
+        card: CardId,
         selected: bool,
         hovered: bool,
     },
@@ -80,6 +82,7 @@ impl CoverFill {
             Self::Tab {
                 selected,
                 hovered: tab_hovered,
+                ..
             } => {
                 let ground = crate::design::base(theme);
                 let ink: Color = theme.current_container().on.into();
@@ -160,21 +163,28 @@ impl<'a, Message: 'a> RowEnd<'a, Message> {
         self
     }
 
-    /// [`Self::actions`] on a pane tab's surface: selected tabs keep their
-    /// selected tint when hovered, unfocused tabs lift on hover, and both rest
-    /// on the header's background. `hovered` matches the tab container's own
-    /// hovered state so cover and surface stay aligned on every frame.
+    /// [`Self::actions`] on the surface of the tab of the pane `card`, which
+    /// is dragged by its title but not by the actions over the end of it:
+    /// selected tabs keep their selected tint when hovered, unfocused tabs
+    /// lift on hover, and both rest on the header's background. `hovered`
+    /// matches the tab container's own hovered state so cover and surface stay
+    /// aligned on every frame.
     pub fn tab_actions(
         mut self,
         actions: impl Into<Element<'a, Message>>,
         region: &Region,
+        card: CardId,
         selected: bool,
         hovered: bool,
     ) -> Self {
         self.actions = Some((
             actions.into(),
             region.clone(),
-            CoverFill::Tab { selected, hovered },
+            CoverFill::Tab {
+                card,
+                selected,
+                hovered,
+            },
         ));
         self
     }
@@ -395,6 +405,12 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
                     renderer,
                     operation,
                 );
+            }
+            // A pointer inside the actions is over the tab, which shows them.
+            // Said among the children, so that it follows the title's handle
+            // also in a region that asks for a row's own calls first.
+            if let Some((_, CoverFill::Tab { card, .. })) = self.reveal {
+                crate::reorder::cover_handle(operation, nth(layout, ACTIONS), card);
             }
         });
     }
@@ -1192,7 +1208,7 @@ mod tests {
             row_end(title, None)
                 .end_inset(6.0)
                 .height(Length::Fill)
-                .tab_actions(close, &region, false, true),
+                .tab_actions(close, &region, CardId::new(), false, true),
             &region,
         );
         let mut renderer = super::super::accessibility_probe::headless_renderer();

@@ -39,7 +39,8 @@ pub fn destination(order: &[CardId], source: CardId, before: Option<CardId>) -> 
     Some(to - usize::from(from < to))
 }
 
-/// Marks the title region, leaving adjacent close and action buttons native.
+/// Marks the title region. Buttons beside it stay native, and so do those
+/// drawn over it that `cover_handle` marks.
 pub fn handle<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     id: CardId,
@@ -185,7 +186,24 @@ struct ChannelTarget {
     highlighted: bool,
 }
 struct WindowHandle(CardId);
+/// Something drawn over a pane's handle that takes its own presses.
+struct HandleCover(CardId);
+struct WindowHandleCover(CardId);
 struct ChannelDropBlocker;
+
+/// Keeps a press inside `layout` from starting a drag by the handle of `id`
+/// beneath it, such as one on the close button a tab shows over the end of
+/// its title. A strip looks for its handles before its content sees the
+/// press, so what covers one has to say so, after the handle in the same
+/// operation.
+pub(crate) fn cover_handle(operation: &mut dyn Operation, layout: Layout<'_>, id: CardId) {
+    operation.custom(None, layout.bounds(), &mut HandleCover(id));
+    operation.custom(
+        None,
+        layout.bounds() - layout.virtual_offset(),
+        &mut WindowHandleCover(id),
+    );
+}
 
 /// Sticky headers cover scrolled member rows; the covered channel is not a target.
 pub(crate) fn block_channel_drop(operation: &mut dyn Operation, bounds: Rectangle) {
@@ -226,6 +244,9 @@ impl Operation for ChannelHit {
         }
         if let Some(handle) = state.downcast_ref::<WindowHandle>() {
             self.source = Some(handle.0);
+        }
+        if let Some(cover) = state.downcast_ref::<WindowHandleCover>() {
+            self.source = self.source.filter(|source| *source != cover.0);
         }
         if state.is::<ChannelDropBlocker>() {
             self.blocked = true;
@@ -289,10 +310,14 @@ impl Operation for Hit {
         operate(self);
     }
     fn custom(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
-        if bounds.contains(self.point)
-            && let Some(handle) = state.downcast_ref::<Handle>()
-        {
+        if !bounds.contains(self.point) {
+            return;
+        }
+        if let Some(handle) = state.downcast_ref::<Handle>() {
             self.found = Some(handle.0);
+        }
+        if let Some(cover) = state.downcast_ref::<HandleCover>() {
+            self.found = self.found.filter(|found| *found != cover.0);
         }
     }
 }
@@ -1150,7 +1175,7 @@ mod tests {
                 &self.renderer,
                 &mut clipboard::Null,
                 &mut Shell::new(&mut messages),
-                &Rectangle::with_size(Size::new(160.0, 30.0)),
+                &Rectangle::with_size(self.node.size()),
             );
             messages
         }
@@ -1311,6 +1336,184 @@ mod tests {
             assert!(
                 surface.release(130.0).is_empty(),
                 "the original held tab press was cancelled"
+            );
+        }
+    }
+
+    const CHANNEL: f32 = 120.0;
+
+    /// Tabs drawn as the title bar's are, each with its close button over the
+    /// end of the title it is dragged by, beside a channel that takes tabs.
+    fn covered_tabs(ids: &[CardId], channel: ChannelId) -> Element<'static, Action> {
+        use crate::ui_controls::{hover_reveal, row_end};
+
+        let row = widget::row::with_children(ids.iter().map(|&id| {
+            let region = hover_reveal::Region::new();
+            let title = handle(
+                widget::button::custom(cosmic::iced::widget::Space::new())
+                    .width(80)
+                    .height(30)
+                    .padding(0)
+                    .on_press(Action::Select(id)),
+                id,
+            );
+            let close = widget::button::custom(cosmic::iced::widget::Space::new())
+                .width(20)
+                .height(30)
+                .padding(0)
+                .on_press(Action::Close(id));
+            widget::container(hover_reveal::region(
+                row_end(title, None)
+                    .height(Length::Fill)
+                    .tab_actions(close, &region, id, false, true),
+                &region,
+            ))
+            .width(80)
+            .into()
+        }))
+        .height(30);
+        let items = ids
+            .iter()
+            .enumerate()
+            .map(|(index, &id)| Item {
+                id,
+                start: index as f32 * 80.0,
+                width: 80.0,
+            })
+            .collect();
+        let tabs = widget::scrollable::horizontal(strip(
+            row,
+            items,
+            false,
+            true,
+            None,
+            Action::Select,
+            Action::Drop,
+        ))
+        .id(widget::Id::new("reorder.test"))
+        .width(160)
+        .height(30);
+        let target = channel_target(
+            widget::Space::new().width(CHANNEL).height(30),
+            channel,
+            true,
+        );
+        widget::row::with_children(vec![target, tabs.into()]).into()
+    }
+
+    impl Surface {
+        /// `content` in a scope whose channels take any tab.
+        fn scoped(content: Element<'static, Action>) -> Self {
+            let mut surface = Self::new(&[], false);
+            surface.element = channel_scope(
+                content,
+                widget::Id::new("reorder.test"),
+                1,
+                true,
+                |_, _| true,
+                Action::Move,
+            );
+            surface.tree = Tree::new(surface.element.as_widget());
+            surface.node = surface.element.as_widget_mut().layout(
+                &mut surface.tree,
+                &surface.renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(280.0, 200.0)),
+            );
+            surface
+        }
+
+        /// Rests at `from`, where a frame shows a tab's button, then drags to
+        /// `to`.
+        fn dragged(&mut self, from: f32, to: f32) -> Vec<Action> {
+            use cosmic::iced::advanced::Renderer as _;
+
+            let extent = Rectangle::with_size(self.node.size());
+            self.moved(from);
+            self.renderer.reset(extent);
+            self.element.as_widget().draw(
+                &self.tree,
+                &mut self.renderer,
+                &Theme::dark(),
+                &renderer::Style::default(),
+                Layout::new(&self.node),
+                mouse::Cursor::Available(Point::new(from, 15.0)),
+                &extent,
+            );
+            let mut actions = self.press(from);
+            actions.extend(self.moved(to));
+            actions.extend(self.release(to));
+            actions
+        }
+    }
+
+    #[test]
+    fn a_button_drawn_over_a_handle_takes_no_part_in_a_drag() {
+        let ids = [CardId::new(), CardId::new()];
+        let channel = ChannelId::new();
+        let mut surface = Surface::scoped(covered_tabs(&ids, channel));
+        let (title, close) = (CHANNEL + 10.0, CHANNEL + 70.0);
+        let (second, over_channel) = (CHANNEL + 150.0, 20.0);
+        assert_eq!(surface.dragged(close, close), [Action::Close(ids[0])]);
+        assert_eq!(surface.dragged(close, over_channel), []);
+        assert_eq!(surface.dragged(close, second), []);
+        assert_eq!(surface.dragged(title, title), [Action::Select(ids[0])]);
+        assert_eq!(
+            surface.dragged(title, over_channel),
+            [Action::Move(ids[0], channel)]
+        );
+        assert_eq!(surface.dragged(title, second), [Action::Drop(ids[0], None)]);
+    }
+
+    /// A list under the tabs that has scrolled leaves its first rows, unseen,
+    /// where the tabs are, and their buttons over a tab's title.
+    #[test]
+    fn a_button_scrolled_out_of_view_covers_no_tab() {
+        use crate::ui_controls::{RowFill, hover_reveal, row_end};
+
+        let ids = [CardId::new(), CardId::new()];
+        let channel = ChannelId::new();
+        let title = CHANNEL + 20.0;
+        let list = widget::scrollable::vertical(widget::column::with_children((0..6).map(|_| {
+            let region = hover_reveal::Region::new();
+            hover_reveal::region(
+                row_end(widget::Space::new().width(Length::Fill).height(30), None).actions(
+                    widget::button::custom(cosmic::iced::widget::Space::new())
+                        .width(20)
+                        .height(30)
+                        .padding(0)
+                        .on_press(Action::Scroll(0.0)),
+                    &region,
+                    RowFill {
+                        ground: design::base,
+                        selected: false,
+                    },
+                ),
+                &region,
+            )
+        })))
+        .id(widget::Id::new("list"))
+        .width(title + 10.0)
+        .height(60);
+        let mut surface = Surface::scoped(
+            widget::column::with_children(vec![covered_tabs(&ids, channel), list.into()]).into(),
+        );
+        for (offset, place) in [(0.0, "in view"), (30.0, "over the tabs")] {
+            surface.element.as_widget_mut().operate(
+                &mut surface.tree,
+                Layout::new(&surface.node),
+                &surface.renderer,
+                &mut cosmic::iced::advanced::widget::operation::scrollable::scroll_to::<()>(
+                    widget::Id::new("list"),
+                    cosmic::iced::widget::scrollable::AbsoluteOffset {
+                        x: Some(0.0),
+                        y: Some(offset),
+                    },
+                ),
+            );
+            assert_eq!(
+                surface.dragged(title, 20.0),
+                [Action::Move(ids[0], channel)],
+                "with the first row {place}"
             );
         }
     }
