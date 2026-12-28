@@ -2425,6 +2425,10 @@ fn create(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
 
 /// Runs the published migration bodies inside the caller's writer transaction.
 /// The header is published only after every body and the final layout validate.
+///
+/// A new store skips all of this. A step that adds or changes a row every store
+/// starts with needs the same in [`create`], which
+/// `a_new_store_is_what_every_migration_makes_of_an_empty_one` checks.
 fn migrate_through(
     tx: &rusqlite::Transaction<'_>,
     version: u32,
