@@ -15,9 +15,11 @@ use super::{
 
 mod going_back;
 mod history;
+mod taking_turns;
 mod unsent;
 
 pub(super) use going_back::{settle_subagents, settle_unsent};
+pub(super) use taking_turns::{TRIGGERED, resume, set_aside};
 pub(crate) use unsent::Unsent as UnsentRun;
 
 pub(super) fn workspace_title(name: &str) -> String {
@@ -257,23 +259,7 @@ pub(super) fn end_after_damage(
         {
             automation.reuse_agent = None;
         }
-        if !row_exists(
-            tx,
-            "SELECT 1 FROM automation_revisions WHERE automation=?1 AND revision=?2",
-            params![automation.id.to_string(), automation.execution_revision],
-        )? {
-            tx.execute(
-                "INSERT INTO automation_revisions(automation,revision,definition,target_identity)
-                 VALUES(?1,?2,?3,?4)",
-                params![
-                    automation.id.to_string(),
-                    automation.execution_revision,
-                    encode(&automation.definition)?,
-                    encode(&TargetIdentity::from(automation.target_identity.clone()))?
-                ],
-            )
-            .map_err(|error| error.to_string())?;
-        }
+        keep_execution_revision(tx, &automation)?;
         let paused = pause && automation.enabled;
         if paused {
             automation.enabled = false;
@@ -286,6 +272,23 @@ pub(super) fn end_after_damage(
             automation_audit::record(tx, &automation, LifecycleCause::Disabled, None)?;
         }
     }
+    Ok(())
+}
+
+/// Writes the revision `automation` runs as again where it was lost, or pruned
+/// while the automation read as removed.
+fn keep_execution_revision(tx: &Transaction<'_>, automation: &Automation) -> Result<(), String> {
+    tx.execute(
+        "INSERT OR IGNORE INTO automation_revisions(automation,revision,definition,target_identity)
+         VALUES(?1,?2,?3,?4)",
+        params![
+            automation.id.to_string(),
+            automation.execution_revision,
+            encode(&automation.definition)?,
+            encode(&TargetIdentity::from(automation.target_identity.clone()))?
+        ],
+    )
+    .map_err(|error| error.to_string())?;
     Ok(())
 }
 

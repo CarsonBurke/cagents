@@ -14,13 +14,10 @@ use crate::automations::{Firing, FiringState, SUBAGENTS_AT_WORK};
 /// it. One that waits before it has a run starts there by itself, and one
 /// that an update or the end of its process stopped is settled with those.
 ///
-/// Schema 71 goes back by taking the steward queue's automations' hold of
-/// their runs, so theirs are settled first, with `steward_queue`; a release
+/// Schemas 73 and 71 go back by taking the hold some automations have of their
+/// runs, so theirs are settled first, as `of` selects them from `a`; a release
 /// in between still carries on the others.
-pub(in crate::host::model) fn settle_unsent(
-    tx: &Transaction<'_>,
-    steward_queue: bool,
-) -> Result<(), String> {
+pub(in crate::host::model) fn settle_unsent(tx: &Transaction<'_>, of: &str) -> Result<(), String> {
     let now_ms = crate::chat::now_ms().unwrap_or(0);
     let waiting = tx
         .prepare(&format!(
@@ -30,7 +27,7 @@ pub(in crate::host::model) fn settle_unsent(
              JOIN agent_runs r ON r.id = f.run_id
              LEFT JOIN agent_run_limits l ON l.run = r.id
              WHERE r.state = 'accepted'
-               AND (NOT ?1 OR json_type(a.record, '$.definition.steward_queue') = 'object')
+               AND {of}
                AND COALESCE(l.cut, 0) = 0
                AND NOT EXISTS(SELECT 1 FROM agent_dispatches d WHERE d.run = r.id)
                AND (l.run IS NOT NULL OR NOT EXISTS(
@@ -38,7 +35,7 @@ pub(in crate::host::model) fn settle_unsent(
         ))
         .and_then(|mut query| {
             query
-                .query_map([steward_queue], |row| {
+                .query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()
