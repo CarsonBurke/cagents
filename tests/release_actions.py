@@ -235,9 +235,10 @@ class ReleaseWorkflow(unittest.TestCase):
               commit: ${{ steps.commit.outputs.commit }}
             steps:
             """))
-        checkout, check, choose = (re.sub(r"(?m)^ +", "", step).splitlines()[1:] for step in steps)
+        checkout, check, choose = ([line for line in re.sub(r"(?m)^ +", "", step).splitlines()[1:] if not line.startswith("#")]
+                                   for step in steps)
         self.assertEqual(checkout[0], "if: inputs.commit != ''")
-        self.assertEqual(checkout[2:], ["with:", "fetch-depth: 0", "persist-credentials: false"])
+        self.assertEqual(checkout[2:], ["with:", "fetch-depth: 0", "filter: blob:none", "persist-credentials: false"])
         self.assertEqual(check, ["if: inputs.commit != ''", "env:", "COMMIT: ${{ inputs.commit }}",
                                  'run: scripts/release-actions require-qualifiable "$COMMIT"'])
         self.assertEqual([line for line in choose if line],
@@ -1634,6 +1635,18 @@ class ReleaseActions(unittest.TestCase):
             self.assertIn(f"{name} at {tip} is not the workflow running", error)
             self.assertEqual(qualify(changed, running=changed), (0, ""))
             tip = changed
+
+        # The workflow checks out no file of an older commit, and need not fetch one to refuse it.
+        self.git("config", "uploadpack.allowFilter", "true")
+        whole, partial = self.repo, self.root / "partial"
+        subprocess.run(["git", "clone", "-q", "--filter=blob:none", f"file://{whole}", partial], check=True, capture_output=True)
+        subprocess.run(["git", "-C", partial, "remote", "set-url", "origin", "/nowhere"], check=True)
+        self.repo = partial
+        self.addCleanup(setattr, self, "repo", whole)
+        self.assertEqual(qualify(tip, running=tip), (0, ""))
+        code, error = qualify(candidate, running=tip)
+        self.assertEqual((code, error.count("\n")), (1, 1), error)
+        self.assertIn("is not the workflow running", error)
 
     def test_an_api_failure_is_not_an_answer(self):
         sha = self.landed()
