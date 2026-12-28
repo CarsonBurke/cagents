@@ -199,6 +199,10 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertRegex(workflow(), r"(?m)^      verify_macos:\n        description: .+\n"
                                      r"        type: boolean\n        default: false$")
         self.assertIn("  cancel-in-progress: false\n", workflow())
+        # Automatic runs wait for one another; a chosen commit and a tag wait for nobody else's.
+        self.assertRegex(workflow(), r"(?m)^      automatic:\n        description: .+\n        type: boolean\n        default: false$")
+        self.assertIn("  group: release-${{ inputs.automatic && 'automatic' || inputs.commit"
+                      " || github.ref }}\n", workflow())
 
     def test_each_build_runs_where_and_after_what_it_should(self):
         release_jobs = jobs()

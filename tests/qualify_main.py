@@ -105,7 +105,6 @@ sys.exit(1)
 class QualifyMainWorkflowTests(unittest.TestCase):
     def _run_step(
         self,
-        display_title: str,
         *,
         compare_status="ahead",
         compares=None,
@@ -138,7 +137,7 @@ class QualifyMainWorkflowTests(unittest.TestCase):
                 "PATH": f"{tmp_path}:{os.environ['PATH']}",
                 "FAKE_GH_DIR": str(tmp_path),
                 "GH_TOKEN": "fixture-token",
-                "DISPLAY_TITLE": display_title,
+                "COMMIT": COMMIT,
                 "REPOSITORY": "CarsonBurke/cagents",
             }
             res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
@@ -152,39 +151,30 @@ class QualifyMainWorkflowTests(unittest.TestCase):
 
     def test_security_and_trigger_invariants(self):
         text = WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("workflows:\n      - Rust", text)
+        # It starts beside the tests, which a tag needs as well.
+        self.assertIn("workflows:\n      - Rust compile\n", text)
+        self.assertIn("\nname: Rust compile\n", "\n" + (ROOT / ".github/workflows/rust-compile.yml").read_text(encoding="utf-8"))
         self.assertIn("branches:\n      - main", text)
         self.assertIn("github.event.workflow_run.conclusion == 'success'", text)
         self.assertIn("github.event.workflow_run.head_branch == 'main'", text)
         self.assertIn("github.event.workflow_run.head_repository.id == github.repository_id", text)
-        self.assertIn("github.event.workflow_run.event == 'workflow_run'", text)
-        self.assertIn("github.event.workflow_run.display_title", text)
+        # The head_sha of any other event is main's tip when the run started, not what it compiled.
+        self.assertIn("github.event.workflow_run.event == 'push'", text)
+        self.assertIn("COMMIT: ${{ github.event.workflow_run.head_sha }}\n", text)
         non_comment = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-        self.assertNotIn("workflow_run.head_sha", non_comment)
-        self.assertIsNone(re.search(r"\$\{\{[^}]*head_sha", non_comment))
         self.assertNotIn("actions/checkout", non_comment)
         self.assertNotIn("secrets.", non_comment)
         self.assertNotIn("contents: write", non_comment)
 
-    def test_dispatches_release_for_plain_and_warning_passing_rust_titles(self):
-        for title in (f"Rust at {COMMIT}", f"Rust at {COMMIT}, where it compiles"):
-            with self.subTest(title=title):
-                res, calls = self._run_step(title)
-                self.assertEqual(res.returncode, 0, res.stderr)
-                dispatches = [c for c in calls if c[:2] == ["workflow", "run"]]
-                self.assertEqual(
-                    dispatches,
-                    [["workflow", "run", "release.yml", "-R", "CarsonBurke/cagents",
-                      "--ref", "main", "-f", f"commit={COMMIT}", "-f", "verify_macos=true"]],
-                )
-
-    def test_ignores_branch_dispatch_titles(self):
-        res, calls = self._run_step('Rust in {"cli": "place-1"}')
+    def test_dispatches_a_qualification_that_waits_its_turn(self):
+        res, calls = self._run_step()
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(calls, [])
+        self.assertEqual([c for c in calls if c[:2] == ["workflow", "run"]],
+                         [["workflow", "run", "release.yml", "-R", "CarsonBurke/cagents", "--ref", "main",
+                           "-f", f"commit={COMMIT}", "-f", "verify_macos=true", "-f", "automatic=true"]])
 
     def test_skips_commit_not_on_main(self):
-        res, calls = self._run_step(f"Rust at {COMMIT}", compare_status="diverged")
+        res, calls = self._run_step(compare_status="diverged")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertFalse(any(c[:2] == ["workflow", "run"] for c in calls))
 
@@ -198,7 +188,7 @@ class QualifyMainWorkflowTests(unittest.TestCase):
             {"id": 14, "display_title": "Release", "head_sha": COMMIT, "status": "completed", "conclusion": "success"},
         ):
             with self.subTest(existing=existing):
-                res, calls = self._run_step(f"Rust at {COMMIT}", runs=[existing])
+                res, calls = self._run_step(runs=[existing])
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertFalse(any(c[:2] == ["workflow", "run"] for c in calls))
 
@@ -216,7 +206,6 @@ class QualifyMainWorkflowTests(unittest.TestCase):
     def test_dispatches_even_if_older_run_for_other_commit_succeeded(self):
         runs = [{"id": 9, "display_title": f"Qualify {OTHER_COMMIT}", "status": "completed", "conclusion": "success"}]
         res, calls = self._run_step(
-            f"Rust at {COMMIT}",
             compares={f"{COMMIT}...main": "identical", f"{COMMIT}...{OTHER_COMMIT}": "behind"},
             runs=runs,
         )
@@ -236,7 +225,6 @@ class QualifyMainWorkflowTests(unittest.TestCase):
         ):
             with self.subTest(newer_run=newer_run):
                 res, calls = self._run_step(
-                    f"Rust at {COMMIT}",
                     compares={f"{COMMIT}...main": "ahead", f"{COMMIT}...{OTHER_COMMIT}": "ahead"},
                     runs=[newer_run],
                 )
@@ -251,7 +239,6 @@ class QualifyMainWorkflowTests(unittest.TestCase):
         ):
             with self.subTest(older_waiting=runs):
                 res, calls = self._run_step(
-                    f"Rust at {COMMIT}",
                     compares={f"{COMMIT}...main": "identical", f"{COMMIT}...{OTHER_COMMIT}": "behind"},
                     runs=runs,
                 )
@@ -261,7 +248,6 @@ class QualifyMainWorkflowTests(unittest.TestCase):
         for conclusion in ("failure", "cancelled"):
             with self.subTest(conclusion=conclusion):
                 res, calls = self._run_step(
-                    f"Rust at {COMMIT}",
                     compares={f"{COMMIT}...main": "ahead", f"{COMMIT}...{OTHER_COMMIT}": "ahead"},
                     runs=[{"id": 32, "display_title": f"Qualify {OTHER_COMMIT}", "status": "completed", "conclusion": conclusion}],
                 )
@@ -281,7 +267,6 @@ class QualifyMainWorkflowTests(unittest.TestCase):
             {"id": 55, "display_title": f"Qualify {OTHER_COMMIT}", "status": "in_progress", "conclusion": None},
         ]
         res, calls = self._run_step(
-            f"Rust at {COMMIT}",
             compares={
                 f"{COMMIT}...main": "ahead",
                 f"{COMMIT}...{old1}": "behind",
@@ -307,7 +292,6 @@ class QualifyMainWorkflowTests(unittest.TestCase):
             {"id": 63, "display_title": f"Qualify {OTHER_COMMIT}", "status": "completed", "conclusion": "success"},
         ]
         res, calls = self._run_step(
-            f"Rust at {COMMIT}",
             compares={
                 f"{COMMIT}...main": "ahead",
                 f"{COMMIT}...{old1}": "behind",
@@ -330,7 +314,6 @@ class QualifyMainWorkflowTests(unittest.TestCase):
             {"id": 43, "display_title": f"Qualify {OTHER_COMMIT}", "status": "queued", "conclusion": None},
         ]
         res, calls = self._run_step(
-            f"Rust at {COMMIT}",
             compares={
                 f"{COMMIT}...main": "ahead",
                 f"{COMMIT}...{OTHER_COMMIT}": {"error": "gh: Not Found (HTTP 404)"},
@@ -342,7 +325,6 @@ class QualifyMainWorkflowTests(unittest.TestCase):
 
         # Transient API errors fail closed instead of replacing a waiting run.
         res, calls = self._run_step(
-            f"Rust at {COMMIT}",
             compares={
                 f"{COMMIT}...main": "ahead",
                 f"{COMMIT}...{OTHER_COMMIT}": {"error": "gh: Bad Gateway (HTTP 502)"},
@@ -355,7 +337,6 @@ class QualifyMainWorkflowTests(unittest.TestCase):
     def test_skips_when_commit_version_is_already_tagged(self):
         cargo_toml = '[workspace]\nmembers = ["crates/a"]\n\n[package]\nname = "cagents"\nversion = "0.2.20"\n\n[dependencies]\nfoo = { version = "1.0.0" }\n'
         res, calls = self._run_step(
-            f"Rust at {COMMIT}",
             cargo_toml=cargo_toml,
             tags={"v0.2.20": {"ref": "refs/tags/v0.2.20"}},
         )
@@ -368,7 +349,6 @@ class QualifyMainWorkflowTests(unittest.TestCase):
         # GitHub's /git/ref endpoint can return a JSON array of prefix matches;
         # only an exact refs/tags/v<version> match means that version is tagged.
         res, calls = self._run_step(
-            f"Rust at {COMMIT}",
             cargo_toml='[package]\nname = "cagents"\nversion = "0.2.2"\n',
             tags={"v0.2.2": [{"ref": "refs/tags/v0.2.20"}]},
         )
@@ -377,7 +357,6 @@ class QualifyMainWorkflowTests(unittest.TestCase):
 
         # An array response that includes the exact ref skips dispatch.
         res, calls = self._run_step(
-            f"Rust at {COMMIT}",
             cargo_toml='[package]\nname = "cagents"\nversion = "0.2.2"\n',
             tags={"v0.2.2": [{"ref": "refs/tags/v0.2.2"}, {"ref": "refs/tags/v0.2.20"}]},
         )
@@ -386,7 +365,6 @@ class QualifyMainWorkflowTests(unittest.TestCase):
 
         # Transient API error checking tag existence fails closed.
         res, calls = self._run_step(
-            f"Rust at {COMMIT}",
             tags={"v0.2.21": {"error": "gh: Bad Gateway (HTTP 502)"}},
         )
         self.assertNotEqual(res.returncode, 0)
@@ -395,7 +373,7 @@ class QualifyMainWorkflowTests(unittest.TestCase):
         # Empty, truncated, or unexpected HTTP 200 tag responses fail closed.
         for bad_tag in ({"raw": ""}, {"raw": "<html>502</html>"}, {}, None):
             with self.subTest(bad_tag=bad_tag):
-                res, calls = self._run_step(f"Rust at {COMMIT}", tags={"v0.2.21": bad_tag})
+                res, calls = self._run_step(tags={"v0.2.21": bad_tag})
                 self.assertNotEqual(res.returncode, 0)
                 self.assertFalse(any(c[:2] == ["workflow", "run"] for c in calls))
 
@@ -406,7 +384,7 @@ class QualifyMainWorkflowTests(unittest.TestCase):
             '[package]\nname = "cagents"\nversion = "0.2.21"\nversion = "0.2.22"\n',
         ):
             with self.subTest(bad_manifest=bad_manifest):
-                res, calls = self._run_step(f"Rust at {COMMIT}", cargo_toml=bad_manifest)
+                res, calls = self._run_step(cargo_toml=bad_manifest)
                 self.assertNotEqual(res.returncode, 0)
                 self.assertFalse(any(c[:2] == ["workflow", "run"] for c in calls))
 

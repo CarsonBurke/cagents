@@ -1,13 +1,12 @@
-name: Qualify tested main
+name: Qualify main
 
-# Starts a Linux + Apple Silicon qualification run in release.yml whenever
-# main's Rust test suite passes. Reads the tested commit from Rust's run title
-# (`Rust at <sha>`), never from head_sha (which GitHub sets to main's tip when
-# a workflow_run starts). Runs no checked-out code and holds no secrets.
+# Starts a Linux + Apple Silicon qualification run in release.yml whenever a
+# commit of main compiles, beside its tests: a release needs both, and neither
+# needs the other. Runs no checked-out code and holds no secrets.
 on:
   workflow_run:
     workflows:
-      - Rust
+      - Rust compile
     types:
       - completed
     branches:
@@ -24,22 +23,19 @@ jobs:
       github.event.workflow_run.conclusion == 'success'
       && github.event.workflow_run.head_branch == 'main'
       && github.event.workflow_run.head_repository.id == github.repository_id
-      && github.event.workflow_run.event == 'workflow_run'
+      && github.event.workflow_run.event == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Dispatch release.yml for the tested main commit
+      - name: Dispatch release.yml for the commit that compiles
         env:
           GH_TOKEN: ${{ github.token }}
-          DISPLAY_TITLE: ${{ github.event.workflow_run.display_title }}
+          # Of a run that a push started, this is the pushed commit.
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
           REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [[ ! $DISPLAY_TITLE =~ ^Rust\ at\ ([0-9a-f]{40})(,\ where\ it\ compiles)?$ ]]; then
-            echo "Ignoring Rust run title without a tested commit SHA: $DISPLAY_TITLE"
-            exit 0
-          fi
-          commit=${BASH_REMATCH[1]}
+          commit=$COMMIT
 
           status=$(gh api "repos/$REPOSITORY/compare/$commit...main" --jq '.status')
           if [[ $status != identical && $status != ahead ]]; then
@@ -51,8 +47,8 @@ jobs:
           trap 'rm -f "$api_err"' EXIT
 
           # Skip commits whose Cargo.toml version is already tagged as a release:
-          # nothing can be released from them, and qualifying them blocks the next
-          # version behind them in release.yml's concurrency group.
+          # nothing can be released from them, and qualifying them holds up the next
+          # version's.
           cargo_toml=$(gh api -H "Accept: application/vnd.github.raw" "repos/$REPOSITORY/contents/Cargo.toml?ref=$commit")
           version=$(sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}' <<< "$cargo_toml")
           if [[ ! $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
@@ -90,7 +86,6 @@ jobs:
 
           # Mirror scripts/release-actions: a manual workflow_dispatch without commit
           # gets display_title "Release" and qualifies its own head_sha on main.
-          # Never read the trigger's github.event.workflow_run.head_sha.
           existing=$(jq -r --arg commit "$commit" '
               def sha_of:
                 if .display_title == "Release" then
@@ -111,7 +106,7 @@ jobs:
           done <<< "$existing"
 
           # Leave alone any waiting, running, or recently succeeded qualification of a
-          # newer commit so an older Rust run never replaces a waiting newer one.
+          # newer commit so an older one never replaces a waiting newer one.
           candidates=$(jq -r --arg commit "$commit" '
               def sha_of:
                 if .display_title == "Release" then
@@ -153,5 +148,5 @@ jobs:
             fi
           done <<< "$candidates"
 
-          echo "Dispatching release.yml for tested main commit $commit (verify_macos=true)."
-          gh workflow run release.yml -R "$REPOSITORY" --ref main -f "commit=$commit" -f verify_macos=true
+          echo "Dispatching release.yml for main commit $commit."
+          gh workflow run release.yml -R "$REPOSITORY" --ref main -f "commit=$commit" -f verify_macos=true -f automatic=true
