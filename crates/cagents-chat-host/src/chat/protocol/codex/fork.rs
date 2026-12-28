@@ -68,11 +68,41 @@ pub(super) struct NewFork {
     goal_goes_on: bool,
     /// When it goes on without the answers.
     until: Instant,
+    /// It takes an edited message, whose asker is told of it.
+    edited: bool,
 }
 
 impl Codex {
     /// Codex made a fork, as `answer` tells.
     pub(super) fn fork_made(&mut self, answer: &Value, step: &mut Step) -> Result<(), String> {
+        self.prepare_fork(answer, false, step)
+    }
+
+    /// The same for one that takes an edited message, once it is known to end
+    /// before that. Its goal stays paused, as the message has yet to be sent.
+    pub(super) fn edited_fork_made(
+        &mut self,
+        answer: &Value,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        self.prepare_fork(answer, true, step)
+    }
+
+    /// Whether a fork has yet to open.
+    pub(super) fn fork_waits(&self) -> bool {
+        !self.forks.is_empty()
+    }
+
+    pub(super) fn edited_fork_waits(&self) -> bool {
+        self.forks.iter().any(|fork| fork.edited)
+    }
+
+    fn prepare_fork(
+        &mut self,
+        answer: &Value,
+        edited: bool,
+        step: &mut Step,
+    ) -> Result<(), String> {
         let id = string(&answer["thread"], "id")?;
         if uuid::Uuid::parse_str(id).is_err() || self.thread.as_deref() == Some(id) {
             return Err("Codex did not create a distinct conversation".into());
@@ -102,8 +132,9 @@ impl Codex {
             goal: None,
             waits: 0,
             frees: None,
-            goal_goes_on: !self.goals.ends(),
+            goal_goes_on: !edited && !self.goals.ends(),
             until: Instant::now() + FORK_WAIT,
+            edited,
         };
         if self.goal_goes_on(self.holds_a_goal()) || self.goals.waits() {
             self.call(
@@ -248,7 +279,11 @@ impl Codex {
                 fatal: false,
             });
         }
-        step.events.push(Event::Forked(fork.made.id));
+        if fork.edited {
+            step.branched = Some(Ok(fork.made.id));
+        } else {
+            step.events.push(Event::Forked(fork.made.id));
+        }
     }
 
     /// When a fork goes on though Codex hasn't answered.

@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Main's failing test lanes as GitHub shows them, through the shared status cache.
 
-  scripts/gh-test-sentinel [-R OWNER/REPO] [--hostname HOST]
+  scripts/gh-test-sentinel [-R OWNER/REPO] [--hostname HOST] [--script-contracts]
 
 scripts/main-build-sentinel keeps one issue on main's failing tests. Its body
 lists each lane's exit status at the last commit tested while a lane fails,
@@ -13,7 +13,8 @@ and no lanes once every lane passes again. This prints what it says as JSON:
 
 `github` says the same of the issue the sentinel keeps on GitHub's own Rust run
 of main, whose lanes fw16 doesn't test again, and `github_compile` of the one on
-its run that only compiles them. `red_lanes` comes from the body, whatever the
+its run that only compiles them. With --script-contracts it prints only the same of
+the issue on main's script suites, which has no lanes. `red_lanes` comes from the body, whatever the
 issue's state, which anyone can change. A lane that only warns is not among them. `failed_at` has the commit of
 each one that failed before `sha`, where no finished run has judged it since.
 `unbuilt` has those of GitHub's whose tests did not compile, and `likely` the
@@ -46,6 +47,7 @@ status = module("gh_pr_status", "gh-pr-status")
 sentinel = module("main_build_sentinel", "main-build-sentinel")
 TITLE = sentinel.TEST_TITLE
 GITHUB_TITLE = sentinel.github_runs.TITLES[sentinel.github_runs.RUST]
+SCRIPTS_TITLE = sentinel.github_runs.TITLES[sentinel.github_runs.SCRIPTS]
 COMPILE_TITLE = sentinel.github_runs.TITLES[sentinel.github_runs.COMPILES]
 MAINTAINERS = ("OWNER", "MEMBER", "COLLABORATOR")
 LANE = re.compile(r"^- ([\w-]+): (?:exit (\d+) in |failed$)", re.MULTILINE)
@@ -122,10 +124,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("-R", "--repo", metavar="OWNER/REPO", required=True)
     parser.add_argument("--hostname", default="github.com")
+    parser.add_argument("--script-contracts", action="store_true")
     args = parser.parse_args(argv)
     key = status.target(args.repo, args.hostname, 1)
     repository = key["repository"]
     where = repository["owner"], repository["name"], status.authority(key)
+    if args.script_contracts:
+        print(json.dumps(read(*where, SCRIPTS_TITLE, "github-scripts-sentinel")))
+        return 0
     print(json.dumps({**read(*where), "github": read(*where, GITHUB_TITLE, "github-rust-sentinel"),
                       "github_compile": read(*where, COMPILE_TITLE, "github-compile-sentinel")}))
     return 0

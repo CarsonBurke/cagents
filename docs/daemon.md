@@ -250,6 +250,10 @@ cagents daemon stop --confirm
   `--check` reports without changing anything, and names the service's `daemon`
   for a script to pass to `--confirm`; if another has started since, nothing is
   stopped.
+- A daemon that is still reconnecting the chats and terminals an earlier one
+  left refuses to stop. `daemon stop` and `daemon preflight` then ask again for
+  up to 30 seconds and say so on stderr, except under `--json`. If it still
+  isn't done, they fail with its refusal and nothing was stopped.
 - After shutdown is accepted, `daemon stop` waits up to 30 seconds for that
   daemon process to exit, so `cagents daemon stop && cagents daemon start` can
   restart it after its listener and inventory lease drain. A timeout fails
@@ -920,6 +924,26 @@ was recently sent a message in the middle of a turn may also refuse to reopen
 in the older release, with an error naming `Steer`. The conversation is still
 saved: it opens after a restart of the computer, or after updating again.
 
+Neither 0.2.19, which reads schema 65, nor 0.2.22, which needs no conversion,
+knows what 0.2.23 added to bots and pull requests:
+
+- A bot started from outside or by a command doesn't run, and isn't listed. Once
+  you update again it is back with its settings, and on if it was on, unless its
+  project was closed meanwhile. A run of it that hadn't started when you went
+  back to 0.2.19 doesn't start later. After 30 days on 0.2.19, the history of its
+  runs is deleted.
+- 0.2.22 can't close a project that such a bot belongs to. While such a bot has
+  a run under way, 0.2.22 can't remove any worktree either. Let its runs end,
+  then remove the bot or move it to another project, before you go back.
+- A bot on a schedule runs on that schedule alone. Once it runs on 0.2.19, or
+  you change it there, it is no longer pinned. If you edit more than its name
+  there, or turn it on or off, it also forgets its other triggers and that it
+  belongs to no project. 0.2.22 keeps all of these.
+- Both turn off a scheduled bot of no project when it comes due. Turn it on
+  again once you update.
+- Both forget comments on a pull request that weren't sent. Copy those you want
+  to keep.
+
 A retained native conversation that its provider refuses to reattach, for
 example because Codex no longer finds the thread's rollout in its account
 storage, does not fail the restore. The replacement daemon still starts and
@@ -1177,17 +1201,36 @@ never authorizes conversation recovery.
 ### Git locks left by a crash
 
 A computer that loses power while Git writes leaves Git's lock file behind, such
-as `.git/index.lock` or `.git/config.lock`, and Git then refuses to commit, fetch
-or push with "File exists". On Linux, the daemon removes such a lock when it first
-reads a project, if the lock was made before the computer last started, is on a
-local disk, and no running process may hold it; if one does, it looks again later. The daemon's log names each one. If
-other computers use the repository over the network, one of them may still hold a
-lock that the daemon removes.
-The file that was being written keeps its last whole contents. cagents leaves any
-other lock alone: if no Git command is running in the repository, delete the file
-Git names. It also leaves `.git/objects/maintenance.lock`, which stops Git's
-automatic maintenance, because that maintenance deletes old commits that no branch
-holds.
+as `.git/index.lock`, `.git/config.lock`, `.git/packed-refs.lock` or an empty
+`.git/objects/maintenance.lock`, and Git then refuses to commit, fetch or push
+with "File exists", or skips automatic maintenance for good. On Linux, the
+daemon removes such a lock when it first reads a project, if the lock was made
+before the computer last started, is on a local disk, no running process may
+hold it, and it is still the same file right before removal; if a process may
+hold it, the daemon looks again later. If the clock is set while the daemon
+runs, it goes by the earliest start it has reckoned. The daemon's log names each
+one. Before it removes an empty `.git/objects/maintenance.lock`, the daemon
+packs the whole repository in the background without pruning unreachable commits
+(`git repack -a -d -l -k`). Git's maintenance then keeps commits held only by a
+lost branch for at least two more weeks instead of deleting them at once. Git
+before 2.50 can report success and still leave such objects loose, so the daemon
+checks that none older than the packing is, packs once more if one is, and keeps
+the lock if that didn't help, as where every pack has a `.keep` file. Packing
+writes a second copy of the repository's objects for a while: where the disk
+hasn't the room for it and 1 GiB more, the lock stays and the log says why. A
+repack that fails or is cut short leaves the lock too, and the daemon deletes
+what it had written unless another process may be using it. A repository that
+borrows objects from another (`.git/objects/info/alternates`, as after `git
+clone --shared`) is never packed and keeps its lock, as packing could delete the
+last copy of an object once the other repository prunes. The lock also stays if
+the clock was set by more than a day during the packing, as what was packed
+could then look old enough to delete. After a failure the daemon tries again
+when it next starts, or while it runs once its clock shows a day later. If other
+computers use the repository over the network, one of them may still hold a lock
+that the daemon removes. The file that was being written keeps its last whole
+contents. cagents leaves any other lock alone; when Git fails on a lock that is
+hours old, its error names the file, its age and what to check before deleting
+it.
 
 ## Debian packages
 

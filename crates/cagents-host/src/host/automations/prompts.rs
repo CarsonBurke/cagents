@@ -3068,6 +3068,7 @@ mod tests {
                 stopped_by: None,
                 agreed_command: None,
                 command: None,
+                trigger_source: None,
             };
             let answers = {
                 let mut work = self.answering.work();
@@ -4136,6 +4137,7 @@ mod tests {
             stopped_by: None,
             agreed_command: None,
             command: None,
+            trigger_source: None,
         };
         let answers = {
             let mut work = answering.work();

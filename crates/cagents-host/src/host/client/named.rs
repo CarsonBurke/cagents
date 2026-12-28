@@ -5,30 +5,32 @@ use crate::daemon::holder_registry::Kind;
 use crate::terminal::typing::Typing;
 use crate::terminal_ipc::named::{
     AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountReport,
-    AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentStanding,
-    AgentStandings, AgentStandingsReply, AgentsLost, AgentsLostReply, ArtifactShow,
+    AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentSlots, AgentSlotsReply,
+    AgentStanding, AgentStandings, AgentStandingsReply, AgentsLost, AgentsLostReply, ArtifactShow,
     AttachCheckedTerminal, AttachCheckedTerminalReply, AttendedSide, AttendedSideReply,
-    AutomationJson, AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply,
-    AutomationRunLookup, AutomationWithVisibility, AutomationWithVisibilityReply, CandidateItems,
-    CandidateItemsReply, CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending,
-    ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply,
-    ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatOwnWindow,
-    ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRequestTime, ChatRequestTimes,
-    ChatRequestTimesReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply,
-    ChatSettle, ChatStop, ChatStopReply, ChatTaskStop, ChatTaskStopReply, ChatUnfinished,
-    ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
+    AutomationDiscardFound, AutomationJson, AutomationOpenPane, AutomationRunDetail,
+    AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
+    AutomationWithVisibilityReply, BranchAsk, CandidateItems, CandidateItemsReply, CandidateList,
+    CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
+    ChatAutomations, ChatBranchBefore, ChatBranchBeforeReply, ChatChildren, ChatContinueOn,
+    ChatFind, ChatFindReply, ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply,
+    ChatOwnWindow, ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRequestTime,
+    ChatRequestTimes, ChatRequestTimesReply, ChatResumesAfterStop, ChatResumesAfterStopReply,
+    ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop,
+    ChatStopReply, ChatTaskStop, ChatTaskStopReply, ChatUnfinished, ChatUnfinishedReply,
+    ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel, CommandJson, CommandJsonReply,
     DaemonShutdownWaiting, DaemonShutdownWaitingReply, HostedChat, InterruptAgent, LimitWaitChange,
     LimitWaits, MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions,
-    MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
-    PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded,
-    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
-    ResolveExistingChat, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
-    ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
-    StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
-    TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
-    UsageReportReply, WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack,
-    WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
-    WorktreeCreation,
+    MobileSessionsV2, ModelCatalog, ModelCatalogReply, NamedEnvelope, Operation,
+    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
+    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
+    SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
+    ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
+    StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
+    UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport, UsageReportReply,
+    WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
+    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -100,6 +102,18 @@ pub(super) fn serve(
     }
     if capability == Some(ChatTaskStop::CAPABILITY) {
         return match chats::stop_task(host, client_id, delivery, &frame, &proof) {
+            Ok(()) => true,
+            Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
+        };
+    }
+    if capability == Some(ChatResumesAfterStop::CAPABILITY) {
+        return match chats::resumes_after_stop(host, client_id, delivery, &frame, &proof) {
+            Ok(()) => true,
+            Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
+        };
+    }
+    if capability == Some(ChatBranchBefore::CAPABILITY) {
+        return match chats::branch_before(host, client_id, delivery, &frame, &proof) {
             Ok(()) => true,
             Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
         };
@@ -267,6 +281,7 @@ fn dispatch(
         Some(AccountModels::CAPABILITY) => accounts::models(host, client_id, frame, proof),
         Some(AccountCheck::CAPABILITY) => accounts::check(host, client_id, frame, proof),
         Some(AccountReport::CAPABILITY) => accounts::report(host, client_id, frame, proof),
+        Some(ModelCatalog::CAPABILITY) => accounts::model_catalog(host, client_id, frame, proof),
         Some(RoutingUsage::CAPABILITY) => accounts::routing_usage(host, client_id, frame, proof),
         Some(crate::workspace_model::arrange::Arrangement::CAPABILITY) => {
             workspace::arrange(host, client_id, frame, proof)
@@ -312,6 +327,9 @@ fn dispatch(
         Some(StartAttached::CAPABILITY) => {
             agents::start_attached(host, client_id, stream, frame, proof)
         }
+        Some(AutomationDiscardFound::CAPABILITY) => {
+            automations::discard_found(host, client_id, frame, proof)
+        }
         Some(ChatAutomations::CAPABILITY) => automations::for_chat(host, client_id, frame, proof),
         Some(SessionListing::CAPABILITY) => agents::list_sessions(host, client_id, frame, proof),
         Some(SessionListingV2::CAPABILITY) => {
@@ -337,10 +355,20 @@ fn dispatch(
             automations::with_visibility(host, client_id, stream, frame, proof)
         }
         Some(AutomationJson::CAPABILITY) => {
-            automations::json(host, client_id, stream, frame, proof)
+            automations::json(host, client_id, stream, frame, proof, request.negotiated)
         }
+        Some(CommandJson::CAPABILITY) => {
+            let CommandJson {
+                authority,
+                operation,
+            } = payload::<CommandJson>(frame)?;
+            let (response, extras) =
+                command_response(host, client_id, stream, authority, operation)?;
+            reply::<CommandJson>(frame, proof, CommandJsonReply(response), extras)
+        }
+        Some(AgentSlots::CAPABILITY) => agents::slots(host, client_id, frame, proof),
         Some(AutomationRunDetail::CAPABILITY) => {
-            automations::run_detail(host, client_id, stream, frame, proof)
+            automations::run_detail(host, client_id, stream, frame, proof, request.negotiated)
         }
         Some(AutomationOpenPane::CAPABILITY) => {
             automations::open_pane(host, client_id, frame, proof)
@@ -470,7 +498,7 @@ fn dispatch(
 fn refuse_unknown_automation(
     host: &SharedHost,
     operation: &crate::automations::Request,
-    known: impl FnOnce(&crate::automations::When) -> bool,
+    known: impl Fn(&crate::automations::Definition) -> bool,
 ) -> Result<(), ProtocolError> {
     use crate::automations::Request;
     let (Request::Show { id } | Request::Edit { id, .. } | Request::SetEnabled { id, .. }) =
@@ -485,7 +513,7 @@ fn refuse_unknown_automation(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .automation(*id)
-        .is_ok_and(|automation| !known(&automation.definition.when));
+        .is_ok_and(|automation| !known(&automation.definition));
     if unknown {
         return Err(needs_newer_peer());
     }
@@ -494,10 +522,16 @@ fn refuse_unknown_automation(
 
 fn carries_event_definition(response: &crate::automations::Response) -> bool {
     use crate::automations::Response;
+    let has_event = |definition: &crate::automations::Definition| {
+        definition
+            .all_triggers()
+            .any(|when| when.schedule().is_none())
+            || !definition.bot.extra_triggers.is_empty()
+    };
     match response {
-        Response::Automation(automation) => automation.definition.when.is_event(),
+        Response::Automation(automation) => has_event(&automation.definition),
         Response::Proposal(proposal) => {
-            proposal.definition.when.is_event() || proposal.requested.when.is_event()
+            has_event(&proposal.definition) || has_event(&proposal.requested)
         }
         _ => false,
     }
@@ -543,6 +577,42 @@ fn automation_response(
         _ => Err(ProtocolError::new(
             ProtocolErrorCode::Internal,
             "automation request returned an unexpected reply",
+            false,
+        )),
+    }
+}
+
+fn command_response(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    mut authority: crate::agent_execution::Authority,
+    operation: crate::commands::Request,
+) -> Result<(crate::commands::Response, Vec<ServerMessage>), ProtocolError> {
+    if authority.presenter().is_none()
+        && let Some(presenter) = host.client_standing().presenter(client_id)
+    {
+        authority.presented_by(presenter);
+    }
+    let outcome = process_wire_request(
+        host,
+        client_id,
+        ClientRequest::Command {
+            authority,
+            operation,
+        },
+        Some(stream),
+        None,
+    );
+    crate::daemon::wake();
+    let (response, extras, _) = outcome.map_err(WireFailure::reply)?;
+    match response {
+        crate::terminal_ipc::PreparedResponse::Decoded(ServerResponse::Command(response)) => {
+            Ok((response, extras))
+        }
+        _ => Err(ProtocolError::new(
+            ProtocolErrorCode::Internal,
+            "command request returned an unexpected reply",
             false,
         )),
     }

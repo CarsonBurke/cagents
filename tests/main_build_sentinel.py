@@ -143,7 +143,7 @@ if stopped == lane:
 def diagnostic(package_id, level, text):
     print(json.dumps({'reason': 'compiler-message', 'package_id': package_id,
                       'message': {'level': level, 'message': text,
-                                  'rendered': f'{level}: {text}\\n'}}))
+                                  'rendered': f'{level}: {text}\\n' + ' --> src/lib.rs:1:1\\n' * (level == 'error')}}))
 print('Checking cagents', file=sys.stderr)
 # A line on standard output that is not one of Cargo's messages is logged as is.
 print(json.dumps({'note': 'not from Cargo'}))
@@ -168,7 +168,7 @@ if Path('broken-' + lane).exists():
         for package in ("cagents-ui", "cagents-ui-accounts", "cagents-ui-automation", "cagents-ui-composer", "cagents-ui-kit", "cagents-ui-review",
                         "cagents-cli", "cagents-host", "ghostty-vt", "cagents-daemon-process", "cagents-chat-host",
                         "cagents-terminal-host", "cagents-terminal-client", "cagents-work-client", "cagents-os",
-                        "cagents-build-meta", "cagents-ids", "cagents-install", "cagents-repository", "cagents-ui-terminal", "cagents-ui-work", "cagents-dictate",
+                        "cagents-build-meta", "cagents-ids", "cagents-install", "cagents-repository", "cagents-project-trust", "cagents-pull-request-signals", "cagents-ui-terminal", "cagents-ui-work", "cagents-dictate",
                         "cagents-browser", "ceditor", "cagents-ui-settings", "cagents-ui-transcript",
                         "cagents-git-watch", "cagents-source-control", "cagents-stage", "cagents-conversation-history",
                         "cagents-fixture-workspace", "cagents-window-store", "cagents-browser-import",
@@ -206,6 +206,13 @@ if arguments[:3] == ['api', '--include', '--allow-escape-sequences']:
         record('comments since', since)
         posted = map(json.loads, open(comments)) if os.path.exists(comments) else ()
         answer(200, [{'body': said} for at, said in posted if at >= since])
+    elif method == 'POST' and path.startswith('repos/fixture/repository/statuses/'):
+        # Kept apart from the calls on issues, which tests count.
+        does = 'status'
+        with open(os.environ['SENTINEL_CALLS'] + '.statuses', 'a') as out:
+            out.write(json.dumps([path.rsplit('/', 1)[1], fields]) + '\\n')
+        if os.environ.get('SENTINEL_STATUS_FAIL'):
+            sys.exit(1)
     elif method == 'POST' and where and where[2]:
         does = 'comment'
         record('issue', does, where[1], '--body', fields['body'])
@@ -355,7 +362,7 @@ with open(os.environ['SENTINEL_CALLS'], 'a') as out:
 if Path('broken-' + lane).exists():
     print(json.dumps({'reason': 'compiler-message', 'package_id': 'path+file:///src#cagents@0.1.3',
                       'message': {'level': 'error', 'message': 'Apple Silicon type error',
-                                  'rendered': 'error: Apple Silicon type error\\n'}}))
+                                  'rendered': 'error: Apple Silicon type error\\n --> src/lib.rs:1:1\\n'}}))
     sys.exit(101)
 if Path('warning-' + lane).exists():
     print(json.dumps({'reason': 'compiler-message', 'package_id': 'path+file:///src#cagents@0.1.3',
@@ -512,6 +519,8 @@ if Path('warning-' + lane).exists():
             if method == "GET":
                 self.assertIn("author%3A%40me", where)
                 return {"items": []}
+            if where == f"repos/o/r/statuses/{self.first}":
+                return {}
             self.assertEqual((method, where), ("POST", "issues"))
             bodies.append(fields["body"])
             return {"number": 42}
@@ -635,6 +644,88 @@ if Path('warning-' + lane).exists():
         state = json.loads((self.state / "state.json").read_text())
         self.assertFalse(state["failing"])
         self.assertNotIn("build_recovery", state)
+
+    def statuses(self):
+        path = Path(f"{self.calls}.statuses")
+        said = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        path.unlink(missing_ok=True)
+        self.assertEqual({fields["context"] for _, fields in said} - {"cagents/main-build"}, set())
+        return [(sha, fields["state"], fields["description"], fields.get("target_url")) for sha, fields in said]
+
+    def test_a_release_learns_what_a_commit_does_not_compile_in_as_soon_as_the_lane_fails(self):
+        self.tick()
+        tick = self.enable_macos()
+        tick()
+        passes = "Compiles as it ships"
+        tip = self.command("git", "-C", str(self.origin), "rev-parse", "HEAD")
+        self.assertEqual(self.statuses(), [(self.first, "success", passes, None), (tip, "success", passes, None)])
+        broken = self.commit("a Mac's compile error", broken="macos-ui")
+        told, lane = [], sentinel.check_lane
+
+        def checked(command, *rest):
+            told.append((command[-2:], len(self.statuses())))
+            return lane(command, *rest)
+        with patch.object(sentinel, "check_lane", checked):
+            tick()
+        # The first of the lanes after it finds it told already.
+        self.assertEqual([count for _, count in told], [0] * 6 + [1, 0, 0])
+        said = "macos-ui: error: Apple Silicon type error"
+        issue = "https://github.com/fixture/repository/issues/42"
+        self.assertEqual(self.statuses(), [(broken, "failure", said, issue)])
+        # What only stops tests, or warns, stops no release.
+        (self.origin / "broken-macos-ui").unlink()
+        (self.origin / "broken-macos-ui-tests").touch()
+        tests = self.commit("a test that a Mac cannot compile", warning="daemon")
+        tick()
+        self.assertEqual([entry for entry in self.statuses() if entry[0] == tests], [(tests, "success", passes, None)])
+
+    def test_a_lane_that_failed_without_an_error_in_the_code_gives_a_release_no_answer(self):
+        logs = self.state / "logs"
+        logs.mkdir(parents=True)
+        state = {"github_repository": "o/r"}
+        passes = dict.fromkeys(["daemon", "ui", "macos-ui"], 0)
+        warning = "warning: unused import\n --> src/lib.rs:1:1\n  |\n\n"
+        ended = "error: could not compile `cagents-ui` (lib) due to 1 previous error\n"
+        code = "error[E0433]: failed to resolve: use of undeclared type `Ordering`\n  --> crates/cagents-ui/src/app.rs:7:9\n"
+
+        def said(statuses, **texts):
+            for lane, text in texts.items():
+                (logs / f"{self.first}-{lane.replace('_', '-')}.log").write_text(text)
+            request = sentinel.release_status(self.state, state, self.first, passes | statuses)
+            return request and (request[1]["state"], request[1]["description"])
+        for name, text in {
+            "a lost download": "error: failed to download from `https://index.crates.io/a`\n\nCaused by:\n  could not resolve host\n",
+            "a full disk": "error: failed to write /target/a.rmeta: No space left on device (os error 28)\n\n" + ended,
+            "a killed compiler": "error: could not compile `cagents` (lib)\n\nCaused by:\n  (signal: 9, SIGKILL: kill)\n",
+            "a damaged crate": "error[E0463]: can't find crate for `serde`\n --> src/lib.rs:1:1\n\n" + code + ended,
+        }.items():
+            with self.subTest(name):
+                self.assertIsNone(said({"ui": 101}, ui=warning + text + "\n" + warning))
+                # Another lane may still have found one.
+                self.assertEqual(said({"ui": 101, "macos-ui": 101}, macos_ui=warning + code + ended),
+                                 ("failure", "macos-ui: " + code.splitlines()[0]))
+        lint = "error: this comparison is always true\nwhich a second line explains\n   --> src/a.rs:1:1\n"
+        self.assertEqual(said({"ui": 101}, ui=warning + lint), ("failure", "ui: error: this comparison is always true"))
+        self.assertEqual(said({}), ("success", "Compiles as it ships"))
+
+    def test_a_status_github_does_not_take_costs_no_result(self):
+        with patch.dict(os.environ, SENTINEL_STATUS_FAIL="1"), contextlib.redirect_stderr(io.StringIO()) as said:
+            self.tick()
+            self.assertIn(f"cannot write the status of {self.first}", said.getvalue())
+            self.assertEqual(self.saved()["last_good"], self.first)
+            self.assertNotIn("retry_after", self.saved())
+            broken = self.commit("incompatible merge", broken="daemon")
+            self.now += 120
+            # A failure is told until GitHub has it, without checking the commit again.
+            with self.assertRaises(sentinel.GitHubNotificationError):
+                self.tick()
+        self.statuses()
+        checks = [entry for entry in self.recorded() if len(entry) == 4]
+        self.now += 121
+        self.tick()
+        self.assertEqual([entry for entry in self.recorded() if len(entry) == 4], checks)
+        self.assertEqual([entry[:2] for entry in self.statuses()], [(broken, "failure")])
+        self.assertEqual(self.saved()["checked"], broken)
 
     def test_the_commits_that_changed_what_fails_come_first(self):
         self.tick()

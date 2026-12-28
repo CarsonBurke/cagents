@@ -10,6 +10,13 @@ impl Cagents {
         id: CardId,
         pane: &'a PullRequestPane,
     ) -> Element<'a, Message> {
+        if let Some(branch) = &pane.branch {
+            let visit = branch.visit();
+            return self
+                .candidates_ui
+                .view_branch(branch, self.modal_is_open(), &self.daemon_health_ui.health)
+                .map(move |action| Message::BranchPage(visit, action));
+        }
         self.pull_request_card_layout(id, pane, self.pull_request_card_width(id))
     }
 
@@ -34,7 +41,8 @@ impl Cagents {
     /// the review asks its questions and from which its popover hangs: in
     /// the side panel, or else above the description.
     pub(super) fn review_summary_shown(&self, id: CardId, pane: &PullRequestPane) -> bool {
-        pane.review.shows_description() || self.pull_request_side_shown(id, pane)
+        pane.branch.is_none()
+            && (pane.review.shows_description() || self.pull_request_side_shown(id, pane))
     }
 
     pub(super) fn pull_request_card_layout<'a>(
@@ -174,7 +182,10 @@ impl Cagents {
             } else {
                 (None, width - panel_width)
             };
-            main.push(review.description_page(above, page_width).map(in_review));
+            let answering = self.answering(pane);
+            let files = collapsed && answering.list.is_some();
+            let page = review.description_page(above, page_width, answering, files);
+            main.push(page.map(in_review));
         } else if review.selected().is_some() {
             main.push(
                 repository_widget::view_with_review(
@@ -384,7 +395,7 @@ impl Cagents {
         };
         let browser_session = card.and_then(|card| match &card.kind {
             #[cfg(target_os = "linux")]
-            CardKind::Browser(session) => Some(self.browser_stand_in(id).unwrap_or(session)),
+            CardKind::Browser(session) => Some(self.browser_own_session(id).unwrap_or(session)),
             #[cfg(not(target_os = "linux"))]
             CardKind::Browser(session) => Some(session),
             _ => None,
@@ -553,6 +564,14 @@ impl Cagents {
                 toolbar.push(browser_view::find_bar(id, find));
                 toolbar.push(crate::design::horizontal_rule());
             }
+            if browser_runtime.is_some_and(|browser| browser.waiting) {
+                toolbar.push(browser_view::waiting_notice());
+                toolbar.push(crate::design::horizontal_rule());
+            }
+            if browser_runtime.is_some_and(|browser| browser.elsewhere) {
+                toolbar.push(browser_view::elsewhere_notice(id));
+                toolbar.push(crate::design::horizontal_rule());
+            }
             // What the page waits on comes first.
             if browser_runtime.is_some_and(|browser| browser.cut_off && browser.dialog.is_none()) {
                 toolbar.push(browser_view::cut_off_notice(id));
@@ -686,7 +705,12 @@ impl Cagents {
                     (self.card_browser_agent(id).is_none() && browser.dialog.is_none())
                         .then_some(("browser", id)),
                 )
-                .on_direct_input(self.browser_take_over_on_input(id))
+                // A press where a page would be that is in another window
+                // isn't one in it.
+                .on_direct_input(
+                    self.browser_take_over_on_input(id)
+                        .filter(|_| !browser.elsewhere),
+                )
                 .holds_input(self.browser_holds_input(id))
                 .scale_factor(effective_surface_scale(
                     self.window_geometry.scale_factor,
@@ -852,14 +876,8 @@ impl Cagents {
                         .spacing(space::S)
                         .into(),
                         widget::selectable_text(if browser_session.is_some() {
-                            if let Some(reason) = self.browser_unavailable_reason() {
-                                std::borrow::Cow::Owned(if reason.is_recoverable() {
-                                    "The integrated browser didn't start in time. Open this page in your system browser, or try the integrated browser again.".to_owned()
-                                } else {
-                                    format!("{reason}. Open this page in your system browser instead.")
-                                })
-                            } else if matches!(message, terminal_failure::Failure::BrowserInUse) {
-                                std::borrow::Cow::Borrowed(message.message())
+                            if let Some(reason) = self.browser_failure_reason(message) {
+                                reason
                             } else if cfg!(target_os = "linux") {
                                 std::borrow::Cow::Borrowed("The browser could not load. Try again or open it in your system browser.")
                             } else {
@@ -967,7 +985,10 @@ impl Cagents {
                                 crate::ui_controls::button::secondary(retry_label)
                                     .id(card_control_id(id, "retry"))
                                     .name(format!("{retry_label} {}", labels.type_label))
-                                    .disabled_reason(terminal_failure::RETRY_UNAVAILABLE)
+                                    .disabled_reason(
+                                        self.terminal_retry_refusal(id)
+                                            .unwrap_or(terminal_failure::RETRY_UNAVAILABLE),
+                                    )
                                     .into(),
                             ] } else {
                                 let mut controls = Vec::new();

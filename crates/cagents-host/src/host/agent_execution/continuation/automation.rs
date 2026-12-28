@@ -392,7 +392,7 @@ pub(in crate::host) fn route(
     if room_elsewhere && accounts.may_route(Some(&spec.target.repository), spec.provider) {
         // A merge can't be started again by hand, so its run is left to wait.
         why.push_str(match definition.when {
-            When::Schedule(_) => {
+            When::Schedule(_) | When::External { .. } | When::ShellCommand { .. } => {
                 " To use an account with room now, press Cancel run, choose Auto as the automation's account, then press Run now."
             }
             // Cancelled, it would only make room for the next item to wait.

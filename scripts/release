@@ -11,15 +11,6 @@ BUILD_HOST=${CAGENTS_RELEASE_BUILD_HOST:-fw16}
 MACOS_HOST=${CAGENTS_RELEASE_MACOS_HOST:-}
 BUNDLES=${CAGENTS_RELEASE_BUNDLES:-"${XDG_STATE_HOME:-$HOME/.local/state}/cagents-release"}
 GITHUB_REPOSITORY=${CAGENTS_RELEASE_GITHUB_REPOSITORY:-CarsonBurke/cagents}
-# The rehearsal's private user on the build host; by default
-# PARENT/release-VERSION, short as its sockets need, in the first of these
-# parents with no .git above it. A sandbox that masks .git in its writable
-# roots leaves empty .git mountpoints in /var/tmp, under which the harness
-# refuses to run; /dev/shm is memory, so a failed rehearsal there keeps only
-# its report and screenshots.
-REHEARSAL_ROOT=${CAGENTS_RELEASE_REHEARSAL_ROOT:-}
-# Separated by colons, as ssh splits its arguments at spaces.
-REHEARSAL_PARENTS=${CAGENTS_RELEASE_REHEARSAL_PARENTS:-/var/tmp/cr:/dev/shm/cr}
 VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 # Workspace members that carry the product version.
 MANIFESTS=(Cargo.toml crates/cagents-cli/Cargo.toml crates/cagents-host/Cargo.toml crates/cagents-ui/Cargo.toml crates/ceditor/Cargo.toml crates/cagents-dictate/Cargo.toml
@@ -37,7 +28,10 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
   ship [--yes] [--commit SHA] [--dry-run] [--canaries FILE]
                    Release main as a nightly. Takes the newest commit whose
                    tests passed and whose files for Linux and Apple Silicon
-                   are complete, or SHA, and shows how far it is behind main;
+                   are complete, or SHA, and shows how far it is behind main.
+                   If SHA is not that far, or no commit is, it waits for the
+                   tests and files of SHA, or of the one likely ready first,
+                   and has GitHub build what nothing builds yet. Then it
                    tags it, for GitHub Actions to sign those files; publishes
                    them as a nightly; has a fresh Linux and a fresh Mac
                    machine update to it from GitHub; offers it to those who
@@ -76,6 +70,9 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    nightlies, until the next one: they are offered what
                    everybody is. Computers that have VERSION keep it, and
                    ship doesn't offer it again. nightly VERSION does.
+                   Fails if they are offered a newer nightly that leads
+                   builds of an older trust generation to VERSION: withhold
+                   that one too.
   abandon VERSION --reason TEXT [--yes]
                    Give up VERSION, which main still declares, tagged but
                    never offered to everybody:
@@ -124,37 +121,36 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    since the newest release that everybody is offered. Unless
                    the tag is on origin, it is made again to name that one.
                    --macos-host and --android-assets add assets as for cut.
-  rehearse VERSION [--staged | --from-draft [--harness SHA]] [--build-host HOST]
+  rehearse VERSION [--from-draft [--harness SHA]] [--build-host HOST]
                    Rehearse installed cagents updating from the newest
-                   published release to the signed cut VERSION, on HOST,
-                   with that commit's scripts/rehearse-update: a private user
-                   with three windows, chats, agents and terminals updates
-                   as a person does in the app, the published build's own
-                   updater fetching the cut from a file feed. Its work must
-                   survive and no reopened window may show the update as
-                   failed. --staged instead runs the cut's own staged
-                   `cagents daemon upgrade`, which needs no signature, and
-                   requires the update to end Complete. --from-draft
-                   rehearses the in-app update to the draft the release
-                   workflow left, served as GitHub would serve it published;
-                   a pass is what lets publish --actions publish that draft.
-                   --harness selects a full commit SHA on origin/main
-                   descended from the draft's tag for scripts/rehearse-update.
-                   It keeps the signed draft fixed and records the harness used.
+                   published release to the cut VERSION, on HOST, with that
+                   commit's scripts/prove-update: a private user with a
+                   window, a draft, chats at work, a bot and terminals
+                   updates as a person does in the app, the published
+                   build's own updater fetching the cut from a file feed,
+                   and restarts afterwards. Nothing may be lost. A cut that
+                   isn't signed yet is taken with a key of HOST's own
+                   (scripts/rehearsal-key). --from-draft rehearses the
+                   draft the release workflow left, served as GitHub would
+                   serve it published; a pass is what lets publish
+                   --actions publish that draft. --harness selects a full
+                   commit SHA on origin/main descended from the draft's
+                   tag for scripts/prove-update. It keeps the signed draft
+                   fixed and records the harness used.
   feed VERSION --feed DIR
                    Add the signed bundle to a file feed, for rehearsing the
                    update before publishing (docs/releasing.md#rehearsing).
   cut --actions [--wait] [--commit SHA]
                    Choose the newest main commit with passing GitHub Rust tests
-                   and qualified Actions bundles (falling back to fw16's newest
+                   and a complete Actions bundle (falling back to fw16's newest
                    prebuilt bundle), or select SHA on main with passing GitHub
-                   Rust tests. Tag it here so GitHub Actions can reuse or
-                   qualify the bundle and sign after the tag is pushed.
+                   Rust tests. Tag it here. GitHub Actions signs only a commit
+                   that it has a complete bundle of.
   publish VERSION --actions [--yes] [--build-host HOST]
                    Verify the tagged commit's passing GitHub Rust run and
-                   record its test status, then push the tag to start the
-                   release workflow. It leaves
-                   the signed release as a draft. Run again after rehearse
+                   complete bundle, record its test status, then push the tag
+                   to start the release workflow, which signs that bundle and
+                   leaves it as a draft. Run again after rehearse
                    VERSION --from-draft passes on HOST to publish the draft
                    as a nightly, which nobody is offered until ship has
                    had the canaries update to it. --yes skips typing the
@@ -190,7 +186,6 @@ COMMIT=
 KEY=
 ANDROID_ASSETS=
 WAIT=false
-STAGED=false
 FROM_DRAFT=false
 HARNESS_COMMIT=
 ACTIONS=false
@@ -218,7 +213,6 @@ while (($#)); do
             ;;
         --wait) WAIT=true; shift ;;
         --dry-run) DRY_RUN=true; shift ;;
-        --staged) STAGED=true; shift ;;
         --from-draft) FROM_DRAFT=true; shift ;;
         --actions) ACTIONS=true; shift ;;
         --yes) YES=true; shift ;;
@@ -253,8 +247,7 @@ else
     MACOS_HOST=
 fi
 [[ -z $COMMIT || $WAIT == false ]] || fail "--wait releases main's tip; --commit releases another bundle"
-[[ $COMMAND == rehearse || ( $STAGED == false && $FROM_DRAFT == false ) ]] || fail '--staged and --from-draft are for rehearse'
-[[ $STAGED == false || $FROM_DRAFT == false ]] || fail "--from-draft rehearses the in-app update, which publication requires; drop --staged"
+[[ $COMMAND == rehearse || $FROM_DRAFT == false ]] || fail '--from-draft is for rehearse'
 if [[ -n $HARNESS_COMMIT ]]; then
     [[ $COMMAND == rehearse && $FROM_DRAFT == true ]] || fail '--harness requires rehearse --from-draft'
     [[ $HARNESS_COMMIT =~ ^[0-9a-f]{40}$ ]] || fail '--harness requires a full commit SHA'
@@ -863,37 +856,24 @@ newest_bundle() {
     [[ -n $best ]] && printf '%s %s\n' "$best" "$fewest"
 }
 
-# Pick the newest main commit that has both a passing test verdict and a
-# qualified GitHub Actions bundle (preferring commits where both Linux and
-# Apple Silicon are ready) for an unreleased version.
+# Pick the newest main commit with both a passing test verdict and a complete
+# GitHub Actions bundle, for an unreleased version.
 newest_qualified_actions() {
     local qualified_rows=$1 status=$2 released=$3
-    local sha has_macos version behind
-    local best_both='' fewest_both='' best_linux='' fewest_linux=''
-    while IFS=$'\t' read -r sha has_macos _; do
-        [[ $sha =~ ^[0-9a-f]{40}$ && ( $has_macos == true || $has_macos == false ) ]] || continue
+    local sha state version behind best='' fewest=''
+    while IFS=$'\t' read -r sha state _; do
+        [[ $sha =~ ^[0-9a-f]{40}$ && $state == true ]] || continue
         repository_git merge-base --is-ancestor "$sha" "$MAIN" 2>/dev/null || continue
         jq -e --arg sha "$sha" '.verdicts[$sha] == true' <<< "$status" >/dev/null || continue
         version=$(version_at "$sha" 2>/dev/null) || continue
         jq -e --arg v "$version" 'index($v) == null' <<< "$released" >/dev/null || continue
         behind=$(repository_git rev-list --count --first-parent "$sha..$MAIN")
-        if [[ $has_macos == true ]]; then
-            if [[ -z $fewest_both ]] || ((behind < fewest_both)); then
-                best_both=$sha
-                fewest_both=$behind
-            fi
-        elif [[ -z $fewest_linux ]] || ((behind < fewest_linux)); then
-            best_linux=$sha
-            fewest_linux=$behind
+        if [[ -z $fewest ]] || ((behind < fewest)); then
+            best=$sha
+            fewest=$behind
         fi
     done <<< "$qualified_rows"
-    if [[ -n $best_both ]]; then
-        printf '%s %s true\n' "$best_both" "$fewest_both"
-    elif [[ -n $best_linux ]]; then
-        printf '%s %s false\n' "$best_linux" "$fewest_linux"
-    else
-        return 1
-    fi
+    [[ -n $best ]] && printf '%s %s\n' "$best" "$fewest"
 }
 
 # The commits newer than CHOSEN, or all when it is empty, that Actions built but
@@ -901,7 +881,7 @@ newest_qualified_actions() {
 print_unqualified() {
     local qualified_rows=$1 chosen=$2 sha state reason
     while IFS=$'\t' read -r sha state reason; do
-        [[ $state == unchecked ]] || continue
+        [[ $state == false ]] || continue
         repository_git merge-base --is-ancestor "$sha" "$MAIN" 2>/dev/null || continue
         if [[ -z $chosen ]] || ! repository_git merge-base --is-ancestor "$sha" "$chosen"; then
             printf 'GitHub Actions has not qualified %s: %s.\n' "${sha:0:12}" "$reason"
@@ -999,7 +979,7 @@ tag_commit() {
 # Named apart from the cut command, which it would otherwise shadow.
 cut_release() {
     local status='' released selected sha behind tip answer bundle protocol key building=''
-    local prebuild_status=0 tip_version qualified_rows='' qualified_has_macos='' qualified_selected=false actions_verdicts=''
+    local prebuild_status=0 tip_version qualified_rows='' qualified_selected=false actions_verdicts=''
     local -a qualified_shas=()
     trap cut_cleanup EXIT
     trap 'exit 129' HUP
@@ -1015,7 +995,7 @@ cut_release() {
         }
         local qualified_state
         while IFS=$'\t' read -r sha qualified_state _; do
-            [[ $sha =~ ^[0-9a-f]{40}$ && ( $qualified_state == true || $qualified_state == false ) ]] || continue
+            [[ $sha =~ ^[0-9a-f]{40}$ && $qualified_state == true ]] || continue
             qualified_shas+=("$sha")
         done <<< "$qualified_rows"
         sha=
@@ -1037,7 +1017,7 @@ cut_release() {
         fi
     elif [[ $ACTIONS == true && $WAIT == false && -n $actions_verdicts ]] \
         && selected=$(newest_qualified_actions "$qualified_rows" "$actions_verdicts" "$released"); then
-        read -r sha behind qualified_has_macos <<< "$selected"
+        read -r sha behind <<< "$selected"
         qualified_selected=true
     else
         status=$(prebuilt "$tip") || fail "cannot read the prebuilt bundles on $BUILD_HOST"
@@ -1092,11 +1072,7 @@ cut_release() {
         [[ -n $CUT_LINUX_ARCHIVE ]] || pin_bundle "$sha"
     fi
     if [[ $qualified_selected == true ]]; then
-        if [[ $qualified_has_macos == true ]]; then
-            printf 'Selected GitHub Actions qualified commit %s (Linux and Apple Silicon bundles ready).\n' "${sha:0:12}"
-        else
-            printf 'Selected GitHub Actions qualified commit %s (Linux bundle ready).\n' "${sha:0:12}"
-        fi
+        printf 'Selected GitHub Actions qualified commit %s (Linux and Apple Silicon bundles ready).\n' "${sha:0:12}"
     fi
     VERSION=$(version_at "$sha")
     TAG=v$VERSION
@@ -1127,14 +1103,13 @@ cut_release() {
     require_update_sources "$sha"
     choose_notes_since
     if [[ $ACTIONS == true ]]; then
-        # Actions qualifies its own bundle for the exact tested commit.
         [[ $qualified_selected == true ]] || require_fw16_verdict "$sha" >/dev/null
         unpin_bundle
         tag_commit "$sha"
-        printf '\nTagged %s at %s for GitHub Actions to qualify and sign. Its notes will be:\n\n' "$TAG" "$sha"
+        printf '\nTagged %s at %s for GitHub Actions to sign. Its notes will be:\n\n' "$TAG" "$sha"
         cut_notes "$sha" | sed 's/^/  /'
         if [[ $qualified_selected == false ]] \
-            && ! CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY "$ROOT_DIR/scripts/release-actions" require-checked-files "$sha"; then
+            && ! CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY "$ROOT_DIR/scripts/release-actions" complete-bundle "$sha"; then
             printf 'scripts/release publish pushes %s only after that.\n' "$TAG" >&2
         fi
         printf '\nPush it, which has the release workflow leave a signed draft; rehearse that draft; then publish it:\n  scripts/release publish %s --actions\n  scripts/release rehearse %s --from-draft\n  scripts/release publish %s --actions\n' \
@@ -1319,40 +1294,6 @@ start_next_version() {
     [[ ! -d $worktree ]] || repository_git worktree remove --force "$worktree"
 }
 
-# What the published source can rehearse, in SOURCE_ENDED_PROVIDER and
-# SOURCE_PERMISSION_REVIEWER. An ended provider exercises the source daemon
-# even when the cut runs the staged updater; the source declares it. A source
-# with the Permission reviewer's own command (0.2.9 to 0.2.12, before #7964
-# made it a built-in automation) turns it on before the update. Read the
-# published tag, which can differ from a local tag, without changing refs or
-# FETCH_HEAD. A failed lookup cannot establish that the source lacks either.
-inspect_published_source() {
-    local version=v$1 ref=refs/tags/v$1 marker=scripts/release-rehearsal-capabilities.txt
-    local reviewer=crates/cagents-cli/src/control/permission_review.rs
-    local advertised tag entry capabilities
-    SOURCE_ENDED_PROVIDER=false SOURCE_PERMISSION_REVIEWER=false
-    local -x GIT_NO_REPLACE_OBJECTS=1
-    advertised=$(repository_git ls-remote --exit-code --refs origin "$ref") \
-        || fail "cannot read published source tag $version from origin"
-    tag=${advertised%%$'\t'*}
-    [[ $tag =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ && $advertised == "$tag"$'\t'"$ref" ]] \
-        || fail "unexpected response for published source tag $version"
-    fetch_cut_objects <<< "$tag" || fail "cannot fetch published source tag $version from origin"
-    entry=$(repository_git ls-tree --full-tree "$tag^{commit}" -- "$reviewer") \
-        || fail "cannot inspect the Permission reviewer in published source tag $version"
-    [[ -z $entry ]] || SOURCE_PERMISSION_REVIEWER=true
-    entry=$(repository_git ls-tree --full-tree "$tag^{commit}" -- "$marker") \
-        || fail "cannot inspect rehearsal capabilities in published source tag $version"
-    case $entry in
-        "") return 0 ;;
-        "100644 blob "*|"100755 blob "*) ;;
-        *) fail "invalid rehearsal capabilities file in published source tag $version" ;;
-    esac
-    capabilities=$(repository_git cat-file blob "$tag^{commit}:$marker") \
-        || fail "cannot read rehearsal capabilities in published source tag $version"
-    [[ $'\n'$capabilities$'\n' != *$'\nended-provider\n'* ]] || SOURCE_ENDED_PROVIDER=true
-}
-
 require_draft_harness_on_main() {
     local tag_sha=$1 harness_sha=$2 subject=$3
     repository_git fetch -q --no-tags origin refs/heads/main:refs/remotes/origin/main \
@@ -1366,14 +1307,12 @@ require_draft_harness_on_main() {
 }
 
 # The version is updated from what is published now to the bytes cut, copied
-# to the build host. By default the published build updates itself as a
-# person does, from a file feed of the signed cut; --staged runs the cut's
-# own staged upgrade instead. --from-draft has the build host download the
-# draft the release workflow left and serve it as it would be published.
+# to the build host, where the published build updates itself as a person's
+# does, from a file feed. --from-draft has the build host download the draft
+# the release workflow left and serve it as it would be published.
 rehearse() {
-    local bundle=$BUNDLES/$VERSION sha previous root started mode=in-app files=() incoming status
-    local source=bundle metadata=release-metadata.json generation state reason ended_provider permission_reviewer
-    local SOURCE_ENDED_PROVIDER SOURCE_PERMISSION_REVIEWER
+    local bundle=$BUNDLES/$VERSION sha previous started signed=true files=() incoming status
+    local source=bundle metadata=release-metadata.json generation state reason
     local harness_sha
     local -x GIT_NO_REPLACE_OBJECTS=1
     if [[ $FROM_DRAFT == true ]]; then
@@ -1396,15 +1335,8 @@ rehearse() {
         ((${generation:-1} == 1)) || metadata=release-metadata-$generation.json
     else
         [[ -f $bundle/release-metadata.json ]] || fail "cut $VERSION first: scripts/release cut"
-        if [[ $STAGED == true ]]; then
-            mode=staged
-            files=("$bundle/cagents-$VERSION-x86_64-unknown-linux-gnu.tar.gz" "$bundle/SHA256SUMS" "$bundle/install.sh")
-        else
-            # The published build trusts only the release keys.
-            [[ -f $bundle/release-metadata.json.sig ]] \
-                || fail "sign $bundle/release-metadata.json first (see --help), or rehearse the staged upgrade, which needs no signature: scripts/release rehearse $VERSION --staged"
-            files=("$bundle"/*)
-        fi
+        files=("$bundle"/*)
+        [[ -f $bundle/release-metadata.json.sig ]] || signed=false
         sha=$(jq -er .source_commit "$bundle/release-metadata.json") || fail "$bundle names no source commit"
     fi
     harness_sha=${HARNESS_COMMIT:-$sha}
@@ -1414,18 +1346,9 @@ rehearse() {
     [[ $previous =~ $VERSION_PATTERN && $previous != "$VERSION" \
         && $(printf '%s\n%s\n' "$previous" "$VERSION" | sort -V | tail -n1) == "$VERSION" ]] \
         || fail "the newest published release is $previous, not older than $VERSION; there is nothing to rehearse"
-    inspect_published_source "$previous"
-    ended_provider=$SOURCE_ENDED_PROVIDER permission_reviewer=$SOURCE_PERMISSION_REVIEWER
-    [[ $ended_provider == true ]] \
-        || printf 'Source %s does not declare ended-provider support. Running the normal upgrade cases.\n' "$previous"
-    [[ $permission_reviewer == false ]] \
-        || printf 'Source %s has its own Permission reviewer; the rehearsal turns it on before the update.\n' "$previous"
-    # ssh would drop an empty argument, and the host's shell parses the rest.
-    root=${REHEARSAL_ROOT:--}
-    [[ $root =~ ^[A-Za-z0-9_./-]+$ && $REHEARSAL_PARENTS =~ ^[A-Za-z0-9_./:-]+$ ]] \
-        || fail 'CAGENTS_RELEASE_REHEARSAL_ROOT and _PARENTS may hold only letters, digits and _ . / - (and : between parents)'
-    printf 'Rehearsing the %s update from %s to %s%s on %s; it takes about 12 minutes.\n' \
-        "$mode" "$previous" "$VERSION" "$([[ $source == bundle ]] || printf ' as drafted on GitHub')" "$BUILD_HOST"
+    printf 'Rehearsing the update from %s to %s%s on %s; it takes about 5 minutes.\n' \
+        "$previous" "$VERSION" "$([[ $source == bundle ]] || printf ' as drafted on GitHub')" "$BUILD_HOST"
+    [[ $signed == true ]] || printf "%s isn't signed, so a copy of %s that trusts a key of %s's own takes it.\n" "$VERSION" "$previous" "$BUILD_HOST"
     printf 'Using harness %s for release commit %s.\n' "$harness_sha" "$sha"
     started=$SECONDS
     # Copied apart from any rehearsal running there; the run moves it into
@@ -1444,44 +1367,29 @@ HOST
         fail "cannot copy the cut to $BUILD_HOST"
     fi
     status=0
-    on_host "$sha" "$VERSION" "$previous" "$GITHUB_REPOSITORY" "$root" "$mode" "$REHEARSAL_PARENTS" "$incoming" \
-        "$source" "$metadata" "$ended_provider" "$harness_sha" "$permission_reviewer" <<'HOST' || status=$?
+    on_host "$sha" "$VERSION" "$previous" "$GITHUB_REPOSITORY" "$incoming" "$source" "$metadata" "$harness_sha" "$signed" \
+        <<'HOST' || status=$?
 # Parsed whole before it runs, so nothing it starts reads the rest of it.
 main() {
 set -euo pipefail
 cd ~/"$1"
 local cache=~/.cache/cagents-release-rehearsal
 # The harness, in its own process group, is what an interrupt stops.
-echo $$ > "$cache/$9.pid"
-trap "rm -rf -- '$cache/$9' '$cache/$9.pid'" EXIT
+echo $$ > "$cache/$6.pid"
+trap "rm -rf -- '$cache/$6' '$cache/$6.pid'" EXIT
 main_run "$@"
 }
 main_run() {
-local repository=$PWD sha=$2 version=$3 previous=$4 github=$5 root=$6 mode=$7 cache=~/.cache/cagents-release-rehearsal
-local new=$cache/cut-$3 old=$cache/$4 harness=$PWD/.worktrees/.rehearse-release status=0
-local feed=$cache/feed-$3 path=() parents parent report update marker before kept
-local source=${10} metadata=${11} ended_provider=${12} harness_sha=${13} permission_reviewer=${14} digest
+local repository=$PWD sha=$2 version=$3 previous=$4 github=$5 source=$7 metadata=$8 harness_sha=$9 signed=${10}
+local cache=~/.cache/cagents-release-rehearsal
+local incoming=$cache/$6 new=$cache/cut-$3 old=$cache/$4 feed=$cache/feed-$3 failed=$cache/failed-$3
+local harness=$PWD/.worktrees/.rehearse-release install status=0 digest root app=(--app)
 local -x GIT_NO_REPLACE_OBJECTS=1
-# The nearest .git above a path, or nothing.
-git_above() {
-    local ancestor=$1
-    while [[ ! -e $ancestor/.git && ! -L $ancestor/.git && $ancestor != / ]]; do ancestor=$(dirname -- "$ancestor"); done
-    [[ ! -e $ancestor/.git && ! -L $ancestor/.git ]] || echo "$ancestor/.git"
-}
-if [[ $root == - ]]; then
-    root=
-    IFS=: read -ra parents <<<"$8"
-    for parent in "${parents[@]}"; do
-        [[ -n $(git_above "$parent") ]] || { root=$parent/release-$version; break; }
-    done
-    [[ -n $root ]] || { echo "release: each of ${parents[*]} has a .git above it; set CAGENTS_RELEASE_REHEARSAL_ROOT" >&2; exit 1; }
-fi
-report=$root/report.txt
 if [[ $source == draft ]]; then
     # What the updater fetches of the draft, as GitHub serves it: the
     # archive, its installer and checksums, the file list and pieces, and
     # every generation's metadata.
-    gh release download "v$version" -R "$github" -D "$cache/$9" --clobber \
+    gh release download "v$version" -R "$github" -D "$incoming" --clobber \
         -p "cagents-$version-x86_64-unknown-linux-gnu.tar.gz" -p SHA256SUMS -p install.sh \
         -p "cagents-$version-x86_64-unknown-linux-gnu.files.json" -p "cagents-$version-x86_64-unknown-linux-gnu.pieces" \
         -p 'release-metadata*.json' -p 'release-metadata*.json.sig'
@@ -1491,21 +1399,17 @@ flock -n 9 || { echo "release: another rehearsal is running on $HOSTNAME" >&2; e
 # Whatever passed before, only this rehearsal's outcome stands.
 rm -f -- "$cache/passed-$version.txt"
 rm -rf -- "$new"
-mv -- "$cache/$9" "$new"
+mv -- "$incoming" "$new"
 (cd "$new" && sha256sum --check --strict --ignore-missing --quiet SHA256SUMS)
-# The metadata the in-app update reads, whose digest a pass records; the
-# staged upgrade reads none.
-digest=
-if [[ $mode == in-app ]]; then
-    /usr/bin/python3 -I -c '
+# The metadata the update reads, whose digest a pass records.
+/usr/bin/python3 -I -c '
 import json, sys
 metadata = json.load(open(sys.argv[1]))
 sys.exit(metadata.get("version") != sys.argv[2] or metadata.get("source_commit") != sys.argv[3])' \
-        "$new/$metadata" "$version" "$sha" \
-        || { echo "release: $metadata is not $version's from $sha" >&2; exit 1; }
-    digest=$(sha256sum < "$new/$metadata")
-    digest=${digest%% *}
-fi
+    "$new/$metadata" "$version" "$sha" \
+    || { echo "release: $metadata is not $version's from $sha" >&2; exit 1; }
+digest=$(sha256sum < "$new/$metadata")
+digest=${digest%% *}
 if [[ ! -f $old/SHA256SUMS ]]; then
     rm -rf -- "$old.partial"
     mkdir -p -- "$old.partial"
@@ -1534,96 +1438,89 @@ if [[ $harness_sha != "$sha" ]]; then
 fi
 # Forced, in case Git still has a record of a harness that is gone.
 git -C "$repository" worktree add -q --force --detach "$harness" "$harness_sha"
-local rehearse=$harness/scripts/rehearse-update
-if [[ $mode == in-app ]]; then
-    rm -rf -- "$feed"
-    if [[ $source == draft ]]; then
-        # The feed serves the draft as published, every file under its
-        # published name.
-        mkdir -p -- "$feed/download" "$feed/latest/download"
-        cp -a -- "$new" "$feed/download/v$version"
-        cp -- "$new"/release-metadata*.json "$new"/release-metadata*.json.sig "$feed/latest/download/"
-    else
-        # The feed offers only the cut, whose signature the published build checks.
-        "$harness/scripts/release-metadata" feed --dir "$new" --feed "$feed" >/dev/null
-    fi
-    # A third window holding nothing reads the update's status as soon as it
-    # reopens, while the published build's worker is still verifying the cut.
-    # Then a reboot: the windows must still read the update as good.
-    path=(--feed "$feed" --empty-window --restart-after-update)
-fi
-# The bundled editor capability belongs to the release commit.
-if git -C "$repository" cat-file -e "$sha:crates/ceditor/build.rs" 2>/dev/null; then
-    path+=(--bundled-ceditor)
-fi
-if [[ $ended_provider == true ]]; then
-    path=(--ended-provider "${path[@]}")
-fi
-if [[ $permission_reviewer == true ]]; then
-    path=(--permission-reviewer "${path[@]}")
-fi
-if [[ -e $root ]]; then
-    echo "Replacing the earlier rehearsal in $root."
-    # Without its marker, init never finished, so nothing there runs.
-    "$rehearse" --root "$root" cleanup >/dev/null || [[ -e $root/.rehearse-update ]] || rm -rf -- "$root"
-    [[ ! -e $root ]] || { echo "release: cannot remove the earlier rehearsal in $root" >&2; exit 1; }
-fi
-before=$(git_above "$(dirname -- "$root")")
-[[ -z $before ]] || { echo "release: $before is above $root, and the product refuses a root inside a checkout; set CAGENTS_RELEASE_REHEARSAL_ROOT" >&2; exit 1; }
-# An interrupt stops the harness, which then stops what it started; the
-# lock stays held until it has.
-trap : TERM
-"$rehearse" --root "$root" run --old-dir "$old" --old-version "$previous" --old-installer "$old/install.sh" \
-    --new-dir "$new" --new-version "$version" --new-installer "$new/install.sh" --answer yes \
-    "${path[@]}" >/dev/null 9>&- || status=$?
-# A sandbox can leave a .git mountpoint above the root while the rehearsal
-# runs, which the product then refuses as a checkout: a failure that says
-# nothing about the cut.
-marker=$(git_above "$(dirname -- "$root")")
-[[ ! -f $report ]] || sed -n '/^Total duration:/p;/^Native desktop admission:/p;/^Duration excluding native desktop admission:/p;/^Outcome:/p;/^Regressions/,/^Steps/{/^Steps/d;/^Notes:$/{N;/\n$/d;};p;}' "$report" || :
-# The update worker's own record: the cut's on the staged path, the
-# published build's in the app. A failed or refused job is what reopened
-# windows report as "Update failed" or "Update not installed".
-update=$(/usr/bin/python3 -I -c '
-import json, sys
-try:
-    job = json.load(open(sys.argv[1]))
-    print(job.get("phase"), *(["refused"] if job.get("refusal") else []))
-except (OSError, ValueError):
-    print("absent")' "$root/home/.local/share/cagents-install/.update/status.json")
-echo "Update status: $update"
-if [[ $update != Complete ]]; then
-    echo "release: the update ended $update, not Complete" >&2
-fi
-if ((status == 0)) && grep -qx 'Outcome: PASS' "$report" && [[ $update == Complete ]]; then
-    # Publishing a draft requires a pass for its exact metadata and source release.
-    mkdir -- "$cache/$9"
-    {
-        [[ -z $digest ]] || printf 'Rehearsed metadata: sha256 %s\nRehearsed from: %s\n' "$digest" "$previous"
-        printf 'Rehearsed harness: %s\n' "$harness_sha"
-        cat -- "$report"
-    } > "$cache/$9/passed.txt"
-    mv -- "$cache/$9/passed.txt" "$cache/passed-$version.txt"
-    "$rehearse" --root "$root" cleanup >/dev/null \
-        || echo "release: the rehearsal passed, but $root could not be removed" >&2
-    git -C "$repository" worktree remove --force "$harness" || :
-    rm -rf -- "$feed" "$new"
-    echo "Its report is in $cache/passed-$version.txt on $HOSTNAME."
-elif [[ -n $marker ]]; then
-    echo "release: $marker appeared above $root during the rehearsal, so its result says nothing" \
-        "about $version; rehearse again (its report is in $root on $HOSTNAME)" >&2
-    exit 1
-elif [[ $root == /dev/shm/* ]]; then
-    # Memory: keep the report and screenshots, and free the rest.
-    kept=$cache/failed-$version
-    rm -rf -- "$kept" && mkdir -p -- "$kept"
-    cp -a -- "$report" "$kept/" 2>/dev/null || :
-    [[ ! -d $root/shots ]] || cp -a -- "$root/shots" "$kept/"
-    "$rehearse" --root "$root" cleanup >/dev/null || :
-    echo "release: its report and screenshots are in $kept on $HOSTNAME" >&2
-    exit 1
+install=$old
+rm -rf -- "$feed"
+if [[ $source == draft ]]; then
+    # The feed serves the draft as published, every file under its
+    # published name.
+    mkdir -p -- "$feed/download" "$feed/latest/download"
+    cp -a -- "$new" "$feed/download/v$version"
+    cp -- "$new"/release-metadata*.json "$new"/release-metadata*.json.sig "$feed/latest/download/"
 else
-    echo "release: its report, records and screenshots are in $root on $HOSTNAME" >&2
+    # The published build takes only what a release key signed. Unsigned, the
+    # cut is signed with a key of this host's own, for a copy that trusts it.
+    if [[ $signed == false ]]; then
+        install=$cache/trusting-$previous
+        "$harness/scripts/rehearsal-key" trust --key "$cache/key/rehearsal" --release "$old" --output "$install"
+        "$harness/scripts/rehearsal-key" sign --key "$cache/key/rehearsal" --dir "$new"
+    fi
+    "$harness/scripts/release-metadata" feed --dir "$new" --feed "$feed" >/dev/null
+fi
+if ! grep -qF -- '"--app"' "$harness/scripts/prove-update"; then
+    echo "release: the harness of $harness_sha is older than the checks a rehearsal needs. Once $version has a draft, use one of a newer commit of main: scripts/release rehearse $version --from-draft --harness SHA" >&2
+    exit 1
+fi
+# What the last failure left. Its private user is named by its report, or by the
+# output of a run that was killed before it wrote one.
+kept_root() {
+    /usr/bin/python3 -I -c '
+import json, re, sys
+try:
+    root = json.load(open(sys.argv[1] + "/report.json"))["root"]
+except (OSError, ValueError, KeyError):
+    try:
+        root = re.search(r"\broot=(\S+)", open(sys.argv[1] + "/output.txt", errors="replace").read())[1]
+    except (OSError, TypeError):
+        root = ""
+print(root if re.fullmatch("/var/tmp/ti[a-z0-9_]{8}", root) else "")' "$1"
+}
+root=$(kept_root "$failed")
+# One that was killed left its service running too, which this ends.
+if [[ -n $root && -e $root/.rehearse-update ]]; then
+    "$harness/scripts/rehearse-update" --root "$root" cleanup >/dev/null \
+        || { echo "release: cannot clear up after the last rehearsal, whose private user is in $root on $HOSTNAME" >&2; exit 1; }
+fi
+[[ -z $root ]] || rm -rf -- "$root"
+rm -rf -- "$failed"
+mkdir -- "$failed"
+# An interrupt stops the proof, which then stops what it started; the lock
+# stays held until it has.
+trap : TERM
+# A later harness goes through the app as the released commit does, whose names for the controls it knows.
+if [[ $harness_sha != "$sha" && -n $(git -C "$repository" ls-tree --full-tree "$sha" -- scripts/prove_update_app.py) ]]; then
+    git -C "$repository" show "$sha:scripts/prove_update_app.py" > "$failed/walk.py"
+    app+=("$failed/walk.py")
+fi
+"$harness/scripts/prove-update" --install "$install" --feed "$feed" --windows --button "${app[@]}" --restart \
+    --providers codex --keep --report "$failed/report.json" >"$failed/output.txt" 2>&1 9>&- || status=$?
+tail -n 20 -- "$failed/output.txt"
+# It passes by saying so: that it got to the end, lost nothing and downloaded what people download.
+if ((status == 0)) && /usr/bin/python3 -I -c '
+import json, sys
+report = json.load(open(sys.argv[1]))
+sys.exit(not (report["failures"] == [] and report["route"] == sys.argv[2:]
+              and report["draft_left"] is True and report["restarted_ms"] is not None
+              and any(done["part"] == "window" for done in report["app"])
+              # A release up to 0.2.19 has an installer fetch the next one from a file.
+              and (report["github_bytes"] or report["legs"][0]["way"] == "install")))' \
+        "$failed/report.json" "$previous" "$version"; then
+    root=$(kept_root "$failed")
+    [[ -z $root ]] || rm -rf -- "$root"
+    # Publishing a draft requires a pass for its exact metadata and source release.
+    {
+        printf 'Rehearsed metadata: sha256 %s\nRehearsed from: %s\nRehearsed harness: %s\n' "$digest" "$previous" "$harness_sha"
+        cat -- "$failed/report.json"
+    } > "$failed/passed.txt"
+    mv -- "$failed/passed.txt" "$cache/passed-$version.txt"
+    git -C "$repository" worktree remove --force "$harness" || :
+    rm -rf -- "$feed" "$new" "$failed"
+    echo "Its report is in $cache/passed-$version.txt on $HOSTNAME."
+else
+    /usr/bin/python3 -I -c '
+import json, sys
+for failure in json.load(open(sys.argv[1]))["failures"]:
+    print("  {kind}: {detail}".format(**failure)[:400])' "$failed/report.json" 2>/dev/null || :
+    echo "release: its report and output are in $failed on $HOSTNAME; the report names the private user's files" >&2
     exit 1
 fi
 }
@@ -1717,8 +1614,8 @@ publish_in_actions() {
         fail "$TAG is pushed and $sha has no passing GitHub Rust run yet; wait for https://github.com/$GITHUB_REPOSITORY/actions/workflows/rust.yml and rerun the failed Release workflow"
     else
         CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
-            "$ROOT_DIR/scripts/release-actions" require-checked-files "$sha" \
-            || fail "$TAG would use up its version if its files then failed; nothing is pushed"
+            "$ROOT_DIR/scripts/release-actions" complete-bundle "$sha" \
+            || fail "GitHub signs only what a qualification built, and a pushed tag uses up its version; nothing is pushed"
     fi
     require_admission "$sha"
     if [[ $YES == false ]]; then
@@ -1728,7 +1625,7 @@ publish_in_actions() {
     fi
     record_fw16_tests "$sha"
     repository_git push --quiet origin "$tag_object:refs/tags/$TAG" || fail "cannot push $TAG to origin"
-    printf 'Pushed %s. The release workflow qualifies the Linux and Apple Silicon packages for the tag and leaves a signed draft:\n' "$TAG"
+    printf 'Pushed %s. The release workflow signs its Linux and Apple Silicon packages and leaves them as a draft:\n' "$TAG"
     printf '  https://github.com/%s/actions/workflows/release.yml\n' "$GITHUB_REPOSITORY"
     printf 'Then rehearse its update, and publish it as a nightly:\n  scripts/release rehearse %s --from-draft\n  scripts/release publish %s --actions\n' \
         "$VERSION" "$VERSION"
@@ -1909,15 +1806,25 @@ leads_to() {
     done
 }
 
+# Prints the first of those lines that names another of RELEASES than TAG which is
+# not offered to everybody now; nothing without one.
+leads_astray() {
+    local tag=$1 releases=$2 named leads file
+    named=$(leads_to "$tag") || return 1
+    while read -r leads file; do
+        [[ $leads == "$tag" ]] || jq -e --arg tag "$leads" 'any(.[]; .tag == $tag and (.nightly | not))' <<< "$releases" >/dev/null \
+            || { printf '%s %s\n' "$leads" "$file"; return 0; }
+    done <<< "$named"
+}
+
 # Refuse to offer TAG while it leads builds of an older trust generation to
 # another of RELEASES that is not offered to everybody now. OTHERWISE says what then.
 require_leads_to_offered() {
-    local tag=$1 releases=$2 otherwise=$3 named leads file
-    named=$(leads_to "$tag") || exit 1
-    while read -r leads file; do
-        [[ $leads == "$tag" ]] || jq -e --arg tag "$leads" 'any(.[]; .tag == $tag and (.nightly | not))' <<< "$releases" >/dev/null \
-            || fail "$tag would offer $leads, which is not offered to everybody now, to builds of an older trust generation ($file)$otherwise"
-    done <<< "$named"
+    local tag=$1 releases=$2 otherwise=$3 astray leads file
+    astray=$(leads_astray "$tag" "$releases") || exit 1
+    [[ -n $astray ]] || return 0
+    read -r leads file <<< "$astray"
+    fail "$tag would offer $leads, which is not offered to everybody now, to builds of an older trust generation ($file)$otherwise"
 }
 
 # Makes the newest release everybody was offered a nightly again. The one before
@@ -1925,7 +1832,7 @@ require_leads_to_offered() {
 # of the two it leads no trust generation to this one. Cut off, it goes on from
 # there when run again.
 make_nightly() {
-    local releases state previous='' latest id answer
+    local releases state previous='' latest id answer otherwise
     [[ $(printf '%s\n' 0.2.20 "$VERSION" | sort -V | head -n1) == 0.2.20 ]] \
         || fail "$TAG has no file lists, which offer requires, so it could never be offered again; the first release with them is v0.2.20"
     trap remove_scratch EXIT
@@ -1948,8 +1855,11 @@ make_nightly() {
             if [[ $WITHHELD == "$VERSION" ]]; then
                 require_leads_to_offered "$TAG" "$releases" ", so it stays withheld. Release the next version instead"
                 offer_nightly again || fail "$TAG may not be offered to those who get nightlies yet; run the same command again"
-            elif [[ $NAMED != "$VERSION" ]]; then
-                printf 'Those who get nightlies are offered %s, not %s.\n' "${NAMED:-what everybody is}" "$VERSION"
+            else
+                # They are offered what everybody is, unless the nightly named is newer.
+                latest=$(latest_release) || exit 1
+                latest=v$(printf '%s\n' "$NAMED" "${latest#v}" | sort -V | tail -n1)
+                [[ $latest == "$TAG" ]] || printf 'Those who get nightlies are offered %s, not %s.\n' "$latest" "$TAG"
             fi
             ;;
         newest)
@@ -1960,7 +1870,10 @@ make_nightly() {
             [[ $latest == "$TAG" || $latest == "$previous" ]] \
                 || fail "the latest release is $latest, not $TAG, so nobody is offered $TAG; see docs/releasing.md#taking-a-release-back"
             scratch_directory
-            require_leads_to_offered "$previous" "$releases" ", so $TAG stays as it is. To stop offering $TAG, take it back for good, but don't make $previous the latest instead: docs/releasing.md#taking-a-release-back says how to choose one"
+            otherwise=", so $TAG stays as it is. To stop offering $TAG, take it back for good, but don't make $previous the latest instead: docs/releasing.md#taking-a-release-back says how to choose one"
+            [[ $latest != "$previous" ]] \
+                || otherwise=", so $TAG stays as it is. $previous is the latest release already, so older installs are being offered that now. Make another the latest: docs/releasing.md#taking-a-release-back says how to choose one"
+            require_leads_to_offered "$previous" "$releases" "$otherwise"
             require_leads_to_offered "$TAG" "$releases" ", so it can't be a nightly, nor be offered again. Take it back for good: docs/releasing.md#taking-a-release-back"
             if [[ $YES == false ]]; then
                 if [[ $latest == "$previous" ]]; then
@@ -2016,11 +1929,8 @@ release_state() {
 }
 
 # Why TAG's draft is not ready yet, if it is not: the release workflow run of
-# the tag must have finished and succeeded. A run in which GitHub had no runner
-# for a Mac job, or in which one racing Mac twin failed while its sibling
-# produced the shard or bundle, never concludes `success` even once the publish
-# job left the signed draft; such a run counts when its publish job succeeded
-# and every failed job is a Mac shard/bundle twin covered by a successful one.
+# the tag must have finished and succeeded. Of one that did not, all jobs run
+# again: later ones take from the first which bundle to use.
 draft_not_ready() {
     local runs run_id status conclusion url jobs ended
     runs=$(gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --branch "$TAG" --event push --limit 1 \
@@ -2036,37 +1946,12 @@ draft_not_ready() {
     elif [[ $conclusion != success ]]; then
         jobs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" -F per_page=100 2>/dev/null) \
             || { printf 'cannot read the jobs of the release workflow run of %s (%s)' "$TAG" "$url"; return; }
-        if jq -e '
-                (.jobs // []) as $jobs
-                | def succeeded_work:
-                    .status == "completed" and .conclusion == "success"
-                    and (any((.steps // [])[]; .name == "Check out the release source" and .conclusion == "skipped") | not)
-                    and (any((.steps // [])[]; .name == "Keep the verified Apple Silicon assets" and .conclusion == "skipped") | not);
-                def has_bundle:
-                    any($jobs[]; (.name | startswith("Qualify the Apple Silicon bundle")) and succeeded_work);
-                def covered_mac_failure:
-                    if (.name | startswith("Qualify the Apple Silicon bundle")) then
-                        has_bundle
-                    elif (.name | startswith("Build Apple Silicon shard (ui")) then
-                        has_bundle or any($jobs[]; (.name | startswith("Build Apple Silicon shard (ui")) and succeeded_work)
-                    elif (.name | startswith("Build Apple Silicon shard (core")) then
-                        has_bundle or any($jobs[]; (.name | startswith("Build Apple Silicon shard (core")) and succeeded_work)
-                    else
-                        false
-                    end;
-                ([ $jobs[] | select(.name == "Leave the release as a draft" and .status == "completed" and .conclusion == "success") ] | length == 1)
-                and all($jobs[] | select(.conclusion == "failure"); covered_mac_failure)
-            ' <<< "$jobs" >/dev/null 2>&1; then
-            return 0
-        fi
-        # A cancelled job without a step, in a run nobody cancelled, never had a runner.
-        ended=$(jq -r --arg run "$conclusion" '
-            [.jobs[] | select(.conclusion | IN("failure", "cancelled", "timed_out"))
-                | "\"\(.name)\" " + if $run == "failure" and .conclusion == "cancelled" and (.steps // [] | length) == 0
-                    then "got no runner" else "ended \(.conclusion)" end]
+        ended=$(jq -r '
+            [.jobs[] | select(.conclusion | IN("failure", "cancelled", "timed_out")) | "\"\(.name)\" ended \(.conclusion)"]
             | if length == 0 then "" else " (\(join(", ")))" end' <<< "$jobs" 2>/dev/null) || ended=
-        printf 'the release workflow run of %s ended %s%s, so its draft is missing, or may be incomplete or unverified; rerun its failed jobs: gh run rerun %s --failed -R %s (%s)' \
-            "$TAG" "$conclusion" "$ended" "$run_id" "$GITHUB_REPOSITORY" "$url"
+        printf 'the release workflow run of %s ended %s%s, so its draft is missing, or may be incomplete or unverified; rerun all its jobs: gh run rerun %s -R %s (%s). If it had no complete bundle it could use, make one first: gh workflow run release.yml -R %s --ref main -f commit=%s -f verify_macos=true' \
+            "$TAG" "$conclusion" "$ended" "$run_id" "$GITHUB_REPOSITORY" "$url" "$GITHUB_REPOSITORY" \
+            "$(repository_git rev-parse --verify --quiet "refs/tags/$TAG^{commit}" || echo SHA)"
     fi
 }
 
@@ -2125,6 +2010,7 @@ abandon() {
     AGAIN='the same command'
     [[ $state != prerelease ]] || withhold_nightly \
         || fail "cannot stop offering $TAG to those who get nightlies; run $AGAIN again"
+    [[ $state != prerelease ]] || print_withheld
     ABANDON_REASON=$REASON
     start_next_version
 }

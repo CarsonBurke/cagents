@@ -4,6 +4,7 @@
 //! https://unpkg.com/@anthropic-ai/claude-agent-sdk@0.3.236/sdk.d.ts
 use super::change_description;
 use super::saved_plan::SavedPlan;
+use super::session_core::{CompactionGate, RunSlot, execution as run_execution};
 use super::{Adapter, EmbeddedFrame, ProcessSpec, PromptAcknowledgement, QueuedInput, Step};
 use crate::account::{self, LiveReport};
 use crate::agent::Provider;
@@ -13,7 +14,7 @@ use crate::agent::claude::attribution::{
 };
 use crate::agent::claude::{element, model_only_note, stop_record, without_preface};
 use crate::chat;
-use crate::chat::activity::{ParentActivity, RunActivity, TurnBoundary, TurnStart};
+use crate::chat::activity::{ParentActivity, TurnBoundary, TurnStart};
 use crate::chat::{
     AgentAddress, Answer, Attachment, Capabilities, Choice, Command, CommandAction, DeliveryKind,
     Event, Field, Item, ItemContent, Launch, Model, Phase, PromptMode, Request, Role, Skill,
@@ -1214,25 +1215,102 @@ struct Submission {
     /// Code's queue, which would otherwise start it once the turn ends. It is
     /// then [held](Held) here.
     hold: Option<Hold>,
+    /// Claude Code answered that this message isn't in its queue, without
+    /// having said that it started. It may have run, so it never goes again
+    /// by itself.
+    missing: bool,
 }
 
 /// What becomes of a message being taken out of Claude Code's queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hold {
-    /// It waits for the reader.
+    /// It waits for the reader. Strictly outranks `ForUsageLimit` and
+    /// `ForSignIn`.
     ForReader,
+    /// It waits for a usage-limit move or the reader. Outranks `ForSignIn`
+    /// and is strictly outranked by `ForReader`.
+    ForUsageLimit,
+    /// It waits for sign-in recovery or the reader.
+    ForSignIn,
     /// The reader has written since, so it goes again.
     Released,
     /// It goes to the process this one makes way for.
     ForRestart,
 }
 
-/// A message taken out of Claude Code's queue. It stays listed. One a Stop
-/// took goes only once the reader sends something or says so, and one a
-/// restart took once that is over.
+impl Hold {
+    fn is_held_for_reader(self) -> bool {
+        matches!(
+            self,
+            Self::ForReader | Self::ForUsageLimit | Self::ForSignIn
+        )
+    }
+}
+
+/// Why locally buffered messages in `held` are waiting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BufferedState {
+    /// Queued for the next turn: auto-advances via `prepare_queued_turn`
+    /// once the current turn finishes without a reader/owner stop or a
+    /// blocking failure.
+    #[default]
+    NextTurn,
+    /// Held for the reader after a reader/owner Stop or send failure. Stays
+    /// idle until the reader sends a new message, chooses Send now, or removes
+    /// it. Strictly outranks `ForUsageLimit` and `ForSignIn`.
+    ForReader,
+    /// Held after a usage limit (`AccountLimit` or `NoAllowance`). Stays idle
+    /// on this account until carried onto another account, or until the reader
+    /// sends a new message, chooses Send now, or removes it. Outranks
+    /// `ForSignIn` and is strictly outranked by `ForReader`.
+    ForUsageLimit,
+    /// Held after a sign-in failure. Stays idle until either a user turn ends
+    /// without a sign-in failure, or sign-in recovery is confirmed while idle.
+    /// The prompt that failed is in the conversation and is never sent again.
+    ForSignIn,
+    /// Waiting for a bypassPermissions process restart; auto-starts once the
+    /// restarted process is ready.
+    ForRestart,
+}
+
+impl BufferedState {
+    fn is_held_for_reader(self) -> bool {
+        matches!(
+            self,
+            Self::ForReader | Self::ForUsageLimit | Self::ForSignIn
+        )
+    }
+}
+
+/// A message held locally in the adapter rather than in Claude Code's queue:
+/// either a `PromptMode::Queue` prompt buffered before the next turn, or an
+/// in-flight message Claude Code let go of after a Stop, blocking failure, or
+/// restart.
 struct Held {
     input: QueuedInput,
     bytes: usize,
+    /// Whether Claude Code has already seen (and dropped) `input.preview.id`.
+    /// Locally buffered messages were never sent to stdin and keep their ID
+    /// when flushed or started; cancelled wire messages get a fresh UUID.
+    seen_by_provider: bool,
+}
+
+/// A turn that made way for a Send now, until a message it made way for
+/// starts.
+struct HandOver {
+    /// The turn's notification key.
+    key: String,
+    /// How the work ends should nothing carry it on.
+    outcome: crate::notifications::Kind,
+}
+
+impl HandOver {
+    fn new(key: String) -> Self {
+        Self {
+            key,
+            outcome: crate::notifications::Kind::Succeeded,
+        }
+    }
 }
 
 /// A written request to send what is queued now.
@@ -1668,16 +1746,48 @@ struct Claude {
     send_now_request: Option<SendNowRequest>,
     /// When a Send now still only asked for can be asked for again.
     send_now_ask_again: Option<Instant>,
-    /// The notification key of a turn that made way for a Send now, while
-    /// the messages it made way for have yet to start. Their turn carries on
-    /// its run and settles it; should none start, this one settles then.
-    hand_over: Option<String>,
+    /// A turn that made way for a Send now, while the messages it made way
+    /// for have yet to start. Their turn carries on its run and settles it;
+    /// should none start, this one settles then.
+    hand_over: Option<HandOver>,
     submissions: HashMap<String, Submission>,
+    /// The `missing` submissions the conversation shows as ones that may not
+    /// have gone, oldest first. An ended chat gives them back for the reader
+    /// to decide on.
+    shown_missing: Vec<String>,
     queued: Vec<chat::QueuedMessage>,
-    /// What a Stop or a restart took out of `queued`, in the order it waited.
+    /// Locally buffered `PromptMode::Queue` messages, plus any in-flight wire
+    /// messages a Stop, blocking failure, or restart took out of `queued`.
     held: Vec<Held>,
-    /// Whether `held` waits for the restart rather than for the reader.
-    held_for_restart: bool,
+    /// Why `held` is waiting (`NextTurn`, `ForReader`, `ForSignIn`, or `ForRestart`).
+    held_state: BufferedState,
+    /// The latest settled frame reserved the next `NextTurn` buffered message
+    /// for the actor to start through `prepare_queued_turn`.
+    queued_turn_reserved: bool,
+    /// Monotonic request ID for `HeldPrompt::Turn` custody receipts.
+    next_held_turn: u64,
+    /// A locally buffered prompt popped by `start_next_buffered` whose stdin
+    /// frame has not yet finished writing. Kept recoverable until
+    /// `queued_turn_written` confirms the final byte reached Claude's stdin.
+    staged_queue: Option<(u64, Held)>,
+    /// Whether the current turn was started by a non-slash user prompt
+    /// (composer prompt, Send now, or buffered next-turn auto-advance).
+    turn_is_user_prompt: bool,
+    /// Whether the current turn reported an `assistant` authentication failure
+    /// so its closing `result` cannot undo `ForSignIn` even if untagged or
+    /// non-error.
+    turn_sign_in_failed: bool,
+    /// Whether `Capabilities` changed outside a `Step` (for example in
+    /// `login_recovered`) and still needs to be published on the next step.
+    capabilities_dirty: bool,
+    /// Whether Claude Code started an autonomous turn (for example on a
+    /// `<task-notification>` delivery) while a queued prompt was reserved or
+    /// still unreceived.
+    autonomous_turn: bool,
+    /// Bodies of main-conversation `mark_provider_error` items already emitted
+    /// during the current turn, so a `result`-only failure emits a persistent
+    /// item without duplicating an `assistant` error item.
+    turn_error_items: Vec<String>,
     /// The person chose [`BYPASS`] and this process, launched in another mode,
     /// refused it: the conversation goes on in a new one once it is at rest.
     /// Only their own choice sets it; what the session reports never does.
@@ -1745,6 +1855,9 @@ struct Claude {
     /// Claude reported this exact prompt, even if it has no async queue entry
     /// or confirmed model turn yet.
     turn_prompt_received: bool,
+    /// Claude reported `command_lifecycle: queued` for `turn_prompt` while
+    /// another turn was still running ahead of it.
+    turn_prompt_queued: bool,
     /// An idle report may arrive before the person presses Stop, before its
     /// acknowledgement, or before the turn's result.
     idle_result: Option<IdleResult>,
@@ -1761,7 +1874,7 @@ struct Claude {
     /// transcript is found by.
     transcripts: Option<(PathBuf, PathBuf)>,
     turn_carriers: stop_markers::Carriers,
-    execution: Option<crate::model::RunId>,
+    execution: RunSlot<()>,
     pending: HashMap<String, Value>,
     retired: VecDeque<String>,
     controls: HashMap<String, Value>,
@@ -2048,7 +2161,7 @@ struct Claude {
     /// A compaction boundary arrived, so the provider context that follows
     /// is the summary standing in for the turns before it.
     compaction_summary_due: bool,
-    tracked_compaction: Option<ManualCompaction>,
+    compaction: CompactionGate<ManualCompaction>,
     /// The compaction Claude Code last reported failed, which the status
     /// says until the turn reports something else.
     compaction_failed: bool,
@@ -2062,6 +2175,8 @@ struct Claude {
     /// The running main turn produced something the transcript can show.
     turn_visible_content: bool,
     login: login::Login,
+    /// A copy of the conversation asked for and not begun.
+    branch: Option<branch::Branch>,
 }
 
 impl Claude {
@@ -3385,6 +3500,8 @@ const COMPACTING: &str = "Claude is compacting the conversation";
 /// The status once Claude Code says a compaction failed, until the turn
 /// goes on to something else.
 const COMPACTION_FAILED: &str = "Claude couldn't compact the conversation";
+/// The notice under a message Claude Code lost without saying it started.
+const MAY_NOT_HAVE_GONE: &str = "This message may not have gone";
 /// The status of a turn at work, with nothing more particular to say.
 const WORKING: &str = "Claude is working";
 
@@ -3428,36 +3545,23 @@ fn skipped_reasons(damaged: usize, oversized: usize) -> Vec<String> {
     reasons
 }
 
-/// What a transcript's skipped messages were, or `None` when none were
-/// skipped. `marked` says each is marked where it was in the conversation, and
-/// `whole` that the conversation is shown from its start.
-fn skipped_records(
-    damaged: usize,
-    oversized: usize,
-    marked: bool,
-    whole: bool,
-    resumes: bool,
-) -> Option<String> {
-    let mut lines = skipped_reasons(damaged, oversized);
+/// Says of a loss in a chat that Claude Code resumes that it can go on.
+const RESUMES: &str = "Claude Code continues the conversation as usual.";
+
+/// What a transcript's skipped messages with no marker of their own were, or
+/// `None` when each has one, which explains it. `whole` says that everything
+/// else in the conversation is shown.
+fn unplaced_records(unplaced: Gap, whole: bool, resumes: bool) -> Option<String> {
+    let mut lines = skipped_reasons(unplaced.damaged, unplaced.oversized);
     if lines.is_empty() {
         return None;
-    }
-    if marked {
-        lines.push(
-            if damaged + oversized == 1 {
-                "It is marked where it was."
-            } else {
-                "Each is marked where it was."
-            }
-            .into(),
-        );
     }
     let rest = match (whole, resumes) {
         (true, true) => {
             "Everything else in the conversation is shown, and Claude Code continues it as usual."
         }
         (true, false) => "Everything else in the conversation is shown.",
-        (false, true) => "Claude Code continues the conversation as usual.",
+        (false, true) => RESUMES,
         (false, false) => "",
     };
     if !rest.is_empty() {
@@ -3466,8 +3570,9 @@ fn skipped_records(
     Some(lines.join(" "))
 }
 
-/// Marks where messages that could not be shown were in a conversation.
-fn gap_item(gap: Gap) -> Item {
+/// Marks where messages that could not be shown were in a conversation, and
+/// says why. `resumes` says that Claude Code goes on with the conversation.
+fn gap_item(gap: Gap, resumes: bool) -> Item {
     let Gap {
         at,
         damaged,
@@ -3488,11 +3593,11 @@ fn gap_item(gap: Gap) -> Item {
         (0, _) => format!("{oversized} messages here are too large to show"),
         _ => format!("{total} messages here are not shown"),
     };
-    notice_item(
-        format!("history-gap:{at}"),
-        &summary,
-        skipped_reasons(damaged, oversized).join(" "),
-    )
+    let mut lines = skipped_reasons(damaged, oversized);
+    if resumes {
+        lines.push(RESUMES.into());
+    }
+    notice_item(format!("history-gap:{at}"), &summary, lines.join(" "))
 }
 
 /// A disclosure about the saved history itself, ahead of what it shows.
@@ -3718,20 +3823,37 @@ impl Claude {
                 if frame["parent_tool_use_id"]
                     .as_str()
                     .is_some_and(|parent| !parent.is_empty())
-                    || !self.matches_turn_command(frame)
                 {
                     return Ok(());
                 }
+                if state == "idle" && self.hand_over.is_some() {
+                    // It can trail the turn that made way, whichever command
+                    // it names. Should nothing follow, Claude Code is asked
+                    // what it still holds. A compaction is the next turn at
+                    // work, whatever trails in meanwhile.
+                    if !self.activity.is_compacting() {
+                        self.arm_idle_result_grace();
+                    }
+                    return Ok(());
+                }
+                if !self.matches_turn_command(frame) {
+                    return Ok(());
+                }
                 let exact_command = self.is_turn_prompt(frame["command_uuid"].as_str());
-                if state != "idle" {
-                    self.turn_prompt_received |= exact_command;
+                if state != "idle" && exact_command {
+                    self.turn_prompt_received = true;
+                    self.turn_prompt_queued = false;
+                    self.autonomous_turn = false;
+                    if let Some(id) = frame["command_uuid"].as_str() {
+                        self.confirm_staged_prompt(id);
+                    }
                 }
                 if state == "idle"
                     && (self.turn_start.needs_result()
                         || self.turn_prompt.is_some()
-                        || self.execution.is_some()
+                        || self.queued_turn_reserved
+                        || self.execution.is_active()
                         || self.awaiting_courier
-                        || self.hand_over.is_some()
                         || !self.pending.is_empty())
                 {
                     // An untagged idle can trail the previous result while
@@ -3756,6 +3878,8 @@ impl Claude {
                 step.events.push(Event::Waiting(state == "requires_action"));
                 match state {
                     "idle" => {
+                        self.autonomous_turn = false;
+                        self.turn_sign_in_failed = false;
                         let detail = if self.ended_interrupted {
                             chat::TURN_INTERRUPTED
                         } else {
@@ -4232,7 +4356,7 @@ impl Claude {
                     // Only the active, root manual command owns this
                     // ordered boundary, never an automatic compaction.
                     if frame["compact_metadata"]["trigger"] == "manual"
-                        && let Some(compaction) = &mut self.tracked_compaction
+                        && let Some(compaction) = self.compaction.requested_mut()
                         && frame["command_uuid"]
                             .as_str()
                             .is_none_or(|id| id == compaction.prompt)
@@ -4286,6 +4410,7 @@ use notifications::*;
 use tools::*;
 mod adapter;
 mod blocked_calls;
+pub(in crate::chat) mod branch;
 mod events;
 mod history;
 mod history_branches;
@@ -4300,6 +4425,7 @@ mod plan;
 mod restart;
 mod saved_output;
 mod session;
+use session::blocking_turn_failure;
 mod session_messages;
 mod session_prompts;
 mod session_tasks;

@@ -332,6 +332,15 @@ impl Observations {
         })
     }
 
+    /// Whether the pull request was merged or closed when it was last seen.
+    pub fn has_finished(&self, pull_request: &PullRequestKey) -> bool {
+        let pull_request = PullRequestKeyOrd::from(pull_request);
+        (self.0.iter())
+            .filter(|((_, key), _)| *key == pull_request)
+            .max_by_key(|(_, seen)| (seen.updated, seen.read.at_unix_ms))
+            .is_some_and(|(_, seen)| seen.newest.state != PullRequestState::Open)
+    }
+
     /// When GitHub last confirmed the pull request at `url` under the same
     /// credentials as `read`: the later of `read` itself and the newest
     /// observation under `read.reader`.
@@ -676,6 +685,25 @@ mod tests {
 
     fn shown(seen: &Observations, row: &PullRequest) -> PullRequest {
         seen.pull_request(row).unwrap_or_else(|| row.clone())
+    }
+
+    /// The newest read says, whoever made it.
+    #[test]
+    fn a_pull_request_that_was_opened_again_is_not_finished() {
+        let mut seen = Observations::default();
+        let key = PullRequestKey::from_url(URL).unwrap();
+        for (state, reader, updated, finished) in [
+            (PullRequestState::Closed, "me", 5, true),
+            (PullRequestState::Open, "them", 6, false),
+            (PullRequestState::Merged, "me", 7, true),
+        ] {
+            let read = Some(Read::new(reader, 1));
+            seen.take_row(&PullRequest {
+                read,
+                ..row(URL, state, updated, 1)
+            });
+            assert_eq!(seen.has_finished(&key), finished, "{updated}");
+        }
     }
 
     #[test]

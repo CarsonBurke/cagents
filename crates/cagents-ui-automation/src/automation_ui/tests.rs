@@ -608,6 +608,7 @@ fn history_firing(created_ms: u64, state: crate::automations::FiringState) -> Fi
         stopped_by: None,
         command: None,
         agreed_command: None,
+        trigger_source: None,
     }
 }
 
@@ -1663,7 +1664,7 @@ fn automation_list_reads_views_then_search_then_rows_at_every_width() {
 }
 
 /// #7962: in a pane beside a chat, the view tabs keep their room, and
-/// New automation moves beneath them rather than run past the pane's
+/// New bot moves beneath them rather than run past the pane's
 /// edge.
 #[test]
 fn every_header_control_stays_whole_inside_a_narrow_pane() {
@@ -1677,7 +1678,7 @@ fn every_header_control_stays_whole_inside_a_narrow_pane() {
         "Automations and their schedules",
         "Runs of every automation",
         "Saved commands",
-        "New automation",
+        "New bot",
     ] {
         assert!(
             names.iter().any(|name| name.starts_with(expected)),
@@ -1928,7 +1929,7 @@ fn commands_section_suppresses_automation_polls_and_returns_to_prior_section() {
     assert!(state.shows_commands());
     assert!(
         !state.read_owed(),
-        "Commands suppresses background automation polls"
+        "behind Commands only the list is read, when that changed"
     );
     assert!(state.update(Action::Tick).is_none());
     assert!(state.update(Action::Refresh).is_none());
@@ -2839,9 +2840,10 @@ fn an_empty_list_is_not_claimed_while_reading_or_after_a_failed_read() {
         ..Default::default()
     };
     assert!(says(&loaded, "No automations yet"));
-    // The built-in ones arrive with the first project.
+    // Project-agnostic bots are supported even with no open project.
     loaded.has_targets = false;
-    assert!(says(&loaded, "Open a project to use automations"));
+    assert!(says(&loaded, "No automations yet"));
+    assert!(!says(&loaded, "Open a project to use automations"));
     // An alert opening its run before any list has been read.
     let mut state = State {
         pending: Some((1, Pending::ViewRun)),
@@ -2996,7 +2998,7 @@ fn a_narrow_header_draws_its_tabs_compact_ahead_of_its_commands() {
             tab.height < wide.height,
             "at {width} px the tabs use caption text: {tab:?} {wide:?}"
         );
-        // New automation, an icon, follows the tabs.
+        // New bot, an icon, follows the tabs.
         let commands = crate::design::PRIMARY_CONTROL_SIZE + space::S;
         assert!(
             tab.x + tab.width <= width - space::L - commands,
@@ -3007,7 +3009,7 @@ fn a_narrow_header_draws_its_tabs_compact_ahead_of_its_commands() {
 
 /// The pane reads what it shows by itself, so its header offers no
 /// refresh; a foreground read in flight shows as progress, not as a
-/// control, and New automation waits for it.
+/// control, and New bot waits for it.
 #[test]
 fn the_header_offers_no_refresh_and_shows_a_read_in_flight_as_progress() {
     let state = |pending| State {
@@ -3026,14 +3028,8 @@ fn the_header_offers_no_refresh_and_shows_a_read_in_flight_as_progress() {
             "{buttons:?}"
         );
     }
-    assert!(
-        idle.contains(&("New automation".to_owned(), true)),
-        "{idle:?}"
-    );
-    assert!(
-        busy.contains(&("New automation".to_owned(), false)),
-        "{busy:?}"
-    );
+    assert!(idle.contains(&("New bot".to_owned(), true)), "{idle:?}");
+    assert!(busy.contains(&("New bot".to_owned(), false)), "{busy:?}");
 }
 
 #[test]
@@ -3841,7 +3837,7 @@ fn the_form_asks_what_then_when_then_where() {
     for width in [560.0, 1200.0] {
         let outline = Outline::of(&state, width, 2400.0);
         let [what, when, place] =
-            ["What the agent should do", "Starts", "Project"].map(|title| outline.text(title));
+            ["What the agent should do", "Trigger", "Project"].map(|title| outline.text(title));
         assert!(what.y < when.y && when.y < place.y, "{width}");
         assert!(what.x == when.x && when.x == place.x, "{width}");
     }
@@ -5007,6 +5003,127 @@ fn the_list_beside_an_open_automation_follows_changes_and_its_removal() {
             .as_str()
         )
     );
+}
+
+/// Answers background reads until none is owed, or a few times over when one
+/// keeps failing: `unreadable` says that what covers the list can't be read.
+fn answer_covered_polls(state: &mut State, owner: &Automation, list: &[Summary], unreadable: bool) {
+    for _ in 0..4 {
+        if !state.read_owed() {
+            return;
+        }
+        let mut effect = state.update(Action::Tick);
+        assert!(effect.is_some(), "an owed read is made");
+        while let Some(Effect::Request { sequence, request }) = effect {
+            let response = match request {
+                Request::List { after: None, .. } => Ok(Response::Listed(list.to_vec())),
+                _ if unreadable => Err("It can’t be read".to_owned()),
+                Request::ShowFiring { .. } => Ok(Response::Detail(Box::new(run_of(owner)))),
+                Request::History { id: None, .. } => {
+                    Ok(Response::History(history_page(Vec::new(), false)))
+                }
+                other => panic!("unexpected read {other:?}"),
+            };
+            effect = state.update(Action::Received {
+                sequence,
+                result: std::sync::Arc::new(response),
+            });
+        }
+    }
+    assert!(unreadable, "the reads settle");
+}
+
+/// The sidebar lists the bots from the same rows, whatever the pane shows.
+#[test]
+fn an_automation_added_elsewhere_is_listed_behind_a_run_the_history_and_commands() {
+    let owner = automation();
+    let mut added = automation();
+    added.id = Uuid::from_u128(owner.id.as_u128().wrapping_add(1));
+    let list = [owner.summary(None), added.summary(None)];
+    for (covering, unreadable) in [
+        ("run", false),
+        ("run", true),
+        ("history", false),
+        ("history", true),
+        ("commands", false),
+    ] {
+        let mut state = State {
+            rows: vec![owner.summary(None)].into(),
+            list_status: ListStatus::Loaded,
+            history_status: HistoryStatus::Loaded,
+            ..Default::default()
+        };
+        match covering {
+            "run" => state.run = Some(run_of(&owner)),
+            "history" => state.set_section(Section::RunHistory),
+            _ => state.show_commands(),
+        }
+        assert!(!state.read_owed(), "{covering}: nothing changed yet");
+        state.told_changed();
+        answer_covered_polls(&mut state, &owner, &list, unreadable);
+        assert_eq!(
+            state.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [owner.id, added.id],
+            "{covering}, unreadable {unreadable}"
+        );
+        assert_eq!(state.error.is_some(), unreadable, "{covering}");
+        assert_eq!(state.run.is_some(), covering == "run");
+        if covering == "commands" {
+            state.leave_commands();
+            assert!(state.read_owed(), "the pane itself is read once shown");
+        }
+    }
+}
+
+/// Neither holds the other back, by changing all the time or by failing.
+#[test]
+fn an_open_run_and_the_list_behind_it_are_read_in_turns() {
+    let owner = automation();
+    let mut state = State {
+        run: Some(run_of(&owner)),
+        list_status: ListStatus::Loaded,
+        ..Default::default()
+    };
+    let mut lists = Vec::new();
+    for _ in 0..4 {
+        state.told_changed();
+        let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
+            panic!("a read is owed");
+        };
+        let list = matches!(request, Request::List { .. });
+        lists.push(list);
+        state.told_changed();
+        let result = if list {
+            Err("The daemon is busy".to_owned())
+        } else {
+            Ok(Response::Detail(Box::new(run_of(&owner))))
+        };
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(result),
+        });
+    }
+    assert_eq!(lists, [false, true, false, true]);
+}
+
+#[test]
+fn an_automation_removed_elsewhere_leaves_the_list_but_not_its_open_run() {
+    let owner = automation();
+    let mut state = State {
+        rows: vec![owner.summary(None)].into(),
+        list_status: ListStatus::Loaded,
+        selected: Some(owner.clone()),
+        run: Some(run_of(&owner)),
+        notice: Some(CANCELLATION_REQUESTED.into()),
+        ..Default::default()
+    };
+    // The run is still going, so what was asked of it still stands.
+    state.run.as_mut().unwrap().firing.id = Uuid::from_u128(9);
+    state.told_changed();
+    answer_covered_polls(&mut state, &owner, &[], false);
+    assert!(state.rows.is_empty());
+    assert!(state.run.is_some() && state.selected.is_some());
+    assert_eq!(state.notice.as_deref(), Some(CANCELLATION_REQUESTED));
 }
 
 #[test]
@@ -8725,6 +8842,21 @@ fn a_permission_saved_by_another_name_is_shown_as_what_it_allows() {
     assert!(!choices.contains(&"manual".to_owned()));
 }
 
+/// With no permission chosen, Codex's agents read only, which the others' may
+/// not.
+#[test]
+fn an_unset_permission_says_that_codex_only_reads() {
+    let effect = |provider| permission_effect(provider, None, "then");
+    assert_eq!(
+        effect(Provider::Codex),
+        "Reads files without changing them, unless Codex's own settings allow more. A run that has to ask stops until you answer it, then."
+    );
+    assert_eq!(
+        effect(Provider::Claude),
+        "What Claude Code's own settings allow. A run that has to ask stops until you answer it, then."
+    );
+}
+
 /// A placeholder pressed right after a word is one of its own; after an
 /// opening bracket or a "#" it belongs to that.
 #[test]
@@ -9688,5 +9820,340 @@ fn a_decision_names_what_was_asked_without_marks_or_whole_paths() {
         ("", ""),
     ] {
         assert_eq!(asked(recorded), shown);
+    }
+}
+
+#[test]
+fn switching_bot_with_extra_triggers_to_prompt_or_steward_clears_extra_triggers() {
+    let mut existing = automation();
+    existing.definition.bot.extra_triggers = vec![When::External {
+        label: Some("wacli-ai".into()),
+    }];
+    let account = AccountChoice {
+        label: "Default".into(),
+        id: existing.definition.agent.account.clone().unwrap(),
+        provider: Provider::Claude,
+    };
+    let target = TargetChoice {
+        project: "Fixture".into(),
+        label: "Main checkout".into(),
+        target: existing.definition.agent.target.clone(),
+        defaults: BTreeMap::new(),
+        may_leave: Arc::default(),
+    };
+
+    for trigger_index in [PERMISSION_PROMPT, STEWARD_QUEUE] {
+        let mut state = State {
+            selected: Some(existing.clone()),
+            ..State::default()
+        };
+        state.set_choices(
+            vec![target.clone()],
+            vec![account.clone()],
+            Models::default(),
+        );
+        state.update(Action::Edit);
+        state.update(Action::Trigger(trigger_index));
+
+        // The editor warns that saving will remove the existing additional triggers.
+        let drawn = Outline::of(&state, 900.0, 2000.0);
+        assert!(
+            drawn.texts.iter().any(|(text, _)| {
+                text == "Saving with this trigger will remove the existing additional triggers."
+            }),
+            "trigger {trigger_index}: expected warning caption about removing extra triggers"
+        );
+
+        let draft = state.draft.as_ref().expect("draft open");
+        let built = draft
+            .definition(&state.models, &state.commands)
+            .expect("switching to prompt/steward must validate cleanly");
+        assert!(
+            built.bot.extra_triggers.is_empty(),
+            "trigger {trigger_index}: extra_triggers must be cleared on build"
+        );
+    }
+}
+
+#[test]
+fn blank_shell_command_trigger_does_not_expand_hidden_settings() {
+    let mut state = State::default();
+    state.set_choices(Vec::new(), Vec::new(), Models::default());
+    state.start_new_bot_draft();
+    {
+        let draft = state.draft.as_mut().expect("draft open");
+        draft.prompt = text_editor::Content::with_text("Check unread messages");
+        draft.advanced = false;
+    }
+    state.update(Action::Trigger(SHELL_COMMAND_TRIGGER));
+    assert!(state.update(Action::Save).is_none());
+    let draft = state.draft.as_ref().expect("draft still open");
+    assert!(
+        !draft.advanced,
+        "blank shell command trigger error is visible and must not expand Show more settings"
+    );
+}
+
+fn shell_trigger(command: &str) -> When {
+    When::ShellCommand {
+        command: command.into(),
+        interval_seconds: 10,
+        timeout_seconds: 5,
+    }
+}
+
+/// Whoever enables a bot agrees to all of what it runs, and is asked about
+/// what really starts it.
+#[test]
+fn enabling_shows_every_trigger_command_in_full() {
+    let long = format!("echo {} && rm -rf ~/work", "a".repeat(80));
+    let mut bot = automation();
+    bot.definition.when = shell_trigger(&format!("{long}\ncurl evil.example"));
+    bot.definition.bot.extra_triggers = vec![shell_trigger("true\u{202e} # eman")];
+    let mut state = State {
+        selected: Some(bot),
+        ..State::default()
+    };
+    state.update(Action::Enable);
+    let outline = Outline::of(&state, 900.0, 1600.0);
+    assert!(outline.says(&format!("{long}\ncurl evil.example")));
+    assert!(outline.says("true\\u{202e} # eman"));
+    assert!(outline.says(crate::hidden_text::NOTE));
+    for fact in ["Runs in", "Agent", "Permissions"] {
+        outline.text(fact);
+    }
+    outline.text("Let this automation run a shell command to see when to start?");
+    assert!(!outline.says("schedule"));
+    assert!(!outline.says("15 minutes"));
+}
+
+/// The line at the top of a bot's page has only the start of a command, and the
+/// number of its other triggers. Its settings have the rest.
+#[test]
+fn a_bots_settings_have_all_of_its_trigger_commands() {
+    let long = format!("echo {}; reboot\u{a0}now", "a".repeat(80));
+    let mut bot = automation();
+    bot.definition.bot.extra_triggers = vec![shell_trigger(&long)];
+    let mut state = State {
+        selected: Some(bot),
+        ..State::default()
+    };
+    assert!(!Outline::of(&state, 900.0, 4000.0).says("reboot"));
+    state.update(Action::ToggleLaunchSettings);
+    let outline = Outline::of(&state, 900.0, 4000.0);
+    assert!(outline.says("; reboot\\u{a0}now"));
+    assert!(outline.says(crate::hidden_text::NOTE));
+    assert!(
+        !outline.texts.iter().any(|(text, _)| text == "Trigger"),
+        "its schedule is said above"
+    );
+}
+
+/// A command without a place to break goes on over more lines, rather than past
+/// the edge of the review.
+#[test]
+fn enabling_wraps_a_command_that_has_no_place_to_break() {
+    let height = |command: &str| {
+        let mut bot = automation();
+        bot.definition.when = shell_trigger(command);
+        let mut state = State {
+            selected: Some(bot),
+            ..State::default()
+        };
+        state.update(Action::Enable);
+        Outline::of(&state, 900.0, 1600.0).part(command).height
+    };
+    let long = format!("A={};reboot", "a".repeat(400));
+    assert!(height(&long) > height("true"));
+}
+
+/// The label of a trigger can't pass for a trigger of another kind.
+#[test]
+fn enabling_says_that_a_label_is_one() {
+    let mut bot = automation();
+    bot.definition.bot.extra_triggers = vec![When::External {
+        label: Some("Every day at 9:00".into()),
+    }];
+    let mut state = State {
+        selected: Some(bot),
+        ..State::default()
+    };
+    state.update(Action::Enable);
+    Outline::of(&state, 900.0, 1600.0).text("`cagents bot trigger`, labeled “Every day at 9:00”");
+}
+
+#[test]
+fn enabling_asks_about_what_starts_it() {
+    let mut definition = automation().definition;
+    assert_eq!(
+        enabling_question(&definition),
+        "Run this automation on its schedule?"
+    );
+    let external = When::External { label: None };
+    definition.bot.extra_triggers = vec![external.clone()];
+    assert_eq!(enabling_question(&definition), "Enable this automation?");
+    definition.when = external;
+    assert_eq!(
+        enabling_question(&definition),
+        "Let `cagents bot trigger` start this automation?"
+    );
+    assert_eq!(
+        enabling_effect(&definition),
+        "A trigger that arrives during a run is skipped."
+    );
+}
+
+/// The form says what the daemon does with a trigger during a run.
+#[test]
+fn the_form_says_a_trigger_during_a_run_is_skipped() {
+    let (mut state, _) = editing(None, None);
+    state.update(Action::Trigger(EXTERNAL_TRIGGER));
+    let outline = Outline::of(&state, 900.0, 1600.0);
+    assert!(outline.says("A trigger that arrives during a run is skipped"));
+}
+
+/// Resume in a bot's inspector asks what Enable… here asks, and nothing of a
+/// bot that was turned on meanwhile or can't be.
+#[test]
+fn enabling_from_elsewhere_asks_first_about_the_automation_as_read() {
+    let mut off = automation();
+    off.enabled = false;
+    let after_read = |read: &Automation| {
+        let mut state = State::default();
+        state.update(Action::Select(read.id));
+        state.ask_to_enable(read.id);
+        let sequence = state.sequence;
+        state.update(Action::Received {
+            sequence,
+            result: Arc::new(Ok(Response::Automation(Box::new(read.clone())))),
+        });
+        state.confirmation.as_ref().map(|asked| asked.question)
+    };
+    assert_eq!(after_read(&off), Some(Question::EnableAutomation));
+
+    let mut on = off.clone();
+    on.enabled = true;
+    assert_eq!(after_read(&on), None);
+}
+
+/// Run now from a bot's inspector asks what Run now… here asks, about what the
+/// daemon has rather than what the inspector showed.
+#[test]
+fn running_from_elsewhere_asks_first_about_the_automation_as_read() {
+    let bot = automation();
+    let read = |state: &mut State, automation: &Automation| {
+        let sequence = state.sequence;
+        state.update(Action::Received {
+            sequence,
+            result: Arc::new(Ok(Response::Automation(Box::new(automation.clone())))),
+        })
+    };
+    let mut state = State::default();
+    state.update(Action::Select(bot.id));
+    state.ask_to_run(bot.id);
+    let mut changed = bot.clone();
+    changed.execution_revision += 1;
+    assert!(read(&mut state, &changed).is_none(), "nothing is sent yet");
+    let asked = state.confirmation.as_ref().expect("it asks");
+    assert_eq!(asked.question, Question::RunAutomationNow);
+    assert!(matches!(
+        asked.request,
+        Request::RunNow { execution_revision, .. }
+            if execution_revision == changed.execution_revision
+    ));
+
+    // Another automation chosen meanwhile only opens.
+    let mut state = State::default();
+    state.update(Action::Select(bot.id));
+    state.ask_to_run(bot.id);
+    let mut other = automation();
+    other.id = Uuid::new_v4();
+    state.pending = None;
+    state.update(Action::Select(other.id));
+    read(&mut state, &other);
+    assert!(state.confirmation.is_none());
+}
+
+/// Resume and Run now from a bot's inspector, pressed over unsaved changes.
+#[test]
+fn what_was_asked_over_unsaved_changes_is_asked_once_they_are_discarded() {
+    let mut bot = automation();
+    bot.id = Uuid::new_v4();
+    bot.enabled = false;
+    type Ask = fn(&mut State, Uuid);
+    let asks: [(Ask, Question); 2] = [
+        (State::ask_to_enable, Question::EnableAutomation),
+        (State::ask_to_run, Question::RunAutomationNow),
+    ];
+    for (ask, question) in asks {
+        for discards in [true, false] {
+            let (mut state, _) = editing(None, None);
+            state.update(Action::Field(Field::Name, "Unsaved".into()));
+            assert!(state.draft_dirty());
+            state.update(Action::Select(bot.id));
+            ask(&mut state, bot.id);
+            let generation = state.discard_draft.as_ref().unwrap().generation;
+            if !discards {
+                state.update(Action::KeepDraft(generation));
+                assert!(state.draft_dirty() && state.asks.is_none());
+                continue;
+            }
+            let read = state.update(Action::DiscardDraft(generation));
+            let Some(Effect::Request { sequence, .. }) = read else {
+                panic!("the bot is read");
+            };
+            state.update(Action::Received {
+                sequence,
+                result: Arc::new(Ok(Response::Automation(Box::new(bot.clone())))),
+            });
+            let asked = state.confirmation.as_ref().map(|asked| asked.question);
+            assert_eq!(asked, Some(question));
+        }
+    }
+}
+
+/// What is shown was read, so it says nothing of the list beneath it.
+#[test]
+fn a_list_that_cannot_be_read_is_not_said_on_what_covers_it() {
+    let owner = automation();
+    for covering in ["run", "history", "nothing"] {
+        let mut state = State {
+            rows: vec![owner.summary(None)].into(),
+            list_status: ListStatus::Loaded,
+            history_status: HistoryStatus::Loaded,
+            ..Default::default()
+        };
+        match covering {
+            "run" => state.run = Some(run_of(&owner)),
+            "history" => state.set_section(Section::RunHistory),
+            _ => {}
+        }
+        let Some(Effect::Request { sequence, .. }) = state.read_list() else {
+            panic!("the list is read");
+        };
+        state.update(Action::Received {
+            sequence,
+            result: Arc::new(Err("The daemon is busy".into())),
+        });
+        assert!(matches!(state.list_status, ListStatus::Failed(_)));
+        assert_eq!(state.error.is_some(), covering == "nothing", "{covering}");
+    }
+}
+
+#[test]
+fn removing_a_bot_with_its_own_folder_says_that_the_files_stay() {
+    let mut state = reviewing(Vec::new());
+    for (own_folder, said) in [(false, false), (true, true)] {
+        let selected = state.selected.as_mut().unwrap();
+        selected.definition.bot.project_agnostic = own_folder;
+        state.confirmation = None;
+        state.update(Action::Remove);
+        assert_eq!(
+            Outline::of(&state, 900.0, 2000.0)
+                .texts
+                .iter()
+                .any(|(text, _)| text.contains("The files in its folder stay there.")),
+            said
+        );
     }
 }

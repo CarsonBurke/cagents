@@ -3490,7 +3490,7 @@ fn queue_start_taken(adapter: &mut Codex, queue: &[&Value]) {
     let start = adapter
         .pending
         .iter()
-        .find(|(_, pending)| matches!(pending, Pending::QueueStart(..)))
+        .find(|(_, pending)| matches!(pending, Pending::QueueStart { .. }))
         .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
         .unwrap();
     adapter.receive(json!({"id":start,"result":{}})).unwrap();
@@ -3739,7 +3739,7 @@ fn a_queued_message_codex_started_first_is_no_error() {
             adapter
                 .pending
                 .iter()
-                .find(|(_, pending)| matches!(pending, Pending::QueueStart(..)))
+                .find(|(_, pending)| matches!(pending, Pending::QueueStart { .. }))
                 .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
                 .unwrap()
         };
@@ -4240,6 +4240,31 @@ fn a_chat_that_codex_says_is_on_priority_is_in_fast_mode() {
     }
 }
 
+/// Codex before 0.149 gives a fork the account's reviewer, which can be Codex
+/// itself.
+#[test]
+fn a_fork_keeps_who_answers_an_approval() {
+    let mut adapter = adapter();
+    let mut reviewer_of_fork = |reviewer: Value| {
+        adapter.confirmed_policy.attached(&json!({
+            "approvalPolicy": "on-request",
+            "sandbox": {"type":"workspaceWrite"},
+            "approvalsReviewer": reviewer,
+        }));
+        let fork = adapter.command(Command::Branch { id: None }).unwrap();
+        adapter
+            .pending
+            .retain(|_, pending| !matches!(pending, Pending::Fork));
+        assert_eq!(fork.writes[0]["method"], "thread/fork");
+        fork.writes[0]["params"].get("approvalsReviewer").cloned()
+    };
+    for reviewer in ["user", "auto_review"] {
+        assert_eq!(reviewer_of_fork(json!(reviewer)), Some(json!(reviewer)));
+    }
+    // One too old to say so isn't told either.
+    assert_eq!(reviewer_of_fork(Value::Null), None);
+}
+
 #[test]
 fn fast_mode_is_advertised_only_by_selected_model_service_tiers() {
     let mut adapter = adapter();
@@ -4375,6 +4400,7 @@ pub(super) fn adapter() -> Codex {
         expected_home: std::fs::canonicalize("/tmp").unwrap(),
         stopped_by_updates: Default::default(),
         noted_deprecations: Default::default(),
+        opening_warnings: false,
         next_id: 0,
         pending: BTreeMap::new(),
         unknown_kinds: BTreeMap::new(),
@@ -4411,13 +4437,15 @@ pub(super) fn adapter() -> Codex {
         turn_pricing: Default::default(),
         history_turn: None,
         held_stop: HeldStop::None,
+        held_stop_target: None,
         interrupted: Default::default(),
         stopped: None,
         turn_boundary: NamedTurnBoundary::default(),
         notification_revision: 0,
         activity: ParentActivity::default(),
-        compaction_starting: false,
-        compaction_item: None,
+        compaction: CompactionGate::default(),
+        queue_starting: false,
+        disconnected: false,
         tracked_compaction: None,
         compaction_attribution_lost: false,
         lifecycle_revision: 0,
@@ -4454,13 +4482,14 @@ pub(super) fn adapter() -> Codex {
         skills_stale: false,
         skill_paths: Vec::new(),
         materialized: true,
-        execution: None,
+        execution: RunSlot::default(),
         children: BTreeMap::new(),
         deleted_children: VecDeque::new(),
         unconfirmed_child_deletions: VecDeque::new(),
         child_lineage: BTreeMap::new(),
         child_names: BTreeMap::new(),
         branch_points: Vec::new(),
+        edit_deadline: None,
         is_child: false,
         began_here: false,
         child_failure: None,
@@ -5368,6 +5397,170 @@ fn a_settings_warning_codex_repeats_is_shown_once() {
         "{:?}",
         other.events
     );
+}
+
+/// What Codex says at every thread it starts or resumes where the person's
+/// `config.toml` turns on a feature still being made, and where it sets one
+/// that is gone. Neither says that it is about the settings.
+const STARTUP_WARNINGS: [&str; 2] = [
+    "Under-development features enabled: shell_zsh_fork. Under-development features are incomplete and may behave unpredictably. To suppress this warning, set `suppress_unstable_features_warning = true` in /home/person/.codex/config.toml.",
+    "`[features.guardianv2].async_classifier_mode` is deprecated and ignored",
+];
+
+fn warning(thread: &str, message: &str) -> Value {
+    json!({"method":"warning","params":{"threadId":thread,"message":message}})
+}
+
+/// The notices `step` shows, with their words: this conversation's own, or
+/// its subagents'.
+fn notices(step: &Step) -> Vec<(String, String)> {
+    step.events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Item(item) | Event::SubagentItem { item, .. } if item.role == Role::System => {
+                match &item.content {
+                    ItemContent::Text { text, .. } => Some((item.id.clone(), text.clone())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// An adapter that resumes its thread, and the ID of its request.
+fn resuming() -> (Codex, Value) {
+    let mut codex = adapter();
+    codex.attached = false;
+    let mut asked = Step::default();
+    codex.attach(None, &mut asked).unwrap();
+    let request = asked
+        .writes
+        .iter()
+        .find(|frame| frame["method"] == "thread/resume")
+        .unwrap();
+    let id = request["id"].clone();
+    (codex, id)
+}
+
+fn resumed(id: &Value, status: &str, turns: Value) -> Value {
+    json!({"id":id,"result":{"thread":{"id":"thread-exact","canAcceptDirectInput":true,"status":{"type":status}},"model":"model","initialTurnsPage":{"data":turns,"nextCursor":null}}})
+}
+
+#[test]
+fn a_startup_warning_codex_repeats_at_each_resume_is_shown_once() {
+    let mut shown = Vec::new();
+    for prompted in [false, true] {
+        let (mut codex, id) = resuming();
+        codex.receive(resumed(&id, "idle", json!([]))).unwrap();
+        // A message sent at once is answered before the warnings come. Only
+        // the turn's own start follows them.
+        let turn = prompted.then(|| {
+            let sent = codex
+                .command(Command::Prompt {
+                    text: "Go on".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Send,
+                })
+                .unwrap();
+            let request = sent
+                .writes
+                .iter()
+                .find(|frame| frame["method"] == "turn/start")
+                .unwrap();
+            codex
+                .receive(json!({"id":request["id"],"result":{"turn":{"id":"turn","status":"inProgress","items":[]}}}))
+                .unwrap()
+        });
+        assert!(turn.is_none_or(|step| notices(&step).is_empty()));
+        shown.push(
+            STARTUP_WARNINGS
+                .iter()
+                .flat_map(|said| notices(&codex.receive(warning("thread-exact", said)).unwrap()))
+                .collect::<Vec<_>>(),
+        );
+        codex
+            .receive(json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":{"id":"turn","status":"inProgress","items":[]}}}))
+            .unwrap();
+        // What Codex warns of as it works shows each time.
+        let [first, second] = [(); 2].map(|()| {
+            notices(
+                &codex
+                    .receive(warning("thread-exact", STARTUP_WARNINGS[0]))
+                    .unwrap(),
+            )
+        });
+        assert_eq!((first.len(), second.len()), (1, 1));
+        assert_ne!(first[0].0, second[0].0);
+        assert_ne!(first[0].0, shown[0][0].0);
+    }
+    let words: Vec<_> = shown[0].iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(words, STARTUP_WARNINGS);
+    assert_ne!(shown[0][0].0, shown[0][1].0);
+    // The same items again, which the conversation keeps where they first were.
+    assert_eq!(shown[0], shown[1]);
+    // Its server says the first one as a `configWarning` too, in the same words.
+    let configured = adapter()
+        .receive(json!({"method":"configWarning","params":{"summary":STARTUP_WARNINGS[0],"details":null}}))
+        .unwrap();
+    assert_eq!(notices(&configured), shown[0][..1]);
+}
+
+#[test]
+fn a_warning_in_a_turn_already_running_at_the_resume_shows_each_time() {
+    let (mut codex, id) = resuming();
+    let running = json!([{"id":"turn","status":"inProgress","items":[]}]);
+    codex.receive(resumed(&id, "active", running)).unwrap();
+    let [first, second] =
+        [(); 2].map(|()| notices(&codex.receive(warning("thread-exact", "Slow")).unwrap()));
+    assert_eq!((first.len(), second.len()), (1, 1));
+    assert_ne!(first[0].0, second[0].0);
+}
+
+#[test]
+fn a_subagent_s_startup_warning_is_shown_once_in_its_transcript() {
+    let started = json!({"method":"turn/started","params":{"threadId":"child-thread","turn":{"id":"child-turn","status":"inProgress","items":[]}}});
+    // Its thread is read as it starts, so what it says meanwhile waits for
+    // that and its turn is under way in the answer. Where it was found later,
+    // the warnings are the turn's own.
+    for from_its_start in [true, false] {
+        let mut shown = Vec::new();
+        for _ in 0..2 {
+            let mut parent = adapter();
+            let found = parent
+                .receive(json!({"method":"thread/started","params":{"thread":{"id":"child-thread","parentThreadId":"thread-exact","agentNickname":"Quinn","status":{"type":"idle"}}}}))
+                .unwrap();
+            let read = found
+                .writes
+                .iter()
+                .find(|frame| frame["method"] == "thread/resume")
+                .unwrap();
+            let waiting = parent
+                .receive(warning("child-thread", STARTUP_WARNINGS[0]))
+                .unwrap();
+            assert!(waiting.events.is_empty(), "{:?}", waiting.events);
+            if from_its_start {
+                parent.receive(started.clone()).unwrap();
+            }
+            let answer = parent
+                .receive(json!({"id":read["id"],"result":{"thread":{"id":"child-thread","status":{"type":"active"}},"initialTurnsPage":{"data":[{"id":"child-turn","status":"inProgress","items":[]}],"nextCursor":null}}}))
+                .unwrap();
+            assert!(answer.events.iter().any(
+                |event| matches!(event, Event::SubagentItem { id, .. } if id == "child-thread")
+            ));
+            shown.extend(notices(&answer));
+            // And one from its turn.
+            shown.extend(notices(
+                &parent.receive(warning("child-thread", "Slow")).unwrap(),
+            ));
+        }
+        let [first, work, again, more_work] = shown.as_slice() else {
+            panic!("{shown:?}")
+        };
+        assert_eq!(first.1, STARTUP_WARNINGS[0]);
+        assert_eq!(first.0 == again.0, from_its_start);
+        assert_ne!(work.0, more_work.0);
+    }
 }
 
 #[test]
@@ -6865,6 +7058,342 @@ fn a_fork_keeps_the_settings_of_the_chat_it_came_from() {
             },
         })
     );
+}
+
+const EDITED_COPY: &str = "f0e49307-af96-4edd-b23f-60b185fe4fea";
+
+fn edit_message_of(adapter: &mut Codex, turn: &str) -> Result<Step, String> {
+    adapter.branch_before(&format!("{turn}/message/input/0"), "Colours (edited)")
+}
+
+/// Has Codex do all that `step` asks to free the copy, up to where it opens.
+fn copy_opens(adapter: &mut Codex, mut step: Step) -> Step {
+    for method in ["thread/unsubscribe", "thread/archive", "thread/unarchive"] {
+        assert!(step.branched.is_none());
+        assert_eq!(asks(&step), [(method, &json!({"threadId":EDITED_COPY}))]);
+        let asked = step.writes[0].clone();
+        step = answer_edit(adapter, &asked, "result", json!({}));
+    }
+    assert!(step.writes.is_empty());
+    step
+}
+
+/// Answers `asked` with `answer`, a `result` or an `error`.
+fn answer_edit(adapter: &mut Codex, asked: &Value, kind: &str, answer: Value) -> Step {
+    let mut frame = json!({"id":asked["id"]});
+    frame[kind] = answer;
+    adapter.receive(frame).unwrap()
+}
+
+/// The turns `ids`, newest first, as Codex lists them.
+fn turn_ids(ids: &[&str], next: Option<&str>) -> Value {
+    let data: Vec<_> = ids.iter().map(|id| json!({ "id": id })).collect();
+    json!({"data":data,"nextCursor":next})
+}
+
+/// Has the message of the turn `three` edited, up to the copy Codex made and
+/// the request for how that ends.
+fn copied_for_edit(adapter: &mut Codex) -> Value {
+    let find = edit_message_of(adapter, "three").unwrap().writes;
+    let listed = turn_ids(&["four", "three", "two", "one"], None);
+    let fork = answer_edit(adapter, &find[0], "result", listed).writes;
+    let made = json!({"thread":{"id":EDITED_COPY}});
+    let check = answer_edit(adapter, &fork[0], "result", made);
+    assert_eq!((check.writes.len(), check.events.len()), (1, 0));
+    check.writes[0].clone()
+}
+
+fn asks(step: &Step) -> Vec<(&str, &Value)> {
+    step.writes
+        .iter()
+        .map(|write| (write["method"].as_str().unwrap(), &write["params"]))
+        .collect()
+}
+
+fn told(step: &Step) -> Option<&str> {
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Error { .. }))
+    );
+    step.branched.as_ref()?.as_ref().err().map(String::as_str)
+}
+
+#[test]
+fn an_edited_message_gets_a_thread_that_ends_with_the_turn_before_it() {
+    let mut adapter = adapter();
+    adapter.selected = Some("gpt-chosen".into());
+    adapter.reasoning = Some("high".into());
+
+    let find = edit_message_of(&mut adapter, "three").unwrap();
+    let page = |cursor: Value| json!({"threadId":"thread-exact","cursor":cursor,"limit":100,"sortDirection":"desc","itemsView":"notLoaded"});
+    assert_eq!(asks(&find), [("thread/turns/list", &page(Value::Null))]);
+    assert!(edit_message_of(&mut adapter, "three").is_err());
+
+    // The turn before it is the first of the next page.
+    let listed = turn_ids(&["four", "three"], Some("older"));
+    let more = answer_edit(&mut adapter, &find.writes[0], "result", listed);
+    assert_eq!(asks(&more), [("thread/turns/list", &page("older".into()))]);
+    let listed = turn_ids(&["two", "one"], None);
+    let fork = answer_edit(&mut adapter, &more.writes[0], "result", listed);
+    assert_eq!(
+        asks(&fork),
+        [(
+            "thread/fork",
+            &json!({
+                "threadId":"thread-exact",
+                "beforeTurnId":"three",
+                "excludeTurns":true,
+                "deferGoalContinuation":true,
+                "model":"gpt-chosen",
+                "serviceTier":null,
+                "config":{"model_reasoning_effort":"high"},
+            })
+        )]
+    );
+
+    let made = json!({"thread":{"id":EDITED_COPY}});
+    let check = answer_edit(&mut adapter, &fork.writes[0], "result", made);
+    assert_eq!(
+        asks(&check),
+        [(
+            "thread/turns/list",
+            &json!({"threadId":EDITED_COPY,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"})
+        )]
+    );
+    assert!(
+        check.events.is_empty(),
+        "nothing opens before it is checked"
+    );
+    let ends = turn_ids(&["two"], Some("older"));
+    let name = answer_edit(&mut adapter, &check.writes[0], "result", ends);
+    assert_eq!(
+        asks(&name),
+        [(
+            "thread/name/set",
+            &json!({"threadId":EDITED_COPY,"name":"Colours (edited)"})
+        )]
+    );
+    let named = answer_edit(&mut adapter, &name.writes[0], "result", json!({}));
+    let opened = copy_opens(&mut adapter, named);
+    assert_eq!(opened.branched, Some(Ok(EDITED_COPY.into())));
+    assert_eq!(adapter.thread.as_deref(), Some("thread-exact"));
+}
+
+/// Older versions of Codex copy the whole thread without a word.
+#[test]
+fn a_copy_that_does_not_end_before_the_edited_turn_is_deleted_and_not_opened() {
+    let released = json!({"threadId":EDITED_COPY});
+    for (kind, answer) in [
+        ("result", turn_ids(&["four"], None)),
+        ("result", turn_ids(&["three"], None)),
+        ("result", turn_ids(&["one"], None)),
+        ("result", turn_ids(&[], None)),
+        ("error", json!({"code":-32603,"message":"no such thread"})),
+    ] {
+        let mut adapter = adapter();
+        let check = copied_for_edit(&mut adapter);
+        let refused = answer_edit(&mut adapter, &check, kind, answer);
+        assert_eq!(
+            asks(&refused),
+            [
+                ("thread/unsubscribe", &released),
+                ("thread/delete", &released)
+            ]
+        );
+        assert_eq!(
+            told(&refused),
+            Some("Codex couldn't start a new chat from this message. This chat is unchanged.")
+        );
+        // Whatever becomes of the copy is no matter of this chat's.
+        let error = json!({"code":-32603,"message":"no such thread"});
+        let after = answer_edit(&mut adapter, &refused.writes[1], "error", error);
+        assert!(after.events.is_empty() && after.writes.is_empty());
+        // It can be asked for again.
+        assert!(edit_message_of(&mut adapter, "three").is_ok());
+    }
+}
+
+#[test]
+fn only_a_thread_other_than_this_one_is_taken_for_the_copy() {
+    let source = "0198c6a0-0000-7000-8000-00000000000a";
+    for id in [source, "0198C6A0-0000-7000-8000-00000000000A", "not-an-id"] {
+        let mut adapter = adapter();
+        adapter.thread = Some(source.into());
+        let find = edit_message_of(&mut adapter, "two").unwrap();
+        let listed = turn_ids(&["two", "one"], None);
+        let fork = answer_edit(&mut adapter, &find.writes[0], "result", listed);
+        let made = json!({"thread":{"id":id}});
+        let refused = answer_edit(&mut adapter, &fork.writes[0], "result", made);
+        assert!(refused.writes.is_empty(), "nothing is deleted: {id}");
+        assert!(told(&refused).is_some());
+    }
+}
+
+#[test]
+fn a_copy_codex_would_not_name_still_opens() {
+    let mut adapter = adapter();
+    let check = copied_for_edit(&mut adapter);
+    let name = answer_edit(&mut adapter, &check, "result", turn_ids(&["two"], None));
+    let error = json!({"code":-32603,"message":"no name"});
+    let unnamed = answer_edit(&mut adapter, &name.writes[0], "error", error);
+    let opened = copy_opens(&mut adapter, unnamed);
+    assert_eq!(opened.branched, Some(Ok(EDITED_COPY.into())));
+}
+
+#[test]
+fn no_copy_is_asked_for_without_a_turn_before_the_edited_message() {
+    let first = "Nothing came before this message. Start a new chat instead.";
+    let failed = "Codex couldn't start a new chat from this message. This chat is unchanged.";
+    for (answer, reason) in [
+        (turn_ids(&["two", "one"], None), first),
+        (turn_ids(&["two"], None), failed),
+        (json!({}), failed),
+    ] {
+        let mut adapter = adapter();
+        let find = edit_message_of(&mut adapter, "one").unwrap();
+        let refused = answer_edit(&mut adapter, &find.writes[0], "result", answer);
+        assert!(refused.writes.is_empty());
+        assert_eq!(told(&refused), Some(reason));
+    }
+    // Codex refuses the copy itself.
+    let mut adapter = adapter();
+    let find = edit_message_of(&mut adapter, "two").unwrap();
+    let listed = turn_ids(&["two", "one"], None);
+    let fork = answer_edit(&mut adapter, &find.writes[0], "result", listed);
+    let error = json!({"code":-32600,"message":"turn not found: two"});
+    let refused = answer_edit(&mut adapter, &fork.writes[0], "error", error);
+    assert!(refused.writes.is_empty());
+    assert_eq!(told(&refused), Some(failed));
+}
+
+const COPY_TOOK_TOO_LONG: &str =
+    "Codex took too long to start the new chat. This chat is unchanged. Try again.";
+
+/// The app is told only of a new thread, not of what it was made for.
+#[test]
+fn a_fork_and_an_edited_copy_are_never_made_at_once() {
+    let whole = || Command::Branch { id: None };
+    let refusal = Some(chat::BRANCH_UNDER_WAY);
+    let mut adapter = adapter();
+    let fork = adapter.command(whole()).unwrap();
+    let refused = edit_message_of(&mut adapter, "three").err();
+    assert_eq!(refused.as_deref(), refusal);
+    let made = json!({"thread":{"id":EDITED_COPY}});
+    let forked = answer_edit(&mut adapter, &fork.writes[0], "result", made);
+    let refused = edit_message_of(&mut adapter, "three").err();
+    assert_eq!(refused.as_deref(), refusal, "it has yet to open");
+    let opened = copy_opens(&mut adapter, forked);
+    assert!(opened.events.contains(&Event::Forked(EDITED_COPY.into())));
+    assert!(opened.branched.is_none());
+
+    // Each step towards the other keeps the fork waiting, until it opens.
+    let check = copied_for_edit(&mut adapter);
+    assert_eq!(adapter.command(whole()).err().as_deref(), refusal);
+    let name = answer_edit(&mut adapter, &check, "result", turn_ids(&["two"], None));
+    assert_eq!(adapter.command(whole()).err().as_deref(), refusal);
+    let named = answer_edit(&mut adapter, &name.writes[0], "result", json!({}));
+    assert_eq!(adapter.command(whole()).err().as_deref(), refusal);
+    copy_opens(&mut adapter, named);
+    assert!(adapter.command(whole()).is_ok());
+}
+
+/// Has the wait for the new thread run out, and no other wait begin.
+fn copy_expires(adapter: &mut Codex) -> Step {
+    let deadline = adapter.outcome_deadline().expect("a copy is waited for");
+    let early = deadline - std::time::Duration::from_millis(1);
+    assert!(adapter.expire_outcome(early).is_none());
+    let expired = adapter.expire_outcome(deadline).unwrap();
+    assert_eq!(adapter.outcome_deadline(), None);
+    assert!(adapter.expire_outcome(deadline).is_none());
+    expired
+}
+
+#[test]
+fn a_copy_codex_makes_too_late_is_deleted_and_never_opened() {
+    let source = "0198c6a0-0000-7000-8000-00000000000a";
+    let released = json!({"threadId":EDITED_COPY});
+    let deleted = [
+        ("thread/unsubscribe", &released),
+        ("thread/delete", &released),
+    ];
+    for made in [EDITED_COPY, source, "not-an-id"] {
+        let mut adapter = adapter();
+        adapter.thread = Some(source.into());
+        assert_eq!(adapter.outcome_deadline(), None);
+        let find = edit_message_of(&mut adapter, "two").unwrap();
+        let listed = turn_ids(&["two", "one"], None);
+        let asked = answer_edit(&mut adapter, &find.writes[0], "result", listed);
+        let expired = copy_expires(&mut adapter);
+        assert!(expired.writes.is_empty());
+        assert_eq!(told(&expired), Some(COPY_TOOK_TOO_LONG));
+
+        // Another can be asked for, which the late answer isn't taken for.
+        assert!(edit_message_of(&mut adapter, "two").is_ok());
+        let made_late = json!({"thread":{"id":made}});
+        let late = answer_edit(&mut adapter, &asked.writes[0], "result", made_late);
+        assert!(late.events.is_empty() && late.branched.is_none());
+        let expected: &[_] = if made == EDITED_COPY { &deleted } else { &[] };
+        assert_eq!(asks(&late), expected);
+        assert!(adapter.edit_under_way());
+    }
+}
+
+#[test]
+fn an_edit_stops_waiting_for_codex_at_every_step() {
+    // Finding the turn: a late answer asks for no copy.
+    let mut finding = adapter();
+    let find = edit_message_of(&mut finding, "two").unwrap();
+    let expired = copy_expires(&mut finding);
+    assert_eq!(told(&expired), Some(COPY_TOOK_TOO_LONG));
+    let listed = turn_ids(&["two", "one"], None);
+    let late = answer_edit(&mut finding, &find.writes[0], "result", listed);
+    assert!(late.writes.is_empty() && late.events.is_empty());
+
+    // An unchecked copy is deleted, and a late answer doesn't open it.
+    let released = json!({"threadId":EDITED_COPY});
+    let mut checking = adapter();
+    let check = copied_for_edit(&mut checking);
+    let expired = copy_expires(&mut checking);
+    assert_eq!(told(&expired), Some(COPY_TOOK_TOO_LONG));
+    assert_eq!(
+        asks(&expired),
+        [
+            ("thread/unsubscribe", &released),
+            ("thread/delete", &released)
+        ]
+    );
+    let late = answer_edit(&mut checking, &check, "result", turn_ids(&["two"], None));
+    assert!(late.writes.is_empty() && late.events.is_empty());
+
+    // A checked one lacks only its name, and opens once.
+    let mut naming = adapter();
+    let check = copied_for_edit(&mut naming);
+    let name = answer_edit(&mut naming, &check, "result", turn_ids(&["two"], None));
+    let deadline = naming.outcome_deadline().unwrap();
+    let expired = naming.expire_outcome(deadline).unwrap();
+    let late = answer_edit(&mut naming, &name.writes[0], "result", json!({}));
+    assert!(late.writes.is_empty() && late.events.is_empty());
+    let opened = copy_opens(&mut naming, expired);
+    assert_eq!(opened.branched, Some(Ok(EDITED_COPY.into())));
+}
+
+#[test]
+fn a_message_is_edited_only_in_an_idle_chat_of_the_readers_own() {
+    let mut busy = adapter();
+    busy.observe_scalar_busy(true);
+    assert_eq!(
+        edit_message_of(&mut busy, "two").err().as_deref(),
+        Some("Wait for Codex to finish, then edit this message.")
+    );
+    let mut child = adapter();
+    child.is_child = true;
+    let mut watched = adapter();
+    watched.direct_input = false;
+    for mut adapter in [child, watched] {
+        assert!(edit_message_of(&mut adapter, "two").is_err());
+    }
 }
 
 #[test]
@@ -9562,7 +10091,7 @@ fn accepted_run_waits_for_its_exact_turn_even_when_completion_precedes_ack() {
         .collect::<Vec<_>>();
     assert_eq!(texts, ["Owned answer"]);
     assert!(!adapter.activity.is_busy());
-    assert!(adapter.execution.is_none());
+    assert!(adapter.execution.is_empty());
 }
 
 #[test]
@@ -9717,7 +10246,7 @@ fn managed_completion_publishes_final_content_once_per_step_in_either_ack_order(
         assert_eq!(final_step.events.iter().filter(|event| matches!(event,
             Event::Execution { run: actual, event: crate::agent_execution::ProviderEvent::Finished { outcome: crate::notifications::Kind::Failed } } if *actual == run
         )).count(), 1, "{:?}", final_step.events);
-        assert!(adapter.execution.is_none());
+        assert!(adapter.execution.is_empty());
         assert!(!adapter.activity.is_busy());
     }
 }
@@ -9751,7 +10280,7 @@ fn managed_late_ack_settles_its_run_without_claiming_new_unidentified_work() {
         event,
         Event::TurnFinished { .. } | Event::Status { busy: false, .. }
     )));
-    assert!(adapter.execution.is_none());
+    assert!(adapter.execution.is_empty());
     assert!(adapter.activity.is_busy() && adapter.subagent_waiting);
     assert_eq!(adapter.lifecycle_revision, revision);
     assert!(adapter.turn().is_none() && adapter.turn_boundary.current().is_none());
@@ -13912,7 +14441,7 @@ fn answer(id: &str, value: Value) -> (String, String) {
 }
 
 /// A person tells two lasting rules apart by their buttons: each names what
-/// it covers, shortened where it is long, and never reads the same as another.
+/// it covers, whole or not at all, and never reads the same as another.
 #[test]
 fn answers_that_remember_different_things_never_read_the_same() {
     let command =
@@ -13949,8 +14478,7 @@ fn answers_that_remember_different_things_never_read_the_same() {
             "Always deny registry.npmjs.org",
         ]
     );
-    // A command keeps both its ends; a host keeps the end that says whose it
-    // is.
+    // Neither a long command nor a long host is cut.
     let host = "registry.npmjs.org.packages.mirror.example.com";
     assert_eq!(
         labels(&[
@@ -13966,25 +14494,26 @@ fn answers_that_remember_different_things_never_read_the_same() {
             network("allow", host),
         ]),
         [
-            "Always allow “cargo test --package… -- --exact a::test”",
-            "Always allow …y.npmjs.org.packages.mirror.example.com",
+            "Always allow “cargo test --package first -- --exact a::test”",
+            "Always allow registry.npmjs.org.packages.mirror.example.com",
         ]
     );
-    // Rules that only differ in what the label leaves out are numbered.
-    let long = |package: &str| {
-        command(&[
-            "cargo",
-            "test",
-            "--package",
-            package,
-            "--",
-            "--exact",
-            "a::first::test",
-        ])
-    };
-    let numbered = labels(&[long("one"), long("two")]);
-    assert!(numbered[0].ends_with(" (1)"), "{numbered:?}");
-    assert!(numbered[1].ends_with(" (2)"), "{numbered:?}");
+    let longest = "h".repeat(253);
+    assert_eq!(
+        labels(&[network("allow", &longest)]),
+        [format!("Always allow {longest}")]
+    );
+    // Rules too long for a label are named by their terms alone, and numbered.
+    let long = |package: &str| command(&["cargo", "test", &"x".repeat(253), package]);
+    assert_eq!(
+        labels(&[long("one"), long("two")]),
+        ["Always allow (1)", "Always allow (2)"]
+    );
+    let (_, terms) = answer("decision-0", long("one"));
+    assert!(
+        terms.contains(&format!("cargo test {} one", "x".repeat(253))),
+        "{terms}"
+    );
     // A name that would break out of its line or turn it around is left to
     // the terms.
     for word in ["push\nDeny", "push\u{202e}", "push\u{2028}", "pu\u{200b}sh"] {
@@ -14339,6 +14868,64 @@ fn manual_compaction_is_active_only_while_the_provider_item_runs() {
         .receive(json!({"id":request.writes[0]["id"],"result":{}}))
         .unwrap();
     assert!(!adapter.compacting());
+}
+
+#[test]
+fn stale_context_compaction_item_before_turn_start_preserves_pending_request() {
+    let mut adapter = adapter();
+    let request = adapter.tracked_compaction().unwrap();
+    assert!(adapter.compaction_pending());
+    assert!(!adapter.compacting());
+
+    // Server ACKs thread/compact/start before turn/started arrives.
+    adapter
+        .receive(json!({"id": request.writes[0]["id"], "result": {}}))
+        .unwrap();
+    assert!(adapter.compaction_pending());
+    assert!(!adapter.compacting());
+
+    // A stale/replayed contextCompaction item for an inactive turn must not
+    // overwrite the pending request state before turn/started arrives.
+    adapter
+        .receive(json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "thread-exact",
+                "turnId": "stale-turn",
+                "item": {"type": "contextCompaction", "id": "stale-compact"}
+            }
+        }))
+        .unwrap();
+    assert!(
+        adapter.compaction_pending(),
+        "stale item/started must not clear pending compaction before turn/started"
+    );
+    assert!(!adapter.compacting());
+
+    // Once the live compaction turn and its item start, compaction transitions cleanly.
+    adapter
+        .receive(json!({
+            "method": "turn/started",
+            "params": {
+                "threadId": "thread-exact",
+                "turn": {"id": "live-manual", "status": "inProgress", "items": []}
+            }
+        }))
+        .unwrap();
+    assert!(!adapter.compaction_pending());
+    assert!(!adapter.compacting());
+
+    adapter
+        .receive(json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "thread-exact",
+                "turnId": "live-manual",
+                "item": {"type": "contextCompaction", "id": "live-compact"}
+            }
+        }))
+        .unwrap();
+    assert!(adapter.compacting());
 }
 
 #[test]
@@ -14925,7 +15512,13 @@ fn an_approval_that_asks_for_more_than_it_shows_says_so() {
 
 /// Asks to make `changes`, with `more` in the request, and returns it.
 fn asks_to_change(changes: Value, more: Value) -> chat::Request {
+    asks_to_change_in(None, changes, more)
+}
+
+/// [`asks_to_change`] in a thread whose permission mode is `mode`.
+fn asks_to_change_in(mode: Option<&str>, changes: Value, more: Value) -> chat::Request {
     let mut codex = adapter();
+    codex.permission_mode = mode.map(str::to_owned);
     let request = change_asked(&mut codex, changes, more);
     // Codex and what the request says agree on whose it is to answer.
     assert_eq!(
@@ -14956,6 +15549,32 @@ fn change_asked(codex: &mut Codex, changes: Value, more: Value) -> chat::Request
             _ => None,
         })
         .unwrap()
+}
+
+/// A read-only chat's card says that is why it asks. Any other chat asks for
+/// a reason of its own, as one whose mode isn't known may.
+#[test]
+fn a_change_asked_for_in_a_read_only_chat_says_the_chat_is_read_only() {
+    let why = "This chat is read-only, so Codex asks before it changes a file.";
+    for (mode, said) in [
+        (Some("readOnly"), true),
+        (Some("untrusted/read-only"), true),
+        (Some("workspaceWrite"), false),
+        (None, false),
+    ] {
+        let edit = json!([{"path":"/work/a.rs","kind":{"type":"update"},
+            "diff":"@@ -1 +1 @@\n-old\n+new\n"}]);
+        let request = asks_to_change_in(mode, edit, json!({}));
+        let subject = request.subject.as_ref().unwrap();
+        assert_eq!(
+            subject.notes.iter().any(|note| note == why),
+            said,
+            "{mode:?}"
+        );
+        assert_eq!(request.description.contains(why), said, "{mode:?}");
+        // It leaves out nothing, so its answers stay as they were.
+        assert!(subject.is_whole() && request.main_answer().is_some());
+    }
 }
 
 #[test]
@@ -17147,5 +17766,889 @@ fn permissions_no_mode_stands_for_are_known_to_allow_no_more_than_some() {
         };
         let known = policy.allows_no_more_than(mode);
         assert_eq!(known, within, "{:?} {sandbox} {mode}", policy.approval);
+    }
+}
+
+/// Projects status events from `step` onto `snapshot` using the same
+/// `suppress_current_notification` / `released_reservation` / dropped-stop
+/// rules `Actor` uses, so tests verify `Snapshot::stopping()` end to end.
+fn apply_status_step(snapshot: &mut chat::Snapshot, adapter: &Codex, step: &Step) {
+    let mut cleared_stopping_detail = None;
+    for event in &step.events {
+        if step.suppress_current_notification && matches!(event, Event::Status { .. }) {
+            if let Event::Status { busy: true, detail } = event
+                && detail != chat::TURN_STOPPING
+            {
+                cleared_stopping_detail = Some(detail.clone());
+            }
+            continue;
+        }
+        if let Event::Status { busy, detail } = event {
+            snapshot.busy = *busy;
+            snapshot.detail = detail.clone();
+        }
+    }
+    if let Some(detail) = &step.released_reservation {
+        snapshot.busy = false;
+        snapshot.detail = detail.clone();
+    } else if let Some(detail) = cleared_stopping_detail
+        && adapter.held_stop() == HeldStop::Dropped
+        && snapshot.stopping()
+    {
+        snapshot.busy = true;
+        snapshot.detail = detail;
+    }
+}
+
+fn interrupts_written(step: &Step) -> Vec<String> {
+    step.writes
+        .iter()
+        .filter(|frame| frame["method"] == "turn/interrupt")
+        .filter_map(|frame| frame["params"]["turnId"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn unready_resumed_adapter() -> (Codex, Value) {
+    let mut adapter = adapter();
+    let init = adapter.initialize().unwrap();
+    let init_id = init.writes[0]["id"].clone();
+    let initialized = adapter
+        .receive(json!({
+            "id": init_id,
+            "result": {
+                "codexHome": adapter.expected_home.to_string_lossy(),
+                "userAgent": "codex-test/1.0"
+            }
+        }))
+        .unwrap();
+    // Skip left-goal read to reach thread/resume (`Pending::Attach`).
+    let goal_id = initialized
+        .writes
+        .iter()
+        .find(|frame| frame["method"] == "thread/goal/get")
+        .unwrap()["id"]
+        .clone();
+    let attaching = adapter
+        .receive(json!({
+            "id": goal_id,
+            "error": {"code": -32601, "message": "Method not found"}
+        }))
+        .unwrap();
+    let attach_id = if let Some(frame) = attaching
+        .writes
+        .iter()
+        .find(|frame| frame["method"] == "thread/resume")
+    {
+        frame["id"].clone()
+    } else {
+        let config_id = attaching
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "config/read")
+            .expect("config/read should be sent before thread/resume")["id"]
+            .clone();
+        let resumed = adapter
+            .receive(json!({"id": config_id, "result": {"config": {}}}))
+            .unwrap();
+        resumed
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/resume")
+            .expect("thread/resume should follow config/read")["id"]
+            .clone()
+    };
+    assert!(!adapter.ready);
+    assert!(!adapter.attached);
+    (adapter, attach_id)
+}
+
+#[test]
+fn held_stop_while_not_ready_interrupts_adopted_turn_once() {
+    for with_initial_page in [true, false] {
+        let (mut adapter, attach_id) = unready_resumed_adapter();
+        let stop = adapter.interrupt_by_reader().unwrap();
+        assert!(stop.writes.is_empty(), "turn ID is not known yet");
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+        assert!(stop.events.iter().any(|event| matches!(
+            event,
+            Event::Status { busy: true, detail } if detail == chat::TURN_STOPPING
+        )));
+
+        // A repeat Stop while still connecting stays idempotent.
+        let repeat = adapter.interrupt_by_reader().unwrap();
+        assert!(repeat.writes.is_empty());
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+
+        let attach_result = if with_initial_page {
+            json!({
+                "thread": {"id": "thread-exact", "status": {"type": "active"}, "canAcceptDirectInput": true},
+                "initialTurnsPage": {"data": [{"id": "adopted-1", "status": "inProgress", "items": []}], "nextCursor": null}
+            })
+        } else {
+            json!({
+                "thread": {"id": "thread-exact", "status": {"type": "active"}, "canAcceptDirectInput": true}
+            })
+        };
+        let attached = adapter
+            .receive(json!({"id": attach_id, "result": attach_result}))
+            .unwrap();
+
+        if with_initial_page {
+            assert_eq!(interrupts_written(&attached), vec!["adopted-1"]);
+            assert_eq!(adapter.held_stop(), HeldStop::Sent);
+        } else {
+            assert!(interrupts_written(&attached).is_empty());
+            assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+            let history_id = attached
+                .writes
+                .iter()
+                .find(|frame| frame["method"] == "thread/turns/list")
+                .unwrap()["id"]
+                .clone();
+            let hydrated = adapter
+                .receive(json!({
+                    "id": history_id,
+                    "result": {"data": [{"id": "adopted-1", "status": "inProgress", "items": []}], "nextCursor": null}
+                }))
+                .unwrap();
+            assert_eq!(interrupts_written(&hydrated), vec!["adopted-1"]);
+            assert_eq!(adapter.held_stop(), HeldStop::Sent);
+        }
+
+        // Finishing setup (`skills/list`) must never send a second interrupt.
+        let skills_id = adapter
+            .pending
+            .iter()
+            .find(|(_, pending)| matches!(pending, Pending::Skills))
+            .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
+            .unwrap();
+        let ready = adapter
+            .receive(json!({"id": skills_id, "result": {"data": []}}))
+            .unwrap();
+        assert!(adapter.ready);
+        assert!(interrupts_written(&ready).is_empty(), "sent once only");
+    }
+
+    // Also verify `reread()` (`thread/read` answering `active` BEFORE
+    // `thread/turns/list`) keeps `Pending::History` bound so Stop interrupts
+    // the active turn instead of refusing or dropping.
+    {
+        let mut adapter = adapter();
+        let mut reread = Step::default();
+        adapter.reread(&mut reread).unwrap();
+        let read_id = reread
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/read")
+            .unwrap()["id"]
+            .clone();
+        let history_id = reread
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/turns/list")
+            .unwrap()["id"]
+            .clone();
+        adapter
+            .receive(json!({
+                "id": read_id,
+                "result": {"thread": {"id": "thread-exact", "status": {"type": "active"}, "canAcceptDirectInput": true}}
+            }))
+            .unwrap();
+        let stop = adapter.interrupt_by_reader().unwrap();
+        assert!(stop.writes.is_empty());
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+        let hydrated = adapter
+            .receive(json!({
+                "id": history_id,
+                "result": {"data": [{"id": "reread-active", "status": "inProgress", "items": []}], "nextCursor": null}
+            }))
+            .unwrap();
+        assert_eq!(interrupts_written(&hydrated), vec!["reread-active"]);
+        assert_eq!(adapter.held_stop(), HeldStop::Sent);
+    }
+}
+
+#[test]
+fn held_stop_while_not_ready_or_history_drops_when_turn_ended_and_next_turn_runs() {
+    // Case A: held while !ready, thread attaches already idle -> dropped, next
+    // turn runs untouched.
+    {
+        let (mut adapter, attach_id) = unready_resumed_adapter();
+        adapter.interrupt_by_reader().unwrap();
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+
+        let attached = adapter
+            .receive(json!({
+                "id": attach_id,
+                "result": {
+                    "thread": {"id": "thread-exact", "status": {"type": "idle"}, "canAcceptDirectInput": true},
+                    "initialTurnsPage": {"data": [{"id": "ended-1", "status": "completed", "items": []}], "nextCursor": null}
+                }
+            }))
+            .unwrap();
+        assert!(interrupts_written(&attached).is_empty());
+        assert_eq!(adapter.held_stop(), HeldStop::Dropped);
+
+        let skills_id = adapter
+            .pending
+            .iter()
+            .find(|(_, pending)| matches!(pending, Pending::Skills))
+            .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
+            .unwrap();
+        adapter
+            .receive(json!({"id": skills_id, "result": {"data": []}}))
+            .unwrap();
+        assert!(adapter.ready);
+
+        let next = adapter
+            .command(Command::Prompt {
+                text: "Next turn".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            })
+            .unwrap();
+        let start_id = next.writes[0]["id"].clone();
+        let started = adapter
+            .receive(json!({
+                "method": "turn/started",
+                "params": {"threadId": "thread-exact", "turn": {"id": "next-1", "status": "inProgress", "items": []}}
+            }))
+            .unwrap();
+        let ack = adapter
+            .receive(json!({"id": start_id, "result": {"turn": {"id": "next-1"}}}))
+            .unwrap();
+        assert!(interrupts_written(&started).is_empty());
+        assert!(interrupts_written(&ack).is_empty());
+        assert_eq!(adapter.turn(), Some("next-1"));
+    }
+
+    // Case B: ready, active without a turn ID, Pending::History in flight ->
+    // turn completes (either via page showing completed or turn/completed
+    // notice or idle status) -> dropped, next turn runs untouched.
+    for end_via in ["page_completed", "turn_completed", "status_idle"] {
+        let mut adapter = adapter();
+        adapter.observe_scalar_busy(true);
+        let mut history = Step::default();
+        adapter.history(&mut history, None).unwrap();
+        let history_id = history.writes[0]["id"].clone();
+
+        let stop = adapter.interrupt_by_reader().unwrap();
+        assert!(stop.writes.is_empty());
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+
+        match end_via {
+            "page_completed" => {
+                let hydrated = adapter
+                    .receive(json!({
+                        "id": history_id,
+                        "result": {"data": [{"id": "ended-2", "status": "completed", "items": []}], "nextCursor": null}
+                    }))
+                    .unwrap();
+                assert!(interrupts_written(&hydrated).is_empty(), "{end_via}");
+                assert_eq!(adapter.held_stop(), HeldStop::Dropped, "{end_via}");
+            }
+            "turn_completed" => {
+                let done = adapter
+                    .receive(json!({
+                        "method": "turn/completed",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "ended-2", "status": "completed", "items": []}}
+                    }))
+                    .unwrap();
+                assert!(interrupts_written(&done).is_empty(), "{end_via}");
+                assert_eq!(adapter.held_stop(), HeldStop::Dropped, "{end_via}");
+                let hydrated = adapter
+                    .receive(json!({
+                        "id": history_id,
+                        "result": {"data": [{"id": "ended-2", "status": "completed", "items": []}], "nextCursor": null}
+                    }))
+                    .unwrap();
+                assert!(interrupts_written(&hydrated).is_empty(), "{end_via}");
+            }
+            "status_idle" => {
+                let idle = adapter
+                    .receive(json!({
+                        "method": "thread/status/changed",
+                        "params": {"threadId": "thread-exact", "status": {"type": "idle"}}
+                    }))
+                    .unwrap();
+                assert!(interrupts_written(&idle).is_empty(), "{end_via}");
+                assert_eq!(adapter.held_stop(), HeldStop::Dropped, "{end_via}");
+                let hydrated = adapter
+                    .receive(json!({
+                        "id": history_id,
+                        "result": {"data": [{"id": "ended-2", "status": "inProgress", "items": []}], "nextCursor": null}
+                    }))
+                    .unwrap();
+                assert!(interrupts_written(&hydrated).is_empty(), "{end_via}");
+            }
+            _ => unreachable!(),
+        }
+
+        let next = adapter
+            .receive(json!({
+                "method": "turn/started",
+                "params": {"threadId": "thread-exact", "turn": {"id": "next-after-history", "status": "inProgress", "items": []}}
+            }))
+            .unwrap();
+        assert!(interrupts_written(&next).is_empty(), "{end_via}");
+        assert_eq!(adapter.turn(), Some("next-after-history"), "{end_via}");
+    }
+}
+
+#[test]
+fn held_stop_for_compact_interrupts_compact_once_and_drops_if_ended_so_next_turn_runs() {
+    // Subcase 1: Stop while Pending::Compact (before or after {} ACK) ->
+    // turn/started names the compaction turn -> interrupted once.
+    for stop_after_ack in [false, true] {
+        let mut adapter = adapter();
+        let compact = adapter.command(Command::Compact).unwrap();
+        let compact_id = compact.writes[0]["id"].clone();
+        if stop_after_ack {
+            adapter
+                .receive(json!({"id": compact_id, "result": {}}))
+                .unwrap();
+        }
+        let stop = adapter.interrupt_by_reader().unwrap();
+        assert!(stop.writes.is_empty());
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+        if !stop_after_ack {
+            let ack = adapter
+                .receive(json!({"id": compact_id, "result": {}}))
+                .unwrap();
+            assert!(interrupts_written(&ack).is_empty());
+            assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+        }
+        let started = adapter
+            .receive(json!({
+                "method": "turn/started",
+                "params": {"threadId": "thread-exact", "turn": {"id": "compact-1", "status": "inProgress", "items": []}}
+            }))
+            .unwrap();
+        assert_eq!(
+            interrupts_written(&started),
+            vec!["compact-1"],
+            "stop_after_ack={stop_after_ack}"
+        );
+        assert_eq!(adapter.held_stop(), HeldStop::Sent);
+
+        adapter
+            .receive(json!({
+                "method": "turn/completed",
+                "params": {"threadId": "thread-exact", "turn": {"id": "compact-1", "status": "interrupted", "items": []}}
+            }))
+            .unwrap();
+        let next = adapter
+            .receive(json!({
+                "method": "turn/started",
+                "params": {"threadId": "thread-exact", "turn": {"id": "after-compact", "status": "inProgress", "items": []}}
+            }))
+            .unwrap();
+        assert!(interrupts_written(&next).is_empty());
+    }
+
+    // Subcase 2: compact fails or finishes before turn/started -> held Stop is
+    // dropped and the next turn runs untouched.
+    for outcome in ["error", "completed_before_start"] {
+        let mut adapter = adapter();
+        let compact = adapter.command(Command::Compact).unwrap();
+        let compact_id = compact.writes[0]["id"].clone();
+        adapter.interrupt_by_reader().unwrap();
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+
+        let settled = match outcome {
+            "error" => adapter
+                .receive(json!({
+                    "id": compact_id,
+                    "error": {"code": -32603, "message": "Compaction unavailable"}
+                }))
+                .unwrap(),
+            "completed_before_start" => adapter
+                .receive(json!({
+                    "method": "turn/completed",
+                    "params": {"threadId": "thread-exact", "turn": {"id": "compact-fast", "status": "completed", "items": []}}
+                }))
+                .unwrap(),
+            _ => unreachable!(),
+        };
+        assert!(interrupts_written(&settled).is_empty(), "{outcome}");
+        assert_eq!(adapter.held_stop(), HeldStop::Dropped, "{outcome}");
+
+        let next = adapter
+            .receive(json!({
+                "method": "turn/started",
+                "params": {"threadId": "thread-exact", "turn": {"id": "next-after-compact", "status": "inProgress", "items": []}}
+            }))
+            .unwrap();
+        assert!(interrupts_written(&next).is_empty(), "{outcome}");
+        assert_eq!(adapter.turn(), Some("next-after-compact"), "{outcome}");
+    }
+}
+
+#[test]
+fn held_stop_for_queued_start_interrupts_once_and_drops_if_ended_so_next_turn_runs() {
+    // Subcase 1: thread/queue/start replies with turn ID -> interrupted once.
+    {
+        let mut adapter = adapter();
+        let start = adapter
+            .command(Command::StartQueued { id: "q1".into() })
+            .unwrap();
+        let req_id = start.writes[0]["id"].clone();
+        let stop = adapter.interrupt_by_reader().unwrap();
+        assert!(stop.writes.is_empty());
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+
+        let ack = adapter
+            .receive(json!({"id": req_id, "result": {"turn": {"id": "queued-turn-1"}}}))
+            .unwrap();
+        assert_eq!(interrupts_written(&ack), vec!["queued-turn-1"]);
+        assert_eq!(adapter.held_stop(), HeldStop::Sent);
+
+        let started = adapter
+            .receive(json!({
+                "method": "turn/started",
+                "params": {"threadId": "thread-exact", "turn": {"id": "queued-turn-1", "status": "inProgress", "items": []}}
+            }))
+            .unwrap();
+        assert!(interrupts_written(&started).is_empty(), "sent once only");
+    }
+
+    // Subcase 2: thread/queue/start replies `{}` without a turn ID ->
+    // turn/started names it and interrupts once.
+    {
+        let mut adapter = adapter();
+        let start = adapter
+            .command(Command::StartQueued { id: "q2".into() })
+            .unwrap();
+        let req_id = start.writes[0]["id"].clone();
+        adapter.interrupt_by_reader().unwrap();
+        let ack = adapter
+            .receive(json!({"id": req_id, "result": {}}))
+            .unwrap();
+        assert!(interrupts_written(&ack).is_empty());
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+
+        let started = adapter
+            .receive(json!({
+                "method": "turn/started",
+                "params": {"threadId": "thread-exact", "turn": {"id": "queued-turn-2", "status": "inProgress", "items": []}}
+            }))
+            .unwrap();
+        assert_eq!(interrupts_written(&started), vec!["queued-turn-2"]);
+        assert_eq!(adapter.held_stop(), HeldStop::Sent);
+    }
+
+    // Subcase 3: queued start fails, or its turn already completed before the
+    // reply (named, empty `{}`, or empty `{}` after a newer turn already
+    // started) -> dropped, next turn runs untouched.
+    for case in [
+        "error",
+        "completed_before_named_ack",
+        "completed_before_empty_ack",
+        "completed_and_newer_started_before_empty_ack",
+    ] {
+        let mut adapter = adapter();
+        let start = adapter
+            .command(Command::StartQueued { id: "q3".into() })
+            .unwrap();
+        let req_id = start.writes[0]["id"].clone();
+        adapter.interrupt_by_reader().unwrap();
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+
+        match case {
+            "error" => {
+                let refused = adapter
+                    .receive(json!({
+                        "id": req_id,
+                        "error": {"code": -32600, "message": "queued submission not found: q3"}
+                    }))
+                    .unwrap();
+                assert!(interrupts_written(&refused).is_empty(), "{case}");
+                assert_eq!(adapter.held_stop(), HeldStop::Dropped, "{case}");
+            }
+            "completed_before_named_ack" => {
+                adapter
+                    .receive(json!({
+                        "method": "turn/started",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "queued-fast", "status": "inProgress", "items": []}}
+                    }))
+                    .unwrap();
+                adapter
+                    .receive(json!({
+                        "method": "turn/completed",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "queued-fast", "status": "completed", "items": []}}
+                    }))
+                    .unwrap();
+                let ack = adapter
+                    .receive(json!({"id": req_id, "result": {"turn": {"id": "queued-fast"}}}))
+                    .unwrap();
+                assert!(interrupts_written(&ack).is_empty(), "{case}");
+                assert_eq!(adapter.held_stop(), HeldStop::Dropped, "{case}");
+            }
+            "completed_before_empty_ack" => {
+                adapter
+                    .receive(json!({
+                        "method": "turn/started",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "queued-fast-2", "status": "inProgress", "items": []}}
+                    }))
+                    .unwrap();
+                adapter
+                    .receive(json!({
+                        "method": "turn/completed",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "queued-fast-2", "status": "completed", "items": []}}
+                    }))
+                    .unwrap();
+                let ack = adapter
+                    .receive(json!({"id": req_id, "result": {}}))
+                    .unwrap();
+                assert!(interrupts_written(&ack).is_empty(), "{case}");
+                assert_eq!(adapter.held_stop(), HeldStop::Dropped, "{case}");
+            }
+            "completed_and_newer_started_before_empty_ack" => {
+                adapter
+                    .receive(json!({
+                        "method": "turn/started",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "queued-fast-3", "status": "inProgress", "items": []}}
+                    }))
+                    .unwrap();
+                adapter
+                    .receive(json!({
+                        "method": "turn/completed",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "queued-fast-3", "status": "completed", "items": []}}
+                    }))
+                    .unwrap();
+                adapter
+                    .receive(json!({
+                        "method": "turn/started",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "later-already-running", "status": "inProgress", "items": []}}
+                    }))
+                    .unwrap();
+                let ack = adapter
+                    .receive(json!({"id": req_id, "result": {}}))
+                    .unwrap();
+                assert!(
+                    interrupts_written(&ack).is_empty(),
+                    "empty QueueStart reply after completion must never interrupt the newer turn"
+                );
+                assert_eq!(adapter.held_stop(), HeldStop::Dropped, "{case}");
+                assert_eq!(adapter.turn(), Some("later-already-running"));
+                continue;
+            }
+            _ => unreachable!(),
+        }
+
+        let next = adapter
+            .receive(json!({
+                "method": "turn/started",
+                "params": {"threadId": "thread-exact", "turn": {"id": "next-after-queue", "status": "inProgress", "items": []}}
+            }))
+            .unwrap();
+        assert!(interrupts_written(&next).is_empty(), "{case}");
+        assert_eq!(adapter.turn(), Some("next-after-queue"), "{case}");
+    }
+}
+
+#[test]
+fn codex_stop_shows_stopping_at_once_and_clears_on_drop() {
+    // 1. Not ready -> shows stopping at once -> stays stopping across Attach
+    //    when waiting on history -> clears immediately when turn ends.
+    {
+        let (mut adapter, attach_id) = unready_resumed_adapter();
+        let mut snapshot = chat::Snapshot::default();
+
+        let stop = adapter.interrupt_by_reader().unwrap();
+        apply_status_step(&mut snapshot, &adapter, &stop);
+        assert!(
+            snapshot.stopping(),
+            "must show Stopping at once while !ready"
+        );
+
+        let attached = adapter
+            .receive(json!({
+                "id": attach_id,
+                "result": {
+                    "thread": {"id": "thread-exact", "status": {"type": "active"}, "canAcceptDirectInput": true}
+                }
+            }))
+            .unwrap();
+        apply_status_step(&mut snapshot, &adapter, &attached);
+        assert!(
+            snapshot.stopping(),
+            "must stay Stopping while waiting on Pending::History"
+        );
+
+        let history_id = attached
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/turns/list")
+            .unwrap()["id"]
+            .clone();
+        let ended = adapter
+            .receive(json!({
+                "method": "turn/completed",
+                "params": {"threadId": "thread-exact", "turn": {"id": "old-turn", "status": "completed", "items": []}}
+            }))
+            .unwrap();
+        apply_status_step(&mut snapshot, &adapter, &ended);
+        assert_eq!(adapter.held_stop(), HeldStop::Dropped);
+        assert!(
+            !snapshot.stopping(),
+            "must stop showing Stopping as soon as held Stop is dropped"
+        );
+        let _ = adapter
+            .receive(json!({"id": history_id, "result": {"data": [], "nextCursor": null}}))
+            .unwrap();
+    }
+
+    // 2. Compact -> shows stopping at once -> stays stopping across reread
+    //    idle ReadThread before compact starts -> clears when compact finishes.
+    {
+        let mut adapter = adapter();
+        let mut snapshot = chat::Snapshot::default();
+
+        let compact = adapter.command(Command::Compact).unwrap();
+        let compact_id = compact.writes[0]["id"].clone();
+        let stop = adapter.interrupt_by_reader().unwrap();
+        apply_status_step(&mut snapshot, &adapter, &stop);
+        assert!(
+            snapshot.stopping(),
+            "must show Stopping at once for compact"
+        );
+
+        let ack = adapter
+            .receive(json!({"id": compact_id, "result": {}}))
+            .unwrap();
+        apply_status_step(&mut snapshot, &adapter, &ack);
+        assert!(snapshot.stopping(), "must stay Stopping across compact ack");
+
+        let read_id = ack
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/read")
+            .unwrap()["id"]
+            .clone();
+        let read_idle = adapter
+            .receive(json!({
+                "id": read_id,
+                "result": {"thread": {"id": "thread-exact", "status": {"type": "idle"}, "canAcceptDirectInput": true}}
+            }))
+            .unwrap();
+        apply_status_step(&mut snapshot, &adapter, &read_idle);
+        assert!(
+            snapshot.stopping(),
+            "reread idle before compact turn starts must not clear Stopping"
+        );
+
+        let fast_done = adapter
+            .receive(json!({
+                "method": "turn/completed",
+                "params": {"threadId": "thread-exact", "turn": {"id": "compact-1", "status": "completed", "items": []}}
+            }))
+            .unwrap();
+        apply_status_step(&mut snapshot, &adapter, &fast_done);
+        assert_eq!(adapter.held_stop(), HeldStop::Dropped);
+        assert!(
+            !snapshot.stopping(),
+            "must clear Stopping when compact drops"
+        );
+    }
+
+    // 3. Queued start -> shows stopping at once -> clears immediately on error.
+    {
+        let mut adapter = adapter();
+        let mut snapshot = chat::Snapshot::default();
+
+        let start = adapter
+            .command(Command::StartQueued {
+                id: "q-stop".into(),
+            })
+            .unwrap();
+        let req_id = start.writes[0]["id"].clone();
+        let stop = adapter.interrupt_by_reader().unwrap();
+        apply_status_step(&mut snapshot, &adapter, &stop);
+        assert!(
+            snapshot.stopping(),
+            "must show Stopping at once for queued start"
+        );
+
+        let refused = adapter
+            .receive(json!({
+                "id": req_id,
+                "error": {"code": -32600, "message": "gone"}
+            }))
+            .unwrap();
+        apply_status_step(&mut snapshot, &adapter, &refused);
+        assert_eq!(adapter.held_stop(), HeldStop::Dropped);
+        assert!(
+            !snapshot.stopping(),
+            "must clear Stopping when queued start drops"
+        );
+    }
+
+    // 4. Held Turn stop dropped (either by late ACK or by RPC error) while a
+    //    newer turn is already running -> clears Stopping while keeping
+    //    busy=true for the newer turn even with `suppress_current_notification`.
+    for reply_is_error in [false, true] {
+        let mut adapter = adapter();
+        let mut snapshot = chat::Snapshot::default();
+
+        let sent = adapter
+            .command(Command::Prompt {
+                text: "First".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            })
+            .unwrap();
+        let req_id = sent.writes[0]["id"].clone();
+        let stop = adapter.interrupt_by_reader().unwrap();
+        apply_status_step(&mut snapshot, &adapter, &stop);
+        assert!(snapshot.stopping());
+
+        for frame in [
+            json!({"method": "turn/started", "params": {"threadId": "thread-exact", "turn": {"id": "first", "status": "inProgress", "items": []}}}),
+            json!({"method": "turn/completed", "params": {"threadId": "thread-exact", "turn": {"id": "first", "status": "completed", "items": []}}}),
+            json!({"method": "turn/started", "params": {"threadId": "thread-exact", "turn": {"id": "later", "status": "inProgress", "items": []}}}),
+        ] {
+            let step = adapter.receive(frame).unwrap();
+            apply_status_step(&mut snapshot, &adapter, &step);
+        }
+        assert!(snapshot.stopping());
+
+        let reply = if reply_is_error {
+            json!({"id": req_id, "error": {"code": -32600, "message": "stale request"}})
+        } else {
+            json!({"id": req_id, "result": {"turn": {"id": "first"}}})
+        };
+        let settled = adapter.receive(reply).unwrap();
+        assert!(settled.suppress_current_notification);
+        apply_status_step(&mut snapshot, &adapter, &settled);
+        assert_eq!(adapter.held_stop(), HeldStop::Dropped);
+        assert!(snapshot.busy, "later turn is still running");
+        assert!(
+            !snapshot.stopping(),
+            "dropping held Stop (error={reply_is_error}) must clear Stopping while newer turn runs"
+        );
+    }
+}
+
+fn turn_frame(method: &str, id: &str, status: &str) -> Value {
+    json!({
+        "method": method,
+        "params": {"threadId": "thread-exact", "turn": {"id": id, "status": status, "items": []}}
+    })
+}
+
+/// A turn known only from a history read, or from the reply to a queued
+/// start, has no boundary to end it. Its end still ends the Stop shown.
+#[test]
+fn stopping_a_turn_named_without_its_start_ends_with_it() {
+    for (named_by_history, idle_first) in [(true, false), (true, true), (false, false)] {
+        let mut adapter = adapter();
+        let mut snapshot = chat::Snapshot::default();
+        if named_by_history {
+            adapter.observe_scalar_busy(true);
+            adapter.history_turn = Some("found".into());
+        } else {
+            let start = adapter
+                .command(Command::StartQueued { id: "q".into() })
+                .unwrap();
+            adapter
+                .receive(json!({
+                    "id": start.writes[0]["id"], "result": {"turn": {"id": "found"}}
+                }))
+                .unwrap();
+            adapter.observe_scalar_busy(true);
+            adapter.history_turn = Some("found".into());
+        }
+        let stop = adapter.interrupt_by_reader().unwrap();
+        assert_eq!(interrupts_written(&stop), vec!["found"]);
+        apply_status_step(&mut snapshot, &adapter, &stop);
+        assert!(snapshot.stopping());
+
+        let mut frames = vec![turn_frame("turn/completed", "found", "interrupted")];
+        if idle_first {
+            frames.insert(
+                0,
+                json!({
+                    "method": "thread/status/changed",
+                    "params": {"threadId": "thread-exact", "status": {"type": "idle"}}
+                }),
+            );
+        }
+        for frame in frames {
+            let step = adapter.receive(frame).unwrap();
+            apply_status_step(&mut snapshot, &adapter, &step);
+            assert!(
+                !snapshot.busy && !snapshot.stopping(),
+                "history={named_by_history} idle_first={idle_first}"
+            );
+        }
+        assert_eq!(adapter.turn(), None);
+    }
+}
+
+/// History asked for before the compaction can show a turn that ended since,
+/// which says nothing of the compaction.
+#[test]
+fn history_asked_for_before_a_compaction_keeps_its_stop() {
+    let mut adapter = adapter();
+    adapter.materialized = true;
+    let mut asked = Step::default();
+    adapter.history(&mut asked, None).unwrap();
+    let history = asked.writes[0]["id"].clone();
+    adapter.command(Command::Compact).unwrap();
+    adapter.interrupt_by_reader().unwrap();
+    let page = adapter
+        .receive(json!({"id": history, "result": {
+            "data": [{"id": "elsewhere", "status": "completed", "items": []}], "nextCursor": null
+        }}))
+        .unwrap();
+    assert!(interrupts_written(&page).is_empty());
+    assert!(adapter.compaction_pending());
+    assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+    let started = adapter
+        .receive(turn_frame("turn/started", "compact", "inProgress"))
+        .unwrap();
+    assert_eq!(interrupts_written(&started), vec!["compact"]);
+}
+
+/// Codex goes idle before it completes a turn. That completion isn't the end
+/// of a compaction or a queued start asked for in between.
+#[test]
+fn the_turn_before_ends_no_stop_held_for_what_follows() {
+    for compacts in [true, false] {
+        let mut adapter = adapter();
+        for frame in [
+            turn_frame("turn/started", "before", "inProgress"),
+            turn_frame("turn/completed", "before", "completed"),
+        ] {
+            adapter.receive(frame).unwrap();
+        }
+        let asked = adapter
+            .command(if compacts {
+                Command::Compact
+            } else {
+                Command::StartQueued { id: "q".into() }
+            })
+            .unwrap();
+        let request = asked
+            .writes
+            .iter()
+            .find(|frame| {
+                frame["method"] == "thread/compact/start" || frame["method"] == "thread/queue/start"
+            })
+            .unwrap()["id"]
+            .clone();
+        adapter.interrupt_by_reader().unwrap();
+        adapter
+            .receive(turn_frame("turn/completed", "before", "completed"))
+            .unwrap();
+        adapter
+            .receive(json!({"id": request, "result": {}}))
+            .unwrap();
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting, "{compacts}");
+        let started = adapter
+            .receive(turn_frame("turn/started", "wanted", "inProgress"))
+            .unwrap();
+        assert_eq!(interrupts_written(&started), vec!["wanted"], "{compacts}");
     }
 }

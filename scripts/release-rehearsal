@@ -1,0 +1,687 @@
+#!/usr/bin/python3
+"""Rehearse updates to commits that qualified for a release, and say how it went.
+
+A qualification run on GitHub leaves the bundle a release of its commit would
+publish. On the build host, `run` takes the newest one without a verdict, or one
+somebody asked for, and has private users update to it with scripts/prove-update:
+one from the release offered to everybody, one from the newest nightly. Each has a
+window, chats at work, a draft, a bot and terminals, and restarts afterwards.
+The bundle isn't signed yet; see scripts/rehearsal-key for how it is taken.
+
+The verdict is a status on the commit, and counts only for the bundle and the
+releases it names. Whatever isn't known to have passed did not.
+
+  require SHA --bundle SHA256
+        exit 0 if updates to the bundle whose Linux archive has this digest have
+        passed from the releases people update from now; 1 if they failed; 3 if
+        there is no verdict that counts, which `ask` may change; 2 if that can't
+        be told: GitHub couldn't be asked, or the build host gave up or fell silent
+  ask SHA [--bundle SHA256]
+        have the build host rehearse this commit next, in the bundle with this
+        archive if it qualified more than once. Fails, and says why, when waiting
+        for a verdict would be in vain. Asking again changes nothing
+  ready whether waiting for a verdict on this commit can help: there is a pass
+        already, or the build host's timer runs
+  run   rehearse one commit, if there is one to rehearse (build host)
+"""
+
+import argparse
+import contextlib
+from datetime import datetime, timedelta, timezone
+import fcntl
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+SCRIPTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS))
+import native_slots
+
+REPOSITORY = os.environ.get("CAGENTS_RELEASE_GITHUB_REPOSITORY", "CarsonBurke/cagents")
+HOST = os.environ.get("CAGENTS_RELEASE_BUILD_HOST", "fw16")
+STATE = Path(os.environ.get("CAGENTS_RELEASE_REHEARSAL_STATE",
+                            Path.home() / ".local/state/cagents-release-rehearsal"))
+UNIT = "cagents-release-rehearsal.timer"
+CONTEXT = "cagents/release-rehearsal"
+SHA = re.compile(r"[0-9a-f]{40}")
+DIGEST = re.compile(r"[0-9a-f]{64}")
+VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+TARGET = "x86_64-unknown-linux-gnu"
+# What a verdict covers: the version, what it was updated from and the Linux archive.
+COVERS = re.compile(r"(\d+\.\d+\.\d+) from (\d+\.\d+\.\d+(?: \d+\.\d+\.\d+)?) ([0-9a-f]{64})")
+PASSED, FAILED, UNKNOWN, NO_VERDICT = 0, 1, 2, 3
+# A run that broke off by itself, or was only too slow on a busy host, says nothing of the commit, so it is tried
+# again, this often in all.
+TRIES = 3
+WALK = "scripts/prove_update_app.py"
+TOO_SLOW = ("client_waited_too_long", "command_waited_too_long")
+GAVE_UP = "Gave up."
+# How many of a commit's qualification runs are looked through for its bundle.
+LOOKED_THROUGH = 5
+# How many of the newest runs are looked through for a bundle nobody asked for. Those cancelled early have none.
+RECENT = 10
+# How long GitHub keeps a bundle, by release.yml.
+RETENTION = timedelta(days=3)
+# Commits whose reports are kept.
+REPORTS = 20
+# People's own sessions come first: unless somebody asked, this many native slots stay free beside the one taken.
+SPARE_SLOTS = 2
+MEMORY_KIB = 8 << 20
+# How long an update waits at most for the host to be less busy.
+QUIET_SECONDS = 600
+PROOF_SECONDS = 1500 + QUIET_SECONDS
+# All of a rehearsal, and when a verdict that is still pending will never come: ending one takes a while.
+REHEARSAL_SECONDS = 2 * 3600
+OVERDUE = timedelta(seconds=REHEARSAL_SECONDS + 900)
+
+
+class Broken(Exception):
+    """It couldn't be found out."""
+
+
+class Busy(Broken):
+    """It was only too slow, on a host that was too busy to tell why."""
+
+
+def key_of(version):
+    return tuple(map(int, VERSION.fullmatch(version).groups()))
+
+
+def sources(version, offered, releases):
+    """The releases people update to `version` from: the one everybody is offered, then the newest nightly
+    before `version`, if that is newer."""
+    if not offered or key_of(offered) >= key_of(version):
+        raise Broken(f"everybody is offered {offered or 'nothing'}, which isn't older than {version}")
+    nightlies = [name for name in releases if key_of(offered) < key_of(name) < key_of(version)]
+    return [offered, *([max(nightlies, key=key_of)] if nightlies else [])]
+
+
+def released(data):
+    """The release everybody is offered and all published ones, from an answer that includes RELEASES."""
+    def version(release):
+        name = (release or {}).get("tagName", "").removeprefix("v")
+        return name if VERSION.fullmatch(name) else None
+    names = [version(node) for node in data["releases"]["nodes"] if not node["isDraft"]]
+    return version(data["latestRelease"]), [name for name in names if name]
+
+
+RELEASES = "latestRelease{tagName} releases(first:30,orderBy:{field:CREATED_AT,direction:DESC}){nodes{tagName isDraft}}"
+
+
+def gh(*arguments, timeout=60.0, **options):
+    try:
+        done = subprocess.run(["gh", *map(str, arguments)], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              timeout=timeout, **{"stdout": subprocess.PIPE, **options})
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Broken(f"gh {arguments[0]}: {error}") from error
+    if done.returncode:
+        raise Broken(f"gh {arguments[0]}: {done.stderr.decode(errors='replace').strip()[-400:]}")
+    return done.stdout
+
+
+def query(fields):
+    owner, name = REPOSITORY.split("/")
+    answer = json.loads(gh("api", "graphql", "-f", f"owner={owner}", "-f", f"name={name}", "-f",
+                           f"query=query($owner:String!,$name:String!){{repository(owner:$owner,name:$name){{{fields}}}}}"))
+    if answer.get("errors") or not (answer.get("data") or {}).get("repository"):
+        raise Broken(f"GitHub answered {json.dumps(answer)[:400]}")
+    return answer["data"]["repository"]
+
+
+def standing(data):
+    """The state a commit's verdict has, what it says and since when, or (None, "", None)."""
+    commit = data.get("object")
+    if not commit:
+        raise Broken("GitHub doesn't know this commit")
+    status = (commit.get("status") or {}).get("context") or {}
+    since = status.get("createdAt")
+    return status.get("state"), status.get("description") or "", since and datetime.fromisoformat(since)
+
+
+STANDING = 'object(oid:"%s"){... on Commit{status{context(name:"' + CONTEXT + '"){state description createdAt}}}}'
+LOOK = f"look at `journalctl --user -u {UNIT.replace('.timer', '')}` on {HOST}"
+
+
+def judge(state, says, since, bundle, offered, releases):
+    """The exit status for a verdict, and why."""
+    if state is None:
+        return NO_VERDICT, "nobody has rehearsed it"
+    if state == "ERROR" and says.startswith(GAVE_UP):
+        return UNKNOWN, (f"it can't be told whether the update works: {TRIES} rehearsals ended without a verdict. The last one: "
+                         f"{says.removeprefix(GAVE_UP).strip()}. To have it tried again: scripts/release-rehearsal ask SHA")
+    if state == "PENDING" and datetime.now(timezone.utc) - since > OVERDUE:
+        return UNKNOWN, f"its rehearsal began at {since:%Y-%m-%d %H:%M} UTC and never ended; {LOOK}"
+    if state == "PENDING":
+        return NO_VERDICT, "its rehearsal is going on"
+    covers = COVERS.search(says)
+    if state not in ("SUCCESS", "FAILURE") or not covers:
+        return NO_VERDICT, f"its rehearsal ended without a verdict: {says}"
+    version, came_from, digest = covers.groups()
+    if digest != bundle:
+        return NO_VERDICT, f"another bundle of it was rehearsed, {digest}"
+    if state == "FAILURE":
+        return FAILED, f"its rehearsal failed: {says}"
+    if came_from.split() != (now := sources(version, offered, releases)):
+        return NO_VERDICT, f"it was updated to from {came_from}, and people now have {' and '.join(now)}"
+    return PASSED, f"updates to it passed: {says}"
+
+
+def require(sha, bundle):
+    data = query(f"{STANDING % sha} {RELEASES}")
+    status, why = judge(*standing(data), bundle, *released(data))
+    print(f"release-rehearsal: {sha}: {why.replace(' ask SHA', f' ask {sha}')}", file=sys.stdout if status == PASSED else sys.stderr)
+    return status
+
+
+def on_host(script):
+    """Runs a script on the build host: over SSH, or here if this is it."""
+    here = os.uname().nodename == HOST
+    done = subprocess.run(["bash", "-s"] if here else ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", HOST,
+                                                       "bash -s"], input=script, text=True, stderr=subprocess.PIPE)
+    if done.returncode:
+        raise Broken(f"{HOST} can't be asked: {done.stderr.strip()[-400:]}")
+
+
+TIMER_RUNS = f"""set -eu
+systemctl --user is-active --quiet {UNIT} || {{ echo "{UNIT} isn't running on $(uname -n)" >&2; exit 1; }}
+"""
+
+
+def ready(sha):
+    data = query(f"{STANDING % sha} {RELEASES}")
+    state, says, since = standing(data)
+    covers = COVERS.search(says)
+    if not covers or judge(state, says, since, covers[3], *released(data))[0] != PASSED:
+        on_host(TIMER_RUNS)
+    return 0
+
+
+def ask(sha, bundle=None):
+    there = f"""{TIMER_RUNS}mkdir -p ~/.local/state/cagents-release-rehearsal/asked
+rm -f ~/.local/state/cagents-release-rehearsal/tries/{sha}
+printf %s '{bundle or ""}' > ~/.local/state/cagents-release-rehearsal/asked/{sha}
+systemctl --user start --no-block {UNIT.replace('.timer', '.service')}
+"""
+    if not prepared(sha, qualifications(), bundle):
+        raise Broken(f"GitHub keeps no qualified Linux bundle of {sha}{f' with {bundle}' if bundle else ''}; qualify it again")
+    on_host(there)
+    print(f"release-rehearsal: {HOST} rehearses {sha} next")
+    return 0
+
+
+def listed(path, **fields):
+    return json.loads(gh("api", "--method", "GET", f"repos/{REPOSITORY}/actions/{path}", "-F", "per_page=100",
+                         *(word for name, value in fields.items() for word in ("-f", f"{name}={value}"))))
+
+
+def commit_of(run):
+    """The commit a run on main qualifies, by the rule of scripts/release-actions, or None."""
+    here = (run.get("head_repository") or {}).get("id") == run["repository"]["id"]
+    if not here or run["path"] != ".github/workflows/release.yml" or run["head_branch"] != "main" \
+            or run["event"] != "workflow_dispatch" or run["status"] not in ("in_progress", "completed"):
+        return None
+    title = run.get("display_title") or ""
+    named = re.fullmatch(r"Qualify ([0-9a-f]{40})", title)
+    return named[1] if named else run["head_sha"] if title == "Release" else None
+
+
+def qualifications():
+    """The runs that qualify a commit and may still have its bundle, newest first, each with its commit."""
+    oldest = (datetime.now(timezone.utc) - RETENTION).isoformat()
+    runs = listed("workflows/release.yml/runs", branch="main", event="workflow_dispatch")["workflow_runs"]
+    return [(sha, run) for run in sorted(runs, key=lambda run: run["id"], reverse=True)
+            if run["updated_at"] >= oldest and (sha := commit_of(run))]
+
+
+def artifacts_of(run):
+    """What a run keeps, by name. Of two with one name neither counts."""
+    found = {}
+    for artifact in listed(f"runs/{run['id']}/artifacts")["artifacts"]:
+        made_by = artifact["workflow_run"]
+        if not artifact["expired"] and made_by["id"] == run["id"] \
+                and made_by["head_sha"] == run["head_sha"] and made_by["head_branch"] == "main" \
+                and made_by["repository_id"] == made_by["head_repository_id"] == run["repository"]["id"]:
+            found.setdefault(artifact["name"], []).append(artifact["id"])
+    return {name: ids[0] for name, ids in found.items() if len(ids) == 1}
+
+
+def newest(kept, name, before=None):
+    """The highest attempt of a run that kept `name`, up to the attempt `before`, or None."""
+    return max((int(found[1]) for each in kept if (found := re.fullmatch(rf"{name}-([1-9][0-9]*)", each))
+                and (before is None or int(found[1]) <= before)), default=None)
+
+
+def archive_in(artifact):
+    """The digest of the Linux archive that a release's metadata in this artifact names."""
+    packed = zipfile.ZipFile(io.BytesIO(gh("api", f"repos/{REPOSITORY}/actions/artifacts/{artifact}/zip")))
+    assets = json.loads(packed.read("release-metadata.json"))["assets"]
+    return next((asset["sha256"] for name, asset in assets.items() if name.endswith(f"-{TARGET}.tar.gz")), None)
+
+
+def prepared(sha, runs, bundle=None):
+    """The artifact with the qualified Linux bundle of `sha`, or None.
+
+    It is the one whose archive is `bundle`, else the newest that is complete, as that is what
+    gets released. Until one is, it is the newest at all: a run has it long before the Mac's."""
+    first = None
+    for run in [run for commit, run in runs if commit == sha][:LOOKED_THROUGH]:
+        kept = artifacts_of(run)
+        complete = newest(kept, "qualified-release-metadata")
+        # An attempt that did only some jobs again went on with what an earlier one had built.
+        attempt = newest(kept, "qualified-linux", before=complete)
+        if attempt is None:
+            continue
+        artifact = kept[f"qualified-linux-{attempt}"]
+        if bundle:
+            if complete and archive_in(kept[f"qualified-release-metadata-{complete}"]) == bundle:
+                return artifact
+        elif complete:
+            return artifact
+        else:
+            first = first or artifact
+    return first
+
+
+def asked_for():
+    """The commits that somebody asked for, the first one first, each with the archive that was named, if any."""
+    folder = STATE / "asked"
+    paths = sorted(folder.iterdir(), key=lambda path: path.stat().st_mtime) if folder.is_dir() else []
+    return [(path.name, found[0] if (found := DIGEST.fullmatch(path.read_text())) else None)
+            for path in paths if SHA.fullmatch(path.name)]
+
+
+def choose():
+    """The commit to rehearse now with its bundle's artifact, or None.
+
+    Only the newest qualified one: what is older ships only if somebody asks for it."""
+    asked = asked_for()
+    if not has_room(0 if asked else SPARE_SLOTS):  # a try would only wait for a slot until its time is over
+        if asked:
+            print(f"release-rehearsal: {asked[0][0]} waits until a native slot and {MEMORY_KIB >> 20} GiB are free")
+        return None
+    runs = qualifications()
+    for sha, bundle in asked:
+        if not (artifact := prepared(sha, runs, bundle)):
+            print(f"release-rehearsal: no such bundle of {sha} is kept any more", file=sys.stderr)
+        elif wants(sha, artifact, bundle):
+            return sha, artifact
+        (STATE / "asked" / sha).unlink(missing_ok=True)
+    recent = runs[:RECENT]
+    for sha in dict.fromkeys(sha for sha, _ in recent):
+        if artifact := prepared(sha, recent):
+            return (sha, artifact) if wants(sha, artifact) and (not asked or has_room(SPARE_SLOTS)) else None
+    return None
+
+
+def tries_of(sha, artifact):
+    """How often a rehearsal of this bundle began since the last verdict or request."""
+    try:
+        tried, count = (STATE / "tries" / sha).read_text().split()
+        return int(count) if tried == str(artifact) else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def wants(sha, artifact, bundle=None):
+    """Whether a rehearsal of it could still say something."""
+    data = query(f"{STANDING % sha} {RELEASES}")
+    state, says, _ = standing(data)
+    if state in ("SUCCESS", "FAILURE") and (covers := COVERS.search(says)) and bundle in (None, covers[3]):
+        # Nothing to add, unless people have other releases by now. A version they have needs none any more.
+        with contextlib.suppress(Broken):
+            return covers[2].split() != sources(covers[1], *released(data))
+        return False
+    if tries_of(sha, artifact) < TRIES:
+        return True
+    if state == "PENDING":  # the last try was killed: the caller holds the lock, so none is going on
+        record(sha, "error", f"{GAVE_UP} The last try was stopped")
+    return False
+
+
+def has_room(spare):
+    """Whether there is a native slot to take that leaves so many free, and memory."""
+    lock = os.environ.get("CAGENTS_EVIDENCE_NATIVE_LOCK", "/var/tmp/cagents-fw16-native.lock")
+    free = 0
+    for index in range(native_slots.slot_count()):
+        with contextlib.suppress(OSError), open(native_slots.slot_path(lock, index), "a") as slot:
+            free += native_slots.try_lock(slot.fileno())
+    available = int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1])
+    return free > spare and available >= MEMORY_KIB
+
+
+def clear_up():
+    """Remove what a rehearsal that was killed left. The caller holds the lock, so none is going on."""
+    shutil.rmtree(STATE / "work", ignore_errors=True)
+    for log in (STATE / "reports").glob("*/from-*.log"):
+        if log.with_suffix(".json").exists():
+            continue  # it got to the end, and removed its private user itself
+        root = re.search(r"\broot=(/var/tmp/ti[a-z0-9_]{8})\b", log.read_text(errors="replace"))
+        if root and Path(root[1], ".rehearse-update").exists():
+            tool("rehearse-update", "--root", root[1], "cleanup")
+        elif root:
+            shutil.rmtree(root[1], ignore_errors=True)
+
+
+def prune(versions):
+    """Keep only what later rehearsals use: these releases, and the last reports."""
+    for path in (each for name in ("published", "trusting") if (STATE / name).is_dir() for each in (STATE / name).iterdir()):
+        if path.name not in versions:
+            shutil.rmtree(path)
+    reports = sorted((STATE / "reports").iterdir(), key=lambda path: path.stat().st_mtime, reverse=True)
+    for path in reports[REPORTS:]:
+        shutil.rmtree(path)
+        (STATE / "tries" / path.name).unlink(missing_ok=True)
+
+
+def tool(name, *arguments, timeout=REHEARSAL_SECONDS, **options):
+    done = subprocess.run([SCRIPTS / name, *map(str, arguments)], stdin=subprocess.DEVNULL, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout, **options)
+    if done.returncode:
+        raise Broken(f"{name} {arguments[0]}: {done.stdout.strip()[-800:]}")
+    return done.stdout
+
+
+def digest(path):
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def fetch_bundle(artifact, sha, work):
+    """The qualified bundle as a feed its rehearsal key signed. Returns its version, digest and the feed."""
+    bundle, packed = work / "bundle", work / "bundle.zip"
+    bundle.mkdir()
+    with packed.open("wb") as stream:
+        gh("api", f"repos/{REPOSITORY}/actions/artifacts/{artifact}/zip", stdout=stream, timeout=1200)
+    # Without the packages for other ways to install, which are most of it.
+    subprocess.run(["unzip", "-q", packed, f"cagents-*-{TARGET}.tar.gz", "SHA256SUMS", "install.sh",
+                    "release-metadata.json", "-d", bundle], check=True, stdin=subprocess.DEVNULL)
+    packed.unlink()
+    metadata = json.loads((bundle / "release-metadata.json").read_text())
+    version, protocol = metadata["version"], metadata["protocol"]
+    if metadata["source_commit"] != sha or not VERSION.fullmatch(version):
+        raise Broken(f"the bundle is of {version} from {metadata['source_commit']}, not of {sha}")
+    archive = bundle / f"cagents-{version}-{TARGET}.tar.gz"
+    found = digest(archive)
+    if metadata["assets"][archive.name]["sha256"] != found:
+        raise Broken("the bundle's archive isn't the one its metadata names")
+    # What a release adds once both platforms are there.
+    release = work / "release"
+    release.mkdir()
+    for name in (archive.name, "SHA256SUMS", "install.sh"):
+        os.link(bundle / name, release / name)
+    subprocess.run(["sha256sum", "--check", "--strict", "--ignore-missing", "--quiet", "SHA256SUMS"], cwd=release,
+                   check=True, stdin=subprocess.DEVNULL)
+    # Its file list says which older versions it can be told apart from, which its source knows.
+    if subprocess.run(["git", "-C", SCRIPTS, "cat-file", "-e", f"{sha}^{{commit}}"], stderr=subprocess.DEVNULL).returncode:
+        # Its maintenance would go on in the background, in the service that has ended.
+        subprocess.run(["git", "-C", SCRIPTS, "-c", "maintenance.auto=false", "fetch", "-q", "--no-tags", "origin", sha],
+                       check=True, timeout=300)
+    # It unpacks a gigabyte, where whatever is left of it goes with the rest.
+    tool("release-files", "make", "--source-commit", sha, "--protocol", protocol, "--output", release, archive,
+         env={**os.environ, "TMPDIR": str(work)})
+    tool("release-metadata", "write", "--dir", release, "--version", version, "--source-commit", sha,
+         "--protocol", protocol)
+    tool("rehearsal-key", "sign", "--key", STATE / "key/rehearsal", "--dir", release)
+    tool("release-metadata", "feed", "--dir", release, "--feed", work / "feed")
+    return version, found, work / "feed"
+
+
+def trusting(version):
+    """A copy of a published release that takes what the rehearsal key signed."""
+    published = STATE / "published" / version
+    if not published.is_dir():
+        published.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".fetch-", dir=published.parent) as folder:
+            gh("release", "download", f"v{version}", "-R", REPOSITORY, "-D", folder, "-p",
+               f"cagents-{version}-{TARGET}.tar.gz", "-p", "SHA256SUMS", "-p", "install.sh", timeout=1200)
+            (complete := Path(folder) / "complete").mkdir()
+            for path in list(Path(folder).iterdir()):
+                if path.is_file():
+                    path.rename(complete / path.name)
+            complete.rename(published)
+    copy = STATE / "trusting" / version
+    tool("rehearsal-key", "trust", "--key", STATE / "key/rehearsal", "--release", published, "--output", copy)
+    return copy
+
+
+def walk_of(sha, work):
+    """The file that goes through the app as this commit has it, by the names its controls have there. A commit from
+    before there was one gets this checkout's."""
+    def git(*arguments):
+        return subprocess.run(["git", "-C", SCRIPTS, *arguments], check=True, capture_output=True, timeout=60).stdout
+    if not git("ls-tree", "--full-tree", sha, "--", WALK):
+        return SCRIPTS.parent / WALK
+    (file := work / "walk.py").write_bytes(git("show", f"{sha}:{WALK}"))
+    return file
+
+
+def prove(source, feed, report, log, walk):
+    """What failed in one update, and with `walk` in the app after it, or None if the run broke off by itself."""
+    report.unlink(missing_ok=True)
+    shutil.rmtree(report.with_suffix(".shots"), ignore_errors=True)
+    with log.open("w") as stream:
+        proof = subprocess.Popen([SCRIPTS / "prove-update", "--install", source, "--feed", feed, "--windows",
+                                  "--button", *(["--app", walk] if walk else []), "--restart", "--providers", "codex",
+                                  "--quiet", str(QUIET_SECONDS), "--report", report],
+                                 stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
+        try:
+            proof.wait(PROOF_SECONDS)
+        except BaseException:
+            proof.terminate()  # it ends its desktop and its service, and removes its files
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proof.wait(120)
+            proof.kill()
+            raise
+    try:
+        said = json.loads(report.read_text())
+        failures, whole = said["failures"], got_to_the_end(said, walk)
+    except (OSError, ValueError, KeyError, IndexError):
+        return None
+    if (proof.returncode == 0) != (not failures) or not failures and not whole:
+        return None
+    real = [failure for failure in failures if failure["area"] != "harness"]
+    return real if real or not failures else None
+
+
+def got_to_the_end(said, walk):
+    # A release up to 0.2.19 has an installer fetch the next one from a file.
+    return (said["draft_left"] is True and said["restarted_ms"] is not None
+            and (not walk or any(done["part"] == "window" for done in said["app"]))
+            and bool(said["github_bytes"] or said["legs"][0]["way"] == "install"))
+
+
+def update_from(source, feed, kept, walk):
+    """What failed in the update from `source`, or None if nothing could be said, and what
+    failed only the first time.
+
+    The host is everybody's, so one update that only took too long is done once more, and so
+    is one that was fine until the app was gone through, some sixty presses and waits. It
+    passes only if nothing at all fails then: a control that is broken fails twice. If
+    others' work explains twice that it was too slow, that says nothing."""
+    report, log = (kept / f"from-{source}.{kind}" for kind in ("json", "log"))
+    failures, once = prove(trusting(source), feed, report, log, walk), []
+    if failures and all(may_have_slipped(failure) for failure in failures):
+        busy = [stall_of(report, walk)]
+        print(*(f"release-rehearsal: from {source}, which is done once more: {told(failure)}" for failure in failures),
+              sep="\n", flush=True)
+        for path in (report, log, report.with_suffix(".shots")):
+            with contextlib.suppress(FileNotFoundError):  # no pictures
+                kept_as = path.with_stem(f"{path.stem}-first")
+                shutil.rmtree(kept_as, ignore_errors=True)
+                path.replace(kept_as)
+        first, failures = failures, prove(trusting(source), feed, report, log, walk)
+        once = first if failures == [] else []
+        if failures and all(failure["kind"] in TOO_SLOW for failure in failures):
+            busy.append(stall_of(report, walk))
+            if None not in busy:
+                raise Busy(f"only too slow from {source}, while others' work kept the CPUs from it "
+                           f"{' and '.join(f'{share:.0%}' for share in busy)} of the time")
+    return failures, once
+
+
+def may_have_slipped(failure):
+    return failure["kind"] in TOO_SLOW or failure["kind"].startswith("app_")
+
+
+def told(failure):
+    return f"{failure['kind']}: {failure['detail'][:200]}"
+
+
+def in_full(failed):
+    return {source: [told(failure) for failure in failures] for source, failures in failed.items()}
+
+
+def in_short(once):
+    """What failed only the first time, for the end of a status, where GitHub leaves room for one name."""
+    kinds = list(dict.fromkeys(failure["kind"] for failures in once.values() for failure in failures))
+    more = f" and {len(kinds) - 1} more" if len(kinds) > 1 else ""
+    return f"; failed once: {kinds[0]}{more}" if kinds else ""
+
+
+def stall_of(report, walk):
+    """How much of a switch others' work took the CPUs, if the update got to its end and that explains all that failed
+    in it, the harness's own failures too."""
+    said = json.loads(report.read_text())
+    try:
+        whole = got_to_the_end(said, walk)
+    except (KeyError, IndexError):
+        return None
+    if whole and all(failure.get("too_busy") is True for failure in said["failures"]):
+        return max(leg.get("stalled_by_others", 0.0) for leg in said["legs"])
+    return None
+
+
+def record(sha, state, says):
+    gh("api", "--silent", "--method", "POST", f"repos/{REPOSITORY}/statuses/{sha}",
+       "-f", f"context={CONTEXT}", "-f", f"state={state}", "-f", f"description={says[:140]}")
+
+
+@contextlib.contextmanager
+def working_folder():
+    """Always the same one, so that what a killed rehearsal left in it is found."""
+    folder = STATE / "work"
+    folder.mkdir()
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def rehearse(sha, artifact):
+    began, asked_before = time.monotonic(), time.time()
+    kept = STATE / "reports" / sha
+    kept.mkdir(parents=True, exist_ok=True)
+    os.utime(kept)
+    (STATE / "tries").mkdir(exist_ok=True)
+    # First, and no try if it fails: with nobody told, one after another would be used up in silence.
+    record(sha, "pending", "Updating to it on the build host")
+    (STATE / "tries" / sha).write_text(f"{artifact} {tries_of(sha, artifact) + 1}\n")
+    took = {}
+    try:
+        signal.alarm(REHEARSAL_SECONDS)
+        with working_folder() as work:
+            version, found, feed = fetch_bundle(artifact, sha, work)
+            took["bundle"] = time.monotonic() - began
+            came_from = sources(version, *released(query(RELEASES)))
+            prune(came_from)
+            walk = walk_of(sha, work)
+            failed, once, unclear = {}, {}, None
+            for source in came_from:
+                since = time.monotonic()
+                try:
+                    # Every update ends in the same app, which is walked through once.
+                    failures, slipped = update_from(source, feed, kept, walk=walk if source == came_from[0] else None)
+                except Busy as error:
+                    unclear, failures, slipped = error, [], []
+                took[source] = time.monotonic() - since
+                if failures is None:
+                    raise Broken(f"the update from {source} broke off; see {kept / f'from-{source}.log'}")
+                if failures:
+                    failed[source] = failures
+                if slipped:
+                    once[source] = slipped
+            if unclear and not failed:
+                raise unclear
+        signal.alarm(0)
+    except BaseException as error:
+        signal.alarm(0)
+        ended = "Can't tell:" if isinstance(error, Busy) else "It broke off:"
+        said = ended if tries_of(sha, artifact) < TRIES else f"{GAVE_UP} {ended}"
+        record(sha, "error", f"{said} {' '.join(str(error).split())}")
+        raise
+    covers = f"{version} from {' '.join(came_from)} {found}"
+    (kept / "verdict.json").write_text(json.dumps({
+        "artifact": artifact, "covers": covers, "failed": in_full(failed), "failed_once": in_full(once),
+        "seconds": {name: round(seconds) for name, seconds in took.items()}}, indent=2) + "\n")
+    note = "" if failed else in_short(once)  # what failed once isn't what refuses it
+    # Written last, so that nothing before it can be taken for a pass.
+    record(sha, "failure" if failed else "success", covers + note)
+    (STATE / "tries" / sha).unlink(missing_ok=True)
+    # Somebody who asked since may mean another bundle.
+    with contextlib.suppress(FileNotFoundError):
+        if (asked := STATE / "asked" / sha).stat().st_mtime < asked_before:
+            asked.unlink()
+    print(f"release-rehearsal: {sha} {'failed' if failed else 'passed'}: {covers}{note} {json.dumps(took)}")
+    for source, failures in failed.items():
+        print(*(f"  from {source}: {told(failure)}" for failure in failures), sep="\n")
+    return 0
+
+
+def too_long(*_):
+    raise Broken(f"it took longer than {REHEARSAL_SECONDS // 60} minutes")
+
+
+def run():
+    signal.signal(signal.SIGTERM, lambda number, _: sys.exit(128 + number))  # so that it cleans up
+    signal.signal(signal.SIGALRM, too_long)
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(STATE / "lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        clear_up()
+        chosen = choose()
+        return rehearse(*chosen) if chosen else 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="release-rehearsal", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("require", "ask", "ready", "run"):
+        command = commands.add_parser(name)
+        if name != "run":
+            command.add_argument("sha")
+        if name == "require":
+            command.add_argument("--bundle", required=True)
+        elif name == "ask":
+            command.add_argument("--bundle")
+    try:
+        options = parser.parse_args(argv)
+        if getattr(options, "sha", None) is not None and not SHA.fullmatch(options.sha):
+            raise Broken("name the commit by its full SHA")
+        if getattr(options, "bundle", None) is not None and not DIGEST.fullmatch(options.bundle):
+            raise Broken("name the bundle by the SHA-256 of its Linux archive")
+        if options.command == "require":
+            return require(options.sha, options.bundle)
+        if options.command == "ready":
+            return ready(options.sha)
+        return ask(options.sha, options.bundle) if options.command == "ask" else run()
+    except (Broken, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
+        print(f"release-rehearsal: {error}", file=sys.stderr)
+        return UNKNOWN
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -184,11 +184,50 @@ impl StatusMetadata {
     }
 }
 
-/// Evidence supplied by a successful status read. Metadata identities are
-/// taken before invoking Git so that a write during the read still invalidates it.
+/// The settings a checkout's status depends on, in the configuration file all
+/// worktrees share.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CheckoutSettings {
+    /// Empty when the head is detached.
+    branch: Vec<u8>,
+    bearing: Bearing,
+}
+
+impl CheckoutSettings {
+    /// The settings in the version of the file that `metadata` names. `None`
+    /// where that version is gone or does not settle what they are.
+    fn of(metadata: &StatusMetadata) -> Option<Self> {
+        let StatusFile::Present(config) = metadata.config else {
+            return None;
+        };
+        let GitDirectories { private, common } = &metadata.directories;
+        let settings = Settings::at(&common.join("config"), config)?;
+        // A worktree's own configuration can include another file as well.
+        let complete = settings.complete()
+            && match metadata.worktree_config {
+                StatusFile::Missing { .. } => true,
+                StatusFile::Present(_) => std::fs::read(private.join("config.worktree"))
+                    .is_ok_and(|text| Settings::parse(&text).complete()),
+            };
+        if !complete {
+            return None;
+        }
+        let branch = configuration::checked_out(private, common)?;
+        Some(Self {
+            bearing: settings.bearing(&branch),
+            branch,
+        })
+    }
+}
+
+/// Evidence supplied by a successful status read. It is taken before invoking
+/// Git so that a write during the read still invalidates it.
 #[derive(Debug, Clone)]
 pub struct StatusRead {
     pub(super) metadata: Option<Arc<StatusMetadata>>,
+    /// What to go by once the configuration file is another one. `None` where
+    /// Git may have read something else, or it could not be told.
+    settings: Option<Arc<CheckoutSettings>>,
     pub completed_at: Instant,
 }
 
@@ -198,27 +237,53 @@ impl StatusRead {
         read: impl FnOnce() -> Result<T, E>,
     ) -> Result<(T, Self), E> {
         let metadata = StatusMetadata::of(worktree).map(Arc::new);
+        let settings = || metadata.as_deref().and_then(CheckoutSettings::of);
+        let before = settings();
         let status = read()?;
+        let completed_at = Instant::now();
+        // Settings that changed during the read and later changed back would
+        // look the same as these, so the file must have stayed the same one.
+        let settings = before
+            .filter(|before| settings().as_ref() == Some(before))
+            .map(Arc::new);
         Ok((
             status,
             Self {
                 metadata,
-                completed_at: Instant::now(),
+                settings,
+                completed_at,
             },
         ))
     }
 
-    /// Whether the index or repository configuration may have changed since
-    /// the last status read. The worktree listing checks HEAD separately.
+    /// Whether the index, or a setting that bears on this checkout, may have
+    /// changed since the last status read. The worktree listing checks HEAD
+    /// separately.
+    ///
+    /// Git replaces the shared configuration for each branch created or pushed
+    /// with an upstream, so another file there is compared by its settings.
+    /// Anything they don't settle counts as a change.
     pub fn metadata_changed(&self, worktree: &Path) -> bool {
-        self.metadata
-            .as_deref()
-            .is_none_or(|metadata| StatusMetadata::of(worktree).as_ref() != Some(metadata))
+        let (Some(before), Some(now)) = (self.metadata.as_deref(), StatusMetadata::of(worktree))
+        else {
+            return true;
+        };
+        if *before == now {
+            return false;
+        }
+        let settings = CheckoutSettings::of(&now);
+        settings.is_none()
+            || settings.as_ref() != self.settings.as_deref()
+            || *before
+                != StatusMetadata {
+                    config: before.config,
+                    ..now
+                }
     }
 
     /// Whether a rescan must re-read status for `worktree`: either no prior
     /// status evidence exists or the checkout's Git metadata changed since it
-    /// was captured.
+    /// was captured, in a way that can change its status.
     pub fn needs_rescan(prior: Option<&Self>, worktree: &Path) -> bool {
         prior.is_none_or(|read| read.metadata_changed(worktree))
     }

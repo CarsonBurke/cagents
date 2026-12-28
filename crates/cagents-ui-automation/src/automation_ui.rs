@@ -89,20 +89,26 @@ const SCHEDULES: [&str; 5] = [
     "Every week",
     "Custom (cron)",
 ];
-/// What can start an automation's runs, as the editor offers it.
-const TRIGGERS: [&str; 4] = [
+/// What can start a bot's runs, as the editor offers it.
+const TRIGGERS: [&str; 6] = [
     "On a schedule",
     "When an agent asks for permission",
     "When a pull request merges",
+    "When triggered externally (CLI)",
+    "When a command trigger succeeds",
     "When the steward queue has items",
 ];
 /// The editor's index of a run started by a permission prompt.
 const PERMISSION_PROMPT: usize = 1;
 /// The editor's index of a run started by a worktree's pull request merging.
 const PULL_REQUEST_MERGED: usize = 2;
+/// The editor's index of an external / CLI push trigger.
+const EXTERNAL_TRIGGER: usize = 3;
+/// The editor's index of an arbitrary shell command trigger.
+const SHELL_COMMAND_TRIGGER: usize = 4;
 /// The editor's index of a run started by an item of the steward queue: the
 /// last one, which only a daemon that has the queue is offered.
-const STEWARD_QUEUE: usize = 3;
+const STEWARD_QUEUE: usize = 5;
 const SCOPES: [PromptScope; 2] = [PromptScope::Everywhere, PromptScope::Project];
 /// The reuse times the editor offers, in minutes; `None` keeps the agent for
 /// as long as it stays open. A saved time not among them is offered too.
@@ -165,6 +171,10 @@ pub enum Field {
     Minute,
     Cron,
     Timeout,
+    TriggerLabel,
+    TriggerCommand,
+    TriggerInterval,
+    TriggerTimeout,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +222,8 @@ pub enum Action {
     Schedule(usize),
     Weekday(usize),
     Reuse(bool),
+    ProjectAgnostic(bool),
+    Pinned(bool),
     /// Chooses how long its agent stays for the next run, from
     /// [`Draft::reuse_times`].
     ReuseTime(usize),
@@ -642,10 +654,16 @@ struct DraftValues {
     minute: String,
     cron: String,
     timeout: String,
+    trigger_label: String,
+    trigger_command: String,
+    trigger_interval: String,
+    trigger_timeout: String,
     provider: usize,
     account: DraftAccount,
     account_chosen: bool,
     target: Option<usize>,
+    project_agnostic: bool,
+    pinned: bool,
     trigger: usize,
     scope: PromptScope,
     at_once: u32,
@@ -691,6 +709,10 @@ pub struct Draft {
     minute: String,
     cron: String,
     timeout: String,
+    trigger_label: String,
+    trigger_command: String,
+    trigger_interval: String,
+    trigger_timeout: String,
     provider: usize,
     account: DraftAccount,
     /// The one meant by [`DraftAccount::Gone`] where it isn't the saved one:
@@ -700,6 +722,9 @@ pub struct Draft {
     /// with it; see [`Definition::account_chosen`].
     account_chosen: bool,
     target: Option<usize>,
+    project_agnostic: bool,
+    pinned: bool,
+    extra_triggers: Vec<When>,
     /// What starts its runs: an index into [`TRIGGERS`].
     trigger: usize,
     /// Where the event that starts it may happen, when one does: whose
@@ -763,11 +788,18 @@ impl Draft {
             minute: "0".into(),
             cron: "0 9 * * 1-5".into(),
             timeout: "30".into(),
+            trigger_label: String::new(),
+            trigger_command: String::new(),
+            trigger_interval: "60".into(),
+            trigger_timeout: "30".into(),
             provider: 0,
             account: DraftAccount::Auto,
             unlisted_account: None,
             account_chosen: false,
             target: (!targets.is_empty()).then_some(0),
+            project_agnostic: targets.is_empty(),
+            pinned: false,
+            extra_triggers: Vec::new(),
             trigger: 0,
             scope: PromptScope::default(),
             at_once: 1,
@@ -819,13 +851,16 @@ impl Draft {
                 .map_or(DraftAccount::Gone, DraftAccount::Listed),
         };
         self.account_chosen = definition.account_chosen;
+        self.project_agnostic = definition.bot.project_agnostic;
+        self.pinned = definition.bot.pinned;
+        self.extra_triggers = definition.bot.extra_triggers.clone();
         self.target = self
             .targets
             .iter()
             .position(|entry| entry.target == definition.agent.target);
         // A removed worktree remains visible as the old choice, but its
         // next save/enable is revalidated by the daemon and can fail.
-        if self.target.is_none() {
+        if self.target.is_none() && !self.project_agnostic {
             self.target = Some(self.targets.len());
             // A project's directories all start work on its own accounts.
             let (project, defaults, may_leave) = self
@@ -921,6 +956,22 @@ impl Draft {
                 self.scope = *scope;
                 return;
             }
+            When::External { label } => {
+                self.trigger = EXTERNAL_TRIGGER;
+                self.trigger_label = label.clone().unwrap_or_default();
+                return;
+            }
+            When::ShellCommand {
+                command,
+                interval_seconds,
+                timeout_seconds,
+            } => {
+                self.trigger = SHELL_COMMAND_TRIGGER;
+                self.trigger_command = command.clone();
+                self.trigger_interval = interval_seconds.to_string();
+                self.trigger_timeout = timeout_seconds.to_string();
+                return;
+            }
             When::StewardQueue { scope, at_once } => {
                 self.trigger = STEWARD_QUEUE;
                 self.scope = *scope;
@@ -1004,10 +1055,16 @@ impl Draft {
             minute: self.minute.clone(),
             cron: self.cron.clone(),
             timeout: self.timeout.clone(),
+            trigger_label: self.trigger_label.clone(),
+            trigger_command: self.trigger_command.clone(),
+            trigger_interval: self.trigger_interval.clone(),
+            trigger_timeout: self.trigger_timeout.clone(),
             provider: self.provider,
             account: self.account,
             account_chosen: self.account_chosen,
             target: self.target,
+            project_agnostic: self.project_agnostic,
+            pinned: self.pinned,
             trigger: self.trigger,
             scope: self.scope,
             at_once: self.at_once,
@@ -1087,11 +1144,20 @@ impl Draft {
         self.trigger == STEWARD_QUEUE
     }
 
-    /// Whether its runs may follow a saved command. What answers a permission
-    /// prompt or takes an item off the steward queue needs instructions
-    /// written for that.
+    /// Whether an external / CLI push trigger starts its runs.
+    fn is_external(&self) -> bool {
+        self.trigger == EXTERNAL_TRIGGER
+    }
+
+    /// Whether an arbitrary shell command trigger starts its runs.
+    fn is_shell_command(&self) -> bool {
+        self.trigger == SHELL_COMMAND_TRIGGER
+    }
+
+    /// Whether its runs may follow a saved command. Only scheduled and
+    /// PR-merged automations accept a saved command.
     fn takes_command(&self) -> bool {
-        !self.answers_prompts() && !self.stewards()
+        self.trigger == 0 || self.runs_on_merges()
     }
 
     /// The saved command its runs follow, if they follow one.
@@ -1333,14 +1399,67 @@ impl Draft {
             || self.reuse;
     }
 
+    /// Validates the shell-command trigger fields as entered.
+    fn shell_command_when(&self) -> Result<When, String> {
+        let command = self.trigger_command.clone();
+        if command.trim().is_empty()
+            || command.len() > crate::automations::MAX_PRECHECK_BYTES
+            || command.contains('\0')
+        {
+            return Err(format!(
+                "A command trigger must contain 1–{} bytes without NUL characters",
+                crate::automations::MAX_PRECHECK_BYTES
+            ));
+        }
+        let interval_seconds = self
+            .trigger_interval
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|s| {
+                (crate::automations::MIN_COMMAND_TRIGGER_INTERVAL_SECONDS
+                    ..=crate::automations::MAX_COMMAND_TRIGGER_INTERVAL_SECONDS)
+                    .contains(s)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "Command trigger interval must be between {} and {} seconds",
+                    crate::automations::MIN_COMMAND_TRIGGER_INTERVAL_SECONDS,
+                    crate::automations::MAX_COMMAND_TRIGGER_INTERVAL_SECONDS
+                )
+            })?;
+        let timeout_seconds = self
+            .trigger_timeout
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|s| (1..=crate::automations::MAX_PRECHECK_SECONDS).contains(s))
+            .ok_or_else(|| {
+                format!(
+                    "Command trigger timeout must be between 1 and {} seconds",
+                    crate::automations::MAX_PRECHECK_SECONDS
+                )
+            })?;
+        Ok(When::ShellCommand {
+            command,
+            interval_seconds,
+            timeout_seconds,
+        })
+    }
+
     /// Whether a refusal to save is about something under "Show more
     /// settings": a model's effort, or anything once what, when and where are
     /// filled in.
     fn refused_for_hidden_setting(&self, models: &Models) -> bool {
+        let visible_trigger_valid = match self.trigger {
+            0 => self.schedule().is_ok(),
+            SHELL_COMMAND_TRIGGER => self.shell_command_when().is_ok(),
+            _ => true,
+        };
         self.launch.check(self.models(models)).is_err()
             || ((self.runs_command().is_some() || !self.prompt.text().trim().is_empty())
-                && self.target.is_some()
-                && (self.trigger != 0 || self.schedule().is_ok()))
+                && (self.project_agnostic || self.target.is_some())
+                && visible_trigger_valid)
     }
 
     #[cfg(test)]
@@ -1418,6 +1537,10 @@ impl Draft {
         let when = match self.trigger {
             PERMISSION_PROMPT => When::PermissionPrompt { scope: self.scope },
             PULL_REQUEST_MERGED => When::PullRequestMerged { scope: self.scope },
+            EXTERNAL_TRIGGER => When::External {
+                label: optional(&self.trigger_label),
+            },
+            SHELL_COMMAND_TRIGGER => self.shell_command_when()?,
             STEWARD_QUEUE => When::StewardQueue {
                 scope: self.scope,
                 at_once: self.at_once,
@@ -1434,10 +1557,24 @@ impl Draft {
                 );
             }
         };
-        let target = self
-            .target
-            .and_then(|index| self.targets.get(index))
-            .ok_or("Choose the project it works in")?;
+        let target = if self.project_agnostic {
+            if let Some(saved) = self.saved.as_ref().filter(|saved| {
+                saved.bot.project_agnostic && !saved.agent.target.directory.as_os_str().is_empty()
+            }) {
+                saved.agent.target.clone()
+            } else {
+                Target {
+                    repository: std::path::PathBuf::new(),
+                    directory: std::path::PathBuf::new(),
+                    placement: None,
+                }
+            }
+        } else {
+            self.target
+                .and_then(|index| self.targets.get(index))
+                .map(|choice| choice.target.clone())
+                .ok_or("Choose the project it works in")?
+        };
         let command = self
             .runs_command()
             .map(|id| self.command_choice(id, commands))
@@ -1455,7 +1592,7 @@ impl Draft {
             agent: Spec {
                 provider: provider(self.provider),
                 account: account.cloned(),
-                target: target.target.clone(),
+                target,
                 surface: self.surface,
                 model: self.launch.model(),
                 // One that answers prompts runs in the provider's read-only
@@ -1490,6 +1627,15 @@ impl Draft {
                 None
             },
             builtin: self.builtin.clone(),
+            bot: crate::automations::BotOptions {
+                pinned: self.pinned,
+                project_agnostic: self.project_agnostic,
+                extra_triggers: if self.answers_prompts() || self.stewards() {
+                    Vec::new()
+                } else {
+                    self.extra_triggers.clone()
+                },
+            },
         };
         value.validate()?;
         Ok(value)
@@ -1636,6 +1782,15 @@ pub fn section_tabs<A: Clone>(
 /// at, in the words the Automations control counts it in.
 const UNSEEN_PAUSE: &str = "Paused until you act";
 
+/// What the person chose over unsaved changes, which waits for whether to
+/// discard them.
+struct HeldBack {
+    generation: u64,
+    action: Action,
+    /// What is asked of the automation it opens, once that is read.
+    asks: Option<(Uuid, Question)>,
+}
+
 #[derive(Default)]
 pub struct State {
     /// The clock and zone a test reads the pane against, in place of the
@@ -1645,6 +1800,9 @@ pub struct State {
     manual_requests: std::collections::BTreeMap<Uuid, (u64, Uuid)>,
     sequence: u64,
     pending: Option<(u64, Pending)>,
+    /// The read of an automation that asks something, once it is back. A read
+    /// that takes its place asks nothing.
+    asks: Option<(u64, Question)>,
     rows: Tracked<Vec<Summary>>,
     /// Pending automation proposals waiting for user approval, mirrored into
     /// the top of the Automations list and delegating review to the shared
@@ -1669,7 +1827,7 @@ pub struct State {
     unsent: Vec<crate::automations::UnsentAutomation>,
     /// What it showed in the window's last process, until it shows that.
     returning: Option<Returning>,
-    discard_draft: Option<(u64, Action)>,
+    discard_draft: Option<HeldBack>,
     /// The automation asked for while a command was under way, which opens
     /// once that is done. One that fails stays on screen with why instead.
     open_after_command: Option<Uuid>,
@@ -1681,6 +1839,13 @@ pub struct State {
     /// changed, a read failed, or one was set aside, since the last
     /// background read began; see [`State::read_owed`].
     changed: bool,
+    /// The list may be out of date likewise. The sidebar shows its bots
+    /// whatever covers it here, so it is read by itself behind a run, a run
+    /// history or Commands, which the reads for `changed` leave it out of.
+    list_changed: bool,
+    /// What covers the list was read last, so the list goes next: neither
+    /// holds the other back by failing or by changing again.
+    list_next: bool,
     /// The list's loaded rows past those a background read just read are
     /// owed, and read by the next [`Action::Tick`] before anything else, so
     /// a long list doesn't read the open automation again for each page. A
@@ -1859,6 +2024,7 @@ impl State {
     /// current non-Commands section to return to when leaving Commands.
     pub fn show_commands(&mut self) {
         if self.section != Section::Commands {
+            self.list_changed |= std::mem::take(&mut self.list_owed);
             self.last_automation_section = self.section;
             self.section = Section::Commands;
             self.returning = None;
@@ -1931,6 +2097,7 @@ impl State {
     /// again once nothing holds that back, as soon as failed reads allow.
     pub fn changed(&mut self) {
         self.changed = true;
+        self.list_changed = true;
     }
 
     /// The daemon says automations, their runs or their receipts changed,
@@ -1938,7 +2105,7 @@ impl State {
     /// daemon answering is reason to read now rather than wait out earlier
     /// failures.
     pub fn told_changed(&mut self) {
-        self.changed = true;
+        self.changed();
         self.read_failures = 0;
     }
 
@@ -1979,6 +2146,7 @@ impl State {
     fn list_settling(&self) -> bool {
         self.list_unconfirmed
             && (self.changed
+                || self.list_changed
                 || self.list_owed
                 || self
                     .pending
@@ -2009,17 +2177,22 @@ impl State {
             && self.run.is_none()
     }
 
+    /// Whether more than the list alone is to be read again.
+    fn page_owed(&self) -> bool {
+        !self.shows_commands()
+            && (self.changed
+                || (self.run.is_none()
+                    && (self.selected_unconfirmed() || (self.returned && self.is_all_history()))))
+    }
+
     /// Whether what is shown is to be read again with [`Action::Tick`] now:
     /// it may be out of date, and no read is in flight, nor an editor or a
-    /// question open, which a read would wait for anyway. An automation whose
+    /// question open, which a read would wait for anyway. Behind Commands
+    /// only the list is, for the sidebar's bots. An automation whose
     /// controls wait to be read, or a run history the user came back to, is
     /// owed that once no run covers it, however the run was left.
     pub fn read_owed(&self) -> bool {
-        !self.shows_commands()
-            && (self.changed
-                || self.list_pages_owed
-                || (self.run.is_none()
-                    && (self.selected_unconfirmed() || (self.returned && self.is_all_history()))))
+        (self.page_owed() || self.list_changed || self.list_pages_owed)
             && self.pending.is_none()
             && self.draft.is_none()
             && self.discard_draft.is_none()
@@ -2028,6 +2201,55 @@ impl State {
 
     /// Background passes that failed in a row since the last that read
     /// everything it asked for.
+    pub fn summaries(&self) -> &[Summary] {
+        &self.rows
+    }
+    pub fn unseen_pauses(&self) -> &BTreeSet<Uuid> {
+        &self.unseen_pauses
+    }
+    pub fn selected_automation(&self) -> Option<&Automation> {
+        self.selected.as_ref()
+    }
+    pub fn list_loaded(&self) -> bool {
+        matches!(self.list_status, ListStatus::Loaded)
+    }
+    /// Whether an unsaved create/edit form is currently open.
+    pub fn has_unsaved_draft(&self) -> bool {
+        self.draft.is_some()
+    }
+    /// Selects `automation` and opens its edit form immediately without racing
+    /// an asynchronous `Show` request. Returns `false` (leaving the existing
+    /// draft untouched) if an unsaved draft is already open.
+    pub fn edit_automation(&mut self, automation: Automation) -> bool {
+        if self.draft.is_some() {
+            return false;
+        }
+        self.leave_commands();
+        let draft = self.draft_of(&automation);
+        self.selected = Some(automation);
+        self.open_draft(draft);
+        self.notice = None;
+        true
+    }
+    /// Opens a draft preconfigured as a persistent, pinned, project-agnostic bot.
+    pub fn start_new_bot_draft(&mut self) {
+        self.notice = None;
+        let mut draft = Draft::new(&self.targets, &self.accounts, None);
+        draft.project_agnostic = true;
+        draft.pinned = true;
+        draft.reuse = true;
+        if let Some(index) = AUTOMATION_PROVIDERS
+            .iter()
+            .position(|provider| !self.turned_off.contains(provider))
+            && index != draft.provider
+        {
+            draft.start_on(index, &self.models);
+        } else {
+            draft.baseline = Some(draft.values());
+        }
+        self.open_draft(draft);
+        self.run = None;
+    }
     pub fn read_failures(&self) -> u32 {
         self.read_failures
     }
@@ -2077,10 +2299,10 @@ impl State {
     pub fn keep_draft_action(&self) -> Option<Action> {
         self.discard_draft
             .as_ref()
-            .map(|(generation, _)| Action::KeepDraft(*generation))
+            .map(|held| Action::KeepDraft(held.generation))
     }
     pub fn draft_dialog(&self) -> Option<Element<'_, Action>> {
-        let (generation, _) = self.discard_draft.as_ref()?;
+        let generation = self.discard_draft.as_ref()?.generation;
         Some(crate::question::confirmation_surface(
             crate::question::Question::DiscardAutomationDraft,
             widget::column::with_children(vec![
@@ -2091,11 +2313,11 @@ impl State {
             widget::row::with_children(vec![
                 crate::ui_controls::button::secondary("Keep editing")
                     .id(draft_dialog_keep_id())
-                    .on_press(Action::KeepDraft(*generation))
+                    .on_press(Action::KeepDraft(generation))
                     .into(),
                 crate::ui_controls::button::destructive("Discard changes")
                     .id(draft_dialog_discard_id())
-                    .on_press(Action::DiscardDraft(*generation))
+                    .on_press(Action::DiscardDraft(generation))
                     .into(),
             ])
             .spacing(space::S),
@@ -2131,14 +2353,48 @@ impl State {
             && !self.pending.is_some_and(|(_, pending)| pending.command())
     }
 
+    /// Has what is being read, if anything, read again later: it is let go.
+    fn set_aside_read(&mut self) {
+        if let Some((_, pending)) = self.pending {
+            self.changed = true;
+            self.list_changed |= pending.reads_list();
+        }
+    }
+
     /// Makes way for a notice or link that opens an automation: what was
     /// being read behind it is let go, and read again after it.
     pub fn make_way(&mut self) {
-        self.changed |= self.pending.is_some();
+        self.set_aside_read();
         self.sequence = self.sequence.wrapping_add(1);
         self.pending = None;
         self.history_refresh = None;
         self.clear_error();
+    }
+
+    /// Asks whether to run automation `id` now, as Run now… here does, once the
+    /// read that [`Action::Select`] just began is back. What is asked about is
+    /// then what the daemon has. Where unsaved changes hold that back, it is
+    /// asked once they are discarded.
+    pub fn ask_to_run(&mut self, id: Uuid) {
+        self.ask_once_read(id, Question::RunAutomationNow);
+    }
+
+    /// As [`Self::ask_to_run`], whether to turn automation `id` on, as Enable…
+    /// here does.
+    pub fn ask_to_enable(&mut self, id: Uuid) {
+        self.ask_once_read(id, Question::EnableAutomation);
+    }
+
+    fn ask_once_read(&mut self, id: Uuid, question: Question) {
+        if let Some(held) = &mut self.discard_draft {
+            held.asks =
+                matches!(held.action, Action::Select(next) if next == id).then_some((id, question));
+            return;
+        }
+        self.asks = self.pending.and_then(|(sequence, pending)| match pending {
+            Pending::Show { id: read } if read == id => Some((sequence, question)),
+            _ => None,
+        });
     }
 
     pub fn set_choices(
@@ -2165,10 +2421,9 @@ impl State {
     pub fn starts_draft(&self, action: &Action) -> bool {
         match action {
             Action::New | Action::Edit | Action::AddBuiltin(_) | Action::RestoreDefault => true,
-            Action::DiscardDraft(generation) => self
-                .discard_draft
-                .as_ref()
-                .is_some_and(|(asked, next)| asked == generation && self.starts_draft(next)),
+            Action::DiscardDraft(generation) => self.discard_draft.as_ref().is_some_and(|held| {
+                held.generation == *generation && self.starts_draft(&held.action)
+            }),
             _ => false,
         }
     }
@@ -2211,6 +2466,20 @@ impl State {
     fn clear_error(&mut self) {
         self.error = None;
         self.error_is_command = false;
+    }
+
+    /// Whether a run or the run history of every automation is shown in the
+    /// list's place.
+    fn covers_list(&self) -> bool {
+        self.run.is_some() || self.is_all_history()
+    }
+
+    /// The list couldn't be read. What covers it was, so says nothing of it.
+    fn list_failed(&mut self, error: String) {
+        self.list_status = ListStatus::Failed(error.clone());
+        if !self.covers_list() {
+            self.set_error(error, false);
+        }
     }
 
     fn set_error(&mut self, error: String, command: bool) {
@@ -2529,9 +2798,7 @@ impl State {
                 .is_some_and(|row| refresh.after.is_some_and(|after| row.id <= after))
             || rows.windows(2).any(|pair| pair[0].id >= pair[1].id)
         {
-            self.list_status =
-                ListStatus::Failed("The automation list reply was inconsistent".into());
-            self.set_error("The automation list reply was inconsistent".into(), false);
+            self.list_failed("The automation list reply was inconsistent".into());
             return;
         }
         let last = rows.last().map(|row| row.id);
@@ -2896,6 +3163,11 @@ impl State {
         let Some(selected) = &self.selected else {
             return;
         };
+        // A run opened from it stays as it is; it is read, and found to be
+        // gone, once the run is closed.
+        if self.run.is_some() {
+            return;
+        }
         let id = selected.id;
         if self.rows.iter().any(|row| row.id == id)
             || !(complete || listed_through.is_some_and(|through| id <= through))
@@ -3147,14 +3419,15 @@ impl State {
             ) if *sequence == expected && result.is_ok()
         );
         // Only a background read reads the list beside an open automation;
-        // anything the person does in between settles what it owed. Ignore
-        // Refresh/Tick while Commands is showing so they don't mutate pending
-        // state, errors, or confirmations behind Commands.
-        if self.shows_commands() && matches!(action, Action::Refresh | Action::Tick) {
+        // anything the person does in between leaves it to be read by itself.
+        // Ignore Refresh while Commands is showing so it doesn't mutate
+        // pending state, errors, or confirmations behind Commands. A Tick
+        // reads only the list then.
+        if self.shows_commands() && matches!(action, Action::Refresh) {
             return None;
         }
         if !matches!(action, Action::Tick | Action::Received { .. }) {
-            self.list_owed = false;
+            self.list_changed |= std::mem::take(&mut self.list_owed);
         }
         // A read that failed is tried again by itself, later each time it
         // fails again; nothing else would tell the pane to.
@@ -3176,6 +3449,7 @@ impl State {
             }
             if pending.reads_list() {
                 self.list_unconfirmed = false;
+                self.list_changed |= read_answered == Some(false);
             }
         }
         if read_answered == Some(false) {
@@ -3431,7 +3705,7 @@ impl State {
                 revision: proposal.revision,
             });
         }
-        if self.shows_commands() && matches!(action, Action::Refresh | Action::Tick) {
+        if self.shows_commands() && matches!(action, Action::Refresh) {
             return None;
         }
         // Switching back to an Automations view from Commands always reveals
@@ -3447,8 +3721,8 @@ impl State {
         {
             self.leave_commands();
             if self.pending.is_some_and(|(_, pending)| !pending.command()) {
+                self.set_aside_read();
                 self.pending = None;
-                self.changed = true;
             }
         }
         if self.discard_draft.is_some() && !action.background() && !action.answers_draft_dialog() {
@@ -3458,14 +3732,18 @@ impl State {
             if self
                 .discard_draft
                 .as_ref()
-                .is_none_or(|(expected, _)| expected != generation)
+                .is_none_or(|held| held.generation != *generation)
             {
                 return None;
             }
-            let (_, next) = self.discard_draft.take().expect("checked draft intent");
+            let held = self.discard_draft.take().expect("checked draft intent");
             if matches!(action, Action::DiscardDraft(_)) {
                 self.draft = None;
-                return self.apply(next);
+                let effect = self.apply(held.action);
+                if let Some((id, question)) = held.asks {
+                    self.ask_once_read(id, question);
+                }
+                return effect;
             }
             return None;
         }
@@ -3474,6 +3752,11 @@ impl State {
             if expected != sequence {
                 return None;
             }
+            let asks = self
+                .asks
+                .take()
+                .filter(|(read, _)| *read == sequence)
+                .map(|(_, question)| question);
             self.pending = None;
             let result =
                 std::sync::Arc::try_unwrap(result).unwrap_or_else(|result| (*result).clone());
@@ -3582,8 +3865,7 @@ impl State {
                         let error = result
                             .err()
                             .unwrap_or_else(|| "The automation list reply was inconsistent".into());
-                        self.list_status = ListStatus::Failed(error.clone());
-                        self.set_error(error, false);
+                        self.list_failed(error);
                     }
                 }
                 return None;
@@ -3622,7 +3904,8 @@ impl State {
                         pending,
                         Pending::List { append: false } | Pending::RefreshList
                     ) {
-                        self.list_status = ListStatus::Failed(error.clone());
+                        self.list_failed(error);
+                        return None;
                     }
                     // That there is nothing to do is no failure, though it
                     // comes as one, beneath what couldn't be done.
@@ -3693,6 +3976,7 @@ impl State {
                             self.selected
                                 .as_ref()
                                 .is_some_and(|selected| selected.id == row.id)
+                                && !(complete || through.is_some_and(|through| row.id <= through))
                                 && !self.rows.iter().any(|listed| listed.id == row.id)
                         }) {
                             self.rows.push(row);
@@ -3771,6 +4055,26 @@ impl State {
                     if self.shows_commands() {
                         self.changed = true;
                         return None;
+                    }
+                    let ask = asks.zip(self.selected.as_ref()).and_then(|(asks, read)| {
+                        let allowed = read.blocked.is_none()
+                            && if asks == Question::EnableAutomation {
+                                !read.enabled
+                            } else if read.definition.when.answers_prompts() {
+                                read.enabled
+                            } else {
+                                read.active_firing.is_none()
+                            };
+                        allowed.then_some(if asks == Question::EnableAutomation {
+                            Action::Enable
+                        } else {
+                            Action::RunNow
+                        })
+                    });
+                    if let Some(ask) = ask {
+                        // Its history is read once the question is answered.
+                        self.changed = true;
+                        return self.apply(ask);
                     }
                     // The loaded page stays until this read succeeds, so a
                     // failed reload leaves the poll refreshing it in place.
@@ -4039,18 +4343,35 @@ impl State {
             // User input owns the next request. Its sequence (or no pending
             // request) fences off the superseded read's eventual response;
             // what a refresh was for is read once the input's own is done.
+            if pending.background_read() {
+                self.set_aside_read();
+            }
             self.pending = None;
-            self.changed |= pending.background_read();
         }
         if matches!(action, Action::Tick) {
-            if self.shows_commands() || self.draft.is_some() || self.confirmation.is_some() {
+            if self.draft.is_some() || self.confirmation.is_some() {
                 return None;
             }
             self.pass_failed = false;
             if std::mem::take(&mut self.list_pages_owed) && self.loaded_list_refresh.is_some() {
                 return self.read_list();
             }
+            // What covers the list is read first, then the list, in turns.
+            let covered = self.covers_list();
+            if self.list_changed && (!self.page_owed() || (covered && self.list_next)) {
+                self.list_next = false;
+                self.list_changed = false;
+                let error = self.error.clone();
+                let read = self.read_list();
+                self.error = error;
+                return read;
+            }
+            if self.shows_commands() {
+                return None;
+            }
             self.changed = false;
+            self.list_changed &= covered;
+            self.list_next = covered;
             // An automation opened from elsewhere in the window is read
             // before the list, which the next poll reads once, so the list
             // beside it holds every automation rather than that one.
@@ -4127,7 +4448,11 @@ impl State {
         ) && self.draft_dirty()
         {
             self.discard_generation = self.discard_generation.wrapping_add(1);
-            self.discard_draft = Some((self.discard_generation, action));
+            self.discard_draft = Some(HeldBack {
+                generation: self.discard_generation,
+                action,
+                asks: None,
+            });
             return None;
         }
         // Reading more context or moving an editor cursor is not an
@@ -4321,6 +4646,10 @@ impl State {
                         Field::Minute => &mut draft.minute,
                         Field::Cron => &mut draft.cron,
                         Field::Timeout => &mut draft.timeout,
+                        Field::TriggerLabel => &mut draft.trigger_label,
+                        Field::TriggerCommand => &mut draft.trigger_command,
+                        Field::TriggerInterval => &mut draft.trigger_interval,
+                        Field::TriggerTimeout => &mut draft.trigger_timeout,
                     } = value;
                     if matches!(field, Field::Model) {
                         // It stays typed while it is cleared for another.
@@ -4440,6 +4769,19 @@ impl State {
                     draft.reuse = value;
                 }
             }
+            Action::ProjectAgnostic(value) => {
+                if let Some(draft) = &mut self.draft {
+                    draft.project_agnostic = value;
+                    if !value && draft.target.is_none() && !draft.targets.is_empty() {
+                        draft.target = Some(0);
+                    }
+                }
+            }
+            Action::Pinned(value) => {
+                if let Some(draft) = &mut self.draft {
+                    draft.pinned = value;
+                }
+            }
             Action::ReuseTime(index) => {
                 if let Some(draft) = &mut self.draft
                     && let Some(time) = draft.reuse_times().get(index).copied()
@@ -4535,6 +4877,7 @@ impl State {
                     request: Uuid::new_v4(),
                     confirmed: true,
                     shown_command: shown_command(automation),
+                    external: None,
                 };
                 self.notice = None;
                 return self.request(Pending::Mutate, request);
@@ -4571,6 +4914,7 @@ impl State {
                                     .unwrap_or_else(Uuid::new_v4),
                                 confirmed: true,
                                 shown_command,
+                                external: None,
                             },
                             Question::RunAutomationNow,
                         ),
@@ -4843,7 +5187,7 @@ impl State {
                     if draft.base.is_some() {
                         "Edit automation"
                     } else {
-                        "New automation"
+                        "New bot"
                     },
                     None,
                     busy,
@@ -4877,12 +5221,12 @@ impl State {
             // A narrow pane keeps one row by using a compact + icon matching
             // the compact tabs and trimming outer horizontal padding.
             let button: Element<'_, Action> = if compact {
-                crate::ui_controls::icon_button(crate::ui_controls::Icon::Plus, "New automation")
+                crate::ui_controls::icon_button(crate::ui_controls::Icon::Plus, "New bot")
                     .compact()
                     .on_press_maybe(new)
                     .into()
             } else {
-                crate::ui_controls::button::primary("New automation")
+                crate::ui_controls::button::primary("New bot")
                     .on_press_maybe(new)
                     .into()
             };
@@ -5022,16 +5366,9 @@ impl State {
                 question,
                 widget::column::with_children(vec![
                     crate::design::title(match question {
-                        Question::EnableAutomation if answers => {
-                            "Let this automation answer permission prompts?"
+                        Question::EnableAutomation => {
+                            enabling_question(&confirmation.automation.definition)
                         }
-                        Question::EnableAutomation if merges => {
-                            "Run this automation when pull requests merge?"
-                        }
-                        Question::EnableAutomation if stewards => {
-                            "Let this automation work through the steward queue?"
-                        }
-                        Question::EnableAutomation => "Run this automation on its schedule?",
                         Question::RunAutomationNow => "Run this automation now?",
                         _ => "Remove this automation?",
                     })
@@ -5053,20 +5390,31 @@ impl State {
                             ),
                             self.accounts.iter().chain(&self.archived_accounts),
                             calendar,
-                            question == Question::RunAutomationNow,
+                            if question == Question::RunAutomationNow {
+                                SettingsIn::Running
+                            } else {
+                                SettingsIn::Enabling
+                            },
                         )
                     },
                     crate::design::body(if remove {
                         format!(
-                            "{} Its finished runs stay in history for {} days. Active or uncertain work must be closed before removal.",
+                            "{}{} Its finished runs stay in history for {} days. Active or uncertain work must be closed before removal.",
                             if answers {
                                 "It stops answering permission prompts."
                             } else if merges {
                                 "It stops running when pull requests merge."
                             } else if stewards {
                                 "It stops working through the steward queue, whose items stay."
-                            } else {
+                            } else if when.schedule().is_some() {
                                 "It stops running on its schedule."
+                            } else {
+                                "Nothing starts it any more."
+                            },
+                            if confirmation.automation.definition.is_project_agnostic() {
+                                " The files in its folder stay there."
+                            } else {
+                                ""
                             },
                             crate::automations::REMOVED_HISTORY_RETENTION_DAYS
                         )
@@ -5081,10 +5429,14 @@ impl State {
                                 .unwrap_or_default()
                         )
                     } else if merges {
-                        format!(
+                        let merges = format!(
                             "{}, it runs once for that merge, told which pull request and worktree. Only a worktree still at the commit that merged counts, and only merges from now on. With no window open, a run can start up to about ten minutes after the merge. Its answers are in Run history.",
                             when.event_summary().unwrap_or_default()
-                        )
+                        );
+                        [merges, enabling_effect(&confirmation.automation.definition)]
+                            .join(" ")
+                            .trim_end()
+                            .to_owned()
                     } else if stewards {
                         format!(
                             "{}, it takes them in order, up to {} at once besides runs that wait for you, those already waiting first. Each run works on your prompt as written, with its placeholders filled in. Where your prompt holds {{mode}}, an item you marked “{}” reads “{}” there, and the agent may then merge it.",
@@ -5094,9 +5446,14 @@ impl State {
                             crate::candidates::steward::Mode::Merge.word(),
                         )
                     } else if question == Question::RunAutomationNow {
-                        "It runs once now. Its schedule stays as it is.".into()
+                        if when.schedule().is_some() {
+                            "It runs once now. Its schedule stays as it is."
+                        } else {
+                            "It runs once now. What starts it stays as it is."
+                        }
+                        .into()
                     } else {
-                        "A run is skipped if the one before is still going, or if it's missed by more than 15 minutes.".into()
+                        enabling_effect(&confirmation.automation.definition)
                     })
                     .into(),
                     widget::row::with_children(vec![
@@ -5269,36 +5626,34 @@ impl State {
                                 .icon(crate::ui_controls::Icon::Alarm.handle()),
                         )
                     } else {
-                        // The built-in ones arrive with the first project, so
-                        // without one the list isn't known to be empty.
-                        let placeholder = crate::ui_controls::placeholder(if self.has_targets {
-                            "No automations yet"
-                        } else {
-                            "Open a project to use automations"
-                        })
+                        // Project-agnostic bots work without an open project,
+                        // while built-ins and project-scoped automations need one.
+                        let placeholder = crate::ui_controls::placeholder("No automations yet")
                             .icon(crate::ui_controls::Icon::Alarm.handle())
                             .detail(if self.has_targets {
                                 "Run an agent on a schedule, or when an agent asks for permission, in an open project. Automations keep running while this window is closed."
                             } else {
-                                "Run an agent on a schedule, or when an agent asks for permission. Open a project folder first: automations run in one."
+                                "Create a project-agnostic bot now, or open a project folder to run project-scoped automations and built-ins. Bots keep running while this window is closed."
                             });
-                        Some(match removed_builtins.first() {
-                            Some(key) => {
-                                let add = crate::ui_controls::button::secondary(format!(
-                                    "Add {}",
-                                    builtin::name(key).unwrap_or(key)
-                                ))
-                                .on_press_maybe(
-                                    (!busy && self.has_targets && !self.list_settling())
-                                        .then_some(Action::AddBuiltin(key)),
-                                );
-                                placeholder.action(if self.has_targets {
-                                    add
-                                } else {
-                                    add.disabled_reason(NEEDS_PROJECT)
-                                })
+                        Some(if self.has_targets {
+                            match removed_builtins.first() {
+                                Some(key) => placeholder.action(
+                                    crate::ui_controls::button::secondary(format!(
+                                        "Add {}",
+                                        builtin::name(key).unwrap_or(key)
+                                    ))
+                                    .on_press_maybe(
+                                        (!busy && !self.list_settling())
+                                            .then_some(Action::AddBuiltin(key)),
+                                    ),
+                                ),
+                                None => placeholder,
                             }
-                            None => placeholder,
+                        } else {
+                            placeholder.action(
+                                crate::ui_controls::button::secondary("New bot")
+                                    .on_press_maybe((!busy).then_some(Action::New)),
+                            )
                         })
                     };
                     if let Some(empty) = empty {
@@ -5395,7 +5750,7 @@ impl State {
                                 ),
                                 blocked.or(paused),
                             ));
-                        } else if !selected.definition.when.is_event() {
+                        } else if selected.definition.can_run_manually() {
                             // What started any other event's run is what the
                             // run is about, so nothing starts one by hand.
                             actions.push(explained(
@@ -5451,13 +5806,12 @@ impl State {
                             if let Some(purpose) = purpose.filter(|_| selected.enabled) {
                                 content = content.push(crate::design::body(purpose));
                             }
-                            // What starts it is said above.
                             content = content.push(launch_description(
                                 selected,
                                 self.main_checkout(&selected.definition.agent.target.repository),
                                 self.accounts.iter().chain(&self.archived_accounts),
                                 calendar,
-                                true,
+                                SettingsIn::Page,
                             ));
                         }
                     }
@@ -5527,6 +5881,12 @@ impl State {
                                         }
                                         Some(When::StewardQueue { .. }) => {
                                             "While it's enabled, it takes the work you mark with Steward, in Candidates or a worktree's menu."
+                                        }
+                                        Some(When::External { .. }) => {
+                                            "While it's enabled, it runs when triggered with `cagents bot trigger`, or when you choose Run now."
+                                        }
+                                        Some(When::ShellCommand { .. }) => {
+                                            "While it's enabled, it runs whenever its trigger command exits 0, or when you choose Run now."
                                         }
                                         Some(When::Schedule(_)) | None => {
                                             "It runs on its schedule while it's enabled, or when you choose Run now."
@@ -5886,6 +6246,7 @@ pub mod test_support {
                     timezone: "UTC".into(),
                 }),
                 builtin: None,
+                bot: Default::default(),
                 visibility: Some(crate::automations::Visibility::Headfull),
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
@@ -5904,6 +6265,7 @@ pub mod test_support {
             active_firing: None,
             also_active: Vec::new(),
             paused_because: None,
+            trigger_notes: Vec::new(),
             reuse_agent: None,
             channel: None,
             blocked: None,

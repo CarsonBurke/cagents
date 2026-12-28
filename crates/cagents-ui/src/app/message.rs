@@ -120,6 +120,27 @@ pub enum Message {
         recovery: String,
         outcome: Result<Box<crate::repository::Discarded>, String>,
     },
+    /// Aborting an in-progress operation finished, with the pre-abort snapshot
+    /// when the abort ran.
+    SourceControlAborted {
+        key: ActiveWorktreeKey,
+        operation: uuid::Uuid,
+        kind: crate::repository::OperationKind,
+        report: Option<sidebar::MutationReport>,
+        snapshot: Option<crate::worktree_content::Snapshot>,
+        restorable_files: u32,
+        conflicted: Vec<crate::repository::RepoPath>,
+    },
+    /// Restores the uncommitted changes saved in the pre-abort snapshot named
+    /// by this notice offer.
+    RestoreAbortSnapshot(uuid::Uuid),
+    /// Restoring a pre-abort snapshot finished.
+    AbortSnapshotRestored {
+        offer: uuid::Uuid,
+        operation: uuid::Uuid,
+        data: Box<source_control_binding::AbortRestoreOffer>,
+        result: Result<crate::repository::MutationOutcome, String>,
+    },
     /// A stage Git was not asked to run, because conflicted paths in it still
     /// hold conflict markers. The mutation ends as if it reported nothing,
     /// and the user is asked whether to mark them resolved regardless.
@@ -248,7 +269,7 @@ pub enum Message {
         open_cards: bool,
         project_id: ProjectId,
         generation: u64,
-        result: Result<Box<LoadedRepository>, String>,
+        result: Result<Box<LoadedRepository>, repository_load::RepositoryLoadError>,
     },
     PassiveWorktreeOwners(Box<worktree_ui::PassiveWorktreeOwners>),
     InitialWorktreeProtection {
@@ -288,12 +309,6 @@ pub enum Message {
     /// The person chose this pane: its tab, its row, a command or a link
     /// to it. See [`Cagents::placement_anchor`].
     FocusCard(CardId),
-    /// The person opened this pane with a key pressed in `list`, which keeps
-    /// the keyboard if all of it is still in view beside what it opened.
-    ShowBeside {
-        card: CardId,
-        list: CardId,
-    },
     /// A pane's own widget took the keyboard, which a hover handoff does
     /// too, so this focuses the pane without choosing it.
     PaneWidgetFocused(CardId),
@@ -599,11 +614,11 @@ pub enum Message {
     OpenTerminalOutput(Box<terminal_end_ui::OutputIntent>),
     ExternalLinkOpened(Result<(), String>),
     /// A file link opened in its system application: the file's name,
-    /// whether the device dialog asked for it, and what the opener reported.
+    /// whether the device dialog asked for it, and what became of it.
     SystemFileOpened {
         name: String,
         in_dialog: bool,
-        result: Result<file_manager::Opened, String>,
+        result: Result<file_manager::Opened, file_ui::NotOpened>,
     },
     /// Bytes of a device file being opened here that have arrived, of how
     /// many.
@@ -781,6 +796,12 @@ pub enum Message {
         worktree: PathBuf,
         result: Result<Box<crate::worktree_setup::SetupPreparation>, String>,
     },
+    /// The daemon that will run a worktree's setup commands reserved the ID
+    /// of their terminal, or couldn't.
+    SetupTerminalReserved {
+        recipe: Box<LaunchRecipe>,
+        id: Result<TerminalId, String>,
+    },
     WorktreeInputResolved {
         project_id: ProjectId,
         operation_id: crate::model::OperationId,
@@ -924,6 +945,11 @@ pub enum Message {
         card: CardId,
         action: pull_request_review::Action,
     },
+    /// What came of a comment sent to the agent that made a pull request.
+    CommentAnswered {
+        comment: uuid::Uuid,
+        result: Result<candidate_comments::Arrival, crate::candidates::CommentOutcome>,
+    },
     /// Whose work the pull request an agent is asked about on `card` is, the
     /// session that has it now first, and its checked-out worktree when known.
     AgentAsked {
@@ -985,6 +1011,7 @@ pub enum Message {
     DaemonHealthUi(daemon_health_ui::Action),
     AccountUi(account_ui::Action),
     AutomationUi(crate::automation_ui::Action),
+    BotInspector(bot_inspector::Action),
     AutomationPaneOpened(automation_pane::Opened),
     AutomationPaneHoverReady(CardId),
     /// Whether the automation keeps the run whose pane came into view.
@@ -1013,6 +1040,11 @@ pub enum Message {
     DeviceLoadTransition,
     WorktreesUi(crate::worktrees_ui::Action),
     CandidatesUi(crate::candidates_ui::Action),
+    /// Something done on the page of a branch opened from the candidates, or
+    /// the answer to one of its reads. The number names the page.
+    BranchPage(u64, crate::candidates_ui::page::Action),
+    /// A key pressed on the tab of a pane that shows such a branch.
+    BranchKey(CardId, crate::candidates_ui::BranchKey),
     DecisionInbox(decision_inbox::Way),
     AutomationApproval(automation_approval::Action),
     /// The shell's light or dark mode changed, so a rendered document page no

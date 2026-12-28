@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "cagents"
-version = "0.2.23"
+version = "0.2.25"
 dependencies = [
  "arc-swap",
  "async-channel",
@@ -1000,11 +1000,13 @@ dependencies = [
 
 [[package]]
 name = "cagents-browser"
-version = "0.2.23"
+version = "0.2.25"
 dependencies = [
  "ash",
  "base64 0.22.1",
  "cagents-build-meta",
+ "cagents-ids",
+ "cagents-os",
  "cef",
  "cef-dll-sys",
  "directories",
@@ -1050,6 +1052,7 @@ dependencies = [
  "cagents",
  "cagents-daemon-process",
  "cagents-fixture-workspace",
+ "cagents-project-trust",
  "croner",
  "crossbeam-channel",
  "image",
@@ -1075,12 +1078,13 @@ dependencies = [
 
 [[package]]
 name = "cagents-cli"
-version = "0.2.23"
+version = "0.2.25"
 dependencies = [
  "base64 0.22.1",
  "cagents",
  "cagents-build-meta",
  "cagents-mobile-api",
+ "cagents-project-trust",
  "cagents-terminal-client",
  "cagents-window-keeper",
  "cagents-work-client",
@@ -1109,6 +1113,7 @@ name = "cagents-conversation-history"
 version = "0.0.0"
 dependencies = [
  "cagents",
+ "cagents-project-trust",
  "jiff",
  "libc",
  "memchr",
@@ -1147,7 +1152,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-dictate"
-version = "0.2.23"
+version = "0.2.25"
 dependencies = [
  "base16ct",
  "cagents-build-meta",
@@ -1189,7 +1194,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-host"
-version = "0.2.23"
+version = "0.2.25"
 dependencies = [
  "aes-gcm",
  "ashpd 0.13.13",
@@ -1202,6 +1207,8 @@ dependencies = [
  "cagents-daemon-process",
  "cagents-fixture-workspace",
  "cagents-git-watch",
+ "cagents-project-trust",
+ "cagents-pull-request-signals",
  "cagents-source-control",
  "cagents-stage",
  "cagents-terminal-client",
@@ -1298,6 +1305,7 @@ name = "cagents-os"
 version = "0.0.0"
 dependencies = [
  "base16ct",
+ "cagents-ids",
  "directories",
  "libc",
  "serde",
@@ -1307,6 +1315,33 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tracing",
+]
+
+[[package]]
+name = "cagents-project-trust"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "cagents-os",
+ "cagents-repository",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 1.1.4+spec-1.1.0",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "cagents-pull-request-signals"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "cagents-repository",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1406,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-ui"
-version = "0.2.23"
+version = "0.2.25"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -1420,6 +1455,7 @@ dependencies = [
  "cagents-dictate",
  "cagents-fixture-workspace",
  "cagents-git-watch",
+ "cagents-project-trust",
  "cagents-source-control",
  "cagents-terminal-client",
  "cagents-ui-accounts",
@@ -1521,6 +1557,7 @@ dependencies = [
  "async-lsp",
  "blake3",
  "cagents",
+ "cagents-pull-request-signals",
  "cagents-source-control",
  "crossbeam-channel",
  "directories",
@@ -1633,6 +1670,7 @@ dependencies = [
  "async-channel",
  "blake3",
  "cagents",
+ "cagents-pull-request-signals",
  "cagents-ui-kit",
  "iced_accessibility",
  "image",
@@ -1769,7 +1807,7 @@ dependencies = [
 
 [[package]]
 name = "ceditor"
-version = "0.2.23"
+version = "0.2.25"
 dependencies = [
  "async-channel",
  "cagents",

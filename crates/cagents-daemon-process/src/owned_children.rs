@@ -322,20 +322,26 @@ impl OwnedChildren {
             {
                 continue;
             }
-            // Its status is about to be consumed: remember how a server ended.
-            if let Some(server) = &self.server
-                && server.pid == pid
-                && let Some(status) = unreaped_exit(pid)
-                && server.is_current()
-            {
-                self.server_exit.set(Some(status));
-            }
+            // Asked while its PID is still its own, which the wait can end.
+            let server = self
+                .server
+                .as_ref()
+                .is_some_and(|server| server.pid == pid && server.is_current());
+            let mut status = 0;
             loop {
                 // This dedicated owner is the only reaper. Live children are
                 // untouched, and an exited child's PID cannot be reused before
                 // this wait consumes its status.
-                match unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } {
-                    result if result >= 0 => break,
+                match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
+                    0 => break,
+                    // Only the wait that consumes its status can tell how a
+                    // server ended: one still running just before may not be.
+                    result if result > 0 => {
+                        if server {
+                            self.server_exit.set(Some(ExitStatus::from_raw(status)));
+                        }
+                        break;
+                    }
                     _ => {
                         let error = io::Error::last_os_error();
                         match error.raw_os_error() {

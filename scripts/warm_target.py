@@ -17,25 +17,39 @@ output goes back further than CLEAN_HOURS.
 Losing a warm start costs time and nothing else: whatever goes wrong here, the
 lane builds from nothing.
 """
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import time
+import urllib.error
+import urllib.request
 import zipfile
 
 CLEAN_HOURS = 24
 FORMAT = 1
 ARCHIVE, RECORD = "target.tar.zst", "warm.json"
-# The runs whose output is kept: test lanes, compile checks, and release candidates.
+# The runs whose output is kept: test lanes, compile checks, the Mac's, and release candidates.
 WORKFLOW, COMPILE_WORKFLOW = ".github/workflows/rust.yml", ".github/workflows/rust-compile.yml"
-RELEASE_WORKFLOW = ".github/workflows/release.yml"
+MACOS_WORKFLOW = ".github/workflows/rust-macos.yml"
+RELEASE_WORKFLOW, RELEASE_MACOS_WORKFLOW = ".github/workflows/release.yml", ".github/workflows/release-macos.yml"
+RELEASE_WORKFLOWS = (RELEASE_WORKFLOW, RELEASE_MACOS_WORKFLOW)
 # What no later build reads: tests' scratch space.
 LEFT_OUT = ("tmp/*", "debug/incremental")
 # Clippy's settings, which Cargo follows only once a build has read them.
 SETTINGS = ("clippy.toml", ".clippy.toml")
+# GitHub's storage sends a runner 20 to 95 MB/s over one connection and mostly 130 to
+# 340 over four. Sixteen are no faster.
+CONNECTIONS = 4
+# How often a part is asked for, and how many seconds storage may go silent.
+TRIES, SILENCE = 3, 30
+# How many seconds a download may take in all. The steps that start warm have 420,
+# and one that is stopped leaves no record, so that its run can keep no output.
+DEADLINE = 300
 
 
 class Cold(Exception):
@@ -43,7 +57,7 @@ class Cold(Exception):
 
 
 def artifact_name(lane, workflow=WORKFLOW):
-    if workflow == RELEASE_WORKFLOW:
+    if workflow in RELEASE_WORKFLOWS:
         return f"release-warm-{lane}"
     return f"rust-warm-{'compile-' if workflow == COMPILE_WORKFLOW else ''}{lane}"
 
@@ -96,13 +110,22 @@ def give_state(root, state):
     give(root, record["files"])
 
 
+class NotFollowed(urllib.request.HTTPRedirectHandler):
+    """Leaves a redirect to the caller."""
+
+    def redirect_request(self, *_):
+        return None
+
+
 class GitHub:
     """What a run may read of the repository's earlier ones."""
+
+    API = "https://api.github.com"
 
     def __init__(self, repository, workflow=WORKFLOW, *, events=None):
         self.repository, self.workflow = repository, workflow
         if events is None:
-            self.events = ("workflow_dispatch",) if workflow == RELEASE_WORKFLOW else ("push", "workflow_run")
+            self.events = ("workflow_dispatch",) if workflow in RELEASE_WORKFLOWS else ("push", "workflow_run")
         else:
             self.events = tuple(events)
 
@@ -128,10 +151,54 @@ class GitHub:
                 return artifact
         raise Cold(f"no run of {branch} left any output for this lane")
 
+    def stored(self, artifact):
+        """Where ARTIFACT can be read for some minutes without a token, which its storage must not see."""
+        token = subprocess.run(["gh", "auth", "token"], check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+        asked = urllib.request.Request(f"{self.API}/repos/{self.repository}/actions/artifacts/{artifact['id']}/zip",
+                                       headers={"Authorization": f"Bearer {token}"})
+        try:
+            with urllib.request.build_opener(NotFollowed).open(asked, timeout=60) as answer:
+                raise Cold(f"GitHub answered {answer.status} and not where the output is")
+        except urllib.error.HTTPError as answer:
+            with answer:
+                if answer.code != 302:
+                    raise Cold(f"GitHub did not say where the output is: {answer}") from None
+                return answer.headers["Location"]
+
     def download(self, artifact, path):
-        with open(path, "wb") as file:
-            subprocess.run(["gh", "api", f"repos/{self.repository}/actions/artifacts/{artifact['id']}/zip"],
-                           stdout=file, check=True, timeout=300)
+        """Writes ARTIFACT to PATH, in parts that arrive at once."""
+        ends = time.monotonic() + DEADLINE
+        size, url = artifact["size_in_bytes"], self.stored(artifact)
+
+        def in_time():
+            if time.monotonic() >= ends:
+                raise Cold(f"the download took over {DEADLINE} seconds")
+
+        def fetch(file, start, end):
+            """Writes the bytes from START up to END, going on where a connection broke."""
+            for left in reversed(range(TRIES)):
+                in_time()
+                try:
+                    asked = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end - 1}"})
+                    with urllib.request.urlopen(asked, timeout=SILENCE) as answer:
+                        if answer.status != 206:
+                            raise Cold(f"storage answered {answer.status} to a request for a part")
+                        # `read` would wait for all it asks for, however slowly that comes.
+                        while start < end and (chunk := answer.read1(min(1024 * 1024, end - start))):
+                            start += os.pwrite(file, chunk, start)
+                            in_time()
+                    if start == end:
+                        return
+                    raise OSError(f"storage stopped {end - start} bytes short")
+                except (OSError, http.client.HTTPException) as error:
+                    if not left:
+                        raise Cold(f"storage did not send a part of the output: {error!r}") from error
+                    time.sleep(1)
+
+        with open(path, "wb") as file, ThreadPoolExecutor(CONNECTIONS) as parts:
+            edges = [size * part // CONNECTIONS for part in range(CONNECTIONS + 1)]
+            for _ in parts.map(lambda part: fetch(file.fileno(), *part), zip(edges, edges[1:])):
+                pass
         hasher = hashlib.sha256()
         with open(path, "rb") as file:
             for chunk in iter(lambda: file.read(1024 * 1024), b""):
@@ -192,7 +259,7 @@ def write_state_atomic(state, payload):
 
 
 def start(root, target, state, lane, github, *, renews, branch="main", ref="HEAD",
-          date_root=None, builder=None, check_settings=True, fallback_lanes=()):
+          date_root=None, builder=None, check_settings=True):
     """Fills TARGET for LANE and dates the files below ROOT (or DATE_ROOT) by it.
     STATE gets what `keep` needs of it. Pass date_root=False when the caller will
     export and date the source later via `give_state`. RENEWS says that this run's
@@ -208,31 +275,18 @@ def start(root, target, state, lane, github, *, renews, branch="main", ref="HEAD
     found = contents(root, ref=ref)
     record = {"clean": now}
     try:
-        kept = age = None
-        last_reason = None
-        for candidate in (lane, *fallback_lanes):
-            try:
-                artifact = github.newest(candidate, branch)
-                github.download(artifact, packed)
-                candidate_record = peek(packed)
-                candidate_age = (now - candidate_record["clean"]) / 3.6e12
-                if renews and candidate_age > CLEAN_HOURS:
-                    raise Cold(f"the output goes back {candidate_age:.0f} hours, and main starts over after {CLEAN_HOURS}")
-                if builder is not None and candidate_record.get("builder") != builder:
-                    raise Cold("the builder changed")
-                if check_settings and settings(found) != settings(candidate_record["files"]):
-                    raise Cold("Clippy's settings came or went")
-                # Aside, so that a step stopped halfway leaves nothing to build on.
-                shutil.rmtree(aside, ignore_errors=True)
-                kept = unpack(packed, aside)
-                age = candidate_age
-                break
-            except Exception as reason:
-                packed.unlink(missing_ok=True)
-                shutil.rmtree(aside, ignore_errors=True)
-                last_reason = reason
-        if kept is None:
-            raise last_reason or Cold(f"no run of {branch} left any output for this lane")
+        github.download(github.newest(lane, branch), packed)
+        kept = peek(packed)
+        age = (now - kept["clean"]) / 3.6e12
+        if renews and age > CLEAN_HOURS:
+            raise Cold(f"the output goes back {age:.0f} hours, and main starts over after {CLEAN_HOURS}")
+        if builder is not None and kept.get("builder") != builder:
+            raise Cold("the builder changed")
+        if check_settings and settings(found) != settings(kept["files"]):
+            raise Cold("Clippy's settings came or went")
+        # Aside, so that a step stopped halfway leaves nothing to build on.
+        shutil.rmtree(aside, ignore_errors=True)
+        kept = unpack(packed, aside)
         dated = times(found, kept["files"], now)
         if date_root is not False:
             give(root if date_root is None else date_root, dated)

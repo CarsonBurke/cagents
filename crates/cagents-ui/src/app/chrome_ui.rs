@@ -65,8 +65,8 @@ pub(super) fn measure_tab_title(title: &str) -> f32 {
     let paragraph = <cosmic::Renderer as text::Renderer>::Paragraph::with_text(text::Text {
         content: title,
         bounds: Size::new(f32::INFINITY, f32::INFINITY),
-        size: Pixels(design::TEXT_BODY),
-        line_height: text::LineHeight::Absolute(Pixels(design::LINE_BODY)),
+        size: Pixels(design::text_body()),
+        line_height: text::LineHeight::Absolute(Pixels(design::line_body())),
         font: cosmic::font::default(),
         align_x: text::Alignment::Left,
         align_y: iced::alignment::Vertical::Top,
@@ -1114,9 +1114,19 @@ impl Cagents {
                 Some(sidebar::PaneRowPlace::InProgress) => {
                     self.sidebar_state.unfold_in_progress();
                 }
-                None => {}
+                Some(sidebar::PaneRowPlace::OtherFolders) | None => {}
             }
             if self.visible_sidebar_rows().contains(&row) {
+                return Some(row);
+            }
+            // No project's row can stand in for a pane outside them all.
+            if self
+                .sidebar_model
+                .other_folders
+                .iter()
+                .any(|other| row == sidebar::SelectionRow::Card(other.id))
+            {
+                self.sidebar_state.show_every_row();
                 return Some(row);
             }
         }
@@ -3607,6 +3617,8 @@ impl Cagents {
                 Some(Message::Landing(
                     super::keyboard_focus::LandingEvent::Typed(id),
                 ))
+            } else if let Some(message) = self.candidate_tab_key(id, event) {
+                Some(message)
             } else {
                 crate::interaction::is_plain_down(event).then_some(Message::FocusCard(id))
             }
@@ -3742,7 +3754,7 @@ impl Cagents {
                     .spacing(0.0),
             )
             .padding(Padding::ZERO.right(space::XXS));
-            body = body.tab_actions(actions, &region, focused, tab_hovered);
+            body = body.tab_actions(actions, &region, id, focused, tab_hovered);
         }
         let tab_content: Element<'_, Message> = match stop_dictating {
             Some(mic) => widget::row::with_children(vec![body.into(), mic])

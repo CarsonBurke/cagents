@@ -35,6 +35,16 @@ const UNCACHE_BYTES: u64 = 16 << 20;
 #[cfg(feature = "host")]
 const UNCACHE_SAID_BYTES: u64 = 1 << 20;
 
+/// The task of a conversation that another session started as its agent. That
+/// session wrote it, so it is never shown as the reader's.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Task {
+    /// What the session that gave it is called.
+    pub from: String,
+    /// An excerpt, as the prompts are kept.
+    pub text: String,
+}
+
 /// What the picker shows of a conversation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
@@ -58,20 +68,27 @@ pub struct Summary {
     /// What the reader asked across the conversation, a message to a line,
     /// bounded, for search.
     pub asked: String,
+    /// What it was started with, when another session started it. A device's
+    /// older daemon sends none. The last field, for [`Scan::from_saved`].
+    #[serde(default)]
+    pub task: Option<Task>,
 }
 
 impl Summary {
     /// The conversation's title: its name, or what it was asked, as its chat
-    /// calls it.
+    /// calls it, or else the task another session gave it.
     pub fn title(&self) -> Option<String> {
+        use crate::workspace_model::request_title;
         self.name
             .clone()
             .or_else(|| self.request.clone())
-            .or_else(|| crate::workspace_model::request_title(self.first_prompt.as_deref()?))
+            .or_else(|| request_title(self.first_prompt.as_deref()?))
+            .or_else(|| request_title(&self.task.as_ref()?.text))
     }
 
+    /// The messages the reader wrote, the replies and the task.
     pub fn messages(&self) -> u32 {
-        self.prompts + self.replies
+        self.prompts + self.replies + u32::from(self.task.is_some())
     }
 }
 
@@ -95,10 +112,23 @@ pub struct Scan {
     /// The user set a Codex goal whose text is in a record still to come,
     /// which a later read may be the one to reach.
     long_goal_asked: bool,
+    /// The last field, for [`Scan::from_saved`].
     found: Summary,
 }
 
 impl Scan {
+    /// Reads a scan as [`postcard`] saved it. One saved before there was a
+    /// [`Summary::task`] ends where that is now, and is read as without one.
+    #[cfg(feature = "host")]
+    pub(crate) fn from_saved(mut bytes: Vec<u8>) -> Option<Self> {
+        postcard::from_bytes(&bytes)
+            .or_else(|_| {
+                bytes.push(0);
+                postcard::from_bytes(&bytes)
+            })
+            .ok()
+    }
+
     /// The conversation, once the transcript declared one that resumes.
     pub fn summary(&self) -> Option<&Summary> {
         matches!(self.identity, Some(Some(_))).then_some(&self.found)
@@ -699,14 +729,7 @@ impl<'a> Records<'a> {
                 }
                 let message = &value["message"];
                 match message["role"].as_str() {
-                    Some("user") => {
-                        let content = &message["content"];
-                        if let Some(prompt) = content_text(content)
-                            .and_then(|text| clean_prompt(Provider::Omp, &text))
-                        {
-                            self.prompt(prompt, contains_image(content));
-                        }
-                    }
+                    Some("user") => self.message(&message["content"]),
                     Some("assistant") => {
                         self.scan.found.replies += 1;
                         if self.said.is_some()
@@ -835,11 +858,7 @@ impl<'a> Records<'a> {
         if let Some(branch) = text(&value["gitBranch"]) {
             self.scan.found.branch = Some(branch);
         }
-        if let Some(prompt) =
-            content_text(content).and_then(|text| clean_prompt(Provider::Claude, &text))
-        {
-            self.prompt(prompt, contains_image(content));
-        }
+        self.message(content);
     }
 
     fn codex(&mut self, value: &Value) {
@@ -853,14 +872,7 @@ impl<'a> Records<'a> {
             (Some("event_msg"), Some("item_completed")) => {
                 let item = &payload["item"];
                 match item["type"].as_str() {
-                    Some("UserMessage") => {
-                        let content = &item["content"];
-                        if let Some(prompt) = content_text(content)
-                            .and_then(|text| clean_prompt(Provider::Codex, &text))
-                        {
-                            self.prompt(prompt, contains_image(content));
-                        }
-                    }
+                    Some("UserMessage") => self.message(&item["content"]),
                     Some("AgentMessage") => {
                         self.scan.found.replies += 1;
                         if let Some(reply) = content_text(&item["content"]) {
@@ -872,14 +884,7 @@ impl<'a> Records<'a> {
                 }
             }
             // Earlier Codex versions report messages as events of their own.
-            (Some("event_msg"), Some("user_message")) => {
-                if let Some(prompt) = payload["message"]
-                    .as_str()
-                    .and_then(|text| clean_prompt(Provider::Codex, text))
-                {
-                    self.prompt(prompt, false);
-                }
-            }
+            (Some("event_msg"), Some("user_message")) => self.message(&payload["message"]),
             // A goal the user set is recorded only as a message to the model.
             (Some("response_item"), Some("message")) if payload["role"] == "user" => {
                 match content_text(&payload["content"])
@@ -937,6 +942,18 @@ impl<'a> Records<'a> {
             && let Some(reply) = content_text(&value["message"]["content"])
         {
             self.hear(false, &reply);
+        }
+    }
+
+    /// Reads a message recorded as the user's: what the reader wrote or, before
+    /// they wrote anything, the task of the session that started this one.
+    fn message(&mut self, content: &Value) {
+        if let Some(prompt) =
+            content_text(content).and_then(|text| clean_prompt(self.provider, &text))
+        {
+            self.prompt(prompt, contains_image(content));
+        } else if self.scan.found.prompts == 0 && self.scan.found.task.is_none() {
+            self.scan.found.task = task(content);
         }
     }
 
@@ -1084,17 +1101,38 @@ fn content_text(content: &Value) -> Option<String> {
     (!joined.trim().is_empty()).then_some(joined)
 }
 
-/// What the user wrote, without the context wrapped around it, or `None`
-/// for a message that is only context or that another session sent.
-pub fn clean_prompt(provider: Provider, text: &str) -> Option<String> {
+/// The task that a message from the session that started this one gives.
+fn task(content: &Value) -> Option<Task> {
+    let parts = content.as_array().into_iter().flatten().take(32);
+    content
+        .as_str()
+        .into_iter()
+        .chain(parts.filter_map(|part| part["text"].as_str()))
+        .find_map(|text| {
+            crate::agent_execution::mailbox::looks_like_owners(without_reminders(text).trim())
+        })
+        .map(|message| Task {
+            from: message.from,
+            text: excerpt(&message.body),
+        })
+}
+
+/// `text` without the reminders that may be wrapped around or inside it.
+fn without_reminders(text: &str) -> String {
     let mut text = text.to_owned();
-    // Reminders may be wrapped around or inside what the user wrote.
     while let Some(start) = text.find("<system-reminder>") {
         let end = text[start..]
             .find("</system-reminder>")
             .map_or(text.len(), |end| start + end + "</system-reminder>".len());
         text.replace_range(start..end, "");
     }
+    text
+}
+
+/// What the user wrote, without the context wrapped around it, or `None`
+/// for a message that is only context or that another session sent.
+pub fn clean_prompt(provider: Provider, text: &str) -> Option<String> {
+    let text = without_reminders(text);
     let trimmed = text.trim();
     if trimmed.is_empty()
         || harness::opens(trimmed)
@@ -1292,7 +1330,7 @@ mod tests {
     #[test]
     fn a_message_from_another_session_is_not_the_users() {
         let report = "[cagents message from Builder (1a2b3c4d)]\nThe release is blocked\n[Reply in a shell: cagents reply 5e6f7a8b \"…\"]";
-        let owner = "[cagents message from Builder (1a2b3c4d); it started you as its agent]\nCheck the release\n[Your final answer this turn is the result they read]";
+        let owner = "[cagents task from Builder (1a2b3c4d)]\nCheck the release\n[Your final answer goes to them]";
         let long = report.replace("release", &"release ".repeat(8 * 1024));
         let mut quoted = report.to_owned();
         quoted.push_str("\nWhat does this mean?");
@@ -1321,6 +1359,200 @@ mod tests {
             Some(quoted.as_str()),
             "the user wrote on below what they pasted"
         );
+    }
+
+    const TASK: &str = "[cagents task from session 1a2b3c4d \"coordinator\"]\nPort the config parser\n\nKeep the old names.\n[Your final answer goes to them]";
+    /// As earlier versions worded it, which saved conversations keep.
+    const EARLIER_TASK: &str = "[cagents message from session 1a2b3c4d \"coordinator\"; it started you as its agent]\nPort the config parser\n\nKeep the old names.\n[Your final answer this turn is the result they read]";
+
+    /// An agent's task comes from the session that started it, whichever
+    /// provider keeps it. It names the conversation and is never the reader's.
+    #[test]
+    fn a_task_from_the_session_that_started_it_names_the_conversation() {
+        let meta =
+            json!({"type":"session_meta","payload":{"id":ID,"cwd":"/work/api","source":"cli"}});
+        let sealed = TASK.replace(
+            "to them]",
+            "to them · seal 0123456789abcdef0123456789abcdef]",
+        );
+        for (provider, records) in [
+            (Provider::Claude, vec![claude_user(json!(TASK))]),
+            (Provider::Claude, vec![claude_user(json!(sealed))]),
+            (Provider::Claude, vec![claude_user(json!(EARLIER_TASK))]),
+            (
+                Provider::Claude,
+                vec![claude_user(json!([
+                    {"type":"text","text":"<system-reminder>ctx</system-reminder>"},
+                    {"type":"text","text":TASK}]))],
+            ),
+            (
+                Provider::Codex,
+                vec![
+                    meta.clone(),
+                    json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+                        "type":"UserMessage","content":[{"type":"text","text":TASK}]}}}),
+                ],
+            ),
+            (
+                Provider::Codex,
+                vec![
+                    meta,
+                    json!({"type":"event_msg","payload":{"type":"user_message","message":TASK}}),
+                ],
+            ),
+            (
+                Provider::Omp,
+                vec![
+                    json!({"type":"session","id":ID,"cwd":"/work/api"}),
+                    json!({"type":"message","message":{"role":"user","content":[
+                        {"type":"text","text":TASK}]}}),
+                ],
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("t.jsonl");
+            write(&path, &records);
+            let scan = read(provider, &path, None);
+            let summary = scan.summary().unwrap();
+            assert_eq!(summary.title().as_deref(), Some("Port the config parser"));
+            assert_eq!(
+                summary.task,
+                Some(Task {
+                    from: "coordinator".into(),
+                    text: "Port the config parser\n\nKeep the old names.".into(),
+                })
+            );
+            assert_eq!(
+                (&summary.first_prompt, &summary.last_prompt, summary.prompts),
+                (&None, &None, 0)
+            );
+            assert_eq!(summary.asked, "");
+            assert_eq!(summary.messages(), 1);
+        }
+    }
+
+    /// Only the first is the task, and what the reader writes afterwards names
+    /// the conversation as it names its chat.
+    #[test]
+    fn a_task_stays_beside_what_the_reader_writes_later() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("t.jsonl");
+        write(
+            &path,
+            &[claude_user(json!(TASK)), claude_reply("Which names?")],
+        );
+        let first = read(Provider::Claude, &path, None);
+        // As the catalog keeps it until the transcript grows.
+        let kept: Scan = postcard::from_bytes(&postcard::to_stdvec(&first).unwrap()).unwrap();
+        write(
+            &path,
+            &[
+                claude_user(json!(TASK.replace("Port the", "Now test the"))),
+                claude_user(json!("Rename the login fields as well")),
+                claude_reply("Done."),
+            ],
+        );
+        let scan = read(Provider::Claude, &path, Some(&kept));
+        let summary = scan.summary().unwrap();
+        assert!(
+            summary
+                .task
+                .as_ref()
+                .unwrap()
+                .text
+                .starts_with("Port the config parser")
+        );
+        assert_eq!(
+            summary.first_prompt.as_deref(),
+            Some("Rename the login fields as well")
+        );
+        assert_eq!(
+            summary.title().as_deref(),
+            Some("Rename the login fields as well")
+        );
+        assert_eq!((summary.prompts, summary.messages()), (1, 4));
+    }
+
+    /// A conversation the reader opened was not started with what a session
+    /// sent it later, nor is any other session's message a task.
+    #[test]
+    fn only_the_session_that_started_it_gives_a_conversation_its_task() {
+        let mail = "[cagents message from session 1a2b3c4d \"Builder\"]\nThe release is blocked\n[Reply in a shell: cagents reply 5e6f7a8b \"…\"]";
+        for records in [
+            [
+                claude_user(json!("Fix the token refresh race")),
+                claude_user(json!(TASK)),
+            ],
+            [claude_user(json!(mail)), claude_reply("Noted.")],
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("t.jsonl");
+            write(&path, &records);
+            let scan = read(Provider::Claude, &path, None);
+            assert_eq!(scan.summary().unwrap().task, None);
+        }
+    }
+
+    /// What the message store keeps of a transcript, as versions before there
+    /// were tasks saved it and as they read what this one saves.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_place_from_before_tasks_is_gone_on_from() {
+        let mut before = vec![42, 7, 1, 1, 36];
+        before.extend_from_slice(ID.as_bytes());
+        before.extend_from_slice(b"\x05/work");
+        // Three titles, the directories and whether a goal was asked for, then
+        // the summary: twelve fields, all of them empty.
+        before.extend_from_slice(&[0; 5]);
+        before.extend_from_slice(&[0; 12]);
+        let read = Scan::from_saved(before.clone()).unwrap();
+        assert_eq!((read.offset, read.boundary), (42, 7));
+        assert_eq!(read.conversation(), Some(ID));
+        assert_eq!(read.found, Summary::default());
+
+        // An earlier version stops at its own last field.
+        let now = postcard::to_stdvec(&read).unwrap();
+        assert_eq!(now.strip_suffix(&[0]), Some(before.as_slice()));
+
+        assert!(Scan::from_saved(before[..before.len() - 1].to_vec()).is_none());
+    }
+
+    /// A device's daemon and a window of another version tell each other of a
+    /// conversation in the JSON of the listing.
+    #[test]
+    fn a_summary_is_read_by_and_from_versions_without_tasks() {
+        const BEFORE: &str = r#"{"id":"f0e49307-af96-4edd-b23f-60b185fe4fea","directory":"/work/api","branch":"fix-auth","model":null,"name":null,"first_prompt":"Fix it","request":"Fix it","last_prompt":"Fix it","last_reply":"Done.","prompts":1,"replies":1,"asked":"Fix it"}"#;
+        /// What such a version reads.
+        #[derive(Serialize, Deserialize)]
+        struct Earlier {
+            id: String,
+            directory: PathBuf,
+            branch: Option<String>,
+            model: Option<String>,
+            name: Option<String>,
+            first_prompt: Option<String>,
+            #[serde(default)]
+            request: Option<String>,
+            last_prompt: Option<String>,
+            last_reply: Option<String>,
+            prompts: u32,
+            replies: u32,
+            asked: String,
+        }
+        let mut summary: Summary = serde_json::from_str(BEFORE).unwrap();
+        assert_eq!(summary.task, None);
+        assert_eq!((summary.id.as_str(), summary.messages()), (ID, 2));
+
+        summary.task = Some(Task {
+            from: "coordinator".into(),
+            text: "Port the config parser".into(),
+        });
+        let sent = serde_json::to_string(&summary).unwrap();
+        assert!(sent.ends_with(
+            r#","asked":"Fix it","task":{"from":"coordinator","text":"Port the config parser"}}"#
+        ));
+        let earlier: Earlier = serde_json::from_str(&sent).unwrap();
+        assert_eq!(serde_json::to_string(&earlier).unwrap(), BEFORE);
     }
 
     /// The head read stops at the first prompt `accept` takes, passing over

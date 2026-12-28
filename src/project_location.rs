@@ -11,11 +11,10 @@ use crate::repository::{WorktreeRecord, stable_worktree_id, worktree_birth_time}
 use crate::{git_requirement, model::ProjectKind, workspace_model::primary_checkout};
 
 use cagents_repository::git_read;
-pub(crate) use cagents_repository::project_location::GIT_REPOSITORY_ENVIRONMENT;
 use cagents_repository::project_location::named_git_directory;
 pub use cagents_repository::project_location::{
-    GitDirectories, claimed_repository, common_directory, files_written, find_common_directory,
-    git_directories, own_git_directory, recorded_repository,
+    GIT_REPOSITORY_ENVIRONMENT, GitDirectories, claimed_repository, common_directory,
+    files_written, find_common_directory, git_directories, own_git_directory, recorded_repository,
 };
 
 #[derive(Debug, PartialEq, Eq)]

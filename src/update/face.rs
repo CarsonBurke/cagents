@@ -100,6 +100,9 @@ pub struct Here {
 #[serde(default)]
 pub struct Offer {
     pub version: String,
+    /// Whether only those who chose to get nightlies are offered it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub nightly: bool,
     /// The address of its release notes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
@@ -356,6 +359,11 @@ impl Status {
         let here = &self.here;
         if let Some(button) = self.button() {
             match button {
+                Button::Update { version }
+                    if self.offer.as_ref().is_some_and(|offer| offer.nightly) =>
+                {
+                    format!("Nightly {version} is ready")
+                }
                 Button::Update { version } => format!("{version} is ready"),
                 going @ (Button::Updating { .. } | Button::GoingBack { .. }) => going.label(),
             }
@@ -426,7 +434,7 @@ mod tests {
         status.here.preparing = None;
         status.offer = Some(Offer {
             version: "0.2.21".into(),
-            notes: None,
+            ..Offer::default()
         });
         assert_eq!(status.button().unwrap().label(), "Update to 0.2.21");
         assert_eq!(status.stands(), "0.2.21 is ready");
@@ -641,6 +649,27 @@ mod tests {
         assert!(status.exceptions().is_empty());
     }
 
+    /// A window and a service of different versions say what they know.
+    #[test]
+    fn a_nightly_that_is_ready_is_called_one() {
+        // As 0.2.21 says it, and as this version does of a release for everybody.
+        let plain = r#"{"revision":"a","here":{"running":"0.2.21"},"offer":{"version":"0.2.22"}}"#;
+        let mut status: Status = serde_json::from_str(plain).unwrap();
+        assert_eq!(status.stands(), "0.2.22 is ready");
+        assert_eq!(serde_json::to_string(&status).unwrap(), plain);
+        status.offer.as_mut().unwrap().nightly = true;
+        assert_eq!(status.stands(), "Nightly 0.2.22 is ready");
+        assert_eq!(status.button().unwrap().label(), "Update to 0.2.22");
+        let said = serde_json::to_string(&status).unwrap();
+        assert_eq!(
+            said,
+            r#"{"revision":"a","here":{"running":"0.2.21"},"offer":{"version":"0.2.22","nightly":true}}"#
+        );
+        assert_eq!(serde_json::from_str::<Status>(&said).unwrap(), status);
+        status.here.updating = Some("0.2.22".into());
+        assert_eq!(status.stands(), "Updating to 0.2.22");
+    }
+
     #[test]
     fn stands_reports_skipped_version_instead_of_up_to_date() {
         let mut status = running("0.2.20");
@@ -683,7 +712,7 @@ mod tests {
         status.here.preparing = None;
         status.offer = Some(Offer {
             version: "0.2.22".into(),
-            notes: None,
+            ..Offer::default()
         });
         assert_eq!(status.stands(), "0.2.22 is ready");
         assert!(!status.has_trouble());

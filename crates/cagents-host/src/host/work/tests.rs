@@ -282,6 +282,8 @@ fn git(root: &Path, arguments: impl IntoIterator<Item = impl AsRef<std::ffi::OsS
             "user.email=test@example.invalid",
         ])
         .args(["-c", "commit.gpgsign=false"])
+        // Which a commit starts, and which prunes and locks here on its own.
+        .args(["-c", "maintenance.auto=false"])
         .args(arguments)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")

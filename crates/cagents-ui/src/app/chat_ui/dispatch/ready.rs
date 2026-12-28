@@ -39,11 +39,20 @@ impl Cagents {
         }
         // Drain replica-only debt while the current start phase still
         // supplies the snapshot's admission projection. Recovery below
-        // can commit identity authority without a complete snapshot.
-        if matches!(self.chat_ui.phases.get(&target.card),
-            Some(Phase::Starting(attempt)) if attempt.target == target)
+        // can commit identity authority without a complete snapshot, for a
+        // card that storage may hold as closed until the deferred save of its
+        // reopening.
+        if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.get(&target.card)
+            && attempt.target == target
         {
-            self.materialize_replica_snapshot();
+            // A move to another account starts as the replacement already.
+            if attempt.recovery.is_some()
+                || matches!(&result, Ok(handle) if handle.session() != attempt.session)
+            {
+                self.save_deferred();
+            } else {
+                self.materialize_replica_snapshot();
+            }
         }
         let Some(Phase::Starting(mut attempt)) = self
             .chat_ui
@@ -461,11 +470,26 @@ impl Cagents {
                         && runtime.session.id == session.id
                         && runtime.session.owned_codex_listener.is_some();
                     let mut asked_back = Vec::new();
-                    if previous.exited
-                        || runtime.resume_failed
-                        || other_daemon
-                        || resumed_source.is_some()
-                    {
+                    let ended =
+                        previous.exited || runtime.resume_failed || resumed_source.is_some();
+                    // One daemon goes on from another under the same proof, by
+                    // its turn. Only a provider in a process of its own lives
+                    // on, and one started in its place counts its turns anew.
+                    let provider_ran_on = !ended
+                        && if attempt.session.native_continuity.retains_provider()
+                            && session.native_continuity.retains_provider()
+                        {
+                            !snapshot.ready || snapshot.turn_generation >= previous.turn_generation
+                        } else {
+                            let last = runtime.handle().and_then(|handle| handle.run().turn);
+                            !other_daemon && last.is_none_or(|last| Some(last) == handle.run().turn)
+                        };
+                    // What went over the lost connection goes again, where the
+                    // chat can tell what it has.
+                    let goes_again = runtime.reconnects_quietly()
+                        || runtime.commands.has_put_off()
+                        || runtime.commands.awaits_chat();
+                    if ended || other_daemon {
                         runtime.end_recalls(&previous);
                         for message in runtime.waiting_messages_in(&previous) {
                             if !waiting.iter().any(|saved| saved.id == message.id) {
@@ -473,7 +497,7 @@ impl Cagents {
                             }
                         }
                     } else {
-                        runtime.doubt_recalls();
+                        runtime.doubt_recalls(goes_again);
                         // What the daemon says of them already is taken here:
                         // a chat out of sight reads no snapshot until shown.
                         runtime.settle_recalls(&snapshot);
@@ -505,6 +529,12 @@ impl Cagents {
                     let folder_still_missing = attempt.intent == chat::Intent::Start
                         && stopped::missing_folder(&previous).is_some()
                         && stopped::missing_folder(&snapshot).is_some();
+                    if runtime.target != target && runtime.awaits_edited() {
+                        self.chat_ui.editing.remove(&target.card);
+                    }
+                    if runtime.target != target {
+                        runtime.typed_as = Some(runtime.target);
+                    }
                     runtime.retarget(target);
                     runtime.changes.reconnected();
                     runtime.connection = Connection::Live(handle);
@@ -519,11 +549,14 @@ impl Cagents {
                     runtime.set_disconnected(false);
                     let cleared_previous = previous_session.id;
                     let cleared_current = session.id;
-                    // Whatever the old handle was still sending may or
-                    // may not have arrived, so it is shown as not
-                    // confirmed, and the daemon is asked. What still
-                    // waited behind it comes back to the composer.
-                    if let Some(mut pending) = runtime.commands.doubt_in_flight() {
+                    // Whatever the old handle was still sending may or may
+                    // not have arrived. It goes again under the key this
+                    // chat knows it by. Else it is shown as not confirmed,
+                    // the daemon is asked, and what still waited behind it
+                    // comes back to the composer.
+                    if !(goes_again && cleared_previous == cleared_current)
+                        && let Some(mut pending) = runtime.commands.doubt_in_flight()
+                    {
                         runtime.let_go_as_unconfirmed(&mut pending);
                     }
                     let current = runtime.current_daemon_run();
@@ -539,13 +572,17 @@ impl Cagents {
                             .mark_unconfirmed_lost_before_restart(current.as_ref(), false);
                     }
                     runtime.commands.ask_all_unconfirmed_again();
-                    let after = runtime.commands.reconnecting_draft_position();
-                    runtime.doubt_sent_answers();
-                    let unsent = runtime.commands.abandon();
-                    if !unsent.is_empty() {
-                        runtime.restore_outgoing(unsent);
-                        if let Some(after) = after {
-                            runtime.await_reconnected_draft_echo(&previous_session, after);
+                    if goes_again {
+                        runtime.commands.chat_is_back(provider_ran_on);
+                    } else {
+                        let after = runtime.commands.reconnecting_draft_position();
+                        runtime.doubt_sent_answers();
+                        let unsent = runtime.commands.abandon();
+                        if !unsent.is_empty() {
+                            runtime.restore_outgoing(unsent);
+                            if let Some(after) = after {
+                                runtime.await_reconnected_draft_echo(&previous_session, after);
+                            }
                         }
                     }
                     // Request generations belong to the old handle. A
@@ -567,6 +604,7 @@ impl Cagents {
                         runtime.terminal_handoff_stopped = false;
                     }
                     runtime.start_blocked = None;
+                    runtime.withdraw_declined_send();
                     if !keeps_place {
                         runtime.logical_prose.release();
                     }
@@ -715,6 +753,9 @@ impl Cagents {
                     && session.launch.session_id == attempt.session.launch.session_id;
                 let same_chat_id = session.id == attempt.session.id;
                 self.chat_ui.explicit_starts.remove(&target.card);
+                if account_source.is_some() {
+                    self.chat_ui.terminal_origin_cards.remove(&target.card);
+                }
                 self.resolve_notice(NoticeKey::ChatAttach(target.card));
                 if account_source.is_some()
                     || resumed_source.is_some()
@@ -854,6 +895,21 @@ impl Cagents {
                     // Otherwise it waits for the resumed provider's first
                     // ready Wake::Changed.
                 }
+                let put_off = match self.chat_card_runtime_mut(target) {
+                    Some(runtime) if !disconnected && runtime.commands.awaits_chat() => {
+                        let ended = runtime.snapshot.exited && !runtime.silently_parked();
+                        if ended || runtime.snapshot.read_only_reason.is_some() {
+                            self.give_up_put_off(target)
+                        } else if runtime.snapshot.ready || runtime.snapshot.exited {
+                            self.go_again(target, idle_resume_action.take())
+                        } else {
+                            // It goes with the provider's first ready
+                            // Wake::Changed.
+                            Task::none()
+                        }
+                    }
+                    _ => Task::none(),
+                };
                 let stop_returned = if let Some(stop_target) = stop_target
                     && stop_confirmed
                     && self.chat_runtime(target).is_some_and(|runtime| {
@@ -930,6 +986,7 @@ impl Cagents {
                 Task::batch([
                     self.observe_update_resume_advance(target.card),
                     self.check_update_resume_history(),
+                    put_off,
                     submitted,
                     disconnect_task,
                     if keeps_place {
@@ -949,6 +1006,8 @@ impl Cagents {
                     queue_cleanup,
                     self.list_chat_models(target.card),
                     self.ask_stops_left_running(target),
+                    self.ask_edits(target),
+                    self.ask_after_stop(target, true),
                     self.ask_unconfirmed(target),
                     self.dispatch_queued(target),
                     self.show_refusal_on_reopen(target.card),
@@ -989,15 +1048,18 @@ impl Cagents {
                         Provider::Antigravity,
                         &attempt.session.launch.recipe,
                     );
+                let shared_source = match self.cards.get(&target.card) {
+                    Some(CardRuntime::Chat(runtime)) => runtime
+                        .queued
+                        .as_ref()
+                        .and_then(|queued| queued.shared_source.clone()),
+                    _ => None,
+                };
+                self.unqueue_draft(target.card);
                 let mut returning = None;
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
-                    returning = runtime.queued.as_ref().and_then(|queued| {
-                        queued
-                            .shared_source
-                            .clone()
-                            .map(|source| (runtime.target, queued.draft.clone(), source))
-                    });
-                    runtime.unqueue();
+                    returning = shared_source
+                        .map(|source| (runtime.target, runtime.session.clone(), source));
                     runtime.capacity_refusal = (failure.recovery == chat::Recovery::Capacity)
                         .then(|| failure.message.clone());
                     runtime.missing_cli_failure =
@@ -1242,7 +1304,7 @@ impl Cagents {
                     // the actor the resume may already have ended.
                     runtime.resume_failed =
                         attempt.intent == chat::Intent::Resume && runtime.resumes_in_place();
-                    let restored_waiting = runtime.set_disconnected(!runtime.resume_failed);
+                    runtime.set_disconnected(!runtime.resume_failed);
                     if failure.recovery == chat::Recovery::Fresh {
                         // Connecting again wouldn't help, so the pane's line
                         // offers a new chat instead.
@@ -1270,18 +1332,19 @@ impl Cagents {
                     {
                         runtime.clear_stop_on_return();
                     }
-                    if restored_waiting {
-                        self.persist();
-                    }
                     self.end_idle_resume(target);
-                    if !quiet {
+                    let given_up = if quiet {
+                        Task::none()
+                    } else {
                         self.observe_agent_activity_for_card(target.card, None);
-                    }
-                    if coming_up {
+                        self.give_up_put_off(target)
+                    };
+                    let coming_up = if coming_up {
                         self.chat_still_coming_up(target.card, Instant::now())
                     } else {
                         Task::none()
-                    }
+                    };
+                    Task::batch([given_up, coming_up])
                 } else if matches!(
                     self.card_state(target.card).map(|state| &state.kind),
                     Some(CardKind::Chat(_))

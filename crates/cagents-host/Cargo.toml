@@ -1,7 +1,7 @@
 [package]
 name = "cagents-host"
 # The daemon ships in every release, so it carries the product version.
-version = "0.2.23"
+version = "0.2.25"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"
@@ -46,6 +46,8 @@ cagents-source-control = { path = "../cagents-source-control", features = ["host
 cagents-fixture-workspace = { path = "../cagents-fixture-workspace" }
 cagents = { path = "../..", default-features = false, features = ["host"] }
 cagents-daemon-process = { path = "../cagents-daemon-process" }
+cagents-project-trust = { path = "../cagents-project-trust" }
+cagents-pull-request-signals = { path = "../cagents-pull-request-signals" }
 cagents-window-store = { path = "../cagents-window-store", features = ["host"] }
 cagents-chat-host = { path = "../cagents-chat-host", default-features = false }
 cagents-git-watch = { path = "../cagents-git-watch" }

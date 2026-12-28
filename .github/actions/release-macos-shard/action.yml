@@ -1,5 +1,5 @@
 name: Build Apple Silicon release shard
-description: Restore caches, build one Apple Silicon release shard (ui or core), and upload its artifact, warm target, and timings.
+description: Build one part of the Apple Silicon release (ui or core) and keep it, with its warm target and timings. Package and verify the release if the other part is there.
 
 inputs:
   shard:
@@ -8,29 +8,20 @@ inputs:
   runner:
     description: macOS runner image (macos-15 or macos-26)
     required: true
-  retry:
-    description: Whether this is a wave-2 retry shard ('true' or 'false')
-    required: false
-    default: 'false'
   commit:
     description: Exact commit SHA being built
     required: true
-  admitted_version:
-    description: Admitted tag version (empty on workflow_dispatch)
-    required: false
-    default: ''
-  qualify_commit:
-    description: Qualified commit output (non-empty on workflow_dispatch)
-    required: false
-    default: ''
   github_token:
-    description: GitHub token for reading warm artifacts
+    description: GitHub token for reading artifacts
     required: true
 
 outputs:
   artifact_id:
     description: Uploaded shard artifact ID
     value: ${{ steps.upload.outputs.artifact-id }}
+  broken:
+    description: "'true' if the compiler rejected the code, so that no other Mac can build it either"
+    value: ${{ steps.build.outputs.broken }}
 
 runs:
   using: composite
@@ -87,7 +78,7 @@ runs:
         GH_TOKEN: ${{ inputs.github_token }}
         COMMIT: ${{ inputs.commit }}
         WARM_KEY: ${{ inputs.runner }}-${{ inputs.shard }}
-        RENEWS: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && '1' || '' }}
+        RENEWS: ${{ github.ref == 'refs/heads/main' && '1' || '' }}
       run: |
         builder=$(.github/release-macos-steps warm-builder)
         python3 -I -B -c 'import subprocess, sys; sys.exit(subprocess.run(sys.argv[2:], timeout=int(sys.argv[1])).returncode)' 420 \
@@ -102,7 +93,6 @@ runs:
       id: build
       shell: bash
       env:
-        ADMITTED_VERSION: ${{ inputs.admitted_version }}
         COMMIT: ${{ inputs.commit }}
         SHARD: ${{ inputs.shard }}
         CARGO_TARGET_DIR: ${{ runner.temp }}/macos-target
@@ -113,7 +103,7 @@ runs:
       run: .github/release-macos-steps build-shard
 
     - name: Save the Apple Silicon Cargo registry cache
-      if: steps.macos-cargo.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+      if: steps.macos-cargo.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
       continue-on-error: true
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -126,7 +116,7 @@ runs:
         key: release-macos-cargo-v1-${{ inputs.shard }}-${{ inputs.runner }}-${{ hashFiles('Cargo.lock') }}
 
     - name: Save the Apple Silicon Ghostty VT cache
-      if: inputs.shard == 'core' && steps.macos-ghostty-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+      if: inputs.shard == 'core' && steps.macos-ghostty-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
       continue-on-error: true
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -134,7 +124,7 @@ runs:
         key: release-macos-ghostty-vt-v1-zig0.17.1-${{ hashFiles('crates/ghostty-vt-sys/upstream/SHA256SUMS', 'crates/ghostty-vt-sys/build.rs', 'scripts/package-macos', 'install-macos.sh') }}
 
     - name: Save the Apple Silicon sherpa-onnx cache
-      if: inputs.shard == 'core' && steps.macos-sherpa-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+      if: inputs.shard == 'core' && steps.macos-sherpa-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
       continue-on-error: true
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -145,20 +135,41 @@ runs:
       id: upload
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: macos-shard-${{ inputs.shard }}${{ inputs.retry == 'true' && '-retry' || '' }}-${{ inputs.runner }}-${{ github.run_attempt }}
+        name: macos-shard-${{ inputs.shard }}-${{ inputs.runner }}-${{ github.run_attempt }}
         path: ${{ runner.temp }}/macos-shard
         if-no-files-found: error
         compression-level: 0
         overwrite: true
         retention-days: 1
 
+    # On this Mac, as another may not be had. Before the build output is packed,
+    # which nobody waits for.
+    - name: See whether this Mac has the last part
+      id: parts
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        SHARD: ${{ inputs.shard }}
+        ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+      run: .github/release-macos-steps find-parts
+
+    - name: Package and verify the Apple Silicon release
+      if: steps.parts.outputs.ui != ''
+      uses: ./.github/actions/release-macos-bundle
+      with:
+        commit: ${{ inputs.commit }}
+        runner: ${{ inputs.runner }}
+        ui_artifact_id: ${{ steps.parts.outputs.ui }}
+        core_artifact_id: ${{ steps.parts.outputs.core }}
+
+    # Not of code that does not compile: whoever waits learns of that once this ends.
     - name: Pack the build output for later runs
       id: warm-keep
-      if: always() && steps.build.outcome != 'skipped' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !cancelled()
+      if: always() && steps.build.outcome != 'skipped' && steps.build.outputs.broken != 'true' && github.ref == 'refs/heads/main' && !cancelled()
       shell: bash
       continue-on-error: true
       env:
-        COMMIT: ${{ inputs.qualify_commit }}
+        COMMIT: ${{ inputs.commit }}
         WARM_KEY: ${{ inputs.runner }}-${{ inputs.shard }}
       run: |
         test "$(git rev-parse HEAD)" = "$COMMIT"
@@ -190,7 +201,7 @@ runs:
       continue-on-error: true
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: macos-cargo-timings-${{ inputs.shard }}${{ inputs.retry == 'true' && '-retry' || '' }}-${{ inputs.runner }}
+        name: macos-cargo-timings-${{ inputs.shard }}-${{ inputs.runner }}
         path: ${{ runner.temp }}/cargo-timings
         if-no-files-found: ignore
         overwrite: true

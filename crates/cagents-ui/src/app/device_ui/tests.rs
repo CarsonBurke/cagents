@@ -58,7 +58,7 @@ fn file_list_entries() -> Vec<crate::device_service::Entry> {
 
 #[test]
 fn device_file_window_projects_only_nearby_rows_and_clamps_after_reload() {
-    let view = 10.0 * FILE_ROWS.pitch();
+    let view = 10.0 * file_rows().pitch();
     let mut list = FileList::default();
     list.scroll.reported(0.0, view);
     assert_eq!(list.built(0), 0..0);
@@ -66,15 +66,15 @@ fn device_file_window_projects_only_nearby_rows_and_clamps_after_reload() {
 
     // A partially visible first row at a deep offset, with one viewport
     // of overscan on each side.
-    list.scroll.reported(FILE_ROWS.top(12_000) + 1.0, view);
+    list.scroll.reported(file_rows().top(12_000) + 1.0, view);
     assert_eq!(list.built(20_000), 11_990..12_021);
     assert_eq!(list.built(30), 9..30);
     assert_eq!(list.built(3), 0..3);
 
-    list.scroll.reported(FILE_ROWS.top(20_000), view);
+    list.scroll.reported(file_rows().top(20_000), view);
     assert_eq!(list.built(20_000), 19_979..20_000);
 
-    list.scroll.reported(FILE_ROWS.top(20_000), 132.0);
+    list.scroll.reported(file_rows().top(20_000), 132.0);
     assert_eq!(
         list.built(15),
         0..15,
@@ -135,7 +135,7 @@ fn tab_from_a_wheel_scrolled_file_focuses_the_next_file_in_directory_order() {
             Event::Mouse(mouse::Event::WheelScrolled {
                 delta: mouse::ScrollDelta::Pixels {
                     x: 0.0,
-                    y: -FILE_ROWS.top(300),
+                    y: -file_rows().top(300),
                 },
             }),
         ],
@@ -191,7 +191,7 @@ fn directory_reload_keeps_the_mounted_scroll_position_and_focus() {
     app.device_ui.path = path.into();
     app.device_ui
         .replace_file_entries(path.into(), entries.clone());
-    let offset = FILE_ROWS.top(403);
+    let offset = file_rows().top(403);
     let focus = entry_id("file-407.txt");
     drop(app.update_device(Action::FilesScrolled {
         offset,
@@ -2498,7 +2498,7 @@ fn a_refused_link_read_scrolls_the_new_directory_to_the_top() {
     let entries = file_list_entries();
     app.device_ui
         .replace_file_entries("/remote/old".into(), entries.clone());
-    let offset = FILE_ROWS.top(300);
+    let offset = file_rows().top(300);
     drop(app.update_device(Action::FilesScrolled {
         offset,
         height: 680.0,
@@ -4314,8 +4314,18 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     assert!(app.device_ui.worktree_name.is_empty());
     settle(&mut app);
 
-    // Several worktrees delete together, as they do locally.
+    // Selecting the main checkout with one linked worktree leaves the main
+    // checkout out and opens the single-worktree confirmation noting that it
+    // stays; two linked worktrees still open the group confirmation.
     let main_id = app.sidebar_model.project(project_id).unwrap().worktrees[0].id;
+    let second_id = crate::model::WorktreeId::new();
+    app.sidebar_model.projects[0]
+        .worktrees
+        .push(crate::sidebar::SidebarWorktree::from_durable(
+            second_id,
+            main.join(".worktrees/second"),
+            None,
+        ));
     app.status = None;
     crate::app::tests::offer_sidebar_checkouts(&mut app);
     drop(
@@ -4326,6 +4336,40 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     );
     drop(app.update(Message::Sidebar(SidebarAction::ClearRowSelection)));
     for worktree in [main_id, linked_id] {
+        drop(app.update(Message::Sidebar(SidebarAction::SelectRows {
+            row: sidebar::SelectionRow::Worktree(project_id, worktree),
+            intent: sidebar::SelectionIntent::Toggle,
+        })));
+    }
+    drop(app.update(Message::Sidebar(SidebarAction::DeleteSelectedRows)));
+    assert!(!app.device_ui.open);
+    assert!(app.sidebar_selection_ui.dialog.is_none());
+    assert!(app.project_ui.modal_open());
+    {
+        let mut dialog = app
+            .project_dialog_view()
+            .expect("single worktree deletion dialog");
+        let text: Vec<String> = super::super::tests::accessible_nodes(
+            &mut dialog,
+            &super::super::tests::headless_renderer(),
+            iced::Size::new(600.0, 400.0),
+        )
+        .into_iter()
+        .filter_map(|entry| entry.node().label().map(str::to_owned))
+        .collect();
+        assert!(
+            text.iter().any(|line| line.contains("feature")),
+            "expected linked worktree name in dialog: {text:?}"
+        );
+        assert!(
+            text.iter()
+                .any(|line| line.contains("The selected main checkout stays")),
+            "expected left-out main checkout note in dialog: {text:?}"
+        );
+    }
+    dismiss(&mut app);
+    drop(app.update(Message::Sidebar(SidebarAction::ClearRowSelection)));
+    for worktree in [linked_id, second_id] {
         drop(app.update(Message::Sidebar(SidebarAction::SelectRows {
             row: sidebar::SelectionRow::Worktree(project_id, worktree),
             intent: sidebar::SelectionIntent::Toggle,
@@ -5107,7 +5151,9 @@ fn files_opens_the_saved_file_in_this_computers_app() {
     drop(app.update(Message::SystemFileOpened {
         name: "first".into(),
         in_dialog: true,
-        result: Err("no application handles it".into()),
+        result: Err(super::file_ui::NotOpened::Failed(
+            "no application handles it".into(),
+        )),
     }));
     assert_eq!(
         app.device_ui.notice.as_deref(),
@@ -8265,4 +8311,70 @@ fn staying_on_a_device_returns_the_keyboard_to_the_pane() {
     // Its button goes with the banner, and leaves the keyboard nowhere.
     keyboard.update(Message::Device(Action::StayOnDevice));
     assert_eq!(keyboard.focused(), Some(pane));
+}
+
+#[test]
+fn device_file_toolbar_keeps_one_tooltip_wrapper_and_explains_disabled_actions() {
+    fn tree_nodes(tree: &iced::advanced::widget::Tree) -> usize {
+        1 + tree.children.iter().map(tree_nodes).sum::<usize>()
+    }
+
+    let mut app = loaded_file();
+    let renderer = super::super::tests::headless_renderer();
+    let size = iced::Size::new(900.0, 600.0);
+
+    // Dirty and idle: all three toolbar buttons are enabled.
+    let view = app.device_file_viewer();
+    let mut tree = iced::advanced::widget::Tree::new(view.as_widget());
+    let enabled_nodes = tree_nodes(&tree);
+    drop(view);
+
+    // Dirty and busy: all three toolbar buttons disable with "Waiting for the
+    // device" while keeping the same widget tree shape (no nested disabled
+    // tooltip wrapper added around icon_button).
+    app.device_ui.busy = true;
+    let mut busy_view = app.device_file_viewer();
+    tree.diff(busy_view.as_widget_mut());
+    assert_eq!(
+        tree_nodes(&tree),
+        enabled_nodes,
+        "disabling toolbar icon buttons must not add nested tooltip wrappers"
+    );
+    let busy_nodes = super::super::tests::accessible_nodes(&mut busy_view, &renderer, size);
+    for label in [
+        "Discard unsaved changes",
+        "Save on device",
+        "Open in this computer's app",
+    ] {
+        let node = busy_nodes
+            .iter()
+            .map(|entry| entry.node())
+            .find(|entry| entry.label() == Some(label))
+            .unwrap_or_else(|| panic!("missing toolbar button {label:?}"));
+        assert!(node.is_disabled(), "{label} should be disabled while busy");
+        assert_eq!(node.description(), Some("Waiting for the device"));
+    }
+    drop(busy_view);
+
+    // Clean and idle: Save and Discard explain "No unsaved changes"; PopOut is
+    // enabled again.
+    app.device_ui.busy = false;
+    app.device_ui.replace_content_text("original");
+    let mut clean_view = app.device_file_viewer();
+    let clean_nodes = super::super::tests::accessible_nodes(&mut clean_view, &renderer, size);
+    for label in ["Discard unsaved changes", "Save on device"] {
+        let node = clean_nodes
+            .iter()
+            .map(|entry| entry.node())
+            .find(|entry| entry.label() == Some(label))
+            .unwrap_or_else(|| panic!("missing toolbar button {label:?}"));
+        assert!(node.is_disabled(), "{label} should be disabled when clean");
+        assert_eq!(node.description(), Some("No unsaved changes"));
+    }
+    let pop_out = clean_nodes
+        .iter()
+        .map(|entry| entry.node())
+        .find(|entry| entry.label() == Some("Open in this computer's app"))
+        .expect("Open in this computer's app button");
+    assert!(!pop_out.is_disabled());
 }

@@ -818,8 +818,7 @@ exec(compile(SOURCE_DIGESTS, "cargo-offload", "exec"))
 # How far a slot's build output is from a checkout's sources: by the parts of
 # the sources that differ, or were written there since the slot last built
 # the same Cargo command, each weighed by how much a change in it makes Cargo
-# compile again. Leases report this for the selected slot, and the build host
-# uses the post-sync distance for admission's memory forecast.
+# compile again. Leases report this for the selected slot.
 SOURCE_TREES = r'''
 TOOLCHAIN_FILES = (b"rust-toolchain", b"rust-toolchain.toml")
 TARGET_PARTS = (b"src", b"tests", b"benches", b"examples")
@@ -1489,7 +1488,7 @@ def adopt_unit_store(slot, build, epoch):
             for name in (".fingerprint", "build", "examples", "deps"):
                 path = os.path.join(profile, name)
                 if os.path.isdir(path) and not os.path.islink(path):
-                    # This build is a cold one: forecast its memory as such.
+                    # What it built is about to go, so the slot is a cold one.
                     try:
                         os.unlink(os.path.join(slot, BUILT_AT))
                     except FileNotFoundError:
@@ -3188,17 +3187,6 @@ elif command in ("run", "run-client"):
             file.write(text)
         os.chmod(os.path.join(tools, name + ".new"), 0o755)
         os.replace(os.path.join(tools, name + ".new"), os.path.join(tools, name))
-    # How stale the slot's output is for this command, for build-host's
-    # memory forecast: a warm build peaks far below a cold one.
-    environment.pop("CAGENTS_BUILD_DISTANCE", None)
-    try:
-        synced = synced_tree(base)
-        if synced is not None and isinstance(request.get("compiles"), str) and request["compiles"]:
-            environment["CAGENTS_BUILD_DISTANCE"] = str(tree_distance(
-                {group: entry[0] for group, entry in synced.items()}, synced,
-                built_record(base).get(request["compiles"])))
-    except Exception:
-        pass
     admission = ["--shares", str(request.get("shares") or 1)]
     if request.get("admission_seconds") is not None:
         admission += ["--wait-seconds", str(request["admission_seconds"])]
@@ -4425,9 +4413,10 @@ class Offload:
         # an unchanged file is not read again on either, and only the files
         # whose content or permissions differ there are sent.
         record = os.path.join(self.git_directory, LOCAL_DIGESTS) if self.git_directory else None
-        digests, known = source_digests(here, files, load_digests(record) if record else {})
+        # SOURCE_DIGESTS and SOURCE_TREES define these.
+        digests, known = source_digests(here, files, load_digests(record) if record else {})  # noqa: F821
         if record:
-            save_digests(record, known)
+            save_digests(record, known)  # noqa: F821
         trace("digested the sources")
         # One removed since it was listed, such as an editor's swap file, is
         # not sent; one that cannot be read here gets no digest, and rsync
@@ -4443,7 +4432,7 @@ class Offload:
             try:
                 _files, digests = self.digest_sources(top)
                 self.tree = base64.b64encode(zlib.compress(
-                    json.dumps(source_groups(digests)).encode(), 6)).decode()
+                    json.dumps(source_groups(digests)).encode(), 6)).decode()  # noqa: F821
             except (OSError, subprocess.CalledProcessError):
                 self.tree = ""
         return self.tree

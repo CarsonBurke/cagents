@@ -203,7 +203,7 @@ impl Cagents {
             .filter(|(card, _)| {
                 !matches!(
                     self.cards.get(card),
-                    Some(CardRuntime::Chat(runtime)) if runtime.turn_runs()
+                    Some(CardRuntime::Chat(runtime)) if self.turn_runs(*card, runtime)
                 )
             })
             .map(move |(card, wait)| {

@@ -1,20 +1,22 @@
 //! The scope a local socket peer must use when requesting a daemon action.
 
-#[cfg(target_os = "linux")]
-use std::{fs, path::Path};
 use std::{io, os::unix::net::UnixStream};
 
-use cagents::daemon::{
-    PeerCredentials, PinnedProcess, current_uid,
-    holder_registry::Process,
-    hosting::{MAX_ANCESTORS, daemon_executable},
+#[cfg(target_os = "linux")]
+use cagents::{
+    daemon::current_uid,
+    hosted_peer::{MAX_ANCESTORS, is_host, own_pid_namespace},
+};
+use cagents::{
+    daemon::{PeerCredentials, PinnedProcess, holder_registry::Process},
+    hosted_peer::{OwnChildren, is_hosted},
 };
 
 /// Whether the local socket peer must present a session credential before
 /// using user-scoped requests. Unavailable or changing kernel evidence
 /// cannot grant user scope. Ancestry can only restrict a peer.
 pub fn peer_requires_session_authority(socket: &UnixStream, peer: PeerCredentials) -> bool {
-    !matches!(hosted_peer(socket, peer), Ok(false))
+    !matches!(is_hosted(socket, peer, OwnChildren::Hosted), Ok(false))
 }
 
 /// The local socket peer by its identity, read while it is pinned, so that a
@@ -33,91 +35,6 @@ pub fn peer_process(socket: &UnixStream, peer: PeerCredentials) -> io::Result<Pr
     Ok(identity)
 }
 
-enum Ancestor {
-    Pinned(PinnedProcess),
-    #[cfg(target_os = "macos")]
-    Foreign(cagents::pinned_process::ForeignAncestor),
-}
-
-impl Ancestor {
-    fn open(
-        pid: u32,
-        #[cfg_attr(target_os = "linux", allow(unused_variables))] uid: u32,
-    ) -> io::Result<Self> {
-        match PinnedProcess::open(pid) {
-            Ok(process) => Ok(Self::Pinned(process)),
-            #[cfg(target_os = "macos")]
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                cagents::pinned_process::ForeignAncestor::open(pid, uid).map(Self::Foreign)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn parent_pid(&self) -> io::Result<u32> {
-        match self {
-            Self::Pinned(process) => process.parent_pid(),
-            #[cfg(target_os = "macos")]
-            Self::Foreign(process) => process.parent_pid(),
-        }
-    }
-
-    fn is_host(&self, uid: u32) -> io::Result<bool> {
-        match self {
-            Self::Pinned(process) => Ok(process.uid()? == uid && is_host(process)?),
-            #[cfg(target_os = "macos")]
-            Self::Foreign(_) => Ok(false),
-        }
-    }
-}
-
-fn hosted_peer(socket: &UnixStream, peer: PeerCredentials) -> io::Result<bool> {
-    let uid = current_uid();
-    if peer.uid != uid || peer.pid <= 1 {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    #[cfg(target_os = "linux")]
-    if fs::read_link("/proc/self")? != Path::new(&std::process::id().to_string()) {
-        return Err(io::Error::other(
-            "procfs is not in the daemon's PID namespace",
-        ));
-    }
-    let process = PinnedProcess::socket_peer(socket, peer.pid)?;
-    if process.exited()? {
-        return Err(io::ErrorKind::NotFound.into());
-    }
-    // The daemon asks itself too, and nobody hosts it: its supervisor, which is
-    // the parent of one that was started again, only looks like a host.
-    if peer.pid == std::process::id() {
-        return Ok(false);
-    }
-    #[cfg(target_os = "linux")]
-    if super::process_scope::in_session_scope(peer.pid)? {
-        return Ok(true);
-    }
-
-    let mut process = Ancestor::Pinned(process);
-    for _ in 0..MAX_ANCESTORS {
-        let parent = process.parent_pid()?;
-        if parent == std::process::id() {
-            return Ok(true);
-        }
-        if parent == 1 {
-            return Ok(false);
-        }
-        // A peer with invisible ancestry cannot prove that it is external.
-        let ancestor = Ancestor::open(parent, uid)?;
-        if process.parent_pid()? != parent {
-            return Err(io::Error::other("the peer's ancestry changed"));
-        }
-        if ancestor.is_host(uid)? {
-            return Ok(true);
-        }
-        process = ancestor;
-    }
-    Err(io::Error::other("the peer's ancestry is too deep"))
-}
-
 /// A hosted socket peer's processes, from the peer up to the cagents
 /// process that hosts them.
 #[cfg(target_os = "linux")]
@@ -130,6 +47,9 @@ pub struct HostedAncestry {
     /// The holder or daemon process the last of [`Self::processes`] is a
     /// child of.
     pub host: Process,
+    /// Whether [`Self::host`] holds a terminal. This daemon and the helper of
+    /// a chat hold none.
+    pub in_terminal: bool,
 }
 
 /// The processes from a hosted socket peer up to the cagents holder or daemon
@@ -145,11 +65,7 @@ pub fn hosted_ancestry(socket: &UnixStream, peer: PeerCredentials) -> io::Result
     if peer.uid != uid || peer.pid <= 1 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    if fs::read_link("/proc/self")? != Path::new(&std::process::id().to_string()) {
-        return Err(io::Error::other(
-            "procfs is not in the daemon's PID namespace",
-        ));
-    }
+    own_pid_namespace()?;
     // The identity and parent are the pinned process's only while it has not
     // exited: until then its PID cannot name another process.
     let identify = |process: &PinnedProcess| -> io::Result<(Process, u32)> {
@@ -173,33 +89,18 @@ pub fn hosted_ancestry(socket: &UnixStream, peer: PeerCredentials) -> io::Result
             return Err(io::Error::other("the peer's ancestry changed"));
         }
         if parent == std::process::id() || (ancestor.uid()? == uid && is_host(&ancestor)?) {
+            let in_terminal =
+                parent != std::process::id() && ancestor.command_name()? != b"cagents-native";
             let (host, _) = identify(&ancestor)?;
-            return Ok(HostedAncestry { processes, host });
+            return Ok(HostedAncestry {
+                processes,
+                host,
+                in_terminal,
+            });
         }
         process = ancestor;
     }
     Err(io::Error::other("the peer's ancestry is too deep"))
-}
-
-/// Whether `process` runs as a daemon or as a holder of one of its sessions.
-pub(super) fn is_host(process: &PinnedProcess) -> io::Result<bool> {
-    // The ancestor can be a retained holder launched by an earlier daemon.
-    // A normal login ancestor such as sshd can deny executable lookup, so
-    // also recognize the dedicated daemon and holder kernel process names.
-    match process.executable() {
-        Ok(path) if daemon_executable(&path) => return Ok(true),
-        Ok(_) => {}
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
-            ) => {}
-        Err(error) => return Err(error),
-    }
-    Ok(matches!(
-        process.command_name()?.as_slice(),
-        b"cagentsd" | b"cagents-holder" | b"cagents-native"
-    ))
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Shared Apple Silicon release workflow steps for .github/workflows/release.yml
-# so the racing macos-15/macos-26 shard and packaging jobs share one
-# verification, toolchain and packaging path.
+# The steps of the Apple Silicon release jobs (.github/workflows/release-macos.yml).
 set -euo pipefail
 
 PROGRAM=release-macos-steps
@@ -23,14 +21,12 @@ cleanup_mount() {
 }
 
 verify_mounted_dmg() {
-    local dist=$1 version=$2 temp=$3 prefix=$4 check_dmg_sig=${5:-false}
+    local dist=$1 version=$2 temp=$3 prefix=$4
     local archive="cagents-$version-aarch64-apple-darwin.tar.gz"
     local mount app resources
     (cd "$dist" && shasum -a 256 --check --strict SHA256SUMS-macos)
     cmp "$dist/Cagents-$version-arm64.dmg" "$dist/Cagents-arm64.dmg"
-    if [[ $check_dmg_sig == true ]]; then
-        codesign --verify --strict "$dist/Cagents-$version-arm64.dmg"
-    fi
+    codesign --verify --strict "$dist/Cagents-$version-arm64.dmg"
     mount=$(mktemp -d "$temp/$prefix.XXXXXX")
     hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$dist/Cagents-$version-arm64.dmg"
     MOUNTED_DMG=$mount
@@ -45,33 +41,6 @@ verify_mounted_dmg() {
     cmp "$resources/$archive" "$dist/$archive"
     cmp "$resources/install-macos.sh" "$dist/install-macos.sh"
     (cd "$resources" && shasum -a 256 "$archive" install-macos.sh) | cmp - "$resources/SHA256SUMS-macos"
-}
-
-verify_prepared_inner() {
-    local dist="$RUNNER_TEMP/prepared-macos-dist"
-    local archive="cagents-$VERSION-aarch64-apple-darwin.tar.gz"
-    local expected_assets expected_all actual_all actual_entries listed_assets
-    test "$(git rev-parse HEAD)" = "$COMMIT"
-    expected_assets=$(printf '%s\n' "Cagents-$VERSION-arm64.dmg" Cagents-arm64.dmg "$archive" install-macos.sh | LC_ALL=C sort)
-    expected_all=$(printf '%s\n%s\n' "$expected_assets" SHA256SUMS-macos | LC_ALL=C sort)
-    actual_all=$(cd "$dist" && find . -mindepth 1 -maxdepth 1 -type f | sed 's|^\./||' | LC_ALL=C sort)
-    test "$actual_all" = "$expected_all"
-    actual_entries=$(cd "$dist" && find . -mindepth 1 -maxdepth 1 | sed 's|^\./||' | LC_ALL=C sort)
-    test "$actual_entries" = "$expected_all"
-    test -s "$dist/$archive"
-    test -s "$dist/install-macos.sh"
-    test -s "$dist/Cagents-$VERSION-arm64.dmg"
-    listed_assets=$(awk 'length($1) != 64 || $0 !~ /^[0-9a-f]+  [-A-Za-z0-9_.]+$/ { exit 1 } { print $2 }' "$dist/SHA256SUMS-macos" | LC_ALL=C sort)
-    test "$listed_assets" = "$expected_assets"
-    verify_mounted_dmg "$dist" "$VERSION" "$RUNNER_TEMP" cagents-prepared-disk-image true
-}
-
-verify_prepared() {
-    if ! bash -euo pipefail "$0" _verify-prepared-inner; then
-        echo '::warning::The prepared Apple Silicon bundle failed verification. Building from source.'
-        return 0
-    fi
-    echo 'valid=true' >> "$GITHUB_OUTPUT"
 }
 
 install_toolchains() {
@@ -134,7 +103,6 @@ export_clean_source() {
     test "$(git rev-parse HEAD)" = "$COMMIT"
     version=$(sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}' Cargo.toml)
     test -n "$version"
-    test "$version" = "${ADMITTED_VERSION:-$version}"
     SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$COMMIT")
     export SOURCE_DATE_EPOCH
     if [[ -z ${GHOSTTY_VT_CACHE_DIR:-} ]]; then unset GHOSTTY_VT_CACHE_DIR; fi
@@ -163,13 +131,24 @@ export_clean_source() {
     EXPORTED_SOURCE=$source
 }
 
+# Outputs `broken=true` if the compiler rejected the code, as no other Mac would
+# take it. Only errors with a code of the compiler's count: a full disk, a killed
+# compiler or a failed link has none, and may be the machine's fault. So may a crate
+# built before that is missing, damaged or another compiler's, which has these four.
 build_shard() {
+    local log=$RUNNER_TEMP/build-shard.log
     [[ -n ${SHARD:-} ]] || fail 'build-shard requires SHARD'
     export_clean_source
-    (
-        cd "$EXPORTED_SOURCE"
-        VERSION="$EXPORTED_VERSION" scripts/package-macos --stage-only "$RUNNER_TEMP/macos-shard" --subset "$SHARD"
-    )
+    if ! (
+        cd "$EXPORTED_SOURCE" \
+            && VERSION="$EXPORTED_VERSION" scripts/package-macos --stage-only "$RUNNER_TEMP/macos-shard" --subset "$SHARD"
+    ) 2>&1 | tee "$log"; then
+        if grep -Eq '^error\[E[0-9]+\]: ' "$log" && grep -q '^error: could not compile ' "$log" \
+            && ! grep -Eq '^error\[E(0460|0463|0514|0786)\]' "$log"; then
+            echo 'broken=true' >> "$GITHUB_OUTPUT"
+        fi
+        return 1
+    fi
     sysctl vm.swapusage 2>/dev/null || :
 }
 
@@ -189,6 +168,34 @@ package_release() {
     echo "version=$EXPORTED_VERSION" >> "$GITHUB_OUTPUT"
 }
 
+# Outputs the artifact IDs of both parts, `ui` and `core`, if this job's part,
+# ARTIFACT_ID, is newer than the other one: whoever keeps the last part packages
+# both. When a part was built twice, both may be packaged twice, which is harmless.
+find_parts() {
+    local other=ui listed parts='' attempt
+    [[ ${SHARD:-} != ui ]] || other=core
+    for attempt in 1 2 3; do
+        # A part that is missing may only not be listed yet.
+        ((attempt == 1)) || sleep "${CAGENTS_RELEASE_PARTS_DELAY:-5}"
+        listed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100") || continue
+        parts=$(jq -r --arg id "$ARTIFACT_ID" --arg shard "$SHARD" --arg other "$other" '
+            [.artifacts[] | select(.expired == false)] as $all
+            | [$all[] | select((.id | tostring) == $id)][0] as $mine
+            | [$all[] | select(.name | startswith("macos-shard-\($other)-"))] | max_by([.created_at, .id]) as $theirs
+            | if $mine == null then empty
+              elif $theirs == null then "missing"
+              elif [$theirs.created_at, $theirs.id] > [$mine.created_at, $mine.id] then "later"
+              else "\($shard)=\($mine.id)", "\($other)=\($theirs.id)" end' <<< "$listed")
+        [[ -z $parts || $parts == missing ]] || break
+    done
+    case $parts in
+        '') fail "GitHub does not list the $SHARD part this job kept" ;;
+        missing) echo "The $other part is not there yet; the Mac that builds it packages both." ;;
+        later) echo "The $other part came last; its Mac packages both." ;;
+        *) printf '%s\n' "$parts" | tee -a "$GITHUB_OUTPUT" ;;
+    esac
+}
+
 warm_builder() {
     local floor sdk
     floor=$(sed -n 's/^MINIMUM_MACOS_MAJOR=//p' install-macos.sh)
@@ -201,12 +208,11 @@ verify_dmg() {
 }
 
 case ${1:-} in
-    verify-prepared) (($# == 1)) || fail 'usage: verify-prepared'; verify_prepared ;;
-    _verify-prepared-inner) (($# == 1)) || fail 'usage: _verify-prepared-inner'; verify_prepared_inner ;;
     install-toolchains) (($# == 1)) || fail 'usage: install-toolchains'; install_toolchains ;;
     warm-builder) (($# == 1)) || fail 'usage: warm-builder'; warm_builder ;;
     build-shard) (($# == 1)) || fail 'usage: build-shard'; build_shard ;;
+    find-parts) (($# == 1)) || fail 'usage: find-parts'; find_parts ;;
     package) (($# == 1)) || fail 'usage: package'; package_release ;;
     verify-dmg) (($# == 1)) || fail 'usage: verify-dmg'; verify_dmg ;;
-    *) fail 'usage: release-macos-steps <verify-prepared|install-toolchains|warm-builder|build-shard|package|verify-dmg>' ;;
+    *) fail 'usage: release-macos-steps <install-toolchains|warm-builder|build-shard|find-parts|package|verify-dmg>' ;;
 esac

@@ -1,5 +1,44 @@
 [
   {
+    "tag": "v0.2.24",
+    "date": "2026-12-28",
+    "headline": "Web pages open in every cagents window, a tab's close button works again, and words you type while the background service restarts are kept.",
+    "new": [
+      "Open web pages in several cagents windows at once; an agent's page stays in one of them at a time. If the browser stops responding, every window says so and Retry starts another.",
+      "A bot whose last run failed has a red mark in the sidebar, and pointing at it says why."
+    ],
+    "fixed": [
+      "Clicking the x on a tab closes it again.",
+      "Words you type into a chat while the background service restarts are no longer lost, and Reopen chat brings back a Claude chat that stopped with it.",
+      "After an update, agents can go on working in web pages that were already open.",
+      "What a bot's trigger command finds is kept until a run takes it up, even after a restart."
+    ],
+    "install": [
+      "From 0.2.19 or older, this update also brings everything since and still closes cagents briefly."
+    ]
+  },
+  {
+    "tag": "v0.2.23",
+    "date": "2026-12-28",
+    "headline": "Automations become bots you keep in the sidebar, crashed chats can go on where they stopped, and finished worktrees can be deleted together.",
+    "new": [
+      "Automations are now bots: pin them above your projects, open a bot's chat from there, and let one work without a project.",
+      "Edit an earlier message to Claude or Codex and go on from there in a new chat; the one you had stays as it was.",
+      "Choose the font and text size of the app and of your chats in Settings.",
+      "Delete finished worktrees together from Candidates, which first says what each one would lose and which ones stay.",
+      "Write what should change on a pull request in Candidates; if its agent is closed or unknown, a new chat starts on it."
+    ],
+    "fixed": [
+      "Messages waiting for Claude no longer fail one after another when you're signed out or out of usage; they go once Claude can answer.",
+      "A crashed Antigravity or Muse chat, or on Linux a Codex one, can be resumed, with your unsent messages kept.",
+      "Updates go through while a Codex chat is running, and a message caught in the switch is sent again or marked as not confirmed.",
+      "Aborting a rebase, merge or cherry-pick saves your other uncommitted changes first, and offers to restore them."
+    ],
+    "install": [
+      "From 0.2.19 or older, this update also brings everything since and still closes cagents briefly."
+    ]
+  },
+  {
     "tag": "v0.2.22",
     "date": "2026-12-27",
     "headline": "A calmer window: closed tabs stay closed, rows end in one mark that says how an agent stands, long names fade instead of being cut, and a diff's controls fit on one line.",

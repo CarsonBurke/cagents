@@ -152,8 +152,9 @@ A thread/settings/update of the model and effort alone is taken for the turns
 after the running one, and reported when it changes them; null keeps what is set.
 With CODEX_HOME/fixture-deprecated-settings present, each thread/start and
 thread/resume is followed by the deprecation notice Codex 0.177 gives where
-config.toml still sets `[features].multi_agent`, and by a configWarning, as
-Codex repeats both at every thread it starts or resumes.
+config.toml still sets `[features].multi_agent`, by a configWarning, and by a
+plain warning of a setting it ignores, as Codex repeats all three at every
+thread it starts or resumes.
 """
 
 import sys
@@ -498,9 +499,9 @@ def workspace_sandbox(allowed):
             "excludeSlashTmp": allowed.get("exclude_slash_tmp", False)}
 
 
-def deprecated_settings_notices(codex_home):
+def deprecated_settings_notices(codex_home, thread):
     """What Codex says of settings in config.toml at each thread it starts or
-    resumes: a deprecated feature it still honours, and one it ignored."""
+    resumes: a deprecated feature it still honours, and two it ignored."""
     return [
         {"method": "deprecationNotice", "params": {
             "summary": "`[features].multi_agent` is deprecated. It still controls the V1 fallback. "
@@ -511,6 +512,9 @@ def deprecated_settings_notices(codex_home):
             "summary": "Ignored unknown value for model_reasoning_effort",
             "details": "Expected one of: minimal, low, medium, high",
             "path": str(Path(codex_home) / "config.toml"), "range": None}},
+        {"method": "warning", "params": {
+            "threadId": thread,
+            "message": "`[features.guardianv2].async_classifier_mode` is deprecated and ignored"}},
     ]
 
 
@@ -1224,6 +1228,8 @@ class Scenario:
                 chosen = json.loads(permissions.read_text())
                 result["approvalPolicy"] = chosen["approvalPolicy"]
                 result["sandbox"] = chosen["sandbox"]
+                if "activePermissionProfile" in chosen:
+                    result["activePermissionProfile"] = chosen["activePermissionProfile"]
             else:
                 chosen = {}
             result.update(copy.deepcopy(self.permissions))
@@ -1259,7 +1265,7 @@ class Scenario:
             if method == "thread/start" and (Path(codex_home) / "fixture-rollouts").is_file():
                 write_rollout(codex_home, self.thread, params.get("cwd"))
             if (Path(codex_home) / "fixture-deprecated-settings").is_file():
-                after.extend(deprecated_settings_notices(codex_home))
+                after.extend(deprecated_settings_notices(codex_home, thread))
             if method == "thread/resume" and thread == self.thread \
                     and (Path(codex_home) / "fixture-goals").is_file():
                 self.unresumed = False

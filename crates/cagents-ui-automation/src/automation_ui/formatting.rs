@@ -22,7 +22,11 @@ pub(super) fn standing(
             if let Some(next) = &automation.next {
                 facts.push(format!("Next: {}", next_moment(calendar, next, zone)).into());
             }
-            facts.push(crate::ui_controls::display_path(directory));
+            if definition.bot.project_agnostic {
+                facts.push("Project-agnostic".into());
+            } else {
+                facts.push(crate::ui_controls::display_path(directory));
+            }
         }
         When::PermissionPrompt { scope }
         | When::PullRequestMerged { scope }
@@ -40,19 +44,46 @@ pub(super) fn standing(
                 facts.push(format!("Up to {at_once} at once").into());
             }
         }
+        When::External { .. } | When::ShellCommand { .. } => {
+            facts.push(definition.when.trigger_summary().into());
+            if definition.bot.project_agnostic {
+                facts.push("Project-agnostic".into());
+            } else if !directory.as_os_str().is_empty() {
+                facts.push(crate::ui_controls::display_path(directory));
+            }
+        }
+    }
+    if !definition.bot.extra_triggers.is_empty() {
+        let count = definition.bot.extra_triggers.len();
+        facts.push(if count == 1 {
+            "+1 trigger".into()
+        } else {
+            format!("+{count} triggers").into()
+        });
     }
     facts.join(" · ")
 }
 
-/// `automation`'s settings. `now` leaves out what starts it, which goes without
-/// saying for one started by hand and where the page says it already.
+/// Where an automation's settings are read, which decides how much is said of
+/// what starts it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettingsIn {
+    /// Before it is turned on: all of it.
+    Enabling,
+    /// Before a run by hand, where it goes without saying.
+    Running,
+    /// On its page: only what the line at its top leaves out.
+    Page,
+}
+
+/// `automation`'s settings, as `shown_in` has them.
 /// `checkout` is the main checkout of the project `automation` runs in.
 pub(super) fn launch_description<'a>(
     automation: &'a Automation,
     checkout: &std::path::Path,
     mut accounts: impl Iterator<Item = &'a AccountChoice>,
     calendar: &Calendar,
-    now: bool,
+    shown_in: SettingsIn,
 ) -> Element<'a, Action> {
     let definition = &automation.definition;
     let account = match &definition.agent.account {
@@ -71,11 +102,20 @@ pub(super) fn launch_description<'a>(
         format!("{directory}, a worktree of {}", folder_name(checkout)).into()
     };
     let mut facts: Vec<(&'static str, String)> = Vec::new();
-    if !now {
+    let starts = match shown_in {
+        SettingsIn::Enabling => true,
+        SettingsIn::Running => false,
+        SettingsIn::Page => {
+            definition.when.is_shell_command() || definition.when.labeled_external().is_some()
+        }
+    };
+    if starts {
         facts.push((
-            "Starts",
+            "Trigger",
             match &definition.when {
-                When::Schedule(_) => when_description(&definition.when, calendar),
+                When::Schedule(_) | When::External { .. } | When::ShellCommand { .. } => {
+                    trigger_in_full(&definition.when, calendar)
+                }
                 When::PermissionPrompt { scope }
                 | When::PullRequestMerged { scope }
                 | When::StewardQueue { scope, .. } => format!(
@@ -85,6 +125,17 @@ pub(super) fn launch_description<'a>(
                 ),
             },
         ));
+    }
+    if shown_in != SettingsIn::Running {
+        // Each has a place of its own, so that no line of a command can pass
+        // for another trigger.
+        facts.extend(
+            definition
+                .bot
+                .extra_triggers
+                .iter()
+                .map(|when| ("Also", trigger_in_full(when, calendar))),
+        );
     }
     facts.extend([
         (
@@ -152,8 +203,9 @@ pub(super) fn launch_description<'a>(
         facts.push((
             "First runs",
             format!(
-                "{}\nFor up to {} seconds",
-                precheck.command, precheck.timeout_seconds
+                "For up to {} seconds:\n{}",
+                precheck.timeout_seconds,
+                command_in_full(&precheck.command)
             ),
         ));
     }
@@ -173,7 +225,17 @@ pub(super) fn launch_description<'a>(
     }
     // An agent may have written them.
     let shown = crate::hidden_text::reveal(&definition.prompt);
-    if shown.is_some() {
+    let hides = |command: &str| crate::hidden_text::reveal_command(command).is_some();
+    if shown.is_some()
+        || definition
+            .precheck
+            .as_ref()
+            .is_some_and(|precheck| hides(&precheck.command))
+        || shown_in != SettingsIn::Running
+            && definition
+                .all_triggers()
+                .any(|when| matches!(when, When::ShellCommand { command, .. } if hides(command)))
+    {
         facts.push(("Note", crate::hidden_text::NOTE.to_owned()));
     }
     facts.push((
@@ -188,7 +250,12 @@ pub(super) fn launch_description<'a>(
             )
             .width(Length::Fixed(FACT_NAME_WIDTH))
             .into(),
-            crate::design::body(value).width(Length::Fill).into(),
+            // A command can go on without a place to break, and nothing of it
+            // may run past the edge.
+            crate::design::body(value)
+                .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .into(),
         ])
         .spacing(space::M)
         .into()
@@ -196,6 +263,64 @@ pub(super) fn launch_description<'a>(
     .spacing(space::S)
     .width(Length::Fill)
     .into()
+}
+
+/// A command as a person agrees to it: every line, with nothing hidden.
+fn command_in_full(command: &str) -> Cow<'_, str> {
+    crate::hidden_text::reveal_command(command).map_or(Cow::Borrowed(command), Cow::Owned)
+}
+
+/// [`when_description`] for where a person agrees to it, with all of the
+/// command that a trigger runs.
+fn trigger_in_full(when: &When, calendar: &Calendar) -> String {
+    match when {
+        When::ShellCommand {
+            command,
+            interval_seconds,
+            timeout_seconds,
+        } => format!(
+            "Every {interval_seconds} seconds, for up to {timeout_seconds} seconds:\n{}",
+            command_in_full(command)
+        ),
+        _ => when.labeled_external().unwrap_or_else(|| {
+            crate::hidden_text::shown_line(&when_description(when, calendar)).into_owned()
+        }),
+    }
+}
+
+/// What turning on `definition` is asked as.
+pub(super) fn enabling_question(definition: &Definition) -> &'static str {
+    if definition.when.answers_prompts() {
+        "Let this automation answer permission prompts?"
+    } else if definition.when.stewards() {
+        "Let this automation work through the steward queue?"
+    } else if definition.has_shell_command() {
+        "Let this automation run a shell command to see when to start?"
+    } else if matches!(definition.when, When::PullRequestMerged { .. }) {
+        "Run this automation when pull requests merge?"
+    } else if definition.has_external() && definition.has_schedule() {
+        "Enable this automation?"
+    } else if definition.has_external() {
+        "Let `cagents bot trigger` start this automation?"
+    } else {
+        "Run this automation on its schedule?"
+    }
+}
+
+/// What to know of each kind of trigger `definition` has before turning it on,
+/// for one that no app event starts alone.
+pub(super) fn enabling_effect(definition: &Definition) -> String {
+    let mut said = Vec::with_capacity(3);
+    if definition.has_shell_command() {
+        said.push("The command runs as you, outside the agent's permissions. A run starts when it exits with 0. If its output hasn't changed since the last run, another starts only after 5 minutes or more.");
+    }
+    if definition.has_external() {
+        said.push("A trigger that arrives during a run is skipped.");
+    }
+    if definition.has_schedule() {
+        said.push("A scheduled run is skipped if the one before is still going, or if it's missed by more than 15 minutes.");
+    }
+    said.join(" ")
 }
 
 /// The column that names what an automation starts with.
@@ -224,6 +349,10 @@ pub(super) fn while_asking(stewards: bool, merges: bool) -> &'static str {
 /// What an agent of `provider` started with permission `mode` may do.
 pub fn permission_allows(provider: Provider, mode: Option<&str>) -> String {
     match mode {
+        // Codex reads only until something chooses more.
+        None if provider == Provider::Codex => {
+            "Reads files without changing them, unless Codex's own settings allow more".to_owned()
+        }
         None => format!("What {}'s own settings allow", provider.label()),
         Some(mode) => permission_mode::spec_description(provider, mode).to_owned(),
     }
@@ -501,6 +630,9 @@ pub(super) fn input<'a>(
 /// Which project a list row's automation belongs to. One an event in every
 /// project starts belongs to none: its agent runs in whichever is open.
 pub(super) fn scope_label(row: &Summary) -> std::borrow::Cow<'_, str> {
+    if row.project_agnostic {
+        return "Project-agnostic".into();
+    }
     match row.event.as_ref().and_then(When::scope) {
         Some(PromptScope::Everywhere) => "Every project".into(),
         _ => crate::ui_controls::display_path(&row.directory),
@@ -645,6 +777,7 @@ pub fn when_description(when: &When, calendar: &Calendar) -> String {
         When::PermissionPrompt { .. }
         | When::PullRequestMerged { .. }
         | When::StewardQueue { .. } => when.event_summary().unwrap_or_default().to_owned(),
+        When::External { .. } | When::ShellCommand { .. } => when.trigger_summary(),
     }
 }
 

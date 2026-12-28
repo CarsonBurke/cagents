@@ -45,8 +45,8 @@ nothing pasted.
 ## How it works
 
 The UI never links Chromium. `cagents-browser`, an executable beside
-`cagents-ui`, is the CEF browser host. The UI starts it with the first CEF
-pane and talks to it over a `SOCK_SEQPACKET` socket pair; the protocol is in
+`cagents-ui`, is the CEF browser host. The first window to open a CEF pane
+starts it, and each talks to it over a `SOCK_SEQPACKET` socket; the protocol is in
 `crates/cagents-browser/src/protocol.rs`. The same executable runs each of
 Chromium's subprocesses.
 
@@ -129,18 +129,64 @@ Chromium's subprocesses.
   `CAGENTS_BROWSER_SANDBOX=off` turns the pane host's sandbox off, for tests
   and native evidence of that notice.
 - Each cagents instance has its own CEF profile, `browser-cef` in its data
-  directory. Chromium runs one process per profile, and every window of an
-  instance starts a host of its own, so only the first window to show a page
-  can show pages. A host started later says that the profile is in use
-  (`Event::ProfileInUse`) and exits. Its window's panes keep their pages and
-  offer the system browser, and Retry once the other window is closed.
+  directory. Chromium runs one process per profile, so the instance's windows
+  share one host, whichever of them started it. A window connects to
+  `host.sock` in the profile, and starts a host when none listens there. The
+  host holds `host.lock` from before CEF starts until its process is gone. One
+  started while another has the lock sends its window to that one
+  (`Event::Shared`), or waits for it to end. A window whose host ends before
+  answering it starts over with what it asked for. After five attempts,
+  not counting real waits for another version's window, its panes say why no
+  browser served them (`BrowserEvent::Unreached`).
+- The host takes a connection only from this user's processes, by the
+  kernel's word for the peer, and none from an agent's session. A window
+  checks the host it finds the same way. This can't tell cagents from another
+  program the person runs. An instance an agent runs admits its own kind, and
+  the person's windows don't use its host. A window opened from the tray first
+  waits for its launcher, the daemon's child, to exit. Each window numbers its own panes, and the host
+  translates: a request reaches only panes of the window that sent it, and an
+  event only the window its pane is in.
+- A tab open in several windows has a page of its own in each. Going somewhere in
+  one leaves the others' pages, and what was typed in them, where they are
+  (`BrowserRuntime::kept`). The tab's saved session is where a window last went
+  with it, and where a window that opens it later starts, or whose own page has
+  hibernated (`BrowserHandle::follow_page`).
+- The host ends when the last window closes its socket, and kills its own
+  process group if that takes ten seconds, or if its message loop is stuck and
+  doesn't notice. A window gives a host that doesn't answer thirty seconds: it
+  sends `Request::Ping` two seconds after a request, and once no answer comes its
+  panes say so and it lets go. A message loop that hasn't noticed a window
+  leaving after twenty seconds hangs for the others too, so the host tells every
+  window that it stopped responding and ends, and **Retry** starts another. Time
+  the computer slept doesn't count, and time the host was itself stopped counts
+  as one second at most (`patience.rs`).
+  The first window's compositor decides how frames are drawn, and a window on another compositor has its
+  own drawn in software.
+- An agent's page runs in one window at a time, for every window opens the pages
+  agents are at work in, shown or not. The first to open it has it, and the
+  others' panes wait for it (`Event::Elsewhere`), at the address it goes to
+  (`BrowserHandle::follow_page`). It moves as it is, with its
+  DevTools target, once its own window doesn't have it on screen and another
+  does, when the person asks for it there (`Request::Take`), or when its window
+  lets go of it. A PDF or anything else its window draws over it doesn't move it.
+  What an agent's page is saving goes on. One that crashed opens anew, and one
+  that closed itself doesn't. A window that can show only software frames opens
+  its own if the page's are drawn on the GPU.
+- Windows and hosts of different versions run side by side during an update
+  and share nothing. The host answers such a window with its own version and
+  serves it nothing. A host started beside a 0.2.23 or older one, which doesn't
+  listen, finds the profile in use (`Event::ProfileInUse`). Either way the
+  window's panes say that another version has the browser, and open once it
+  has let go. Raise `PROTOCOL_VERSION` with every update of CEF too, so that
+  windows of the new version don't stay on the old engine.
 - Chromium encrypts the profile's cookies with a key it keeps in the
   desktop keyring when the host names one (#7813). Before CEF starts, the
   host asks the session bus, within two seconds and without asking anything
   that prompts, which keyrings Chromium could use: the Secret Service if its
   `default` alias names a collection, locked or not, and on KDE KWallet 6
   or 5 if its network wallet exists. Unlocking a locked keyring is the
-  desktop's usual prompt. Chromium's own detection isn't used: with a
+  desktop's usual prompt. Chromium waits for it off its main thread, so the host
+  isn't taken to hang (`tests/locked_keyring.rs`). Chromium's own detection isn't used: with a
   Secret Service that has no default collection, it asks for a password for
   a new keyring and holds every cookie until it is answered.
 - A new profile takes KWallet on KDE and the Secret Service elsewhere, or
@@ -403,9 +449,7 @@ Chromium's subprocesses.
   attached to the message, up to 2 MB, so a long saved address still
   opens. For any other page at so long an address, the pane shows and saves
   the address of its site alone, or `about:blank` when the part reported
-  doesn't tell the site. The host dies with the UI's client thread, and the
-  UI kills its process group if it doesn't exit within five seconds of being
-  asked to stop.
+  doesn't tell the site.
 
 The approved plan had CEF initialize on a thread of the UI process. It
 runs in a separate host process instead. That way the UI's lanes never link

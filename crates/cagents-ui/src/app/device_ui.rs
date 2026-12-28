@@ -33,13 +33,16 @@ const COPY_DELAY: Duration = Duration::from_millis(100);
 const SAVING: &str = "Saving…";
 const FILE_ROW_PADDING_Y: f32 = 6.0;
 const FILE_DIALOG_MAX_HEIGHT: f32 = 820.0;
-const FILE_ROWS: crate::interaction::UniformRows = crate::interaction::UniformRows {
-    // A single body line next to a 16 px file icon, with the button's padding.
-    height: design::LINE_BODY + 2.0 * FILE_ROW_PADDING_Y,
-    gap: space::XXS,
-    padding: 0.0,
-    rail_in_padding: false,
-};
+
+fn file_rows() -> crate::interaction::UniformRows {
+    crate::interaction::UniformRows {
+        // A single body line next to a 16 px file icon, with the button's padding.
+        height: design::line_body() + 2.0 * FILE_ROW_PADDING_Y,
+        gap: space::XXS,
+        padding: 0.0,
+        rail_in_padding: false,
+    }
+}
 
 fn content_matches_str(content: &text_editor::Content<cosmic::Renderer>, expected: &str) -> bool {
     let line_count = content.line_count();
@@ -1384,7 +1387,12 @@ impl Cagents {
                         Some(TransientNotice::warning(Raised::Background, reason.clone()))
                     }
                 };
+                let unreachable_detail = match &failure {
+                    ReadFailure::Disconnected { detail, .. } => Some(detail.clone()),
+                    ReadFailure::Failed(_) => None,
+                };
                 project.unreachable = Some(reason);
+                project.unreachable_detail = unreachable_detail;
                 project.reloading = false;
                 self.refresh_ui.finished(project_id, false);
                 if notice.is_some() {
@@ -1497,6 +1505,8 @@ impl Cagents {
             })
             .collect();
         project.unreachable = None;
+        project.unreachable_detail = None;
+        self.sidebar_state.clear_project_error_details(project_id);
         let asked = std::mem::take(&mut project.reloading);
         if name.is_some() || becomes_git || becomes_folder {
             if let Some(name) = name {
@@ -2477,8 +2487,13 @@ impl Cagents {
         source_token: Option<String>,
     ) -> Task<Message> {
         let reason = self.device_switch_blocker().or_else(|| {
-            self.changes_lost_by_switch()
-                .map(|_| "Choose there whether to switch before your changes are saved.")
+            self.changes_lost_by_switch().map(|_| {
+                if self.loses_only_deletions(LeavingBy::SwitchDevice) {
+                    "Choose there whether to switch before everything is deleted."
+                } else {
+                    "Choose there whether to switch before your changes are saved."
+                }
+            })
         });
         match reason {
             // The banner says what it waits for.
@@ -4428,7 +4443,7 @@ impl Cagents {
         let count = entries.len();
         let list = &mut self.device_ui.file_list;
         list.focused.set(Some(index));
-        let offset = FILE_ROWS.reveal(index, list.viewport(), count, list.scroll.current());
+        let offset = file_rows().reveal(index, list.viewport(), count, list.scroll.current());
         list.scroll.scroll_to(offset);
         // The list may just have entered the widget tree. Mount the row and
         // restore its scroll position before giving it the keyboard.
@@ -4569,9 +4584,7 @@ impl Cagents {
             None if self.device_ui.ready_switch.is_some() => {
                 Cow::Borrowed("Finish switching to close this window.")
             }
-            None => {
-                Cow::Borrowed("Nothing is waiting to be saved now. You can go on with the switch.")
-            }
+            None => Cow::Borrowed("Nothing is in the way now. You can go on with the switch."),
         }
     }
 
@@ -5232,7 +5245,7 @@ impl Cagents {
                 .padding([space::L, 0.0])
                 .into()
         } else {
-            let rows = FILE_ROWS.keyed_column(
+            let rows = file_rows().keyed_column(
                 viewport.built(state.entries.len()),
                 state.entries.len(),
                 viewport.keyboard_rows(state.busy),
@@ -5245,7 +5258,7 @@ impl Cagents {
             );
             // Scrolling is told only when it would build other rows, not on
             // every frame it moves.
-            FILE_ROWS.report_scroll(
+            file_rows().report_scroll(
                 crate::interaction::reveal_focus(crate::interaction::overflow_fade_y(
                     widget::scrollable(rows)
                         .id(widget::Id::new(FILE_LIST_SCROLL))
@@ -5303,7 +5316,7 @@ impl Cagents {
         .selected(selected)
         .class(crate::ui_controls::control_style(selected, None))
         .padding([FILE_ROW_PADDING_Y, space::S])
-        .height(FILE_ROWS.height)
+        .height(file_rows().height)
         .width(Length::Fill)
         // A link to a folder opens the folder it names. A linked
         // file stays unread: the device reads files only beneath
@@ -5413,26 +5426,25 @@ impl Cagents {
         } else {
             None
         };
-        let file_action = |glyph: Icon, label: &'static str, value: Action| {
-            let discard = matches!(value, Action::DiscardChanges);
-            let unavailable = if !discard && !editable {
-                Some("Update cagents on the device to edit")
-            } else {
-                unavailable
+        let file_action =
+            |glyph: Icon, label: &'static str, value: Action| -> Element<'_, Message> {
+                let discard = matches!(value, Action::DiscardChanges);
+                let unavailable = if !discard && !editable {
+                    Some("Update cagents on the device to edit")
+                } else {
+                    unavailable
+                };
+                let mut control = crate::ui_controls::icon_button(glyph, label)
+                    .selected(!discard && dirty)
+                    .on_press_maybe(unavailable.is_none().then(|| action(value)));
+                if let Some(reason) = unavailable {
+                    control = control.disabled_reason(reason);
+                }
+                if discard {
+                    control = control.tone(design::Tone::Themed(design::destructive_color));
+                }
+                control.into()
             };
-            let control = crate::ui_controls::icon_button(glyph, label)
-                .selected(!discard && dirty)
-                .on_press_maybe(unavailable.is_none().then(|| action(value)));
-            let control = if discard {
-                control.tone(design::Tone::Themed(design::destructive_color))
-            } else {
-                control
-            };
-            match unavailable {
-                Some(reason) => crate::interaction::disabled_tooltip(control, reason),
-                None => control.into(),
-            }
-        };
         header.push(crate::ui_controls::toolbar_actions(vec![
             file_action(
                 Icon::RevertFile,
@@ -5448,16 +5460,10 @@ impl Cagents {
                 },
                 Action::Save,
             ),
-            {
-                let control =
-                    crate::ui_controls::icon_button(Icon::PopOut, "Open in this computer's app")
-                        .on_press_maybe((!state.busy).then(|| action(Action::OpenInSystemApp)));
-                if state.busy {
-                    crate::interaction::disabled_tooltip(control, "Waiting for the device")
-                } else {
-                    control.into()
-                }
-            },
+            crate::ui_controls::icon_button(Icon::PopOut, "Open in this computer's app")
+                .disabled_reason("Waiting for the device")
+                .on_press_maybe((!state.busy).then(|| action(Action::OpenInSystemApp)))
+                .into(),
         ]));
         let content: Element<'_, Message> = match &state.preview {
             Some(preview) => {

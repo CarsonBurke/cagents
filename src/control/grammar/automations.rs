@@ -22,7 +22,9 @@ macro_rules! definition_help {
 Its agent works in the current folder, in a new chat for each run, unless you say otherwise. Name a "target" with --device, or if this folder is a worktree that won't last.
 - "agent" also takes "account", "model", "permission_mode", "reasoning_effort", "surface" ("chat" or "terminal") and "target" ({"repository": ABSOLUTE_PATH, "directory": ABSOLUTE_PATH}).
 - "session_mode" is "fresh" or "reuse", which keeps to one chat.
-- "pattern" is also {"hourly": {"minute": 0}}, {"weekdays": {"hour": 9, "minute": 0}}, {"weekly": {"weekday": 1, "hour": 9, "minute": 0}} or {"cron": {"expression": "0 9 * * 1-5"}}."#
+- "pattern" is also {"hourly": {"minute": 0}}, {"weekdays": {"hour": 9, "minute": 0}}, {"weekly": {"weekday": 1, "hour": 9, "minute": 0}} or {"cron": {"expression": "0 9 * * 1-5"}}.
+- Replace "schedule" with "external": {"label": "source"} (for `cagents bot trigger`) or "shell_command": {"command": "...", "interval_seconds": 60, "timeout_seconds": 30}.
+- Bot options: "pinned": true, "project_agnostic": true (runs in its own workspace without a project), and "extra_triggers": [...] for additional triggers."#
     };
 }
 
@@ -239,6 +241,26 @@ pub enum AutomationCommand {
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..=200))]
         limit: u64,
     },
+    /// Trigger an enabled bot externally with optional input or stdin payload.
+    #[command(
+        after_help = "Fires an enabled bot immediately. Only a bot with an external trigger takes input or a source.\nExample:\n  echo \"Build 214 failed on main\" | cagents bot trigger <BOT_ID> --source \"CI\" --stdin"
+    )]
+    Trigger {
+        /// The stable bot ID.
+        id: Uuid,
+        /// Inline trigger payload passed to the bot.
+        #[arg(long, conflicts_with = "stdin")]
+        input: Option<String>,
+        /// Read trigger payload from standard input.
+        #[arg(long)]
+        stdin: bool,
+        /// Human-readable trigger source label (e.g. "WhatsApp · Alex").
+        #[arg(long)]
+        source: Option<String>,
+        /// Stable retry UUID; reuse it when retrying the same trigger.
+        #[arg(long)]
+        request_id: Option<Uuid>,
+    },
 }
 
 fn parse_page_limit(value: &str) -> Result<usize, String> {
@@ -261,6 +283,7 @@ impl AutomationCommand {
                 definition: Some(definition),
                 ..
             } => standard_input(definition),
+            Self::Trigger { stdin: true, .. } => true,
             _ => false,
         }
     }

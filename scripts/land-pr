@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Squash-merge a reviewed pull request.
 
+  scripts/land-pr PR --dry-run    # says everything that would stop the landing, before asking for a review
   scripts/land-pr PR [-R OWNER/REPO] [--expect-head SHA | --update] [--dry-run] [--allow-restore]
                   [--allow-red-main] [--allow-same-name] [--during-hold NAME] [--own-version]
 
@@ -18,9 +19,14 @@ repository, which all its worktrees share:
 Its name is what stands before the first colon. --during-hold ui-build lands a
 PR the reason lets through; a later hold needs its own name.
 
-No CI runs on pull requests, and nothing here waits for any: main is what CI
-builds and tests, several landings at once when they come quickly. What this
-checks takes seconds and is what a later test of main would not undo.
+Main is what CI builds and tests, several landings at once when they come
+quickly, and nothing here waits for tests. One check runs on the branch first:
+whether what a release ships of it still compiles for a Mac, which nobody sees on
+Linux and which stops a release for as long as it takes to mend. --dry-run starts
+it on GitHub, after each push, for a change to what the cli, host or ui lane
+builds. A landing refuses an error main doesn't have, and waits up to a minute for
+an answer on its way; without one it says so and lands. Everything else this checks takes
+seconds and is what a later test of main would not undo.
 
 The merge is pinned to the head it read, or --expect-head's, and the merge with
 the current main must also pass scripts/check-older-clients and, when it changes
@@ -46,7 +52,12 @@ reports a lane failing, on fw16 or in GitHub's own runs, a PR that changes what
 that lane builds is refused unless it says it repairs that issue ("Repairs #N"),
 reverts a commit the issue names as Likely ("This reverts commit SHA" or
 "Reverts OWNER/REPO#N"), or
---allow-red-main says it cannot make that lane worse. Only the sentinel's own
+--allow-red-main says it cannot make that lane worse, which lets an error for a
+Mac through too. The same goes for a script suite that main's newest finished run
+failed, whose failure is said last whatever the PR changes. A dry run also names the
+suites with tests that no agent's session can run, and how GitHub runs them. It says
+what failed when scripts/rust-ci last ran a lane on this change, and gives the
+command that has a large change tested if no run has. Neither stops a landing. Only the sentinel's own
 pass closes a main sentinel's issue: "Fixes #N" for one becomes "Repairs #N" in
 the squash message and the PR's description. A PR that closes an issue with a
 list of two or more items is refused until its description has a heading naming
@@ -68,8 +79,11 @@ error, 2 usage, 3 conflicts with main, 4 the head moved, 5 refused.
 import argparse
 import ast
 import collections
+import concurrent.futures
 import contextlib
 import fcntl
+import functools
+import itertools
 import json
 import os
 from pathlib import Path
@@ -81,8 +95,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = str(Path(__file__).resolve().parent)
@@ -95,10 +111,40 @@ import script_loader
 import script_reads
 
 
+class Refusals(list):
+    """Why a PR can't land yet, gathered so that its author hears it all at once."""
+
+    @contextlib.contextmanager
+    def gather(self):
+        try:
+            yield
+        except Stop as stop:
+            if stop.status != REFUSED:
+                raise
+            if str(stop) not in self:
+                self.append(str(stop))
+
+    @contextlib.contextmanager
+    def told(self):
+        """Says what was gathered when something else ends the run."""
+        try:
+            yield
+        except Exception as error:
+            for refusal in self:
+                if refusal not in str(error):
+                    say(refusal)
+            raise
+
+    def stop(self):
+        if self:
+            raise Stop(REFUSED, "\n\n".join(self))
+
+
 def script_module(name, file):
     return script_loader.load_sibling(__file__, name, file, register=False)
 
 
+rust_ci = script_module("rust_ci", "rust-ci")
 older_clients = script_module("check_older_clients", "check-older-clients")
 docs_links = script_module("check_docs_links", "check-docs-links")
 protocol_contract = script_module("check_protocol_contract", "check-protocol-contract")
@@ -127,7 +173,7 @@ GIT_LOCATION = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", 
 # Checks of the whole merged tree, which runs of main kept failing though a
 # checkout tells in seconds: each script, its arguments and what mends it.
 TREE_CHECKS = (
-    ("scripts/script-contracts", ("verify",), "correct the suites' entries in scripts/script-contracts"),
+    ("scripts/script-contracts", ("verify",), "mend the names it gives, or the suites' entries in scripts/script-contracts"),
     ("tests/fixture_home_guard.py", ("Inventory",), "classify each new fixture in tests/fixture_home_guard.py"),
     ("scripts/check-credential-guard", (), "leave credentials and provider services to the providers' own clients"),
 )
@@ -143,6 +189,8 @@ CHECKOUT = "CAGENTS_LAND_PR_CHECKOUT"
 BESIDE = ("mise.toml", "crates/cagents-repository/src/github/merging/ai_credit.txt")
 # How long fetching main may take before the version here runs.
 MAIN_SECONDS = 60
+# The longest a landing waits for all that GitHub is asked of the script suites, and how many of main's runs are read.
+SCRIPTS_SECONDS, SCRIPT_RUNS = 30, 30
 # Run with the rules here, so they come from the same commit.
 SENTINEL_READER = f"{SCRIPTS}/gh-test-sentinel"
 EVIDENCE_REMOTE = f"{SCRIPTS}/native-evidence-remote"
@@ -184,6 +232,10 @@ def say(message):
 
 def sleep(seconds):
     time.sleep(seconds)
+
+
+def clock():
+    return time.monotonic()
 
 
 def git_environment():
@@ -310,15 +362,18 @@ def read_pr(repository, number):
         raise Stop(REFUSED, f"#{number} is already merged")
     if pr.get("state") != "open":
         raise Stop(REFUSED, f"#{number} is {pr.get('state')}")
-    if pr.get("draft"):
-        raise Stop(REFUSED, f"#{number} is a draft. Unless you made it one, read its newest "
-                   "comments before marking it ready: they can say what it waits for")
     head_repo = (pr["head"].get("repo") or {}).get("full_name", "")
     if head_repo.lower() != pr["base"]["repo"]["full_name"].lower():
         raise Stop(REFUSED, f"#{number} comes from another repository ({head_repo or 'deleted'})")
     if pr["base"]["ref"] != BASE:
         raise Stop(REFUSED, f"#{number} targets {pr['base']['ref']}, not {BASE}")
     return pr
+
+
+def check_draft(pr):
+    if pr.get("draft"):
+        raise Stop(REFUSED, f"#{pr['number']} is a draft. Unless you made it one, read its newest "
+                   "comments before marking it ready: they can say what it waits for")
 
 
 def fetch(root, branch, head):
@@ -445,7 +500,12 @@ def lacks_change(root, base, head, path, history):
     """The newest commit in HISTORY with a hunk that BASE has and HEAD lacks.
 
     Check hunks independently so a retained change cannot mask a dropped one.
+    One line lost or put back, of a commit that changed the file in several
+    places, is no old copy: an edit of the new text can arrive at the line that
+    was there. A branch that merged is still asked about it, as a conflict
+    resolved to the wrong side can cost a single line.
     """
+    merged = bool(git(root, "rev-list", "--merges", "--max-count=1", f"{base}..{head}").stdout)
     with tempfile.TemporaryDirectory(prefix="land-pr-") as directory:
         trees = {}
         # Each copy is a plain directory: apply checks it, not some repository above it.
@@ -476,6 +536,7 @@ def lacks_change(root, base, head, path, history):
                 if whole_applies and not applies("base", patch):
                     return commit, subject
             parent_to_base = None
+            undone = 0  # lines
             for hunk in hunks:
                 single = header + hunk
                 head_applies = (whole_applies if len(hunks) == 1 and whole_applies is not None
@@ -496,7 +557,8 @@ def lacks_change(root, base, head, path, history):
                         if parent_to_base is None:
                             parent_to_base = list(diff_edits(file_patch(root, path, parent, base, 0)))
                         if restores_lines(removed, parent_to_base, pr_edits):
-                            return commit, subject
+                            undone += max(len(removed), len(added))
+                            continue
                     if not added:
                         continue
                     before = [line[1:] for line in hunk.split(b"\n")[1:] if line.startswith(b"-")]
@@ -507,7 +569,7 @@ def lacks_change(root, base, head, path, history):
                     if deleted is None:
                         deleted = deleted_by(root, base, path, pr_patch)
                     if restores_replacement(added, before, pr_edits, deleted.get(commit, {})):
-                        return commit, subject
+                        undone += max(len(removed), len(added))
                 else:
                     # Repeated context can make a retained addition apply
                     # again. Require a deletion blamed on this hunk's lines.
@@ -515,8 +577,9 @@ def lacks_change(root, base, head, path, history):
                         continue
                     if deleted is None:
                         deleted = deleted_by(root, base, path, pr_patch)
-                    if not added.isdisjoint(deleted.get(commit, {})):
-                        return commit, subject
+                    undone += len(added & deleted.get(commit, {}).keys())
+            if undone > 1 or undone and (merged or len(hunks) == 1):
+                return commit, subject
     return None
 
 
@@ -646,8 +709,9 @@ def check_restorations(root, number, head, main):
     found = restorations(root, head, main)
     if found:
         raise Stop(REFUSED, f"#{number} would undo work already on {BASE}, as a branch built from an "
-                   f"older {BASE} does: {listing(found, 6)}. Check `git diff --stat origin/{BASE}...HEAD` "
-                   "lists only your files and push the fix, or pass --allow-restore if the revert is intended")
+                   f"older {BASE} or a conflict resolved to the older side does: {listing(found, 6)}. "
+                   f"Check `git diff --stat origin/{BASE}...HEAD` lists only your files and push the fix, "
+                   "or pass --allow-restore if the revert is intended")
 
 
 # ---- Main's test sentinel ----------------------------------------------------
@@ -664,6 +728,14 @@ OUTSIDE_CARGO = {"docs", "website", "mobile", ".github", "scripts"}
 EXTRA_READS = {}
 # A sentinel report older than this says too little about main to refuse on.
 SENTINEL_MAX_AGE = 24 * 60 * 60
+# A change to a lane of at least this many lines is worth a run of it before it lands. None of 12
+# that broke main's tests in December 2026 was smaller, as almost half of all landings were.
+LARGE_CHANGE = 200
+# How often a landing looks for an answer on its way whether its change compiles for a Mac, and for
+# how long, in seconds. Most have one by then: the median PR lands 13 minutes after its last push.
+MACOS_LOOK, MACOS_WAIT = 20, 60
+# Of a failed run's tests or errors, how many are named.
+FAILURES_SHOWN = 8
 DEPENDENCY_KINDS = ("dependencies", "dev-dependencies", "build-dependencies")
 # The build host's target, for `[target.'cfg(...)'.dependencies]`.
 TARGET_CFG = {"unix": True, "windows": False, "target_os": "linux", "target_family": "unix",
@@ -890,29 +962,37 @@ def affected(packages, path, script_readers):
     return found | {owners[owner]}
 
 
-def touched_lanes(root, base, head):
-    """The sentinel's test lanes that build something changed between BASE
-    and HEAD, judged locally from the tree at HEAD without GitHub."""
+def lane_paths(root, base, head):
+    """{lane: the paths changed between BASE and HEAD that it builds}, for the
+    sentinel's test lanes, judged locally from the tree at HEAD without GitHub."""
     changed = [path for path in git(root, "diff", "--no-renames", "--name-only", "-z", base, head)
                .stdout.split("\0") if path]
     packages, lock = workspace(root, head)
     if not packages:
-        return set()
-    if any(EVERY_LANE.fullmatch(path) for path in changed):
-        return set(TEST_LANES)
+        return {}
     scripts = any(path.startswith("scripts/") for path in changed)
     readers = script_reads.readers(root, head) if scripts else {}
-    edited = set().union(*(affected(packages, path, readers) for path in changed))
-    if not edited:
-        return set()
-    return {lane for lane, selection in SENTINEL_LANES.items()
-            if lane_reach(packages, lock, selection) & edited}
+    edited = {path: affected(packages, path, readers) for path in changed}
+    everywhere = {path for path in changed if EVERY_LANE.fullmatch(path)}
+    if not everywhere and not any(edited.values()):
+        return {}
+    found = {}
+    for lane, selection in SENTINEL_LANES.items():
+        reached = lane_reach(packages, lock, selection)
+        if paths := [path for path in changed if path in everywhere or edited[path] & reached]:
+            found[lane] = paths
+    return found
 
 
-def read_sentinel(repository):
+def touched_lanes(root, base, head):
+    """The sentinel's test lanes that build something changed between BASE and HEAD."""
+    return set(lane_paths(root, base, head))
+
+
+def read_sentinel(repository, *options, timeout=120):
     try:
-        result = subprocess.run([str(SENTINEL_READER), "-R", repository],
-                                capture_output=True, text=True, timeout=120)
+        result = subprocess.run([str(SENTINEL_READER), "-R", repository, *options],
+                                capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as error:
         return {"error": f"gh-test-sentinel did not answer: {error}"}
     try:
@@ -942,12 +1022,10 @@ def says_it_repairs(text, repository, issues, suspects):
             or any(landing_checks.is_reverted(*suspect, undone) for suspect in suspects))
 
 
-def landed_fixes(root, repository, issues, failing, main, suspects, lanes):
-    """Of LANES, those a commit on MAIN since the FAILING one says it repairs, and
-    touches: awaiting the retest. Landing merges into all of main, so the fix need
-    not be in the PR."""
+def repairs_since(root, repository, issues, failing, main, suspects):
+    """The commits on MAIN since the FAILING one that say they repair one of ISSUES, newest first."""
     log = git(root, "log", "--topo-order", "--format=%H%x00%B%x01", f"{failing}..{main}", check=False)
-    fixed, undone = set(), ()
+    undone = ()
     for entry in log.stdout.split("\1") if not log.returncode else []:
         commit, _, message = entry.strip("\n").partition("\0")
         # Newest first, so what a later commit took back is known by now.
@@ -955,9 +1033,18 @@ def landed_fixes(root, repository, issues, failing, main, suspects, lanes):
             continue
         undone += landing_checks.reverted(message, repository)
         if says_it_repairs(message, repository, issues, suspects):
-            parent = git(root, "rev-parse", "--verify", "--quiet", f"{commit}^", check=False)
-            if not parent.returncode:
-                fixed |= lanes & touched_lanes(root, parent.stdout.strip(), commit)
+            yield commit
+
+
+def landed_fixes(root, repository, issues, failing, main, suspects, lanes):
+    """Of LANES, those a commit on MAIN since the FAILING one says it repairs, and
+    touches: awaiting the retest. Landing merges into all of main, so the fix need
+    not be in the PR."""
+    fixed = set()
+    for commit in repairs_since(root, repository, issues, failing, main, suspects):
+        parent = git(root, "rev-parse", "--verify", "--quiet", f"{commit}^", check=False)
+        if not parent.returncode:
+            fixed |= lanes & touched_lanes(root, parent.stdout.strip(), commit)
     return fixed
 
 
@@ -1058,6 +1145,358 @@ def check_red_lanes(root, repository, number, main, messages, description, lanes
                        for commit, group in sorted(held.items(), key=lambda entry: sorted(entry[1]))] or [""])
     return (issue, f"{fails} {where} (#{issue})", sorted(red), sorted(linked),
             list(dict.fromkeys(suspect for commit in held for suspect, _ in suspects[commit])))
+
+
+def lane_changes(root, main, commit):
+    """{lane: what COMMIT changes of it since it left MAIN}, the same after a merge or rebase
+    that alters neither the change nor the lines around it."""
+    base = git(root, "merge-base", main, commit).stdout.strip()
+    shown = {}
+    for paths in (lanes := lane_paths(root, base, commit)).values():
+        if tuple(paths) not in shown:
+            patch = git(root, "--literal-pathspecs", "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color",
+                        "--binary", base, commit, "--", *paths, text=False).stdout
+            shown[tuple(paths)] = [line for line in patch.split(b"\n") if not line.startswith((b"@@ ", b"index "))]
+    return {lane: shown[tuple(paths)] for lane, paths in lanes.items()}
+
+
+def what_failed(repository, job):
+    """What failed in a lane's JOB by its log, or None when that says the lane was not judged, as
+    when GitHub shut its machine down."""
+    try:
+        _, lines, _ = sentinel.github_runs.job_log(repository, job, {})
+    except sentinel.github_runs.Refused as error:
+        lines = [f"its log could not be read: {error}"]
+    return None if lines and lines[0].startswith("not judged") else lines
+
+
+class Change:
+    """What a pull request's HEAD changes of the lanes since it left MAIN."""
+
+    def __init__(self, root, head, main):
+        self.root, self.head, self.main = root, head, main
+        self.base = git(root, "merge-base", main, head, check=False).stdout.strip()
+        self.lanes = lane_paths(root, self.base, head) if self.base else {}
+        self.seen = {}  # What a commit changes, once a run of it matters.
+
+    def same(self, commit, lane):
+        """Whether COMMIT, which a run tested, changes LANE as the head does."""
+        if commit == self.head:
+            return True
+        for each in (self.head, commit):
+            if each not in self.seen:
+                try:
+                    if git(self.root, "cat-file", "-e", f"{each}^{{commit}}", check=False).returncode:
+                        # The branch was rebased elsewhere since.
+                        git(self.root, "fetch", "--quiet", "--no-write-fetch-head", "origin", each, timeout=MAIN_SECONDS)
+                    self.seen[each] = lane_changes(self.root, self.main, each)
+                except (Stop, subprocess.TimeoutExpired):
+                    self.seen[each] = {}
+        return lane in self.seen[commit] and self.seen[commit][lane] == self.seen[self.head].get(lane)
+
+
+def errors_for_a_mac(ask, run):
+    """What RUN of rust-macos.yml says of the errors it found in the code, and each one's file and
+    message, or None when it judged nothing."""
+    _, lines, verdict = sentinel.github_runs.job_log(ask.repository, ask.job(run), {})
+    if not verdict or verdict["result"] != "failed":
+        return None
+    return lines, {(error["path"], error["message"]) for error in verdict["diagnostics"]}
+
+
+def main_for_a_mac(root, ask, base, errors):
+    """Whether ERRORS are main's own: `failed` if so, `passed` if not, and `unknown` while no run has
+    judged a main with BASE, where the branch left it, but one is going to. Commits that land
+    together share a run, so BASE itself seldom has one."""
+    def reaches(older, newer):
+        return git(root, "merge-base", "--is-ancestor", older, newer, check=False).returncode
+
+    unfinished = covered = False
+    for run in ask.runs(event="push", branch=BASE):
+        commit = run["head_sha"]
+        has_base = reaches(base, commit) != 1  # A commit that isn't here yet landed since, so it has.
+        if run["status"] != "completed":
+            unfinished |= has_base
+            continue
+        found = errors_for_a_mac(ask, run) if run["conclusion"] == "failure" else None
+        if not found and run["conclusion"] != "success":
+            continue
+        # An error main had before the branch left it can hide or bring others in the branch, so one
+        # in common will do. With none, main's was mended by then.
+        before = reaches(commit, base) == 0
+        if found and (errors & found[1] if before else errors <= found[1]):
+            return "failed"
+        covered |= has_base
+        if before:
+            break
+    return "unknown" if unfinished and not covered else "passed"
+
+
+def check_macos(root, repository, number, branch, change, dry_run):
+    """Refuse a change that no longer compiles for a Mac though main does. A dry run has GitHub
+    find out. A landing uses the answer that is there, and waits a moment for one on its way."""
+    touched = set(change.lanes) & set(rust_ci.MACOS_LANES)
+    if not touched:
+        return
+    workflow = rust_ci.MacosRequests.WORKFLOW
+    if git(root, "cat-file", "-e", f"{change.head}:{workflow}", check=False).returncode:
+        say(f"#{number}'s branch is from before {workflow}, so nothing says whether it compiles for a Mac; merge {BASE} into it")
+        return
+    ask = rust_ci.MacosRequests(root, repository)
+
+    def answers(run):
+        """Whether what RUN says holds for the head. An error it found in another commit may have
+        been main's there, and gone since."""
+        if run["conclusion"] in ("cancelled", "skipped") or run["conclusion"] not in (None, "success") and run["head_sha"] != change.head:
+            return False
+        return all(change.same(run["head_sha"], lane) for lane in touched)
+
+    without = f"so nothing says whether #{number} compiles for a Mac"
+    try:
+        run = next(filter(answers, ask.runs(event="workflow_dispatch", branch=branch)), None)
+        if not run and dry_run:
+            ask.start(branch)
+            say(f"having GitHub see whether #{number} compiles for a Mac; run this again in one to five minutes for the answer")
+            return
+        if not run:
+            say(f"no dry run had GitHub check this head, {without}")
+            return
+        if dry_run and run["status"] != "completed":
+            say(f"GitHub is still seeing whether #{number} compiles for a Mac: {run['html_url']}")
+            return
+        deadline = clock() + MACOS_WAIT
+        while run["status"] != "completed":
+            if (left := deadline - clock()) <= 0:
+                say(f"GitHub is not done yet, {without}: {run['html_url']}")
+                return
+            sleep(min(MACOS_LOOK, left))
+            # One that is slow to answer doesn't make the landing wait longer.
+            ask.timeout = max(1, min(rust_ci.GITHUB_TIMEOUT, deadline - clock()))
+            run = ask.read(f"actions/runs/{run['id']}")
+        ask.timeout = rust_ci.GITHUB_TIMEOUT
+        if run["conclusion"] == "success":
+            return
+        if not (failed := errors_for_a_mac(ask, run)):
+            say(f"{run['html_url']} ended without a verdict, {without}. To repeat it: gh run rerun {run['id']} -R {repository}")
+            return
+        lines, errors = failed
+        main = main_for_a_mac(root, ask, change.base, errors)
+    except (rust_ci.Refused, sentinel.github_runs.Refused, OSError, ValueError, KeyError, IndexError) as error:
+        say(f"GitHub could not be asked, {without}: {error}")
+        return
+    more = [f"and {len(lines) - FAILURES_SHOWN} more"] if len(lines) > FAILURES_SHOWN else []
+    found = f"#{number} does not compile for a Mac, {run['html_url']}:" + "".join(f"\n  {line}" for line in [*lines[:FAILURES_SHOWN], *more])
+    if main == "failed":
+        say(f"{found}\nThis stops no landing, as {BASE} fails too")
+    elif main == "unknown":
+        say(f"{found}\nThis stops no landing, as nothing says yet whether {BASE} fails too")
+    else:
+        raise Stop(REFUSED, f"{found}\nNo release could be made with it. Mend it and push; `mise run check:macos:LANE` finds the "
+                   f"same. If this isn't yours, merge {BASE}. If you are mending {BASE}, its error may have hidden this one: "
+                   "--allow-red-main lands your PR all the same")
+
+
+def tell_lane_runs(root, repository, number, branch, change):
+    """Say what GitHub's runs of the BRANCH's lanes found of this change, and which lanes of a
+    large one no run has tested. Nothing is refused for it: of 19 landings a failure that main
+    didn't have would have stopped, at least 14 weren't seen on main afterwards."""
+    base, head, lanes = change.base, change.head, change.lanes
+    if not lanes:
+        return
+    waiting, running = set(lanes), {}  # Lanes without a verdict, and the runs still at one.
+    try:
+        for run, lane, job, verdict in rust_ci.Requests(root, repository).verdicts(branch):
+            if lane not in waiting or not change.same(run["head_sha"], lane):
+                continue
+            if verdict == "running":
+                running.setdefault(lane, run["html_url"])
+                continue
+            # The newest verdict decides.
+            if verdict == "failed":
+                if (failed := what_failed(repository, job)) is None:
+                    continue
+                more = [f"and {len(failed) - FAILURES_SHOWN} more"] if len(failed) > FAILURES_SHOWN else []
+                say(f"#{number}'s change failed the {lane} lane on GitHub, {run['html_url']}:"
+                    + "".join(f"\n  {line}" for line in [*failed[:FAILURES_SHOWN], *more])
+                    + f"\nThis stops no landing, as {BASE} may fail the same or it came by chance. Mend what is this change's own")
+            waiting.discard(lane)
+            if not waiting:
+                break
+    except (rust_ci.Refused, OSError, ValueError, KeyError) as error:
+        say(f"the runs of this branch's lanes could not be read: {error}")
+        return
+    if running:
+        say(f"GitHub is still testing #{number} in the {lanes_named(running)}: {', '.join(dict.fromkeys(running.values()))}")
+    if missing := sorted(waiting - set(running)):
+        paths = sorted(set().union(*(lanes[lane] for lane in missing)))
+        counts = git(root, "--literal-pathspecs", "diff", "--no-renames", "--numstat", base, head, "--", *paths).stdout
+        lines = sum(int(count) for line in counts.splitlines() for count in line.split("\t")[:2] if count != "-")
+        if lines >= LARGE_CHANGE:
+            say(f"no run has tested #{number}, a change of {lines} lines, in the {lanes_named(missing)}. Changes this "
+                "large are what breaks main's tests. This doesn't stop the landing, but have them run beside the review:\n"
+                f"  scripts/rust-ci request {number} --lanes {','.join(missing)}")
+
+
+def script_suites(root, number, head, main):
+    """What `script-contracts plan --names` says of the suites that test what HEAD changes, or None.
+    Its merge with MAIN says which: a branch can add a suite, or a file to one."""
+    tree, _ = merged_tree(root, head, main)
+    script = "scripts/script-contracts"
+    # A conflict stops the landing anyway.
+    if tree is None or not git(root, "ls-tree", "--name-only", tree, "--", script).stdout:
+        return None
+    sweep_trees()
+    try:
+        with unpacked(root, tree, "scripts") as private:
+            told = subprocess.run(
+                [sys.executable, "-I", "-B", private / "tree" / script, "--root", str(root),
+                 "plan", "--base", main, "--head", head, "--names"],
+                env=check_environment(private), capture_output=True, text=True, check=True, timeout=TREE_SECONDS)
+            planned = json.loads(told.stdout)
+            return {**planned, "suites": list(planned["suites"]), "seconds": planned["seconds"] + 0}
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        say(f"could not tell which script suites test #{number}: {error}")
+        return None
+
+
+def tell_script_suites(root, repository, number, branch, head, planned):
+    """Name the PLANNED suites, which GitHub runs only once HEAD is on main, and say what became of
+    those with tests that no agent's session can run."""
+    suites, seconds = planned["suites"], planned["seconds"]
+    if suites:
+        takes = f"{seconds} s" if seconds < 120 else f"{seconds / 60:.0f} min"
+        say(f"GitHub runs these script suites on #{number} only after it lands: {listing(suites, 12)}. "
+            f"Run them on the branch first, about {takes}:\n"
+            f"  mise run test:scripts --base origin/{BASE}")
+    if not (kept := planned.get("persons")):
+        return
+    ask = rust_ci.NamedScriptRequests(root, repository)
+    skipped = f"An agent's session skips tests of {lane_list(kept)}, so a run there doesn't show that they pass"
+    if "inputs.suites" not in git(root, "show", f"{head}:{ask.WORKFLOW}", check=False).stdout:
+        say(f"{skipped}. GitHub can run them on the branch once {BASE} is merged into it")
+        return
+
+    def read():
+        run = ask.of(branch, head, kept)
+        return run, failed_scripts(ask, run) if run and run["conclusion"] in sentinel.github_runs.FAILED else []
+
+    try:
+        run, failed = beside(read).result(SCRIPTS_SECONDS)
+        if run and run["conclusion"] == "success":
+            say(f"GitHub ran {lane_list(kept)} at {head[:12]}, with the tests an agent's session skips, and they pass: {run['html_url']}")
+        elif run and run["status"] != "completed":
+            say(f"{skipped}. GitHub is running them at {head[:12]}: {run['html_url']}")
+        elif run:
+            say(f"{skipped}, and on GitHub they fail at {head[:12]}, {run['html_url']}:"
+                + "".join(f"\n  {line}" for line in failed))
+        else:
+            say(f"{skipped}. Nothing has run them at {head[:12]}. Have GitHub do it before the review, then run this again:\n"
+                f"  gh workflow run {ask.workflow} -R {repository} --ref {shlex.quote(branch)} -f suites={shlex.quote(','.join(kept))}")
+    except (rust_ci.Refused, sentinel.github_runs.Refused, OSError, ValueError, KeyError) as error:
+        say(f"{skipped}. GitHub could not be asked about them: {str(error) or f'it took over {SCRIPTS_SECONDS} s'}")
+
+
+def beside(call, *arguments):
+    """The future of CALL, which goes on in a thread that ends with this process: unlike an executor's,
+    one that GitHub keeps waiting holds nothing up."""
+    future = concurrent.futures.Future()
+
+    def run():
+        try:
+            future.set_result(call(*arguments))
+        except Exception as error:
+            future.set_exception(error)
+
+    threading.Thread(target=run, daemon=True).start()
+    return future
+
+
+def failed_scripts(ask, run):
+    """What failed in RUN of the script suites, by its jobs' logs."""
+    jobs = ask.read(f"actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
+    return [line for job in jobs if job["conclusion"] in sentinel.github_runs.FAILED
+            for line in sentinel.github_runs.job_log(ask.repository, job, {})[1]] or ["GitHub names no job that failed"]
+
+
+class RedScripts(NamedTuple):
+    """Main's newest finished run of the script suites, which failed."""
+
+    run: dict
+    first: str  # The commit of the first run of those that failed in a row.
+    passed: str | None  # The one that passed before it, if it is among those read.
+    lines: list  # What failed.
+    newer: dict | None  # A run that goes on.
+
+
+def red_scripts(root, repository):
+    """The RedScripts of main, or None when its newest finished run passed. GitHub is asked, as the sentinel writes its issue minutes after a run ends, and #11861
+    landed in between."""
+    ask = rust_ci.ScriptRequests(root, repository)
+    runs = ask.runs(per_page=SCRIPT_RUNS, event="push", branch=BASE)
+    judged = [run for run in runs if run["conclusion"] in ("success", *sentinel.github_runs.FAILED)]
+    streak = list(itertools.takewhile(lambda run: run["conclusion"] != "success", judged))
+    if not streak:
+        return None
+    return RedScripts(streak[0], streak[-1]["head_sha"], judged[len(streak)]["head_sha"] if len(judged) > len(streak) else None,
+                      failed_scripts(ask, streak[0]),
+                      next((run for run in runs if run["status"] != "completed"), None))
+
+
+def check_script_contracts(root, repository, number, description, head, main, reading, deadline, suites_of, allow_red_main):
+    """Refuse to change what a script suite that fails on main reads, unless the PR repairs it: nobody
+    would see what else the change breaks there. SUITES_OF says which suites those are. A change that
+    runs every suite, as one to a file none declares does, isn't refused: that says nothing of this one.
+    READING is the future of red_scripts, and nothing of GitHub's is waited for past DEADLINE.
+
+    Returns what to say last of main's failure, and the issues that only DESCRIPTION says it repairs."""
+    try:
+        red = reading.result(max(0, deadline - clock()))
+    except (rust_ci.Refused, sentinel.github_runs.Refused, OSError, ValueError, KeyError) as error:
+        why = str(error) or f"GitHub took over {SCRIPTS_SECONDS} s"
+        return f"whether {BASE}'s script contracts pass could not be read: {why}", []
+    if red is None:
+        return "", []
+    report = read_sentinel(repository, "--script-contracts", timeout=max(1, deadline - clock()))
+    issue, snapshot = report.get("issue"), report.get("snapshot") or {}
+    listed = git(root, "log", "--format=%h %s", f"{red.passed}..{red.first}", check=False) if red.passed else None
+    commits = listed.stdout.splitlines() if listed and not listed.returncode else []
+    since = (f"since {commits[0]}" if len(commits) == 1
+             else f"since one of the {len(commits)} commits up to {commits[0]}" if commits
+             else f"since {red.first[:12]} or before")
+    more = [f"and {len(red.lines) - FAILURES_SHOWN} more"] if len(red.lines) > FAILURES_SHOWN else []
+    notice = (f"{BASE}'s script contracts fail {since}" + (f" (#{issue})" if issue else "")
+              + f", last at {red.run['head_sha'][:12]}, {red.run['html_url']}:"
+              + "".join(f"\n  {line}" for line in [*red.lines[:FAILURES_SHOWN], *more])
+              + (f"\nGitHub is running them again at {red.newer['head_sha'][:12]}" if red.newer else ""))
+    if issue:
+        # First, and whatever suites the plan has: the squash message must say so for the next landings.
+        suspects = suspected(root, snapshot.get("likely", []), red.run["head_sha"])
+        messages = git(root, "log", "--format=%B", f"{main}..{head}").stdout
+        for text in (messages, description or ""):
+            if says_it_repairs(text, repository, (issue,), suspects):
+                return f"{notice}\n#{number} says it repairs that", [issue] if text is not messages else []
+        if repair := next(repairs_since(root, repository, (issue,), red.run["head_sha"], main, suspects), None):
+            return f"{notice}\n{repair[:12]} on {BASE} says it repairs that, and awaits a run", []
+    failed = {re.sub(r" \d+/\d+$", "", found[1]) for line in red.lines
+              if (found := sentinel.github_runs.FAILED_SUITE.match(line))}
+    planned = suites_of() if failed and not allow_red_main else None
+    touched = sorted(failed & set(planned["suites"])) if planned and not planned.get("every") else []
+    if not touched:
+        return notice, []
+    repairs = f'if this PR is the fix, add "Repairs #{issue}" to its description; ' if issue else "if this PR is the fix, or "
+    raise Stop(REFUSED, f"{notice}\n#{number} changes what {lane_list(touched)} tests, where nobody would see what else it "
+               f"breaks. Land the fix first; {repairs}if it cannot make that failure worse, pass --allow-red-main")
+
+
+@contextlib.contextmanager
+def last_words():
+    """Collects what is to be said last, where whoever lands reads it, however the run ends."""
+    words = []
+    try:
+        yield words
+    finally:
+        for word in filter(None, words):
+            say(word)
 
 
 # ---- Issues the PR closes ----------------------------------------------------
@@ -1252,15 +1691,16 @@ def sweep_trees():
 
 
 @contextlib.contextmanager
-def unpacked(root, revision):
-    """A private directory with the whole of REVISION in its `tree`.
+def unpacked(root, revision, *paths):
+    """A private directory with the whole of REVISION, or PATHS of it, in its `tree`.
 
     Whole or an error: a check of part of a tree would report the rest missing."""
     with tempfile.TemporaryDirectory(prefix="land-pr-tree-", dir=TREE_DIRECTORY) as directory:
         private = Path(directory)
         for name in ("tree", "home", "tmp"):
             (private / name).mkdir()
-        with subprocess.Popen(["git", "-C", str(root), "archive", "--format=tar", revision], env=git_environment(),
+        with subprocess.Popen(["git", "-C", str(root), "archive", "--format=tar", revision, "--", *paths],
+                              env=git_environment(),
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as archive:
             subprocess.run(["tar", "-x", "-C", str(private / "tree")], stdin=archive.stdout, capture_output=True,
                            check=True, timeout=TREE_SECONDS)
@@ -1269,12 +1709,17 @@ def unpacked(root, revision):
         yield private
 
 
+def check_environment(private):
+    """What a check from a branch gets: no tokens, and an empty home directory."""
+    return {"PATH": os.environ.get("PATH", os.defpath), "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "HOME": str(private / "home"), "TMPDIR": str(private / "tmp")}
+
+
 def run_tree_checks(private, checks):
     """{check: (exit status, output)} of CHECKS, run at once on the tree in
     PRIVATE; None in place of one that took too long. One the tree lacks finds
     nothing."""
-    environment = {"PATH": os.environ.get("PATH", os.defpath), "LANG": os.environ.get("LANG", "C.UTF-8"),
-                   "HOME": str(private / "home"), "TMPDIR": str(private / "tmp")}
+    environment = check_environment(private)
     running, results = [], {}
     try:
         for check in checks:
@@ -1394,25 +1839,22 @@ def check_merged_tree(root, number, target, allow_same_name=False):
     tree, _ = merged_tree(root, target, base)
     if tree is None:
         return "conflict"
-    problems = older_clients.problems_in_tree(root, tree)
-    if problems:
-        raise Stop(REFUSED, f"#{number} merged with the current {BASE} fails the older-client check: "
-                   f"{'; '.join(problems)}. Merge {BASE} in with --update, "
-                   "re-prove the older clients and push")
-    problem = contract_problem(root, tree, base)
-    if problem:
-        raise Stop(REFUSED, f"#{number} merged with the current {BASE} fails the protocol contract: {problem}")
-    problems = docs_problems(root, tree, base)
-    if problems:
-        raise Stop(REFUSED, f"#{number} merged with the current {BASE} breaks a link or section of the guides, "
-                   "which stops the website deploying: "
-                   f"{'; '.join(problems)}")
-    twice = [] if allow_same_name else defined_twice(root, tree, base)
-    if twice:
-        raise Stop(REFUSED, f"#{number} merged with the current {BASE} defines the same name twice, which doesn't "
-                   f"compile: {'; '.join(twice)}. Merge {BASE} into the branch and rename or reuse one. If they can't "
-                   "meet, as for two systems, pass --allow-same-name")
-    check_whole_tree(root, number, tree, base)
+    merged, refusals = f"#{number} merged with the current {BASE}", Refusals()
+    if problems := older_clients.problems_in_tree(root, tree):
+        refusals.append(f"{merged} fails the older-client check: {'; '.join(problems)}. Merge {BASE} in with --update, "
+                        "re-prove the older clients and push")
+    if problem := contract_problem(root, tree, base):
+        refusals.append(f"{merged} fails the protocol contract: {problem}")
+    if problems := docs_problems(root, tree, base):
+        refusals.append(f"{merged} breaks a link or section of the guides, which stops the website deploying: "
+                        f"{'; '.join(problems)}")
+    if twice := [] if allow_same_name else defined_twice(root, tree, base):
+        refusals.append(f"{merged} defines the same name twice, which doesn't compile: {'; '.join(twice)}. Merge {BASE} "
+                        "into the branch and rename or reuse one. If they can't meet, as for two systems, pass "
+                        "--allow-same-name")
+    with refusals.gather():
+        check_whole_tree(root, number, tree, base)
+    refusals.stop()
     return None
 
 
@@ -1562,6 +2004,7 @@ def merge_after_base_moved(root, repository, number, head, title, body, error, d
     pr = read_pr(repository, number)
     if pr["head"]["sha"] != head:
         raise Stop(HEAD_MOVED, f"#{number} moved to {pr['head']['sha'][:12]}; review it and run again")
+    check_draft(pr)
     if pr.get("mergeable_state") == "dirty":
         say(f"#{number} now conflicts with {BASE}")
         return None
@@ -1583,44 +2026,90 @@ def merge_after_base_moved(root, repository, number, head, title, body, error, d
 
 def land(root, repository, number, update=False, dry_run=False, allow_restore=False,
          expect_head=None, allow_red_main=False, during_hold=None, allow_same_name=False):
-    check_hold(root, during_hold)
+    # A landing stops before it pushes or merges anything. A dry run goes on to
+    # the end, so an author learns everything in the way before asking for a review.
+    refusals = Refusals()
+    with refusals.gather():
+        check_hold(root, during_hold)
+    if not dry_run:
+        refusals.stop()
     superseded = set()
     fixes = []
-    with landing_lock(root, repository, number):
+    asked_macos = False
+    # Read beside the other checks, so that no landing takes longer for it.
+    reading, deadline = beside(red_scripts, root, repository), clock() + SCRIPTS_SECONDS
+    with landing_lock(root, repository, number), last_words() as last, refusals.told():
         for attempt in range(SYNC_ROUNDS):
             pr = settled(repository, number)
             branch, head = pr["head"]["ref"], pr["head"]["sha"]
             if expect_head is not None and head != expect_head:
                 raise Stop(HEAD_MOVED, f"#{number} is at {head[:12]}, expected reviewed head "
                            f"{expect_head[:12]}; review the current head before landing")
+            if dry_run and pr.get("draft"):
+                say(f"#{number} is a draft, which can't land until it is marked ready")
+            else:
+                check_draft(pr)
             main = fetch(root, branch, head)
-            check_local(root, branch, head)
-            # Before sync can push anything for a branch that would be refused.
+            with refusals.gather():
+                check_local(root, branch, head)
             if not allow_restore:
-                check_restorations(root, number, head, main)
+                with refusals.gather():
+                    check_restorations(root, number, head, main)
             if attempt == 0 and not allow_red_main:
-                fixes = check_test_sentinel(root, repository, number, pr.get("body"), head, main)
+                with refusals.gather():
+                    fixes = check_test_sentinel(root, repository, number, pr.get("body"), head, main)
+            if attempt == 0:
+                change = Change(root, head, main)
+                tell_lane_runs(root, repository, number, branch, change)
+                suites_of = functools.cache(functools.partial(script_suites, root, number, head, main))
+                if dry_run and (planned := suites_of()):
+                    tell_script_suites(root, repository, number, branch, head, planned)
+                with refusals.gather():
+                    notice, mended = check_script_contracts(root, repository, number, pr.get("body"), head, main,
+                                                            reading, deadline, suites_of, allow_red_main)
+                    last.append(notice)
+                    fixes = [*fixes, *mended]
             if attempt == 0:
                 closing = closing_issues(root, repository, pr, head, main)
                 kept = sentinel_issues(closing)
-                check_accounts(repository, number, pr.get("body") or "", {
-                    issue: read for issue, read in closing.items() if issue not in kept})
+                with refusals.gather():
+                    check_accounts(repository, number, pr.get("body") or "", {
+                        issue: read for issue, read in closing.items() if issue not in kept})
             dirty = pr.get("mergeable_state") == "dirty"
-            check_hold(root, during_hold)  # Before anything is pushed.
+            with refusals.gather():
+                check_hold(root, during_hold)
+            # Before sync can push anything for a branch that would be refused.
+            if not dry_run:
+                refusals.stop()
             target = sync(root, branch, head, main, expect_head is None and (update or dirty), dry_run)
             if dirty and expect_head is not None:
                 raise Stop(CONFLICT, f"GitHub reports #{number} at {head[:12]} conflicting with {BASE}, though Git "
                            "merges it cleanly; run without --expect-head to have it merged in")
-            title, body = squash_message(number, pr["title"], pr_commits(root, main, target))
-            # Main's history then says a fix landed, for landings before the retest.
-            body += "".join(f"\n\nRepairs #{issue}" for issue in fixes)
-            title, body = (landing_checks.reword_closing(text, repository, kept, code=False)
-                           for text in (title, body))
-            if not dry_run and target != head:
-                superseded.add(head)
-                settled(repository, number, target, superseded)
-            if check_merged_tree(root, number, target, allow_same_name) == "conflict":
-                continue
+            if dry_run and dirty and not update:
+                say(f"--expect-head refuses {head[:12]}, which GitHub reports as conflicting with {BASE}: merge {BASE} "
+                    "in and push before the review")
+            with refusals.gather():
+                title, body = squash_message(number, pr["title"], pr_commits(root, main, target))
+                # Main's history then says a fix landed, for landings before the retest.
+                body += "".join(f"\n\nRepairs #{issue}" for issue in fixes)
+                title, body = (landing_checks.reword_closing(text, repository, kept, code=False)
+                               for text in (title, body))
+            if not dry_run:
+                refusals.stop()
+                if target != head:
+                    superseded.add(head)
+                    check_draft(settled(repository, number, target, superseded))
+            with refusals.gather():
+                if check_merged_tree(root, number, target, allow_same_name) == "conflict":
+                    continue
+            if not dry_run:
+                refusals.stop()
+            if not allow_red_main and not asked_macos:
+                asked_macos = True
+                # Last, as a landing may wait for it.
+                with refusals.gather():
+                    check_macos(root, repository, number, branch, change, dry_run)
+            refusals.stop()
             if dry_run:
                 say(f"dry run: would merge {target[:12]} as:")
                 print(f"\n{title}\n\n{body}\n", flush=True)
@@ -1654,11 +2143,12 @@ def main(argv=None, root=ROOT):
                               help=f"merge {BASE} in even without a conflict")
     head_options.add_argument("--expect-head", metavar="SHA", type=str.lower,
                               help="land only this full reviewed commit SHA, without updating the branch")
-    parser.add_argument("--dry-run", action="store_true", help="check and report; push and merge nothing")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="report everything that would stop the landing; push and merge nothing")
     parser.add_argument("--allow-restore", action="store_true",
                         help="land even though it puts back content main replaced or deletes what main added")
     parser.add_argument("--allow-red-main", action="store_true",
-                        help="land even though main's tests fail in a lane this PR changes")
+                        help="land even though main's tests fail in a lane this PR changes, or it does not compile for a Mac")
     parser.add_argument("--allow-same-name", action="store_true",
                         help="land even though it seems to define a Rust item twice, which scripts/rust_items.py can misjudge")
     parser.add_argument("--during-hold", metavar="NAME",

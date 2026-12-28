@@ -206,18 +206,41 @@ fn delta_pane_fixture() -> (
     HostedSession,
     crate::workspace_model::views::Scope,
 ) {
+    pane_fixture(source())
+}
+
+/// An agent bound to `source`, with a pane that shows it.
+fn pane_fixture(
+    source: HostedSession,
+) -> (
+    Registry,
+    tempfile::TempDir,
+    Accepted,
+    HostedSession,
+    crate::workspace_model::views::Scope,
+) {
+    let (mut registry, directory, request) = fixture();
+    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    let scope = seed_agent_pane(&mut registry, &accepted, &source);
+    registry.discard_execution_delta().unwrap();
+    (registry, directory, accepted, source, scope)
+}
+
+/// Binds the agent of `accepted` to `source`, and shows that in its pane.
+fn seed_agent_pane(
+    registry: &mut Registry,
+    accepted: &Accepted,
+    source: &HostedSession,
+) -> crate::workspace_model::views::Scope {
     use crate::{
         model::{CardId, CardKind},
         workspace_model::views::{Pane, Scope},
     };
-    let (mut registry, directory, request) = fixture();
-    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
-    let source = source();
     registry
         .bind_agent(accepted.agent.id, None, source.clone())
         .unwrap();
     let scope = Scope::Channel(accepted.agent.channel().unwrap());
-    let kind = match &source {
+    let kind = match source {
         HostedSession::Chat(chat) => CardKind::Chat(chat.clone()),
         HostedSession::Terminal(terminal) => CardKind::Terminal(terminal.clone()),
     };
@@ -237,8 +260,7 @@ fn delta_pane_fixture() -> (
             closed: vec![],
         })
         .unwrap();
-    registry.discard_execution_delta().unwrap();
-    (registry, directory, accepted, source, scope)
+    scope
 }
 
 #[test]
@@ -443,6 +465,122 @@ fn execution_delta_rebinds_only_the_changed_scope_and_agent() {
         effects.agents[0].session,
         Some(HostedSession::Chat(successor))
     );
+}
+
+/// Has the only pane of `scope` show `chat`, as a window saves it.
+fn save_shown_chat(
+    registry: &mut Registry,
+    scope: &crate::workspace_model::views::Scope,
+    chat: &crate::chat::Session,
+) {
+    let view = registry.view_snapshot(scope).unwrap().0.unwrap();
+    let before = view.panes[0].clone();
+    let mut pane = before.clone();
+    pane.kind = crate::model::CardKind::Chat(chat.clone());
+    registry
+        .apply(&ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: view.revision,
+            operation: uuid::Uuid::new_v4(),
+            change: crate::workspace_model::views::Change::Update { before, pane },
+        })
+        .unwrap();
+}
+
+/// After a daemon restart a window reads a finished run's chat as saved
+/// history, which names the new daemon. The agent keeps the process that ran
+/// it, and the next run opens the conversation under another ID.
+#[test]
+fn an_agents_pane_follows_it_from_the_history_a_window_read() {
+    use crate::{
+        chat::{NativeContinuity, Session},
+        model::CardKind,
+        workspace_model::views::ManagedDisplayIndex,
+    };
+    // Whether the pane was left behind by a version that didn't have it follow.
+    for left_behind in [false, true] {
+        let HostedSession::Chat(mut ran) = source() else {
+            unreachable!()
+        };
+        ran.native_continuity = NativeContinuity::RetainedClaudeActor {
+            protocol: NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
+        let ran = &ran;
+        let (mut registry, _, accepted, source, scope) =
+            pane_fixture(HostedSession::Chat(ran.clone()));
+        registry.stop_agent_process(&source, 2).unwrap();
+        let mut proof = ran.proof.clone().unwrap();
+        proof.host_incarnation = crate::model::HostIncarnation::new("restarted");
+        let reader = Session {
+            proof: Some(proof.clone()),
+            native_continuity: NativeContinuity::ReconnectOnly,
+            ..ran.clone()
+        };
+        save_shown_chat(&mut registry, &scope, &reader);
+        let next = Session {
+            id: crate::model::TerminalId::new(),
+            proof: Some(proof),
+            ..ran.clone()
+        };
+        let _ = registry.succeed(next.id, ran.id, None, |_| false).unwrap();
+        assert!(registry.adopt_successor(ran, &next, None).unwrap());
+        let admitted = |registry: &Registry| {
+            let model = registry.model().unwrap();
+            let agent = registry.agent(accepted.agent.id).unwrap();
+            let pane = &registry.view_snapshot(&scope).unwrap().0.unwrap().panes[0];
+            ManagedDisplayIndex::new(&model).permits_projection(&agent, pane)
+        };
+        if left_behind {
+            save_shown_chat(&mut registry, &scope, &reader);
+            assert!(!admitted(&registry));
+            assert_eq!(registry.show_agents_in_panes_left_behind().unwrap(), 1);
+        }
+        let shown = registry.view_snapshot(&scope).unwrap().0.unwrap();
+        assert_eq!(shown.panes[0].kind, CardKind::Chat(next.clone()));
+        assert!(admitted(&registry));
+        assert!(
+            registry
+                .model()
+                .unwrap()
+                .chat_pane_keeps_draft(shown.panes[0].id, &reader, &next)
+        );
+        assert_eq!(registry.show_agents_in_panes_left_behind().unwrap(), 0);
+
+        // Another conversation, or one the agent never went on from, stays.
+        let mut stranger = reader.clone();
+        stranger.id = crate::model::TerminalId::new();
+        let mut other = reader.clone();
+        other.launch.session_id = Some("another-conversation".into());
+        for shown in [stranger, other] {
+            save_shown_chat(&mut registry, &scope, &shown);
+            assert_eq!(registry.show_agents_in_panes_left_behind().unwrap(), 0);
+            assert!(!admitted(&registry));
+        }
+
+        // A pane that can't be read doesn't keep others from following.
+        save_shown_chat(&mut registry, &scope, &reader);
+        let request = Submit {
+            name: None,
+            destination: Destination::New(accepted.agent.spec.clone()),
+            prompt: "Read the fixture".into(),
+            idempotency_key: "unreadable".into(),
+        };
+        let unreadable = registry.submit_agent(&Origin::User, &request, 3).unwrap();
+        seed_agent_pane(&mut registry, &unreadable, &self::source());
+        let broken = registry
+            .db
+            .execute(
+                "UPDATE panes SET descriptor='{', resource=?2 WHERE id=?1",
+                params![
+                    unreadable.agent.id.to_string(),
+                    crate::model::TerminalId::new().to_string()
+                ],
+            )
+            .unwrap();
+        assert_eq!(broken, 1);
+        assert_eq!(registry.show_agents_in_panes_left_behind().unwrap(), 1);
+        assert_eq!(registry.chat_pane_descriptor(next.id).unwrap(), Some(next));
+    }
 }
 
 /// A window drops what is typed in a pane that shows another conversation, so
@@ -6599,6 +6737,8 @@ fn any_one_caller_may_have_every_slot_with_uncertain_or_active_runs() {
                 limit,
                 yours: limit,
                 holders,
+                // Every fourth of them, the last of each four.
+                interrupted: limit / 4,
             }
         );
         assert_eq!(registry.model().unwrap(), before);
@@ -12439,6 +12579,7 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
             State::Interrupted,
             "{session_mode}"
         );
+        assert!(super::surely_unsent(&registry.db, accepted.run.id).unwrap());
         assert!(
             registry
                 .run_interrupted_before_send(accepted.run.id)
@@ -13350,6 +13491,10 @@ fn sending_retained_recovery_and_downgrade_safety() {
         State::Interrupted
     );
     assert_eq!(raw_claim_json(&registry, lost.run.id), None);
+    assert!(
+        !super::surely_unsent(&registry.db, lost.run.id).unwrap(),
+        "the helper may have had the prompt"
+    );
 }
 
 #[test]

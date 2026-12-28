@@ -5,10 +5,14 @@ pub(super) mod holds;
 pub(super) mod limits;
 pub(super) mod sandbox;
 pub(super) mod saved_conversation;
+pub(super) mod widening;
 
 pub(in crate::host) use admission::Selection;
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
-pub(super) use admission::{limit_reached, rehome_automation_agent};
+pub(super) use admission::{
+    awaits_slot, limit_reached, rehome_automation_agent, slot_occupancy_in,
+};
+pub(super) use limits::choose_mode;
 pub(in crate::host) use limits::{Cause, CutRun, HeldRun, PromptAtRisk};
 
 use super::super::chat::{CodexListenerRoots, replays};
@@ -2682,9 +2686,13 @@ impl Registry {
         claim_agent_interaction_in(&self.db, id, run)
     }
 
+    /// Lets a person direct `agent`, whose process ran with `before`. Whether
+    /// that changed what the workspace or its automation has of its chat.
     pub(in crate::host) fn claim_chat_interaction(
         &mut self,
         agent: &Agent,
+        before: &super::RanWith,
+        now_ms: u64,
     ) -> Result<bool, String> {
         if !matches!(agent.origin, Origin::Automation { .. }) {
             self.claim_agent_interaction(agent.id, None)?;
@@ -2701,7 +2709,8 @@ impl Registry {
         {
             return Err("The conversation changed before taking interactive control".into());
         }
-        let detached = super::automations::detach_automation_chat(&tx, &current)?;
+        let detached =
+            super::automations::person_directs_automation_chat(&tx, &current, before, now_ms)?;
         claim_agent_interaction_in(&tx, agent.id, None)?;
         if detached {
             tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
@@ -2715,14 +2724,34 @@ impl Registry {
         agent_is_interactive_in(&self.db, id)
     }
 
+    /// Whether `run` may be sent to `id`: nobody took the agent over, or the
+    /// run is the one its chat was opened for. A run of an automation whose
+    /// chat a person used, if only to answer it, isn't until then.
     pub(crate) fn agent_dispatch_is_authorized(
         &self,
         id: AgentId,
         run: RunId,
     ) -> Result<bool, String> {
-        self.db.query_row("SELECT interactive = 0 OR interactive_run = ?2 FROM agent_policies WHERE agent = ?1",
-            params![id.to_string(), run.to_string()], |row| row.get::<_, Option<bool>>(0))
-            .optional().map(|value| value.map(|value| value.unwrap_or(false)).unwrap_or(true)).map_err(|error| error.to_string())
+        let policy: Option<(bool, Option<String>)> = self
+            .db
+            .query_row(
+                "SELECT interactive, interactive_run
+                 FROM agent_policies WHERE agent = ?1",
+                [id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        if let Some((interactive, opened_for)) = policy {
+            if opened_for == Some(run.to_string()) {
+                return Ok(true);
+            }
+            if interactive {
+                return Ok(false);
+            }
+        }
+        let agent = self.agent(id)?;
+        Ok(self.run_puts_chat_back(&agent, run)?.is_none())
     }
 
     /// Whether `turn` of provider `instance` already belongs to a non-interactive
@@ -2832,7 +2861,7 @@ impl Registry {
         if !is_live_agent(&tx, id)? || agent.session.is_some() {
             return Err("Agent already has a hosted session".into());
         }
-        require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
+        require_agent_placement(&tx, &agent)?;
         if let Some(saved) = saved_conversation::of(&tx, id)? {
             saved_conversation::require_unopened(
                 &tx,
@@ -2875,7 +2904,7 @@ impl Registry {
         if !is_live_agent(&tx, agent)? || current.session.is_some() {
             return Err("Agent already has a hosted session".into());
         }
-        require_placement(&tx, &current.placement, &current.spec.target.repository)?;
+        require_agent_placement(&tx, &current)?;
         if let Some(saved) = saved_conversation::of(&tx, agent)? {
             saved_conversation::require_unopened(
                 &tx,
@@ -3216,7 +3245,7 @@ impl Registry {
             tx.commit().map_err(|error| error.to_string())?;
             return Ok(false);
         }
-        require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
+        require_agent_placement(&tx, &agent)?;
         let claimed = tx
             .execute(
                 "INSERT OR IGNORE INTO agent_dispatches(run, claimed_at) VALUES (?1, ?2)",
@@ -3318,7 +3347,7 @@ impl Registry {
             tx.commit().map_err(|error| error.to_string())?;
             return Ok(None);
         }
-        require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
+        require_agent_placement(&tx, &agent)?;
         let claimed = tx
             .execute(
                 "INSERT OR IGNORE INTO agent_dispatches(run, claimed_at) VALUES (?1, ?2)",
@@ -4007,6 +4036,30 @@ impl Registry {
         authority
     }
 
+    /// Whether this daemon reserved `id` and nothing has started under it.
+    pub(crate) fn terminal_id_unused(&self, id: TerminalId) -> bool {
+        self.reserved_terminal_ids.contains(&id)
+    }
+
+    /// The authority for the only start `session` may ever have, or None if
+    /// its reservation is spent or another daemon's. It is spent before the
+    /// process starts, so a start that fails halfway isn't tried again.
+    pub(crate) fn only_start_authority(
+        &mut self,
+        session: crate::model::TerminalSession,
+    ) -> Result<Option<Authority>, String> {
+        let Some(index) = self
+            .reserved_terminal_ids
+            .iter()
+            .position(|id| *id == session.id)
+        else {
+            return Ok(None);
+        };
+        let authority = self.fresh_agent_authority(&HostedSession::Terminal(session))?;
+        self.reserved_terminal_ids.remove(index);
+        Ok(Some(authority))
+    }
+
     /// An agent may claim only an unused ID. Recheck inside the writer
     /// transaction because another connection may have reserved it since
     /// admission. Record the capability, ID fence and owner together.
@@ -4161,7 +4214,7 @@ impl Registry {
 
     /// Refuses a new agent whose place was closed while it waited to start.
     pub(crate) fn require_agent_place(&self, agent: &Agent) -> Result<(), String> {
-        require_placement(&self.db, &agent.placement, &agent.spec.target.repository)
+        require_agent_placement(&self.db, agent)
     }
 
     /// Returns a claimed run to its agent's queue: its dispatcher found the
@@ -4399,7 +4452,7 @@ impl Registry {
             );
             return Err("The accepted execution changed before provider dispatch".into());
         }
-        require_placement(&self.db, &agent.placement, &agent.spec.target.repository)?;
+        require_agent_placement(&self.db, &agent)?;
         Ok(agent)
     }
 
@@ -4770,7 +4823,7 @@ impl Registry {
                 current.native_continuity = learned.native_continuity.clone();
             }
         }
-        require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
+        require_agent_placement(&tx, &agent)?;
         // A pane written from the launch before its provider named the thread
         // learns the ID with the agent, in this transaction.
         // It is a repair, so a pane that cannot be read or written leaves the
@@ -4854,7 +4907,7 @@ impl Registry {
             current.launch.session_id = learned.launch.session_id.clone();
             current.native_continuity = learned.native_continuity.clone();
         }
-        require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
+        require_agent_placement(&tx, &agent)?;
         if let HostedSession::Chat(bound) = &session {
             save_pane_identity_aside(&mut tx, bound)?;
         }
@@ -4914,7 +4967,7 @@ impl Registry {
         {
             return Err("The provider session changed before its console was attached".into());
         }
-        require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
+        require_agent_placement(&tx, &agent)?;
         super::views::switch_agent_pane(
             &tx,
             id,
@@ -5109,7 +5162,7 @@ impl Registry {
 
     /// Saves `agent` with the stop recorded of it, which only the stored
     /// record holds: see [`process_ended`].
-    fn save_agent_console(tx: &Transaction<'_>, agent: &Agent) -> Result<(), String> {
+    pub(super) fn save_agent_console(tx: &Transaction<'_>, agent: &Agent) -> Result<(), String> {
         tx.execute(
             "UPDATE agents SET record = CASE
                  WHEN json_extract(record, '$.process_end') IS NULL THEN ?2
@@ -6541,11 +6594,7 @@ impl Registry {
                     current.launch.session_id = learned.launch.session_id.clone();
                     current.native_continuity = learned.native_continuity.clone();
                 }
-                require_placement(
-                    &tx,
-                    &current_agent.placement,
-                    &current_agent.spec.target.repository,
-                )?;
+                require_agent_placement(&tx, &current_agent)?;
                 if let HostedSession::Chat(bound) = &bound_session {
                     save_pane_identity_aside(&mut tx, bound)?;
                 }
@@ -7693,6 +7742,8 @@ fn apply_run_update(
         && run.state == State::Interrupted
         && run.started_ms.is_none()
         && run.provider_key.is_none();
+    // A helper that outlived its daemon may have been handed the prompt.
+    let may_have_prompt = interrupted_before_send && helper_may_have_prompt(tx, id)?;
     let ended_turn_json = match resolved_ended_turn {
         Some(ended_turn)
             if matches!(
@@ -7746,6 +7797,13 @@ fn apply_run_update(
             ended_turn_json,
         ],
     )?;
+    if may_have_prompt {
+        tx.execute(
+            "UPDATE agent_runs SET request = json_set(request, '$.prompt_may_be_sent', json('true'))
+             WHERE id = ?1",
+            [id.to_string()],
+        )?;
+    }
     super::automation_attention::stage(tx, &run)?;
     tx.execute(
         "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
@@ -7765,6 +7823,35 @@ pub(super) fn interrupted_before_send(db: &Connection, run: RunId) -> Result<boo
            AND json_type(request, '$.prompt_unsent') = 'true')",
     )
     .and_then(|mut query| query.query_row([run.to_string()], |row| row.get(0)))
+    .map_err(|error| error.to_string())
+}
+
+/// Whether a claimed `run` was offered to a helper that outlived its daemon,
+/// so that its prompt may have arrived though nobody heard of it.
+fn helper_may_have_prompt(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_runs
+         WHERE id = ?1 AND json_valid(request)
+           AND (json_type(request, '$.retained_send_attempt') IS NOT NULL
+                OR json_extract(request, '$.pre_launch_claim.stage') = 'sending_retained'))",
+        [run.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
+}
+
+/// Whether `run` ended `Interrupted` and its prompt surely reached nobody:
+/// [`interrupted_before_send`], without those a helper may have had.
+pub(super) fn surely_unsent(db: &Connection, run: RunId) -> Result<bool, String> {
+    if !interrupted_before_send(db, run)? {
+        return Ok(false);
+    }
+    db.query_row(
+        "SELECT json_type(request, '$.prompt_may_be_sent') IS NULL
+         FROM agent_runs WHERE id = ?1",
+        [run.to_string()],
+        |row| row.get(0),
+    )
     .map_err(|error| error.to_string())
 }
 
@@ -8145,7 +8232,7 @@ pub(super) fn agent_for_session_at(
     .transpose()
 }
 
-fn claim_agent_interaction_in(
+pub(super) fn claim_agent_interaction_in(
     db: &Connection,
     id: AgentId,
     run: Option<RunId>,
@@ -8398,6 +8485,31 @@ pub(super) fn require_checkout(
     }
     crate::workspace_model::canonical_checkout(repository, path)
         .map_err(|error| format!("The worktree cannot take an agent: {error}"))
+}
+
+fn is_project_agnostic_bot_agent(db: &Connection, origin: &Origin) -> Result<bool, String> {
+    let Origin::Automation { id } = origin else {
+        return Ok(false);
+    };
+    let flag: Option<i64> = db
+        .query_row(
+            "SELECT COALESCE(json_extract(record, '$.definition.project_agnostic'), 0)
+             FROM automations WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    Ok(flag.unwrap_or(0) != 0)
+}
+
+/// As [`require_placement`], allowing project-agnostic bots to run in their
+/// daemon-owned bot directory without an open project worktree view.
+pub(super) fn require_agent_placement(db: &Connection, agent: &Agent) -> Result<(), String> {
+    if is_project_agnostic_bot_agent(db, &agent.origin)? {
+        return Ok(());
+    }
+    require_placement(db, &agent.placement, &agent.spec.target.repository)
 }
 
 /// Refuses a placement that is no longer open, so a removed channel or view

@@ -1238,6 +1238,9 @@ impl RemoteActor {
             response, admitted,
         ))
     }
+    pub(crate) fn send_limit_held_queue_now(&self) -> Result<(), Rejection> {
+        self.try_idle_input(InputPayload::SendLimitHeldQueueNow)
+    }
     pub(crate) fn try_idle_compact(&self, request: Option<uuid::Uuid>) -> Result<(), Rejection> {
         if let Some(request) = request {
             match self.try_idle_input(InputPayload::TrackedCompact(request)) {
@@ -1285,6 +1288,16 @@ impl RemoteActor {
             && has_frame_capability(
                 &self.0.identity.record,
                 crate::agent_execution::mailbox::OWNER_FRAMES_CAPABILITY,
+            )
+    }
+
+    /// As [`Self::accepts_owner_frames`], for a helper that also opens the
+    /// short wording of that frame.
+    pub(in crate::chat::runtime) fn accepts_task_frames(&self) -> bool {
+        self.accepts_owner_frames()
+            && has_frame_capability(
+                &self.0.identity.record,
+                crate::agent_execution::mailbox::TASK_FRAMES_CAPABILITY,
             )
     }
 
@@ -1381,6 +1394,15 @@ impl RemoteActor {
     /// [`stops_one_task`](super::Resident::stops_one_task).
     pub fn stop_task(&self, item: String) -> Result<(), Rejection> {
         self.request_stop(InputPayload::StopTask(item))
+    }
+
+    /// Starts a conversation from before the reader's message `item`, for a
+    /// helper that [`branches_before`](super::Resident::branches_before).
+    pub fn branch_before(&self, item: String, name: String) -> Result<(), Rejection> {
+        self.enqueue_payload(InputPayload::BranchBefore { item, name })
+            .map_err(Rejection::Refused)?
+            .recv_timeout(super::super::super::BRANCH_ACKNOWLEDGEMENT)
+            .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
     }
 
     fn request_stop(&self, payload: InputPayload) -> Result<(), Rejection> {
@@ -1658,10 +1680,31 @@ impl RemoteActor {
         generation: u64,
         detached: DetachedWork,
     ) -> Result<(), String> {
+        self.close_if_idle_for_resume_with(generation, detached, false)
+    }
+
+    fn close_if_idle_for_resume_with(
+        &self,
+        generation: u64,
+        detached: DetachedWork,
+        carry_limit_queue: bool,
+    ) -> Result<(), String> {
+        // Older helpers predate `limit_held_queue` (report false) and reject
+        // extra arguments on `close_if_idle` / `close_if_idle_for_resume`, so
+        // only attach the carry option when the helper actually reported one.
+        let carry = carry_limit_queue && self.state().limit_held_queue;
         if detached == DetachedWork::Stop {
-            return self.close_method("close_if_idle", json!([generation]), true, TIMEOUT);
+            let args = if carry {
+                json!([generation, {"carry_limit_queue": true}])
+            } else {
+                json!([generation])
+            };
+            return self.close_method("close_if_idle", args, true, TIMEOUT);
         }
-        let args = self.close_args(json!([generation, true]), false);
+        let mut args = self.close_args(json!([generation, true]), false);
+        if carry && let Value::Array(items) = &mut args {
+            items.push(json!({"carry_limit_queue": true}));
+        }
         match self.call("close_if_idle_for_resume", args) {
             // An older helper can spare work through its existing idle close.
             // It may refuse a switch while it reports live background tasks.
@@ -1684,7 +1727,24 @@ impl RemoteActor {
         generation: u64,
         detached: DetachedWork,
     ) -> Result<IdleCloseOutcome, String> {
-        match self.close_if_idle_for_resume(generation, detached) {
+        self.try_close_if_idle_for_resume_with(generation, detached, false)
+    }
+
+    pub fn try_close_if_idle_for_resume_carrying_limit_queue(
+        &self,
+        generation: u64,
+        detached: DetachedWork,
+    ) -> Result<IdleCloseOutcome, String> {
+        self.try_close_if_idle_for_resume_with(generation, detached, true)
+    }
+
+    fn try_close_if_idle_for_resume_with(
+        &self,
+        generation: u64,
+        detached: DetachedWork,
+        carry_limit_queue: bool,
+    ) -> Result<IdleCloseOutcome, String> {
+        match self.close_if_idle_for_resume_with(generation, detached, carry_limit_queue) {
             Ok(()) => Ok(IdleCloseOutcome::Granted),
             Err(error) if error == IDLE_CLOSE_CHANGED => Ok(IdleCloseOutcome::Changed),
             Err(error) if error == IDLE_CLOSE_UNREADY => Ok(IdleCloseOutcome::Unready),

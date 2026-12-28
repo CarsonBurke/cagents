@@ -1237,7 +1237,7 @@ impl PatchModel {
         let narrow = options.wrap || options.width < NARROW_WIDTH;
         let gutters = Gutters::of(self.origin, narrow);
         let digits = rows.widest_number.max(1).ilog10() as f32 + 1.0;
-        let gutter = digits.max(2.0) * design::TEXT_CAPTION * 2.0 / 3.0 + 2.0 * space::XS;
+        let gutter = digits.max(2.0) * design::text_caption() * 2.0 / 3.0 + 2.0 * space::XS;
         let gutter_width = match gutters {
             Gutters::None => 0.0,
             Gutters::One => gutter,
@@ -1247,7 +1247,7 @@ impl PatchModel {
         let number = |line: Option<u32>| -> Element<'a, M> {
             widget::container(
                 widget::text(line.map_or_else(String::new, |line| line.to_string()))
-                    .size(design::TEXT_CAPTION)
+                    .size(design::text_caption())
                     .font(iced::Font::MONOSPACE)
                     .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(
                         LINE_HEIGHT,
@@ -2105,7 +2105,7 @@ mod tests {
         );
         let mut composer = crate::chat_ui::quotes::Composer::default();
         assert!(composer.quote(&quote));
-        assert_eq!(composer.quotes()[0].place(), "a reported edit");
+        assert_eq!(composer.quotes()[0].place(), "an agent’s edit");
         assert_eq!(composer.quotes()[0].path(), "src/lib.rs");
     }
 

@@ -1,4 +1,5 @@
 //! Provider JSON protocols used by daemon-owned pipe and Unix WebSocket transports.
+pub(crate) use super::{COMPACT_CONTEXT, HOOK_CONTEXT};
 use super::{Command, Event, Launch};
 use crate::agent_execution::ProviderEvent;
 use serde_json::Value;
@@ -29,6 +30,8 @@ pub(crate) mod stop_causes;
 mod terminal_output;
 
 pub use acp::AntigravityTranscriptHome;
+pub use claude::branch::Branch;
+pub(in crate::chat) use claude::branch::FAILED as BRANCH_FAILED;
 pub use recorded_mode::{RecordedMode, recorded_mode};
 
 #[derive(Default)]
@@ -108,11 +111,6 @@ fn refuses_for_good(error: &Value) -> bool {
 fn turns_stopped_by_updates() -> HashSet<String> {
     saved::root().map_or_else(HashSet::new, |root| crate::stopped_turns::load(&root))
 }
-
-/// The step that shows context a hook added for the model, whichever
-/// provider ran the hook.
-pub(crate) const HOOK_CONTEXT: &str = "Hook context";
-pub(crate) use crate::chat::COMPACT_CONTEXT;
 
 /// Why a follow-up doesn't stop a turn: the stop could reach the message
 /// instead, which starts by itself.
@@ -758,6 +756,9 @@ pub struct Step {
     /// The `session/prompt` in `writes` whose input the adapter keeps
     /// recoverable until [`Adapter::queued_turn_written`].
     pub held_prompt: Option<HeldPrompt>,
+    /// How [`Adapter::branch_before`] went, for the actor to tell its asker:
+    /// the ID of the conversation it started, or why it started none.
+    pub branched: Option<Result<String, String>>,
 }
 
 /// A prompt by its request ID, whose input the adapter holds until the actor
@@ -840,6 +841,19 @@ pub enum ExecutionCapture {
     },
 }
 
+/// What a stop does to a turn the provider began by itself after the turn it was
+/// asked during, or between two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReach {
+    /// The turn is none of the stop's.
+    Missed,
+    /// The turn may be the stop's to end: whose it is, or whether the provider
+    /// took the stop, isn't known yet.
+    Open,
+    /// The stop was sent to the turn.
+    Reached,
+}
+
 #[derive(Debug)]
 pub struct HistoryAppend {
     pub after: Option<String>,
@@ -856,6 +870,24 @@ pub struct ServerIdentity {
     pub user_agent: String,
     pub canonical_home: PathBuf,
     pub reported_home: String,
+}
+impl ServerIdentity {
+    /// Whether both are what one server said of itself, to whichever clients.
+    ///
+    /// Codex ends its user agent with the name and version of the client that
+    /// asks, as in "cagents/0.179.0 (Linux; x86_64) unknown (cagents; 0.2.21)",
+    /// so the next version of cagents hears another one from the same server.
+    /// Its system can also be updated beneath it. The program and its version,
+    /// which come first, stay the server's own for as long as it runs.
+    pub fn is_same_server(&self, other: &Self) -> bool {
+        fn program(identity: &ServerIdentity) -> Option<&str> {
+            identity.user_agent.split_whitespace().next()
+        }
+        self.canonical_home == other.canonical_home
+            && self.reported_home == other.reported_home
+            && program(self).is_some()
+            && program(self) == program(other)
+    }
 }
 /// What became of a stop an adapter held, unsent, until the provider named
 /// the turn it was for.
@@ -1136,6 +1168,11 @@ pub trait Adapter: Send {
         Ok(())
     }
 
+    /// Which provider this adapter speaks for, when it represents one.
+    fn provider(&self) -> Option<crate::agent::Provider> {
+        None
+    }
+
     /// Provider-specific launch and live-session metadata needed by the runtime
     /// or daemon (for example bootstrap identity, idle-resume policy, or pinned
     /// account metadata).
@@ -1172,6 +1209,12 @@ pub trait Adapter: Send {
     /// shown it. It may have taken it all the same.
     fn unanswered_permission_mode(&self) -> Option<String> {
         None
+    }
+
+    /// Whether the permission mode is known to say all that the conversation
+    /// may not do, so that another one launched in it may do no more.
+    fn mode_tells_all(&self) -> bool {
+        true
     }
 
     /// Whether the provider may begin work by itself as soon as the
@@ -1324,6 +1367,12 @@ pub trait Adapter: Send {
     fn recovery_queue(&self) -> Option<Vec<super::QueuedMessage>> {
         None
     }
+    /// Whether the adapter currently holds locally buffered user messages
+    /// solely because of a usage limit, so an account-limit move may carry
+    /// them onto another account.
+    fn limit_held_queue(&self) -> bool {
+        false
+    }
     fn command(&mut self, command: Command) -> Result<Step, String>;
     /// Stops the one task [`super::Snapshot::left_running`] lists as `item`,
     /// and nothing else that runs. The step's acknowledgement is
@@ -1416,6 +1465,11 @@ pub trait Adapter: Send {
     /// with it, so it waits.
     fn stop_unconfirmed(&self) -> bool {
         false
+    }
+    /// What the last stop does to the turn under way, when that turn began
+    /// after the one it was asked during had ended.
+    fn stop_reach(&self) -> StopReach {
+        StopReach::Missed
     }
     /// Whether the provider says it is compacting the conversation now, by
     /// itself or when asked to: the snapshot's `compacting`, which tells the
@@ -1599,6 +1653,18 @@ pub trait Adapter: Send {
     /// `Err` withdraws the request, saying why, and leaves the running
     /// process as it was.
     fn take_restart(&mut self) -> Option<Result<ProviderRestart, String>> {
+        None
+    }
+    /// Starts a conversation of its own, called `name`, that holds what came
+    /// before the reader's message `item` and nothing from it on. This one
+    /// stays as it is. The new one is either left for [`Self::take_branch`],
+    /// or told of in [`Step::branched`].
+    fn branch_before(&mut self, _item: &str, _name: &str) -> Result<Step, String> {
+        Err(crate::chat::BRANCHES_ELSEWHERE.into())
+    }
+    /// A copy of the conversation that [`Self::branch_before`] asked for,
+    /// which the actor has made beside it.
+    fn take_branch(&mut self) -> Option<Branch> {
         None
     }
     /// Whether `frame`, one of this adapter's queued writes, is a request it
@@ -1951,6 +2017,9 @@ pub fn align_resume_identity(launch: &mut Launch) -> Result<(), String> {
         }
     }
 }
+
+#[cfg(test)]
+mod conformance_tests;
 
 #[cfg(test)]
 mod fixture_workspace_tests;

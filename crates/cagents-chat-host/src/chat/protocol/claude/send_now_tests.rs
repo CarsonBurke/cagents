@@ -20,10 +20,15 @@ pub(super) fn working() -> Claude {
     adapter
 }
 
-/// Queues `text` as `mode` and returns its ID, admitted by the CLI when
-/// `admitted` says so.
+/// Queues `text` as `mode` and returns its ID. `PromptMode::Queue` buffers
+/// locally in the adapter; `PromptMode::Steer` writes to stdin immediately and
+/// is admitted by the CLI when `admitted` says so.
 pub(super) fn queue(adapter: &mut Claude, text: &str, mode: PromptMode, admitted: bool) -> String {
     let step = adapter.send_prompt(text.into(), vec![], mode).unwrap();
+    if mode == PromptMode::Queue {
+        assert!(step.writes.is_empty(), "Queue prompts buffer locally");
+        return adapter.held.last().unwrap().input.preview.id.clone();
+    }
     let id = string(&step.writes[0], "uuid").to_owned();
     if admitted {
         adapter
@@ -126,15 +131,22 @@ fn the_request_names_the_first_queued_message_once_every_one_is_admitted() {
     let later = queue(&mut adapter, "after the turn", PromptMode::Queue, true);
     let next = queue(&mut adapter, "at the next step", PromptMode::Steer, false);
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
-    // A message Claude Code is still admitting would not be found waiting.
+    // Buffered Queue input flushes to stdin first; a message Claude Code is
+    // still admitting would not be found waiting by interrupt { send_now }.
     assert_eq!(states(&asked), [Some(chat::SendNow::Requested)]);
-    assert!(asked.writes.is_empty());
+    assert!(requests(&asked).is_empty());
+    assert_eq!(asked.writes.len(), 1);
+    assert_eq!(asked.writes[0]["uuid"], later.as_str());
     // Asking again while it is held changes nothing.
     let again = adapter.command(Command::SendQueuedNow).unwrap();
     assert!(again.writes.is_empty() && again.events.is_empty());
 
-    let admitted = adapter
+    let partial = adapter
         .receive(json!({"type":"command_lifecycle","command_uuid":next,"state":"queued"}))
+        .unwrap();
+    assert!(requests(&partial).is_empty(), "later is not admitted yet");
+    let admitted = adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":later,"state":"queued"}))
         .unwrap();
     let written = requests(&admitted);
     assert_eq!(written.len(), 1);
@@ -181,9 +193,13 @@ fn nothing_waiting_is_said_until_the_queue_changes() {
     let mut adapter = working();
     let first = queue(&mut adapter, "first", PromptMode::Queue, true);
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
+    assert_eq!(asked.writes.len(), 1);
+    let admitted = adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":first,"state":"queued"}))
+        .unwrap();
     let declined = answer(
         &mut adapter,
-        &asked,
+        &admitted,
         json!({"still_queued":[],"send_now":"nothing_waiting"}),
     );
     assert_eq!(states(&declined), [Some(chat::SendNow::Declined)]);
@@ -318,7 +334,7 @@ fn a_request_outlasts_a_compaction() {
 #[test]
 fn a_turn_cut_short_to_deliver_is_not_a_failure_or_a_stop() {
     let mut adapter = working();
-    adapter.execution = Some(crate::model::RunId::new());
+    adapter.execution.start(crate::model::RunId::new(), ());
     let first = queue(&mut adapter, "first", PromptMode::Steer, true);
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
     answer(
@@ -347,7 +363,7 @@ fn a_turn_cut_short_to_deliver_is_not_a_failure_or_a_stop() {
                 ..
             }
     )));
-    assert!(adapter.execution.is_some());
+    assert!(adapter.execution.is_active());
     assert!(!adapter.ended_interrupted);
     assert!(ended.events.iter().all(
         |event| !matches!(event, Event::Status { detail, .. } if detail == chat::TURN_INTERRUPTED)
@@ -482,10 +498,11 @@ fn a_reply_that_made_way_without_a_result_is_not_the_persons_stop() {
         let prompt = string(&sent.writes[0], "uuid").to_owned();
         adapter.receive(lifecycle(&prompt, "started")).unwrap();
         let first = queue(&mut adapter, "first", PromptMode::Queue, true);
-        let asked = adapter.command(Command::SendQueuedNow).unwrap();
+        let _asked = adapter.command(Command::SendQueuedNow).unwrap();
+        let admitted = adapter.receive(lifecycle(&first, "queued")).unwrap();
         answer(
             &mut adapter,
-            &asked,
+            &admitted,
             json!({"still_queued":[first],"send_now":"stopped"}),
         );
         let mut events = adapter
@@ -530,7 +547,7 @@ fn a_reply_that_made_way_without_a_result_is_not_the_persons_stop() {
         assert_eq!(noted, [("stop-record".to_owned(), true)]);
         assert!(!adapter.ended_interrupted);
         assert!(adapter.activity.is_busy() && adapter.hand_over.is_some());
-        assert_eq!(adapter.execution, Some(run), "the run is not over");
+        assert_eq!(adapter.execution.run_id(), Some(run), "the run is not over");
         assert!(states(&ended).is_empty(), "the messages still go now");
         assert_eq!(adapter.queued.len(), 1);
 
@@ -547,6 +564,517 @@ fn a_reply_that_made_way_without_a_result_is_not_the_persons_stop() {
         assert!(run_ended(&done, Kind::Succeeded));
         assert!(!adapter.activity.is_busy());
     }
+}
+
+/// A run whose turn was cut short for the queued "first", which Claude Code
+/// has yet to start, and the message's ID. The turn ended with its result or,
+/// without `result`, by Claude Code going idle.
+fn handed_over(result: bool) -> (Claude, crate::model::RunId, String) {
+    let mut adapter = Claude {
+        ready: true,
+        async_input: true,
+        send_now_advertised: true,
+        ..Default::default()
+    };
+    let run = crate::model::RunId::new();
+    let sent = adapter
+        .command_for_run(
+            run,
+            Command::Prompt {
+                text: "Check the report".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            },
+        )
+        .unwrap();
+    let prompt = string(&sent.writes[0], "uuid").to_owned();
+    lifecycle(&mut adapter, &prompt, "started");
+    let first = queue(&mut adapter, "first", PromptMode::Queue, true);
+    // Written only now, and asked for once Claude Code has it.
+    adapter.command(Command::SendQueuedNow).unwrap();
+    let asked = lifecycle(&mut adapter, &first, "queued");
+    answer(
+        &mut adapter,
+        &asked,
+        json!({"still_queued":[first],"send_now":"stopped"}),
+    );
+    if result {
+        adapter.receive(late_result()).unwrap();
+    } else {
+        adapter
+            .receive(
+                json!({"type":"user","uuid":"stop-record","parent_tool_use_id":null,
+                "message":{"role":"user","content":[
+                    {"type":"text","text":"[Request interrupted by user]"}]}}),
+            )
+            .unwrap();
+        idle(&mut adapter);
+        expire(&mut adapter);
+    }
+    assert!(adapter.hand_over.is_some() && adapter.activity.is_busy());
+    (adapter, run, first)
+}
+
+/// The result of a turn cut short, which names no message.
+fn late_result() -> Value {
+    json!({"type":"result","subtype":"error_during_execution","is_error":true,
+        "terminal_reason":"aborted_streaming","stop_reason":null,
+        "errors":["[ede_diagnostic] result_type=user"]})
+}
+
+fn lifecycle(adapter: &mut Claude, id: &str, state: &str) -> Step {
+    adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":state}))
+        .unwrap()
+}
+
+fn idle(adapter: &mut Claude) {
+    adapter
+        .receive(json!({"type":"system","subtype":"session_state_changed","state":"idle"}))
+        .unwrap();
+}
+
+/// Lets the grace Claude Code has to go on run out.
+fn expire(adapter: &mut Claude) -> Step {
+    let deadline = adapter.outcome_deadline().expect("a grace is running");
+    adapter.expire_outcome(deadline).unwrap()
+}
+
+/// How `step` says that `run` ended, if it does.
+fn run_outcome(step: &Step, run: crate::model::RunId) -> Option<crate::notifications::Kind> {
+    step.events.iter().find_map(|event| match event {
+        Event::Execution {
+            run: ended,
+            event: crate::agent_execution::ProviderEvent::Finished { outcome },
+        } if *ended == run => Some(*outcome),
+        _ => None,
+    })
+}
+
+/// The messages `step` writes, which Claude Code would run.
+fn sent_messages(step: &Step) -> usize {
+    step.writes
+        .iter()
+        .filter(|write| write["type"] == "user")
+        .count()
+}
+
+/// Whether `step` puts `wanted` in the conversation.
+fn shows(step: &Step, wanted: &str) -> bool {
+    step.events.iter().any(|event| match event {
+        Event::Item(item) => match &item.content {
+            ItemContent::Text { text, .. } => text == wanted,
+            ItemContent::Delivery { summary, .. } => summary == wanted,
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+/// What the chat gives back to the person, should it end now.
+fn given_back(adapter: &Claude) -> Vec<String> {
+    adapter
+        .recovery_queue()
+        .unwrap()
+        .into_iter()
+        .map(|message| message.text)
+        .collect()
+}
+
+/// Answers the `subtype` request `step` wrote: with `response`, or with an
+/// error where there is none.
+fn reply(adapter: &mut Claude, step: &Step, subtype: &str, response: Option<Value>) -> Step {
+    let request = step
+        .writes
+        .iter()
+        .find(|write| write["request"]["subtype"] == subtype)
+        .expect("the request was written");
+    let id = &request["request_id"];
+    let response = match response {
+        Some(response) => json!({"subtype":"success","request_id":id,"response":response}),
+        None => json!({"subtype":"error","request_id":id,"error":"Message not found in queue"}),
+    };
+    adapter
+        .receive(json!({"type":"control_response","response":response}))
+        .unwrap()
+}
+
+/// Claude Code goes idle without starting the message the turn made way for.
+/// It is asked for the message back, which proves that it never ran: that
+/// then waits for the person, and the conversation is free.
+#[test]
+fn a_message_claude_never_starts_comes_back_and_frees_the_conversation() {
+    for result in [true, false] {
+        let (mut adapter, run, first) = handed_over(result);
+        if result {
+            assert_eq!(adapter.outcome_deadline(), None, "nothing says so yet");
+            idle(&mut adapter);
+        }
+        let asked = expire(&mut adapter);
+        assert_eq!(asked.writes.len(), 1);
+        assert_eq!(
+            asked.writes[0]["request"],
+            json!({"subtype":"cancel_async_message","message_uuid":first})
+        );
+        // The time alone ends nothing.
+        assert_eq!(run_outcome(&asked, run), None);
+        assert!(adapter.activity.is_busy());
+        assert_eq!(adapter.outcome_deadline(), None);
+
+        let back = lifecycle(&mut adapter, &first, "cancelled");
+        assert!(back.writes.is_empty(), "nothing is sent by itself");
+        assert_eq!(
+            run_outcome(&back, run),
+            Some(crate::notifications::Kind::Interrupted)
+        );
+        assert!(!adapter.activity.is_busy() && adapter.hand_over.is_none());
+        assert_eq!(adapter.send_now, None);
+        assert_eq!(adapter.held.len(), 1);
+        assert!(adapter.capabilities().queue_holds);
+
+        let again = adapter.command(Command::SendQueuedNow).unwrap();
+        assert_eq!(sent_messages(&again), 1);
+        assert!(adapter.held.is_empty());
+    }
+}
+
+/// Claude Code no longer has the message and never says that it started. It
+/// may have run, so it is shown as one that may not have gone, is neither
+/// sent again nor handed back, and the conversation is free. Pressing Stop
+/// gets the same answer as the daemon's own question.
+#[test]
+fn a_message_claude_lost_is_shown_and_never_sent_again() {
+    for stop_pressed in [false, true] {
+        let (mut adapter, run, first) = handed_over(true);
+        let asked = if stop_pressed {
+            adapter.interrupt_by_reader().unwrap()
+        } else {
+            idle(&mut adapter);
+            expire(&mut adapter)
+        };
+        assert_eq!(
+            asked.writes[0]["request"]["subtype"],
+            "cancel_async_message"
+        );
+        let lost = adapter
+            .receive(
+                json!({"type":"control_response","response":{"subtype":"error",
+                "request_id":asked.writes[0]["request_id"],
+                "error":"Message not found in queue"}}),
+            )
+            .unwrap();
+        // Its start can still be on the way.
+        assert_eq!(run_outcome(&lost, run), None);
+        assert!(adapter.activity.is_busy());
+        assert_eq!(given_back(&adapter), ["first"], "should the chat end now");
+        if stop_pressed {
+            adapter
+                .receive(
+                    json!({"type":"control_response","response":{"subtype":"success",
+                    "request_id":asked.writes[1]["request_id"],
+                    "response":{"still_queued":[]}}}),
+                )
+                .unwrap();
+        }
+
+        let ended = expire(&mut adapter);
+        assert!(ended.writes.is_empty(), "nothing is sent again");
+        assert_eq!(
+            run_outcome(&ended, run),
+            Some(crate::notifications::Kind::Interrupted)
+        );
+        assert!(!adapter.activity.is_busy() && adapter.hand_over.is_none());
+        assert_eq!(adapter.send_now, None);
+        assert!(adapter.queued.is_empty() && adapter.held.is_empty());
+        assert_eq!(given_back(&adapter), ["first"], "End chat returns it");
+        assert!(shows(&ended, "first"), "it can be read and copied");
+        assert!(shows(&ended, MAY_NOT_HAVE_GONE));
+
+        // Should it start after all, the notice is wrong and goes.
+        let started = lifecycle(&mut adapter, &first, "started");
+        assert!(started.events.contains(&Event::ItemsRemoved {
+            ids: vec![chat::may_not_have_gone_id(&first)],
+        }));
+        assert!(given_back(&adapter).is_empty());
+        assert!(started.writes.is_empty());
+        assert!(adapter.activity.is_busy());
+    }
+}
+
+/// Asks for a new chat from before one of the reader's messages: whether that
+/// is begun, or why not.
+fn edits(adapter: &mut Claude) -> Result<(), String> {
+    adapter.transcripts = Some(("/config".into(), "/project".into()));
+    adapter.session_id = Some("11111111-1111-4111-8111-111111111111".into());
+    adapter.branch_message("aaaaaaaa-0000-4000-8000-000000000003:0", "Edited")?;
+    assert!(adapter.branch.take().is_some());
+    Ok(())
+}
+
+/// A message Claude Code lost is kept in case it starts after all. Until then
+/// earlier messages can still be edited, but not while it can be on its way.
+#[test]
+fn a_lost_message_does_not_keep_others_from_being_edited() {
+    let (mut adapter, _, _) = handed_over(true);
+    idle(&mut adapter);
+    let asked = expire(&mut adapter);
+    reply(&mut adapter, &asked, "cancel_async_message", None);
+    assert!(edits(&mut adapter).unwrap_err().starts_with("Wait for"));
+    expire(&mut adapter);
+    assert_eq!(given_back(&adapter), ["first"]);
+    assert_eq!(edits(&mut adapter), Ok(()));
+}
+
+/// Waiting sends none of these, so what does is said instead.
+#[test]
+fn an_edit_says_what_to_do_with_messages_that_wait_for_the_reader() {
+    let mut adapter = working();
+    queue(&mut adapter, "later", PromptMode::Queue, true);
+    assert!(edits(&mut adapter).unwrap_err().starts_with("Wait for"));
+    adapter.activity.set_reserved(false);
+    for (state, remedy) in [
+        (BufferedState::ForReader, "Send or remove them"),
+        (BufferedState::ForUsageLimit, "Send or remove them"),
+        (BufferedState::ForSignIn, "Sign in or remove them"),
+        (BufferedState::NextTurn, "Wait for"),
+    ] {
+        adapter.held_state = state;
+        let refused = edits(&mut adapter).unwrap_err();
+        assert!(refused.contains(remedy), "{state:?}: {refused}");
+    }
+}
+
+/// The turn a message is for can compact before it says that the message
+/// started. Claude Code is at work then, so its not having the message ends
+/// nothing: that turn's own result does, and shows the message.
+#[test]
+fn a_message_lost_while_the_next_turn_compacts_waits_for_that_turn() {
+    use crate::notifications::Kind;
+
+    for stop_pressed in [true, false] {
+        let (mut adapter, run, first) = handed_over(true);
+        adapter.receive(compacting(0)).unwrap();
+        let asked = if stop_pressed {
+            adapter.interrupt_by_reader().unwrap()
+        } else {
+            adapter
+                .command(Command::RemoveQueued { id: first.clone() })
+                .unwrap()
+        };
+        let lost = reply(&mut adapter, &asked, "cancel_async_message", None);
+        assert_eq!(adapter.outcome_deadline(), None, "a turn is running");
+        assert_eq!(run_outcome(&lost, run), None);
+        assert!(adapter.activity.is_busy());
+        assert_eq!(given_back(&adapter), ["first"], "should the chat end now");
+
+        let result = if stop_pressed {
+            let still = json!({"still_queued":[]});
+            reply(&mut adapter, &asked, "interrupt", Some(still));
+            json!({"type":"result","uuid":"next","subtype":"error_during_execution",
+                "is_error":true,"terminal_reason":"aborted_streaming"})
+        } else {
+            json!({"type":"result","uuid":"next","subtype":"success","is_error":false,
+                "terminal_reason":"completed","stop_reason":"end_turn"})
+        };
+        let ended = adapter.receive(result).unwrap();
+        assert!(ended.writes.is_empty(), "nothing is sent again");
+        assert!(shows(&ended, "first") && shows(&ended, MAY_NOT_HAVE_GONE));
+        let outcome = if stop_pressed {
+            Kind::Cancelled
+        } else {
+            Kind::Succeeded
+        };
+        assert_eq!(run_outcome(&ended, run), Some(outcome));
+        assert!(!adapter.activity.is_busy() && adapter.hand_over.is_none());
+        assert!(adapter.queued.is_empty() && adapter.held.is_empty());
+        assert_eq!(adapter.send_now, None);
+        assert_eq!(given_back(&adapter), ["first"], "End chat returns it");
+    }
+}
+
+/// Taken back while the next turn compacts, the message leaves that turn
+/// running: it ends the run with its own result.
+#[test]
+fn a_message_taken_back_while_the_next_turn_compacts_ends_nothing() {
+    let (mut adapter, run, first) = handed_over(true);
+    adapter.receive(compacting(0)).unwrap();
+    adapter
+        .command(Command::RemoveQueued { id: first.clone() })
+        .unwrap();
+    let gone = lifecycle(&mut adapter, &first, "cancelled");
+    assert_eq!(run_outcome(&gone, run), None);
+    assert!(adapter.activity.is_busy() && adapter.compacting());
+    let ended = adapter
+        .receive(
+            json!({"type":"result","uuid":"next","subtype":"success","is_error":false,
+            "terminal_reason":"completed","stop_reason":"end_turn"}),
+        )
+        .unwrap();
+    assert_eq!(
+        run_outcome(&ended, run),
+        Some(crate::notifications::Kind::Succeeded)
+    );
+    assert!(!adapter.activity.is_busy() && adapter.hand_over.is_none());
+}
+
+/// The turn that compacts can go idle without a result or the message's
+/// start. That ends it, so the conversation is free, and a Stop that ended
+/// it is said to have.
+#[test]
+fn a_turn_that_compacts_and_goes_idle_without_a_result_frees_the_conversation() {
+    use crate::notifications::Kind;
+
+    for stop_pressed in [false, true] {
+        let (mut adapter, run, first) = handed_over(true);
+        adapter.receive(compacting(0)).unwrap();
+        idle(&mut adapter);
+        assert_eq!(adapter.outcome_deadline(), None, "it is still compacting");
+        if stop_pressed {
+            let asked = adapter.interrupt_by_reader().unwrap();
+            lifecycle(&mut adapter, &first, "cancelled");
+            let still = json!({"still_queued":[]});
+            reply(&mut adapter, &asked, "interrupt", Some(still));
+            adapter.receive(compacted("failed")).unwrap();
+        } else {
+            adapter.receive(compacted("success")).unwrap();
+        }
+        idle(&mut adapter);
+        let expired = expire(&mut adapter);
+        let (ended, outcome) = if stop_pressed {
+            assert!(shows(&expired, chat::STOPPED_UNATTRIBUTED_NOTICE));
+            (expired, Kind::Cancelled)
+        } else {
+            assert_eq!(
+                expired.writes[0]["request"],
+                json!({"subtype":"cancel_async_message","message_uuid":first})
+            );
+            assert_eq!(run_outcome(&expired, run), None);
+            assert!(adapter.activity.is_busy());
+            let back = lifecycle(&mut adapter, &first, "cancelled");
+            (back, Kind::Interrupted)
+        };
+        assert_eq!(run_outcome(&ended, run), Some(outcome));
+        assert!(!adapter.activity.is_busy() && adapter.hand_over.is_none());
+        assert_eq!(adapter.held.len(), 1, "it waits for the person");
+        assert!(!adapter.turn_start.is_started());
+    }
+}
+
+/// Sent again by the person, a lost message has a new one standing for it,
+/// and the chat's end doesn't give it back to be sent a third time.
+#[test]
+fn a_lost_message_the_person_sends_again_is_not_given_back() {
+    let (mut adapter, _, _) = handed_over(true);
+    idle(&mut adapter);
+    let asked = expire(&mut adapter);
+    reply(&mut adapter, &asked, "cancel_async_message", None);
+    expire(&mut adapter);
+    assert_eq!(given_back(&adapter), ["first"]);
+    let other = queue(&mut adapter, "second", PromptMode::Send, true);
+    assert!(given_back(&adapter).contains(&"first".to_owned()));
+    lifecycle(&mut adapter, &other, "started");
+    queue(&mut adapter, "first", PromptMode::Queue, false);
+    assert_eq!(given_back(&adapter), ["first"], "only the new one is left");
+}
+
+/// With the message before it lost, one queued here waits for the person
+/// rather than starting on its own out of order.
+#[test]
+fn what_waits_behind_a_lost_message_waits_for_the_person() {
+    let (mut adapter, _, _) = handed_over(true);
+    idle(&mut adapter);
+    adapter
+        .send_prompt("second".into(), vec![], PromptMode::Queue)
+        .unwrap();
+    let asked = expire(&mut adapter);
+    reply(&mut adapter, &asked, "cancel_async_message", None);
+    expire(&mut adapter);
+    assert!(adapter.held_state.is_held_for_reader());
+    assert!(!adapter.queued_turn_reserved);
+    assert_eq!(given_back(&adapter), ["first", "second"]);
+}
+
+/// A lost message still in the queue as the conversation is reset is shown
+/// in the new one, as nothing can start it any more.
+#[test]
+fn a_reset_shows_a_message_claude_lost() {
+    let (mut adapter, _, first) = handed_over(true);
+    let asked = adapter
+        .command(Command::RemoveQueued { id: first })
+        .unwrap();
+    reply(&mut adapter, &asked, "cancel_async_message", None);
+    let reset = adapter
+        .receive(json!({"type":"conversation_reset"}))
+        .unwrap();
+    assert!(shows(&reset, "first") && shows(&reset, MAY_NOT_HAVE_GONE));
+    assert!(adapter.queued.is_empty());
+    assert_eq!(given_back(&adapter), ["first"]);
+}
+
+/// The message can start while Claude Code is being asked for it.
+#[test]
+fn a_message_that_starts_as_it_is_asked_back_carries_the_run_on() {
+    let (mut adapter, run, first) = handed_over(true);
+    idle(&mut adapter);
+    let asked = expire(&mut adapter);
+    lifecycle(&mut adapter, &first, "started");
+    adapter
+        .receive(
+            json!({"type":"control_response","response":{"subtype":"success",
+            "request_id":asked.writes[0]["request_id"],"response":{"cancelled":false}}}),
+        )
+        .unwrap();
+    assert_eq!(adapter.outcome_deadline(), None);
+    let done = adapter
+        .receive(json!({"type":"result","subtype":"success","is_error":false,
+            "terminal_reason":"completed","stop_reason":"end_turn"}))
+        .unwrap();
+    assert_eq!(
+        run_outcome(&done, run),
+        Some(crate::notifications::Kind::Succeeded)
+    );
+    assert!(!adapter.activity.is_busy() && adapter.held.is_empty());
+}
+
+/// Settled as one Claude Code left without a result, the turn that made way
+/// can still get one. It ends neither the run nor the wait for the message.
+#[test]
+fn a_late_result_of_the_turn_that_made_way_ends_nothing() {
+    let (mut adapter, run, first) = handed_over(false);
+    let late = adapter.receive(late_result()).unwrap();
+    assert!(late.events.is_empty());
+    assert!(adapter.hand_over.is_some() && adapter.activity.is_busy());
+    assert!(adapter.outcome_deadline().is_some());
+    lifecycle(&mut adapter, &first, "started");
+    assert_eq!(
+        adapter.execution.run_id(),
+        Some(run),
+        "its turn carries the run on"
+    );
+}
+
+/// The person can take the message back while Claude Code sits idle on it.
+#[test]
+fn a_message_taken_back_after_an_idle_hand_over_frees_the_conversation() {
+    let (mut adapter, run, first) = handed_over(false);
+    let asked = adapter
+        .command(Command::RemoveQueued { id: first.clone() })
+        .unwrap();
+    assert_eq!(asked.writes.len(), 1);
+    let gone = lifecycle(&mut adapter, &first, "cancelled");
+    assert!(
+        gone.events
+            .contains(&Event::QueueRemoval(chat::QueueRemoval {
+                id: first,
+                removed: true,
+            }))
+    );
+    assert_eq!(
+        run_outcome(&gone, run),
+        Some(crate::notifications::Kind::Succeeded)
+    );
+    assert!(!adapter.activity.is_busy() && adapter.held.is_empty());
+    assert_eq!(adapter.send_now, None);
 }
 
 fn finished(step: &Step) -> bool {
@@ -567,7 +1095,7 @@ fn finished(step: &Step) -> bool {
 #[test]
 fn the_conversation_stays_at_work_until_what_it_made_way_for_starts() {
     let mut adapter = working();
-    adapter.execution = Some(crate::model::RunId::new());
+    adapter.execution.start(crate::model::RunId::new(), ());
     let first = queue(&mut adapter, "first", PromptMode::Steer, true);
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
     answer(
@@ -598,7 +1126,10 @@ fn the_conversation_stays_at_work_until_what_it_made_way_for_starts() {
     assert!(!finished(&started));
     assert_eq!(states(&started), [None]);
     assert!(adapter.hand_over.is_none());
-    assert!(adapter.execution.is_some(), "the new turn carries the run");
+    assert!(
+        adapter.execution.is_active(),
+        "the new turn carries the run"
+    );
 }
 
 /// Should what it made way for be taken back before it starts, the turn
@@ -606,7 +1137,7 @@ fn the_conversation_stays_at_work_until_what_it_made_way_for_starts() {
 #[test]
 fn a_turn_whose_queue_is_taken_back_before_it_starts_settles_then() {
     let mut adapter = working();
-    adapter.execution = Some(crate::model::RunId::new());
+    adapter.execution.start(crate::model::RunId::new(), ());
     let first = queue(&mut adapter, "first", PromptMode::Steer, true);
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
     answer(
@@ -631,7 +1162,7 @@ fn a_turn_whose_queue_is_taken_back_before_it_starts_settles_then() {
         }
     )));
     assert!(!adapter.activity.is_busy());
-    assert!(adapter.execution.is_none());
+    assert!(adapter.execution.is_empty());
 }
 
 /// A courier message Claude Code holds starts the next turn even when the
@@ -718,7 +1249,7 @@ fn a_message_being_taken_back_is_not_sent_now() {
 #[test]
 fn a_refused_take_back_is_answered_as_kept_and_not_as_an_error() {
     let mut adapter = working();
-    let id = queue(&mut adapter, "started already", PromptMode::Queue, true);
+    let id = queue(&mut adapter, "started already", PromptMode::Steer, true);
     let asked = adapter
         .command(Command::RemoveQueued { id: id.clone() })
         .unwrap();
@@ -876,7 +1407,12 @@ mod recorded {
                 };
                 let text = frame["message"]["content"][0]["text"].as_str().unwrap();
                 let step = self.adapter.send_prompt(text.into(), vec![], mode).unwrap();
-                (string(frame, "uuid").to_owned(), step)
+                let recorded = string(frame, "uuid").to_owned();
+                if mode == PromptMode::Queue {
+                    let chosen = self.adapter.held.last().unwrap().input.preview.id.clone();
+                    self.names.insert(recorded.clone(), chosen);
+                }
+                (recorded, step)
             } else {
                 let command = if frame["request"]["send_now"] == true {
                     Command::SendQueuedNow
@@ -889,9 +1425,35 @@ mod recorded {
             let writes = self.take(step);
             if let Some(chosen) = writes
                 .iter()
-                .find_map(|write| write["uuid"].as_str().or(write["request_id"].as_str()))
+                .find_map(|write| write["request_id"].as_str())
+                .or_else(|| {
+                    (frame["type"] == "user")
+                        .then(|| writes.iter().find_map(|write| write["uuid"].as_str()))
+                        .flatten()
+                })
             {
                 self.names.insert(recorded, chosen.to_owned());
+            } else if frame["request"]["send_now"] == true {
+                // Locally buffered Queue messages flush on SendQueuedNow and
+                // wait for `queued` admission before writing the interrupt.
+                let flushed: Vec<String> = writes
+                    .iter()
+                    .filter(|write| write["type"] == "user")
+                    .filter_map(|write| write["uuid"].as_str().map(str::to_owned))
+                    .collect();
+                for uuid in flushed {
+                    let admitted = self
+                        .adapter
+                        .receive(
+                            json!({"type":"command_lifecycle","command_uuid":uuid,"state":"queued"}),
+                        )
+                        .unwrap();
+                    let sent = self.take(admitted);
+                    if let Some(chosen) = sent.iter().find_map(|write| write["request_id"].as_str())
+                    {
+                        self.names.insert(recorded.clone(), chosen.to_owned());
+                    }
+                }
             }
         }
 
@@ -1128,9 +1690,12 @@ fn delivering_during_an_automatic_compaction_holds_until_it_ends() {
 
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
     assert_eq!(states(&asked), [Some(chat::SendNow::Requested)]);
+    let admitted = adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"queued"}))
+        .unwrap();
     let answered = answer(
         &mut adapter,
-        &asked,
+        &admitted,
         json!({"still_queued":[id],"send_now":"delivering"}),
     );
     assert_eq!(states(&answered), [Some(chat::SendNow::Delivering)]);
@@ -1138,7 +1703,7 @@ fn delivering_during_an_automatic_compaction_holds_until_it_ends() {
     // Claude Code repeats the status while it writes the summary, and the
     // turn reports other progress meanwhile: neither replaces it.
     assert!(adapter.receive(compacting(1200)).unwrap().events.is_empty());
-    let more = queue(&mut adapter, "and the timeout", PromptMode::Queue, false);
+    let more = queue(&mut adapter, "and the timeout", PromptMode::Steer, false);
     let admitted = adapter
         .receive(json!({"type":"command_lifecycle","command_uuid":more,"state":"queued"}))
         .unwrap();
@@ -1161,7 +1726,7 @@ fn delivering_during_an_automatic_compaction_holds_until_it_ends() {
             .iter()
             .map(|message| &message.id)
             .collect::<Vec<_>>(),
-        [&id, &more]
+        [&more, &id]
     );
     for message in [&id, &more] {
         adapter
@@ -1189,12 +1754,15 @@ fn send_now_asked_before_a_compaction_starts_is_answered_during_it() {
     );
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
     assert_eq!(states(&asked), [Some(chat::SendNow::Requested)]);
+    let admitted = adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"queued"}))
+        .unwrap();
     let started = adapter.receive(compacting(0)).unwrap();
     assert_eq!(shown(&started), Some((true, COMPACTING)));
     assert!(states(&started).is_empty());
     let answered = answer(
         &mut adapter,
-        &asked,
+        &admitted,
         json!({"still_queued":[id],"send_now":"delivering"}),
     );
     assert_eq!(states(&answered), [Some(chat::SendNow::Delivering)]);
@@ -1345,9 +1913,13 @@ fn a_stop_during_the_compaction_a_send_now_waits_on_reads_as_stopping() {
         true,
     );
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
+    assert_eq!(states(&asked), [Some(chat::SendNow::Requested)]);
+    let admitted = adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"queued"}))
+        .unwrap();
     let answered = answer(
         &mut adapter,
-        &asked,
+        &admitted,
         json!({"still_queued":[id],"send_now":"stopped"}),
     );
     assert_eq!(states(&answered), [Some(chat::SendNow::Stopped)]);

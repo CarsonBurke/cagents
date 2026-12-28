@@ -3183,10 +3183,7 @@ pub(super) fn editable_document_view<'a>(
         let settings =
             crate::design::markdown_settings(&cosmic::theme::active(), runtime.editor_font_size);
         let find = runtime.find_open.then_some(&runtime.preview_find);
-        // One selection across the whole rendered document, its margins
-        // included, so a drag can start beside the text. The keyboard pages
-        // through it, as there is no caret to move.
-        let preview = widget::scrollable(crate::text_selection::scope(
+        let preview = widget::scrollable(
             widget::container(if preview::standalone(&document.path) {
                 preview::diagram_view(
                     document
@@ -3245,15 +3242,21 @@ pub(super) fn editable_document_view<'a>(
             .padding(space::XL)
             .width(Length::Fill)
             .max_width(900),
-        ))
+        )
         .id(runtime.preview_scroll_id.clone())
         .direction(iced::widget::scrollable::Direction::Vertical(
             crate::design::scrollbar(),
         ))
         .height(Length::Fill)
         .width(Length::Fill);
-        crate::interaction::track_scroll_y_changes_with_user_scroll(
-            crate::ui_controls::keyboard_scroll::keyboard_scroll(preview, preview_focus_id(card)),
+        // One selection across the whole rendered document, its margins
+        // included, so a drag can start beside the text and go on past the
+        // edge. The keyboard pages through it, as there is no caret to move.
+        crate::interaction::track_scroll_y_changes_with_drag_scroll(
+            crate::ui_controls::keyboard_scroll::keyboard_scroll(
+                crate::text_selection::scope(preview),
+                preview_focus_id(card),
+            ),
             &runtime.preview_scroll_seen,
             &runtime.preview_user_scrolled,
         )
@@ -3285,7 +3288,7 @@ pub(super) fn editable_document_view<'a>(
         {
             let settings = crate::design::markdown_settings(
                 &cosmic::theme::active(),
-                crate::design::TEXT_BODY,
+                crate::design::text_body(),
             );
             let copy: Option<Element<'_, RepositoryAction>> = runtime
                 .language
@@ -3338,13 +3341,14 @@ pub(super) fn editable_document_view<'a>(
             Some(
                 widget::container(
                     widget::row::with_children([
-                        widget::scrollable(crate::text_selection::scope(
-                            widget::column::with_children(rows)
-                                .push_maybe(copy)
-                                .spacing(space::M),
-                        ))
-                        .height(Length::Shrink)
-                        .into(),
+                        crate::text_selection::scope(
+                            widget::scrollable(
+                                widget::column::with_children(rows)
+                                    .push_maybe(copy)
+                                    .spacing(space::M),
+                            )
+                            .height(Length::Shrink),
+                        ),
                         close.into(),
                     ])
                     .spacing(space::XS)
@@ -3685,7 +3689,7 @@ fn diff_scope(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, Reposito
         crate::ui_controls::select::select(names, selected, move |index| actions[index].clone())
             .name("Compare")
             .placeholder("Compare")
-            .text_size(crate::design::TEXT_CAPTION)
+            .text_size(crate::design::text_caption())
             .quiet(),
         "What the file is compared against",
     )
@@ -5042,7 +5046,7 @@ pub(super) fn diff_fold_row<'a>(
     let typography = runtime.diff_typography();
     let line = |text: String| {
         widget::text::body(text)
-            .size(crate::design::TEXT_DESCRIPTION)
+            .size(crate::design::text_description())
             .line_height(typography.line_box())
             .wrapping(iced::widget::text::Wrapping::None)
     };

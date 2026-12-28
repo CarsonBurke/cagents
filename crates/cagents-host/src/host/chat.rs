@@ -26,12 +26,14 @@ mod account_recovery;
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use account_recovery::BEFORE_RETAINED_UPGRADE_CONFIRMATION;
 use account_recovery::*;
-pub(in crate::host) use account_recovery::{
-    AutomaticSwitch, DirectResume, can_resume_parked_direct, can_resume_stopped_login,
-    may_be_named, recover_account, reopened_unnamed_login, resume_direct,
-};
 #[cfg(test)]
-pub(in crate::host) use account_recovery::{REACHED, Reached};
+pub(in crate::host) use account_recovery::{
+    AFTER_CARRIED_QUEUE_ARCHIVED, BEFORE_CARRIED_QUEUE_READ, REACHED, Reached,
+};
+pub(in crate::host) use account_recovery::{
+    AutomaticSwitch, CarriedLimitQueue, DirectResume, can_resume_parked_direct,
+    can_resume_stopped_login, may_be_named, recover_account, reopened_unnamed_login, resume_direct,
+};
 mod lost_execution;
 use lost_execution::*;
 pub(in crate::host) use lost_execution::{
@@ -60,7 +62,7 @@ pub(super) use console_relaunch::{
     checkpoint as console_checkpoint, end_unpaired as end_unpaired_console, matched_cli,
     require_ended as require_console_ended,
 };
-pub(in crate::host) use crashed::{CrashResume, crash_resume};
+pub(in crate::host) use crashed::{CrashResume, crash_resume, resumes_after_stop};
 #[cfg(test)]
 pub(super) mod console_relaunch_tests;
 #[cfg(test)]
@@ -87,6 +89,11 @@ pub(in crate::host) mod pane_start;
 pub(in crate::host) mod presentation;
 pub(in crate::host) use presentation::StartMode;
 pub(super) mod queue_transfer;
+mod resumed_panes;
+pub(in crate::host) use resumed_panes::adopt_resumed_panes;
+use resumed_panes::adopt_resumed_plain_chat_pane;
+#[cfg(test)]
+mod resumed_pane_recovery_tests;
 pub(super) mod retained_actor;
 #[cfg(test)]
 pub(super) mod retained_actor_tests;
@@ -1043,16 +1050,19 @@ fn changed_for_instance(
                 super::unfinished::failed(&host, &stream.current_session());
             }
             if let Some(notifications) = host.services().notifications() {
-                let mut event = crate::notifications::Event::session(
-                    id,
-                    stream.session.launch.provider,
-                    stream.session.launch.recipe.working_directory.clone(),
-                    evidence.clone(),
+                let content = match &update {
+                    Update::AttentionContext { content, .. } => content.clone(),
+                    _ => None,
+                };
+                notifications.record(
+                    crate::notifications::Event::session(
+                        id,
+                        stream.session.launch.provider,
+                        stream.session.launch.recipe.working_directory.clone(),
+                        evidence.clone(),
+                    )
+                    .with_content(content),
                 );
-                if let Update::AttentionContext { content, .. } = &update {
-                    event.content = content.clone();
-                }
-                notifications.record(event);
             }
             if evidence.kind == crate::notifications::Kind::Waiting {
                 host.services().sandbox_approvals().provider_waiting(id);
@@ -1254,9 +1264,13 @@ fn changed_for_instance(
     // A phone goes on showing a conversation whose idle provider was let go,
     // which its next message resumes.
     let mobile_ended = released && !record.returning_terminal() && !handle.provider_parked();
-    let queue_ended =
-        (completed && !record.returning_terminal() && !record.handle().is_read_only_history())
-            .then(|| record.current_session());
+    let archive = host.exited_queue_archive();
+    let queue_ended = (completed
+        && !record.returning_terminal()
+        && !record.handle().is_read_only_history()
+        && !archive.returned(record.execution_instance())
+        && !archive.is_held_for_move(record.execution_instance()))
+    .then(|| record.current_session());
     if let Update::Observed { generation } = &update {
         let mut stream = record.stream();
         // This update uses each hidden subscriber's own observation epoch.
@@ -1533,15 +1547,74 @@ fn announce_exited_queues_after_attach(
             },
         });
     };
-    if check_prior
-        && let Some(execution) = host
-            .exited_queue_archive()
-            .prior_execution(requested, attached, resident)
-    {
+    let archive = host.exited_queue_archive();
+    if check_prior && let Some(execution) = archive.prior_execution(requested, attached, resident) {
         announce(execution, false);
     }
-    if announce_current {
+    if announce_current && !archive.returned(resident) && !archive.is_held_for_move(resident) {
         announce(resident, true);
+    }
+}
+
+/// [`announce_exited_queues_after_attach`] for the client whose start of a chat
+/// was answered with `response`. Reopening a conversation starts it under a new
+/// ID and never attaches, and an earlier process of it can have left messages
+/// no window has taken.
+fn announce_exited_queues_after_start(
+    host: &SharedHost,
+    client: ClientId,
+    response: &ServerResponse,
+) {
+    let ServerResponse::ChatAttached { session, .. } = response else {
+        return;
+    };
+    let Some(stream) = host.chat_presentation().stream(session.id) else {
+        return;
+    };
+    let resident = stream.lock().execution_instance;
+    announce_exited_queues_after_attach(host, client, session, session, resident);
+}
+
+/// Announces an archived exited-queue remainder to every live subscriber
+/// attached to `session.id`, setting `current` according to whether the
+/// stream's execution instance is `execution`.
+pub(in crate::host) fn announce_archived_queue(
+    host: &SharedHost,
+    session: &Session,
+    execution: uuid::Uuid,
+) {
+    if host.shutting_down() {
+        return;
+    }
+    let Some(stream) = host.chat_presentation().stream(session.id) else {
+        return;
+    };
+    let (source, current, subscribers) = {
+        let guard = stream.lock();
+        if guard.returning_terminal || guard.handle.is_read_only_history() {
+            return;
+        }
+        (
+            guard.current_session(),
+            guard.execution_instance == execution,
+            guard.subscribers.keys().copied().collect::<Vec<_>>(),
+        )
+    };
+    let proof = host.proof().clone();
+    let watchers = host.watchers();
+    for client in subscribers {
+        if let Some(delivery) = watchers.delivery(client) {
+            let _ = delivery.push(ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: None,
+                proof: proof.clone(),
+                message: ServerMessage::ChatQueueEnded {
+                    source: source.clone(),
+                    execution,
+                    current,
+                },
+            });
+        }
     }
 }
 
@@ -3310,7 +3383,9 @@ impl RetainedStart {
         let session = self.finish_cleanup(host, session)?;
         drop(self.admission.take());
         super::state::retire_stopped_upgrade_chat(host, session.id);
-        super::agent_execution::follow_restart(host, &session);
+        if !super::agent_execution::follow_restart(host, &session) {
+            adopt_resumed_plain_chat_pane(host, &session);
+        }
         Ok(session)
     }
 
@@ -3598,6 +3673,17 @@ pub(super) fn stop_seen(
     Ok(late)
 }
 
+/// Refuses `client` unless it has attached the conversation.
+pub(super) fn require_attached(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: TerminalId,
+) -> Result<(), ProtocolError> {
+    host.chat_presentation()
+        .command_target(client, chat_id, false)
+        .map(|_| ())
+}
+
 /// The conversation, if `client` can stop one task its agent left running.
 /// That neither ends a turn nor takes a cagents agent over from its owner,
 /// but only the person does it.
@@ -3618,6 +3704,29 @@ pub(super) fn stops_tasks(
         .chat_presentation()
         .command_target(client, chat_id, false)?;
     let able = matches!(provider, Provider::Claude | Provider::Codex) && handle.stops_tasks();
+    Ok(able.then_some(handle))
+}
+
+/// The conversation, if `client` can start another from before one of its
+/// messages. It goes on as it was, but only the person does this: the new
+/// one is theirs, with the permissions this one has.
+pub(super) fn branches_before(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: TerminalId,
+) -> Result<Option<Handle>, ProtocolError> {
+    use super::agent_execution::terminals;
+    if terminals::acting_for(host, client).is_some() {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::PermissionDenied,
+            terminals::Guardrail::AgentTakeover.refusal(),
+            false,
+        ));
+    }
+    let (handle, provider) = host
+        .chat_presentation()
+        .command_target(client, chat_id, false)?;
+    let able = matches!(provider, Provider::Claude | Provider::Codex) && handle.branches_before();
     Ok(able.then_some(handle))
 }
 
@@ -3668,7 +3777,7 @@ fn defer_interactive_claim(
     if !host.chat_presentation().has_deferred_native() {
         return false;
     }
-    let (instance, handle, provider) = {
+    let (instance, handle, session) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if !input_has_deferred_authority(&state, client, chat) {
             return false;
@@ -3677,12 +3786,17 @@ fn defer_interactive_claim(
         (
             record.execution_instance(),
             record.handle(),
-            record.session().launch.provider,
+            record.session(),
         )
     };
-    if !super::agent_execution::claims_deferred_interaction(host, &handle, provider, command) {
+    let provider = session.launch.provider;
+    let claims =
+        super::agent_execution::claims_deferred_interaction(host, &handle, provider, command);
+    if !claims && !super::agent_execution::allows_more(&handle, command) {
         return true;
     }
+    // Read before the command is applied, which can change it.
+    let before = super::agent_execution::runs_with_now(host, &session);
     // The normal path claims before sending. This one records that same
     // intention against the exact attachment, without queueing the command.
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -3691,7 +3805,18 @@ fn defer_interactive_claim(
     {
         return false;
     }
-    state.workspace_deferred_interaction.insert(chat, instance);
+    if claims {
+        state.workspace_deferred_interaction.insert(chat, instance);
+    }
+    if state
+        .workspace_deferred_use
+        .get(&chat)
+        .is_none_or(|(noted, _)| *noted != instance)
+    {
+        state
+            .workspace_deferred_use
+            .insert(chat, (instance, before));
+    }
     true
 }
 
@@ -4123,10 +4248,12 @@ pub(super) fn settle_fresh_automation(
             worker.shutdown().map_err(|error| error.to_string())?;
         }
     }
-    // A retained reducer can answer reads from its captured final snapshot
-    // after its proved retirement releases the helper and provider.
-    retained_actor::finish_close(host, handle, &target.source)?;
-    if agent.spec.surface == crate::agent_execution::Surface::Chat
+    // A retained reducer commits its bounded automation transcript strictly
+    // before proved retirement releases the helper and provider. Local handles
+    // have no helper to retire and save their stopped transcript right below.
+    retained_actor::finish_close_for_automation(host, handle, &target.source, run)?;
+    if handle.actor_identity().is_none()
+        && agent.spec.surface == crate::agent_execution::Surface::Chat
         && !source.launch.provider.keeps_history_by_session_id()
     {
         let snapshot =

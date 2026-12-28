@@ -3,6 +3,7 @@
 use crate::agent::{ActivityState, Provider, background::Background};
 use crate::model::LaunchRecipe;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 pub mod acp_levels;
 pub mod asked;
 pub mod captions;
@@ -14,7 +15,6 @@ pub mod coordination;
 #[cfg(any(test, feature = "ui", feature = "host"))]
 pub mod cut_markdown;
 pub mod draft_model;
-#[cfg(any(feature = "ui", feature = "host"))]
 pub mod draft_permission;
 pub mod edit_preview;
 pub mod failure;
@@ -43,7 +43,8 @@ mod request_summary;
 pub mod running_commands;
 pub mod schedule;
 pub mod sent;
-pub(crate) mod shell;
+#[doc(hidden)]
+pub mod shell;
 pub mod step_title;
 pub mod subject;
 pub mod tool_title;
@@ -107,12 +108,11 @@ pub use session_launch::{
     antigravity_account_settings, claude_environment_names_mode, claude_own_default_mode,
     managed_claude_attribution,
 };
-pub use session_launch::{antigravity_bypasses, antigravity_names_permissions};
-#[cfg(any(feature = "host", feature = "ui"))]
 pub use session_launch::{
-    antigravity_configured_bypass, claude_configured_default_mode, fresh_draft_session,
-    fresh_session,
+    antigravity_bypasses, antigravity_names_permissions, claude_configured_default_mode,
 };
+#[cfg(any(feature = "host", feature = "ui"))]
+pub use session_launch::{antigravity_configured_bypass, fresh_draft_session, fresh_session};
 #[cfg(feature = "host")]
 #[doc(hidden)]
 pub use session_launch::{claude_launch_homes, claude_permission_settings_files};
@@ -167,14 +167,10 @@ pub fn declines(action: &str) -> bool {
 /// Whether `text` is Codex's `/goal` command and leaves no goal to work on:
 /// one that pauses, clears or only shows it.
 pub fn rests_codex_goal(text: &str) -> bool {
-    text.trim().strip_prefix('/').is_some_and(|command| {
-        let (name, rest) = command
-            .split_once(char::is_whitespace)
-            .unwrap_or((command, ""));
-        name.eq_ignore_ascii_case("goal")
-            && ["", "pause", "clear"]
-                .iter()
-                .any(|rests| rest.trim().eq_ignore_ascii_case(rests))
+    goal_arguments(text).is_some_and(|arguments| {
+        ["", "pause", "clear"]
+            .iter()
+            .any(|rests| arguments.eq_ignore_ascii_case(rests))
     })
 }
 
@@ -386,7 +382,7 @@ mod launch;
 #[allow(unused_imports)]
 use launch::*;
 pub use launch::{
-    ANTIGRAVITY_BYPASS, Launch, acp_permission_mode, apply_acp_permission_mode,
+    ANTIGRAVITY_BYPASS, Launch, acp_permission_mode, apply_acp_permission_mode, apply_claude_model,
     apply_claude_permission_mode, apply_native_permission_mode, apply_terminal_permission_mode,
     clear_claude_mode_options, clear_claude_permission_mode,
 };
@@ -1903,6 +1899,40 @@ impl QueuedMessage {
         }
     }
 
+    /// What of this the person wrote, or `None` when another agent or cagents
+    /// itself sent all of it, by what its text says of its sender. A helper
+    /// from before v0.2.23 lists an agent's prompt with the person's messages,
+    /// and saved queues still hold such ones. Words that may be the person's
+    /// are never taken for another's.
+    pub fn persons_text(&self) -> Option<Cow<'_, str>> {
+        // The end of a cut message is gone, and with it what would tell whether
+        // more follows a frame. No agent's prompt is queued with files.
+        if self.cut_text().is_some()
+            || !self.attachments.is_empty()
+            || !asked::sent_by_others(&self.text)
+        {
+            return Some(Cow::Borrowed(&self.text));
+        }
+        crate::agent_execution::mailbox::persons_words(&self.text).map(Cow::Owned)
+    }
+
+    /// Whether [nothing in this](Self::persons_text) is the person's.
+    pub fn sent_by_others(&self) -> bool {
+        self.persons_text().is_none()
+    }
+
+    /// Which agent, or cagents, the text says [sent all of
+    /// it](Self::sent_by_others), as a notice names them.
+    pub fn named_sender(&self) -> Option<String> {
+        if !self.sent_by_others() {
+            return None;
+        }
+        if worded_by_cagents(&self.text) {
+            return Some(crate::agent_execution::mailbox::Party::cagents().label());
+        }
+        crate::agent_execution::mailbox::named_sender(&self.text)
+    }
+
     /// The beginning of the message, when that is all its text holds of it.
     pub fn cut_text(&self) -> Option<&str> {
         self.text.strip_suffix(Self::CUT).filter(|_| !self.editable)
@@ -2481,6 +2511,18 @@ pub struct TextCopySources {
     pub children: std::collections::BTreeMap<String, Vec<Option<TextCopySource>>>,
 }
 
+/// Codex's command for the goal it keeps working on.
+pub const GOAL_COMMAND: &str = "goal";
+
+/// What follows `/goal`, when `text` is that command.
+pub fn goal_arguments(text: &str) -> Option<&str> {
+    let rest = text.trim().strip_prefix('/')?;
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let (name, arguments) = rest.split_at(end);
+    name.eq_ignore_ascii_case(GOAL_COMMAND)
+        .then(|| arguments.trim_start())
+}
+
 impl Command {
     /// The pending request this answers, whichever way it does.
     pub fn answered_request(&self) -> Option<&str> {
@@ -2595,6 +2637,20 @@ impl Command {
                 } | Self::Slash { .. }
             )
         )
+    }
+
+    /// Whether `provider` only answers the command: no turn starts, and what
+    /// the conversation does next stays as it was. Codex tells its goal for a
+    /// bare `/goal`, and refuses `/goal edit`. Every other slash command that
+    /// reaches a provider starts a turn there or changes something.
+    pub fn only_asks(&self, provider: Provider) -> bool {
+        let (Self::Slash { command: text } | Self::Prompt { text, .. }) = self else {
+            return false;
+        };
+        provider == Provider::Codex
+            && goal_arguments(text).is_some_and(|arguments| {
+                arguments.is_empty() || arguments.eq_ignore_ascii_case("edit")
+            })
     }
 
     /// Whether the command gives the provider work: a turn, a reply to its
@@ -3010,6 +3066,30 @@ pub enum TaskStop {
     /// Nobody said whether it was.
     Unanswered,
 }
+
+/// How a request for a conversation from before one of the reader's messages
+/// went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BranchedBefore {
+    /// The conversation `chat` was made, and is to open in the permission
+    /// `mode`, which was read after that. [`Snapshot::forked`] can name it
+    /// earlier, but says nothing of a mode, so nobody opens it for that.
+    Made { chat: String, mode: String },
+    /// It wasn't, and why.
+    Refused(String),
+    /// Nobody said whether it was.
+    Unanswered,
+    /// Nothing came before the message, so there is nothing to copy. A new
+    /// conversation may take it, in this permission mode.
+    New(String),
+}
+
+/// The refusal of a conversation from before a message by an agent that can't
+/// make one.
+pub const BRANCHES_ELSEWHERE: &str = "This chat can't start a new one from an earlier message.";
+
+/// The refusal of a second one while the first is being made.
+pub const BRANCH_UNDER_WAY: &str = "A new chat is already starting from this one.";
 
 /// Why one task left running wasn't stopped: it had ended by itself.
 pub const TASK_NOT_RUNNING: &str = "It's no longer running";
@@ -3576,6 +3656,9 @@ pub fn is_retry_notice(item: &Item) -> bool {
 
 /// The name of the step that replaces a conversation's context with a summary.
 pub const COMPACT_CONTEXT: &str = "Compact context";
+/// The step that shows context a hook added for the model, whichever
+/// provider ran the hook.
+pub const HOOK_CONTEXT: &str = "Hook context";
 
 /// Whether `item` is such a step that didn't get to its end.
 pub fn is_unfinished_compaction(item: &Item) -> bool {
@@ -3960,6 +4043,12 @@ pub fn recognize_internal_prompt(item: &mut Item) -> bool {
     }
 }
 
+/// The ID of the notice that the message `id`, shown in the conversation, may
+/// not have gone. An ended chat still gives that message back.
+pub fn may_not_have_gone_id(id: &str) -> String {
+    format!("{id}:may-not-have-gone")
+}
+
 /// Whether `content` is the marker [`stopped_notice`] makes, whoever it says
 /// stopped the turn.
 pub fn is_stopped_notice(content: &ItemContent) -> bool {
@@ -4263,6 +4352,14 @@ impl Item {
                     ..
                 } | ItemContent::Image { .. }
             )
+    }
+
+    /// Whether this is a step the harness takes for itself, and not the agent:
+    /// adding a hook's context, or making room by compacting. Codex can put
+    /// one ahead of the message that began its turn.
+    pub fn prepares_context(&self) -> bool {
+        matches!(&self.content, ItemContent::Tool { name, .. }
+            if name == HOOK_CONTEXT || name == COMPACT_CONTEXT)
     }
 
     /// Places a reader's message as a steer ([`Phase::Steer`]) or as one that
@@ -4924,8 +5021,7 @@ pub enum FastModeState {
 ///
 /// Every provider reads a skill named in a message, but not every one reads
 /// all of them: a skill it does not load reaches the agent as plain words,
-/// which the agent may or may not act on. The composer says so rather than
-/// dressing such a name up as a skill that will run.
+/// which the agent may or may not act on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SkillReach {
     /// Every skill named anywhere in the message, as Codex reads `$name`.

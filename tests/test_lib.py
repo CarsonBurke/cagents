@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import subprocess
@@ -18,6 +19,9 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import rust_modules
+import script_loader
+
+TEST_LIB = script_loader.load_script("test_lib_tool", ROOT / "scripts/test-lib", register=False)
 
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 PROTECTED = ("HOME", "CODEX_HOME", "CAGENTS_AGENT_AUTHORITY")
@@ -229,6 +233,8 @@ class TestLib(unittest.TestCase):
         (self.root / "crates/cagents-terminal-host").mkdir(parents=True)
         (self.root / "crates/cagents-window-store").mkdir(parents=True)
         (self.root / "crates/cagents-os").mkdir(parents=True)
+        (self.root / "crates/cagents-project-trust").mkdir(parents=True)
+        (self.root / "crates/cagents-pull-request-signals").mkdir(parents=True)
         (self.root / "crates/cagents-cli").mkdir(parents=True)
         (self.root / "crates/cagents-terminal-client").mkdir(parents=True)
         (self.root / "crates/cagents-ui-terminal").mkdir(parents=True)
@@ -362,6 +368,7 @@ class TestLib(unittest.TestCase):
         for lane, profile in (("cli", None), ("shared-cli", None), ("host", "dev-runtime"), ("daemon-process", None), ("chat-host", None), ("terminal-host", None), ("shared-host", None),
                               ("storage-host", None), ("storage-ui", None),
                               ("os", None), ("os-host", None), ("os-ui", None),
+                              ("project-trust", None), ("pull-request-signals", None),
                               ("shared-ui", "test"), ("ui", None), ("ui-accounts", None), ("ui-automation", None), ("ui-composer", None), ("ui-kit", None), ("ui-review", None), ("ui-settings", None), ("ui-transcript", None), ("ui-work", None),
                               ("terminal-client", None), ("terminal-client-ui", None), ("ui-terminal", None), ("window-keeper", None)):
             with self.subTest(lane=lane):
@@ -374,6 +381,7 @@ class TestLib(unittest.TestCase):
                            "terminal-client": "cagents-terminal-client", "terminal-client-ui": "cagents-terminal-client", "ui-terminal": "cagents-ui-terminal",
                            "storage-host": "cagents-window-store", "storage-ui": "cagents-window-store",
                            "os": "cagents-os", "os-host": "cagents-os", "os-ui": "cagents-os",
+                           "project-trust": "cagents-project-trust", "pull-request-signals": "cagents-pull-request-signals",
                            "ui-settings": "cagents-ui-settings", "ui-transcript": "cagents-ui-transcript", "ui-work": "cagents-ui-work",
                            "window-keeper": "cagents-window-keeper"}.get(lane, "cagents")
                 options = ["--locked", "--no-default-features", "--manifest-path",
@@ -674,7 +682,7 @@ class TestLib(unittest.TestCase):
         log = self.root / "checked.jsonl"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
-    def test_only_clippy_follows_passing_tests_with_their_lanes_check(self):
+    def test_only_clippy_follows_passing_tests_with_a_check_of_them_and_their_lane(self):
         # The lane tasks check every target before review, so an iteration
         # runs only its tests unless asked.
         result = self.invoke("cli", "module::one")
@@ -688,16 +696,16 @@ class TestLib(unittest.TestCase):
         self.configure()
         # Built only under cfg(test), an item only tests use looks used; main's
         # build check, of every target, says otherwise.
-        lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-build-meta", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-mobile-api", "--package", "cagents-window-keeper"],
-                 "host": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-build-meta", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository",
+        lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-build-meta", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository", "--package", "cagents-project-trust", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-mobile-api", "--package", "cagents-window-keeper"],
+                 "host": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-build-meta", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository", "--package", "cagents-project-trust", "--package", "cagents-pull-request-signals",
                           "--package", "cagents-daemon-process", "--package", "cagents-chat-host", "--package", "cagents-terminal-host", "--package", "cagents-stage", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt", "--package", "ghostty-vt-sys",
                           "--features", "cagents/host"],
-                 "shared-ui": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-build-meta", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository",
+                 "shared-ui": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-build-meta", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository", "--package", "cagents-project-trust", "--package", "cagents-pull-request-signals",
                                "--package", "cagents-ui", "--package", "cagents-ui-accounts", "--package", "cagents-ui-automation", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-ui-review", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal",
                                "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-ui-work", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store",
                                "--package", "cagents-browser-import", "--package", "cagents-iced-contracts", "--package", "cagents-cosmic-text-contracts", "--package", "iced_wgpu", "--features", "cagents/ui"]}
-        lanes["shared-cli"] = lanes["terminal-client"] = lanes["os"] = lanes["cli"]
-        lanes["shared-host"] = lanes["daemon-process"] = lanes["chat-host"] = lanes["terminal-host"] = lanes["host"]
+        lanes["shared-cli"] = lanes["project-trust"] = lanes["terminal-client"] = lanes["os"] = lanes["cli"]
+        lanes["shared-host"] = lanes["pull-request-signals"] = lanes["daemon-process"] = lanes["chat-host"] = lanes["terminal-host"] = lanes["host"]
         lanes["storage-host"] = lanes["os-host"] = lanes["host"]
         lanes["ui"] = lanes["ui-kit"] = lanes["terminal-client-ui"] = lanes["ui-terminal"] = lanes["shared-ui"]
         lanes["storage-ui"] = lanes["os-ui"] = lanes["shared-ui"]
@@ -713,7 +721,16 @@ class TestLib(unittest.TestCase):
                 (self.root / "checked.jsonl").unlink(missing_ok=True)
                 result = self.invoke(lane, "module::one", "--profile", "dev-runtime", "--clippy")
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.checks(), [["clippy", *selection, "--lib", "--bins"]])
+                # The library with the tests just run, whose warnings main's check
+                # fails on too, then the lane as it ships.
+                package, _, features = TEST_LIB.LANES[lane]
+                [check] = self.checks()
+                self.assertEqual(check[:3], ["--gate", str(self.root / "scripts/cargo-gate"), "--then"])
+                self.assertEqual(shlex.split(check[3]), ["clippy", *selection, "--lib", "--bins"])
+                self.assertEqual(check[4:], ["clippy", "--locked", "--no-default-features", "--package", package,
+                                             "--lib", "--profile", "test", *features,
+                                             # Test code main's check covers and the tests' own build leaves out.
+                                             *(["--features", "cagents-ui/measurements"] if lane == "ui" else [])])
         # Its status is the task's.
         (self.root / "checked.jsonl").unlink()
         self.configure(check_exit=1)
@@ -746,7 +763,7 @@ class TestLib(unittest.TestCase):
             "#!/usr/bin/python3\nimport json, os, sys\nfrom pathlib import Path\n"
             "root = Path(os.environ['TEST_ROOT'])\n"
             "with open(root / 'checked.jsonl', 'a') as log:\n"
-            "    log.write(json.dumps([os.environ.get('CAGENTS_BUILD_OFFLOAD_HELD'), *sys.argv[1:2]]) + '\\n')\n"
+            "    log.write(json.dumps([os.environ.get('CAGENTS_BUILD_OFFLOAD_HELD'), 'clippy' in sys.argv]) + '\\n')\n"
             "sys.exit(json.loads((root / 'control.json').read_text()).get('check_exit', 0))\n")
         env = dict(self.env)
         del env["CAGENTS_BUILD_REMOTE"]
@@ -779,7 +796,7 @@ class TestLib(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         offloaded = [json.loads(line) for line in (self.root / "offloaded.jsonl").read_text().splitlines()]
         self.assertEqual(offloaded, [["--hold", None], ["test", "fixture-hold"]])
-        self.assertEqual(self.checks(), [["fixture-hold", "clippy"]])
+        self.assertEqual(self.checks(), [["fixture-hold", True]])
         self.assertEqual({tuple(event["arguments"]) for event in self.events("test")},
                          {("--exact", "module::one")})
         # The hold ends with the command, whose status is the task's.

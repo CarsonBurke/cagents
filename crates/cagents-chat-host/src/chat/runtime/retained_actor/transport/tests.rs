@@ -628,6 +628,15 @@ struct Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
+        // No turn runs behind a state that a test left busy, so closing would
+        // wait for one that never ends.
+        self.server
+            .actor
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .busy = false;
         let _ = self.server.actor.close();
     }
 }
@@ -6334,6 +6343,27 @@ fn an_older_helper_is_not_taken_to_stop_one_command() {
     assert_eq!(
         serde_json::to_value(InputPayload::StopTask("call".into())).unwrap(),
         json!({"StopTask": "call"})
+    );
+}
+
+#[test]
+fn an_older_helper_is_not_taken_to_branch_before_a_message() {
+    let actor = RemoteActor::fixture();
+    let mut encoded = serde_json::to_value(actor.state().as_ref()).unwrap();
+    assert_eq!(encoded["branches_before"], json!(true));
+    encoded.as_object_mut().unwrap().remove("branches_before");
+    assert!(
+        !serde_json::from_value::<Resident>(encoded)
+            .unwrap()
+            .branches_before
+    );
+    assert_eq!(
+        serde_json::to_value(InputPayload::BranchBefore {
+            item: "message:0".into(),
+            name: "Name".into(),
+        })
+        .unwrap(),
+        json!({"BranchBefore": {"item": "message:0", "name": "Name"}})
     );
 }
 

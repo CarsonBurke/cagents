@@ -610,7 +610,10 @@ impl Runtime {
                     == Some(true)
             })
         {
-            self.restored_waiting = None;
+            self.restored_waiting = self
+                .restored_waiting
+                .take()
+                .and_then(RestoredWaiting::without_draft);
         }
     }
 
@@ -748,12 +751,16 @@ impl Runtime {
     }
 
     /// The draft's attachments leave with the draft, when it is sent or held,
-    /// and so does what the restored-messages notice said about it.
+    /// and so does what the restored-messages notice said about it. What the
+    /// notice says stayed out of the draft hasn't gone anywhere, so that stays.
     /// Their previews stay: the message they leave with shows them until
     /// the conversation has it, and the next sync lets them go.
     pub(in crate::app) fn take_attachments(&mut self) -> Vec<Attachment> {
         self.clear_composer_notes();
-        self.restored_waiting = None;
+        self.restored_waiting = self
+            .restored_waiting
+            .take()
+            .and_then(RestoredWaiting::without_draft);
         self.opening_attachment = None;
         let attachments = std::mem::take(&mut self.attachments);
         self.forget_unused_reference_counts();
@@ -1018,7 +1025,13 @@ impl Runtime {
             self.restored_queue = None;
         }
         for message in queue {
-            if !self.queue_taken_back(&message.id) && !queue_message_in_history(snapshot, message) {
+            // The conversation also shows a message that may not have gone,
+            // which it can't keep: the draft can.
+            let doubted = chat::may_not_have_gone_id(&message.id);
+            if !self.queue_taken_back(&message.id)
+                && (!queue_message_in_history(snapshot, message)
+                    || snapshot.items.iter().any(|item| item.id == doubted))
+            {
                 restored.push(message.clone());
             }
             if !message.editable {
@@ -1033,9 +1046,27 @@ impl Runtime {
         let changed = receipt_changed || !restored.is_empty();
         if let Some((text, attachments, notice)) = RestoredWaiting::collect(&restored, delivery) {
             self.insert_recovered_queue(&text, attachments);
-            self.restored_waiting = Some(notice.including(self.restored_waiting));
+            self.restored_waiting = Some(notice.including(self.restored_waiting.take()));
         }
         changed
+    }
+
+    /// Puts away what the composer says of a stopped chat's queue. A message
+    /// saved only in part is in no receipt until then, so that it is told of.
+    pub(super) fn dismiss_restored_waiting(&mut self) {
+        let Some(notice) = self.restored_waiting.take() else {
+            return;
+        };
+        let source = self.session.id;
+        for message in &notice.cut {
+            let receipt = self.restored_queue.get_or_insert_with(|| RestoredQueue {
+                source,
+                ids: Vec::new(),
+            });
+            if receipt.source == source {
+                receipt.remember(&message.id);
+            }
+        }
     }
 
     pub(in crate::app) fn insert_recovered_queue(
@@ -1120,8 +1151,10 @@ impl Runtime {
         if let Some((text, attachments, notice)) =
             RestoredWaiting::collect(&messages, RecoveredDelivery::Uncertain)
         {
-            self.prepend_to_draft_with_selection(&text, attachments, true);
-            self.restored_waiting = Some(notice.including(self.restored_waiting));
+            if !text.is_empty() || !attachments.is_empty() {
+                self.prepend_to_draft_with_selection(&text, attachments, true);
+            }
+            self.restored_waiting = Some(notice.including(self.restored_waiting.take()));
         }
     }
 
@@ -1467,7 +1500,8 @@ impl Runtime {
     }
 
     /// Whether `message`, held by the provider, can return to the composer.
-    /// One already with the agent cannot be withdrawn.
+    /// One already with the agent cannot be withdrawn, and one another agent
+    /// or cagents sent is not the person's to send.
     pub(in crate::app) fn provider_take_back(&self, message: &chat::QueuedMessage) -> bool {
         message.delivery != chat::QueueDelivery::WithAgent
             && !self.provider_stopped()
@@ -1475,6 +1509,7 @@ impl Runtime {
             && message.editable
             && !self.taken_back.contains(&message.id)
             && !self.is_recalling(&message.id)
+            && !message.sent_by_others()
     }
 
     /// The messages asked back or removed whose answer is still to come.
@@ -1531,10 +1566,16 @@ impl Runtime {
     }
 
     /// The connection that was to answer for these is gone. One to the same
-    /// daemon can still say what became of them.
-    pub(super) fn doubt_recalls(&mut self) {
+    /// daemon can still say what became of them. `asks_again` says whether
+    /// those still among the commands are asked for over it.
+    pub(super) fn doubt_recalls(&mut self, asks_again: bool) {
         for recall in &mut self.recalling {
-            recall.doubtful = true;
+            let asked = Some(recall.message.id.as_str());
+            recall.doubtful |= !(asks_again
+                && self
+                    .commands
+                    .iter()
+                    .any(|pending| pending.recall.as_deref() == asked));
         }
     }
 
@@ -1606,16 +1647,17 @@ impl Runtime {
                         }
                         chat::QueueDelivery::NextTurn => PromptMode::Queue,
                     };
+                    // Without the lines a message of theirs sent from a shell
+                    // is framed in.
+                    let text = recall
+                        .message
+                        .persons_text()
+                        .map_or_else(|| recall.message.text.clone(), Cow::into_owned);
                     match recall.batch {
-                        Some(member) => self.return_to_batch(
-                            member,
-                            &recall.message.text,
-                            recall.message.attachments,
-                            queued,
-                        ),
-                        None => {
-                            self.take_back(&recall.message.text, recall.message.attachments, queued)
+                        Some(member) => {
+                            self.return_to_batch(member, &text, recall.message.attachments, queued)
                         }
+                        None => self.take_back(&text, recall.message.attachments, queued),
                     }
                     self.taken_back.push(recall.message.id);
                 }
@@ -1699,6 +1741,9 @@ impl Runtime {
             format!("Those messages are already with {label}, so they can't be taken back.")
         } else if !waiting.is_empty() && !self.snapshot.capabilities.queue_remove {
             format!("{label} can't give queued messages back.")
+        } else if !waiting.is_empty() && waiting.iter().all(|message| message.sent_by_others()) {
+            "Those messages are marked as sent by another agent or cagents, so they can't be taken back; you can still remove them."
+                .into()
         } else if !waiting.is_empty() && waiting.iter().all(|message| !message.editable) {
             "Those messages are too large to edit here, so they can't be taken back.".into()
         } else if !self.followups.is_empty() {
@@ -2228,6 +2273,7 @@ impl Runtime {
     /// retire old insert ownership before those callbacks become unreachable.
     pub(in crate::app) fn retarget(&mut self, target: Target) {
         if self.target != target {
+            self.lose_edit();
             self.opening_attachment = None;
             self.reopening_queue_source = None;
             self.deferred_hold = false;
@@ -2369,6 +2415,7 @@ impl Runtime {
             limit_ways: Default::default(),
             model_catalogs: Default::default(),
             continuing: Default::default(),
+            read_only_is_default: Default::default(),
             has_keyboard: Default::default(),
             under_toggle: Default::default(),
             cut_off: Default::default(),
@@ -2394,6 +2441,8 @@ impl Runtime {
             followups_stopped: false,
             woken_for_followups: false,
             followups_go: None,
+            restarted_after_stop: false,
+            after_stop: Default::default(),
             stop_named: None,
             routed_chat: None,
             restored_wait: None,
@@ -2405,6 +2454,7 @@ impl Runtime {
             queue_collapsed: false,
             taken_back: Vec::new(),
             restored_queue: None,
+            typed_as: None,
             complete_exit_queue: false,
             resend: None,
             restored_waiting: None,
@@ -2429,6 +2479,8 @@ impl Runtime {
             fork_seen: None,
             going_back: None,
             revealed_draft: None,
+            copy_asked: None,
+            edited_into: None,
             file_suggestions: Default::default(),
             find: None,
             find_matches: Revised::default(),
@@ -2905,6 +2957,11 @@ impl Runtime {
         self.merge_attachments(written);
         if let Some(recipe) = queued.device_draft_recipe.take() {
             queued.draft.launch.recipe = recipe;
+        } else if let Some(arguments) = queued.unnamed_arguments.take() {
+            queued.draft.launch.recipe.arguments = arguments;
+            if self.session.id == queued.draft.id {
+                self.session.launch.recipe = queued.draft.launch.recipe.clone();
+            }
         }
         // The effort the start put in the launch is the draft's to change.
         if queued.draft.launch.provider == Provider::Claude
@@ -3191,6 +3248,25 @@ impl Runtime {
             && self.queued.is_none()
     }
 
+    /// Whether this chat, on screen, waits for its provider's first start,
+    /// also with a message queued for it. Read from what the window presents
+    /// and not from the client, whose newer publication only shows once its
+    /// wake is handled: what the rows say has to change with that wake. A
+    /// hidden chat isn't told when its provider is up.
+    pub(in crate::app) fn first_start_unfinished(&self) -> bool {
+        self.is_visible()
+            && !self.presentation_evicted
+            && !self.is_draft()
+            && self.connected()
+            && !self.provider_stopped()
+            && !self.snapshot.ready
+            && !self.snapshot.provider_parked
+            && self.snapshot.turn_generation == 0
+            && self.snapshot.items.is_empty()
+            && self.snapshot.error.is_none()
+            && self.snapshot.read_only_reason.is_none()
+    }
+
     /// Whether the composer takes a message now. A first or queued message
     /// still waiting goes before anything else is sent. A command on its way
     /// never closes it: what is given meanwhile waits behind that command.
@@ -3237,6 +3313,12 @@ impl Runtime {
         transitioning: bool,
         waiting_for_workspace: bool,
     ) -> bool {
+        self.snapshot.capabilities.branch && self.is_settled(transitioning, waiting_for_workspace)
+    }
+
+    /// Whether another conversation can be started from this one now, however
+    /// that is done; see [`Self::can_fork`].
+    pub(super) fn is_settled(&self, transitioning: bool, waiting_for_workspace: bool) -> bool {
         let snapshot = &self.snapshot;
         let parked = self.can_send_after_idle_resume();
         !waiting_for_workspace
@@ -3244,7 +3326,6 @@ impl Runtime {
             && (snapshot.ready || parked)
             && (!snapshot.exited || parked)
             && snapshot.read_only_reason.is_none()
-            && snapshot.capabilities.branch
             && self.commands.is_idle()
             && !self.turn_under_way()
     }
@@ -3341,7 +3422,8 @@ impl Runtime {
         match row {
             ComposerRow::Attach => Action::Attach(target),
             ComposerRow::Plan => {
-                Action::PermissionMode(target, self.plan_toggle().unwrap_or(PLAN_MODE).to_owned())
+                let mode = self.plan_toggle().unwrap_or(PLAN_MODE).to_owned();
+                Action::PermissionMode(target, mode, false)
             }
             ComposerRow::Steering => {
                 let wait = self.snapshot.interrupt_mode.as_deref() == Some("wait");
@@ -3710,6 +3792,7 @@ impl Runtime {
     pub(in crate::app) fn release_start_block(&mut self) {
         if self.start_blocked.take().is_some() {
             self.error = None;
+            self.withdraw_declined_send();
         }
     }
     /// Close the account picker and forget its search, so nothing reads a
@@ -3747,6 +3830,26 @@ impl Runtime {
         } else {
             format!("Your first message is still being sent. Change {what} after it.")
         })
+    }
+
+    /// Whether the composer offers to let this Codex chat edit files in one
+    /// press: it is known to be read-only, nobody made that the default, and
+    /// the press changes nothing else, such as when Codex asks.
+    pub(super) fn offers_edits(&self) -> bool {
+        self.session.launch.provider == Provider::Codex
+            && !self.read_only_is_default.get()
+            && self.snapshot.read_only_reason.is_none()
+            && self.draft_permission.pending.is_none()
+            && self.draft_permission.checking_start.is_none()
+            && self.chosen_permission_mode().is_some_and(|mode| {
+                chat::permission_mode::codex_only_adds_edits(mode, EDITING_MODE)
+            })
+            && self
+                .snapshot
+                .capabilities
+                .permission_modes
+                .iter()
+                .any(|mode| mode == EDITING_MODE)
     }
 
     /// Why the turn under way keeps `mode` from being chosen.
@@ -3936,7 +4039,8 @@ impl Runtime {
         self.prepare_again();
     }
 
-    /// Whether a turn runs, as the provider last said.
+    /// Whether a turn runs in the snapshot shown, which only a chat on screen
+    /// keeps up to date: see [`Cagents::turn_runs`].
     pub(in crate::app) fn turn_runs(&self) -> bool {
         self.snapshot.busy
     }

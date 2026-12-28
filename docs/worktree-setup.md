@@ -23,8 +23,23 @@ form without that section, gets the files but not the commands. Run them there
 with `cagents work setup run`.
 
 The Worktrees pane shows how it went on the worktree's row while that terminal is
-open: **Setting up**, **Setup finished** or **Setup failed**. Choose it to go to
-the terminal.
+open. Choose it to go to the terminal.
+
+- **Setting up**: the commands are running, or about to.
+- **Setup finished**: all of them succeeded.
+- **Setup failed**: one of them failed, and those after it didn't run.
+- **Setup didn't start**: the terminal couldn't start, so none of them ran.
+- **Setup was interrupted**: the terminal was lost before they finished, such as
+  when the computer restarted.
+
+To run them after any of the last three, open a terminal in the worktree and
+enter `cagents work setup run .`
+
+They run there once. Right before they do, cagents reads the setup file and its
+trust in the main checkout again. If either changed, or can't be read, nothing
+runs, and the pane says why. If the background service restarts before they
+start, they don't run either. To run them then, or again after they ended, choose
+**Open new terminal** in that pane and enter `cagents work setup run .`
 
 ## CLI commands
 
@@ -63,7 +78,8 @@ cagents work setup prepare .worktrees/my-feature --skip
 - `cagents work setup run <WORKTREE>` requires trust, performs the same copy and
   executes the prepared setup commands inside `<WORKTREE>` with inherited Git
   override variables cleared, keeping the worktree and completed copies intact
-  if a command fails.
+  if a command fails. What the commands print appears as they run; `--json`
+  returns it at the end instead.
 
 If you made a worktree in the app without trusting its setup commands, open a
 terminal in that worktree to run them:
@@ -73,6 +89,10 @@ cagents work setup show    # read the commands
 cagents work setup trust   # trust them for this project
 cagents work setup run .   # run them in this worktree
 ```
+
+An agent that makes a worktree with `git worktree add` runs its setup the same
+way, with `cagents work setup run PATH`. The commands then run in the agent's own
+shell, within what that agent may do.
 
 ## What setup copies and runs
 
@@ -135,6 +155,13 @@ Creation requests can retain `WorktreeSetupIntent`: the reviewed plan, primary
 checkout, Skip choice, setup run identity, and completed-copy checkpoint. Legacy
 requests default to no intent. This metadata never authorizes automatic shell
 replay after restart or an uncertain creation result.
+
+The window asks the daemon to reserve the setup terminal's ID, then saves its
+pane. The daemon starts a setup recipe only from that saved pane, under an ID it
+reserved and nothing has used, and only while the recipe is exactly what the
+main checkout's trusted file gives for that worktree. It spends the ID before the
+process starts. A restarted daemon knows no earlier reservations, so it refuses
+every saved setup recipe. In a device window, that daemon is the device's.
 
 `RepositoryService::update_worktree_setup_intent` changes only a settled Created
 journal. Callers supply the exact prior intent and the updated intent; both this

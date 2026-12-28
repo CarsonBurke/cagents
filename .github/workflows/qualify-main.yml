@@ -1,14 +1,20 @@
-name: Qualify tested main
+name: Qualify main
 
-# Starts a Linux + Apple Silicon qualification run in release.yml whenever
-# main's Rust test suite passes. Reads the tested commit from Rust's run title
-# (`Rust at <sha>`), never from head_sha (which GitHub sets to main's tip when
-# a workflow_run starts). Runs no checked-out code and holds no secrets.
+# Starts a Linux + Apple Silicon qualification run in release.yml whenever the tests
+# of a commit of main start, beside them: a release needs both for one commit. Tests
+# that have started always finish, while a commit that still waits for its turn may
+# lose it to a newer one and never be tested. None starts while a run that somebody
+# started is going, so the end of such a run starts one for the newest commit whose
+# tests have started. Runs no checked-out code and holds no secrets.
 on:
   workflow_run:
     workflows:
       - Rust
+      - Release
     types:
+      # GitHub sends this when a run's first job starts, not while the run waits for
+      # its turn, and then some more times while the run goes on.
+      - in_progress
       - completed
     branches:
       - main
@@ -17,29 +23,58 @@ permissions:
   actions: write
   contents: read
 
+concurrency:
+  # What one run says goes in turn, so that each sees what the one before it started.
+  # That it goes on, said late, must not replace that it ended.
+  group: qualify-main-${{ github.event.workflow_run.id }}-${{ github.event.action }}
+
 jobs:
   dispatch:
     name: Dispatch release qualification
+    # However a run that somebody started ended, it no longer needs its Macs. The end of
+    # one that this workflow started starts none, or a run without a Mac would repeat itself.
     if: >-
-      github.event.workflow_run.conclusion == 'success'
-      && github.event.workflow_run.head_branch == 'main'
+      github.event.workflow_run.head_branch == 'main'
       && github.event.workflow_run.head_repository.id == github.repository_id
-      && github.event.workflow_run.event == 'workflow_run'
+      && ((github.event.workflow.name == 'Rust'
+      && github.event.action == 'in_progress'
+      && github.event.workflow_run.event == 'push')
+      || (github.event.workflow.name == 'Release'
+      && github.event.action == 'completed'
+      && github.event.workflow_run.event == 'workflow_dispatch'
+      && github.event.workflow_run.triggering_actor.type == 'User'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Dispatch release.yml for the tested main commit
+      - name: Dispatch release.yml for the commit whose tests started
         env:
           GH_TOKEN: ${{ github.token }}
-          DISPLAY_TITLE: ${{ github.event.workflow_run.display_title }}
+          # Of a run that a push started, this is the pushed commit. A release run's is
+          # main's tip when it started, so the newest being tested is looked up instead.
+          COMMIT: ${{ github.event.workflow.name == 'Rust' && github.event.workflow_run.head_sha || '' }}
+          # When the tests were asked for, also where somebody ran them again.
+          ASKED: ${{ github.event.workflow.name == 'Rust' && github.event.workflow_run.run_started_at || '' }}
+          ENDED: ${{ github.event.workflow_run.id }}
           REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [[ ! $DISPLAY_TITLE =~ ^Rust\ at\ ([0-9a-f]{40})(,\ where\ it\ compiles)?$ ]]; then
-            echo "Ignoring Rust run title without a tested commit SHA: $DISPLAY_TITLE"
+          commit=$COMMIT
+          if [[ -z $commit ]]; then
+            commit=$(gh api "repos/$REPOSITORY/actions/workflows/rust.yml/runs?branch=main&event=push&per_page=30" \
+              --jq 'first(.workflow_runs[] | select(.status == "in_progress" or .conclusion == "success") | .head_sha) // empty')
+            if [[ -z $commit ]]; then
+              echo "No commit of main is being tested or has passed; skipping."
+              exit 0
+            fi
+          fi
+
+          # Its tests can wait for their turn until after the compile check failed.
+          compiles=$(gh api "repos/$REPOSITORY/actions/workflows/rust-compile.yml/runs?branch=main&event=push&head_sha=$commit&per_page=1" \
+            --jq '.workflow_runs[0].conclusion // empty')
+          if [[ $compiles == failure ]]; then
+            echo "Commit $commit does not compile; skipping."
             exit 0
           fi
-          commit=${BASH_REMATCH[1]}
 
           status=$(gh api "repos/$REPOSITORY/compare/$commit...main" --jq '.status')
           if [[ $status != identical && $status != ahead ]]; then
@@ -51,8 +86,8 @@ jobs:
           trap 'rm -f "$api_err"' EXIT
 
           # Skip commits whose Cargo.toml version is already tagged as a release:
-          # nothing can be released from them, and qualifying them blocks the next
-          # version behind them in release.yml's concurrency group.
+          # nothing can be released from them, and qualifying them holds up the next
+          # version's.
           cargo_toml=$(gh api -H "Accept: application/vnd.github.raw" "repos/$REPOSITORY/contents/Cargo.toml?ref=$commit")
           version=$(sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}' <<< "$cargo_toml")
           if [[ ! $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
@@ -80,10 +115,30 @@ jobs:
 
           runs_json=$(gh api "repos/$REPOSITORY/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&per_page=30")
 
+          # GitHub has only so many Macs to give, doesn't give them in the order they were
+          # asked for, and somebody waits for the commit they chose. The end of that run
+          # starts this again; the list may still show it as going then.
+          chosen=$(jq -r --argjson ended "$ENDED" '[.workflow_runs[]
+              | select(.status != "completed" and .triggering_actor.type == "User" and .id != $ended) | .id]
+              | first // empty' <<< "$runs_json")
+          if [[ -n $chosen ]]; then
+            echo "Qualification run $chosen of a commit somebody chose is going; skipping dispatch."
+            exit 0
+          fi
+
+          # A run that GitHub gave no Mac succeeds without a bundle to release.
+          kept_bundle() {
+            local kept
+            kept=$(gh api "repos/$REPOSITORY/actions/runs/$1/artifacts?per_page=100" \
+              --jq 'any(.artifacts[]; .expired == false and (.name | test("^qualified-release-[0-9]+$")))') || exit 1
+            [[ $kept == true ]]
+          }
+
           # Mirror scripts/release-actions: a manual workflow_dispatch without commit
           # gets display_title "Release" and qualifies its own head_sha on main.
-          # Never read the trigger's github.event.workflow_run.head_sha.
-          existing=$(jq -r --arg commit "$commit" '
+          # One that was started for these tests counts however it ended: they say more
+          # than once that they started, and would otherwise build a failure again.
+          existing=$(jq -r --arg commit "$commit" --arg asked "$ASKED" '
               def sha_of:
                 if .display_title == "Release" then
                   (.head_sha // "" | select(type == "string" and test("^[0-9a-f]{40}$")))
@@ -91,16 +146,21 @@ jobs:
                   ((.display_title // "") | select(type == "string") | capture("^Qualify (?<sha>[0-9a-f]{40})$")? | .sha)
                 end;
               [.workflow_runs[]
-                | select((.status != "completed" or .conclusion == "success") and ((sha_of // "") == $commit))]
-              | .[0] | if . then "\(.id)\t\(.status)\t\(.conclusion // "-")" else empty end
+                | (.triggering_actor.type == "Bot" and $asked != "" and .created_at >= $asked) as $ours
+                | select((.status != "completed" or .conclusion == "success" or $ours) and ((sha_of // "") == $commit))
+                | [.id, .status, .conclusion // "-", $ours]]
+              | .[] | @tsv
             ' <<< "$runs_json")
-          if [[ -n $existing ]]; then
-            echo "Qualification for $commit already exists ($existing); skipping dispatch."
-            exit 0
-          fi
+          while IFS=$'\t' read -r run_id run_status run_conclusion ours; do
+            [[ -n $run_id ]] || continue
+            if [[ $run_status != completed || $ours == true ]] || kept_bundle "$run_id"; then
+              echo "Qualification for $commit already exists ($run_id, $run_status/$run_conclusion); skipping dispatch."
+              exit 0
+            fi
+          done <<< "$existing"
 
           # Leave alone any waiting, running, or recently succeeded qualification of a
-          # newer commit so an older Rust run never replaces a waiting newer one.
+          # newer commit so an older one never replaces a waiting newer one.
           candidates=$(jq -r --arg commit "$commit" '
               def sha_of:
                 if .display_title == "Release" then
@@ -136,11 +196,11 @@ jobs:
               cat "$api_err" >&2
               exit 1
             fi
-            if [[ $rel == ahead ]]; then
+            if [[ $rel == ahead ]] && { [[ $run_status != completed ]] || kept_bundle "$run_id"; }; then
               echo "Newer commit $other_commit already has qualification run $run_id ($run_status/$run_conclusion); skipping dispatch."
               exit 0
             fi
           done <<< "$candidates"
 
-          echo "Dispatching release.yml for tested main commit $commit (verify_macos=true)."
-          gh workflow run release.yml -R "$REPOSITORY" --ref main -f "commit=$commit" -f verify_macos=true
+          echo "Dispatching release.yml for main commit $commit."
+          gh workflow run release.yml -R "$REPOSITORY" --ref main -f "commit=$commit" -f verify_macos=true -f automatic=true

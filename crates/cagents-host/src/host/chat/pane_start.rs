@@ -1,5 +1,6 @@
 //! First-send ownership belongs to a pane, not its speculative conversation ID.
 mod holder_checks;
+pub(in crate::host) use holder_checks::any_retained;
 
 use super::*;
 use crate::workspace_model::views::PANE_EDIT_BUSY;
@@ -296,6 +297,20 @@ pub(in crate::host) fn guard_predecessor_removal(
             && (same_conversation(&source.launch, &session.launch)
                 || (unnamed_retained && session.launch.provider == source.launch.provider))
     };
+    // A chat that is closed, or whose start failed, stays reserved until its
+    // ended actor is retired. Once the chat itself is gone it takes nothing
+    // over from the pane any more.
+    let closed = |session: &Session| {
+        let removed = state
+            .chat_close_reservations
+            .get(&session.id)
+            .is_some_and(|removal| removal.source == *session);
+        let failed = state
+            .native_actor_startups
+            .get(&session.id)
+            .is_some_and(|startup| startup.failed_close.is_some());
+        !state.chats.contains_key(&session.id) && (removed || failed)
+    };
     let starting = state
         .chat_spawning
         .owners()
@@ -305,7 +320,7 @@ pub(in crate::host) fn guard_predecessor_removal(
                 .values()
                 .map(|startup| &startup.requested),
         )
-        .filter(|session| possible_successor(session))
+        .filter(|session| possible_successor(session) && !closed(session))
         .map(|session| session.id);
     let resident = state.chats.values().filter_map(|record| {
         let session = record.session();

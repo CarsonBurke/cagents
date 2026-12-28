@@ -1,5 +1,7 @@
 use super::super::tests::adapter;
 use super::*;
+use crate::chat::StopCause;
+use crate::chat::protocol::session_core::StopAttribution;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
@@ -618,8 +620,12 @@ fn a_stop_pauses_an_active_goal_and_closing_the_chat_does_not() {
 fn a_stop_between_two_turns_pauses_the_goal() {
     let mut codex = adapter();
     codex.receive(updated("Fix the build", "active")).unwrap();
+    assert!(!codex.activity.is_busy() && !codex.stop_unconfirmed());
     let stop = codex.interrupt_by_reader().unwrap();
     assert_eq!(methods(&stop), ["thread/goal/set"]);
+    // Codex can have begun the next one before the pause reaches it, and that
+    // turn is then the stop's too.
+    assert!(codex.stop_unconfirmed());
 }
 
 #[test]
@@ -810,12 +816,14 @@ fn an_interrupted_run_and_an_update_pause_the_goal() {
         codex
             .receive(turn("turn/started", "one", "inProgress"))
             .unwrap();
-        codex.execution = Some(Execution {
+        codex.execution.start(
             run,
-            request: "cagents-0".into(),
-            turn: Some("one".into()),
-            early: BTreeMap::new(),
-        });
+            Execution {
+                request: "cagents-0".into(),
+                turn: Some("one".into()),
+                early: BTreeMap::new(),
+            },
+        );
         let step = interrupt(&mut codex, run).unwrap();
         assert_eq!(methods(&step), ["thread/goal/set", "turn/interrupt"]);
         assert_eq!(step.writes[0]["params"]["origin"], origin);
@@ -1097,6 +1105,111 @@ fn a_stop_ends_a_goals_turn_announced_only_after_its_answer() {
     assert!(!codex.stop_unconfirmed());
 }
 
+/// Who the marker of `ended`, a turn that ended interrupted, says stopped it,
+/// after `frames`, and whether they had an interrupt sent to it.
+fn stopper(
+    codex: &mut Codex,
+    stops: &mut StopAttribution,
+    frames: &[Value],
+    ended: &str,
+) -> (Option<StopCause>, bool) {
+    let marker = stopped_id(ended);
+    let end = turn("turn/completed", ended, "interrupted");
+    let (mut said, mut interrupted) = (None, false);
+    for frame in frames.iter().chain([&end]) {
+        let mut step = codex.receive(frame.clone()).unwrap();
+        interrupted |= step
+            .writes
+            .iter()
+            .any(|write| write["method"] == "turn/interrupt" && write["params"]["turnId"] == ended);
+        stops.attribute_events(&mut step.events, codex.stop_reach(), |_, _| {});
+        for event in &step.events {
+            if let Event::Item(item) = event
+                && item.id == marker
+            {
+                said = Some(crate::chat::stop_cause(&item.content));
+            }
+        }
+    }
+    let said = said.expect("the interrupted turn has a marker");
+    (said, interrupted)
+}
+
+/// A goal can have begun its next turn before the stop reached it. That turn is
+/// the stop's too, and says who asked. One a queued message began isn't, nor is
+/// one of a goal that goes on because Codex refused to pause it.
+#[test]
+fn a_goals_turn_begun_before_the_stop_reached_it_says_who_stopped_it() {
+    let lead = StopCause::agent("lead");
+    for runs in [false, true] {
+        for (first, answer_first, refused, reached) in [
+            (Some("reasoning"), true, false, true),
+            (Some("reasoning"), false, false, true),
+            (Some("userMessage"), true, false, false),
+            (Some("userMessage"), false, false, false),
+            // Codex's own window stops it before it shows whose it is.
+            (None, true, false, false),
+            (Some("reasoning"), true, true, false),
+            (Some("userMessage"), true, true, false),
+            (Some("userMessage"), false, true, false),
+            (Some("reasoning"), false, true, false),
+        ] {
+            let mut codex = adapter();
+            let mut stops = StopAttribution::default();
+            codex.receive(updated("Fix the build", "active")).unwrap();
+            if runs {
+                codex
+                    .receive(turn("turn/started", "one", "inProgress"))
+                    .unwrap();
+            }
+            let stop = codex.interrupt_by_reader().unwrap();
+            stops.note_stop(Some(lead.clone()), runs);
+            let id = &stop.writes[0]["id"];
+            let answer = if refused {
+                json!({"id":id, "error":{"code":-32600,"message":"the database is locked"}})
+            } else {
+                json!({"id":id, "result":{"goal":goal_of("Fix the build", "paused")}})
+            };
+            let mut frames = Vec::new();
+            if runs {
+                frames.push(turn("turn/completed", "one", "completed"));
+            }
+            frames.push(turn("turn/started", "two", "inProgress"));
+            frames.extend(first.map(|kind| item(kind, "two")));
+            frames.insert(if answer_first { 0 } else { frames.len() }, answer);
+            assert_eq!(
+                stopper(&mut codex, &mut stops, &frames, "two"),
+                (reached.then(|| lead.clone()), reached),
+                "one runs: {runs}, {first:?}, answered first: {answer_first}, refused: {refused}"
+            );
+        }
+    }
+}
+
+/// A stop that reached no turn names none a goal taken up again begins, though
+/// Codex's own window stops that one.
+#[test]
+fn a_stop_that_reached_no_turn_names_none_of_a_resumed_goal() {
+    let mut codex = adapter();
+    let mut stops = StopAttribution::default();
+    codex.receive(updated("Fix the build", "active")).unwrap();
+    let stop = codex.interrupt_by_reader().unwrap();
+    stops.note_stop(Some(StopCause::agent("lead")), false);
+    codex
+        .receive(json!({"id":stop.writes[0]["id"],
+            "result":{"goal":goal_of("Fix the build", "paused")}}))
+        .unwrap();
+    slash(&mut codex, "/goal resume").unwrap();
+    let later = [
+        turn("turn/started", "two", "inProgress"),
+        item("reasoning", "two"),
+    ];
+    assert_eq!(
+        stopper(&mut codex, &mut stops, &later, "two"),
+        (None, false)
+    );
+}
+
 /// Stopped between two turns, a goal can still have begun one, but the reader's
 /// own message begins another.
 #[test]
@@ -1261,6 +1374,30 @@ fn a_stop_is_not_given_up_while_its_own_turn_runs() {
     let again = codex.interrupt_by_reader().unwrap();
     assert_eq!(methods(&again), ["thread/goal/set"]);
     assert!(codex.outcome_deadline().is_some());
+}
+
+/// Neither wait hides the other's end.
+#[test]
+fn a_stop_and_an_edited_copy_are_each_given_up_in_their_own_time() {
+    let mut codex = adapter();
+    codex.receive(updated("Fix the build", "active")).unwrap();
+    codex
+        .branch_before("one/message/input/0", "Edited")
+        .unwrap();
+    let copy = codex.outcome_deadline().unwrap();
+    codex
+        .receive(turn("turn/started", "two", "inProgress"))
+        .unwrap();
+    codex.interrupt_by_reader().unwrap();
+    codex
+        .receive(turn("turn/completed", "two", "interrupted"))
+        .unwrap();
+    let stop = codex.outcome_deadline().unwrap();
+    assert!(stop < copy);
+    assert!(codex.expire_outcome(stop).unwrap().branched.is_none());
+    assert_eq!(codex.outcome_deadline(), Some(copy));
+    let given_up = codex.expire_outcome(copy).unwrap();
+    assert!(matches!(given_up.branched, Some(Err(_))));
 }
 
 /// The stop names its turn once, whichever way it does.

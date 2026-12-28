@@ -320,6 +320,7 @@ impl Network {
             coming,
             on_trial: proving && !returned,
             offer: None,
+            nightly: false,
             preparing: self.handle.preparing(),
             checked,
             back,
@@ -467,12 +468,15 @@ impl Network {
 
         let checked = has_checked_successfully(&state);
         let skipped = skipped_version(&state, self.running.version());
+        let offer = self.offer(next.filter(|_| selected), now);
+        let nightly = offer.as_deref().is_some_and(|it| state.is_nightly(it));
         let seen = Seen {
             running: self.running.version().to_owned(),
             wanted: state.wanted.map(|wanted| wanted.version),
             coming: coming.clone(),
             on_trial: proving && !returned,
-            offer: self.offer(next.filter(|_| selected), now),
+            offer,
+            nightly,
             preparing: self.handle.preparing(),
             checked,
             back: self
@@ -1017,6 +1021,8 @@ struct Seen {
     /// This one has taken over, and not everything goes on yet.
     on_trial: bool,
     offer: Option<String>,
+    /// Whether everybody is offered an older one than `offer`.
+    nightly: bool,
     preparing: Option<Preparing>,
     /// Whether this installation has ever checked for updates successfully.
     checked: bool,
@@ -1056,6 +1062,7 @@ impl Seen {
             .filter(|_| here.updating.is_none())
             .map(|version| Offer {
                 notes: Some(crate::update::release_notes(&version)),
+                nightly: self.nightly,
                 version,
             });
         if news.updated.is_some() {

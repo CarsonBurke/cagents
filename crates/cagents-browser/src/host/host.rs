@@ -7,11 +7,10 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
-    os::fd::{AsFd, OwnedFd},
+    os::fd::OwnedFd,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Sender},
     },
     time::{Duration, Instant},
 };
@@ -20,18 +19,25 @@ use cagents_browser::{
     agent::{self, Due, Profile, Releases, navigation_allowed, page_origin},
     blitter_state::{BlitterRecovery, ReopenAction},
     certificates::{Exceptions, Place},
+    clients::{ClientId, Left},
     clipboard::{self, PRESS_FOCUSES},
     drag::{self, Drag},
     frames::{Frames, POOL_BUFFERS, Pixels},
     keys::{self, KeyKind},
     protocol::{self as wire, Event, MenuCommand, MouseButton, PaneId, Pointer, Request, Touch},
     touch::{Finger, Fingers, Heard},
-    transport::{self, Channel},
-    zoom,
+    transport, zoom,
 };
+use cagents_ids::BrowserId;
+use cagents_os::browser_devtools::Notice;
 use cef::*;
 
-use crate::{client, shm, vk};
+use crate::{client, links, shm, vk};
+use moving::Apart;
+
+mod moving;
+
+pub use crate::links::send;
 
 /// The CEF and Chromium versions, for the UI's diagnostics. The executable
 /// links exactly the distribution these headers came from.
@@ -44,8 +50,17 @@ pub fn set_sandbox(sandbox: wire::Sandbox) {
     let _ = SANDBOX.set(sandbox);
 }
 
+/// As [`set_sandbox`] recorded it. Only the first window is asked to tell the
+/// person.
 fn sandbox() -> wire::Sandbox {
-    SANDBOX.get().copied().unwrap_or_default()
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    match SANDBOX.get().copied().unwrap_or_default() {
+        wire::Sandbox::Off { why, notify: true } => wire::Sandbox::Off {
+            why,
+            notify: !TOLD.swap(true, Ordering::Relaxed),
+        },
+        sandbox => sandbox,
+    }
 }
 
 pub fn engine_version() -> String {
@@ -59,6 +74,11 @@ struct Pane {
     browser: Option<Browser>,
     size: wire::Size,
     scale: f32,
+    /// Its window shows it.
+    shown: bool,
+    /// Its window has it on screen behind something of its own.
+    covered: bool,
+    /// It runs as hidden: not shown, and no agent drives it.
     hidden: bool,
     focused: bool,
     /// A navigation asked for before the browser existed.
@@ -66,6 +86,10 @@ struct Pane {
     /// Where to scroll the page it opened on once that commits, unless the
     /// UI moves it elsewhere first.
     restore_scroll: Option<wire::Scroll>,
+    /// Where its document was last scrolled to.
+    scroll: Option<wire::Scroll>,
+    /// What was said of its document, if that is a PDF the pane can't show.
+    pdf: Option<Event>,
     closing: bool,
     /// Retired from its UI card while active downloads finish; hidden, muted,
     /// navigated to `about:blank`, and closed automatically once its last
@@ -89,6 +113,9 @@ struct Pane {
     committed: bool,
     /// Its main frame finished loading, after which one is due soon.
     loaded: bool,
+    /// It is loading, and the title its page wrote, as last reported.
+    loading: bool,
+    title: Option<String>,
     /// Its frames can't be shown; the UI was told once, with
     /// [`Event::Terminated`] or [`Event::SoftwareNeeded`].
     stopped: bool,
@@ -156,8 +183,17 @@ struct Pane {
     profile: Option<Profile>,
     /// An agent drives it: see [`Request::SetDriven`].
     driven: bool,
-    /// An agent's DevTools connection has a session on it: see
-    /// [`Request::SetConnected`].
+    /// The agent's pane it is to the daemon: see [`Request::Open`].
+    id: Option<BrowserId>,
+    /// Its DevTools target, once known.
+    target: Option<String>,
+    /// An agent's DevTools connection has a session on it. While one has and
+    /// the pane is driven, a page's `alert`, `confirm`, `prompt` or
+    /// `beforeunload` waits, with nothing shown, for the agent to answer it
+    /// with `Page.handleJavaScriptDialog`. One still waiting when the agent
+    /// goes or the person takes over is dismissed, as it is in a pane no agent
+    /// is connected to: a `beforeunload` lets the page go and the others
+    /// answer as cancelled.
     connected: bool,
     /// The page's JavaScript dialog waiting for the agent or the person to
     /// answer it.
@@ -274,10 +310,14 @@ impl Pane {
             browser: None,
             size,
             scale,
+            shown: true,
+            covered: false,
             hidden: false,
             focused: false,
             pending_url: None,
             restore_scroll: None,
+            scroll: None,
+            pdf: None,
             closing: false,
             retiring: false,
             frames: Frames::default(),
@@ -288,6 +328,8 @@ impl Pane {
             frames_check: 0,
             committed: false,
             loaded: false,
+            loading: false,
+            title: None,
             stopped: false,
             copy_failures: 0,
             waiting_for_gpu: false,
@@ -316,6 +358,8 @@ impl Pane {
             guarded: HashSet::new(),
             profile: None,
             driven: false,
+            id: None,
+            target: None,
             connected: false,
             dialog: None,
             stands_at: None,
@@ -587,6 +631,8 @@ struct Host {
     /// them.
     accelerated: bool,
     panes: HashMap<PaneId, Pane>,
+    /// The panes that wait for an agent's page another window has.
+    apart: HashMap<PaneId, Apart>,
     /// Each agent profile's request context, created with its first pane and
     /// kept until [`Releases::GRACE_MS`] after the UI releases the profile,
     /// so the lineage's later panes, and a pane retried after a crash, share
@@ -596,12 +642,23 @@ struct Host {
     contexts: HashMap<Profile, RequestContext>,
     /// The profiles the UI released, which go once their grace ends.
     releases: Releases,
+    /// The pane whose DevTools target the daemon knows each agent's pane by. Two
+    /// windows may each have a page for one: the agent keeps the first, until
+    /// that goes.
+    targets: HashMap<BrowserId, PaneId>,
+    /// The agents' panes an agent is connected to, as the daemon last said.
+    connected: HashSet<BrowserId>,
     /// The last id given a paste the UI answers.
     last_request: u64,
-    /// How many panes pages have opened, which numbers the next.
-    opened: u64,
-    /// The UI closed its end: close every browser, then quit the loop.
+    /// The last window closed its end: close every browser, then quit the
+    /// loop.
     quitting: bool,
+    /// How frames are drawn was decided, or is being checked, for the first
+    /// window's compositor.
+    frames_chosen: bool,
+    /// The windows on another compositor than that: theirs are drawn in
+    /// software.
+    frames_apart: HashSet<ClientId>,
     /// Checking, before any pane opens, whether GPU frames work here.
     check: Option<FrameCheck>,
     /// The browser that checks GPU frames, until it has closed.
@@ -615,12 +672,16 @@ struct Host {
 /// rather than reopening once its GPU frames have failed (issue #8089).
 #[derive(Default)]
 struct FrameCheck {
-    /// The UI's requests since the check began, handled once it ends.
-    held: Vec<Request>,
+    /// The windows' requests since the check began, handled once it ends.
+    held: Vec<(ClientId, Request)>,
     /// The checking page loaded.
     loaded: bool,
-    /// The copy of Chromium's frame the UI was asked to import.
+    /// The copy of Chromium's frame a window was asked to import.
     target: Option<vk::Target>,
+    /// Its size.
+    size: wire::Size,
+    /// The window asked.
+    asked: Option<ClientId>,
 }
 
 enum Checker {
@@ -632,61 +693,10 @@ thread_local! {
     static HOST: RefCell<Host> = RefCell::new(Host::default());
 }
 
-type Outbox = Option<Sender<(Event, Vec<OwnedFd>)>>;
-
-static OUTBOX: OnceLock<Mutex<Outbox>> = OnceLock::new();
-
-/// Starts the thread that writes events to the UI, in the order sent.
-pub fn start(channel: Arc<Channel>) -> std::thread::JoinHandle<()> {
-    let (sender, receiver) = mpsc::channel::<(Event, Vec<OwnedFd>)>();
-    let _ = OUTBOX.set(Mutex::new(Some(sender)));
-    std::thread::Builder::new()
-        .name("cagents-browser-events".into())
-        .spawn(move || {
-            for (event, fds) in receiver {
-                let borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
-                match channel.send(&event, &borrowed) {
-                    Ok(()) => {}
-                    // One message that doesn't fit is lost, not the channel.
-                    Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
-                        eprintln!("cagents-browser: dropped an event: {error}");
-                    }
-                    Err(error) => {
-                        eprintln!("cagents-browser: could not send to the UI: {error}");
-                        let _ = channel.shutdown();
-                        break;
-                    }
-                }
-            }
-        })
-        .expect("start the event writer")
-}
-
-pub fn send(event: Event, fds: Vec<OwnedFd>) {
-    if let Some(Some(outbox)) = OUTBOX.get().map(|outbox| {
-        outbox
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }) {
-        let _ = outbox.send((event.bounded(), fds));
-    }
-}
-
-/// Lets the writer send what was queued, then end.
-pub fn finish(writer: std::thread::JoinHandle<()>) {
-    if let Some(outbox) = OUTBOX.get() {
-        outbox
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-    }
-    let _ = writer.join();
-}
-
-/// Runs a request, or the end of the requests, on the message loop.
-pub fn post(request: Option<Request>) {
-    let mut task = client::task(request);
+/// Runs a request of `client`'s, or the end of its requests, on the message
+/// loop.
+pub fn post(client: ClientId, request: Option<Request>) {
+    let mut task = client::task(client, request);
     post_task(ThreadId::UI, Some(&mut task));
 }
 
@@ -749,13 +759,69 @@ pub fn is_retiring(pane: PaneId) -> bool {
     with_host(|host| host.panes.get(&pane).is_some_and(|state| state.retiring))
 }
 
-/// Handles one request on the message loop. `None` is the UI closing its end.
-pub fn handle(request: Option<Request>) {
-    let Some(request) = request else {
-        quit();
+/// Handles one of `client`'s requests, which names panes as that window does,
+/// on the message loop. `None` is the window closing its end.
+pub fn received(client: ClientId, request: Option<Request>) {
+    match request {
+        Some(request) => {
+            if let Some(request) = links::received(client, request) {
+                handle(client, request);
+            }
+        }
+        None => left(client),
+    }
+}
+
+/// `client` closed its end: its panes close, and nobody else's. The host ends
+/// with the last window.
+fn left(client: ClientId) {
+    moving::leaving(client);
+    let Some(Left { panes, profiles }) = links::leave(client) else {
         return;
     };
-    let Some(request) = hold_while_checking(request) else {
+    crate::devtools::left(client);
+    crate::import::left(client);
+    if end_if_idle() {
+        return;
+    }
+    let asked = with_host(|host| {
+        host.frames_apart.remove(&client);
+        let Some(check) = &mut host.check else {
+            return false;
+        };
+        check.held.retain(|(from, _)| *from != client);
+        check.asked.take_if(|asked| *asked == client).is_some()
+    });
+    if asked {
+        ask_to_check();
+    }
+    for pane in panes {
+        close(pane);
+    }
+    for profile in &profiles {
+        release_profile(profile);
+    }
+}
+
+/// Ends the host if no window has the browser or is about to, taking no more.
+/// Whether it did.
+fn end_if_idle() -> bool {
+    if !links::close_if_idle() {
+        return false;
+    }
+    // A window may be waiting for the profile.
+    crate::end_if(crate::END_TIMEOUT, || true);
+    quit();
+    true
+}
+
+/// Handles one of `client`'s requests, which names panes by the host's
+/// numbers.
+fn handle(client: ClientId, request: Request) {
+    let Some(request) = hold_while_checking(client, request) else {
+        return;
+    };
+    let Some(request) = moving::received(request) else {
         return;
     };
     let Some(request) = hold_during_paste(request) else {
@@ -787,7 +853,6 @@ pub fn handle(request: Option<Request>) {
         | Request::AnswerDialog { pane, .. }
         | Request::SignIn { pane, .. }
         | Request::SetDriven { pane, .. }
-        | Request::SetConnected { pane, .. }
         | Request::FetchPdf { pane, .. }
         | Request::CancelPdfFetch { pane, .. }
             if is_retiring(*pane) =>
@@ -893,43 +958,47 @@ pub fn handle(request: Option<Request>) {
         });
     }
     match request {
-        Request::Hello { protocol, display } => {
-            if protocol != wire::PROTOCOL_VERSION {
-                // Every version answers Hello with Ready, so the UI can tell
-                // which protocol this host speaks and say what to do.
-                send(
-                    Event::Ready {
-                        protocol: wire::PROTOCOL_VERSION,
-                        engine: engine_version(),
-                        sandbox: sandbox(),
-                        frames: None,
-                    },
-                    Vec::new(),
-                );
-                quit();
+        Request::Hello {
+            protocol,
+            display,
+            relays,
+        } => {
+            let serves = protocol == wire::PROTOCOL_VERSION;
+            if !links::greeted(client, serves) {
                 return;
             }
-            let software = choose_frames(display);
-            if let Some(reason) = &software {
-                eprintln!("cagents-browser: drawing frames in software: {reason}");
-            }
-            let check = software.is_none();
-            let frames = software
-                .clone()
-                .map(|reason| wire::FrameMode::Software { reason });
-            with_host(|host| host.software = software);
-            send(
+            // Every version answers Hello with Ready, so a window can tell
+            // which protocol this host speaks. One it can't serve waits for it
+            // to end, and is told so by its socket closing.
+            let (frames, check) = if serves {
+                frames_for(client, display)
+            } else {
+                (None, false)
+            };
+            links::tell(
+                client,
                 Event::Ready {
                     protocol: wire::PROTOCOL_VERSION,
                     engine: engine_version(),
-                    sandbox: sandbox(),
+                    // As little as can be, for any version to read.
+                    sandbox: if serves { sandbox() } else { wire::Sandbox::On },
                     frames,
                 },
                 Vec::new(),
             );
-            crate::import::offer();
+            if !serves {
+                end_if_idle();
+                return;
+            }
+            crate::import::offer(client);
+            if relays {
+                crate::devtools::joined(client);
+            }
             if check {
                 check_frames_here();
+            } else {
+                // The window asked before may have left.
+                ask_to_check();
             }
         }
         Request::Open {
@@ -940,12 +1009,41 @@ pub fn handle(request: Option<Request>) {
             hidden,
             focused,
             profile,
+            browser,
             driven,
             software,
             scroll,
-        } => open(
-            pane, url, size, scale, hidden, focused, profile, driven, software, scroll,
-        ),
+        } => {
+            if let Some(profile) = &profile {
+                links::hold(client, profile);
+            }
+            let software = software || with_host(|host| host.frames_apart.contains(&client));
+            let (profile, url) = match (profile, browser) {
+                (Some(profile), Some(id)) => {
+                    let apart = Apart {
+                        id,
+                        profile,
+                        url,
+                        size,
+                        scale,
+                        shown: !hidden,
+                        covered: false,
+                        focused,
+                        driven,
+                        software,
+                    };
+                    match moving::join(pane, apart) {
+                        Ok(()) => return,
+                        Err(Apart { profile, url, .. }) => (Some(profile), url),
+                    }
+                }
+                (profile, _) => (profile, url),
+            };
+            open(
+                pane, url, size, scale, !hidden, focused, profile, browser, driven, software,
+                scroll,
+            );
+        }
         Request::Navigate { pane, url, fresh } => {
             let frame = browser(pane).and_then(|browser| browser.main_frame());
             // The address bar's navigation is no gesture CEF sees, so its
@@ -987,9 +1085,9 @@ pub fn handle(request: Option<Request>) {
                 }),
             }
         }
-        Request::ImportCookies { job } => crate::import::start(job),
-        Request::CancelImport { job } => crate::import::cancel(job),
-        Request::ImportOffered => crate::import::offered(),
+        Request::ImportCookies { job } => crate::import::start(client, job),
+        Request::CancelImport { job } => crate::import::cancel(client, job),
+        Request::ImportOffered => crate::import::offered(client),
         Request::Back { pane } => {
             if let Some(browser) = browser(pane) {
                 browser.go_back();
@@ -1073,7 +1171,19 @@ pub fn handle(request: Option<Request>) {
                 }
             }
         }
-        Request::SetHidden { pane, hidden } => {
+        Request::SetHidden {
+            pane,
+            hidden,
+            covered,
+        } => {
+            let Some((hidden, id)) = with_host(|host| {
+                let state = host.panes.get_mut(&pane)?;
+                state.shown = !hidden;
+                state.covered = covered;
+                Some((hidden && !state.driven, state.id))
+            }) else {
+                return;
+            };
             if hidden {
                 cancel_drag(pane, false);
                 drag_files(pane, None);
@@ -1081,7 +1191,12 @@ pub fn handle(request: Option<Request>) {
                 cancel_touches(pane);
             }
             set_hidden(pane, hidden);
+            if let Some(id) = id {
+                moving::settle(id);
+            }
         }
+        // It is here already.
+        Request::Take { .. } => {}
         Request::SetFocus { pane, focused } => {
             // The button that holds a drag is released elsewhere.
             if !focused {
@@ -1112,11 +1227,25 @@ pub fn handle(request: Option<Request>) {
                 browser.invalidate(PaintElementType::VIEW);
             }
         }
-        Request::Close { pane } => close(pane),
-        Request::Retire { pane } => retire(pane),
-        Request::ReleaseProfile { profile } => release_profile(&profile),
-        Request::Ping { serial } => send(Event::Pong { serial }, Vec::new()),
-        Request::FrameChecked { imported } => frame_checked(imported),
+        Request::Close { pane } => {
+            if !moving::hand_over(pane) {
+                close(pane);
+            }
+        }
+        Request::Retire { pane } => {
+            if !moving::hand_over(pane) {
+                retire(pane);
+            }
+        }
+        Request::ReleaseProfile { profile } => {
+            if links::release(client, &profile) {
+                release_profile(&profile);
+            }
+        }
+        Request::Ping { serial } => {
+            links::tell(client, Event::Pong { serial }, Vec::new());
+        }
+        Request::FrameChecked { imported } => frame_checked(client, imported),
         Request::Pointer { pane, x, y, action } => pointer(pane, x, y, action),
         Request::Touch {
             pane,
@@ -1205,15 +1334,18 @@ pub fn handle(request: Option<Request>) {
                         held.settles = Some(Instant::now() + FOCUS_SETTLES);
                     }
                 });
-                handle(Some(Request::Key {
-                    pane,
-                    pressed,
-                    key,
-                    code,
-                    location,
-                    modifiers,
-                    repeat,
-                }));
+                handle(
+                    client,
+                    Request::Key {
+                        pane,
+                        pressed,
+                        key,
+                        code,
+                        location,
+                        modifiers,
+                        repeat,
+                    },
+                );
                 return;
             }
             // A frame without the clipboard script would copy into, and paste
@@ -1259,26 +1391,14 @@ pub fn handle(request: Option<Request>) {
             password,
         } => sign_in(pane, id, name, password),
         Request::SetDriven { pane, driven } => {
-            let changed = with_host(|host| {
-                let state = host.panes.get_mut(&pane)?;
-                let driven = driven && state.profile.is_some();
-                (state.driven != driven).then(|| state.driven = driven)
+            set_driven(pane, driven);
+            let hidden = with_host(|host| {
+                let state = host.panes.get(&pane)?;
+                let hidden = !state.shown && !state.driven;
+                (state.hidden != hidden).then_some(hidden)
             });
-            if changed.is_some() {
-                // Whoever it waited for no longer answers it.
-                dismiss_dialog(pane, false);
-                guard_workers(pane);
-            }
-        }
-        Request::SetConnected { pane, connected } => {
-            with_host(|host| {
-                if let Some(state) = host.panes.get_mut(&pane) {
-                    state.connected = connected;
-                }
-            });
-            // The person answers a pane its agent doesn't drive.
-            if !connected && driven(pane) {
-                dismiss_dialog(pane, false);
+            if let Some(hidden) = hidden {
+                set_hidden(pane, hidden);
             }
         }
         Request::DownloadDecision { pane, id, decision } => {
@@ -1349,8 +1469,11 @@ pub fn handle(request: Option<Request>) {
         Request::CancelPdfFetch { pane, job } => {
             crate::pdf_fetch::cancel(pane, job);
         }
+        // Its socket is taken as it is read: see `main::with_attachment`.
+        Request::Relay => {}
         // Only the snapshot host draws pages offscreen; see `snapshot`.
-        Request::Snapshot { job, .. } => send(
+        Request::Snapshot { job, .. } => links::tell(
+            client,
             Event::Snapshot {
                 job,
                 outcome: wire::SnapshotOutcome::Failed {
@@ -2481,11 +2604,96 @@ wrap_completion_callback! {
     }
 }
 
-/// The pane's DevTools target was reported, or couldn't be.
-pub fn target_known(pane: PaneId) {
+/// The pane's DevTools target is `target`, or couldn't be told. The daemon
+/// learns it, and its page keeps it across navigations.
+pub fn target_known(pane: PaneId, target: Option<String>) {
+    let (registration, browser) = with_host(|host| {
+        let Some(state) = host.panes.get_mut(&pane) else {
+            return (None, None);
+        };
+        let browser = state
+            .id
+            .filter(|_| target.is_some() && !state.closing && !state.retiring);
+        state.target.clone_from(&target);
+        let registration = state.devtools.take();
+        let browser = browser.filter(|browser| !host.targets.contains_key(browser));
+        if let Some(browser) = browser {
+            host.targets.insert(browser, pane);
+        }
+        (registration, browser)
+    });
     // Dropped outside the borrow: unregistering calls into CEF.
-    let registration = with_host(|host| host.panes.get_mut(&pane)?.devtools.take());
     drop(registration);
+    if let (Some(browser), Some(target)) = (browser, target) {
+        crate::devtools::notice(Notice::Target { browser, target });
+        settle_connected();
+    }
+}
+
+/// `pane` is on its way out: if the daemon knows an agent's pane by it, that has
+/// no browser any more, or the one another window has for it.
+fn target_gone(pane: PaneId) {
+    let gone = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        state.target = None;
+        let browser = state.id?;
+        if host.targets.get(&browser) != Some(&pane) {
+            return None;
+        }
+        host.targets.remove(&browser);
+        let next = host
+            .panes
+            .iter()
+            .filter(|(_, state)| state.id == Some(browser) && !state.closing && !state.retiring)
+            .filter_map(|(pane, state)| Some((*pane, state.target.clone()?)))
+            .min_by_key(|(pane, _)| *pane);
+        if let Some((pane, _)) = &next {
+            host.targets.insert(browser, *pane);
+        }
+        Some((browser, next))
+    });
+    let Some((browser, next)) = gone else { return };
+    crate::devtools::notice(Notice::Gone { browser });
+    if let Some((_, target)) = next {
+        crate::devtools::notice(Notice::Target { browser, target });
+    }
+    settle_connected();
+}
+
+/// Has the message loop take the panes an agent is connected to.
+pub fn post_connected(browsers: Vec<BrowserId>) {
+    let mut task = client::connected_task(browsers);
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+/// Agents are connected to `browsers` and no other pane, as the daemon says.
+pub fn set_connected(browsers: &[BrowserId]) {
+    with_host(|host| host.connected = browsers.iter().copied().collect());
+    settle_connected();
+}
+
+/// Tells the panes whose agent connected, or is no longer connected, since.
+fn settle_connected() {
+    let changed: Vec<_> = with_host(|host| {
+        let (connected, targets) = (&host.connected, &host.targets);
+        host.panes
+            .iter_mut()
+            .filter_map(|(pane, state)| {
+                // Of a page two windows have, the one its agent has.
+                let now = state.id.is_some_and(|id| {
+                    connected.contains(&id) && targets.get(&id).is_none_or(|its| its == pane)
+                });
+                (std::mem::replace(&mut state.connected, now) != now).then_some((*pane, now))
+            })
+            .collect()
+    });
+    for (pane, connected) in changed {
+        send(Event::Connected { pane, connected }, Vec::new());
+        // The person answers a pane its agent doesn't drive.
+        if !connected && driven(pane) {
+            dismiss_dialog(pane, false);
+        }
+    }
 }
 
 /// Keeps `forgetting`, the latest fresh load asked of `pane`, in place of
@@ -2794,12 +3002,13 @@ pub fn release_held(pane: PaneId, generation: Option<u64>) {
             _ => state.held.take(),
         }
     });
-    // A held key may begin another paste, which holds the rest again.
-    let Some(held) = held else {
+    // Its window may have left meanwhile.
+    let (Some(held), Some(client)) = (held, links::client_of(pane)) else {
         return;
     };
+    // A held key may begin another paste, which holds the rest again.
     for request in held.keys {
-        handle(Some(request));
+        handle(client, request);
     }
     // A held key pressed before the pane lost focus is let go of elsewhere.
     with_host(|host| {
@@ -3160,7 +3369,7 @@ fn input_method(pane: PaneId, ime: wire::Ime) {
     }
 }
 
-/// The UI holds no pane in agent profile `profile` any more: its context
+/// No window holds a pane in agent profile `profile` any more: its context
 /// goes after [`Releases::GRACE_MS`], unless a pane opens in it first.
 fn release_profile(profile: &Profile) {
     let generation = with_host(|host| host.releases.release(profile));
@@ -3215,35 +3424,46 @@ fn open(
     url: String,
     size: wire::Size,
     scale: f32,
-    hidden: bool,
+    shown: bool,
     focused: bool,
     profile: Option<Profile>,
+    id: Option<BrowserId>,
     driven: bool,
     software: bool,
     scroll: Option<wire::Scroll>,
 ) {
-    let software = with_host(|host| {
+    // Only a pane in an agent's profile is ever an agent's.
+    let id = id.filter(|_| profile.is_some());
+    let opened = with_host(|host| {
         if host.quitting || host.panes.contains_key(&pane) {
             return None;
         }
         let software = software || host.software.is_some();
+        let connected =
+            id.is_some_and(|id| host.connected.contains(&id) && !host.targets.contains_key(&id));
         host.panes.insert(
             pane,
             Pane {
-                hidden,
+                shown,
+                hidden: !shown && !(driven && profile.is_some()),
                 focused,
                 restore_scroll: scroll.filter(|scroll| !scroll.is_origin()),
                 software,
                 driven: driven && profile.is_some(),
+                id,
+                connected,
                 profile: profile.clone(),
                 ..Pane::new(size, scale)
             },
         );
-        Some(software)
+        Some((software, connected))
     });
-    let Some(software) = software else {
+    let Some((software, connected)) = opened else {
         return;
     };
+    if connected {
+        send(Event::Connected { pane, connected }, Vec::new());
+    }
     let fail = |message: &str| {
         let pending_downloads = with_host(|host| {
             host.panes
@@ -3328,11 +3548,11 @@ pub fn popup_opening(
             return None;
         }
         let (size, scale, software) = (state.size, state.scale, state.software);
-        host.opened += 1;
-        let pane = PaneId::opened(host.opened);
+        let pane = links::open_from(opener)?;
         host.panes.insert(
             pane,
             Pane {
+                shown: false,
                 hidden: true,
                 software,
                 opening: Some(Opening {
@@ -3361,6 +3581,20 @@ pub fn popup_aborted(opener: PaneId, popup: i32) {
     });
     if let Some(pane) = pane {
         closed(pane);
+    }
+}
+
+/// Whether `pane`'s agent drives it, as the window it is in says.
+fn set_driven(pane: PaneId, driven: bool) {
+    let changed = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let driven = driven && state.profile.is_some();
+        (state.driven != driven).then(|| state.driven = driven)
+    });
+    if changed.is_some() {
+        // Whoever it waited for no longer answers it.
+        dismiss_dialog(pane, false);
+        guard_workers(pane);
     }
 }
 
@@ -3413,6 +3647,7 @@ fn close_browser(browser: Browser) {
 }
 
 pub fn close(pane: PaneId) {
+    target_gone(pane);
     cancel_drag(pane, false);
     stop_dropping(pane);
     let (browser, pending_downloads) = with_host(|host| match host.panes.get_mut(&pane) {
@@ -3448,6 +3683,7 @@ fn retire(pane: PaneId) {
         close(pane);
         return;
     }
+    target_gone(pane);
     cancel_drag(pane, false);
     stop_dropping(pane);
     crate::pdf_fetch::pane_closing(pane);
@@ -3499,6 +3735,11 @@ fn retire(pane: PaneId) {
         if let Some(frame) = browser.main_frame() {
             frame.load_url(Some(&CefString::from("about:blank")));
         }
+    }
+    // What it saves goes on without its page.
+    let id = with_host(|host| host.panes.get(&pane)?.id);
+    if let Some(id) = id {
+        moving::gone(id);
     }
 }
 
@@ -4601,7 +4842,7 @@ pub fn created(pane: PaneId, created: Browser) {
             .get(&pane)
             .is_some_and(|state| state.profile.is_some())
     });
-    if agents && crate::devtools::take_pipe() {
+    if agents && crate::devtools::served() {
         match crate::devtools::ask_target(pane, &browser) {
             Some(registration) => with_host(|host| {
                 if let Some(state) = host.panes.get_mut(&pane) {
@@ -4686,8 +4927,23 @@ pub fn has_committed(pane: PaneId) -> bool {
     with_host(|host| host.panes.get(&pane).is_some_and(|state| state.committed))
 }
 
+/// The document of `pane` is a PDF the pane can't show, as `event` says.
+pub fn found_pdf(pane: PaneId, event: Event) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.pdf = Some(event.clone());
+        }
+    });
+    send(event, Vec::new());
+}
+
 /// The page's main frame says where it is scrolled to now.
 pub fn scrolled(pane: PaneId, scroll: wire::Scroll) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.scroll = Some(scroll);
+        }
+    });
     send(Event::Scrolled { pane, scroll }, Vec::new());
 }
 
@@ -4709,18 +4965,25 @@ pub fn closed(pane: PaneId) {
     for pane in opening {
         closed(pane);
     }
+    target_gone(pane);
     dialog_gone(pane);
     forget_sign_in(pane);
-    let (last, retired, pending_downloads) = with_host(|host| {
-        let (retired, pending_downloads) = match host.panes.remove(&pane) {
+    let (last, id, retired, pending_downloads) = with_host(|host| {
+        let (id, retired, pending_downloads) = match host.panes.remove(&pane) {
             Some(mut state) => {
                 let pending = std::mem::take(&mut state.pending_downloads);
-                (release_targets(host, &mut state), pending)
+                // One that closed itself, or that its agent closed, is over
+                // for the windows that wait for it too.
+                let id = state
+                    .id
+                    .filter(|_| state.closing || state.stopped || state.retiring);
+                (id, release_targets(host, &mut state), pending)
             }
-            None => (None, Vec::new()),
+            None => (None, None, Vec::new()),
         };
         (
             host.quitting && host.panes.is_empty() && host.checker.is_none(),
+            id,
             retired,
             pending_downloads,
         )
@@ -4739,6 +5002,9 @@ pub fn closed(pane: PaneId) {
         send(Event::PoolRetired { pane, pool }, Vec::new());
     }
     send(Event::Closed { pane }, Vec::new());
+    if let Some(id) = id {
+        moving::gone(id);
+    }
     if last {
         quit_message_loop();
     }
@@ -5266,6 +5532,62 @@ fn give_up(
     }
 }
 
+/// Whether two windows' compositors take the same frames.
+fn same_display(one: &wire::Display, other: &wire::Display) -> bool {
+    let formats = |display: &wire::Display| -> HashSet<(u32, u64)> {
+        display
+            .formats
+            .iter()
+            .map(|format| (format.fourcc, format.modifier))
+            .collect()
+    };
+    one.main_device == other.main_device && formats(one) == formats(other)
+}
+
+/// How `client`'s frames are drawn, if that is known, and whether to check that
+/// first. The first window decides for the host, and a window whose compositor
+/// takes other frames has its own drawn in software.
+fn frames_for(client: ClientId, display: Option<wire::Display>) -> (Option<wire::FrameMode>, bool) {
+    if !with_host(|host| std::mem::replace(&mut host.frames_chosen, true)) {
+        let software = choose_frames(display);
+        if let Some(reason) = &software {
+            eprintln!("cagents-browser: drawing frames in software: {reason}");
+        }
+        let check = software.is_none();
+        with_host(|host| host.software.clone_from(&software));
+        return (
+            software.map(|reason| wire::FrameMode::Software { reason }),
+            check,
+        );
+    }
+    let frames = with_host(|host| {
+        if let Some(reason) = &host.software {
+            return Some(wire::FrameMode::Software {
+                reason: reason.clone(),
+            });
+        }
+        let same = match (&display, &host.display) {
+            (Some(one), Some(other)) => same_display(one, other),
+            _ => false,
+        };
+        if !same {
+            host.frames_apart.insert(client);
+            return Some(wire::FrameMode::Software {
+                reason: "another window's desktop takes other frames".to_owned(),
+            });
+        }
+        // Every window hears how the check ends.
+        host.check.is_none().then(|| wire::FrameMode::Gpu {
+            device: host
+                .blitter
+                .as_ref()
+                .map(|blitter| blitter.name.clone())
+                .unwrap_or_default(),
+        })
+    });
+    (frames, false)
+}
+
 /// Whether every pane's frames are drawn in software, and why: when
 /// [`wire::FRAMES_ENV`] asks, the compositor imports no DMA-BUFs, or the
 /// GPU it composites on can't write any it imports. Otherwise opens the
@@ -5356,19 +5678,20 @@ fn check_frames_here() {
 }
 
 /// Keeps a request for after the check of GPU frames, while it runs, except
-/// the answer it waits for and cookie imports that open no pane.
-fn hold_while_checking(request: Request) -> Option<Request> {
+/// a greeting, the answer it waits for and cookie imports that open no pane.
+fn hold_while_checking(client: ClientId, request: Request) -> Option<Request> {
     with_host(|host| match &mut host.check {
         Some(check)
             if !matches!(
                 request,
-                Request::FrameChecked { .. }
+                Request::Hello { .. }
+                    | Request::FrameChecked { .. }
                     | Request::ImportCookies { .. }
                     | Request::CancelImport { .. }
                     | Request::ImportOffered
             ) =>
         {
-            check.held.push(request);
+            check.held.push((client, request));
             None
         }
         Some(_) | None => Some(request),
@@ -5437,37 +5760,53 @@ pub fn check_drew(info: &AcceleratedPaintInfo) {
             width: coded.width,
             height: coded.height,
         }];
-        let shared = blitter
-            .copy(&source, &mut target, &whole, None)
-            .map_err(|message| format!("can't copy Chromium's frames: {message}"))
-            .and_then(|()| {
-                target
-                    .planes
-                    .iter()
-                    .map(|_| target.fd.try_clone())
-                    .collect::<Result<Vec<OwnedFd>, _>>()
-                    .map_err(|error| format!("can't share a frame buffer: {error}"))
-            });
-        let fds = match shared {
+        if let Err(message) = blitter.copy(&source, &mut target, &whole, None) {
+            blitter.destroy_target(target);
+            return Some(Err(format!("can't copy Chromium's frames: {message}")));
+        }
+        check.target = Some(target);
+        check.size = coded;
+        Some(Ok(()))
+    });
+    match checked {
+        Some(Ok(())) => ask_to_check(),
+        Some(Err(reason)) => end_check(Some(reason)),
+        None => {}
+    }
+}
+
+/// Asks a window whether its compositor imports the copy of Chromium's frame,
+/// once there is one and no other was asked. With no window to ask, the next
+/// that comes is, until [`check_overdue`].
+fn ask_to_check() {
+    let question = with_host(|host| {
+        let check = host.check.as_mut().filter(|check| check.asked.is_none())?;
+        let target = check.target.as_ref()?;
+        let client = links::served()
+            .into_iter()
+            .find(|client| !host.frames_apart.contains(client))?;
+        let fds = target
+            .planes
+            .iter()
+            .map(|_| target.fd.try_clone())
+            .collect::<Result<Vec<OwnedFd>, _>>();
+        let fds = match fds {
             Ok(fds) => fds,
-            Err(message) => {
-                blitter.destroy_target(target);
-                return Some(Err(message));
-            }
+            Err(error) => return Some(Err(format!("can't share a frame buffer: {error}"))),
         };
+        check.asked = Some(client);
         let event = Event::FrameCheck {
-            size: coded,
+            size: check.size,
             fourcc: wire::DRM_FORMAT_ARGB8888,
             memory: wire::Memory::Dmabuf {
                 modifier: target.modifier,
                 planes: target.planes.clone(),
             },
         };
-        check.target = Some(target);
-        Some(Ok((event, fds)))
+        Some(Ok((client, event, fds)))
     });
-    match checked {
-        Some(Ok((event, fds))) => send(event, fds),
+    match question {
+        Some(Ok((client, event, fds))) => links::tell(client, event, fds),
         Some(Err(reason)) => end_check(Some(reason)),
         None => {}
     }
@@ -5481,12 +5820,12 @@ pub fn check_drew_in_memory() {
     }
 }
 
-/// The UI said whether the compositor imported the checking frame.
-fn frame_checked(imported: bool) {
+/// `client` said whether the compositor imported the checking frame.
+fn frame_checked(client: ClientId, imported: bool) {
     if !with_host(|host| {
         host.check
             .as_ref()
-            .is_some_and(|check| check.target.is_some())
+            .is_some_and(|check| check.asked == Some(client))
     }) {
         return;
     }
@@ -5553,12 +5892,18 @@ fn end_check(software: Option<String>) {
             wire::FrameMode::Gpu { device }
         }
     };
-    send(Event::FrameMode { mode }, Vec::new());
+    let apart = with_host(|host| host.frames_apart.clone());
+    for client in links::served() {
+        // Told already that its own are drawn in software.
+        if !apart.contains(&client) {
+            links::tell(client, Event::FrameMode { mode: mode.clone() }, Vec::new());
+        }
+    }
     if let Some(checker) = checker {
         close_browser(checker);
     }
-    for request in held {
-        handle(Some(request));
+    for (client, request) in held {
+        handle(client, request);
     }
 }
 
@@ -5640,8 +5985,41 @@ pub fn address_changed(pane: PaneId, url: &str) {
     with_host(|host| {
         if let Some(state) = host.panes.get_mut(&pane) {
             state.asked_address.take_if(|asked| *asked == url);
+            if let Some(id) = state.id {
+                moving::at(host, id, url);
+            }
         }
     });
+}
+
+/// Reports that `pane` is loading, or that it finished.
+pub fn loading(pane: PaneId, loading: bool) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.loading = loading;
+        }
+    });
+    send(Event::Loading { pane, loading }, Vec::new());
+}
+
+/// Reports the title `pane`'s page wrote.
+pub fn titled(pane: PaneId, title: Option<String>) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.title.clone_from(&title);
+        }
+    });
+    send(Event::Title { pane, title }, Vec::new());
+}
+
+/// The process that showed `pane`'s page ended, and the page with it.
+pub fn crashed(pane: PaneId, reason: String) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.stopped = true;
+        }
+    });
+    send(Event::Terminated { pane, reason }, Vec::new());
 }
 
 /// The pane's main frame committed a document.
@@ -5655,6 +6033,8 @@ pub fn committed(pane: PaneId) {
         if let Some(state) = host.panes.get_mut(&pane) {
             state.stands_at = None;
             state.cut_off = false;
+            state.scroll = None;
+            state.pdf = None;
         }
     });
     // As is the document that asked.
@@ -6368,28 +6748,49 @@ mod tests {
     /// two requests.
     #[test]
     fn closing_a_pane_refuses_the_download_retries_waiting_for_its_browser() {
-        let (ours, theirs) = Channel::pair().unwrap();
-        let writer = start(Arc::new(theirs));
+        let (ours, theirs) = transport::Channel::pair().unwrap();
+        let client = links::join(theirs, |_, _| {}).unwrap();
+        assert!(links::greeted(client, true));
         let (pane, unknown) = (PaneId(1), PaneId(2));
-        with_host(|host| {
-            host.panes
-                .insert(pane, Pane::new(wire::Size::new(400, 300), 1.0));
-        });
-        let retry = |pane, retry| {
-            handle(Some(Request::StartDownload {
+        let size = wire::Size::new(400, 300);
+        let opened = links::received(
+            client,
+            Request::Open {
                 pane,
-                retry,
-                url: "https://example.test/report.zip".into(),
-            }));
+                url: "about:blank".into(),
+                size,
+                scale: 1.0,
+                hidden: false,
+                focused: false,
+                profile: None,
+                browser: None,
+                driven: false,
+                software: false,
+                scroll: None,
+            },
+        );
+        let Some(Request::Open { pane: known, .. }) = opened else {
+            panic!("{opened:?}");
+        };
+        with_host(|host| host.panes.insert(known, Pane::new(size, 1.0)));
+        let retry = |pane, retry| {
+            received(
+                client,
+                Some(Request::StartDownload {
+                    pane,
+                    retry,
+                    url: "https://example.test/report.zip".into(),
+                }),
+            );
         };
         retry(pane, 1);
         retry(pane, 2);
         // Answered at once, so its answer comes before those of retries that
         // wait.
         retry(unknown, 3);
-        handle(Some(Request::Close { pane }));
+        received(client, Some(Request::Close { pane }));
         retry(pane, 4);
-        finish(writer);
+        links::finish();
 
         let mut answers = Vec::new();
         while let Ok(Some(received)) = ours.try_recv::<Event>() {

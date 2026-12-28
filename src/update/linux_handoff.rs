@@ -1070,6 +1070,7 @@ mod tests {
             archive: asset.clone(),
             checksums: asset.clone(),
             installer: asset,
+            nightly: false,
         };
         write_state_file(
             state.path(),

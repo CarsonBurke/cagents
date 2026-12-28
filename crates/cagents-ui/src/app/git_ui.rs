@@ -86,6 +86,16 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// The main checkout kept apart from its Git directory, where the project
+    /// has no other. Linked worktrees outlive it.
+    fn sole_checkout(&self) -> Option<&Path> {
+        self.primary.as_deref().filter(|primary| {
+            self.worktrees
+                .iter()
+                .all(|(record, _)| record.path == *primary)
+        })
+    }
+
     fn read_at(&self, worktree: WorktreeId) -> Option<Instant> {
         self.status_reads
             .get(&worktree)
@@ -855,12 +865,12 @@ pub enum Action {
         generation: u64,
         result: Result<Box<LocalRead>, String>,
     },
-    /// A local read found the project's folder moved or deleted, and `reason`
-    /// says so.
+    /// A local read found the project's folder moved or deleted, and `error`
+    /// carries the plain summary plus optional raw cause.
     Gone {
         project: ProjectId,
         generation: u64,
-        reason: String,
+        error: repository_load::RepositoryLoadError,
     },
 }
 
@@ -898,6 +908,7 @@ impl Cagents {
                 session.save_worktrees(records_removed_outside(
                     project,
                     &old.snapshot,
+                    loaded.primary.as_deref(),
                     &loaded.worktrees,
                 ));
             }
@@ -1409,7 +1420,7 @@ impl Cagents {
             Action::Gone {
                 project,
                 generation,
-                reason,
+                error,
             } => {
                 let Some(entry) = self
                     .refresh_ui
@@ -1423,7 +1434,7 @@ impl Cagents {
                 entry.cancellation = None;
                 let current = self.repository_load.generations.get(&project) == Some(&generation);
                 let panel = if current {
-                    self.project_root_gone(project, reason)
+                    self.project_root_gone(project, error)
                 } else {
                     Task::none()
                 };
@@ -1510,8 +1521,12 @@ impl Cagents {
                             }
                         }
                         let previous = std::mem::replace(&mut entry.snapshot, snapshot.clone());
-                        let removed =
-                            records_removed_outside(project, &previous, &snapshot.worktrees);
+                        let removed = records_removed_outside(
+                            project,
+                            &previous,
+                            snapshot.primary.as_deref(),
+                            &snapshot.worktrees,
+                        );
                         let reconfigure = plan.is_some();
                         let full_catalog = !entry.catalog_requested
                             || entry.plan.is_none()
@@ -1614,7 +1629,11 @@ impl Cagents {
 
     /// Says on `project`'s row that its folder is gone, and stops reading and
     /// watching it. Its next read waits for the folder, or for Try again.
-    fn project_root_gone(&mut self, project: ProjectId, reason: String) -> Task<Message> {
+    pub(super) fn project_root_gone(
+        &mut self,
+        project: ProjectId,
+        error: repository_load::RepositoryLoadError,
+    ) -> Task<Message> {
         self.refresh_ui.git.forget(project);
         if self.sidebar_model.project(project).is_none() {
             return Task::none();
@@ -1623,8 +1642,10 @@ impl Cagents {
         // first, and the row now says it better.
         self.resolve_notice(NoticeKey::GitWatch(project));
         self.resolve_notice(NoticeKey::GitStatus(project));
-        finish_repository_load_failure(&mut self.sidebar_model, project, reason);
-        self.refresh_ui.gone.insert(project, false);
+        finish_repository_load_failure(&mut self.sidebar_model, project, error);
+        self.refresh_ui
+            .gone
+            .insert(project, refresh_ui::Gone::default());
         // The Changes panels read the folder once more, to say so themselves
         // rather than keep showing what was there.
         let bound = (self.sidebar_model.source_control.as_ref())
@@ -1684,6 +1705,7 @@ impl Cagents {
                 |row| row.repository.clone(),
             );
             tasks.push(cosmic::task::future(async move {
+                let known = snapshot.sole_checkout().map(Path::to_path_buf);
                 let (result, gone) = tokio::task::spawn_blocking(move || {
                     let result = read_local_snapshot(
                         project,
@@ -1696,17 +1718,27 @@ impl Cagents {
                     );
                     // Asked whatever the read came to: one that found every
                     // checkout gone is no failure to it.
-                    let gone = repository_load::missing_root(&root)
-                        .map(|error| project_path_error(&root, Some(ProjectKind::Git), error));
+                    let checkout = match &result {
+                        Ok(read) => read.snapshot.sole_checkout(),
+                        Err(_) => known.as_deref(),
+                    };
+                    let gone =
+                        repository_load::missing_root(&root, checkout).map(|(path, error)| {
+                            repository_load::project_path_load_error(
+                                path,
+                                Some(ProjectKind::Git),
+                                error,
+                            )
+                        });
                     (result, gone)
                 })
                 .await
                 .unwrap_or_else(|error| (Err(error.to_string()), None));
                 Message::GitUi(match gone {
-                    Some(reason) => Action::Gone {
+                    Some(error) => Action::Gone {
                         project,
                         generation,
-                        reason,
+                        error,
                     },
                     None => Action::Read {
                         project,
@@ -2224,10 +2256,12 @@ fn recount_from_refs(
 /// permission or transient I/O failure is not evidence of either.
 /// The records to close for worktrees Git listed in `previous` and no longer
 /// does. One the application deleted has already left the snapshot, so its own
-/// tombstone stands.
+/// tombstone stands. That of `primary`, the main checkout, stays open while it
+/// is missing: without it, a linked worktree's could pass for it at a start.
 fn records_removed_outside(
     project: ProjectId,
     previous: &Snapshot,
+    primary: Option<&Path>,
     listed: &[(WorktreeRecord, Option<StatusSnapshot>)],
 ) -> Vec<WorktreeState> {
     let listed_ids = listed
@@ -2237,7 +2271,7 @@ fn records_removed_outside(
     previous
         .worktrees
         .iter()
-        .filter(|(old, _)| !listed_ids.contains(&old.id))
+        .filter(|(old, _)| !listed_ids.contains(&old.id) && primary != Some(old.path.as_path()))
         .map(|(record, _)| {
             worktree_ui::worktree_state(project, record, worktree_ui::removed_outside())
         })

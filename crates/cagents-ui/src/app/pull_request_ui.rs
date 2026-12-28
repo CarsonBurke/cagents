@@ -279,6 +279,16 @@ pub(super) struct WorkSummary {
     pub scope: WorkScope,
 }
 
+/// Changes a press asked for that are still to be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UnreadReview {
+    /// The pane pressed in, beside which they open.
+    card: CardId,
+    worktree: ActiveWorktreeKey,
+    /// The pane that had the focus at the press.
+    focused: Option<CardId>,
+}
+
 #[derive(Debug, Default)]
 pub struct State {
     /// The conversation of each chat pane whose inspector has been shown,
@@ -292,10 +302,10 @@ pub struct State {
     /// The text of each pane's open Work search, empty while it waits for
     /// some.
     pub(super) searches: HashMap<CardId, String>,
-    /// The worktree whose changes a press in a pane's inspector asked for
-    /// before they were read, so they open once they are, and are read
-    /// while no pane in view reads them.
-    unread_review: Option<(CardId, ActiveWorktreeKey)>,
+    /// The changes a press in a pane's inspector asked for before they were
+    /// read, so they open once they are, and are read while no pane in view
+    /// reads them.
+    unread_review: Option<UnreadReview>,
     /// The pane whose Work header copied its pull requests, and when, while
     /// its copy button says so.
     copied: Option<(CardId, Instant)>,
@@ -325,21 +335,21 @@ impl State {
 
     /// The worktree whose changes wait to be read to open.
     pub(super) fn awaited_review(&self) -> Option<&ActiveWorktreeKey> {
-        self.unread_review.as_ref().map(|(_, worktree)| worktree)
+        self.unread_review.as_ref().map(|review| &review.worktree)
     }
 
     /// Whether a press in `card` waits for the changes it asked for.
     pub(super) fn awaits_review_for(&self, card: CardId) -> bool {
         self.unread_review
             .as_ref()
-            .is_some_and(|(waiting, _)| *waiting == card)
+            .is_some_and(|review| review.card == card)
     }
 
     /// Drops what was kept for `card`, a pane that is gone.
     pub(super) fn forget_card(&mut self, card: CardId) {
         self.conversations.remove(&card);
         self.searches.remove(&card);
-        self.unread_review.take_if(|(target, _)| *target == card);
+        self.unread_review.take_if(|review| review.card == card);
     }
 
     /// The latest list of pull requests an inspector holds for
@@ -383,6 +393,7 @@ impl Cagents {
         }
         let seen = &self.pull_request_observations;
         let forgot = self.merge_pull_request.forget_merged(seen);
+        let forgot = self.comment_chats.forget_finished(seen) || forgot;
         self.carried.forget_merged_unsent_asides(seen);
         for project in &mut self.sidebar_model.projects {
             project.show_newest_pull_requests(seen);
@@ -811,6 +822,7 @@ impl Cagents {
     pub(super) fn open_worktree_changes(&mut self, card: CardId, path: PathBuf) -> Task<Message> {
         // A later press asks for something else.
         self.pull_request_inspector.unread_review = None;
+        let focused = self.workspace.focused();
         let Some(worktree) = self.sidebar_model.worktree_at(&path) else {
             let label = self
                 .pull_request_inspector
@@ -843,13 +855,21 @@ impl Cagents {
                 Some(true) => Task::none(),
                 _ => self.reload_source_control(&worktree),
             };
-            self.pull_request_inspector.unread_review = Some((card, worktree));
+            self.pull_request_inspector.unread_review = Some(UnreadReview {
+                card,
+                worktree,
+                focused,
+            });
             return again;
         }
         match self.changes_in(card, &worktree) {
             // No pane in view may read it; the wait does until it is read.
             Changes::Unread | Changes::Comparing => {
-                self.pull_request_inspector.unread_review = Some((card, worktree));
+                self.pull_request_inspector.unread_review = Some(UnreadReview {
+                    card,
+                    worktree,
+                    focused,
+                });
                 self.sync_inspector_sources()
             }
             read => self.open_read_changes(card, &worktree, read),
@@ -877,7 +897,7 @@ impl Cagents {
         if self.source_control_model(worktree).is_none() {
             self.pull_request_inspector
                 .unread_review
-                .take_if(|(_, waiting)| waiting == worktree);
+                .take_if(|review| review.worktree == *worktree);
         }
     }
 
@@ -997,30 +1017,34 @@ impl Cagents {
     /// open. The read is taken as it lands, though the agent may write on:
     /// waiting for a quiet worktree could wait for as long as it works.
     pub(super) fn review_read_changes(&mut self, read: &ActiveWorktreeKey) -> Task<Message> {
-        let Some((card, worktree)) = self
+        let Some(review) = self
             .pull_request_inspector
             .unread_review
-            .take_if(|(_, worktree)| worktree == read)
+            .take_if(|review| review.worktree == *read)
         else {
             return Task::none();
         };
         // The person went on to another pane meanwhile: an editor opening
-        // now would take the keyboard from it.
-        if self.workspace.focused() != Some(card) {
+        // now would take the keyboard from it. The pane that had the focus
+        // at the press is no other, though it may not be the one pressed in:
+        // a screen reader presses a button without focusing its pane.
+        let focused = self.workspace.focused();
+        if focused != review.focused && focused != Some(review.card) {
             return Task::none();
         }
-        let changes = self.changes_in(card, &worktree);
+        let UnreadReview { card, worktree, .. } = &review;
+        let changes = self.changes_in(*card, worktree);
         // Still to be read while what holds the worktree reads it without
         // failing; nothing holding it any more, no read is coming.
         let reading = self
-            .source_control_model(&worktree)
+            .source_control_model(worktree)
             .is_some_and(|source| source.failure().is_none());
         match changes {
             Changes::Comparing => {}
             Changes::Unread if reading => {}
-            changes => return self.open_read_changes(card, &worktree, changes),
+            changes => return self.open_read_changes(*card, worktree, changes),
         }
-        self.pull_request_inspector.unread_review = Some((card, worktree));
+        self.pull_request_inspector.unread_review = Some(review);
         Task::none()
     }
 
@@ -1156,7 +1180,7 @@ impl Cagents {
         // A review waiting on a closed pane's read has nowhere to open.
         inspector
             .unread_review
-            .take_if(|(card, _)| workspace.card(*card).is_none());
+            .take_if(|review| workspace.card(review.card).is_none());
     }
 
     /// The worktree `card`'s conversation runs in, as Projects knows it.
@@ -2075,6 +2099,16 @@ pub(super) mod tests {
         opened
     }
 
+    /// The changes of `worktree`, still to be read, that a press in `chat`
+    /// asked for while it had the focus.
+    fn asked_in(chat: CardId, worktree: ActiveWorktreeKey) -> Option<UnreadReview> {
+        Some(UnreadReview {
+            card: chat,
+            worktree,
+            focused: Some(chat),
+        })
+    }
+
     /// Pressing a worktree's row opens the change a review of it starts at,
     /// once its changes are read. One with nothing changed opens its source
     /// control in an editor instead, where its branch is pulled and pushed,
@@ -2106,7 +2140,7 @@ pub(super) mod tests {
         assert_eq!(opened_change(&mut app, chat), None);
         assert_eq!(
             app.pull_request_inspector.unread_review,
-            Some((chat, fix.clone()))
+            asked_in(chat, fix.clone())
         );
         assert_eq!(
             app.work_summary(chat).scope,
@@ -2267,7 +2301,7 @@ pub(super) mod tests {
         assert_eq!(opened_change(&mut app, chat), None);
         assert_eq!(
             app.pull_request_inspector.unread_review,
-            Some((chat, main.clone()))
+            asked_in(chat, main.clone())
         );
         assert!(app.refresh_ui.source_cancel.is_some(), "it is read again");
         assert!(!app.refresh_ui.source_missed);
@@ -2292,6 +2326,67 @@ pub(super) mod tests {
             opened_change(&mut app, chat),
             Some(main.canonical_path.clone())
         );
+    }
+
+    /// A screen reader can press View changes in a chat that hasn't the
+    /// focus, which stays where it is. Changes that must be read first still
+    /// open once they are, unless the person goes to another pane meanwhile.
+    #[test]
+    fn view_changes_pressed_in_an_unfocused_chat_opens_once_read() {
+        use super::super::inspector_toolbar;
+        use crate::sidebar::{SourceControlModel, test_support};
+        let (mut app, Panes { chat, terminal, .. }) =
+            working_app(&[], vec![edited("/repo/main", None)]);
+        let main = test_support::main_key();
+        let CardKind::Chat(session) = &mut app.card_state_mut(chat).unwrap().kind else {
+            unreachable!("the pane is a chat")
+        };
+        session.launch.recipe.working_directory = main.canonical_path.clone();
+        let snapshot = test_support::snapshot();
+        let read =
+            SourceControlModel::ready(main.clone(), &snapshot).built_from(snapshot.into(), None);
+        app.sidebar_model.source_control = Some(read.clone());
+        // Another pane, for the person to go on to.
+        drop(app.handle_inspector_toolbar(inspector_toolbar::Action::ViewChanges(chat)));
+        let editor = app.workspace.focused().unwrap();
+        assert!(![chat, terminal].contains(&editor));
+
+        for (pressed_from, then, opens) in [
+            (terminal, terminal, true),
+            (terminal, chat, true),
+            (terminal, editor, false),
+            (chat, terminal, false),
+        ] {
+            let case = format!("{:?}", (pressed_from == chat, then == chat, opens));
+            drop(app.workspace.focus(pressed_from));
+            // The agent wrote while no pane read the worktree.
+            app.sidebar_model.source_control = Some(read.clone());
+            app.refresh_ui.source_missed = true;
+            app.refresh_ui.source_cancel = None;
+            drop(app.handle_inspector_toolbar(inspector_toolbar::Action::ViewChanges(chat)));
+            assert!(app.pull_request_inspector.awaits_review_for(chat), "{case}");
+            assert_eq!(app.workspace.focused(), Some(pressed_from), "{case}");
+
+            drop(app.workspace.focus(then));
+            app.refresh_ui.source_cancel = None;
+            app.sidebar_model.source_control = Some(read.clone());
+            drop(app.review_read_changes(&main));
+            assert!(
+                !app.pull_request_inspector.awaits_review_for(chat),
+                "{case}"
+            );
+            let focused = app.workspace.focused();
+            if opens {
+                assert_ne!(focused, Some(then), "{case}");
+                assert_eq!(
+                    opened_change(&mut app, chat),
+                    Some(main.canonical_path.clone()),
+                    "{case}"
+                );
+            } else {
+                assert_eq!(focused, Some(then), "{case}");
+            }
+        }
     }
 
     /// A chat in a folder that isn't a Git repository has no changes to
@@ -2381,7 +2476,7 @@ pub(super) mod tests {
         drop(app.handle_pull_request_ui(open()));
         assert_eq!(opened_change(&mut app, chat), None);
         assert!(app.refresh_ui.source_generation > before, "read again");
-        let waiting = Some((chat, fix.clone()));
+        let waiting = asked_in(chat, fix.clone());
         assert_eq!(app.pull_request_inspector.unread_review, waiting);
 
         drop(app.handle_pull_request_ui(Action::OpenChanges {
@@ -2476,11 +2571,11 @@ pub(super) mod tests {
             canonical_path: PathBuf::from(path),
         };
         let (notes, other) = (key("/repo/notes"), key("/repo/other"));
-        app.pull_request_inspector.unread_review = Some((chat, notes.clone()));
+        app.pull_request_inspector.unread_review = asked_in(chat, notes.clone());
         drop(app.review_read_changes(&other));
         assert_eq!(
             app.pull_request_inspector.unread_review,
-            Some((chat, notes.clone())),
+            asked_in(chat, notes.clone()),
             "another worktree's read leaves it waiting"
         );
         drop(app.review_read_changes(&notes));
@@ -2499,14 +2594,14 @@ pub(super) mod tests {
             &[(4, Relation::Created)],
             vec![edited("/elsewhere/alone", None)],
         );
-        let waiting = Some((
+        let waiting = asked_in(
             chat,
             sidebar::ActiveWorktreeKey {
                 project_id: ProjectId::new(),
                 worktree_id: crate::model::WorktreeId::new(),
                 canonical_path: PathBuf::from("/repo/other"),
             },
-        ));
+        );
         let elsewhere = Action::OpenChanges {
             card: chat,
             path: PathBuf::from("/elsewhere/alone"),

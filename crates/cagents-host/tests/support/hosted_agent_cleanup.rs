@@ -292,17 +292,24 @@ pub fn stop(root: &Path) -> Result<(), String> {
     if cli(root, &["daemon", "status"], deadline)?["running"] != true {
         return Ok(());
     }
-    let preflight = cli(root, &["daemon", "preflight"], deadline)?;
-    let capability = preflight
-        .get("capability")
-        .ok_or("Private preflight omitted its capability")?
-        .to_string();
-    cli(
-        root,
-        &["daemon", "stop", "--confirm", &capability],
-        deadline,
-    )
-    .map(drop)
+    loop {
+        let preflight = cli(root, &["daemon", "preflight"], deadline)?;
+        let capability = preflight
+            .get("capability")
+            .ok_or("Private preflight omitted its capability")?
+            .to_string();
+        let stopped = cli(
+            root,
+            &["daemon", "stop", "--confirm", &capability],
+            deadline,
+        );
+        match stopped {
+            // What the test left can still be ending. The daemon then stops
+            // only for who has seen what is there now.
+            Err(error) if error.contains("inventory_changed") && Instant::now() < deadline => {}
+            stopped => return stopped.map(drop),
+        }
+    }
 }
 
 pub fn diagnostics(root: &Path) {

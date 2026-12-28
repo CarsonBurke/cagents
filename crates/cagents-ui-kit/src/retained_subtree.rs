@@ -221,6 +221,7 @@ where
     }
 
     fn make_holder_and_child(&self) -> (Holder, Tree) {
+        let typography = crate::design::typography_epoch();
         let (state, child) = match &self.source {
             Source::Retained { dependency, build } => {
                 let dep = dependency
@@ -237,6 +238,7 @@ where
                     State {
                         retained: Some((dep, element)),
                         layout: None,
+                        typography,
                         stale: false,
                         parked_released: false,
                     },
@@ -254,6 +256,7 @@ where
                     State {
                         retained: Some((props, element)),
                         layout: None,
+                        typography,
                         stale: false,
                         parked_released: false,
                     },
@@ -273,6 +276,7 @@ where
                     State {
                         retained: Some((dep, element)),
                         layout: None,
+                        typography,
                         stale: false,
                         parked_released: false,
                     },
@@ -285,6 +289,7 @@ where
                     State {
                         retained: None,
                         layout: None,
+                        typography,
                         stale: false,
                         parked_released: false,
                     },
@@ -354,6 +359,9 @@ struct State<D, Message> {
     retained: Option<(D, Element<'static, Message>)>,
     /// The subtree's kept layout, until rebuilt or invalidated.
     layout: Option<Kept>,
+    /// The typography the retained element was built in. Any text in it may
+    /// be set in the chosen fonts, whatever its dependency says.
+    typography: u64,
     /// A descendant asked for a new layout. Until the window lays out again,
     /// passes keep using the kept layout, as the window keeps using its own.
     stale: bool,
@@ -378,12 +386,27 @@ impl Kept {
 }
 
 impl<D, Message> State<D, Message> {
+    /// Whether what is retained was built for `dependency`, in the typography
+    /// now set.
+    fn keeps(&self, dependency: &D) -> bool
+    where
+        D: PartialEq,
+    {
+        !self.parked_released
+            && self.typography == crate::design::typography_epoch()
+            && self
+                .retained
+                .as_ref()
+                .is_some_and(|(kept, _)| kept == dependency)
+    }
+
     /// Reconciles a rebuilt retained element with the isolated child `Tree`,
     /// moving named states only among this subtree's own widgets.
     fn rebuild(&mut self, child: &mut Tree, dependency: D, mut element: Element<'static, Message>) {
         child.diff_isolated(element.as_widget_mut());
         self.retained = Some((dependency, element));
         self.layout = None;
+        self.typography = crate::design::typography_epoch();
         self.stale = false;
         self.parked_released = false;
     }
@@ -399,6 +422,7 @@ impl<D, Message> State<D, Message> {
         child.diff_in_place_isolated(element.as_widget_mut());
         self.retained = Some((dependency, element));
         self.layout = None;
+        self.typography = crate::design::typography_epoch();
         self.stale = false;
         self.parked_released = false;
     }
@@ -471,11 +495,7 @@ where
                             crate::reorder::diff_retained(child);
                             return;
                         };
-                        state.parked_released
-                            || state
-                                .retained
-                                .as_ref()
-                                .is_none_or(|(kept_dep, _)| kept_dep != dep)
+                        !state.keeps(dep)
                     };
                     if needs_rebuild {
                         let dep = dependency
@@ -497,11 +517,7 @@ where
                             crate::reorder::diff_retained(child);
                             return;
                         };
-                        state.parked_released
-                            || state
-                                .retained
-                                .as_ref()
-                                .is_none_or(|(kept_props, _)| kept_props != props)
+                        !state.keeps(props)
                     };
                     if needs_rebuild {
                         let props = props
@@ -526,12 +542,7 @@ where
                     build_retained,
                     ..
                 } => {
-                    let needs_rebuild = state.parked_released
-                        || state
-                            .retained
-                            .as_ref()
-                            .is_none_or(|(kept_dep, _)| kept_dep != dependency);
-                    if needs_rebuild {
+                    if !state.keeps(dependency) {
                         let dep = clone_dependency(dependency);
                         let element = build_retained();
                         state.rebuild_in_place(child, dep, element);

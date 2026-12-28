@@ -1171,11 +1171,15 @@ fn a_refused_preparation_says_so_in_the_pane_and_retry_asks_again() {
     let (card, attempt) = reopening(&app);
     // A refusal, such as the daemon not answering in time, is shown where
     // the pane is, as a sentence, and starts nothing.
-    let refusal = "the daemon did not answer within 5 s";
-    drop(app.update_resume(prepared_answer(card, attempt, Err(refusal.into()))));
+    let refusal = crate::control::ControlError::ReplyTimeout {
+        timeout: Duration::from_secs(5),
+        error: crate::terminal_ipc::FrameError::Io(std::io::ErrorKind::TimedOut.into()),
+    }
+    .told();
+    drop(app.update_resume(prepared_answer(card, attempt, Err(refusal))));
     assert!(matches!(app.cards.get(&card),
         Some(CardRuntime::Failed(failure))
-            if failure.message() == "The daemon did not answer within 5 s."));
+            if failure.message() == "The background service did not answer within 5 s."));
     // Switching it to a terminal would reopen what was refused.
     assert!(app.chat_switch_blocker(card).unwrap().contains("Retry"));
     assert!(app.reopen_failed(card));
@@ -1885,6 +1889,87 @@ fn a_resumed_conversations_ended_terminal_closes_in_its_turn() {
     app.terminal_close_state.completed_release = None;
     drop(app.next_queued_card_close());
     assert_eq!(app.terminal_close_state.completed_release, Some(terminal));
+}
+
+/// #9751: opening an ended terminal's conversation from Resume chat adopts the
+/// terminal's recipe instead of window-seeded overrides and marks the chat to
+/// withhold the window's environment.
+#[test]
+fn resuming_an_ended_terminals_conversation_keeps_its_recipe_and_withholds_window_env() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let thread = "f0e49307-af96-4edd-b23f-60b185fe4fea";
+    let terminal_recipe = crate::model::LaunchRecipe {
+        program: "codex".into(),
+        arguments: vec!["resume".into(), thread.into()],
+        working_directory: directory.path().to_path_buf(),
+        environment: std::collections::BTreeMap::from([(
+            "HOME".into(),
+            directory.path().to_string_lossy().into_owned(),
+        )]),
+        unset_environment: Default::default(),
+    };
+    let mut source =
+        crate::app::terminal_session_with_id(terminal_recipe.clone(), TerminalId::new());
+    source.resume_hint = crate::model::agent_recovery::hint_from_launch(&terminal_recipe);
+    source.continuity = TerminalContinuity::Exited {
+        last_exit: crate::model::TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    drop(app.insert_terminal_card(source, None));
+    let terminal = app.workspace.focused().unwrap();
+    app.cards.insert(terminal, CardRuntime::Completed);
+    app.set_presence(terminal, Exposure::Visible, Residency::Hibernated);
+
+    // Simulate a Resume chat row discovered on disk (`Source::Found`), whose
+    // seed picked up a window-only `OPENAI_BASE_URL`.
+    let mut seeded_recipe = terminal_recipe.clone();
+    seeded_recipe
+        .environment
+        .insert("OPENAI_BASE_URL".into(), "https://window.example".into());
+    let found_entry = SavedConversation {
+        card: CardId::new(),
+        title: "Codex from terminal".into(),
+        session: chat::Session {
+            id: TerminalId::new(),
+            launch: chat::Launch {
+                provider: Provider::Codex,
+                recipe: seeded_recipe,
+                session_id: Some(thread.into()),
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: chat::NativeContinuity::ReconnectOnly,
+        },
+        open: false,
+        updated_at_unix_ms: 1,
+    };
+
+    drop(app.resume_saved_conversation(found_entry));
+    let chat = app.workspace.focused().expect("resumed chat is focused");
+    assert_ne!(chat, terminal);
+    let CardKind::Chat(session) = &app.card_state(chat).unwrap().kind else {
+        panic!("expected a chat card");
+    };
+    assert_eq!(session.launch.provider, Provider::Codex);
+    assert_eq!(session.launch.session_id.as_deref(), Some(thread));
+    assert!(
+        !session
+            .launch
+            .recipe
+            .environment
+            .contains_key("OPENAI_BASE_URL"),
+        "ended terminal's recipe must replace window-seeded overrides"
+    );
+    assert!(
+        app.chat_ui.terminal_origin_cards.contains(&chat),
+        "chat taking over an ended terminal must withhold window environment"
+    );
 }
 
 #[test]
@@ -3014,6 +3099,12 @@ fn a_kept_chat_reopened_while_the_local_service_is_stopped_starts_it() {
         drop(app.update_resume(action));
         assert_eq!(started.try_recv().ok(), local.then_some(expected));
         assert!(app.reopen_failed(card));
+        if !local {
+            assert!(matches!(app.cards.get(&card),
+                Some(CardRuntime::Failed(failure))
+                    if failure.message()
+                        == "The background service isn't running, or isn't ready to answer yet."));
+        }
         assert!(!app.chat_start_began(card));
     }
 }
@@ -4225,6 +4316,43 @@ fn what_a_chat_was_found_by_does_not_read_as_an_answer_to_its_first_message() {
     let summary = Arc::make_mut(app.resume_ui.rows[0].summary.as_mut().unwrap());
     summary.first_prompt = summary.last_prompt.clone();
     assert_eq!(asides(&app), ["21 more messages"]);
+}
+
+/// The task a session starts an agent with is that session's, so the preview
+/// says who sent it, above whatever the person wrote later.
+#[test]
+fn an_agents_task_is_shown_as_the_message_of_the_session_that_sent_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Port the config parser"]);
+    let summary = Arc::make_mut(app.resume_ui.rows[0].summary.as_mut().unwrap());
+    summary.task = Some(scan::Task {
+        from: "coordinator".into(),
+        text: "Port the config parser".into(),
+    });
+    summary.last_reply = Some("All of it is ported".into());
+    summary.replies = 3;
+    let shown = |app: &Cagents| {
+        let row = app.resume_ui.selected_row().unwrap();
+        crate::app::chat_ui::tests::texts(
+            app.resume_conversation(row),
+            iced::Size::new(500.0, 800.0),
+        )
+    };
+    let task = "Message from coordinator · Port the config parser";
+    let drawn = shown(&app);
+    assert_eq!(drawn[..2], [task, "2 more messages"], "{drawn:?}");
+    assert!(!drawn.iter().any(|text| text == "Port the config parser"));
+
+    let summary = Arc::make_mut(app.resume_ui.rows[0].summary.as_mut().unwrap());
+    summary.first_prompt = Some("Rename the login fields too".into());
+    summary.last_prompt = summary.first_prompt.clone();
+    summary.prompts = 1;
+    let drawn = shown(&app);
+    assert_eq!(
+        drawn[..3],
+        [task, "2 more messages", "Rename the login fields too"],
+        "{drawn:?}"
+    );
 }
 
 /// A chat opens at the words that were said in it. Its title and place are
@@ -6417,6 +6545,73 @@ fn unsent_work_counts_the_queue_and_files_and_says_when_it_may_have_gone() {
         .sum();
     assert!(kept < 4_000, "the preview and search hold {kept} bytes");
     assert!(unsent::Unsent::of(&[&Default::default()], false, Vec::new()).is_none());
+}
+
+/// What another agent sent a chat is kept with it, but is no unsent work of the
+/// person's: no row offers it, unless words of theirs were kept beside it.
+#[test]
+fn a_queue_of_only_anothers_messages_is_no_unsent_work() {
+    let directory = tempfile::tempdir().unwrap();
+    let sent = super::super::chat_ui::tests::prompt_of_its_owner("sent");
+    for confirmed in [true, false] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let entry = retained(directory.path());
+        closed_with(&mut app, &entry, "words");
+        let draft = Arc::make_mut(&mut app.durable)
+            .kept_chat_drafts
+            .get_mut(&entry.card)
+            .unwrap();
+        draft.text.clear();
+        draft.waiting = vec![sent.clone()];
+        draft.confirmed_waiting = confirmed.then(|| {
+            Box::new(ConfirmedQueueSource {
+                source: entry.session.clone(),
+                account_scope: None,
+                confirmed_session: entry.session.launch.session_id.clone(),
+                fingerprint: Some(chat::exited_queue_fingerprint(["sent"])),
+                direct_queue_ids: None,
+            })
+        });
+        assert!(!draft.holds_unsent_work() && !draft.is_empty());
+        assert!(app.kept_chat_entry(entry.card).is_none());
+        assert!(app.recoverable_queued_draft(&entry).is_none());
+        assert!(!app.offers_unsent_work(&entry));
+        list_kept(&mut app);
+        // Its conversation is listed as any other is.
+        let rows = &app.resume_ui.rows;
+        let listed: Vec<_> = rows.iter().map(|row| (row.card, &row.title)).collect();
+        assert_eq!(listed, [(entry.card, &entry.title)]);
+        assert!(rows[0].unsent.is_none(), "confirmed: {confirmed}");
+        assert_eq!(row_label(&app, entry.card), None);
+
+        let drafts = &mut Arc::make_mut(&mut app.durable).kept_chat_drafts;
+        drafts.get_mut(&entry.card).unwrap().text = "And the pier".into();
+        assert!(app.recoverable_queued_draft(&entry).is_none());
+        list_kept(&mut app);
+        assert_eq!(app.resume_ui.rows.len(), 1);
+        let unsent = app.resume_ui.rows[0].unsent.as_ref().unwrap();
+        assert_eq!(unsent.messages, ["And the pier"]);
+        assert_eq!(unsent.label(), "Unsent message");
+        assert_eq!(app.durable.kept_chat_drafts[&entry.card].waiting.len(), 1);
+    }
+}
+
+/// A message saved only by its beginning is listed even where it opens as
+/// another agent's, as the person may have pasted that, but not as theirs.
+#[test]
+fn unsent_work_lists_a_cut_message_without_saying_whose_it_is() {
+    let sent = super::super::chat_ui::tests::prompt_of_its_owner("sent").text;
+    let long = "x".repeat(chat::QueuedMessage::PREVIEW_BYTES);
+    let draft = crate::model::KeptChatDraft {
+        waiting: vec![chat::QueuedMessage::new(
+            "cut".into(),
+            format!("{sent}\n{long}\nWhat is this?"),
+        )],
+        ..Default::default()
+    };
+    let work = unsent::Unsent::of(&[&draft], false, Vec::new()).unwrap();
+    assert!(work.cut);
+    assert!(work.messages[0].starts_with(&sent));
 }
 
 #[test]

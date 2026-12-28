@@ -37,7 +37,7 @@ use census::{
     WorktreeMetadata, directory_identity,
 };
 pub use census::{Interest, StatusRead, Worktree, checkout_removed};
-use configuration::{Moved, Settings};
+use configuration::{Bearing, Moved, Settings};
 #[cfg(test)]
 use link_probe::{
     FIRST_LINK_CHECK, LINK_PROBE_TIMEOUT, LinkProbe, LinkProbeUnavailable, MAX_LINK_CHECK_INTERVAL,
@@ -587,7 +587,7 @@ impl Project {
                                 self.worktrees
                                     .iter()
                                     .filter(|tree| {
-                                        configuration::checked_out(&tree.git_dir)
+                                        configuration::checked_out(&tree.git_dir, &self.common_dir)
                                             .is_none_or(|branch| branches.contains(&branch))
                                     })
                                     .map(|tree| tree.id),
@@ -735,8 +735,9 @@ pub struct Change {
     /// have moved even where no ref did. Where only a branch's own settings
     /// changed, the worktrees it is checked out in are named instead.
     pub configuration: bool,
-    /// Metadata events may have been lost. Compare the index and configuration
-    /// with the last status read as well as the freshly listed branches and heads.
+    /// Metadata events may have been lost. Compare the index and the settings
+    /// that bear on each checkout with the last status read, as well as the
+    /// freshly listed branches and heads.
     pub rescan: bool,
     pub topology: bool,
     pub membership: bool,

@@ -2501,6 +2501,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
             command: None,
             precheck: None,
             builtin: None,
+            bot: Default::default(),
         },
         firing: Firing {
             id: uuid::Uuid::new_v4(),
@@ -2526,6 +2527,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
             command: None,
             agreed_command: None,
             diagnostic: None,
+            trigger_source: None,
         },
         agent: Some(automated),
         run: None,
@@ -12520,6 +12522,7 @@ fn a_first_move_keeps_an_unavailable_project_where_it_is_drawn() {
             name: "beta".into(),
             repository: order_of(&["beta"]).remove(0),
             reason: "No folder found".into(),
+            detail: None,
             reloading: false,
         });
     let drawn = app.sidebar_model.listed_repositories();

@@ -248,6 +248,7 @@ impl Cagents {
     /// the state as it now stands. This is the `Full` projection, which every
     /// narrower one must agree with.
     pub(super) fn project_workspace(&mut self, reconcile_row_selection: bool) -> Task<Message> {
+        self.note_chat_readings();
         let protections =
             projection_stage!("worktree_protections", self.sync_worktree_protections());
         projection_stage!("sidebar_selection", self.synchronize_sidebar_selection());
@@ -930,7 +931,7 @@ impl Cagents {
             return CaptionSource::Directory(Cow::Borrowed(directory));
         }
         #[cfg(target_os = "linux")]
-        if let Some(session) = self.browser_stand_in(card.id) {
+        if let Some(session) = self.browser_own_session(card.id) {
             return CaptionSource::Location(Cow::Borrowed(&session.current_url));
         }
         match &card.kind {
@@ -1157,7 +1158,7 @@ impl Cagents {
             // agent's pane is, and any other for the site it shows.
             return self.browser_agent_title(session.id).unwrap_or_else(|| {
                 #[cfg(target_os = "linux")]
-                let session = self.browser_stand_in(card.id).unwrap_or(session);
+                let session = self.browser_own_session(card.id).unwrap_or(session);
                 session.site()
             });
         }
@@ -1316,12 +1317,17 @@ impl Cagents {
             Some(CardKind::Terminal(session)) if account::login::is_codex_browser(&session.launch)
         ) && account::login::callback_failed(reason))
         .then(|| self.browser_sign_in_busy(card));
+        let setup = matches!(
+            self.card_state(card).map(|state| &state.kind),
+            Some(CardKind::Terminal(session))
+                if crate::upgrade::is_worktree_setup_recipe(&session.launch)
+        );
         let failure = if crate::workspace_model::refused_for_closed_project(reason)
             && self.closed_terminal_agent_project(card).is_some()
         {
             terminal_failure::project_closed_creation_failure()
         } else {
-            terminal_failure::creation_failure(reason, login_busy)
+            terminal_failure::creation_failure(reason, login_busy, setup)
         };
         self.sidebar_state.clear_agent_activity(card);
         self.mark_runtime_failed(card, failure.message().to_owned());
@@ -1470,13 +1476,7 @@ impl Cagents {
             || self.antigravity_recovery_home(card).is_some()
         {
             FailedPaneLead::Nothing
-        } else if browser
-            && (self.browser_unavailable_reason().is_some()
-                || matches!(
-                    self.cards.get(&card),
-                    Some(CardRuntime::Failed(terminal_failure::Failure::BrowserInUse))
-                ))
-        {
+        } else if browser && self.browser_unavailable_reason().is_some() {
             FailedPaneLead::SystemBrowser
         } else if self.terminal_closed_project(card) {
             FailedPaneLead::ReopenProject
@@ -1565,6 +1565,24 @@ impl Cagents {
     pub(super) fn notice_pane_or(&self, card: CardId) -> String {
         self.notice_pane_name(card)
             .unwrap_or_else(|| "this pane".to_owned())
+    }
+
+    /// Why a browser pane shows no page, where that is known.
+    pub(super) fn browser_failure_reason<'a>(
+        &self,
+        failure: &'a terminal_failure::Failure,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        if let Some(reason) = self.browser_unavailable_reason() {
+            return Some(if reason.is_recoverable() {
+                "The integrated browser didn't start in time. Open this page in your system browser, or try the integrated browser again.".into()
+            } else {
+                format!("{reason}. Open this page in your system browser instead.").into()
+            });
+        }
+        match failure {
+            terminal_failure::Failure::Browser(reason) => Some(reason.as_str().into()),
+            _ => None,
+        }
     }
 
     pub(super) fn fail_runtime_with(

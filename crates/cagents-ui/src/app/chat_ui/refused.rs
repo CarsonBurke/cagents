@@ -48,6 +48,7 @@ pub(super) const ACCOUNT_STAYS: &str =
 /// Said of Stop pressed for scheduled work that has run or been stopped since.
 pub(super) const NO_LONGER_SCHEDULED: &str = "That is no longer scheduled.";
 const NOT_SENT: &str = "nothing was sent";
+const NO_NEW_CHAT: &str = "no new chat was started";
 const NOT_STARTED: &str = "it wasn't started";
 
 impl Action {
@@ -82,6 +83,7 @@ impl Action {
             Self::StartFresh(_) => "no new chat was started",
             Self::Switch(_) => "it didn't move to a terminal",
             Self::BranchPicker(_, true) => "nothing was forked",
+            Self::EditInNewChat(..) => NO_NEW_CHAT,
             Self::SignIn(..) => "the sign-in didn't start",
             Self::Command(_, command) => return command_undone(command),
             Self::NewChatOnAvailableAccount(_)
@@ -164,17 +166,49 @@ fn command_undone(command: &Command) -> Option<&'static str> {
     })
 }
 
+/// What is said of a `command` nothing took, as its chat lost its connection
+/// and isn't back in time. `None` for one the app sends by itself.
+pub(super) fn not_taken(command: &Command) -> Option<String> {
+    if matches!(command, Command::Prompt { .. } | Command::Slash { .. }) {
+        return Some(draft_start::NOT_CONNECTED_NOT_SENT.to_owned());
+    }
+    let undone = command_undone(command)?;
+    Some(Refusal::new("This chat lost its connection", "Try again once it's back.").note(undone))
+}
+
+/// What is said of a `command` that went over a connection since lost and may
+/// have been carried out.
+pub(super) fn untold(command: &Command) -> String {
+    let done = match command {
+        Command::Prompt { .. } | Command::Slash { .. } => "your message arrived",
+        Command::Interrupt => "the turn was stopped",
+        Command::Answer { .. } | Command::RevisePlan { .. } => "your answer arrived",
+        Command::Compact => "the chat was compacted",
+        Command::Branch { .. } => "the chat was forked",
+        Command::StartQueued { .. } | Command::SendQueuedNow => "the waiting messages were sent",
+        Command::SetModel { .. } => "the model changed",
+        Command::SetPermissionMode { .. } | Command::UpdatePermissionSettings { .. } => {
+            "the permissions changed"
+        }
+        _ => "what you asked for was done",
+    };
+    format!(
+        "This chat lost its connection, so nobody can say whether {done}. Check before you try again."
+    )
+}
+
 impl IdleResumeAction {
     /// [`command_undone`] of what waited for its chat to come back.
     fn undone(&self) -> Option<&'static str> {
         match self {
             Self::Submit { .. } | Self::RetrySideQuestion => Some(NOT_SENT),
-            Self::PermissionMode { .. } => Some("the permissions didn't change"),
+            Self::PermissionMode { .. } | Self::AllowEdits => Some("the permissions didn't change"),
             // The picker reads them by itself in a chat that runs, but only a
             // press starts one for them.
             Self::Command(Command::RefreshPermissions) => {
                 Some("the permission settings weren't loaded")
             }
+            Self::Edit(_) => Some(NO_NEW_CHAT),
             Self::Command(command) => command_undone(command),
         }
     }

@@ -126,6 +126,13 @@
                 <action android:name="org.unifiedpush.android.connector.PUSH_EVENT" />
             </intent-filter>
         </service>
+        <!-- Typesets the math in agents' answers, away from the app and what
+             it may reach. -->
+        <service
+            android:name=".math.MathService"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":math" />
         <!-- WorkManager runs expedited work as a foreground service before
              Android 12. A woken check fetches the computer's sessions over
              the network and then stops: dataSync. shortService would fit

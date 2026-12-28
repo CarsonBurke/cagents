@@ -293,6 +293,7 @@ impl Fixture {
             request,
             confirmed: true,
             shown_command: None,
+            external: None,
         })? {
             Response::Firing(value) => Ok(*value),
             _ => Err("run-now omitted its accepted firing".into()),
@@ -390,6 +391,7 @@ impl Fixture {
                     timezone: "UTC".into(),
                 }),
                 builtin: None,
+                bot: Default::default(),
                 visibility: None,
                 session_mode: SessionMode::Reuse,
                 reuse_minutes: None,

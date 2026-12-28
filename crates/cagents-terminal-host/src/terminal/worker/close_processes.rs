@@ -1504,7 +1504,7 @@ impl ProcessCensus {
             LinuxProcessRoster::read(deadline, linux_fork_count())?
         } else {
             let mut rows = self.processes.iter().peekable();
-            confirm_ended(
+            let ended = confirm_ended(
                 self.roster
                     .entries
                     .iter()
@@ -1512,6 +1512,9 @@ impl ProcessCensus {
                     .filter(|&pid| rows.next_if(|row| row.pid == pid).is_none()),
                 deadline,
             )?;
+            if !ended {
+                return Ok(false);
+            }
             // A vanished, unclassified PID could have left a successor.
             // Start a fresh enumeration after observing its disappearance.
             // With no new forks during that walk, another handoff cannot
@@ -1538,7 +1541,9 @@ impl ProcessCensus {
                 // census, whose own reads a busy host would give as many
                 // processes to vanish from.
                 RosterConfirmation::Vanished(pids) => {
-                    confirm_ended(pids.into_iter(), deadline)?;
+                    if !confirm_ended(pids.into_iter(), deadline)? {
+                        return Ok(false);
+                    }
                     let Some(next) = LinuxProcessRoster::read_without_forks(deadline)? else {
                         return Ok(false);
                     };
@@ -1549,21 +1554,51 @@ impl ProcessCensus {
     }
 }
 
-/// Confirms that PIDs whose stat could not be read have ended, rather than
-/// become hidden from procfs.
+/// Whether the PIDs a census could not classify have all ended. False where one
+/// lives and procfs shows it, so only another census can classify it. An error
+/// where one lives that procfs hides, as no census can.
 #[cfg(target_os = "linux")]
-fn confirm_ended(pids: impl Iterator<Item = libc::pid_t>, deadline: Instant) -> Result<(), String> {
-    for pid in pids {
-        check_deadline(deadline)?;
+fn confirm_ended(
+    pids: impl Iterator<Item = libc::pid_t>,
+    deadline: Instant,
+) -> Result<bool, String> {
+    let exists = |pid| {
         // SAFETY: the PID came from a numeric /proc directory;
         // signal 0 checks existence without delivering a signal.
         let status = unsafe { libc::kill(pid, 0) };
-        if status == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
-            // A procfs visibility change can hide a live process.
-            return Err("A live process disappeared from the terminal census".into());
+        status == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    };
+    confirm_ended_with(pids, deadline, exists, read_process)
+}
+
+#[cfg(target_os = "linux")]
+fn confirm_ended_with(
+    pids: impl Iterator<Item = libc::pid_t>,
+    deadline: Instant,
+    mut exists: impl FnMut(libc::pid_t) -> bool,
+    mut read_process: impl FnMut(libc::pid_t) -> io::Result<CloseProcess>,
+) -> Result<bool, String> {
+    let mut all = true;
+    for pid in pids {
+        check_deadline(deadline)?;
+        if !exists(pid) {
+            continue;
+        }
+        match read_process(pid) {
+            // The kernel can replace the proc directory of a live process, and
+            // a young one is not read through another directory than the one
+            // that was enumerated. See `LinuxProcessEntry::read`.
+            Ok(_) => all = false,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+                // It can have ended since it was found to exist.
+                if exists(pid) {
+                    return Err("A live process disappeared from the terminal census".into());
+                }
+            }
+            Err(error) => return Err(format!("Cannot inspect terminal jobs: {error}")),
         }
     }
-    Ok(())
+    Ok(all)
 }
 
 fn prepare_census(deadline: Instant) -> Result<(), String> {
@@ -2853,17 +2888,11 @@ mod tests {
     fn frozen_family_requires_a_stable_census_even_without_new_targets() {
         let child = isolated_child("exec sleep 60");
         let root = RootIdentity::capture(child.0.id() as libc::pid_t, None, None, None).unwrap();
-        // First model a live PID hidden from procfs. Then model complete
+        // First model a live PID that no census classifies. Then model complete
         // stat reads followed by an unclassified PID in the directory.
-        for (pids, expected_errors) in [
-            (
-                vec![this_daemon(), root.process.pid],
-                &["A live process disappeared from the terminal census"][..],
-            ),
-            (
-                vec![root.process.pid],
-                &[CENSUS_UNSTABLE, CLOSE_INSPECTION_EXPIRED],
-            ),
+        for pids in [
+            vec![this_daemon(), root.process.pid],
+            vec![root.process.pid],
         ] {
             let mut passes = 0;
             let deadline = Instant::now() + Duration::from_secs(1);
@@ -2882,13 +2911,63 @@ mod tests {
                     },
                 })
             });
-            assert!(matches!(
-                result,
-                Err(error) if expected_errors.contains(&error.as_str())
-            ));
+            let error = result.map(drop).unwrap_err();
+            assert!(
+                [CENSUS_UNSTABLE, CLOSE_INSPECTION_EXPIRED].contains(&error.as_str()),
+                "{error}"
+            );
             assert!(passes > 0);
             wait_child_state(&child, libc::WCONTINUED | libc::WNOHANG);
         }
+    }
+
+    /// As where the kernel replaced its proc directory during the census.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_process_one_census_misses_is_looked_at_again() {
+        let child = isolated_child("exec sleep 60");
+        let other = isolated_child("exec sleep 60");
+        let missed = other.0.id() as libc::pid_t;
+        let root = RootIdentity::capture(child.0.id() as libc::pid_t, None, None, None).unwrap();
+        let mut passes = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let family = FrozenFamily::capture_with(&root, deadline, |deadline, _| {
+            passes += 1;
+            let mut census = census(deadline)?;
+            if passes == 1 {
+                census.processes.retain(|row| row.pid != missed);
+            }
+            Ok(census)
+        })
+        .unwrap();
+        assert!(passes > 1, "the first census can't be confirmed");
+        assert!(!family.has_jobs());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unclassified_pid_is_ended_shown_or_hidden() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let gone = || io::Error::from_raw_os_error(libc::ENOENT);
+        let check = |lives: &[bool], shown: bool| {
+            let mut lives = lives.iter().copied();
+            confirm_ended_with(
+                [20].into_iter(),
+                deadline,
+                |_| lives.next().unwrap(),
+                |pid| {
+                    if shown {
+                        Ok(roster_row(pid, 2, 80))
+                    } else {
+                        Err(gone())
+                    }
+                },
+            )
+        };
+        assert_eq!(check(&[false], false), Ok(true));
+        assert_eq!(check(&[true, false], false), Ok(true), "it ended meanwhile");
+        assert_eq!(check(&[true], true), Ok(false));
+        assert!(check(&[true, true], false).is_err());
     }
 
     #[test]

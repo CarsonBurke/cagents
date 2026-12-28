@@ -148,7 +148,7 @@ impl Prepared {
                 .unwrap_or_else(|| {
                     widget::text(text.as_ref())
                         .font(iced::Font::MONOSPACE)
-                        .size(design::TEXT_CAPTION)
+                        .size(design::text_caption())
                         .into()
                 }),
         }

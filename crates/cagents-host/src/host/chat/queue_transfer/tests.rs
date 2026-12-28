@@ -657,6 +657,108 @@ fn a_crashed_codex_chats_receipt_is_found_once_it_runs_again() {
     );
 }
 
+/// A move can leave a receipt that no window has taken yet when the helper it
+/// moved to ends with other messages. Neither hides the other.
+#[test]
+fn a_receipt_takes_only_its_own_messages_out_of_a_later_queue() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let mut moved = archived_source();
+    moved.launch.provider = crate::agent::Provider::Claude;
+    moved.launch.session_id = Some("conversation".into());
+    let mut successor = moved.clone();
+    successor.id = TerminalId::new();
+    let queue = |ids: &[&str]| ExitedQueue {
+        messages: ids
+            .iter()
+            .map(|id| QueuedMessage::new((*id).into(), format!("text of {id}")))
+            .collect(),
+        account_scope: None,
+        confirmed_session: None,
+    };
+    let ids = |queue: ExitedQueue| {
+        queue
+            .messages
+            .into_iter()
+            .map(|message| message.id)
+            .collect::<Vec<_>>()
+    };
+    let execution = Uuid::new_v4();
+    Archive::new(root.path(), "b".into())
+        .retain_after_earlier(moved.clone(), moved.clone(), execution, queue(&["P3"]))
+        .unwrap();
+
+    // Also from a daemon that has yet to read its receipts.
+    let archive = Archive::new(root.path(), "b".into());
+    let left = |ended: &[&str]| archive.without_archived(&successor, queue(ended)).map(ids);
+    assert_eq!(left(&["P2"]), Some(vec!["P2".to_owned()]));
+    assert_eq!(left(&["P2", "P3"]), Some(vec!["P2".to_owned()]));
+    assert_eq!(left(&["P3"]), None);
+    assert_eq!(
+        archive.read_for_test(&successor, None).unwrap().map(ids),
+        Some(vec!["P3".to_owned()])
+    );
+
+    // Another conversation's messages are its own.
+    let mut other = successor.clone();
+    other.launch.session_id = Some("another conversation".into());
+    assert_eq!(
+        archive.without_archived(&other, queue(&["P3"])).map(ids),
+        Some(vec!["P3".to_owned()])
+    );
+}
+
+/// A provider that ends while a move of its conversation still sends messages
+/// has its own saved, and leaves the move's receipt to the move.
+#[test]
+fn an_ended_queue_is_saved_beside_what_a_move_still_sends() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let mut moved = archived_source();
+    moved.launch.provider = crate::agent::Provider::Claude;
+    moved.launch.session_id = Some("conversation".into());
+    let mut successor = moved.clone();
+    successor.id = TerminalId::new();
+    let queue = |id: &str| ExitedQueue {
+        messages: vec![QueuedMessage::new(id.into(), format!("text of {id}"))],
+        account_scope: None,
+        confirmed_session: None,
+    };
+    let archive = Arc::new(Archive::new(root.path(), "b".into()));
+    let [moving, ended] = [Uuid::new_v4(), Uuid::new_v4()];
+    let hold = Arc::clone(&archive).hold_for_move(moving);
+    archive
+        .retain_after_earlier(moved.clone(), moved, moving, queue("P3"))
+        .unwrap();
+    archive
+        .retain_after_earlier(successor.clone(), successor.clone(), ended, queue("P2"))
+        .unwrap();
+    drop(hold);
+    assert!(!archive.is_held_for_move(moving));
+    for (execution, id) in [(moving, "P3"), (ended, "P2")] {
+        let kept = archive
+            .read_for_test(&successor, Some(execution))
+            .unwrap()
+            .expect("the queue was not kept");
+        assert_eq!(kept.messages.len(), 1);
+        assert_eq!(kept.messages[0].id, id);
+    }
+}
+
+/// A move that panics doesn't keep the messages it held from every window until
+/// the daemon ends.
+#[test]
+fn a_move_that_panics_lets_go_of_what_it_held() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let archive = Arc::new(Archive::new(root.path(), "b".into()));
+    let moving = Uuid::new_v4();
+    let moved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _hold = Arc::clone(&archive).hold_for_move(moving);
+        assert!(archive.is_held_for_move(moving));
+        std::panic::resume_unwind(Box::new("fixture"));
+    }));
+    assert!(moved.is_err());
+    assert!(!archive.is_held_for_move(moving));
+}
+
 /// Codex can crash again before any window has taken what it left the first
 /// time. One receipt then holds all of it, each message once.
 #[test]

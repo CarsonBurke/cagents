@@ -1124,6 +1124,7 @@ fn open(
         ))
     })();
     let (hold, activation_rx, mut restored, termination, opening) = startup?;
+    cagents_ui_kit::design::set_typography(restored.typography());
     // Outlives the application, which writes to the window's stores as it ends.
     let hold = std::sync::Arc::new(hold);
     let host = words.as_ref().map(|words| words.speaker.clone());
@@ -1161,8 +1162,8 @@ fn open(
     };
     let settings = iced::Settings {
         id: Some(app_id.to_owned()),
-        default_font: cosmic::font::default(),
-        default_text_size: iced::Pixels(14.0),
+        default_font: cagents_ui_kit::design::interface_font(),
+        default_text_size: iced::Pixels(cagents_ui_kit::design::text_body() + 1.0),
         antialiasing: true,
         is_daemon: false,
         request_resize_events: false,
@@ -1243,8 +1244,7 @@ fn open(
             } else {
                 open
             };
-            let mut core = Core::default();
-            core.set_main_window_id(Some(window));
+            let core = cagents_ui::window_system::starting_core(window, startup.app_theme());
             let (shell, initialize) = Shell::init((core, (Some(activation_rx.clone()), startup)));
             let opened = if first_frame_probe {
                 open.discard()
@@ -1576,8 +1576,10 @@ fn run_startup_wait_notice(kind: StartupWaitKind) -> Result<(), Box<dyn std::err
                 icon: Some(cagents_ui::app::application_window_icon()),
                 ..iced::window::Settings::default()
             });
-            let mut core = Core::default();
-            core.set_main_window_id(Some(window));
+            let core = cagents_ui::window_system::starting_core(
+                window,
+                cagents::settings::AppTheme::System,
+            );
             let (shell, task) = Shell::init((core, kind.clone()));
             (shell, iced::Task::batch([open.discard(), task]))
         },
@@ -1663,8 +1665,10 @@ fn run_startup_error_dialog(
                 icon: Some(cagents_ui::app::application_window_icon()),
                 ..iced::window::Settings::default()
             });
-            let mut core = Core::default();
-            core.set_main_window_id(Some(window));
+            let core = cagents_ui::window_system::starting_core(
+                window,
+                cagents::settings::AppTheme::System,
+            );
             let (shell, task) = Shell::init((core, (message.clone(), trouble)));
             (shell, iced::Task::batch([open.discard(), task]))
         },
@@ -1772,8 +1776,7 @@ fn run_component_gallery(args: &[String]) -> Result<(), Box<dyn std::error::Erro
                 icon: Some(cagents_ui::app::application_window_icon()),
                 ..iced::window::Settings::default()
             });
-            let mut core = Core::default();
-            core.set_main_window_id(Some(window));
+            let core = cagents_ui::window_system::starting_core(window, initial);
             let (shell, task) = Shell::init((core, initial));
             (shell, iced::Task::batch([open.discard(), task]))
         },

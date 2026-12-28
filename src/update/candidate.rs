@@ -474,6 +474,7 @@ esac
                 archive: asset.clone(),
                 installer: asset.clone(),
                 checksums: asset,
+                nightly: false,
             };
             (release, archive)
         }

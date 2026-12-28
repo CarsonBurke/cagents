@@ -55,8 +55,10 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -80,11 +82,12 @@ import dev.cagents.mobile.client.Decision
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.SettledRequest
 import dev.cagents.mobile.client.TimelineMemo
+import dev.cagents.mobile.client.WorkShown
 import dev.cagents.mobile.client.TimelineRow
 import dev.cagents.mobile.client.allowPicturesHint
-import dev.cagents.mobile.client.conversationTimeline
 import dev.cagents.mobile.client.leavesBehind
 import dev.cagents.mobile.client.pictureHint
+import dev.cagents.mobile.client.queueTitle
 import dev.cagents.mobile.client.sendNowCaption
 import dev.cagents.mobile.client.sendQueueNowLabel
 import dev.cagents.mobile.client.transcriptRows
@@ -185,7 +188,7 @@ fun ConversationScreen(
                         onBack = onBack,
                         live = live,
                         plan = if (conversation?.loaded == true) state.plan else emptyList(),
-                        place = among?.let { "on $it" },
+                        place = listOfNotNull(among?.let { "on $it" }),
                     )
                 }
                 ConnectionBanner(
@@ -414,12 +417,17 @@ private fun Transcript(
     val settled = remember(allSettled, session) { allSettled.filter { it.session == session } }
     val pending = remember(conversation.state.requests) { conversation.state.requests.mapTo(HashSet()) { it.id } }
     val memo = remember { TimelineMemo() }
-    val reversed = remember(conversation.items, conversation.state, settled, pending) {
+    // Kept with the list's place, which counts the rows it holds open.
+    val workShown = rememberSaveable(session, saver = listSaver({ it.opened }, { WorkShown(it) })) { WorkShown() }
+    var chosen by rememberSaveable(session) { mutableStateOf(mapOf<String, Boolean>()) }
+    val reversed = remember(conversation.items, conversation.state, settled, pending, chosen) {
         // Rows a regrouping left as they were stay the same objects, so only the changed ones redraw.
         memo.keep(
-            conversationTimeline(
+            workShown.timeline(
                 transcriptRows(conversation.items, settled, pending, now = System.currentTimeMillis()),
                 conversation.state,
+                chosen,
+                reading = !follow,
             ),
         ).asReversed()
     }
@@ -441,14 +449,39 @@ private fun Transcript(
             scope.launch { listState.animateScrollToItem(0) }
         }
     }
-    val rowContext = remember(details, updateOn, conversation.streamingTextId, toNewest, pictures, noPictures) {
-        TimelineContext(
-            if (details) ({ detail = it }) else null, updateOn, conversation.streamingTextId, toNewest,
-            pictures.takeIf { noPictures == null }, noPictures,
-        )
-    }
     val atEnd by remember {
         derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset <= END_SLOP_PX }
+    }
+    // The list grows from its end, so what opens beneath a line would push it out of view: the line stays under the
+    // finger instead, asked for in the frame its rows change.
+    val held = remember(session) { arrayOfNulls<Pair<String, Int>>(1) }
+    val onWorked: (TimelineRow.Worked) -> Unit = remember(session, listState, scope) {
+        { row ->
+            held[0] = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == row.key }?.let { row.key to it.offset }
+            chosen = chosen + (row.key to !row.open)
+        }
+    }
+    SideEffect {
+        held[0]?.let { (key, offset) ->
+            held[0] = null
+            val index = reversed.indexOfFirst { it.key == key }
+            if (index >= 0) {
+                listState.requestScrollToItem(sending.size + index, -offset)
+                // The end may have left the view, or come into it, without the person scrolling.
+                scope.launch {
+                    withFrameNanos { }
+                    withFrameNanos { }
+                    currentOnFollow(atEnd)
+                }
+            }
+        }
+    }
+    val agents = remember(conversation.state.subagents) { conversation.state.subagents.associate { it.id to it.description } }
+    val rowContext = remember(details, updateOn, conversation.streamingTextId, toNewest, onWorked, pictures, noPictures, agents) {
+        TimelineContext(
+            if (details) ({ detail = it }) else null, updateOn, conversation.streamingTextId, toNewest, onWorked,
+            pictures.takeIf { noPictures == null }, noPictures, agents,
+        )
     }
 
     // A lazy list keeps the item it shows in place when another is inserted
@@ -679,26 +712,21 @@ internal fun answering(vm: MainViewModel, conversation: Conversation, directory:
     }
 
 /**
- * What waits for the running turn to end. Where the provider can, each
- * message can be taken back, and the whole queue handed to the turn now.
+ * Messages the agent hasn't read: those it already has, and those waiting
+ * for the turn to end, or for the person if none runs. Where the provider
+ * can, a waiting one can be taken back, and all the waiting ones sent now.
  */
 @Composable
 private fun QueuedMessages(vm: MainViewModel, session: String, state: ConversationState, caps: Capabilities, connected: Boolean) {
     val controls = state.controls?.takeIf { caps.can(Feature.QueueControl) }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    // Sent into the turn already: the agent reads them at its next step.
+    // Already with the agent, so they can't be taken back: it reads them at its next step.
     val withAgent = state.queued.count { it.withAgent }
     val waiting = state.queued.size - withAgent
     Column(Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 40.dp)) {
             Text(
-                when {
-                    waiting == 0 && withAgent == 1 -> "Sent, read at the agent's next step"
-                    waiting == 0 -> "$withAgent sent, read at the agent's next step"
-                    !state.busy -> "${state.queued.size} queued, waiting for you"
-                    waiting == 1 -> "Queued for after this turn"
-                    else -> "$waiting queued for after this turn"
-                },
+                queueTitle(waiting, withAgent, state.busy),
                 style = MaterialTheme.typography.labelMedium,
                 color = muted,
                 modifier = Modifier.weight(1f),
@@ -706,7 +734,7 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
             // The computer says when Send now can be asked for: into the turn, or a queue held after a stop.
             if (controls?.sendQueuedNow == true) {
                 TextButton(onClick = { vm.sendQueuedNow(session) }, enabled = connected) {
-                    Text(sendQueueNowLabel(waiting))
+                    Text(sendQueueNowLabel(waiting, withAgent))
                 }
             }
         }
@@ -717,7 +745,8 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
             val said = (listOf(queued.text) + queued.files).filter(String::isNotBlank).joinToString(" · ")
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 40.dp)) {
                 if (queued.withAgent) {
-                    Icon(Icons.AutoMirrored.Outlined.Send, "With the agent", Modifier.size(14.dp), tint = muted)
+                    val taken = "With the agent, which reads it at its next step; it can't be taken back"
+                    Icon(Icons.AutoMirrored.Outlined.Send, taken, Modifier.size(14.dp), tint = muted)
                 } else {
                     Icon(Icons.Outlined.Schedule, null, Modifier.size(14.dp), tint = muted)
                 }

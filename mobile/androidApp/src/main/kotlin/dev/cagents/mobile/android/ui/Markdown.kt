@@ -4,13 +4,14 @@ package dev.cagents.mobile.android.ui
 // The Markdown an agent's answer uses, read as CommonMark reads it: fenced
 // code, headings, paragraphs, bulleted and numbered lists nested by
 // indentation, block quotes, rules, and GitHub's pipe tables. Within a block's
-// text, [inlineRuns] tells `code`, **bold**, *emphasis* and links apart.
+// text, [inlineRuns] tells `code`, **bold**, *emphasis*, links and math apart.
 // ---------------------------------------------------------------------------
 
 internal sealed interface MarkdownBlock {
     /**
      * Prose. A line break within it reads as a space, as on the desktop;
-     * only a hard break, two spaces or a backslash ending the line, stays.
+     * only a hard break, two spaces or a backslash ending the line, stays,
+     * and those within display math written over several lines.
      */
     data class Paragraph(private val content: BlockText) : MarkdownBlock {
         constructor(text: String) : this(BlockText(text))
@@ -79,10 +80,11 @@ sealed interface ListMarker {
 /**
  * The blocks of [text]; one [finished] has no more to come after its last
  * line. Unfinished, a last line that may yet turn out otherwise is held back.
+ * Without [math], a line within display math is read as any other.
  */
-internal fun markdownBlocks(text: String, finished: Boolean = false): List<MarkdownBlock> {
+internal fun markdownBlocks(text: String, finished: Boolean = false, math: Boolean = true): List<MarkdownBlock> {
     val lines = text.lines()
-    val reader = BlockReader()
+    val reader = BlockReader(math = math)
     for (i in 0 until lines.lastIndex) reader.line(lines[i])
     return reader.ending(lines.last(), unfinished = !finished)
 }
@@ -98,7 +100,7 @@ internal fun markdownBlocks(text: String, finished: Boolean = false): List<Markd
 internal fun wholeMarkdown(text: String): List<MarkdownBlock>? {
     // Stars alone on a line, or in a quote or list, are a bullet or a rule to Markdown, and may be a glob.
     if (text.lineSequence().any { '*' in it && it.onlyMarks() }) return null
-    val blocks = markdownBlocks(text, finished = true)
+    val blocks = markdownBlocks(text, finished = true, math = false)
     if (!blocks.all { it.drawsAll() }) return null
     // A mark alone on its line shows as itself only in code.
     if (text.loneMarks() != blocks.sumOf { it.loneMarks() }) return null
@@ -217,6 +219,22 @@ private class ItemStart(val indent: Int, val contentIndent: Int, val kind: Char,
 /** The text of a quote line and whether it continued without a `>`. */
 private data class QuoteLine(val text: String, val lazy: Boolean)
 
+/**
+ * Display math still open, which [first], a line of prose, began after
+ * [before], and the [lines] since: all are read again if it proves to be none.
+ */
+private class MathLines(val math: OpenMath, val before: Prose, val first: String, private val last: MathLine? = null) {
+    val lines: List<String> get() = generateSequence(last) { it.before }.map { it.text }.toList().asReversed()
+
+    fun and(line: String, math: OpenMath) = MathLines(math, before, first, MathLine(line, last))
+}
+
+/** A line and those before it: linked, so that a preview shares them and a further one copies none. */
+private class MathLine(val text: String, val before: MathLine?)
+
+/** After so many, lines without a blank one between them open no more math: each time, they are all read again. */
+private const val MOST_MISREAD = 8
+
 internal class ParseWork(var lines: Int = 0, var characters: Long = 0)
 
 /**
@@ -236,8 +254,14 @@ private class BlockReader private constructor(
     private val work: ParseWork?,
     private val preview: Boolean,
     private val unfinished: Boolean,
+    private val math: Boolean,
+    /** Display math the open block's prose leaves open. */
+    private var openMath: MathLines?,
+    /** How often such math proved to be none since the last blank line, which none of it goes past. */
+    private var misread: Int,
 ) {
-    constructor(work: ParseWork? = null) : this(mutableListOf(), Leaf.None, mutableListOf(), Prose(), false, work, false, false)
+    constructor(work: ParseWork? = null, math: Boolean = true) :
+        this(mutableListOf(), Leaf.None, mutableListOf(), Prose(), false, work, false, false, math, null, 0)
 
     /** The blocks closed so far. */
     private val closed = mutableListOf<MarkdownBlock>()
@@ -252,14 +276,14 @@ private class BlockReader private constructor(
      */
     fun ending(last: String? = null, unfinished: Boolean = false, lazy: Boolean = false): List<MarkdownBlock> {
         val open = ArrayList<MarkdownBlock>(2)
-        if (last == null) {
+        if (last == null && openMath == null) {
             emit(open)
         } else {
             // Only table lines share a mutable buffer. Closing a table replaces it.
             val lineCount = lines.size
-            val rest = BlockReader(levels.toMutableList(), leaf, lines, prose, afterBlank, work, true, unfinished)
+            val rest = BlockReader(levels.toMutableList(), leaf, lines, prose, afterBlank, work, true, unfinished, math, openMath, misread)
             try {
-                rest.read(last, open, lazy)
+                if (last != null) rest.read(last, open, lazy)
                 rest.emit(open)
             } finally {
                 if (lines.size > lineCount) lines.subList(lineCount, lines.size).clear()
@@ -272,6 +296,25 @@ private class BlockReader private constructor(
         work?.let {
             it.lines++
             it.characters += line.length
+        }
+        openMath?.let { open ->
+            when (val step = if (lazy) OpenMath.Step.Not else open.math.line(line, arriving = preview && unfinished)) {
+                is OpenMath.Step.Open -> {
+                    openMath = open.and(line, step.math)
+                    prose = prose.mathLine(line, work)
+                    return
+                }
+                OpenMath.Step.Closed -> {
+                    openMath = null
+                    prose = prose.line(line, work)
+                    return
+                }
+                OpenMath.Step.Not -> {
+                    // Those lines may have opened other math, which this one goes on with.
+                    readAgain(open, out)
+                    return read(line, out, lazy)
+                }
+            }
         }
         if (lazy && inProse()) {
             val quote = leaf as? Leaf.Quote
@@ -297,6 +340,7 @@ private class BlockReader private constructor(
         if (line.isBlank()) {
             close(out)
             afterBlank = true
+            misread = 0
             return
         }
         val blankBefore = afterBlank
@@ -355,7 +399,7 @@ private class BlockReader private constructor(
                 leaf = Leaf.Table(depth)
                 lines += trimmed
             } else {
-                val opened = Leaf.Quote(depth, BlockReader(work))
+                val opened = Leaf.Quote(depth, BlockReader(work, math))
                 leaf = opened
                 quoteLine(opened, unquoted(trimmed))
             }
@@ -364,13 +408,34 @@ private class BlockReader private constructor(
         // A line straight after prose carries it on, however indented; after
         // a quote, only if what the quote ends with is prose.
         if (!blankBefore && endsInProse()) {
-            if (quote == null) prose = prose.line(line, work) else quoteLine(quote, line, lazy = true)
+            if (quote == null) proseLine(line) else quoteLine(quote, line, lazy = true)
             return
         }
         close(out)
         val depth = keepLevelsFor(indent)
         leaf = if (depth == 0) Leaf.Paragraph else Leaf.Item(depth - 1, ListMarker.None)
-        prose = prose.line(line, work)
+        proseLine(line)
+    }
+
+    /** Adds [line] to the prose, which may open display math. */
+    private fun proseLine(line: String) {
+        val opened = if (math && misread < MOST_MISREAD) OpenMath.of(line) else null
+        when {
+            opened != null -> {
+                openMath = MathLines(opened, prose, line)
+                prose = prose.mathLine(line, work)
+            }
+            math && OpenMath.isWhole(line) -> prose = prose.broken().mathLine(line, work)
+            else -> prose = prose.line(line, work)
+        }
+    }
+
+    /** Reads the lines of [open], which was no math, as any others. */
+    private fun readAgain(open: MathLines, out: MutableList<MarkdownBlock>) {
+        openMath = null
+        misread++
+        prose = open.before.line(open.first, work)
+        for (line in open.lines) read(line, out, lazy = false)
     }
 
     private fun quoteLine(quote: Leaf.Quote, text: String, lazy: Boolean = false) {
@@ -397,10 +462,13 @@ private class BlockReader private constructor(
     }
 
     private fun emit(out: MutableList<MarkdownBlock>) {
+        // Nothing more is coming to close it.
+        while (!unfinished) readAgain(openMath ?: break, out)
+        val visible = openMath?.let { prose.asWritten(it.before.visible.length) } ?: prose.visible
         when (val open = leaf) {
             Leaf.None -> Unit
-            Leaf.Paragraph -> if (prose.visible.length > 0) out += MarkdownBlock.Paragraph(prose.visible)
-            is Leaf.Item -> out += MarkdownBlock.ListItem(open.depth, open.marker, prose.visible)
+            Leaf.Paragraph -> if (visible.length > 0) out += MarkdownBlock.Paragraph(visible)
+            is Leaf.Item -> out += MarkdownBlock.ListItem(open.depth, open.marker, visible)
             is Leaf.Code -> out += MarkdownBlock.Code(open.text, open.depth, open.language, open.cut)
             is Leaf.Quote -> {
                 val tail = quoteTail
@@ -444,7 +512,7 @@ private class BlockReader private constructor(
             levels.lastIndex,
             if (number == null) ListMarker.Bullet else ListMarker.Number(number, item.kind),
         )
-        prose = prose.line(item.content, work)
+        proseLine(item.content)
     }
 
     private fun closesFence(line: String, code: Leaf.Code): Boolean {
@@ -535,15 +603,33 @@ private class Prose(
         val text = line.trim()
         val separators = if (continued.length > 0 && text.isNotEmpty()) 1 else 0
         val visible = continued.append(text, separator, separators, work)
-        val backslash = text.endsWith('\\')
+        // Two are one that is escaped.
+        val backslash = text.takeLastWhile { it == '\\' }.length % 2 == 1
         val continued = if (backslash) continued.append(text.dropLast(1).trimEnd(), separator, separators, work) else visible
         val nextSeparator = if (backslash || line.endsWith("  ")) '\n' else ' '
         return Prose(visible, continued, nextSeparator)
     }
+
+    /** With [line], of display math that goes on: its line break stays, and a backslash is TeX's. */
+    fun mathLine(line: String, work: ParseWork?): Prose {
+        val text = line.trim()
+        val all = continued.append(text, separator, if (continued.length > 0 && text.isNotEmpty()) 1 else 0, work)
+        return Prose(all, all, '\n')
+    }
+
+    /** With what comes next on a line of its own. */
+    fun broken() = Prose(visible, continued, '\n')
+
+    /** What shows while math from [start] on is open: its backslashes too, which only a formula's end makes TeX's. */
+    fun asWritten(start: Int): BlockText {
+        val text = visible.toString()
+        val from = start.coerceAtMost(text.length)
+        return BlockText(text.substring(0, from) + text.substring(from).replace("\\", "\\\\"))
+    }
 }
 
 /** The fence character and its count, when [trimmed] opens fenced code. */
-private fun fenceOf(trimmed: String): Pair<Char, Int>? {
+internal fun fenceOf(trimmed: String): Pair<Char, Int>? {
     val fence = trimmed.firstOrNull()?.takeIf { it == '`' || it == '~' } ?: return null
     val length = trimmed.takeWhile { it == fence }.length
     if (length < 3) return null
@@ -726,18 +812,42 @@ internal data class InlineRun(
     val emphasis: Boolean = false,
     /** Where it leads, when it is a link: as written, so not always a web address. */
     val link: String? = null,
+    /** The formula it is; [text] is that as written, for where none is drawn. */
+    val math: MathSource? = null,
 )
 
-/** [text] as the runs it is set in, without the marks that say how; with [stars], those of bold and emphasis stay. */
-internal fun inlineRuns(text: String, stars: Boolean = false): List<InlineRun> = buildList { inlineRuns(text, InlineRun(""), stars) }
+/**
+ * [text] as the runs it is set in, without the marks that say how. With
+ * [stars], those of bold and emphasis stay, and backslashes and math are as
+ * written: nothing it says is passed over. Without [lines], [text] is only
+ * part of a line, as a table's cell is.
+ */
+internal fun inlineRuns(text: String, stars: Boolean = false, lines: Boolean = true): List<InlineRun> = buildList {
+    val atoms = if (stars) null else atomsOf(text, lines)
+    inlineRuns(atoms?.text ?: text, InlineRun(""), stars, atoms)
+}
 
-private fun MutableList<InlineRun>.inlineRuns(text: String, set: InlineRun, stars: Boolean) {
+private fun MutableList<InlineRun>.inlineRuns(text: String, set: InlineRun, stars: Boolean, atoms: AtomText?) {
     fun plain(from: Int, to: Int) {
-        if (to > from) add(set.copy(text = text.substring(from, to)))
+        val said = StringBuilder()
+        fun flush() {
+            if (said.isNotEmpty()) add(set.copy(text = said.toString()))
+            said.clear()
+        }
+        for (i in from until to) {
+            val atom = atoms?.atom(text[i])
+            if (atom == null || (!atom.code && atom.math == null)) {
+                if (atom == null) said.append(text[i]) else said.append(atom.text)
+                continue
+            }
+            flush()
+            add(set.copy(text = atom.text, code = atom.code, math = atom.math))
+        }
+        flush()
     }
     fun starred(inner: String, mark: String, set: InlineRun) {
         if (stars) add(set.copy(text = mark))
-        inlineRuns(inner, set, stars)
+        inlineRuns(inner, set, stars, atoms)
         if (stars) add(set.copy(text = mark))
     }
     var last = 0
@@ -751,7 +861,10 @@ private fun MutableList<InlineRun>.inlineRuns(text: String, set: InlineRun, star
             groups[1].isNotEmpty() -> add(set.copy(text = groups[1], code = true))
             groups[2].isNotEmpty() -> starred(groups[2], "**", set.copy(bold = true))
             groups[3].isNotEmpty() -> starred(groups[3], "*", set.copy(emphasis = true))
-            groups.size > 4 && groups[4].isNotEmpty() -> inlineRuns(groups[4], set.copy(link = groups[5].removeSurrounding("<", ">")), stars)
+            groups.size > 4 && groups[4].isNotEmpty() -> {
+                val address = groups[5].removeSurrounding("<", ">")
+                inlineRuns(groups[4], set.copy(link = atoms?.plain(address) ?: address), stars, atoms)
+            }
             else -> {
                 val address = match.value.withoutStop()
                 add(set.copy(text = address, link = address))
@@ -770,10 +883,13 @@ internal fun webAddresses(text: String): List<IntRange> = webAddress.findAll(tex
     .map { it.range.first until it.range.first + it.value.withoutStop().length }
     .toList()
 
+/** How long the web address at [at] in [text] is, or null when none starts there. */
+internal fun addressAt(text: String, at: Int): Int? = webAddress.matchAt(text, at)?.value?.length
+
 private const val CODE_OR_EMPHASIS = """`([^`]+)`|\*\*(?=\S)(.+?)\*\*|(?<![\w*])\*([^*\s][^*]*)\*(?![\w*])"""
 // A picture that isn't drawn is its name, leading where the picture is; its mark goes.
 private const val LINK = """(?:(?<![\w!])!)?\[((?:[^\[\]`]|`[^`]*`)+)\]\((<[^>]*>|(?:[^\s()]|\([^\s()]*\))+)(?:\s+"[^"]*")?\)"""
-private const val WEB_ADDRESS = """\bhttps?://[^\s<>"'`\[\]()|*]+(?:\([^\s()]*\)[^\s<>"'`\[\]()|*]*)*"""
+private const val WEB_ADDRESS = """\bhttps?://[^\s<>"'`\[\]()|*\uE000-\uF8FF]+(?:\([^\s()]*\)[^\s<>"'`\[\]()|*\uE000-\uF8FF]*)*"""
 private val inlinePattern = Regex("$CODE_OR_EMPHASIS|$LINK|$WEB_ADDRESS")
 private val inlineWithoutLinks = Regex(CODE_OR_EMPHASIS)
 private val webAddress = Regex(WEB_ADDRESS)

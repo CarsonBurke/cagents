@@ -113,6 +113,40 @@ private fun firstLine(blocks: List<MarkdownBlock>): String? = blocks.withIndex()
     line?.let(::onOneLine)?.takeIf { it.isNotEmpty() }
 }
 
+/**
+ * How [markdown] starts, as plain words on one line, as far as a line could
+ * show. Where it opens with the summary it stands [after], as a failed
+ * agent's report does, it starts with what follows that.
+ */
+internal fun openingWords(markdown: String, after: String = ""): String {
+    val words = StringBuilder()
+    fun read(blocks: List<MarkdownBlock>) {
+        for (block in blocks) {
+            if (words.length >= LINE_CHARS) return
+            when (block) {
+                is MarkdownBlock.Heading -> plain(block.text)
+                is MarkdownBlock.Paragraph -> plain(block.text)
+                is MarkdownBlock.ListItem -> plain(block.text)
+                is MarkdownBlock.Code -> block.text
+                is MarkdownBlock.Quote -> null.also { read(block.blocks) }
+                is MarkdownBlock.Table -> (listOf(block.header) + block.rows).joinToString(" ") { row -> row.joinToString(" ", transform = ::plain) }
+                is MarkdownBlock.Figures -> block.figures.joinToString(" ") { it.caption }
+                MarkdownBlock.Rule -> null
+            }?.let { words.append(it.take(LINE_CHARS)).append(' ') }
+        }
+    }
+    read(markdownBlocks(markdown.take(4 * LINE_CHARS), finished = true))
+    val said = onOneLine(words.toString())
+    val summary = onOneLine(plain(after))
+    val rest = if (summary.isNotEmpty() && said.startsWith(summary)) said.substring(summary.length) else null
+    // Not where the summary is only the start of a longer word.
+    val news = rest?.takeUnless { it.firstOrNull()?.isLetterOrDigit() == true }?.trimStart { it.isWhitespace() || it in ":.,;–—-" }
+    return (news ?: said).take(LINE_CHARS)
+}
+
+/** More than one line shows, on a wide screen in small text too. */
+private const val LINE_CHARS = 300
+
 /** [text] up to the end of its first sentence, as plain words. */
 internal fun firstSentence(text: String): String {
     val runs = inlineRuns(text)

@@ -209,7 +209,7 @@ impl Runtime {
         let estimate = match (card, open) {
             (true, _) => 120.0,
             (false, true) => 140.0,
-            (false, false) => TIMELINE_ROW,
+            (false, false) => timeline_row(),
         };
         transcript.push_keyed(
             (key.finish(), revision.finish(), estimate),
@@ -232,10 +232,10 @@ impl Runtime {
                 }
                 step::StripBody::Closed | step::StripBody::Open => 0,
             };
-            return TIMELINE_ROW + shown as f32 * (TIMELINE_ROW + step::GAP_XS);
+            return timeline_row() + shown as f32 * (timeline_row() + step::GAP_XS);
         }
         let rows = (self.strip_steps(turn).len() + self.flat_pauses(turn).count()).max(1);
-        rows as f32 * TIMELINE_ROW + (rows - 1) as f32 * step::GAP_XS
+        rows as f32 * timeline_row() + (rows - 1) as f32 * step::GAP_XS
     }
 
     pub(super) fn push_turn_rows_with<'a>(
@@ -260,8 +260,8 @@ impl Runtime {
         };
         let items = &self.snapshot.items;
         let mut common = self.turn_common_hasher(turn, dark);
-        // The rows keep what they were built with, colours included.
-        prose::inks(&settings.style).hash(&mut common);
+        // The rows keep what they were built with, colours and typography included.
+        prose::appearance(&settings).hash(&mut common);
         // Find reaches an exchange through its first row, whether or not
         // that row is mounted, and so does anything drawn before it.
         // Room for the row's own item too, which is usually all it holds.
@@ -392,7 +392,7 @@ impl Runtime {
                     self.attached_files_estimate(turn, part, content_width)
                 }
                 (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
-                (TurnPart::Worked, _) => TIMELINE_ROW,
+                (TurnPart::Worked, _) => timeline_row(),
                 (TurnPart::Card(_), Some(item)) => self.card_estimate(
                     item,
                     cached.and_then(|cached| cached.coordination.as_deref()),
@@ -451,7 +451,7 @@ impl Runtime {
         }
         let dark = cosmic::theme::is_dark();
         let active_theme = cosmic::theme::active();
-        let markdown_settings = design::markdown_settings(&active_theme, design::TEXT_TRANSCRIPT);
+        let markdown_settings = design::markdown_settings(&active_theme, design::text_transcript());
         let mut transcript = VirtualRows::new();
         // The preview shows the end of the conversation, which the last few
         // exchanges fill however long it has run.
@@ -519,7 +519,8 @@ impl Runtime {
 
     #[cfg(test)]
     pub(in crate::app::chat_ui) fn find_turn_view_for_test(&self) -> Element<'_, Message> {
-        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let settings =
+            design::markdown_settings(&cosmic::theme::active(), design::text_transcript());
         self.turn_view(&self.turns[0], settings, cosmic::theme::is_dark())
     }
 
@@ -763,6 +764,7 @@ impl Runtime {
             dark,
             self.syntax_theme,
             self.failure_ui.revision,
+            self.edits_messages(),
         )
             .hash(&mut hasher);
         for incident in &self.failure_ui.incidents {
@@ -806,6 +808,7 @@ impl Runtime {
         let coordinating = match part {
             TurnPart::Prompt(index) => {
                 0u8.hash(&mut hasher);
+                (self.edits_messages() && self.opens_turn(index)).hash(&mut hasher);
                 self.hash_turn_item(index, cached, None, &mut hasher)
             }
             TurnPart::Steps => {
@@ -1624,21 +1627,34 @@ impl Runtime {
     /// Says, where the queue was, that what a provider which did not come
     /// back was holding is now the reader's draft, and was not sent again.
     pub(super) fn restored_waiting_notice(&self) -> Option<Element<'_, Message>> {
-        let restored = self.restored_waiting?;
+        let restored = self.restored_waiting.as_ref()?;
         let text = restored.caption();
+        let mut parts = vec![
+            crate::ui_controls::passive_icon(Icon::History, design::COMPACT_ICON_SIZE),
+            design::caption(text).width(Length::Fill).into(),
+        ];
+        // Whoever pasted one has it nowhere else.
+        if !restored.others.is_empty() {
+            parts.push(small_icon(
+                Icon::Copy,
+                if restored.others.len() == 1 {
+                    "Copy the message that isn’t in your draft"
+                } else {
+                    "Copy the messages that aren’t in your draft"
+                },
+                Action::CopyLeftOutMessages(self.target),
+            ));
+        }
+        parts.push(small_icon(
+            Icon::Close,
+            "Dismiss",
+            Action::DismissRestoredWaiting(self.target),
+        ));
         Some(
             widget::container(
-                widget::row::with_children(vec![
-                    crate::ui_controls::passive_icon(Icon::History, design::COMPACT_ICON_SIZE),
-                    design::caption(text).width(Length::Fill).into(),
-                    small_icon(
-                        Icon::Close,
-                        "Dismiss",
-                        Action::DismissRestoredWaiting(self.target),
-                    ),
-                ])
-                .spacing(step::GAP_S)
-                .align_y(Alignment::Center),
+                widget::row::with_children(parts)
+                    .spacing(step::GAP_S)
+                    .align_y(Alignment::Center),
             )
             .width(Length::Fill)
             .padding(step::GAP_S)
@@ -1736,15 +1752,21 @@ impl Runtime {
             if caps.queue_remove && !with_agent {
                 // An entry the composer cannot hold whole keeps the control,
                 // so its absence is not left to be wondered at.
+                let from_others = queued.sent_by_others();
                 controls.push(QueueControl {
-                    disabled_reason: (!queued.editable)
-                        .then_some("Too large or too rich to edit here; it can still be removed"),
+                    disabled_reason: if from_others {
+                        Some("Marked as sent by another agent or cagents, so you can't edit it; you can still remove it")
+                    } else {
+                        (!queued.editable).then_some(
+                            "Too large or too rich to edit here; it can still be removed",
+                        )
+                    },
                     ..control(
                         Icon::Edit,
                         "Take back to edit",
                         "Take back to edit",
                         Action::TakeBackQueued(target, Some(entry.clone())),
-                        available && queued.editable,
+                        available && queued.editable && !from_others,
                     )
                 });
                 controls.push(control(
@@ -1958,11 +1980,21 @@ impl Runtime {
                 }
                 (_, Some(status)) => queue_sentence(&status).into(),
             };
+            let slot_reason = (own == 0)
+                .then(|| {
+                    self.waiting_work
+                        .rows()
+                        .first()
+                        .and_then(|waiting| waiting.slots)
+                        .and_then(|slots| slots.interrupted_note())
+                        .map(Cow::Owned)
+                })
+                .flatten();
             let ends = QueueRowEnds {
                 thumbnails: &self.thumbnails,
                 place: None,
                 status: Some(status),
-                reason: self.send_now_waits(),
+                reason: self.send_now_waits().or(slot_reason),
                 action: send_now,
                 width,
             };
@@ -2098,11 +2130,21 @@ impl Runtime {
                     QueueTiming::Unconfirmed(_) => true,
                     _ => waits && (mixed || (place == 1 && !heading_says)),
                 };
+                let slot_reason = theirs
+                    .then(|| {
+                        self.waiting_work
+                            .rows()
+                            .get(index - own)
+                            .and_then(|waiting| waiting.slots)
+                            .and_then(|slots| slots.interrupted_note())
+                            .map(Cow::Owned)
+                    })
+                    .flatten();
                 let ends = QueueRowEnds {
                     thumbnails: &self.thumbnails,
                     place: (waits && !mixed && !theirs && own > 1).then_some(place),
                     status: says.then(|| row.timing.words().into()),
-                    reason: None,
+                    reason: slot_reason,
                     action: None,
                     width,
                 };
@@ -2162,6 +2204,13 @@ impl Runtime {
                 Action::Copy(self.target, self.row_target(item), CopyPart::Text)
             },
         )];
+        if self.offers_edit(item) {
+            controls.push(small_icon(
+                Icon::Edit,
+                "Edit in new chat",
+                Action::EditInNewChat(self.target, self.row_target(item)),
+            ));
+        }
         // What the copy did, beside the Copy that made it. It stands in for
         // the timestamp until it lapses.
         if let Some(said) = state.said() {
@@ -2300,9 +2349,8 @@ impl Runtime {
             selectable_prose::Logical::new(selection::logical_identity("queued-prompt", &[2]), 0);
         let body: Element<'static, Message> = if let Some(prepared) = prepared {
             let text = &prepared.full;
-            let mut settings =
-                design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
-            settings.style.font = iced::Font::default();
+            let settings =
+                design::markdown_settings(&cosmic::theme::active(), design::text_transcript());
             if text.len() > 2048 {
                 let flow = local.presentation.flow.markdown_entry(
                     logical.identity,
@@ -2329,7 +2377,8 @@ impl Runtime {
             }
         } else {
             widget::text(prompt::preview(local.text()).0)
-                .size(design::TEXT_TRANSCRIPT)
+                .font(design::chat_font())
+                .size(design::text_transcript())
                 .into()
         };
         let mut rows: Vec<Element<'static, Message>> = Vec::new();
@@ -2579,7 +2628,7 @@ impl Runtime {
                         prose::paragraph(
                             design::markdown_settings(
                                 &cosmic::theme::active(),
-                                design::TEXT_CAPTION,
+                                design::text_caption(),
                             ),
                             text,
                             self.target,
@@ -2606,9 +2655,8 @@ impl Runtime {
         } else {
             let text = if let Some(prompt) = prepared {
                 let text = prompt.shown(expanded);
-                let mut settings =
-                    design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
-                settings.style.font = iced::Font::default();
+                let settings =
+                    design::markdown_settings(&cosmic::theme::active(), design::text_transcript());
                 if text.len() > 2048 {
                     let flow = self.presentation_cache()[self.cache_key(item)]
                         .flow_cache
@@ -2634,7 +2682,10 @@ impl Runtime {
             } else {
                 // This bounded nonselectable preview cannot certify a full
                 // source/catalog before preparation accepts the current Item.
-                widget::text(fallback).size(design::TEXT_TRANSCRIPT).into()
+                widget::text(fallback)
+                    .font(design::chat_font())
+                    .size(design::text_transcript())
+                    .into()
             };
             if long {
                 widget::column::with_children(vec![
@@ -3122,8 +3173,8 @@ impl Runtime {
                     delivery_heading_detail(first, remainder).map(|(place, text)| {
                         selectable_prose::logical_text(
                             vec![iced::widget::text::Span::new(text.to_owned())].into(),
-                            design::TEXT_CAPTION.into(),
-                            iced::Font::default(),
+                            design::text_caption().into(),
+                            design::chat_font(),
                             self.target,
                             self.find.as_deref(),
                             selectable_prose::Logical::new(
@@ -3198,7 +3249,7 @@ impl Runtime {
         };
         // The answer is kept on the computer the chat runs on.
         let offered =
-            cagents::project_trust::payer::offered(item).filter(|_| !crate::device::is_remote());
+            cagents_project_trust::payer::offered(item).filter(|_| !crate::device::is_remote());
         let body = match offered {
             Some((project, entry)) => {
                 let answer = Action::UseProjectPayer(project.to_owned(), entry.to_owned());
@@ -3256,7 +3307,7 @@ impl Runtime {
         use std::hash::{Hash, Hasher};
         let mut fingerprint = crate::fingerprint::hasher();
         revision.hash(&mut fingerprint);
-        prose::inks(&settings.style).hash(&mut fingerprint);
+        prose::appearance(&settings).hash(&mut fingerprint);
         self.message_copy_source(item)
             .map(|source| (source.cache, source.token, source.revision, source.bytes))
             .hash(&mut fingerprint);

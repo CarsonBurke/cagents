@@ -40,7 +40,7 @@ pub(super) fn save_on_device(
     };
     let revision = seen.revision();
     let error = match save(seen) {
-        Err(error @ RequestError::Failed(_)) => error,
+        Err(error @ (RequestError::TimedOut(_) | RequestError::Failed(_))) => error,
         settled => return settled,
     };
     let now = match request(Operation::AccountsRead) {
@@ -1658,7 +1658,7 @@ impl Cagents {
                     ));
                     Task::none()
                 }
-                Err(RequestError::Failed(error)) => {
+                Err(RequestError::TimedOut(error) | RequestError::Failed(error)) => {
                     self.status = Some(TransientNotice::failure(
                         Raised::Asked,
                         settings_to_correct_first(&error).unwrap_or_else(|| {
@@ -1759,16 +1759,8 @@ impl Cagents {
                         return Task::none();
                     }
                 };
-                if self
-                    .account_ui
-                    .account(&id)
-                    .is_some_and(|state| self.account_sign_in_running(&state.account))
-                {
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "This account is already signing in. Finish or close its sign-in terminal first.",
-                    ));
-                    return Task::none();
+                if self.signing_in(&id) {
+                    return self.show_running_sign_in(&id);
                 }
                 self.open_account_sign_in(&id, recipe)
             }
@@ -2218,7 +2210,7 @@ impl Cagents {
                             ),
                         ));
                     }
-                    Err(RequestError::Failed(error)) => {
+                    Err(RequestError::TimedOut(error) | RequestError::Failed(error)) => {
                         self.status = Some(TransientNotice::failure(
                             raised,
                             "Couldn't save the change to your accounts. Try again.",
@@ -2326,7 +2318,7 @@ impl Cagents {
                         );
                         Task::none()
                     }
-                    Err(RequestError::Failed(error)) => {
+                    Err(RequestError::TimedOut(error) | RequestError::Failed(error)) => {
                         self.status = Some(
                             TransientNotice::error(
                                 Raised::Asked,
@@ -2673,7 +2665,7 @@ impl Cagents {
                         Ok(plan) => table::SavedChats::Counted(plan.conversations),
                         Err(error) => {
                             tracing::warn!(%error, "couldn't count an account's saved chats");
-                            table::SavedChats::Unknown
+                            table::SavedChats::Unavailable(error.to_string())
                         }
                     };
                 }
@@ -2717,10 +2709,16 @@ impl Cagents {
                                 }
                             ),
                         };
-                        TransientNotice::success(
-                            Raised::Asked,
-                            format!("{name} is signed out and in Archived.{copied}"),
-                        )
+                        match archived.left_out_summary() {
+                            Some(left_out) => TransientNotice::warning(
+                                Raised::Asked,
+                                format!("{name} is signed out and in Archived.{copied} {left_out}"),
+                            ),
+                            None => TransientNotice::success(
+                                Raised::Asked,
+                                format!("{name} is signed out and in Archived.{copied}"),
+                            ),
+                        }
                     }
                     Err(RequestError::Refused(refusal)) => TransientNotice::warning(
                         Raised::Asked,
@@ -2729,6 +2727,20 @@ impl Cagents {
                             refusal.cause()
                         ),
                     ),
+                    // A very long chat copy can outlast the window's reply
+                    // timeout while the daemon keeps running and finishes it.
+                    Err(RequestError::TimedOut(error)) => TransientNotice::warning(
+                        Raised::Asked,
+                        match copied_to {
+                            Some(target) => format!(
+                                "Removing {name} and copying its chats to {target} is taking longer than expected and is still running in the background. Check Accounts again in a moment."
+                            ),
+                            None => format!(
+                                "Removing {name} is taking longer than expected and is still running in the background. Check Accounts again in a moment."
+                            ),
+                        },
+                    )
+                    .with_details(error),
                     // It may be archived with its sign-out unfinished, which
                     // the list read again below shows.
                     Err(RequestError::Failed(error)) => TransientNotice::failure(
@@ -2828,14 +2840,16 @@ impl Cagents {
                     )),
                     // Nothing came back to say what changed, so the account
                     // stays as last listed.
-                    Err(RequestError::Failed(error)) => Some(TransientNotice::failure(
-                        Raised::Asked,
-                        format!(
-                            "Couldn't remove {}. Try again.",
-                            name.as_deref().unwrap_or("the account")
-                        ),
-                        error,
-                    )),
+                    Err(RequestError::TimedOut(error) | RequestError::Failed(error)) => {
+                        Some(TransientNotice::failure(
+                            Raised::Asked,
+                            format!(
+                                "Couldn't remove {}. Try again.",
+                                name.as_deref().unwrap_or("the account")
+                            ),
+                            error,
+                        ))
+                    }
                 };
                 match notice {
                     Some(notice) => self.status = Some(notice.with_key(key)),
@@ -3124,6 +3138,25 @@ impl Cagents {
         }
     }
 
+    /// Leads to the terminal `id` is signing in from, which may be in another
+    /// project than the one on screen, or in none.
+    fn show_running_sign_in(&mut self, id: &AccountId) -> Task<Message> {
+        self.close_account_popover();
+        self.account_ui.table.close_popups();
+        if let Some(card) = self.running_sign_in_card(id) {
+            return cosmic::task::message(Message::Sidebar(SidebarAction::OpenCard { card }));
+        }
+        self.status = Some(TransientNotice::warning(
+            Raised::Asked,
+            if self.sign_in_closing(id) {
+                "This account's last sign-in is still closing. Try again in a moment."
+            } else {
+                "This account's sign-in is already starting."
+            },
+        ));
+        Task::none()
+    }
+
     /// Finds the CLI to sign in with off the interface thread, as probes do.
     pub(super) fn sign_in(&mut self, id: AccountId, device: bool) -> Task<Message> {
         // The computer this window shows signs Codex in with a code, so this
@@ -3138,11 +3171,7 @@ impl Cagents {
             return Task::none();
         };
         if self.account_sign_in_running(&account) {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "This account is already signing in. Finish or close its sign-in terminal first.",
-            ));
-            return Task::none();
+            return self.show_running_sign_in(&id);
         }
         let owner = self
             .account_ui
@@ -3251,11 +3280,7 @@ impl Cagents {
         // Discovery is asynchronous: another request may have opened this
         // home's login before this one found the CLI.
         if self.account_sign_in_running(&state.account) {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "This account is already signing in. Finish or close its sign-in terminal first.",
-            ));
-            return Task::none();
+            return self.show_running_sign_in(id);
         }
         let launch =
             program
@@ -3380,30 +3405,63 @@ impl Cagents {
             .is_some_and(|state| self.account_sign_in_running(&state.account))
     }
 
+    /// The terminal `id` is signing in from, while it can be shown. A sign-in
+    /// still being prepared has none yet, and one being closed is hidden.
+    pub(in crate::app) fn running_sign_in_card(&self, id: &AccountId) -> Option<CardId> {
+        self.account_sign_in_card(&self.account_ui.account(id)?.account, |card| {
+            !self.closes_out_of_sight(card)
+        })
+    }
+
+    /// Whether the only terminal `id` is signing in from is hidden until the
+    /// daemon has closed it.
+    pub(in crate::app) fn sign_in_closing(&self, id: &AccountId) -> bool {
+        self.running_sign_in_card(id).is_none()
+            && self.account_ui.account(id).is_some_and(|state| {
+                self.account_sign_in_card(&state.account, |_| true)
+                    .is_some()
+            })
+    }
+
     pub(in crate::app) fn account_sign_in_running(&self, account: &Account) -> bool {
-        let listed = self
-            .account_ui
-            .account(&account.id())
-            .filter(|state| state.account == *account);
-        if listed.is_some_and(|state| self.account_ui.preparing_logins.contains(&state.owner)) {
-            return true;
-        }
-        let failed = |card: CardId| matches!(self.cards.get(&card), Some(CardRuntime::Failed(_)));
+        self.account_ui.account(&account.id()).is_some_and(|state| {
+            state.account == *account && self.account_ui.preparing_logins.contains(&state.owner)
+        }) || self.account_sign_in_card(account, |_| true).is_some()
+    }
+
+    /// The first terminal signing in to `account` that `wanted` takes.
+    fn account_sign_in_card(
+        &self,
+        account: &Account,
+        wanted: impl Fn(CardId) -> bool,
+    ) -> Option<CardId> {
+        let wanted = |card: CardId| {
+            !matches!(self.cards.get(&card), Some(CardRuntime::Failed(_))) && wanted(card)
+        };
         // Within an update the workspace or the accounts may have moved on
         // from the index, which the update's end brings up to date.
         if !self.sign_ins_current() {
             return self
                 .running_sign_ins()
-                .any(|(card, launch)| !failed(card) && signs_in(account, launch));
+                .find(|(card, launch)| wanted(*card) && signs_in(account, launch))
+                .map(|(card, _)| card);
         }
-        self.sign_ins.running.iter().any(|sign_in| {
-            !failed(sign_in.card)
-                && if listed.is_some() {
-                    sign_in.accounts.contains(account)
-                } else {
-                    signs_in(account, &sign_in.launch)
-                }
-        })
+        let listed = self
+            .account_ui
+            .account(&account.id())
+            .is_some_and(|state| state.account == *account);
+        self.sign_ins
+            .running
+            .iter()
+            .find(|sign_in| {
+                wanted(sign_in.card)
+                    && if listed {
+                        sign_in.accounts.contains(account)
+                    } else {
+                        signs_in(account, &sign_in.launch)
+                    }
+            })
+            .map(|sign_in| sign_in.card)
     }
 
     /// The open terminals running a provider's sign-in whose process has not

@@ -37,9 +37,9 @@ struct LinkedCheckout {
 impl OpenRow {
     fn current(current: Current<'_>) -> Self {
         match current {
-            Current::Project(_) | Current::Worktree(..) => Self::Checkout {
+            Current::Project(project) | Current::Worktree(project, _) => Self::Checkout {
                 row: current.row(),
-                project: current.project().id,
+                project: project.id,
                 directory: Cagents::sidebar_checkout_directory(current).expect("a checkout row"),
                 birth: match current {
                     Current::Worktree(_, worktree) => worktree.checkout_birth_time(),
@@ -723,6 +723,11 @@ impl Cagents {
             SidebarAction::RemoveUnavailableProject(repository) => {
                 self.remove_unavailable_project(&repository)
             }
+            SidebarAction::CloseProjectPanes { project_id } => {
+                self.close_project_panes(project_id)
+            }
+            SidebarAction::ToggleProjectErrorDetails(_)
+            | SidebarAction::ToggleUnavailableErrorDetails(_) => Task::none(),
             SidebarAction::CreatePullRequest {
                 project_id,
                 worktree,
@@ -811,6 +816,41 @@ impl Cagents {
             }
             SidebarAction::OpenSettings => self.open_utility_card(CardKind::Settings),
             SidebarAction::OpenAutomations => self.open_automations(),
+            SidebarAction::EnterBotMode => {
+                let refresh = if !self.automation_ui.list_loaded() {
+                    self.update_automation_ui(crate::automation_ui::Action::Refresh)
+                } else {
+                    Task::none()
+                };
+                let focus = if !self.modal_is_open()
+                    && matches!(self.projects_sidebar_mode(), sidebar::SidebarMode::Expanded)
+                {
+                    iced::widget::operation::focus(sidebar::bot_search_focus_id())
+                        .map(cosmic::Action::App)
+                } else {
+                    Task::none()
+                };
+                Task::batch([refresh, focus])
+            }
+            SidebarAction::ExitBotMode => {
+                if !self.modal_is_open() {
+                    let target = match self.projects_sidebar_mode() {
+                        sidebar::SidebarMode::Expanded => sidebar::bots_heading_focus_id(),
+                        sidebar::SidebarMode::Compact => sidebar::bots_more_focus_id(),
+                    };
+                    iced::widget::operation::focus(target).map(cosmic::Action::App)
+                } else {
+                    Task::none()
+                }
+            }
+            SidebarAction::ToggleBotsSection
+            | SidebarAction::BotSearchChanged(_) => Task::none(),
+            SidebarAction::OpenBot(id) => self.open_bot(id),
+            SidebarAction::TogglePinBot { id, pinned } => {
+                self.handle_bot_inspector(bot_inspector::Action::TogglePin { id, pinned })
+            }
+            SidebarAction::NewBot => self.open_new_bot(),
+            SidebarAction::AddBuiltinBot(key) => self.add_builtin_bot(key),
             SidebarAction::OpenWork => self.open_work(false),
             SidebarAction::NextDecision => self.open_next_decision(),
             SidebarAction::NextFailed => self.open_next_failed(),
@@ -1007,17 +1047,7 @@ impl Cagents {
                 let Some(operation) = self.begin_mutation(&key, MutationKind::Abort, None) else {
                     return ControlFlow::Break(Task::none());
                 };
-                let request = RepositoryRequest::Abort {
-                    worktree: key.canonical_path.clone(),
-                    kind,
-                };
-                let action = MutationOperation::Abort(Some(kind));
-                self.mutation_task(key, operation, action, request, move |reply| {
-                    (
-                        mutation_report(action, reply.and_then(RepositoryReply::into_mutation)),
-                        false,
-                    )
-                })
+                self.abort_operation_task(key, operation, kind)
             }
             SidebarAction::Stash { key } => {
                 let Some(message) = self

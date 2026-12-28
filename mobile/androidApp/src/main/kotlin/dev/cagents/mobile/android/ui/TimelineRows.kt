@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.Build
+import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Description
@@ -34,6 +35,7 @@ import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.HourglassEmpty
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.NotificationsNone
 import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.StopCircle
@@ -64,6 +66,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role as SemanticsRole
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -78,10 +81,12 @@ import dev.cagents.mobile.client.StepGlyph
 import dev.cagents.mobile.client.TimelineRow
 import dev.cagents.mobile.client.ago
 import dev.cagents.mobile.client.elapsed
+import dev.cagents.mobile.client.failure
 import dev.cagents.mobile.client.stepLine
 import dev.cagents.mobile.client.stepStatus
 import dev.cagents.mobile.client.tallyOf
 import dev.cagents.mobile.protocol.ChangeKind
+import dev.cagents.mobile.protocol.DeliveryKind
 import dev.cagents.mobile.protocol.DetailKind
 import dev.cagents.mobile.protocol.Item
 import dev.cagents.mobile.protocol.ItemBody
@@ -99,17 +104,21 @@ import kotlinx.coroutines.delay
  * What a timeline row can open and how it reads: [onDetail] opens saved
  * output, a patch or an image, where the computer serves them; [updateOn]
  * names a computer too old to; [streaming] is the item still arriving;
- * [onNewest] goes to the newest messages where they are left out.
+ * [onNewest] goes to the newest messages where they are left out;
+ * [onWorked] shows or hides the work behind an earlier answer.
  */
 internal class TimelineContext(
     val onDetail: ((TranscriptDetail) -> Unit)?,
     val updateOn: String?,
     val streaming: String?,
     val onNewest: () -> Unit,
+    val onWorked: (TimelineRow.Worked) -> Unit = {},
     /** Shows pictures where they are; null where the computer doesn't tell this phone of them. */
     val pictures: ChatPictures? = null,
     /** What the person can do about that, said beneath an answer that names some. */
     val noPictures: String? = null,
+    /** The names of the agents this conversation lists, by their IDs. */
+    val agents: Map<String, String> = emptyMap(),
 )
 
 /** One row of the timeline: prose in full, work as lines that open on a tap. */
@@ -123,6 +132,7 @@ internal fun TimelineRowView(row: TimelineRow, context: TimelineContext) {
         is TimelineRow.Step -> StepRow(row.item, context)
         is TimelineRow.Steps -> StepsStrip(row, context)
         is TimelineRow.Edits -> EditCards(row, context)
+        is TimelineRow.Worked -> WorkedRow(row) { context.onWorked(row) }
         is TimelineRow.Settled -> SettledRequestRow(row.request)
         is TimelineRow.Newer -> NewerRow(context.onNewest)
         is TimelineRow.Working -> WorkingRow(row.label)
@@ -148,7 +158,7 @@ private fun timelineInk() = MaterialTheme.colorScheme.onSurfaceVariant
 @Composable
 private fun WorkLine(
     icon: ImageVector,
-    text: androidx.compose.ui.text.AnnotatedString,
+    text: AnnotatedString,
     glyph: StepGlyph,
     time: String?,
     open: Boolean,
@@ -156,6 +166,10 @@ private fun WorkLine(
     onToggle: () -> Unit,
     startEllipsis: Boolean = false,
     modifier: Modifier = Modifier,
+    /** Shows all of [text], over as many lines as it takes. */
+    whole: Boolean = false,
+    /** Told whether the line cuts [text] short, while it isn't [whole]. */
+    onCut: ((Boolean) -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val failed = glyph == StepGlyph.Failed || glyph == StepGlyph.PartlyFailed
@@ -184,9 +198,10 @@ private fun WorkLine(
             text,
             style = MaterialTheme.typography.bodyMedium,
             color = timelineInk(),
-            maxLines = 1,
+            maxLines = if (whole) Int.MAX_VALUE else 1,
             overflow = if (startEllipsis) TextOverflow.StartEllipsis else TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+            onTextLayout = { if (!whole) onCut?.invoke(it.hasVisualOverflow) },
+            modifier = Modifier.weight(1f).then(if (whole) Modifier.padding(vertical = 8.dp) else Modifier),
         )
         if (time != null) {
             Spacer(Modifier.width(8.dp))
@@ -252,7 +267,7 @@ private fun iconOf(item: Item): ImageVector = when (val body = item.body) {
 
 /** A step's verb in the timeline's ink and what it acted on after it. */
 @Composable
-private fun stepText(item: Item): Pair<androidx.compose.ui.text.AnnotatedString, Boolean> {
+private fun stepText(item: Item): Pair<AnnotatedString, Boolean> {
     val line = stepLine(item)
     val code = MaterialTheme.colorScheme.onSurface
     return remember(line, code) {
@@ -325,7 +340,7 @@ private fun StepsStrip(row: TimelineRow.Steps, context: TimelineContext) {
     Column(Modifier.fillMaxWidth().animateContentSize()) {
         WorkLine(
             icon = kinds.singleOrNull() ?: Icons.Outlined.Build,
-            text = androidx.compose.ui.text.AnnotatedString(row.summary),
+            text = AnnotatedString(row.summary),
             glyph = row.glyph,
             time = time,
             open = open,
@@ -347,6 +362,63 @@ private fun StepsStrip(row: TimelineRow.Steps, context: TimelineContext) {
             ) {
                 row.steps.forEach { step -> StepRow(step, context) }
             }
+        }
+    }
+}
+
+/** The work behind an earlier answer, in the desktop's words: "Worked for 14m 2s · Edited 2 files, ran 9 commands". */
+@Composable
+private fun WorkedRow(row: TimelineRow.Worked, onToggle: () -> Unit) {
+    WorkLine(
+        icon = Icons.Outlined.Build,
+        text = AnnotatedString(workedLine(row)),
+        // That it finished goes without saying: its answer is beneath it.
+        glyph = row.glyph.takeUnless { it == StepGlyph.Succeeded } ?: StepGlyph.None,
+        time = null,
+        open = row.open,
+        expandable = true,
+        onToggle = onToggle,
+    )
+}
+
+internal fun workedLine(row: TimelineRow.Worked): String =
+    listOfNotNull(row.tookMs?.let(::elapsed)?.let { "Worked for $it" } ?: "Worked", row.summary.ifEmpty { null }).joinToString(" · ")
+
+/**
+ * What another agent or a background task sent: one line that says who sent
+ * it and how it starts, as the desktop's does. A tap opens the whole of it.
+ */
+@Composable
+internal fun DeliveryRow(item: Item, body: ItemBody.Delivery, agents: Map<String, String>) {
+    var open by rememberSaveable(item.id) { mutableStateOf(false) }
+    // A heading alone opens too, but only where the line cuts it.
+    var cut by remember(item.id) { mutableStateOf(false) }
+    val hasBody = body.body.isNotBlank()
+    val heading = remember(body, agents) { body.heading(agents) }
+    val start = remember(body, heading) {
+        if (hasBody) openingWords(body.body, after = body.summary.takeIf(heading::endsWith).orEmpty()) else ""
+    }
+    Column(Modifier.fillMaxWidth().animateContentSize()) {
+        WorkLine(
+            icon = when (body.delivery) {
+                DeliveryKind.Message, DeliveryKind.Report -> Icons.AutoMirrored.Outlined.Chat
+                DeliveryKind.Notice, DeliveryKind.Unknown -> Icons.Outlined.NotificationsNone
+            },
+            text = AnnotatedString(if (open || start.isEmpty()) heading else "$heading: $start"),
+            glyph = if (item.failure != null || body.reportsFailure) StepGlyph.Failed else StepGlyph.None,
+            time = null,
+            open = open,
+            expandable = hasBody || cut || open,
+            onToggle = { open = !open },
+            whole = open,
+            onCut = { cut = it },
+        )
+        if (open && hasBody) {
+            MarkdownText(
+                if (body.clipped) "${body.body}\n\n…" else body.body,
+                Modifier.padding(start = TIMELINE_EDGE + ICON + ICON_GAP, end = 16.dp, bottom = 12.dp),
+                style = MaterialTheme.typography.bodyMedium,
+            )
         }
     }
 }
@@ -558,7 +630,7 @@ private fun WorkingRow(label: String) {
     ) {
         CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
         Spacer(Modifier.width(ICON_GAP + 2.dp))
-        Text(label, style = MaterialTheme.typography.bodyMedium, color = timelineInk())
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = timelineInk(), maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

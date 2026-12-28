@@ -1,5 +1,5 @@
-//! Answering an automation's run that waits for the person leaves the
-//! conversation with the automation.
+//! Answering an automation's run that waits for the person, or writing to it,
+//! leaves the conversation with an automation that goes on in it.
 use super::*;
 use crate::model::CardId;
 
@@ -16,6 +16,10 @@ fn answering_a_waiting_run_leaves_it_with_its_automation() {
     }
     let (host, mut request, _) = fixture();
     request.prompt = "ASK_PERMISSION before running".into();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.permission_mode = Some("plan".into());
     let store = registry(&host).unwrap();
     let automation = automation_fixture(&host, &request);
     let accepted = claim_fixture(&host, &automation);
@@ -50,14 +54,11 @@ fn answering_a_waiting_run_leaves_it_with_its_automation() {
     };
     let kept = || {
         let store = store.lock().unwrap();
-        assert_eq!(
-            store.automation_chat_detached(agent).unwrap(),
-            store.agent_is_interactive(agent).unwrap()
-        );
         store.automation(automation.id).unwrap().reuse_agent == Some(agent)
             && !store.automation_chat_detached(agent).unwrap()
     };
-    assert!(kept());
+    let directed = || store.lock().unwrap().agent_is_interactive(agent).unwrap();
+    assert!(kept() && !directed());
 
     // Scrolling off the live end and back, and asking for older history.
     for command in [
@@ -67,7 +68,7 @@ fn answering_a_waiting_run_leaves_it_with_its_automation() {
     ] {
         let read = format!("{command:?}");
         send(command);
-        assert!(kept(), "{read} took the conversation over");
+        assert!(kept() && !directed(), "{read} took the conversation over");
     }
 
     // No pending approval has this ID, so it is answered as a question is.
@@ -76,14 +77,18 @@ fn answering_a_waiting_run_leaves_it_with_its_automation() {
         action: "submit".into(),
         answers: Vec::new(),
     });
-    assert!(kept(), "an answer took the conversation over");
+    assert!(
+        kept() && !directed(),
+        "an answer took the conversation over"
+    );
 
     send(Command::Prompt {
         text: "Something else".into(),
         attachments: Vec::new(),
         mode: chat::PromptMode::Queue,
     });
-    assert!(!kept(), "a message of their own makes it the person's");
+    assert!(kept(), "a message of their own took the conversation over");
+    assert!(directed(), "nobody answers the person's own turn for them");
     crate::host::chat::process(
         &host,
         EXECUTION_CLIENT,

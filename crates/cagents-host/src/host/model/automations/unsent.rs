@@ -41,7 +41,9 @@ impl Registry {
     ) -> Result<bool, String> {
         if run.state != State::Accepted
             || run.started_ms.is_some()
-            || !self.agent_dispatch_is_authorized(run.agent, run.id)?
+            // It waits for the person who uses the chat it goes on in.
+            || !(self.agent_dispatch_is_authorized(run.agent, run.id)?
+                || self.automation_keeps_chat(&self.agent(run.agent)?)?)
         {
             return Ok(false);
         }
@@ -142,6 +144,12 @@ impl Registry {
         tx.commit().map_err(|error| error.to_string())
     }
 
+    /// As [`Self::unsent_firing_says`], by its `run`.
+    pub(in crate::host) fn unsent_run_says(&mut self, run: RunId, why: &str) -> Result<(), String> {
+        let firing = firing_of(&self.db, run)?.ok_or("The run is not an automation's")?;
+        self.unsent_firing_says(firing.id, why)
+    }
+
     /// Moves the agent of `run`, which its automation still has to start or
     /// carry on, to a new channel where its own is gone, as accepting a run
     /// now would. Returns the agent where it moved.
@@ -173,7 +181,7 @@ impl Registry {
             return Ok(None);
         };
         let elsewhere = elsewhere.flatten();
-        let keeps_channel = elsewhere.is_none();
+        let keeps_channel = elsewhere.is_none() && !definition.is_project_agnostic();
         let launch = open_launch(&tx, &mut automation, &definition, elsewhere)?;
         if !super::super::execution::rehome_automation_agent(
             &tx,

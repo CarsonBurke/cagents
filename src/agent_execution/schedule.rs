@@ -258,10 +258,11 @@ fn clock(at: u64, seconds: bool) -> String {
 }
 
 /// The tools as `tools/list` describes them.
+///
+/// None asks to load with the conversation (`anthropic/alwaysLoad`): few chats
+/// schedule anything, and the definitions would cost each one some 2,000
+/// tokens. Claude Code lists the names, and the agent looks one up to use it.
 fn tools() -> Value {
-    // Each tool loads with the conversation, as Claude Code's own do, rather
-    // than waiting to be searched for.
-    let meta = json!({ "anthropic/alwaysLoad": true });
     const LATE: &str = "A run that can't start on time, because the conversation is busy or \
                         cagents is restarting its agent, starts as soon as it can, with a note \
                         after its prompt saying when it was due. Don't copy that note into \
@@ -319,7 +320,6 @@ fn tools() -> Value {
                 "required": ["cron", "prompt"],
                 "additionalProperties": false
             },
-            "_meta": meta,
         },
         {
             "name": DELETE,
@@ -335,7 +335,6 @@ fn tools() -> Value {
                 "required": ["id"],
                 "additionalProperties": false
             },
-            "_meta": meta,
         },
         {
             "name": LIST,
@@ -349,7 +348,6 @@ fn tools() -> Value {
                 "properties": {},
                 "additionalProperties": false
             },
-            "_meta": meta,
         },
         {
             "name": WAKEUP,
@@ -401,7 +399,6 @@ fn tools() -> Value {
                 },
                 "additionalProperties": false
             },
-            "_meta": meta,
         },
     ])
 }
@@ -694,7 +691,7 @@ mod tests {
             .collect();
         assert_eq!(names, TOOLS);
         for tool in replies[1]["result"]["tools"].as_array().unwrap() {
-            assert_eq!(tool["_meta"]["anthropic/alwaysLoad"], true);
+            assert!(tool.get("_meta").is_none(), "loads only when looked up");
             assert_eq!(tool["inputSchema"]["type"], "object");
         }
         assert_eq!(replies[2]["result"], json!({}));

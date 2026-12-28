@@ -36,20 +36,23 @@ fn spawn_help_names_each_provider_s_own_permission_modes() {
     for mode in ["on-request/read-only", "never/danger-full-access"] {
         assert_eq!(permission_mode(mode).as_deref(), Ok(mode));
     }
+    for portable in cagents::agent_execution::permission::PortablePermission::NAMES {
+        assert_eq!(permission_mode(portable).as_deref(), Ok(portable));
+    }
     for mode in ["Default", "", "yolo/read-only", "never/full", "never/"] {
         assert!(permission_mode(mode).is_err(), "{mode}");
     }
     let help = argument.get_help().unwrap().to_string();
-    for provider in Provider::ALL {
-        let named = format!(
-            "{}: {}",
-            provider.label(),
-            provider.permission_mode_choices()
-        );
-        assert!(
-            help.contains(&format!("{named}.")) || help.ends_with(&named),
-            "{help} lacks {named}"
-        );
+    for portable in cagents::agent_execution::permission::PortablePermission::NAMES {
+        assert!(help.contains(portable), "{help} lacks {portable}");
+    }
+    for example in [
+        "acceptEdits",
+        "on-request",
+        "always-ask",
+        "bypassPermissions",
+    ] {
+        assert!(help.contains(example), "{help} lacks {example}");
     }
 }
 
@@ -151,6 +154,7 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
                 state: State::Interrupted,
             },
         ],
+        interrupted: 1,
     };
     let remote = |retryable| ControlError::Remote {
         code: ProtocolErrorCode::QueueFull,
@@ -192,6 +196,7 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
         limit: 32,
         yours: 0,
         holders: Vec::new(),
+        interrupted: 0,
     };
     let text = limit_message(&global, Handles::default(), &names);
     assert!(!text.contains("Yours"), "{text}");
@@ -199,9 +204,113 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
         text.contains("32 agent runs are active or unconfirmed, and 32 may be at once"),
         "{text}"
     );
+    assert!(!text.contains("interrupted"), "{text}");
+
+    // Another session's interrupted runs holding slots are explained even when
+    // none of the caller's own agents are interrupted.
+    let other_interrupted = LimitReached {
+        running: 32,
+        limit: 32,
+        yours: 0,
+        holders: Vec::new(),
+        interrupted: 28,
+    };
+    let text = limit_message(&other_interrupted, Handles::default(), &names);
+    assert!(
+        text.contains("28 of 32 agent slots are held by interrupted runs in other sessions."),
+        "{text}"
+    );
+    assert!(!text.contains("agent close --interrupted"), "{text}");
 
     // A sentence that only looks like one, or a final refusal, is not.
     assert_eq!(protocol_error(remote(false)).kind, "protocol");
+}
+
+#[test]
+fn slot_wait_explanation_distinguishes_own_other_and_active_slot_holders() {
+    use cagents::agent_execution::concurrency::SlotOccupancy;
+
+    let other_only = SlotOccupancy {
+        running: 32,
+        limit: 32,
+        interrupted: 28,
+        your_interrupted: 0,
+    };
+    let note = slot_wait_note(Some(other_only)).expect("explains other sessions' interrupted runs");
+    assert!(
+        note.contains("28 of 32 agent slots are held by interrupted runs in other sessions."),
+        "{note}"
+    );
+    let steps = slot_steps("cagents", &[], Some(other_only));
+    assert!(
+        steps.iter().any(|(cmd, _)| cmd == "cagents ls"),
+        "names `cagents ls` for other sessions' slots: {steps:?}"
+    );
+    assert!(
+        !steps
+            .iter()
+            .any(|(cmd, _)| cmd.contains("close --interrupted")),
+        "does not suggest closing own interrupted agents when caller has none: {steps:?}"
+    );
+
+    let own_only = SlotOccupancy {
+        running: 4,
+        limit: 4,
+        interrupted: 2,
+        your_interrupted: 2,
+    };
+    let note = slot_wait_note(Some(own_only)).expect("explains caller's own interrupted runs");
+    assert!(
+        note.contains("2 of 4 agent slots are held by interrupted runs of yours."),
+        "{note}"
+    );
+    let steps = slot_steps("cagents", &[], Some(own_only));
+    assert!(
+        steps
+            .iter()
+            .any(|(cmd, _)| cmd == "cagents agent close --interrupted"),
+        "{steps:?}"
+    );
+    assert!(
+        !steps.iter().any(|(cmd, _)| cmd == "cagents ls"),
+        "{steps:?}"
+    );
+
+    let mixed = SlotOccupancy {
+        running: 8,
+        limit: 8,
+        interrupted: 5,
+        your_interrupted: 2,
+    };
+    let note = slot_wait_note(Some(mixed)).expect("explains mixed interrupted runs");
+    assert!(
+        note.contains(
+            "5 of 8 agent slots are held by interrupted runs (2 yours, 3 in other sessions)."
+        ),
+        "{note}"
+    );
+    let steps = slot_steps("cagents", &[], Some(mixed));
+    assert!(
+        steps
+            .iter()
+            .any(|(cmd, _)| cmd == "cagents agent close --interrupted"),
+        "{steps:?}"
+    );
+    assert!(
+        steps.iter().any(|(cmd, _)| cmd == "cagents ls"),
+        "{steps:?}"
+    );
+
+    let active_only = SlotOccupancy {
+        running: 8,
+        limit: 8,
+        interrupted: 0,
+        your_interrupted: 0,
+    };
+    assert_eq!(slot_wait_note(Some(active_only)), None);
+    let steps = slot_steps("cagents", &[], Some(active_only));
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].0, "cagents agent list");
 }
 
 #[test]
@@ -2114,6 +2223,194 @@ fn an_interrupt_says_what_it_withdrew_and_what_runs_next() {
 }
 
 #[test]
+fn an_interrupt_says_what_it_left_running_once_the_turn_has_ended() {
+    use cagents::agent::{
+        ActivityState,
+        background::{Background, Task, Tasks},
+        standing::Standing,
+    };
+    let sample = |state, standing, command: Option<&str>| {
+        let mut entry = super::super::sessions::tests::entry();
+        entry.state = state;
+        let mut member = super::super::sessions::tests::live(entry);
+        member.standing = standing;
+        member.background = command.map(|command| Background {
+            tasks: Tasks::new([Task::new(None, command, true)]),
+            ..Default::default()
+        });
+        member
+    };
+    // What is said, with how many times the agent was read.
+    let said = |samples: Vec<Member>, timeout| {
+        let mut reads = 0;
+        let member = once_interrupted(
+            |_| {
+                let member = samples.get(reads).or(samples.last()).cloned();
+                reads += 1;
+                member
+            },
+            Duration::ZERO,
+            timeout,
+        );
+        let (mut human, mut data) = ("Interrupted agent 1234".to_owned(), json!({}));
+        tell_left_running(&mut human, &mut data, member.as_ref(), 0);
+        (human, data, reads)
+    };
+    let long = Duration::from_secs(60);
+    let stopping = || sample(ActivityState::Working, Some(Standing::Stopping), None);
+    let idle = || sample(ActivityState::Idle, Some(Standing::Idle), None);
+    let left = |standing| sample(ActivityState::LeftRunning, standing, Some("npm run dev"));
+    let says = "A background command is still running: npm run dev";
+
+    // The turn ends, and only then is what still runs known.
+    let (human, data, reads) = said(
+        vec![stopping(), idle(), left(Some(Standing::Background))],
+        long,
+    );
+    assert_eq!(human, format!("Interrupted agent 1234\n{says}"));
+    assert_eq!(
+        data,
+        json!({"standing": Standing::Background.name(), "background": says})
+    );
+    assert_eq!(reads, 3);
+
+    // A turn that waited for the command no longer does once it ended.
+    let waiting = sample(
+        ActivityState::Background,
+        Some(Standing::Background),
+        Some("npm run dev"),
+    );
+    let (human, ..) = said(vec![waiting, left(Some(Standing::Background))], long);
+    assert_eq!(human, format!("Interrupted agent 1234\n{says}"));
+
+    // A daemon that predates standings.
+    let working = |standing| sample(ActivityState::Working, standing, None);
+    let (human, data, _) = said(vec![working(None), left(None)], long);
+    assert_eq!(human, format!("Interrupted agent 1234\n{says}"));
+    assert_eq!(data, json!({"background": says}));
+
+    // A saved request is named ahead of the turn that was told to stop.
+    let hidden = || working(Some(Standing::Approval));
+    let (human, _, reads) = said(
+        vec![hidden(), hidden(), left(Some(Standing::Background))],
+        long,
+    );
+    assert_eq!(human, format!("Interrupted agent 1234\n{says}"));
+    assert_eq!(reads, 3);
+
+    // Nothing left, other work under way, or an agent that can't be read.
+    for (samples, count) in [
+        (vec![idle()], 2),
+        (vec![working(Some(Standing::Working))], 2),
+        (Vec::new(), 1),
+    ] {
+        let (human, data, reads) = said(samples, long);
+        assert_eq!(human, "Interrupted agent 1234");
+        assert!(data.get("background").is_none(), "{data}");
+        assert_eq!(reads, count);
+    }
+
+    let (human, data, _) = said(vec![stopping()], Duration::ZERO);
+    assert_eq!(
+        human,
+        "Interrupted agent 1234\nIt was told to stop, and its turn hasn't ended yet."
+    );
+    assert_eq!(data["standing"], Standing::Stopping.name());
+
+    // Once it can't be read any more, what was read last is told.
+    let mut samples = [stopping()].into_iter();
+    let last = once_interrupted(|_| samples.next(), Duration::ZERO, long);
+    assert_eq!(last, Some(stopping()));
+}
+
+/// A service that stops answering, at either of the two reads, holds up an
+/// interrupt that worked no longer than its look-again may take. It isn't
+/// asked again, and no other is started for it.
+#[test]
+fn an_interrupt_waits_only_briefly_for_a_service_that_stopped_answering() {
+    use cagents::{
+        agent::{
+            ActivityState,
+            background::{Background, Task, Tasks},
+        },
+        agent_execution::directory::Sessions,
+        terminal::ipc::capabilities::Capabilities,
+    };
+    use std::io::Read as _;
+
+    let mut entry = super::super::sessions::tests::entry();
+    entry.state = ActivityState::LeftRunning;
+    let agent = entry.delegation.as_ref().unwrap().agent;
+    let mut member = super::super::sessions::tests::live(entry);
+    member.background = Some(Background {
+        tasks: Tasks::new([Task::new(None, "npm run dev", true)]),
+        ..Default::default()
+    });
+    for listed in [None, Some(member)] {
+        let (client, mut stream) = UnixStream::pair().unwrap();
+        let sessions = listed.clone();
+        let service = thread::spawn(move || {
+            let hello: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+            let welcome = ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(hello.request_id),
+                proof: proof(),
+                message: ServerMessage::Response {
+                    response: connected(),
+                },
+            };
+            let offer = Capabilities::only(Capability::AgentStandings);
+            write_frame(&mut stream, &offer.with_frame(welcome)).unwrap();
+            if let Some(member) = sessions {
+                answer(
+                    &mut stream,
+                    |request| {
+                        matches!(
+                            request,
+                            ClientRequest::Agent {
+                                operation: Operation::Sessions(Scope::All),
+                                ..
+                            }
+                        )
+                    },
+                    ServerResponse::Agent(Reply::Sessions(Sessions {
+                        caller: None,
+                        scope: Scope::All,
+                        sessions: vec![member],
+                    })),
+                );
+            }
+            // The next request gets no answer, and then the caller is gone.
+            let mut unanswered = Vec::new();
+            stream.read_to_end(&mut unanswered).unwrap();
+            assert!(!unanswered.is_empty());
+        });
+
+        let mut session = Session::new(&ServiceRequestContext::capture());
+        session.connection = Some(ControlClient::from_stream(client).unwrap());
+        let started = Instant::now();
+        let mut reads = 0;
+        let last = once_interrupted(
+            |deadline| {
+                reads += 1;
+                session.members_before(&[agent], Some(deadline)).pop()
+            },
+            Duration::ZERO,
+            Duration::from_millis(300),
+        );
+        assert!(started.elapsed() < IO_TIMEOUT, "{:?}", started.elapsed());
+        assert_eq!(reads, 1);
+        // What the first read said is still told.
+        assert_eq!(last, listed);
+        assert!(session.connection.is_none());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        assert!(session.members_before(&[agent], Some(deadline)).is_empty());
+        assert!(session.connection.is_none(), "it started none");
+        service.join().unwrap();
+    }
+}
+
+#[test]
 fn an_interrupting_prompt_that_stopped_nothing_is_not_to_be_retried() {
     let run = cagents::model::RunId::new();
     let message = format!(
@@ -2512,14 +2809,17 @@ fn a_partial_close_names_what_closed_and_what_did_not() {
 
 #[test]
 fn readable_agent_list_labels_waiting_and_unknown_results_with_an_empty_state() {
-    assert_eq!(list_human(&[], &[], &[], &[], "cagents"), "No open agents");
+    assert_eq!(
+        list_human(&[], &[], &[], &[], &[], "cagents"),
+        "No open agents"
+    );
     let mut entry = summary(
         "abcdef00-0000-4000-8000-000000000001",
         "12345678-0000-4000-8000-000000000001",
     );
     entry.agent.name = Some("reviewer\nnext".into());
     entry.state = cagents::agent_execution::State::Waiting;
-    let human = list_human(std::slice::from_ref(&entry), &[], &[], &[], "cagents");
+    let human = list_human(std::slice::from_ref(&entry), &[], &[], &[], &[], "cagents");
     assert_eq!(
         human,
         "AGENT     NAME           PROVIDER  STATE              RUN\n\
@@ -2529,7 +2829,7 @@ fn readable_agent_list_labels_waiting_and_unknown_results_with_an_empty_state() 
              `cagents agent requests abcdef00` lists what it asks"
     );
     entry.state = cagents::agent_execution::State::Interrupted;
-    assert!(list_human(&[entry], &[], &[], &[], "cagents").contains("Outcome unknown"));
+    assert!(list_human(&[entry], &[], &[], &[], &[], "cagents").contains("Outcome unknown"));
 }
 
 /// A listing says how a provider ended that failed its agent's run, as
@@ -2547,20 +2847,79 @@ fn an_agent_whose_provider_crashed_says_how_it_ended() {
         exit: Some("signal 9".into()),
     }];
     entry.state = State::Failed;
-    let human = list_human(std::slice::from_ref(&entry), &[], &stopped, &[], "cagents");
+    let human = list_human(
+        std::slice::from_ref(&entry),
+        &[],
+        &stopped,
+        &[],
+        &[],
+        "cagents",
+    );
     assert!(human.contains("Failed (signal 9)"), "{human}");
-    let row = summary_row(&entry, &[], &stopped, &[], false, Detail::Sparse);
+    let row = summary_row(&entry, &[], &stopped, &[], &[], false, Detail::Sparse);
     assert_eq!(
         (&row["state"], &row["exit"]),
         (&json!("failed"), &json!("signal 9"))
     );
+    // Even after a crash is absent from `stopped` (settled or crashed on
+    // startup), the listing still shows how the provider ended from status.
+    let exits = [(entry.agent.id, "exit 2".into())];
+    let human = list_human(
+        std::slice::from_ref(&entry),
+        &[],
+        &[],
+        &[],
+        &exits,
+        "cagents",
+    );
+    assert!(human.contains("Failed (exit 2)"), "{human}");
+    assert!(!human.contains("STOPPED"), "{human}");
+    let row = summary_row(&entry, &[], &[], &[], &exits, false, Detail::Sparse);
+    assert_eq!(
+        (&row["state"], &row["exit"]),
+        (&json!("failed"), &json!("exit 2"))
+    );
+    assert!(row.get("stopped").is_none());
     for state in [State::Running, State::Succeeded, State::Cancelled] {
         entry.state = state;
-        let human = list_human(std::slice::from_ref(&entry), &[], &stopped, &[], "cagents");
-        assert!(!human.contains("signal 9"), "{human}");
-        let row = summary_row(&entry, &[], &stopped, &[], false, Detail::Sparse);
+        let human = list_human(
+            std::slice::from_ref(&entry),
+            &[],
+            &stopped,
+            &[],
+            &exits,
+            "cagents",
+        );
+        assert!(
+            !human.contains("signal 9") && !human.contains("exit 2"),
+            "{human}"
+        );
+        let row = summary_row(&entry, &[], &stopped, &[], &exits, false, Detail::Sparse);
         assert!(row.get("exit").is_none());
     }
+}
+
+#[test]
+fn failed_exit_reads_only_a_matching_failed_run_with_a_provider_exit() {
+    use cagents::agent_execution::ProviderExit;
+    let (_, reply) = running();
+    let mut status = status_reply(reply).unwrap();
+    let run_id = status.run.id;
+    status.run.state = State::Failed;
+    status.state = State::Failed;
+    status.run.result.diagnostic = Some(ProviderExit::Status(2).diagnostic());
+    assert_eq!(failed_exit(&status, run_id).as_deref(), Some("exit 2"));
+    assert_eq!(failed_exit(&status, RunId::new()), None);
+
+    status.run.result.diagnostic = Some(ProviderExit::Signal(9).diagnostic());
+    assert_eq!(failed_exit(&status, run_id).as_deref(), Some("signal 9"));
+
+    status.run.result.diagnostic = Some("You've hit your limit".into());
+    assert_eq!(failed_exit(&status, run_id), None);
+
+    status.run.state = State::Cancelled;
+    status.run.result.diagnostic = Some(ProviderExit::Status(2).diagnostic());
+    assert_eq!(failed_exit(&status, run_id), None);
 }
 
 /// What an agent lost when the computer stopped shows beside a run that
@@ -2580,7 +2939,14 @@ fn an_agent_cut_off_after_its_run_says_so() {
     };
     let stopped = [lost(entry.agent.id, None)];
     entry.state = cagents::agent_execution::State::Succeeded;
-    let human = list_human(std::slice::from_ref(&entry), &[], &stopped, &[], "cagents");
+    let human = list_human(
+        std::slice::from_ref(&entry),
+        &[],
+        &stopped,
+        &[],
+        &[],
+        "cagents",
+    );
     assert_eq!(
         human,
         "AGENT     PROVIDER  STATE      RUN       STOPPED\n\
@@ -2589,15 +2955,15 @@ fn an_agent_cut_off_after_its_run_says_so() {
              hint: `cagents agent status abcdef00` shows its latest result; \
              `cagents agent send abcdef00 PROMPT` goes on with one that stopped"
     );
-    let row = summary_row(&entry, &[], &stopped, &[], false, Detail::Sparse);
+    let row = summary_row(&entry, &[], &stopped, &[], &[], false, Detail::Sparse);
     assert_eq!(row["stopped"], why);
     entry.state = cagents::agent_execution::State::Interrupted;
     assert!(
-        list_human(std::slice::from_ref(&entry), &[], &[], &[], "cagents")
+        list_human(std::slice::from_ref(&entry), &[], &[], &[], &[], "cagents")
             .contains("`cagents agent send abcdef00 PROMPT` goes on with one that stopped")
     );
     entry.state = cagents::agent_execution::State::Running;
-    assert!(!list_human(&[entry], &[], &stopped, &[], "cagents").contains("STOPPED"));
+    assert!(!list_human(&[entry], &[], &stopped, &[], &[], "cagents").contains("STOPPED"));
     assert_eq!(
         with_second_line("Agent a: Succeeded\nDone", "Stopped"),
         "Agent a: Succeeded\nStopped\nDone"
@@ -2616,7 +2982,7 @@ fn an_agent_cut_off_after_its_run_says_so() {
     // One the caller didn't start has no row of its own to say it in.
     let other = "00000000-0000-4000-8000-000000000009".parse().unwrap();
     assert_eq!(
-        list_human(&[], &[], &[lost(other, Some("fixer"))], &[], "cagents"),
+        list_human(&[], &[], &[lost(other, Some("fixer"))], &[], &[], "cagents"),
         format!(
             "No open agents started from here\n\nOther agents that stopped:\n\
              AGENT                                 NAME   STOPPED\n\
@@ -2638,12 +3004,12 @@ fn an_owner_is_told_whose_interrupted_work_a_person_may_have_gone_on_with() {
         "abcdef00-0000-4000-8000-000000000001",
         "12345678-0000-4000-8000-000000000001",
     );
-    let row = |taken_over| summary_row(&entry, &[], &[], &[], taken_over, Detail::Sparse);
+    let row = |taken_over| summary_row(&entry, &[], &[], &[], &[], taken_over, Detail::Sparse);
     assert_eq!(row(true)["taken_over"], true);
     assert_eq!(row(false).get("taken_over"), None);
 
     // `--fields` offers every field a row can carry.
-    let complete = summary_row(&entry, &[], &[], &[], true, Detail::Complete);
+    let complete = summary_row(&entry, &[], &[], &[], &[], true, Detail::Complete);
     let mut carried: Vec<_> = complete.as_object().unwrap().keys().collect();
     let mut offered = LIST_FIELDS.to_vec();
     carried.sort();
@@ -2679,6 +3045,7 @@ fn agent_rows_are_placed_by_project() {
         &projects,
         &[],
         &[],
+        &[],
         "cagents",
     );
     assert_eq!(
@@ -2694,7 +3061,7 @@ fn agent_rows_are_placed_by_project() {
     let mut elsewhere = second;
     elsewhere.agent.spec.target.repository = "/other".into();
     elsewhere.agent.spec.target.directory = "/other/sub".into();
-    let human = list_human(&[first, elsewhere], &projects, &[], &[], "cagents");
+    let human = list_human(&[first, elsewhere], &projects, &[], &[], &[], "cagents");
     assert!(
         human.starts_with("AGENT       PROVIDER  STATE      RUN         PROJECT  DIRECTORY\n"),
         "{human}"
@@ -3541,6 +3908,192 @@ fn a_person_is_told_that_problems_go_back_to_the_agent_they_handed_work() {
         (Origin::Child { parent }, Surface::Chat, true),
     ] {
         assert_eq!(human(origin, surface, on), plain);
+    }
+}
+
+#[test]
+fn spawn_model_resolution_infers_provider_refuses_ambiguity_and_preserves_unlisted_passthrough() {
+    use cagents::agent::Provider;
+    use cagents::model_catalog::{ModelEntry, ProviderModels, Report};
+
+    let report = Report {
+        sampled_at: 1_000,
+        providers: vec![
+            ProviderModels {
+                provider: Provider::Antigravity,
+                installed: true,
+                accounts: 1,
+                available_accounts: 1,
+                observed_at: Some(1_000),
+                default_model: Some("gemini-4-neon".into()),
+                models: vec![
+                    ModelEntry {
+                        id: "gemini-4-neon".into(),
+                        label: "Gemini Neon".into(),
+                        reasoning: vec!["low".into(), "high".into()],
+                        default: true,
+                        accounts: vec!["system login".into()],
+                        available_accounts: 1,
+                    },
+                    ModelEntry {
+                        id: "gemini-pro-orchestrator-neon".into(),
+                        label: "Orchestrator (Neon)".into(),
+                        reasoning: vec![],
+                        default: false,
+                        accounts: vec!["system login".into()],
+                        available_accounts: 1,
+                    },
+                    ModelEntry {
+                        id: "gemini-pro-orchestrator".into(),
+                        label: "Orchestrator (Carbon)".into(),
+                        reasoning: vec![],
+                        default: false,
+                        accounts: vec!["system login".into()],
+                        available_accounts: 1,
+                    },
+                ],
+            },
+            ProviderModels {
+                provider: Provider::Codex,
+                installed: true,
+                accounts: 1,
+                available_accounts: 1,
+                observed_at: Some(1_000),
+                default_model: Some("gpt-6.3-astra".into()),
+                models: vec![ModelEntry {
+                    id: "gpt-6.3-astra".into(),
+                    label: "GPT-6.3-Astra".into(),
+                    reasoning: vec!["low".into(), "high".into()],
+                    default: true,
+                    accounts: vec!["pro".into()],
+                    available_accounts: 1,
+                }],
+            },
+            ProviderModels {
+                provider: Provider::Claude,
+                installed: true,
+                accounts: 1,
+                available_accounts: 1,
+                observed_at: Some(1_000),
+                default_model: Some("opus".into()),
+                models: vec![ModelEntry {
+                    id: "opus".into(),
+                    label: "Opus 5.6".into(),
+                    reasoning: vec!["low".into(), "high".into()],
+                    default: true,
+                    accounts: vec!["plan4".into()],
+                    available_accounts: 1,
+                }],
+            },
+        ],
+        diagnostics: Vec::new(),
+    };
+
+    // Infers Antigravity and Codex from short family names even when called from a Claude session.
+    assert_eq!(
+        resolve_spawn_model_in_report("neon", None, Some(Provider::Claude), &report).unwrap(),
+        (Some(Provider::Antigravity), Some("gemini-4-neon".into()))
+    );
+    assert_eq!(
+        resolve_spawn_model_in_report("astra", None, Some(Provider::Claude), &report).unwrap(),
+        (Some(Provider::Codex), Some("gpt-6.3-astra".into()))
+    );
+    // Ambiguous family name refuses with actionable retry command.
+    let err = resolve_spawn_model_in_report("orchestrator", None, None, &report).unwrap_err();
+    assert_eq!(err.kind, "ambiguous_model");
+    assert!(err.message.contains("agy/gemini-pro-orchestrator-neon"));
+    // Explicit `--provider` still passes unlisted full IDs through.
+    assert_eq!(
+        resolve_spawn_model_in_report("claude-fable-5-9", Some(Provider::Claude), None, &report)
+            .unwrap(),
+        (Some(Provider::Claude), Some("claude-fable-5-9".into()))
+    );
+    // Another agent's own unlisted ID stays with its provider too, and
+    // `default` is the provider's own choice.
+    for (own, provider) in [
+        ("gpt-5.5", Provider::Codex),
+        ("gemini-4-neon-high", Provider::Antigravity),
+        ("default", Provider::Claude),
+    ] {
+        assert_eq!(
+            resolve_spawn_model_in_report(own, None, Some(provider), &report).unwrap(),
+            (Some(provider), Some(own.into()))
+        );
+    }
+    // Oh My Pi's agent leaves the vendor of a bare ID to it, and a listed ID
+    // with its vendor is Oh My Pi's even for a Claude agent.
+    let mut resold = report.clone();
+    let mut omp = resold.providers[1].clone();
+    omp.provider = Provider::Omp;
+    omp.default_model = None;
+    omp.models = [
+        "openai/gpt-5.5",
+        "openrouter/gpt-5.5",
+        "anthropic/claude-fable-5-1",
+    ]
+    .map(|id| ModelEntry {
+        id: id.into(),
+        label: id.into(),
+        reasoning: vec![],
+        default: false,
+        accounts: vec![],
+        available_accounts: 0,
+    })
+    .into();
+    resold.providers.push(omp);
+    for (model, caller) in [
+        ("gpt-5.5", Provider::Omp),
+        ("anthropic/claude-fable-5-1", Provider::Claude),
+    ] {
+        assert_eq!(
+            resolve_spawn_model_in_report(model, None, Some(caller), &resold).unwrap(),
+            (Some(Provider::Omp), Some(model.into()))
+        );
+    }
+    // A Claude agent's own alias or full ID stays with Claude, listed or not.
+    for own in ["claude-fable-5-9", "opus", "claude-opus-5-6[1m]"] {
+        assert_eq!(
+            resolve_spawn_model_in_report(own, None, Some(Provider::Claude), &report).unwrap(),
+            (Some(Provider::Claude), Some(own.into()))
+        );
+    }
+    // Typo without `--provider` from a populated catalog is refused with a suggestion.
+    let typo =
+        resolve_spawn_model_in_report("noen", None, Some(Provider::Claude), &report).unwrap_err();
+    assert_eq!(typo.kind, "unknown_model");
+    assert!(
+        typo.message.contains("agy/gemini-4-neon"),
+        "{}",
+        typo.message
+    );
+}
+
+#[test]
+fn spawn_accepts_portable_permissions_flag_alias() {
+    let parsed = Cli::parse_arguments([
+        "cagents",
+        "agent",
+        "spawn",
+        "--model",
+        "astra",
+        "--permissions",
+        "full",
+        "Investigate",
+    ])
+    .unwrap();
+    match parsed.command {
+        TopCommand::Agent {
+            command:
+                AgentCommand::Spawn {
+                    model,
+                    permission_mode,
+                    ..
+                },
+        } => {
+            assert_eq!(model.as_deref(), Some("astra"));
+            assert_eq!(permission_mode.as_deref(), Some("full"));
+        }
+        other => panic!("unexpected command: {other:?}"),
     }
 }
 

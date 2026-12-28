@@ -1123,7 +1123,7 @@ pub(super) fn nobody_asked_to_stop(db: &Connection, run: RunId) -> Result<(), St
 }
 
 /// See [`Registry::choose_agent_mode`].
-pub(super) fn choose_mode(
+pub(in crate::host::model) fn choose_mode(
     db: &Connection,
     agent: AgentId,
     mode: Option<&str>,

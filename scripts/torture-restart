@@ -2363,6 +2363,7 @@ class TortureRun:
         self.expected_panes = {}  # pane_id -> {user_title, width_fraction}
         self.pinned_pane_id = None
         self.secondary_channel_id = None
+        self.launches_besides = 0  # of Claude, for what a subclass starts
         self.automation = None  # {id, revision, execution_revision, tag, manual_request_id, manual_firing_id}
         self.expected_chat_crons = set()
         self.pending_approvals = {}  # cname -> {request_id, kind, token, field_id, choice_label}
@@ -2458,13 +2459,14 @@ class TortureRun:
         self.token_counter += 1
         return f"{prefix}-{self.seed & 0xffff:04x}-{self.token_counter:04d}"
 
-    def record_failure(self, kind, area, detail, *, kill_index=None):
+    def record_failure(self, kind, area, detail, *, kill_index=None, **more):
         entry = {
             "kind": kind,
             "area": area,
             "kill_index": kill_index,
             "seed": self.seed,
             "detail": detail,
+            **more,
         }
         self.failures.append(entry)
         print(
@@ -3208,6 +3210,36 @@ class TortureRun:
     def before_chats(self):
         """What has to be there when the first chat starts."""
 
+    def create_automation(self, name, prompt, cron="* * * * *", session_mode="fresh", visibility="headless"):
+        """Returns what `cli` does."""
+        def_path = self.work_dir / "automation.json"
+        definition = {
+            "name": name,
+            "prompt": prompt,
+            "agent": {
+                "provider": "claude",
+                "surface": "chat",
+                "model": "haiku",
+                "permission_mode": "bypassPermissions",
+                "target": {
+                    "repository": str(self.project),
+                    "directory": str(self.project),
+                },
+            },
+            "schedule": {"pattern": {"cron": {"expression": cron}}, "timezone": "UTC"},
+            "session_mode": session_mode,
+            "visibility": visibility,
+        }
+        # Releases up to 0.2.19 write these with a capital.
+        for provider, surface in (("claude", "chat"), ("Claude", "Chat")):
+            definition["agent"].update(provider=provider, surface=surface)
+            with atomic_fixture_write("TORTURE_WORK", def_path) as stream:
+                json.dump(definition, stream)
+            rc, created, out, err = self.cli("automation", "create", "--definition", str(def_path), check=False)
+            if "unknown variant" not in err:
+                break
+        return rc, created, out, err
+
     def _seed_full_features(self, ch_main):
         """Seed Milestone 2 features: channel/pane saves, scheduled automation, and chat cron."""
         # 1. Channel create, rename, reorder & pane rename/width persisted in workspace-model.sqlite3.
@@ -3262,35 +3294,9 @@ class TortureRun:
 
         # 2. Scheduled automation: create, enable (* * * * * UTC), and trigger immediate run-now.
         sched_tag = self.next_token("auto")
-        def_path = self.work_dir / "automation.json"
-        definition = {
-            "name": f"Torture schedule {sched_tag}",
-            "prompt": f"Scheduled run [torture-sched: {sched_tag} steps=1 sleep=0.25]",
-            "agent": {
-                "provider": "claude",
-                "surface": "chat",
-                "model": "haiku",
-                "permission_mode": "bypassPermissions",
-                "target": {
-                    "repository": str(self.project),
-                    "directory": str(self.project),
-                },
-            },
-            "schedule": {
-                "pattern": {"cron": {"expression": "* * * * *"}},
-                "timezone": "UTC",
-            },
-            "session_mode": "fresh",
-            "visibility": "headless",
-        }
-        # Releases up to 0.2.19 write these with a capital.
-        for provider, surface in (("claude", "chat"), ("Claude", "Chat")):
-            definition["agent"].update(provider=provider, surface=surface)
-            with atomic_fixture_write("TORTURE_WORK", def_path) as stream:
-                json.dump(definition, stream)
-            rc, created, _, err = self.cli("automation", "create", "--definition", str(def_path), check=False)
-            if "unknown variant" not in err:
-                break
+        rc, created, _, err = self.create_automation(
+            f"Torture schedule {sched_tag}", f"Scheduled run [torture-sched: {sched_tag} steps=1 sleep=0.25]"
+        )
         if rc != 0 or not created or not created.get("ok"):
             self.record_failure(
                 "automation_create_failed", "schedules", f"rc={rc} err={err.strip()}", kill_index=0
@@ -5501,13 +5507,16 @@ class TortureRun:
         agy_chat_count = sum(1 for info in self.chats.values() if info.get("provider") == "agy")
 
         launches = count_claude_launches(self.home / ".claude/fixture-launches")
-        expected_launches = claude_chat_count + len(self.child_agents) + automation_launches
+        expected_launches = (
+            claude_chat_count + len(self.child_agents) + automation_launches + self.launches_besides
+        )
         if len(launches) != expected_launches:
             self.record_failure(
                 "unexpected_provider_launches",
                 "chats",
                 f"expected {expected_launches} Claude launches "
-                f"(chats={claude_chat_count}, children={len(self.child_agents)}, auto={automation_launches}), "
+                f"(chats={claude_chat_count}, children={len(self.child_agents)}, auto={automation_launches}, "
+                f"besides={self.launches_besides}), "
                 f"saw {len(launches)}: {launches[:10]}",
             )
 

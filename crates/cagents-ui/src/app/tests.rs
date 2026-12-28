@@ -6517,6 +6517,44 @@ fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
     assert!(app.unsent_text().is_empty());
 }
 
+/// Sent from the sidebar and opened again from its candidate's page before
+/// GitHub answers, the form is still the one that was sent: it closes once the
+/// pull request exists, and the candidate becomes that.
+#[test]
+fn a_pull_request_opened_again_from_its_candidate_closes_once_it_exists() {
+    for closed_again in [false, true] {
+        let mut app = context_inspector_test_app(false);
+        let sent = submitted_pull_request(&mut app);
+        assert_eq!(sent.candidate, None);
+        drop(app.open_pull_request_dialog(PullRequestDialog {
+            title: String::new(),
+            body: String::new().into(),
+            ..sent.clone()
+        }));
+        let candidate = uuid::Uuid::new_v4();
+        let open = app.dialogs.pull_request.as_mut().unwrap();
+        assert_eq!(open.title, sent.title);
+        open.candidate = Some(candidate);
+        if closed_again {
+            drop(app.pull_request_edited());
+            drop(app.update(Message::CancelDialog));
+            assert!(app.dialogs.pull_request.is_none());
+        }
+
+        let created = Ok(PullRequestCreationOutcome::Created {
+            key: crate::github::PullRequestKey::new(sent.repository.clone(), 1).unwrap(),
+            url: Url::parse("https://github.com/owner/repo/pull/1").unwrap(),
+            pull_request: None,
+            normalization_warning: None,
+        });
+        let mut answered = sent.clone();
+        drop(app.pull_request_answered(&mut answered, &created));
+        assert!(app.dialogs.pull_request.is_none());
+        assert!(app.unsent_text().is_empty());
+        assert_eq!(answered.candidate, Some(candidate));
+    }
+}
+
 /// A pull request that was there already ends what was written for it only
 /// when it says the same, and is the candidate's only when it is from the
 /// checkout's branch, where that is pushed.
@@ -8100,8 +8138,12 @@ fn the_window_keeps_its_width_while_an_update_is_prepared() {
     assert_eq!(app.workspace.viewport_width(), 777.0);
 }
 
-/// Where `task` asks the tab strip to scroll to, if it asks at all.
-fn tab_strip_scroll(task: Task<Message>) -> Option<f32> {
+/// Where `operation` scrolls the scrollable `id` across to, if it does at all.
+/// Nothing but a scrollable is shown to it.
+pub(super) fn scrolls_across(
+    operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    id: &widget::Id,
+) -> Option<f32> {
     use cosmic::iced::advanced::widget::operation::scrollable::{
         AbsoluteOffset, RelativeOffset, Scrollable,
     };
@@ -8122,6 +8164,20 @@ fn tab_strip_scroll(task: Task<Message>) -> Option<f32> {
     }
 
     let mut strip = Strip(None);
+    let bounds = cosmic::iced::Rectangle::default();
+    operation.scrollable(
+        Some(id),
+        bounds,
+        bounds,
+        cosmic::iced::Vector::ZERO,
+        &mut strip,
+    );
+    strip.0
+}
+
+/// Where `task` asks the tab strip to scroll to, if it asks at all.
+fn tab_strip_scroll(task: Task<Message>) -> Option<f32> {
+    let mut scrolled = None;
     let tabs = widget::Id::new("workspace.tabs");
     let runtime = current_thread_runtime();
     runtime.block_on(async {
@@ -8134,19 +8190,12 @@ fn tab_strip_scroll(task: Task<Message>) -> Option<f32> {
             tokio::time::timeout(Duration::from_millis(250), stream.next()).await
         {
             if let iced::runtime::Action::Widget(mut operation) = action {
-                let bounds = cosmic::iced::Rectangle::default();
-                operation.scrollable(
-                    Some(&tabs),
-                    bounds,
-                    bounds,
-                    cosmic::iced::Vector::ZERO,
-                    &mut strip,
-                );
+                scrolled = scrolls_across(operation.as_mut(), &tabs).or(scrolled);
             }
         }
     });
     runtime.shutdown_background();
-    strip.0
+    scrolled
 }
 
 /// Reordering does not change which pane is focused, and the tab strip
@@ -10934,7 +10983,7 @@ fn repository_load_result(
         open_cards: false,
         project_id,
         generation: 1,
-        result: result.map(Box::new),
+        result: result.map(Box::new).map_err(Into::into),
     }
 }
 
@@ -11233,6 +11282,7 @@ fn one_unreadable_project_keeps_every_other_project_listed() {
             is_bare: false,
         }),
         primary: None,
+        missing_checkout: None,
         worktrees: Vec::new(),
         canonical_paths: HashMap::new(),
         github: GitHubAvailability::NotAssociated,
@@ -11276,6 +11326,31 @@ fn failed_sidebar_refresh_finishes_loading_with_an_error() {
     assert_eq!(
         app.sidebar_model.data_state,
         SidebarDataState::Error("refresh failed".into())
+    );
+}
+
+/// A pane outside every project has no row that could carry a first folder's
+/// failure.
+#[test]
+fn a_failed_first_folder_stays_an_error_beside_other_folders() {
+    let mut model = SidebarModel::loading(SidebarMode::Expanded);
+    model.other_folders.push(sidebar::SidebarCard::new(
+        CardId::new(),
+        "Agent".into(),
+        true,
+        None,
+        sidebar::AttentionSummary::default(),
+    ));
+
+    repository_load::finish_repository_load_failure(
+        &mut model,
+        ProjectId::new(),
+        "not a folder".to_owned(),
+    );
+
+    assert_eq!(
+        model.data_state,
+        SidebarDataState::Error("not a folder".into())
     );
 }
 
@@ -15398,6 +15473,27 @@ fn repository_card(app: &mut Cagents, worktree: &str) -> CardId {
     card
 }
 
+/// A deleted folder still shows the editor left open in it, but starts no
+/// chat there.
+#[test]
+fn opening_a_deleted_folder_an_editor_holds_starts_no_chat() {
+    let mut app = context_inspector_test_app(false);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap();
+    let editor = repository_card(&mut app, path.to_str().unwrap());
+    folder.close().unwrap();
+    let leases = tempfile::tempdir().unwrap();
+    app.worktree_protections
+        .use_fixture_runtime(leases.path().into());
+
+    let (opened, _) = app.select_worktree_checked(path.clone(), true);
+
+    assert!(opened);
+    assert_eq!(app.active_workspace.as_deref(), Some(path.as_path()));
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), [editor]);
+    assert_eq!(app.durable.cards.len(), 1);
+}
+
 /// An editor opened from another worktree's changes names that worktree,
 /// and its inspector's panels show it even while the editor is focused:
 /// without the pin they would bind the window's channel's checkout first and
@@ -17707,6 +17803,7 @@ fn aborting_says_which_operation_ended() {
             subject: None,
             progress: None,
             message: None,
+            extra_changed_files: 0,
         });
         let id = app.begin_mutation(&key, MutationKind::Abort, None).unwrap();
         app.sidebar_model.source_control.as_mut().unwrap().operation = None;
@@ -20112,6 +20209,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         source_control_mutations: HashMap::new(),
         lost_discards: HashMap::new(),
         kept_discards_asked: HashSet::new(),
+        abort_restores: HashMap::new(),
         inspector_sources: source_control_ui::InspectorSources::default(),
         inspector_action_card: None,
         operation_recovery: Default::default(),
@@ -20123,12 +20221,14 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         account_ui: account_ui::Accounts::default(),
         sign_ins: account_ui::SignIns::default(),
         automation_ui: crate::automation_ui::State::default(),
+        bot_inspector: bot_inspector::State::default(),
         automation_accounts: 0,
         automation_reads_ahead: Default::default(),
         prompt_answering: crate::prompt_answering_ui::State::default(),
         work_ui: crate::work_ui::State::default(),
         worktrees_ui: crate::worktrees_ui::State::default(),
         candidates_ui: crate::candidates_ui::State::default(),
+        comment_chats: candidate_comments::Chats::default(),
         window_comes_back: true,
         automation_approval: automation_approval::State::default(),
         active_workspace: None,
@@ -22702,7 +22802,7 @@ fn a_pane_opened_without_an_opener_follows_the_chosen_pane_not_the_hovered_one()
     );
     assert_eq!(app.durable.cards[1].id, review);
 
-    // A shortcut typed while hovering chooses nothing; typing does.
+    // A modifier held while hovering chooses nothing; typing does.
     viewport(&mut app, WorkspaceViewportEvent::PointerEntered(ids[2]));
     type_key(
         &mut app,
@@ -22736,6 +22836,58 @@ fn a_pane_opened_without_an_opener_follows_the_chosen_pane_not_the_hovered_one()
     assert_eq!(app.placement_anchor(), Some(ids[1]));
     drop(app.update(Message::FocusCard(ids[3])));
     assert_eq!(app.placement_anchor(), Some(ids[3]));
+}
+
+/// A shortcut is pressed at the pane that has the focus, so the pane it
+/// opens goes beside that one, whether a click or only the pointer resting
+/// there focused it. The palette opened by a shortcut is aimed there too.
+#[test]
+fn a_pane_opened_by_a_shortcut_goes_beside_the_hovered_pane() {
+    let new_chat = |app: &mut Cagents| {
+        app.settings.keyboard_shortcuts.new_native_thread = vec!["Ctrl+Shift+N".into()];
+        drop(
+            app.update(
+                KeyPress::character("n")
+                    .modified("N")
+                    .code(keyboard::key::Code::KeyN)
+                    .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT)
+                    .message(false),
+            ),
+        );
+        app.workspace.focused().unwrap()
+    };
+    // The keyboard may still be in a field outside the panes.
+    for held_outside in [false, true] {
+        let (mut app, ids) = four_terminals();
+        app.settings.focus_follows_mouse = true;
+        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(ids[3]));
+        if held_outside {
+            drop(app.update(Message::HoverKeyboardHeldOutside(ids[3])));
+        }
+        assert_eq!(app.placement_anchor(), Some(ids[0]));
+        let chat = new_chat(&mut app);
+        assert!(!ids.contains(&chat));
+        assert_eq!(
+            app.workspace.order().collect::<Vec<_>>(),
+            [ids[0], ids[1], ids[2], ids[3], chat]
+        );
+        assert_eq!(app.durable.cards.last().map(|card| card.id), Some(chat));
+    }
+
+    let (mut app, ids) = four_terminals();
+    app.settings.focus_follows_mouse = true;
+    app.settings.keyboard_shortcuts.command_palette = vec!["Ctrl+Alt+J".into()];
+    viewport(&mut app, WorkspaceViewportEvent::PointerEntered(ids[2]));
+    drop(
+        app.update(
+            KeyPress::character("j")
+                .code(keyboard::key::Code::KeyJ)
+                .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT)
+                .message(false),
+        ),
+    );
+    assert!(app.palette.is_open());
+    assert_eq!(app.placement_anchor(), Some(ids[2]));
 }
 
 /// Tab into a pane brings it into view and makes it the pane shortcuts act
@@ -24034,6 +24186,7 @@ fn deleting_the_worktree_the_window_is_in_from_the_candidates_list_keeps_the_lis
         vec![candidate],
         "Dismissed 1 candidate".into(),
         None,
+        None,
         false,
     );
 
@@ -24175,8 +24328,13 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
     let unnamed = crate::candidates::CandidateId::new_v4();
 
     // A candidate whose worktree the dialog never showed keeps it.
-    let _ =
-        app.delete_dismissed_worktrees(vec![unnamed], "Dismissed 1 candidate".into(), None, false);
+    let _ = app.delete_dismissed_worktrees(
+        vec![unnamed],
+        "Dismissed 1 candidate".into(),
+        None,
+        None,
+        false,
+    );
     assert!(
         !app.project_ui
             .deleting_directory(Path::new("/repo/feature"))
@@ -24191,8 +24349,13 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
             worktree_deletion::Answer::clean().consent(false).unwrap(),
         ),
     );
-    let _ =
-        app.delete_dismissed_worktrees(vec![named], "Dismissed 1 candidate".into(), None, false);
+    let _ = app.delete_dismissed_worktrees(
+        vec![named],
+        "Dismissed 1 candidate".into(),
+        None,
+        None,
+        false,
+    );
     assert!(
         !app.project_ui
             .deleting_directory(Path::new("/repo/feature"))
@@ -24219,6 +24382,7 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
         vec![named, unnamed],
         "Dismissed 2 candidates".into(),
         None,
+        None,
         false,
     );
     assert!(
@@ -24236,8 +24400,13 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
             worktree_deletion::Answer::clean().consent(false).unwrap(),
         ),
     );
-    let _ =
-        app.delete_dismissed_worktrees(vec![named], "Dismissed 1 candidate".into(), None, false);
+    let _ = app.delete_dismissed_worktrees(
+        vec![named],
+        "Dismissed 1 candidate".into(),
+        None,
+        None,
+        false,
+    );
     assert!(app.candidates_selection_ui.confirmed.contains_key(&pending));
 }
 
@@ -24581,6 +24750,7 @@ fn a_closed_project_names_its_permissions_instead_of_git() {
         )
         .err()
         .unwrap()
+        .summary
     };
 
     for closed in [&locked, &metadata] {
@@ -24604,7 +24774,8 @@ fn a_closed_project_names_its_permissions_instead_of_git() {
             &[(project.clone(), ProjectKind::Git)],
         )
         .err()
-        .unwrap(),
+        .unwrap()
+        .summary,
     ];
     for closed in [&locked, &metadata] {
         std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o700)).unwrap();

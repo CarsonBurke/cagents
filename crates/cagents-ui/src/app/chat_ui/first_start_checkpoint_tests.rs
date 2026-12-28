@@ -175,6 +175,8 @@ fn no_starter(app: &Cagents, card: CardId) {
 #[test]
 fn a_device_first_send_waits_for_the_current_permission_answer() {
     const DRAFT: &str = "First prompt remains local";
+    // Reads count up from zero, so none that the app starts has this number.
+    const FIRST_READ: u64 = u64::MAX;
     for (mode, apply_remembered) in [("acceptEdits", false), ("bypassPermissions", true)] {
         let (mut app, _directory, card, target) = fixture_for_provider(Provider::Claude);
         let mut source = runtime(&app, card).session.clone();
@@ -191,7 +193,7 @@ fn a_device_first_send_waits_for_the_current_permission_answer() {
         draft
             .draft_permission
             .select(provider, &source.launch.recipe, None);
-        draft.draft_permission.pending = Some(2);
+        draft.draft_permission.pending = Some(FIRST_READ);
         Arc::make_mut(&mut draft.snapshot).permission_mode = None;
         let attachments = draft.attachments.clone();
         app.replace_chat_conversation(card, source.clone());
@@ -228,9 +230,26 @@ fn a_device_first_send_waits_for_the_current_permission_answer() {
         assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
         no_starter(&app, card);
 
+        // The declined send asked the device again. What the read before it
+        // is told no longer counts.
+        let asked = draft.draft_permission.pending.unwrap();
+        assert_ne!(asked, FIRST_READ);
         drop(app.handle_chat_ui(Action::DraftPermissionResolved(
             target,
-            2,
+            FIRST_READ,
+            DraftPermissionReading::Device(DraftPermissionResolution {
+                mode: Some("bypassPermissions".into()),
+                apply_remembered: true,
+            }),
+        )));
+        let draft = runtime(&app, card);
+        assert_eq!(draft.draft_permission.pending, Some(asked));
+        assert_eq!(draft.chosen_permission_mode(), None);
+        assert_eq!(draft.session, source);
+
+        drop(app.handle_chat_ui(Action::DraftPermissionResolved(
+            target,
+            asked,
             DraftPermissionReading::Device(DraftPermissionResolution {
                 mode: None,
                 apply_remembered: false,
@@ -341,6 +360,8 @@ fn check_device_account(app: &mut Cagents, target: Target) -> DeviceDraftStartPe
             .clone()
             .map(|model| (model, draft.snapshot.reasoning.clone())),
         expected_permission: Some(shown.clone()),
+        unnamed_arguments: None,
+        unread_account: false,
         automatic_account: true,
     };
     drop(app.check_device_draft_start(checkpoint.clone(), shown.clone(), account.clone()));
@@ -443,6 +464,99 @@ fn device_account_permission_check_records_why_the_first_send_stopped() {
     }
 }
 
+/// The draft was read before its project was trusted in Codex's own terminal.
+/// What reads "Read only" starts that way, though nobody chose it.
+#[test]
+fn a_codex_draft_shown_as_read_only_starts_so_after_its_project_is_trusted() {
+    let device = Some(("device".into(), "fixture-host".into(), "fixture-key".into()));
+    for (backend, cancelled) in [(None, true), (None, false), (device, true)] {
+        let (mut app, directory, card, target) = fixture_for_provider(Provider::Codex);
+        let provider = Provider::Codex;
+        let project = directory.path().canonicalize().unwrap();
+        let home = project.join("codex");
+        std::fs::create_dir(&home).unwrap();
+        let draft = app.chat_card_runtime_mut(target).unwrap();
+        let recipe = &mut draft.session.launch.recipe;
+        recipe.working_directory.clone_from(&project);
+        recipe
+            .environment
+            .insert("CODEX_HOME".into(), home.display().to_string());
+        let source = draft.session.clone();
+        app.replace_chat_conversation(card, source.clone());
+        drop(app.load_draft_permission(target));
+        let read = runtime(&app, card).draft_permission.pending.unwrap();
+        drop(app.handle_chat_ui(Action::DraftPermissionResolved(
+            target,
+            read,
+            DraftPermissionReading::Preview(draft_permission_mode(&source.launch.recipe, provider)),
+        )));
+        assert_eq!(
+            runtime(&app, card).chosen_permission_mode(),
+            Some("readOnly")
+        );
+
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+                project.display()
+            ),
+        )
+        .unwrap();
+        assert_ne!(
+            draft_permission_mode(&source.launch.recipe, provider).as_deref(),
+            Some("readOnly"),
+            "the launch alone would now allow more"
+        );
+
+        let (target, attempt, result) = checkpoint(app.start_chat_draft_on(target, None, backend));
+        let pending = &app.chat_ui.draft_checkpoints[&card];
+        assert_eq!(pending.source, source);
+        let arguments = &pending.candidate.launch.recipe.arguments;
+        // Nobody chose an approval policy, and one named here would replace a
+        // stricter one.
+        let mut named = source.launch.recipe.arguments.clone();
+        named.extend(["--sandbox".into(), "read-only".into()]);
+        assert_eq!(*arguments, named);
+        assert!(!runtime(&app, card).draft_mode_chosen);
+        assert_eq!(app.settings.chat_permission_mode(provider), None);
+
+        // No device is selected here, and what follows is the same on one.
+        app.chat_ui
+            .draft_checkpoints
+            .get_mut(&card)
+            .unwrap()
+            .backend = None;
+        // Its message comes back to a draft that still chose no mode, saved
+        // as it is shown, so that the next Send finds the two alike.
+        drop(app.draft_start_checkpointed(target, attempt, result));
+        assert!(runtime(&app, card).queued.is_some());
+        if cancelled {
+            drop(app.handle_chat_ui(Action::CancelQueued(target)));
+        } else {
+            let start = app.chat_ui.attempt(card).unwrap().target;
+            drop(app.handle_chat_ui(Action::Ready(
+                start,
+                Ready(Arc::new(Mutex::new(Some(Err(chat::StartFailure::retry(
+                    "simulated failed start",
+                )))))),
+            )));
+        }
+        let draft = runtime(&app, card);
+        assert!(draft.is_draft());
+        assert!(draft.queued.is_none());
+        assert_eq!(draft.composer.text(), "First prompt remains local");
+        assert_eq!(draft.session.launch.recipe, source.launch.recipe);
+        assert_eq!(draft.chosen_permission_mode(), Some("readOnly"));
+        assert!(!draft.draft_mode_chosen);
+        assert!(matches!(
+            &app.card_state(card).unwrap().kind,
+            CardKind::Chat(saved) if *saved == draft.session
+        ));
+        assert_eq!(app.settings.chat_permission_mode(provider), None);
+    }
+}
+
 /// The account a device's daemon chose keeps the draft once its permissions
 /// are checked, though the one the draft shows has usage left too.
 #[test]
@@ -529,6 +643,50 @@ fn a_skill_draft_stays_where_the_chosen_account_cannot_keep_its_permissions() {
             let draft = runtime(&app, card);
             assert_eq!(draft.composer.text().trim(), "/review the layout");
             assert!(draft.composer_note().unwrap().contains("couldn't keep"));
+        }
+    }
+}
+
+/// A Codex draft whose mode comes from its own account's configuration takes
+/// no mode to one the window found, which may be stricter. A draft that names
+/// a skill, or is a device's, is no exception, and its saved launch stays.
+#[test]
+fn a_codex_draft_names_no_mode_on_another_account_for_its_skill_or_device() {
+    let device = Some(("device".into(), "fixture-host".into(), "fixture-key".into()));
+    for (backend, skill) in [(None, true), (device.clone(), false), (device, true)] {
+        for shown in ["readOnly", "workspaceWrite"] {
+            let (mut app, _directory, card, target) = fixture_for_provider(Provider::Codex);
+            let provider = Provider::Codex;
+            let other = app.account_ui.add_managed_fixture(provider, 105);
+            let other = app.known_account(&other).unwrap();
+            let draft = app.chat_card_runtime_mut(target).unwrap();
+            let snapshot = Arc::make_mut(&mut draft.snapshot);
+            snapshot.permission_mode = Some(shown.into());
+            if skill {
+                snapshot.skills = vec![chat::Skill {
+                    name: "review".into(),
+                    description: String::new(),
+                    invocation: "/review".into(),
+                }];
+                draft.replace_draft(text_editor::Content::with_text("/review the layout"));
+            }
+            let source = draft.session.clone();
+
+            drop(app.start_chat_draft_on(target, Some(other.clone()), backend.clone()));
+            let pending = &app.chat_ui.draft_checkpoints[&card];
+            let recipe = &pending.candidate.launch.recipe;
+            assert_eq!(app.chat_account(provider, recipe), Some(other.id()));
+            assert_eq!(
+                recipe_permission_mode(recipe, provider),
+                PermissionPreview::ReadConfig,
+                "{shown}"
+            );
+            assert_eq!(pending.unnamed_arguments, None);
+            // Codex says what it started in before it gets the message.
+            assert_eq!(pending.expected_permission.as_deref(), Some(shown));
+            let draft = runtime(&app, card);
+            assert_eq!(draft.session, source);
+            assert!(!draft.draft_mode_chosen);
         }
     }
 }

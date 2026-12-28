@@ -341,7 +341,6 @@ impl Cagents {
                 | Message::FoldInProgress { .. }
                 | Message::FocusCard(_)
                 | Message::Landing(_)
-                | Message::ShowBeside { .. }
                 | Message::PaneWidgetFocused(_)
                 | Message::TerminalReviewMode { .. }
                 | Message::FocusAdjacent(_)
@@ -415,7 +414,8 @@ impl Cagents {
             }
             Message::Palette(action) => {
                 // Opening, closing, dismissing, switching modes, recording,
-                // typing a query, or scrolling updates only `self.palette`
+                // typing a query, scrolling, or following a run that waits to
+                // start updates only `self.palette`
                 // (and closes any chrome popup) and refreshes the palette
                 // directly without touching other projected workspace state.
                 if matches!(
@@ -433,6 +433,10 @@ impl Cagents {
                         | palette_ui::Action::Query(_)
                         | palette_ui::Action::QueryEntered
                         | palette_ui::Action::Scrolled { .. }
+                        | palette_ui::Action::SavedCommand(
+                            palette_ui::command_run::Action::WaitDue(_)
+                                | palette_ui::command_run::Action::WaitRead { .. }
+                        )
                 ) && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
@@ -1179,11 +1183,18 @@ impl Cagents {
                 // Explicit activation also cancels a pending entry on this same
                 // card, even if no view has observed its acknowledgment yet.
                 self.set_terminal_review_owner(None);
-                self.choose_workspace_card(id)
-            }
-            Message::ShowBeside { card, list } => {
-                self.set_terminal_review_owner(None);
-                self.show_beside(card, list)
+                let chosen = self.choose_workspace_card(id);
+                if !self.sidebar_model.bots.is_empty() {
+                    self.sync_sidebar_bots();
+                }
+                if let Some(bot_id) = self.card_bot_id(id)
+                    && !self.bot_inspector.cache.contains_key(&bot_id)
+                {
+                    let load = self.ensure_bot_loaded(bot_id);
+                    Task::batch([chosen, load])
+                } else {
+                    chosen
+                }
             }
             Message::PaneWidgetFocused(id) => {
                 self.set_terminal_review_owner(None);
@@ -1771,6 +1782,7 @@ impl Cagents {
             Message::CancelTransientWorkClose => {
                 self.dialogs.transient_work_close = None;
                 self.dialogs.update_losing_changes = None;
+                self.keep_unsent_changes(LeavingBy::Close);
                 if self.dialogs.close_save_error.take().is_some() {
                     return self.focus_after_dialog();
                 }
@@ -1815,6 +1827,7 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                self.resolve_draft_notice();
                 self.dialogs.transient_work_close = None;
                 cosmic::task::message(Message::WindowCloseRequested(window))
             }
@@ -2464,14 +2477,7 @@ impl Cagents {
                     Ok(file_manager::Opened::WithApplication | file_manager::Opened::Dismissed) => {}
                     Ok(file_manager::Opened::ShownInFolder(held)) => self
                         .report_file_open(in_dialog, TransientNotice::warning(Raised::Asked, held.notice(&name))),
-                    Err(error) => self.report_file_open(
-                        in_dialog,
-                        TransientNotice::failure(
-                            Raised::Asked,
-                            format!("Couldn't open {name} in its default app."),
-                            error,
-                        ),
-                    ),
+                    Err(why) => self.report_file_open(in_dialog, why.notice(&name)),
                 }
                 Task::none()
             }
@@ -2821,6 +2827,9 @@ impl Cagents {
             Message::WorktreeSetupPrepared { worktree, result } => {
                 self.finish_worktree_setup_prepare(worktree, result.map(|prep| *prep))
             }
+            Message::SetupTerminalReserved { recipe, id } => {
+                self.finish_setup_terminal_reservation(*recipe, id)
+            }
             Message::WorktreeInputResolved {
                 project_id,
                 operation_id,
@@ -2963,7 +2972,7 @@ impl Cagents {
                 if published {
                     dialog.found_branch();
                 }
-                let saved = self.pull_request_answered(&dialog, &result);
+                let saved = self.pull_request_answered(&mut dialog, &result);
                 let answered = match result {
                 Ok(PullRequestCreationOutcome::Created { url, pull_request, .. }) => {
                     self.status = Some(TransientNotice::success(
@@ -3243,10 +3252,7 @@ impl Cagents {
                 Task::batch([task, self.release_admitted_first_sends()])
             }
             Message::PullRequestUi(action) => self.handle_pull_request_ui(action),
-            Message::ChatActivity(read) => {
-                self.chat_activity_read(read);
-                Task::none()
-            }
+            Message::ChatActivity(read) => self.chat_activity_read(read),
             Message::PullRequestCheckoutReady {
                 card,
                 preparation,
@@ -3265,6 +3271,7 @@ impl Cagents {
             Message::PullRequestReview { card, action } => {
                 self.handle_pull_request_review(card, action)
             }
+            Message::CommentAnswered { comment, result } => self.comment_answered(comment, result),
             Message::AgentAsked {
                 card,
                 ask,
@@ -3367,6 +3374,7 @@ impl Cagents {
                 self.update_resume(action)
             }
             Message::AutomationUi(action) => self.update_automation_ui(action),
+            Message::BotInspector(action) => self.handle_bot_inspector(action),
             Message::Commands(action) => self.update_commands(action),
             Message::PromptAnswering(action) => {
                 let task = self.update_prompt_answering(action);
@@ -3413,6 +3421,8 @@ impl Cagents {
             Message::WorkUi(action) => self.update_work_ui(action),
             Message::WorktreesUi(action) => self.update_worktrees_ui(action),
             Message::CandidatesUi(action) => self.update_candidates_ui(action),
+            Message::BranchPage(visit, action) => self.update_branch_page(visit, action),
+            Message::BranchKey(card, key) => self.branch_key(card, key),
             Message::DecisionInbox(way) => self.open_agent_beside(way),
             Message::GitUi(git_ui::Action::Changed) => {
                 // Untracked paths alone only owe the Changes panel a read.
@@ -3918,6 +3928,37 @@ impl Cagents {
                 );
                 handled!(self.index_mutation_settled(key, operation, report, false))
             }
+            Message::SourceControlAborted {
+                key,
+                operation,
+                kind,
+                report,
+                snapshot,
+                restorable_files,
+                conflicted,
+            } => {
+                let finished = report.is_none();
+                let settled =
+                    handled!(self.source_control_mutated(key.clone(), operation, report, false));
+                if let Some(snapshot) = snapshot {
+                    self.offer_abort_restore(
+                        key,
+                        kind,
+                        finished,
+                        snapshot,
+                        restorable_files,
+                        &conflicted,
+                    );
+                }
+                settled
+            }
+            Message::RestoreAbortSnapshot(offer) => self.restore_abort_snapshot(offer),
+            Message::AbortSnapshotRestored {
+                offer,
+                operation,
+                data,
+                result,
+            } => self.abort_snapshot_restored(offer, operation, *data, result),
             Message::StageNeedsConfirmation {
                 key,
                 operation,

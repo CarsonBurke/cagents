@@ -2,6 +2,8 @@
 """Land pull requests against disposable Git history with fake GitHub reads; no network or Rust."""
 import contextlib
 import io
+import itertools
+import functools
 import json
 import os
 from pathlib import Path
@@ -11,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -61,6 +64,43 @@ elif args[:3] == ["api", "-X", "PATCH"]:
         sys.exit(1)
     fields = json.load(sys.stdin)
     (root / "pr.json").write_text(json.dumps({**pr, **fields}))
+elif args[:2] == ["workflow", "run"]:
+    # What GitHub makes of the next run for a Mac: its conclusion, or null while it goes on.
+    ended = json.loads((root / "macos-next.json").read_text())
+    runs = root / "macos-runs.json"
+    number = 900 + len(known := json.loads(runs.read_text()))
+    runs.write_text(json.dumps([{"id": number, "event": "workflow_dispatch", "head_branch": branch, "head_sha": head,
+                                 "display_title": "", "html_url": f"https://runs/{number}", "jobs": [],
+                                 "status": "completed" if ended else "in_progress", "conclusion": ended}, *known]))
+elif "/actions/" in args[-1]:
+    macos = json.loads((root / "macos-runs.json").read_text()) if (root / "macos-runs.json").exists() else []
+    if "/rust-macos.yml/" in args[-1] and macos != "refused":
+        event = "push" if "event=push" in args[-1] else "workflow_dispatch"
+        print(json.dumps({"workflow_runs": [run for run in macos if run["event"] == event]}))
+        sys.exit()
+    scripts = json.loads((root / "script-runs.json").read_text()) if (root / "script-runs.json").exists() else []
+    if "/script-contracts" in args[-1]:
+        if scripts == "refused":
+            print("gh: Server Error (HTTP 502)", file=sys.stderr)
+            sys.exit(1)
+        event = "push" if "/script-contracts.yml/" in args[-1] else "workflow_dispatch"
+        assert f"event={event}" in args[-1], args
+        print(json.dumps({"workflow_runs": [run for run in scripts if run["event"] == event]}))
+        sys.exit()
+    macos += [] if scripts == "refused" else scripts
+    runs = json.loads((root / "runs.json").read_text()) if (root / "runs.json").exists() else []
+    if "refused" in (runs, macos):
+        print("gh: Server Error (HTTP 502)", file=sys.stderr)
+        sys.exit(1)
+    if args[-1].endswith("/logs"):
+        job = next(job for run in runs + macos for job in run["jobs"] if f"/jobs/{job['id']}/" in args[-1])
+        print("HTTP/2.0 200 OK\n\n" + job["log"])
+    elif args[1].split("/")[-2] == "runs":
+        print(json.dumps(next(run for run in macos if args[1].endswith(f"/{run['id']}"))))
+    elif args[1].partition("?")[0].endswith("/jobs"):
+        print(json.dumps({"jobs": next(run["jobs"] for run in runs + macos if f"/runs/{run['id']}/" in args[1])}))
+    else:
+        print(json.dumps({"workflow_runs": runs}))
 elif "/issues/" in args[1]:
     issues = json.loads((root / "issues.json").read_text()) if (root / "issues.json").exists() else {}
     issue = issues.get(args[1].rsplit("/", 1)[1])
@@ -96,13 +136,20 @@ print(json.dumps(answer))
 '''
 
 # Stands in for `scripts/script-contracts verify`: every listed name needs its
-# file under parts/, and every file there needs to be listed.
+# file under parts/, and every file there needs to be listed. Its plan is of SUITES.
 FAKE_CONTRACTS = r'''#!/usr/bin/python3
-import os, sys
+import json, os, sys
 from pathlib import Path
 LISTED = """
 one
 """
+SUITES = []
+EVERY, PERSONS = False, []
+if "plan" in sys.argv:
+    assert "GH_TOKEN" not in os.environ
+    assert [part for part in sys.argv if part.startswith("--")] == ["--root", "--base", "--head", "--names"], sys.argv
+    print(json.dumps({"suites": SUITES, "every": EVERY, "persons": PERSONS, "seconds": 45 * len(SUITES)}))
+    sys.exit()
 root = Path(__file__).resolve().parent.parent
 listed, found = set(LISTED.split()), {path.name for path in (root / "parts").iterdir()}
 for name in sorted(listed ^ found):
@@ -110,6 +157,10 @@ for name in sorted(listed ^ found):
 sys.exit(2 if listed ^ found else 0)
 '''
 LISTS_TWO = FAKE_CONTRACTS.replace("one\n", "one\ntwo\n")
+
+
+# How long a GitHub that does not answer keeps a request, in seconds.
+HANGS = 60
 
 
 class LandTests(unittest.TestCase):
@@ -417,16 +468,18 @@ class LandTests(unittest.TestCase):
         self.assertEqual(self.run_land(), 0, self.output)
 
     def test_a_later_edit_does_not_hide_a_dropped_replacement_hunk(self):
-        self.squash_stale("long.txt", self.lines(), self.lines({2: "first replacement\n", 11: "retained\n"}),
+        first = {2: "first replacement\n", 3: "first again\n", 11: "retained\n"}
+        self.squash_stale("long.txt", self.lines(), self.lines(first),
                           self.lines({10: "feature edit\n", 11: "retained\n"}),
-                          later=self.lines({2: "second replacement\n", 11: "retained\n"}))
+                          later=self.lines({**first, 2: "second replacement\n", 3: "second again\n"}))
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("long.txt lacks", self.output)
 
     def test_restoring_a_hunk_and_a_later_adjacent_edit_is_refused(self):
-        self.squash_stale("long.txt", self.lines(), self.lines({2: "first replacement\n", 11: "retained\n"}),
+        first = {2: "first replacement\n", 3: "first again\n", 11: "retained\n"}
+        self.squash_stale("long.txt", self.lines(), self.lines(first),
                           self.lines({10: "feature edit\n", 11: "retained\n"}),
-                          later=self.lines({2: "second replacement\n", 3: "new line 3\n", 11: "retained\n"}))
+                          later=self.lines({**first, 2: "second replacement\n", 3: "second again\n", 4: "new line 4\n"}))
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("long.txt lacks", self.output)
 
@@ -475,11 +528,39 @@ class LandTests(unittest.TestCase):
 
     def test_a_branch_that_keeps_one_hunk_and_drops_another_is_refused(self):
         self.squash_stale("long.txt", self.lines(),
-                          self.lines({2: "line 2\nmain's addition\n", 11: "main's line 11\n"}),
+                          self.lines({2: "line 2\nmain's addition\nand more\n", 11: "main's line 11\n"}),
                           self.lines({10: "feature's line 10\n", 11: "main's line 11\n"}))
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("long.txt lacks", self.output)
         self.assertIsNone(self.merged())
+
+    def test_an_edit_that_puts_one_line_of_a_larger_change_back_lands(self):
+        # Reworking main's new code can arrive at a line it replaced (#11741).
+        self.squash_stale("long.txt", self.lines(),
+                          self.lines({2: "main's line 2\n", 11: "main's line 11\n"}),
+                          self.lines({10: "feature's line 10\n", 11: "main's line 11\n"}))
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_one_line_put_back_for_a_block_is_refused(self):
+        guards = "".join(f"main's guard {n}\n" for n in range(10))
+        self.squash_stale("long.txt", self.lines(),
+                          self.lines({2: guards, 11: "main's line 11\n"}),
+                          self.lines({10: "feature's line 10\n", 11: "main's line 11\n"}))
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("long.txt lacks", self.output)
+
+    def test_a_conflict_resolved_to_the_older_side_is_refused_for_one_line(self):
+        self.advance_main("long.txt", self.lines())
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
+        (self.repo / "long.txt").write_text(self.lines({3: "feature's line 3\n"}))
+        self.commit("feat: edit the file")
+        self.advance_main("long.txt", self.lines({2: "main's line 2\n", 11: "main's line 11\n"}))
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.git(self.repo, "merge", "-q", "--no-edit", "-X", "ours", "origin/main")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("long.txt lacks", self.output)
 
     def test_removing_lines_from_another_hunk_does_not_implicate_a_retained_addition(self):
         before = self.TOP + self.BOTTOM + self.lines()
@@ -490,7 +571,7 @@ class LandTests(unittest.TestCase):
 
     def test_a_branch_that_restores_a_deletion_but_keeps_another_hunk_is_refused(self):
         self.squash_stale("long.txt", self.lines(),
-                          self.lines({2: "", 11: "main's line 11\n"}),
+                          self.lines({2: "", 3: "", 11: "main's line 11\n"}),
                           self.lines({10: "feature's line 10\n", 11: "main's line 11\n"}))
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("long.txt lacks", self.output)
@@ -540,10 +621,10 @@ class LandTests(unittest.TestCase):
         self.assertEqual(self.run_land(), 0, self.output)
 
     def test_a_repeated_old_block_on_main_does_not_hide_a_partial_restore(self):
-        block = "shared a\nshared b\nshared c\nold\nshared d\nshared e\nshared f\n"
+        block = "shared a\nshared b\nshared c\nold\nolder\nshared d\nshared e\nshared f\n"
         before = "first block\n" + block + "second block\n" + block + self.lines()
-        after = before.replace("old\n", "current\n", 1).replace("line 5\n", "retained\n")
-        self.squash_stale("long.txt", before, after, after.replace("current\n", "old\n", 1))
+        after = before.replace("old\nolder\n", "current\nnewer\n", 1).replace("line 5\n", "retained\n")
+        self.squash_stale("long.txt", before, after, after.replace("current\nnewer\n", "old\nolder\n", 1))
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("long.txt lacks", self.output)
 
@@ -695,6 +776,7 @@ class LandTests(unittest.TestCase):
     def push_feature(self, message="feat: another part", **files):
         for path, text in files.items():
             target = self.repo / path.replace("__", "/")
+            target.parent.mkdir(parents=True, exist_ok=True)
             target.unlink() if text is None else target.write_text(text)
         self.commit(message)
         self.git(self.repo, "push", "-q", "origin", "feature")
@@ -723,7 +805,7 @@ class LandTests(unittest.TestCase):
         self.git(other, "push", "-q", "origin", "main")
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("#7 merged with the current main would fail its script contracts", self.output)
-        self.assertIn("`scripts/script-contracts verify` fails; correct the suites' entries", self.output)
+        self.assertIn("`scripts/script-contracts verify` fails; mend the names it gives, or the suites' entries", self.output)
         self.assertIn("  refused: two: unlisted\n", self.output)
         self.assertNotIn("refused: one", self.output)
         self.assertIsNone(self.merged())
@@ -755,6 +837,25 @@ class LandTests(unittest.TestCase):
         self.push_feature(**{"scripts__script-contracts": FAKE_CONTRACTS.replace("one\n", "one\nabsent\n")})
         self.assertEqual(self.run_land("--dry-run"), land.REFUSED, self.output)
         self.assertIn("refused: absent: missing", self.output)
+
+    def test_a_dry_run_names_the_script_suites_that_test_the_change(self):
+        self.tree_checks()
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertNotIn("script suites", self.output)
+        # The branch adds the suite, so main's list doesn't have it.
+        self.push_feature(**{"scripts__script-contracts": FAKE_CONTRACTS.replace("SUITES = []", "SUITES = ['build host', 'doctor']")})
+        with patch.dict(os.environ, {"GH_TOKEN": "secret"}):
+            self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("script suites on #7 only after it lands: build host, doctor. Run them on the branch first, "
+                      "about 90 s:\n  mise run test:scripts --base origin/main\n", self.output)
+        self.assertTidied()
+        # A plan that fails stops nothing, and a landing has no use for the names.
+        self.push_feature(**{"scripts__script-contracts": FAKE_CONTRACTS.replace("SUITES = []", "SUITES = None")})
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("could not tell which script suites test #7", self.output)
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertNotIn("script suites", self.output)
+        self.assertTidied()
 
     def test_a_check_only_the_branch_has_runs_and_one_it_drops_does_not(self):
         self.tree_checks()
@@ -1071,6 +1172,19 @@ unittest.main()
         self.assertEqual(self.run_land(), 0, self.output)
         self.assertEqual(len(self.sleeps), land.SETTLE_READS - 1)
 
+    def test_a_pr_made_a_draft_while_this_pushes_is_not_landed(self):
+        self.advance_main("unrelated.txt", "x\n")
+        original = land.push
+
+        def withdrawn(root, branch, commit):
+            original(root, branch, commit)
+            self.pr(draft=True)
+
+        with patch.object(land, "push", withdrawn):
+            self.assertEqual(self.run_land("--update"), land.REFUSED, self.output)
+        self.assertIn("is a draft", self.output)
+        self.assertEqual(self.merge_attempts(), [])
+
     def test_a_push_by_someone_else_after_this_runs_own_is_not_landed(self):
         self.advance_main("unrelated.txt", "x\n")
         original = land.push
@@ -1096,6 +1210,58 @@ unittest.main()
                 self.pr(**change)
                 self.assertEqual(self.run_land(), land.REFUSED)
                 self.assertIn(message, self.output)
+        self.assertIsNone(self.merged())
+
+    def test_a_dry_run_reports_everything_in_the_way(self):
+        self.squash_onto_moved_main()
+        (self.repo / "feature.txt").write_text("edited\n")
+        self.hold("ui-build: only the repair lands")
+        found = ("only the repair lands", "uncommitted", "would undo work already on main", "defines the same name twice",
+                 "breaks a link")
+        with patch.object(land, "defined_twice", return_value=["a.rs: run"]), \
+                patch.object(land, "docs_problems", return_value=["docs/a.md: gone"]):
+            self.assertEqual(self.run_land("--dry-run"), land.REFUSED, self.output)
+            for message in found:
+                self.assertEqual(self.output.count(message), 1, self.output)
+            self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertNotIn("would undo", self.output)
+        self.assertIsNone(self.merged())
+
+    def test_a_dry_run_reports_a_conflict_with_the_rest(self):
+        self.advance_main("feature.txt", "main's own\n")
+        (self.repo / "feature.txt").write_text("edited\n")
+        self.assertEqual(self.run_land("--dry-run"), land.CONFLICT, self.output)
+        self.assertIn("uncommitted", self.output)
+
+    def test_a_dry_run_says_what_it_found_when_something_else_ends_it(self):
+        (self.repo / "feature.txt").write_text("edited\n")
+        for error, status in ((land.Stop(1, "GitHub is down"), 1), (OSError("no space"), 1)):
+            with self.subTest(error=error), patch.object(land, "check_merged_tree", side_effect=error):
+                self.assertEqual(self.run_land("--dry-run"), status, self.output)
+                self.assertEqual(self.output.count("uncommitted"), 1, self.output)
+                self.assertIn(str(error), self.output)
+
+    def test_a_dry_run_says_that_a_pinned_landing_would_be_refused(self):
+        self.advance_main("unrelated.txt", "x\n")
+        self.pr(mergeable_state="dirty")
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("--expect-head refuses", self.output)
+        self.assertEqual(self.run_land("--expect-head", self.remote_head()), land.CONFLICT, self.output)
+
+    def test_a_refused_landing_pushes_nothing(self):
+        head = self.remote_head()
+        self.advance_main("unrelated.txt", "x\n")
+        self.hold("ui-build: only the repair lands")
+        self.assertEqual(self.run_land("--update"), land.REFUSED, self.output)
+        (self.repo / "feature.txt").write_text("edited\n")
+        self.assertEqual(self.run_land("--update", "--during-hold", "ui-build"), land.REFUSED, self.output)
+        self.assertEqual(self.remote_head(), head)
+
+    def test_a_draft_can_be_checked_but_not_landed(self):
+        self.pr(draft=True)
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("is a draft", self.output)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIsNone(self.merged())
 
     def test_refuses_dirty_or_unpushed_local_branch(self):
@@ -1299,6 +1465,170 @@ unittest.main()
                                              ("Co-authored-by: Claude <noreply@anthropic.com>", 1)])
         self.assertEqual(refused.exception.status, land.REFUSED)
 
+    # ---- Main's script contracts ---------------------------------------------
+
+    def script_run(self, number, sha, conclusion, log="", event="push", title=""):
+        jobs = [{"id": number * 10, "name": "Script contracts 1", "status": "completed", "conclusion": conclusion, "steps": [],
+                 "log": "##[group]Run suites\n" + log + "\n##[error]Process completed with exit code 1."}]
+        return {"id": number, "event": event, "head_sha": sha, "status": "completed" if conclusion else "in_progress",
+                "conclusion": conclusion, "display_title": title, "html_url": f"https://runs/{number}", "jobs": jobs}
+
+    def red_scripts(self, *newer):
+        """Main's script contracts pass once, then fail at its next two commits."""
+        self.tree_checks()
+        self.git(self.repo, "switch", "-q", "main")
+        shas = [self.git(self.repo, "rev-parse", "HEAD"),
+                *(self.commit(subject) for subject in ("feat: break the rehearsal (#5)", "docs: say more (#6)"))]
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "feature")
+        log = "FAIL: test_launch (__main__.T.test_launch)\nupdate rehearsal 2/3: FAIL (exit 1)"
+        self.runs_of_scripts(*newer, self.script_run(3, shas[2], "failure", log), self.script_run(9, shas[2], "cancelled"),
+                             self.script_run(2, shas[1], "failure", log), self.script_run(1, shas[0], "success"))
+        self.sentinel(issue=9099)
+        reader = self.repo / "scripts/gh-test-sentinel"
+        reader.write_text(FAKE_SENTINEL)
+        reader.chmod(0o755)
+        (self.repo / ".git/info/exclude").write_text("/scripts/gh-test-sentinel\n")
+        return shas
+
+    def runs_of_scripts(self, *runs):
+        (self.root / "script-runs.json").write_text(json.dumps(runs))
+
+    def selects(self, *suites, every=False, persons=()):
+        self.push_feature(**{"scripts__script-contracts": FAKE_CONTRACTS.replace("SUITES = []", f"SUITES = {list(suites)}").replace(
+            "EVERY, PERSONS = False, []", f"EVERY, PERSONS = {every}, {list(persons)}")})
+
+    def test_a_landing_says_last_that_mains_script_contracts_fail(self):
+        shas = self.red_scripts(self.script_run(4, "d" * 40, None))
+        self.selects("build host")
+        for arguments in (["--dry-run"], []):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self.run_land(*arguments), 0, self.output)
+                # Git abbreviates as it likes.
+                last = self.output[self.output.index("land-pr: main's script contracts fail since "):]
+                self.assertRegex(last, rf"^land-pr: main's script contracts fail since {shas[1][:7]}\w* feat: break the rehearsal "
+                                       rf"\(#5\) \(#9099\), last at {shas[2][:12]}, https://runs/3:\n"
+                                       r"  update rehearsal 2/3: FAIL \(exit 1\)\n    FAIL: test_launch \(__main__.T.test_launch\)\n"
+                                       r"GitHub is running them again at dddddddddddd\n$")
+        self.assertIsNotNone(self.merged())
+
+    def test_it_says_so_too_when_something_else_stops_the_landing(self):
+        self.red_scripts()
+        self.push_feature(parts__stray="")
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("refused: stray: unlisted", self.output)
+        self.assertIn("main's script contracts fail since", self.output)
+
+    def test_scripts_that_pass_or_cannot_be_read_stop_nothing(self):
+        self.red_scripts()
+        self.selects("update rehearsal")
+        failed = json.loads((self.root / "script-runs.json").read_text())
+        self.runs_of_scripts(self.script_run(5, "e" * 40, "cancelled"), self.script_run(4, "d" * 40, "success"), *failed)
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertNotIn("script contracts", self.output)
+        (self.root / "script-runs.json").write_text('"refused"')
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("whether main's script contracts pass could not be read: gh: Server Error (HTTP 502)", self.output)
+
+    def test_a_change_to_what_a_failing_suite_tests_waits_for_its_repair(self):
+        self.red_scripts()
+        self.selects("build host", "update rehearsal")
+        for arguments in (["--dry-run"], []):
+            self.assertEqual(self.run_land(*arguments), land.REFUSED, self.output)
+            self.assertIn("#7 changes what update rehearsal tests, where nobody would see what else it breaks. Land the fix first; "
+                          'if this PR is the fix, add "Repairs #9099" to its description; ', self.output)
+        self.assertIsNone(self.merged())
+        self.assertEqual(self.run_land("--dry-run", "--allow-red-main"), 0, self.output)
+        self.assertIn("main's script contracts fail since", self.output)
+        # Without the issue's number there is still a way on.
+        self.sentinel(issue=None, snapshot=None)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("Land the fix first; if this PR is the fix, or if it cannot make that failure worse, pass --allow-red-main", self.output)
+        # Every suite runs for a file that none declares, which says nothing of this one.
+        self.selects("build host", "update rehearsal", every=True)
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_the_repair_of_a_failing_suite_lands_and_lets_others_follow(self):
+        self.red_scripts()
+        self.selects("update rehearsal")
+        self.pr(body="Repairs #9099")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("#7 says it repairs that", self.output)
+        self.assertIn("\n\nRepairs #9099", self.merged()["commit_message"])
+        # So it does where the plan has every suite, as #11867's had.
+        (self.root / "merged.json").unlink()
+        self.selects("update rehearsal", every=True)
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("\n\nRepairs #9099", self.merged()["commit_message"])
+        # The next one finds it on main, whose run of it hasn't ended.
+        self.selects("update rehearsal")
+        self.pr()
+        self.git(self.repo, "switch", "-q", "main")
+        self.commit("fix: mend the rehearsal\n\nRepairs #9099")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "feature")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("on main says it repairs that, and awaits a run", self.output)
+        # A second repair says so on main too, in case the first did not do.
+        (self.root / "merged.json").unlink()
+        self.pr(body="Repairs #9099")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("\n\nRepairs #9099", self.merged()["commit_message"])
+
+    def test_a_github_that_does_not_answer_holds_no_landing_up(self):
+        self.red_scripts()
+        self.selects("update rehearsal", persons=["update rehearsal"])
+        daily = land.rust_ci.NamedScriptRequests.WORKFLOW
+        self.push_feature(**{daily.replace("/", "__"): (land.ROOT / daily).read_text()})
+        answered = threading.Event()
+        self.addCleanup(answered.set)
+        with patch.object(land, "SCRIPTS_SECONDS", 0.2), \
+                patch.object(land.rust_ci.Requests, "runs", lambda *_, **__: answered.wait(HANGS) and []):
+            started = time.monotonic()
+            self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertLess(time.monotonic() - started, HANGS / 2)
+        self.assertIn("whether main's script contracts pass could not be read: GitHub took over 0.2 s", self.output)
+        self.assertIn("GitHub could not be asked about them: it took over 0.2 s", self.output)
+        # Nor does the thread that still waits for it keep the process.
+        self.assertTrue(all(thread.daemon for thread in threading.enumerate() if thread is not threading.main_thread()))
+        # Main's failure is still told where only the issue can't be read in time.
+        reader = self.repo / "scripts/gh-test-sentinel"
+        reader.write_text(f"#!/usr/bin/python3\nimport time\ntime.sleep({HANGS})\n")
+        with patch.object(land, "SCRIPTS_SECONDS", 3):
+            self.assertEqual(self.run_land("--allow-red-main"), 0, self.output)
+        self.assertRegex(self.output, r"main's script contracts fail since \w+ feat: break the rehearsal \(#5\), last at")
+
+    def test_a_dry_run_says_which_suites_an_agents_session_does_not_run_whole(self):
+        self.tree_checks()
+        daily = land.rust_ci.NamedScriptRequests.WORKFLOW
+        self.assertIn(f"format('{land.rust_ci.NamedScriptRequests.TITLE}{{0}}', inputs.suites)", (land.ROOT / daily).read_text())
+        self.assertEqual(land.sentinel.github_runs.PARTIAL[daily], land.rust_ci.NamedScriptRequests.TITLE)
+        self.selects("doctor", "update rehearsal", persons=["update rehearsal"])
+        # Before the workflow took names, it had a job called `suites`.
+        for workflow in (None, "on:\n  workflow_dispatch:\njobs:\n  suites:\n    name: Every suite\n"):
+            if workflow:
+                self.push_feature(**{daily.replace("/", "__"): workflow})
+            self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+            self.assertIn("GitHub can run them on the branch once main is merged into it", self.output)
+        self.push_feature(**{daily.replace("/", "__"): (land.ROOT / daily).read_text()})
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        asks = "\n  gh workflow run script-contracts-daily.yml -R o/r --ref feature -f suites='update rehearsal'\n"
+        title = "Script suites: update rehearsal"
+        ran = functools.partial(self.script_run, 5, head, event="workflow_dispatch", title=title)
+        for runs, said in (([], asks), ([ran("cancelled")], asks), ([ran("success") | {"display_title": "Script suites: doctor"}], asks),
+                           ([ran(None)], f"GitHub is running them at {head[:12]}: https://runs/5"),
+                           ([ran("success")], "with the tests an agent's session skips, and they pass: https://runs/5"),
+                           ([ran("success") | {"display_title": "Daily script contracts"}], "and they pass"),
+                           ([ran("failure", "FAIL: test_launch (x)\nupdate rehearsal: FAIL (exit 1)")],
+                            f"on GitHub they fail at {head[:12]}, https://runs/5:\n  update rehearsal: FAIL (exit 1)\n    FAIL: test_launch"),
+                           ("refused", "GitHub could not be asked about them")):
+            with self.subTest(said=said):
+                (self.root / "script-runs.json").write_text(json.dumps(runs))
+                self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+                self.assertIn(said, self.output)
+                self.assertEqual(asks in self.output, said is asks)
+        self.assertEqual(self.gh_calls("workflow run"), [])
+
     # ---- Main's test sentinel ------------------------------------------------
 
     def sentinel(self, state="open", red=("host",), sha="c" * 40, **report):
@@ -1378,6 +1708,306 @@ unittest.main()
         self.assertIn("--allow-red-main", self.output)
         self.assertIsNone(self.merged())
         self.assertEqual(self.sentinel_reads(), [["-R", "o/r"]])
+
+    FAILED_LOG = json.dumps({"sha": "", "lane": "host", "result": "failed", "step": "tests", "diagnostics": [], "failed_tests": [
+        {"target": "-p cagents-host --lib", "test": "app::keeps_it"}], "failed_targets": [], "skipped_tests": []})
+    SHUT_DOWN = f"##[error]{land.sentinel.github_runs.RUNNER_SHUTDOWN}"
+
+    def runs(self, *runs):
+        """GitHub's runs for the PR's branch, newest first: (commit, {lane: how its Test step ended at each
+        attempt, newest first, or None for going on})."""
+        def job(number, lane, ended, attempt):
+            log = self.SHUT_DOWN if ended == "shutdown" else self.FAILED_LOG
+            ended = "failure" if ended == "shutdown" else ended
+            return {"id": number, "name": f"Rust {lane}", "status": "completed" if ended else "in_progress", "log": log,
+                    "steps": [{"name": "Build and lint", "conclusion": "success"}, {"name": "Test", "conclusion": ended}],
+                    "conclusion": "failure" if ended == "cancelled" else ended, "run_attempt": attempt}
+        numbers = itertools.count(100)
+        (self.root / "runs.json").write_text(json.dumps([
+            {"id": number, "head_sha": commit, "html_url": f"https://runs/{number}",
+             # GitHub lists attempts in no order it promises.
+             "jobs": [job(next(numbers), lane, ended, attempt) for lane, tries in lanes.items()
+                      for attempt, ended in enumerate(reversed(tries if isinstance(tries, tuple) else (tries,)), 1)]}
+            for number, (commit, lanes) in enumerate(runs, 1)]))
+
+    def large_feature(self):
+        """A PR with enough changed lines in the host lane to be worth a run."""
+        self.sentinel(red=())
+        self.cargo_feature("crates/host/src/lib.rs")
+        (self.repo / "crates/host/src/lib.rs").write_text("line\n" * land.LARGE_CHANGE)
+        self.commit("feat: grow")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        return self.remote_head()
+
+    FAILED = ("#7's change failed the host lane on GitHub, https://runs/1:\n"
+              "  test app::keeps_it in -p cagents-host --lib\n")
+
+    def test_what_failed_for_the_change_is_named_and_stops_nothing(self):
+        head = self.large_feature()
+        failed, passed, going = "failure", "success", None
+        for case, tries, told in (
+                ("failed", failed, True), ("a rerun going on", (going, failed), True),
+                ("a rerun that was cancelled", ("cancelled", failed), True),
+                ("a rerun that passed", (passed, failed), False), ("a newer failure", (failed, passed), True),
+                ("a rerun whose machine was shut down", ("shutdown", failed), True), ("passed", passed, False)):
+            with self.subTest(case):
+                self.runs((head, {"host": tries, "cli": failed}))  # The PR doesn't touch `cli`.
+                self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+                self.assertEqual(self.FAILED in self.output, told, self.output)
+                self.assertNotIn("cli lane", self.output)
+                self.assertNotIn("rust-ci request", self.output)
+                self.assertEqual("still testing #7 in the host lane" in self.output, case == "a rerun going on")
+        self.runs((head, {"host": passed}), (head, {"host": failed}))
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertNotIn("failed", self.output)
+        self.runs((head, {"host": failed}))
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIsNotNone(self.merged())
+
+    def test_a_large_change_without_a_run_is_told_the_command_and_lands(self):
+        head = self.large_feature()
+        for runs in ([], [(head, {"host": "cancelled"})], [(head, {"host": "shutdown"})]):  # Lost machines.
+            with self.subTest(runs=runs):
+                self.runs(*runs)
+                self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+                self.assertIn("\n  scripts/rust-ci request 7 --lanes host\n", self.output)
+        self.runs((head, {"host": None}))
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertNotIn("rust-ci request", self.output)
+        self.runs()
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_a_small_change_is_not_told_to_run_anything(self):
+        self.sentinel(red=())
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertNotIn("rust-ci", self.output)
+
+    def test_a_change_to_no_lane_asks_nothing_of_githubs_runs(self):
+        self.cargo_feature("docs/guide.md", "scripts/unused.py")
+        self.assertEqual(self.run_land(), 0, self.output)
+        # Only how main's own script suites did.
+        self.assertEqual([call for call in self.gh_calls("/actions/") if "/script-contracts.yml/" not in call[-1]], [])
+
+    def test_a_run_counts_for_as_long_as_the_change_to_its_lane_stays_the_same(self):
+        tested = self.large_feature()
+        self.runs((tested, {"host": "failure"}))
+        # Neither main's other work, even in the lane, nor the PR's own outside it changes what was tested.
+        self.git(self.repo, "switch", "-q", "main")
+        (self.repo / "crates/os/src").mkdir(parents=True)
+        (self.repo / "crates/os/src/lib.rs").write_text("main\n")
+        self.commit("fix: change the host")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "feature")
+        self.git(self.repo, "merge", "-q", "--no-edit", "main")
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs/guide.md").write_text("guide\n")
+        self.commit("docs: explain")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn(self.FAILED, self.output)
+        # A rebase keeps it too, though the tested commit is in no branch now.
+        self.git(self.repo, "reset", "-q", "--soft", "main")
+        self.commit("feat: grow, in one commit")
+        self.git(self.repo, "push", "-q", "--force", "origin", "feature")
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn(self.FAILED, self.output)
+        (self.repo / "crates/host/src/lib.rs").write_text("mended\n" * land.LARGE_CHANGE)
+        self.commit("fix: mend it")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertNotIn("failed", self.output)
+        self.assertIn("scripts/rust-ci request 7 --lanes host", self.output)
+
+    def test_runs_that_cannot_be_read_stop_no_landing(self):
+        self.large_feature()
+        (self.root / "runs.json").write_text('"refused"')
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("could not be read: gh: Server Error (HTTP 502)", self.output)
+
+    def mac_feature(self):
+        """A PR that changes what the host lane builds, on a main that has the check for a Mac."""
+        self.sentinel(red=())
+        self.git(self.repo, "switch", "-q", "main")
+        workflow = self.repo / land.rust_ci.MacosRequests.WORKFLOW
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text("on: workflow_dispatch\n")
+        base = self.commit("ci: check for a Mac")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "feature")
+        self.git(self.repo, "merge", "-q", "--no-edit", "main")
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.mac_runs()
+        return base, self.remote_head()
+
+    def mac_runs(self, *runs, then="success"):
+        """GitHub's runs for a Mac, newest first: (event, commit, conclusion, the error it found if any,
+        or a tuple of them), and how the next one asked for ends."""
+        def log(commit, error):
+            if error is None:
+                # What scripts/rust-ci says when a tool failed and not the code.
+                return json.dumps({"sha": commit, "lane": "macos", "result": "none", "step": "check", "diagnostics": [],
+                                   "failed_tests": [], "failed_targets": [], "skipped_tests": []})
+            if error == "lost":
+                return "##[group]Run scripts/rust-ci\n##[error]The hosted runner lost its network"
+            return json.dumps({"sha": commit, "lane": "macos", "result": "failed", "step": "check", "diagnostics": [
+                {"level": "error", "message": message, "path": "src/lib.rs", "line": 3}
+                for message in (error if isinstance(error, tuple) else (error,))], "failed_tests": [], "failed_targets": [],
+                "skipped_tests": []})
+        (self.root / "macos-runs.json").write_text(json.dumps([
+            {"id": number, "event": event, "head_sha": commit, "html_url": f"https://runs/{number}", "display_title": "",
+             "status": "completed" if ended else "in_progress", "conclusion": ended,
+             "jobs": [{"id": number + 100, "log": log(commit, error)}]}
+            for number, (event, commit, ended, error) in enumerate(runs, 500)]))
+        (self.root / "macos-next.json").write_text(json.dumps(then))
+
+    def mac_starts(self):
+        path = self.root / "gh-calls"
+        calls = [json.loads(line) for line in path.read_text().splitlines()]
+        path.write_text("")
+        return [call for call in calls if call[0] == "workflow"]
+
+    ASKED = "workflow_dispatch"
+
+    def test_a_dry_run_has_the_change_compiled_for_a_mac_and_waits_for_nothing(self):
+        _, head = self.mac_feature()
+        self.mac_runs(then=None)
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        [start] = self.mac_starts()
+        self.assertEqual(start[:7], ["workflow", "run", "rust-macos.yml", "-R", "o/r", "--ref", "feature"])
+        self.assertIn(start[-1], ("place=mac-1", "place=mac-2"))
+        self.assertIn("having GitHub see whether #7 compiles for a Mac", self.output)
+        # Asked once for a head, unless somebody cancelled that.
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("still seeing whether #7 compiles for a Mac: https://runs/900", self.output)
+        self.mac_runs((self.ASKED, head, "success", None))
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertNotIn("a Mac", self.output)
+        self.assertEqual((self.mac_starts(), self.sleeps), ([], []))
+        self.mac_runs((self.ASKED, head, "cancelled", None))
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertEqual(len(self.mac_starts()), 1)
+
+    def test_a_change_that_does_not_compile_for_a_mac_is_refused(self):
+        base, head = self.mac_feature()
+        failed = (self.ASKED, head, "failure", "no `Ordering` in the root")
+        # Main passed, never ran, failed for something else since, judged nothing, or runs again after a verdict.
+        for main in ([("push", base, "success", None)], [], [("push", "e" * 40, "failure", "later")], [("push", base, "failure", None)],
+                     [("push", base, None, None), ("push", base, "success", None)]):
+            with self.subTest(main=main):
+                self.mac_runs(failed, *main)
+                for options in ["--dry-run"], []:
+                    self.assertEqual(self.run_land(*options), land.REFUSED, self.output)
+                    self.assertIn("#7 does not compile for a Mac, https://runs/500:\n"
+                                  "  src/lib.rs:3: error: no `Ordering` in the root\n", self.output)
+                    self.assertIn("If this isn't yours, merge main. If you are mending main, its error may have hidden this one: "
+                                  "--allow-red-main lands your PR", self.output)
+        self.assertIsNone(self.merged())
+        self.assertEqual((self.mac_starts(), self.sleeps), ([], []))
+        self.assertEqual(self.run_land("--allow-red-main"), 0, self.output)
+
+    def test_a_change_is_not_refused_for_what_main_fails_with_on_a_mac(self):
+        base, head = self.mac_feature()
+        before = self.git(self.repo, "rev-parse", "origin/main~1")
+        self.git(self.repo, "switch", "-q", "main")
+        self.git(self.repo, "pull", "-q", "origin", "main")
+        since = self.commit("chore: land beside it")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "feature")
+        mains, others = "main's own", "another"
+        # Main broke between the last run before the branch left it and the first one after.
+        passed = ("push", before, "success", None)
+        both = (mains, others)
+        for case, found, main, says in (
+                ("failed where the branch left it", mains, [("push", base, "cancelled", None), ("push", base, "failure", mains)], "as main fails too"),
+                ("one of its errors before the branch left it", both, [("push", before, "failure", mains)], "as main fails too"),
+                ("other errors before, mended by then", mains, [("push", before, "failure", others)], None),
+                ("only one of its errors since", both, [("push", since, "failure", mains), passed], None),
+                ("the same failure since", mains, [("push", since, "failure", mains), passed], "as main fails too"),
+                ("the same, mended by now", mains, [("push", "e" * 40, "success", None), ("push", since, "failure", mains), passed], "as main fails too"),
+                ("the first run since goes on", mains, [("push", since, None, None), passed], "as nothing says yet whether main fails too"),
+                ("one of a commit that landed just now", mains, [("push", "e" * 40, None, None), passed], "as nothing says yet whether main fails too"),
+                ("another failure since", mains, [("push", since, "failure", others), passed], None),
+                ("a pass since, and a newer run", mains, [("push", since, None, None), ("push", since, "success", None), passed], None)):
+            with self.subTest(case):
+                self.mac_runs((self.ASKED, head, "failure", found), *main)
+                self.assertEqual(self.run_land("--dry-run"), 0 if says else land.REFUSED, self.output)
+                self.assertIn(f"This stops no landing, {says}" if says else "If this isn't yours, merge main.", self.output)
+
+    def test_a_landing_waits_a_minute_at_most_for_a_mac_and_only_if_it_is_on_its_way(self):
+        _, head = self.mac_feature()
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertEqual((self.mac_starts(), self.sleeps), ([], []))
+        self.assertIn("no dry run had GitHub check this head, so nothing says whether #7 compiles for a Mac", self.output)
+        going, slow = (self.ASKED, head, None, None), [0]
+        with patch.object(land, "clock", lambda: sum(self.sleeps) + slow[0]):
+            self.mac_runs(going)
+            self.assertEqual(self.run_land(), 0, self.output)
+            self.assertEqual(self.sleeps, [20, 20, 20])
+            self.assertIn("GitHub is not done yet, so nothing says whether #7 compiles for a Mac: https://runs/500", self.output)
+            # GitHub's own slowness counts, and shortens how long it may take.
+            read, limits = land.rust_ci.MacosRequests.read, []
+
+            def slowly(ask, path):
+                if path == "actions/runs/500":
+                    limits.append(ask.timeout)
+                    slow[0] += 35
+                return read(ask, path)
+            self.sleeps.clear()
+            with patch.object(land.rust_ci.MacosRequests, "read", slowly):
+                self.assertEqual(self.run_land(), 0, self.output)
+            self.assertEqual((self.sleeps, limits), ([20, 5], [40, 1]))
+            # It ends while the landing looks.
+            self.sleeps.clear()
+            with patch.object(land, "sleep", lambda seconds: (self.sleeps.append(seconds), self.mac_runs(
+                    (self.ASKED, head, "failure", "broken")))):
+                self.assertEqual(self.run_land(), land.REFUSED, self.output)
+            self.assertEqual(self.sleeps, [20])
+        self.assertEqual(self.mac_starts(), [])
+
+    def test_a_refusal_that_takes_seconds_comes_before_the_wait_for_a_mac(self):
+        _, head = self.mac_feature()
+        self.mac_runs((self.ASKED, head, None, None))
+        with patch.object(land, "check_merged_tree", side_effect=land.Stop(land.REFUSED, "defined twice")):
+            self.assertEqual(self.run_land(), land.REFUSED, self.output)
+            self.assertEqual(self.sleeps, [])
+            self.assertEqual(self.run_land("--dry-run"), land.REFUSED, self.output)
+        self.assertIn("still seeing whether #7 compiles for a Mac", self.output)
+
+    def test_a_run_for_a_mac_that_judged_nothing_stops_no_landing(self):
+        _, head = self.mac_feature()
+        for why in None, "lost":
+            self.mac_runs((self.ASKED, head, "failure", why))
+            self.assertEqual(self.run_land(), 0, self.output)
+            self.assertIn("ended without a verdict, so nothing says whether #7 compiles for a Mac", self.output)
+        (self.root / "macos-runs.json").write_text('"refused"')
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("GitHub could not be asked, so nothing says", self.output)
+
+    def test_a_pass_for_a_mac_outlasts_a_merge_of_main_and_a_failure_does_not(self):
+        _, tested = self.mac_feature()
+        self.advance_main("unrelated.txt", "x\n")
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        for ended, error, asked in ("success", None, 0), ("failure", "perhaps main's, mended since", 1), ("cancelled", None, 1):
+            with self.subTest(ended):
+                self.mac_runs((self.ASKED, tested, ended, error))
+                self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+                self.assertEqual(len(self.mac_starts()), asked, self.output)
+        (self.repo / "crates/host/src/lib.rs").write_text("more\n")
+        self.commit("feat: more")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.mac_runs((self.ASKED, tested, "success", None))
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertEqual(len(self.mac_starts()), 1)
+
+    def test_a_branch_from_before_the_check_for_a_mac_is_told_so(self):
+        self.sentinel(red=())
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("nothing says whether it compiles for a Mac; merge main into it", self.output)
+        self.assertEqual(self.mac_starts(), [])
 
     def github_run(self, red=("host",), **report):
         """What gh-test-sentinel says of GitHub's own Rust run of main."""

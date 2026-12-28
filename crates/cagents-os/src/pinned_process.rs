@@ -204,7 +204,7 @@ impl PinnedProcess {
     /// Pins the socket's kernel peer where the platform provides that pin.
     /// The caller has already read the peer credentials from this socket.
     /// Older Linux and Darwin resolve the peer's numeric PID instead.
-    #[cfg(feature = "host")]
+    #[cfg(feature = "peer-scope")]
     pub fn socket_peer(stream: &UnixStream, pid: u32) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         {
@@ -276,7 +276,7 @@ impl PinnedProcess {
     /// over, such as one received with `SCM_RIGHTS` or from
     /// `SO_PEERPIDFD`. Its process is whichever one the descriptor names.
     #[cfg(target_os = "linux")]
-    #[cfg(feature = "host")]
+    #[cfg(feature = "peer-scope")]
     pub fn from_pidfd(pid: u32, pidfd: OwnedFd) -> Self {
         Self {
             pid,
@@ -457,20 +457,20 @@ impl PinnedProcess {
         self.arguments().map(|read| read.command_line())
     }
 
-    #[cfg(all(target_os = "linux", feature = "host"))]
+    #[cfg(all(target_os = "linux", feature = "peer-scope"))]
     pub fn parent_pid(&self) -> io::Result<u32> {
         self.while_running(crate::process::stat::parent_of(
             &std::path::Path::new("/proc").join(self.pid.to_string()),
         ))
     }
 
-    #[cfg(all(target_os = "macos", feature = "host"))]
+    #[cfg(all(target_os = "macos", feature = "peer-scope"))]
     pub fn parent_pid(&self) -> io::Result<u32> {
         self.while_running(imp::bsd_info(self.pid).map(|info| info.pbi_ppid))
     }
 
     /// The kernel's process name, available when executable lookup is denied.
-    #[cfg(feature = "host")]
+    #[cfg(feature = "peer-scope")]
     pub fn command_name(&self) -> io::Result<Vec<u8>> {
         #[cfg(target_os = "linux")]
         let name = fs::read(format!("/proc/{}/comm", self.pid)).map(|mut name| {
@@ -697,14 +697,14 @@ fn ready(descriptor: BorrowedFd<'_>, timeout: Duration) -> io::Result<bool> {
 /// A Darwin ancestry observation for a process outside the account. It is
 /// pinned to an exit event and can read public process metadata. It cannot
 /// authorize acting on a process or replace a pin for a same-account ancestor.
-#[cfg(all(target_os = "macos", feature = "host"))]
+#[cfg(all(target_os = "macos", feature = "peer-scope"))]
 pub struct ForeignAncestor {
     pid: u32,
     account: u32,
     watch: OwnedFd,
 }
 
-#[cfg(all(target_os = "macos", feature = "host"))]
+#[cfg(all(target_os = "macos", feature = "peer-scope"))]
 impl ForeignAncestor {
     pub fn open(pid: u32, account: u32) -> io::Result<Self> {
         let ancestor = Self {
@@ -1181,7 +1181,7 @@ mod imp {
         Ok(info)
     }
 
-    #[cfg(feature = "host")]
+    #[cfg(feature = "peer-scope")]
     pub(super) fn short_bsd_info(pid: u32) -> io::Result<libc::proc_bsdshortinfo> {
         // SAFETY: the output record contains only scalar fields and bytes.
         let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
@@ -1367,7 +1367,7 @@ mod imp {
         Ok(watch)
     }
 
-    #[cfg(feature = "host")]
+    #[cfg(feature = "peer-scope")]
     pub(super) fn watch_exit(pid: u32) -> io::Result<OwnedFd> {
         let watch = queue()?;
         register(

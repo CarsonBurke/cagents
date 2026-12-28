@@ -181,6 +181,15 @@ class BuildHostFixture(unittest.TestCase):
         return self.scope.run([str(self.build_host), kind, *arguments], env=env or self.env,
                               cwd=self.root, capture_output=True, text=True, timeout=HANG_GUARD)
 
+    def opens(self, pid, path):
+        target = os.path.realpath(path)
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            for descriptor in Path(f"/proc/{pid}/fd").iterdir():
+                with contextlib.suppress(FileNotFoundError):
+                    if os.readlink(descriptor) == target:
+                        return True
+        return False
+
     def held_build(self, name, shares, *options):
         """A `build` holding `shares` until the file `name` exists."""
         return self.start("build", "--shares", str(shares), *options, "--",
@@ -228,15 +237,13 @@ class Admission(BuildHostFixture):
         status, _, stderr = self.finish(build)
         self.assertEqual(status, 0, stderr)
         records = dict(json.loads(line) for line in journal.read_text().splitlines())
-        self.assertEqual(set(records), {"share_wait_ms", "build_ms", "run_started_ns", "conditional_shares",
-                                        "forecast_bytes"})
-        self.assertEqual(records["conditional_shares"], 0)
+        self.assertEqual(set(records), {"share_wait_ms", "build_ms", "run_started_ns"})
         self.assertGreaterEqual(records["share_wait_ms"], 0)
 
     def test_a_build_needing_two_waits_while_one_is_free_and_starts_when_freed(self):
         first, second = self.hold(self.share(0)), self.hold(self.share(1))
         build = self.held_build("build", 2)
-        self.wait_for(lambda: self.is_locked(self.share(2)), "the build to take the free share")
+        self.wait_for(lambda: self.is_locked(f"{self.lock}.queue"), "the build at the head")
         time.sleep(0.4)
         self.assertFalse(self.started("build"), "two shares were needed and one was free")
         first.close()
@@ -250,7 +257,55 @@ class Admission(BuildHostFixture):
         self.assertFalse(self.is_locked(self.share(0)) or self.is_locked(self.share(2)))
         second.close()
 
-    def test_the_head_of_the_queue_is_not_overtaken_by_a_smaller_build(self):
+    def test_a_lone_share_the_head_cannot_use_goes_to_a_smaller_build(self):
+        first, second = self.hold(self.share(0)), self.hold(self.share(1))
+        head = self.held_build("head", 2)
+        self.wait_for(lambda: self.is_locked(f"{self.lock}.queue"), "the head")
+        self.wait_for(lambda: not self.is_locked(self.share(2)), "the head to leave the lone share")
+        behind = self.held_build("behind", 1)
+        self.wait_for(lambda: self.started("behind"), "the smaller build on the lone share")
+        self.assertFalse(self.started("head"))
+        first.close()
+        second.close()
+        self.wait_for(lambda: self.started("head"), "the head")
+        # The place the smaller build left in line holds nobody up.
+        waiting = self.held_build("waiting", 1)
+        self.assert_waiting_for_share(waiting)
+        self.assertEqual(self.finish(head, "head")[0], 0)
+        self.wait_for(lambda: self.started("waiting"), "the build after the head")
+        self.assertEqual(self.finish(waiting, "waiting")[0], 0)
+        self.assertFalse(self.is_locked(f"{self.lock}.queue"), "the smaller build kept its place in line")
+        self.assertEqual(self.finish(behind, "behind")[0], 0)
+
+    def test_only_a_share_free_from_one_look_to_the_next_is_taken_ahead_of_the_head(self):
+        self.hold(f"{self.lock}.queue")
+        held = {index: self.hold(self.share(index)) for index in range(self.slots)}
+        # The shares free at each look: one just freed, another, a pair the
+        # head is about to take, the first again, then the same one twice.
+        looks = iter(({0}, {1}, {0, 1}, {0}, set(), {2}, {2}))
+        looked = []
+
+        def look(_seconds):
+            free = next(looks)
+            looked.append(free)
+            for index in range(self.slots):
+                if index in free and index in held:
+                    held.pop(index).close()
+                elif index not in free and index not in held:
+                    held[index] = self.hold(self.share(index))
+            return False
+
+        place = types.SimpleNamespace(is_set=lambda: False, wait=look)
+        with unittest.mock.patch.dict(os.environ, self.env), \
+                unittest.mock.patch.object(build_host, "in_line", lambda _queue: place), \
+                contextlib.redirect_stderr(io.StringIO()), build_host.shares(1, None):
+            self.assertEqual(looked[-2:], [{2}, {2}])
+            self.assertEqual(len(looked), 7)
+            self.assertTrue(self.is_locked(self.share(2)))
+        self.assertFalse(self.is_locked(self.share(2)))
+
+    def test_the_head_of_the_queue_keeps_what_it_gets_once_it_has_waited(self):
+        self.env |= {"CAGENTS_BUILD_PASS_SECONDS": "0"}
         for options in ((), ("--wait-seconds", str(10 * HANG_GUARD))):
             with self.subTest(waiting_with_a_deadline=bool(options)):
                 (self.root / "calls.jsonl").unlink(missing_ok=True)
@@ -308,15 +363,6 @@ class Admission(BuildHostFixture):
         with contextlib.suppress(FileNotFoundError, ProcessLookupError):
             return (self.opens(pid, f"{self.lock}.queue")
                     and "lock" in Path(f"/proc/{pid}/wchan").read_text())
-        return False
-
-    def opens(self, pid, path):
-        target = os.path.realpath(path)
-        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
-            for descriptor in Path(f"/proc/{pid}/fd").iterdir():
-                with contextlib.suppress(FileNotFoundError):
-                    if os.readlink(descriptor) == target:
-                        return True
         return False
 
     def test_a_deadline_expires_with_124_and_gives_back_only_what_it_took(self):
@@ -515,511 +561,7 @@ class TheBuildsEnvironment(BuildHostFixture):
         result = self.run_host("count", env=env)
         memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
         # /proc/meminfo's total is a little below the physical pages'.
-        self.assertIn(int(result.stdout), range(4, max(2, memory * 3 // 4 // 2**32) + build_host.EXTRA_SHARES + 1))
-
-
-class ExtraShares(BuildHostFixture):
-    """Past the host's shares, a build takes an extra one only while memory
-    allows, in the same line as any other."""
-
-    slots = 2
-    GiB = 2**30
-
-    def setUp(self):
-        super().setUp()
-        self.proc = self.root / "proc"
-        (self.proc / "pressure").mkdir(parents=True)
-        self.env |= {"CAGENTS_BUILD_EXTRA_SHARES": "2", "CAGENTS_BUILD_PROC": str(self.proc),
-                     "CAGENTS_BUILD_SETTLE_SECONDS": "1"}
-        # Builds this process admits keep their records in the fixture too.
-        patch = unittest.mock.patch.dict(os.environ, {
-            "CAGENTS_BUILD_JOBSERVER": self.env["CAGENTS_BUILD_JOBSERVER"],
-            "CAGENTS_BUILD_SETTLE_SECONDS": "1"})
-        patch.start()
-        self.addCleanup(patch.stop)
-        self.memory(available=64 * self.GiB)
-        # The host's own shares are another build's.
-        for index in range(self.slots):
-            self.hold(self.share(index))
-
-    def memory(self, available=None, pressure=0.0):
-        """The host's MemAvailable and memory pressure, as the kernel shows them."""
-        if available is not None:
-            self.write(self.proc / "meminfo", f"MemTotal:       {64 * 2**20} kB\n"
-                       f"MemFree:          123456 kB\nMemAvailable:   {available // 1024} kB\n")
-        self.write(self.proc / "pressure/memory",
-                   f"some avg10={pressure:.2f} avg60=0.05 avg300=0.04 total=4877431889\n"
-                   f"full avg10={pressure / 2:.2f} avg60=0.03 avg300=0.02 total=4427153170\n")
-
-    def write(self, path, text):
-        # Whole, as /proc shows it: a reader never sees half of it.
-        path.with_name(path.name + ".new").write_text(text)
-        path.with_name(path.name + ".new").replace(path)
-
-    def assert_waits(self, name, label):
-        time.sleep(0.6)
-        self.assertFalse(self.started(name), label)
-
-    def test_an_extra_share_is_taken_when_memory_holds_the_build_and_the_floor(self):
-        self.memory(available=(2 * 4 + 8) * self.GiB)
-        build = self.held_build("extra", 2)
-        self.wait_for(lambda: self.started("extra"), "the build on extra shares")
-        self.assertTrue(self.is_locked(self.share(2)) and self.is_locked(self.share(3)))
-        status, _stdout, stderr = self.finish(build, "extra")
-        self.assertEqual(status, 0, stderr)
-        self.assertNotIn("waiting", stderr)
-        self.assertFalse(self.is_locked(self.share(2)) or self.is_locked(self.share(3)))
-
-    def test_a_build_waits_while_memory_available_is_short_and_starts_once_it_is_not(self):
-        self.memory(available=(4 + 8) * self.GiB - 1)
-        build = self.held_build("short", 1)
-        self.wait_for(lambda: self.is_locked(f"{self.lock}.queue"), "the build to queue")
-        self.assert_waits("short", "an extra share was taken without the memory for it")
-        self.assertFalse(self.is_locked(self.share(2)))
-        self.memory(available=(4 + 8) * self.GiB)
-        self.wait_for(lambda: self.started("short"), "the build once memory allowed")
-        status, _stdout, stderr = self.finish(build, "short")
-        self.assertEqual(status, 0, stderr)
-        self.assertIn("waiting for 1 of the 2 build memory shares", stderr)
-        self.assertIn("an extra share is free, but not the memory for it", stderr)
-        self.assertIn("admitted on 1 extra build memory share, as memory allows", stderr)
-
-    def test_admission_remains_compatible_with_a_share_held_without_a_reservation(self):
-        # Older gates use the same locks without registering a reservation.
-        self.hold(self.share(2))
-        self.memory(available=(4 + 8) * self.GiB)
-        build = self.held_build("second", 1)
-        self.wait_for(lambda: self.started("second"), "the build once its estimate fits")
-        self.assertTrue(self.is_locked(self.share(3)))
-        self.assertEqual(self.finish(build, "second")[0], 0)
-
-    def test_a_second_extra_share_cannot_spend_an_active_builds_future_memory(self):
-        self.memory(available=(4 + 8) * self.GiB)
-        first = self.held_build("first", 1)
-        self.wait_for(lambda: self.started("first"), "the first extra share")
-        second = self.held_build("second", 1)
-        self.wait_for(lambda: self.is_locked(f"{self.lock}.queue"), "the second build to queue")
-        self.assert_waits("second", "both builds spent the same available memory")
-        self.assertEqual(self.finish(first, "first")[0], 0)
-        self.wait_for(lambda: self.started("second"), "the second build after release")
-        self.assertEqual(self.finish(second, "second")[0], 0)
-
-    def test_extra_admission_budgets_a_build_holding_an_ordinary_share(self):
-        self.holders[0].close()
-        self.memory(available=(4 + 8) * self.GiB)
-        ordinary = self.held_build("ordinary", 1)
-        self.wait_for(lambda: self.started("ordinary"), "the ordinary build")
-        extra = self.held_build("extra", 1)
-        self.assert_waiting_for_share(extra)
-        self.memory(available=(4 + 4 + 8) * self.GiB)
-        self.wait_for(lambda: self.started("extra"), "the extra build once both forecasts fit")
-        self.assertTrue(self.is_locked(self.share(2)))
-        self.assertEqual(self.finish(extra, "extra")[0], 0)
-        self.assertEqual(self.finish(ordinary, "ordinary")[0], 0)
-
-    def test_a_live_reservation_only_charges_memory_it_has_yet_to_use(self):
-        directory = self.root / "admissions"
-        first = build_host.Reservation(directory, 4 * self.GiB)
-        self.addCleanup(first.close)
-        self.assertTrue(first.register())
-        # A crashed owner drops its lock as the OS reaps it.
-        abandoned = directory / "1-1"
-        abandoned.write_text(str(4 * self.GiB))
-        other = build_host.Reservation(directory, 4 * self.GiB)
-        scopes = self.root / "slice"
-        scope = scopes / f"cagents-build-{first.name}-42.scope"
-        scope.mkdir(parents=True)
-        self.assertEqual(other.outstanding(scopes)[first.name], 4 * self.GiB)
-        self.assertFalse(abandoned.exists())
-        for current, outstanding in ((3, 1), (4, 0), (5, 0)):
-            with self.subTest(current=current):
-                self.write(scope / "memory.current", str(current * self.GiB))
-                self.write(scope / "memory.stat", f"anon {current * self.GiB}\n")
-                self.assertEqual(other.outstanding(scopes)[first.name], outstanding * self.GiB)
-        self.write(scope / "memory.current", str(4 * self.GiB))
-        self.write(scope / "memory.stat", f"anon {self.GiB}\nfile {3 * self.GiB}\n")
-        self.assertEqual(other.outstanding(scopes)[first.name], 3 * self.GiB)
-
-    def test_admission_keeps_each_scopes_larger_reservation(self):
-        self.memory(available=16 * self.GiB)
-        amount = 4 * self.GiB
-        readings = iter(({"a": amount, "b": 0}, {"a": 0, "b": amount}))
-        with unittest.mock.patch.object(build_host, "budget", return_value=32 * self.GiB), \
-                unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
-            self.assertEqual(build_host.memory_blockers(4 * self.GiB, None), set())
-            self.assertEqual(build_host.memory_blockers(4 * self.GiB, None, outstanding=lambda: next(readings)),
-                             {"host_memory"})
-
-    def test_legacy_share_range_and_new_extras_share_the_same_locks(self):
-        for index in range(self.slots, self.slots + 2):
-            self.hold(self.share(index))
-        queue = self.hold(f"{self.lock}.queue")
-        env = self.env | {"CAGENTS_BUILD_EXTRA_SHARES": "6"}
-        build = self.start("build", "--", str(self.cargo), "new",
-                           env=env | {"FIXTURE_HOLD": "new"})
-        self.assert_waiting_for_share(build)
-        self.assertFalse(self.is_locked(self.share(4)))
-        queue.close()
-        self.wait_for(lambda: self.started("new"), "new build to use a share above the old cap")
-        self.assertTrue(self.is_locked(self.share(4)))
-        self.assertEqual(self.finish(build, "new")[0], 0)
-
-    def test_peak_uses_recent_successful_scope_observations_with_margin(self):
-        with unittest.mock.patch.dict(os.environ, {
-                "CAGENTS_BUILD_SCOPE": "1", "CAGENTS_BUILD_JOBSERVER": str(self.root / "jobserver"),
-        }):
-            self.assertIsNone(build_host.estimated_peak("test-2", 2))
-            for size in (3, 4, 3, 4, 3, 4):
-                build_host.peak_history("test-2", size * self.GiB)
-            self.assertEqual(build_host.estimated_peak("test-2", 2), 5 * self.GiB)
-            self.assertIsNone(build_host.estimated_peak("check-1", 1))
-            with unittest.mock.patch.object(build_host.time, "time", return_value=time.time() + 86401):
-                self.assertIsNone(build_host.estimated_peak("test-2", 2))
-
-    def test_the_forecast_is_a_high_quantile_of_builds_as_warm(self):
-        with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_SCOPE": "1"}):
-            # Until warm builds are known, the command's largest peak decides.
-            for size in (3, 4, 3, 4, 3, 9):
-                build_host.peak_history("clippy-1", size * self.GiB)
-            self.assertEqual(build_host.estimated_peak("clippy-1", 1, "warm"), 11.25 * self.GiB)
-            for size in [4] * 15 + [10]:
-                build_host.peak_history("clippy-1-warm", size * self.GiB)
-            self.assertEqual(build_host.estimated_peak("clippy-1", 1, "warm"), 5 * self.GiB)
-            build_host.peak_history("clippy-1-warm", 10 * self.GiB)
-            # Two in sixteen is past the quantile.
-            self.assertEqual(build_host.estimated_peak("clippy-1", 1, "warm"), 12.5 * self.GiB)
-            # A high pooled peak still protects cold and unknown builds.
-            self.assertEqual(build_host.estimated_peak("clippy-1", 1, "cold"), 11.25 * self.GiB)
-            self.assertEqual(build_host.estimated_peak("clippy-1", 1), 11.25 * self.GiB)
-
-    def test_cold_forecasts_start_with_a_full_share_and_learn_from_cold_peaks(self):
-        with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_SCOPE": "1"}):
-            for _ in range(build_host.PEAK_SAMPLES):
-                build_host.peak_history("clippy-1", self.GiB)
-                build_host.peak_history("clippy-1-warm", self.GiB)
-            self.assertEqual(build_host.estimated_peak("clippy-1", 1, "cold"), 4 * self.GiB)
-            build_host.peak_history("clippy-1-cold", 6 * self.GiB)
-            self.assertEqual(build_host.estimated_peak("clippy-1", 1, "cold"), 7.5 * self.GiB)
-            for size in [2] * 5:
-                build_host.peak_history("clippy-1-cold", size * self.GiB)
-            self.assertEqual(build_host.estimated_peak("clippy-1", 1, "cold"), 7.5 * self.GiB)
-            for _ in range(build_host.PEAK_SAMPLES):
-                build_host.peak_history("clippy-1-cold", 2 * self.GiB)
-            self.assertEqual(build_host.estimated_peak("clippy-1", 1, "cold"), 2.5 * self.GiB)
-
-    def test_warmth_is_the_gates_judgment_of_the_slot(self):
-        for distance, expected in (("20", "warm"), ("999", "warm"), ("1000", "cold"),
-                                   ("1500", "cold"), ("", None), ("unknown", None)):
-            with self.subTest(distance=distance), \
-                    unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_DISTANCE": distance}):
-                self.assertEqual(build_host.warmth(), expected)
-
-    def test_swap_in_holds_extras_off_until_the_host_settles(self):
-        vmstat = self.proc / "vmstat"
-        now = [1000.0]
-        def at(seconds, swapped, pressed=False):
-            now[0] = seconds
-            self.write(vmstat, f"pgpgin 1\npswpin {swapped}\npswpout 3\n")
-            return build_host.unsettled(str(self.proc), pressed)
-        with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_SETTLE_SECONDS": "180"}), \
-                unittest.mock.patch.object(build_host.time, "monotonic", lambda: now[0]):
-            # No rate yet: extras wait for a window.
-            self.assertTrue(at(1000, 5000))
-            self.assertTrue(at(1003, 5000))
-            # Background swap-in, a few pages a second, is calm.
-            self.assertFalse(at(1010, 5040))
-            # Fast swap-in over less than the window is not yet judged.
-            self.assertFalse(at(1012, 9000))
-            self.assertTrue(at(1016, 9000))
-            self.assertTrue(at(1030, 9000))
-            self.assertTrue(at(1050, 9010))
-            # Checks far apart start afresh, but a trip still holds.
-            self.assertTrue(at(1195, 9010))
-            self.assertFalse(at(1201, 9010))
-            # Pressure trips it too, and it settles the same way.
-            self.assertTrue(at(1205, 9010, pressed=True))
-            self.assertTrue(at(1385, 9010))
-            self.assertFalse(at(1390, 9010))
-            # A reading from long ago would average a burst away: start afresh.
-            self.assertTrue(at(2000, 9010 + 256 * 600))
-            self.assertFalse(at(2006, 9010 + 256 * 600))
-            self.assertTrue(at(2012, 9010 + 256 * 700))
-            with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}), \
-                    unittest.mock.patch.object(build_host, "budget", return_value=32 * self.GiB):
-                self.assertEqual(build_host.memory_blockers(4 * self.GiB, None), {"settling"})
-                at(2200, 9010 + 256 * 700)
-                at(2206, 9010 + 256 * 700)
-                self.assertEqual(build_host.memory_blockers(4 * self.GiB, None), set())
-            # A trip from a clock that went back, or an unreadable record, is not trusted.
-            record = Path(self.env["CAGENTS_BUILD_JOBSERVER"] + ".memory-calm.json")
-            record.write_text("[1, 2]")
-            self.assertTrue(at(2220, 1))
-            self.assertFalse(at(2226, 1))
-
-    def test_extras_wait_while_another_host_judges_the_swap_rate(self):
-        self.write(self.proc / "vmstat", "pswpin 1\n")
-        path = self.env["CAGENTS_BUILD_JOBSERVER"] + ".memory-calm.json.lock"
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self.assertEqual(build_host.unsettled(str(self.proc), False), "swap_unknown")
-            with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}), \
-                    unittest.mock.patch.object(build_host, "budget", return_value=32 * self.GiB):
-                self.assertEqual(build_host.memory_blockers(4 * self.GiB, None), {"swap_unknown"})
-
-    def test_periodic_sampling_preserves_a_trip_between_admission_attempts(self):
-        vmstat = self.proc / "vmstat"
-        now = 1000
-        self.write(vmstat, "pswpin 0\n")
-        with unittest.mock.patch.dict(os.environ, self.env | {"CAGENTS_BUILD_SETTLE_SECONDS": "180"}), \
-                unittest.mock.patch.object(build_host.time, "monotonic", lambda: now):
-            self.assertEqual(build_host.unsettled(str(self.proc), False), "swap_unknown")
-            sampler = build_host.SwapSampler()
-            for now in range(1001, 1037):
-                if now == 1011:
-                    self.write(vmstat, f"pswpin {build_host.EXTRA_SWAP_IN * 2 * build_host.SWAP_WINDOW}\n")
-                sampler.sample(now)
-            # More than a stale interval passed without checking admission;
-            # the burst ended long before the next build asked for shares.
-            self.assertEqual(build_host.memory_blockers(4 * self.GiB, None), {"settling"})
-
-    def test_unscoped_builds_sample_swap_even_on_ordinary_or_inherited_shares(self):
-        self.write(self.proc / "vmstat", "pswpin 42\n")
-        record = Path(self.env["CAGENTS_BUILD_JOBSERVER"] + ".memory-calm.json")
-        for shares in ("0", "1"):
-            with self.subTest(shares=shares):
-                if shares == "1":
-                    self.holders[0].close()
-                result = self.run_host("cargo", "--shares", shares, "--", str(self.cargo), "check")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(record.read_text())["pswpin"], 42)
-                record.unlink()
-
-    def test_a_trip_holds_even_when_it_cannot_be_kept(self):
-        vmstat = self.proc / "vmstat"
-        self.write(vmstat, "pswpin 1\n")
-        with unittest.mock.patch.object(build_host.tempfile, "NamedTemporaryFile",
-                                        side_effect=OSError("read-only")):
-            self.assertTrue(build_host.unsettled(str(self.proc), True))
-
-    def test_without_a_swap_reading_pressure_alone_decides(self):
-        self.assertFalse(build_host.unsettled(str(self.proc), False))
-        self.assertTrue(build_host.unsettled(str(self.proc), True))
-
-    def test_an_extra_admission_is_logged_with_its_forecast(self):
-        self.memory(available=(2 * 4 + 8) * self.GiB)
-        build = self.held_build("logged", 2)
-        self.wait_for(lambda: self.started("logged"), "the build on extra shares")
-        self.assertEqual(self.finish(build, "logged")[0], 0)
-        log = Path(self.env["CAGENTS_BUILD_JOBSERVER"] + ".extra-shares.jsonl")
-        [entry] = [json.loads(line) for line in log.read_text().splitlines()]
-        self.assertEqual((entry["shares"], entry["extra"], entry["forecast"]), (2, 2, 8 * self.GiB))
-
-    def test_the_extra_admission_log_keeps_its_newest_lines(self):
-        with unittest.mock.patch.object(build_host, "EXTRA_LOG_BYTES", 1000):
-            for index in range(100):
-                build_host.log_extra_admission({"index": index})
-        log = Path(self.env["CAGENTS_BUILD_JOBSERVER"] + ".extra-shares.jsonl")
-        indices = [json.loads(line)["index"] for line in log.read_text().splitlines()]
-        self.assertLessEqual(len(log.read_bytes()), 1000)
-        self.assertEqual(indices, list(range(indices[0], 100)))
-
-    def test_a_build_waits_under_memory_pressure_and_starts_once_it_eases(self):
-        self.memory(pressure=5.0)
-        build = self.held_build("pressed", 1)
-        self.assert_waits("pressed", "an extra share was taken under memory pressure")
-        self.memory(pressure=1.0)
-        self.wait_for(lambda: self.started("pressed"), "the build once pressure eased")
-        self.assertEqual(self.finish(build, "pressed")[0], 0)
-
-    def test_without_memory_readings_no_extra_share_is_taken(self):
-        for missing in ("meminfo", "pressure/memory"):
-            with self.subTest(missing=missing):
-                self.memory(available=64 * self.GiB)
-                (self.proc / missing).unlink()
-                build = self.held_build(f"blind-{missing[:3]}", 1, "--wait-seconds", "1")
-                status, _stdout, stderr = self.finish(build)
-                self.assertEqual(status, 124, stderr)
-                self.assertFalse(self.started(f"blind-{missing[:3]}"))
-
-    def test_a_build_short_of_memory_keeps_its_place_at_the_head_of_the_line(self):
-        self.memory(available=(2 * 4 + 8) * self.GiB - 1)
-        head = self.held_build("head", 2)
-        self.wait_for(lambda: self.is_locked(f"{self.lock}.queue"), "the head")
-        behind = self.held_build("behind", 1)
-        self.wait_for(lambda: "lock" in Path(f"/proc/{behind.pid}/wchan").read_text(),
-                      "the smaller build to queue behind it")
-        # Memory enough for the smaller build alone goes to neither.
-        self.memory(available=(4 + 8) * self.GiB)
-        self.assert_waits("behind", "a smaller build overtook the head on extra shares")
-        self.assertFalse(self.started("head"))
-        self.memory(available=(2 * 4 + 8) * self.GiB)
-        self.wait_for(lambda: self.started("head"), "the head once memory allowed")
-        # The head holds both extra shares: the one behind waits for a share.
-        self.assert_waits("behind", "more shares were taken than the host and its extras have")
-        self.assertEqual(self.finish(head, "head")[0], 0)
-        self.wait_for(lambda: self.started("behind"), "the smaller build after the head")
-        self.assertEqual(self.finish(behind, "behind")[0], 0)
-        self.assertEqual([call["arguments"] for call in self.calls()], [["head"], ["behind"]])
-
-    def test_no_more_than_the_extra_shares_are_taken_however_much_memory_is_free(self):
-        first, second = self.held_build("first", 1), self.held_build("second", 1)
-        self.wait_for(lambda: self.started("first") and self.started("second"), "two extra shares")
-        third = self.held_build("third", 1)
-        self.assert_waits("third", "a third extra share was taken")
-        self.assertEqual(self.finish(first, "first")[0], 0)
-        self.wait_for(lambda: self.started("third"), "the third build once an extra share freed")
-        self.assertEqual([self.finish(build, name)[0] for build, name in
-                          ((second, "second"), (third, "third"))], [0, 0])
-
-    def test_extra_shares_are_taken_only_to_complete_a_build(self):
-        # One extra share is free and the other is another build's: taking
-        # the free one would leave this build holding it on memory it may
-        # not have when a second share frees.
-        other = self.hold(self.share(3))
-        build = self.held_build("pair", 2)
-        self.wait_for(lambda: self.is_locked(f"{self.lock}.queue"), "the build to queue")
-        self.assert_waits("pair", "a build started on one share of two")
-        self.assertFalse(self.is_locked(self.share(2)), "a partial extra share was held")
-        other.close()
-        self.wait_for(lambda: self.started("pair"), "the build once both extra shares freed")
-        self.assertEqual(self.finish(build, "pair")[0], 0)
-
-    def test_a_build_that_need_not_wait_takes_an_extra_share_only_if_memory_allows(self):
-        env = {"CAGENTS_BUILD_LOCK": str(self.lock), "CAGENTS_BUILD_SLOTS": str(self.slots),
-               "CAGENTS_BUILD_EXTRA_SHARES": "2", "CAGENTS_BUILD_SCOPE": "0",
-               "CAGENTS_BUILD_PROC": str(self.proc)}
-        said = io.StringIO()
-        with unittest.mock.patch.dict(os.environ, env), contextlib.redirect_stderr(said):
-            build = build_host.Build(1, None)
-            records = []
-            build.mark = lambda event, value: records.append((event, value))
-            self.memory(available=(4 + 8) * self.GiB - 1)
-            with self.assertRaises(build_host.Busy):
-                with build.admitted(queue_up=False):
-                    self.fail("admitted without the memory for an extra share")
-            self.assertFalse(self.is_locked(self.share(2)))
-            self.assertEqual(records, [("forecast_bytes", 4 * self.GiB), ("conditional_shares", 0),
-                                       ("conditional_blocker", "host_memory")])
-            records.clear()
-            self.memory(available=(4 + 8) * self.GiB)
-            with build.admitted(queue_up=False):
-                self.assertTrue(self.is_locked(self.share(2)))
-            self.assertFalse(self.is_locked(self.share(2)))
-            self.assertIn(("conditional_shares", 1), records)
-            self.assertNotIn(("conditional_blocker", "host_memory"), records)
-        self.assertIn("admitted on 1 extra build memory share", said.getvalue())
-
-    def test_background_admission_retries_only_for_swap_and_releases_its_locks(self):
-        self.holders[0].close()  # A two-share build needs one ordinary and one extra share.
-        vmstat = self.proc / "vmstat"
-        self.write(vmstat, "pswpin 0\n")
-        window = build_host.SWAP_WINDOW * 10**9
-        start = (1000 + build_host.SWAP_STALE + 1) * 10**9
-        for variation, elapsed in (("calm", window), ("deadline", window // 2),
-                                   ("queue", 250_000_000), ("pressure", 250_000_000),
-                                   ("no reading", window)):
-            with self.subTest(variation=variation):
-                now = 1000 * 10**9
-                deadline = start + elapsed if variation == "deadline" else None
-                self.memory()
-                self.write(vmstat, "pswpin 0\n")
-                holder = None
-
-                def sleep(seconds):
-                    nonlocal now, holder
-                    self.assertFalse(self.is_locked(f"{self.lock}.queue"))
-                    self.assertFalse(self.is_locked(self.share(0)))
-                    self.assertFalse(self.is_locked(self.share(2)))
-                    if variation == "queue":
-                        holder = self.hold(f"{self.lock}.queue")
-                    elif variation == "pressure":
-                        self.memory(pressure=5)
-                    elif variation == "no reading":
-                        self.write(vmstat, f"pswpin {start + window - now}\n")
-                    now += round(seconds * 10**9)
-
-                with unittest.mock.patch.dict(os.environ, self.env | {"CAGENTS_BUILD_YIELD": "1"}), \
-                        unittest.mock.patch.object(build_host.time, "monotonic_ns", lambda: now), \
-                        unittest.mock.patch.object(build_host.time, "monotonic", lambda: now / 1e9), \
-                        unittest.mock.patch.object(build_host.time, "sleep", sleep), \
-                        contextlib.redirect_stderr(io.StringIO()) as errors:
-                    build_host.unsettled(str(self.proc), False)
-                    now = start  # The last reading is stale when admission first checks it.
-                    build = build_host.Build(2, deadline)
-                    if variation == "calm":
-                        with build.admitted():
-                            self.assertTrue(self.is_locked(self.share(0)))
-                            self.assertTrue(self.is_locked(self.share(2)))
-                    else:
-                        with self.assertRaises(SystemExit) as stopped, build.admitted():
-                            self.fail("admitted without a usable swap reading")
-                        self.assertEqual(stopped.exception.code, 124)
-                        self.assertIn("build admission timed out" if variation == "deadline"
-                                      else "deferring background build", errors.getvalue())
-                if holder:
-                    holder.close()
-                self.assertEqual(now - start, elapsed)
-
-    def test_the_build_slices_room_under_its_cap_bounds_extra_shares(self):
-        stat = self.root / "memory.current"
-        budget = 32 * self.GiB
-        with unittest.mock.patch.object(build_host, "budget", return_value=budget):
-            for current, expected in ((budget - 8 * self.GiB, set()), (budget - 8 * self.GiB + 1, {"slice_memory"})):
-                with self.subTest(current=current):
-                    self.write(stat, str(current))
-                    with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
-                        self.assertEqual(build_host.memory_blockers(8 * self.GiB, str(stat)), expected)
-            with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
-                # A slice no build has started holds nothing; one where no
-                # user manager is, or an unreadable one, bars them.
-                (self.root / "manager/background.slice").mkdir(parents=True)
-                self.assertEqual(build_host.memory_blockers(
-                    8 * self.GiB, str(self.root / "manager/background.slice/builds.slice/memory.current")), set())
-                self.assertEqual(build_host.memory_blockers(
-                    8 * self.GiB, str(self.root / "elsewhere/background.slice/builds.slice/memory.current")),
-                    {"memory_unavailable"})
-                self.write(stat, "file 1\n")
-                self.assertEqual(build_host.memory_blockers(8 * self.GiB, str(stat)), {"memory_unavailable"})
-
-    def test_the_build_slice_credits_inactive_cache_the_trimmer_can_drop(self):
-        current = self.root / "memory.current"
-        budget = 32 * self.GiB
-        headroom = build_host.RECLAIM_HEADROOM + build_host.RECLAIM_SLACK
-        self.write(current, str(budget - 2 * self.GiB))
-        with unittest.mock.patch.object(build_host, "budget", return_value=budget), \
-                unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
-            # Without the credit, 30 GiB charged leaves room for only 2 of
-            # the 4 GiB forecast: 2 GiB of inactive cache past the trimmer's target fit it.
-            for inactive, expected in ((2 * self.GiB + headroom, set()),
-                                       (2 * self.GiB + headroom - 1, {"slice_memory"})):
-                with self.subTest(inactive=inactive):
-                    self.write(self.root / "memory.stat", f"active_file 1\ninactive_file {inactive}\n")
-                    self.assertEqual(build_host.memory_blockers(4 * self.GiB, str(current)), expected)
-
-    def test_admission_reports_overlapping_memory_limits(self):
-        stat = self.root / "memory.current"
-        self.write(stat, str(31 * self.GiB))
-        self.memory(available=12 * self.GiB, pressure=2)
-        with unittest.mock.patch.object(build_host, "budget", return_value=32 * self.GiB), \
-                unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
-            self.assertEqual(build_host.memory_blockers(8 * self.GiB, str(stat)),
-                             {"host_memory", "slice_memory", "pressure"})
-
-    def test_the_host_has_six_extra_shares_unless_its_share_count_is_configured(self):
-        for env, extra in (({}, 6), ({"CAGENTS_BUILD_SLOTS": "1"}, 0),
-                           ({"CAGENTS_BUILD_SLOTS": "1", "CAGENTS_BUILD_EXTRA_SHARES": "3"}, 3)):
-            with self.subTest(env=env), unittest.mock.patch.dict(os.environ, env, clear=True):
-                self.assertEqual(build_host.extra_share_count(), extra)
-
-    def test_a_configured_share_count_has_no_extra_shares_unless_they_are_set(self):
-        env = {key: value for key, value in self.env.items() if key != "CAGENTS_BUILD_EXTRA_SHARES"}
-        result = self.run_host("build", "--wait-seconds", "1", "--", str(self.cargo), "mutex", env=env)
-        self.assertEqual(result.returncode, 124, result.stderr)
-        self.assertEqual(self.calls(), [])
-        result = self.run_host("build", "--", "true", env=self.env | {"CAGENTS_BUILD_EXTRA_SHARES": "x"})
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("CAGENTS_BUILD_EXTRA_SHARES must be a whole number", result.stderr)
+        self.assertIn(int(result.stdout), range(2, max(2, memory * 3 // 4 // 2**32) + 1))
 
 
 class YieldingBuild(BuildHostFixture):
@@ -1520,6 +1062,7 @@ while True:
         self.signalled_at_its_start(lambda command: probe.run(command, self.env))
 
     def test_a_signal_while_waiting_ends_the_wait_and_releases_only_its_own(self):
+        self.env |= {"CAGENTS_BUILD_PASS_SECONDS": "0"}
         other = self.hold(self.lock)
         directory = self.root / "shims"
         directory.mkdir()
@@ -1664,21 +1207,13 @@ os.execvpe(command[0], command, os.environ)
             scope = root / "cgroup/build.slice"
             observed = []
             clock = iter((0,))
-            proc = root / "proc"
-            proc.mkdir()
-            (proc / "vmstat").write_text("pswpin 17\n")
-            jobserver = root / "jobserver"
             with unittest.mock.patch.object(build_host, "slice_directory", return_value=str(scope)), \
                     unittest.mock.patch.object(build_host.time, "monotonic", lambda: next(clock, 12)):
                 status = build_host.run(["/bin/sh", "-c", 'printf "17326080\\n" > "$TEST_PEAK_FILE"'],
-                                        {"PATH": f"{root}:{os.defpath}", "CAGENTS_BUILD_EXTRA_SHARES": "1",
-                                         "CAGENTS_BUILD_JOBSERVER": str(jobserver),
-                                         "CAGENTS_BUILD_PROC": str(proc)}, scoped=True,
+                                        {"PATH": f"{root}:{os.defpath}"}, scoped=True,
                                         sample_peak=observed.append)
             self.assertEqual(status, 0)
             self.assertEqual(observed, [17326080])
-            record = jobserver.with_suffix(".memory-calm.json")
-            self.assertEqual(json.loads(record.read_text())["pswpin"], 17)
 
     def test_the_scope_reports_memory_reclaim_cannot_free_rather_than_page_cache(self):
         with tempfile.TemporaryDirectory(prefix="build-peak-", dir="/var/tmp") as directory:
@@ -1716,7 +1251,7 @@ echo 0 > "${stat%/*}/memory.swap.current"
 sleep 0.6
 printf '93540\\n' > "$TEST_PEAK_FILE"
 """],
-                                        {"PATH": f"{root}:{os.defpath}", "CAGENTS_BUILD_EXTRA_SHARES": "0"}, scoped=True,
+                                        {"PATH": f"{root}:{os.defpath}"}, scoped=True,
                                         sample_peak=observed.append)
             self.assertEqual(status, 0)
             # Its highest anon + shmem + kernel less reclaimable slab, with

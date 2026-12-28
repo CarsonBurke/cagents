@@ -1,7 +1,37 @@
 use super::*;
 
 impl Cagents {
+    #[cfg(test)]
     pub(super) fn connect_chat_actor(
+        admission: super::super::workspace_model_sync::WorkspaceWriteAdmission,
+        endpoint: super::super::device_keys::PaneEndpoint,
+        session: chat::Session,
+        intent: chat::Intent,
+        source: Option<HostSessionProof>,
+        terminate_source: bool,
+        shared_attachment: Option<SharedChatAttachment>,
+        pane_start: Option<crate::terminal_ipc::PaneChatStart>,
+        resume_origin: Option<crate::terminal_ipc::PaneResumeOrigin>,
+        attach_history_resume: Option<bool>,
+        wake: impl Fn(Wake) + Clone + Send + Sync + 'static,
+    ) -> Result<ClientHandle, chat::StartFailure> {
+        Self::connect_chat_actor_with_environment(
+            admission,
+            endpoint,
+            session,
+            intent,
+            source,
+            terminate_source,
+            shared_attachment,
+            pane_start,
+            resume_origin,
+            attach_history_resume,
+            false,
+            wake,
+        )
+    }
+
+    pub(super) fn connect_chat_actor_with_environment(
         _admission: super::super::workspace_model_sync::WorkspaceWriteAdmission,
         endpoint: super::super::device_keys::PaneEndpoint,
         session: chat::Session,
@@ -12,6 +42,7 @@ impl Cagents {
         pane_start: Option<crate::terminal_ipc::PaneChatStart>,
         resume_origin: Option<crate::terminal_ipc::PaneResumeOrigin>,
         attach_history_resume: Option<bool>,
+        withhold_window_environment: bool,
         wake: impl Fn(Wake) + Clone + Send + Sync + 'static,
     ) -> Result<ClientHandle, chat::StartFailure> {
         let endpoint = endpoint?;
@@ -35,9 +66,17 @@ impl Cagents {
         } else if let Some(pane) = pane_start {
             ClientHandle::connect_in_pane(endpoint, pane, session, wake)
         } else if let Some(origin) = resume_origin {
-            ClientHandle::resume_in_pane(endpoint, origin, session, intent, wake)
+            if withhold_window_environment {
+                ClientHandle::resume_in_pane_without_window_environment(
+                    endpoint, origin, session, intent, wake,
+                )
+            } else {
+                ClientHandle::resume_in_pane(endpoint, origin, session, intent, wake)
+            }
         } else if let Some(recreate_reader) = attach_history_resume {
             history_resume::attach(endpoint, session, recreate_reader, wake)
+        } else if withhold_window_environment && source.is_none() && !terminate_source {
+            ClientHandle::connect_without_window_environment(endpoint, session, intent, wake)
         } else {
             ClientHandle::connect(endpoint, session, intent, source, terminate_source, wake)
         }
@@ -525,18 +564,20 @@ impl Cagents {
         target: Target,
         account: Option<Account>,
     ) -> Task<Message> {
-        self.start_chat_draft_as(target, account, TerminalId::new())
+        self.start_chat_draft_as(target, account, false, TerminalId::new())
     }
 
     /// Starts the draft under `id`, the identity its account was routed and
-    /// reserved for.
+    /// reserved for. `permissions_read` says that `account`'s configuration was
+    /// read and can start the draft as it shows.
     pub(super) fn start_chat_draft_as(
         &mut self,
         target: Target,
         account: Option<Account>,
+        permissions_read: bool,
         id: TerminalId,
     ) -> Task<Message> {
-        self.start_chat_draft_with(target, account, draft_start_backend(), id)
+        self.start_chat_draft_with(target, account, permissions_read, draft_start_backend(), id)
     }
 
     #[cfg(test)]
@@ -546,13 +587,14 @@ impl Cagents {
         account: Option<Account>,
         backend: Option<(String, String, String)>,
     ) -> Task<Message> {
-        self.start_chat_draft_with(target, account, backend, TerminalId::new())
+        self.start_chat_draft_with(target, account, false, backend, TerminalId::new())
     }
 
     fn start_chat_draft_with(
         &mut self,
         target: Target,
         account: Option<Account>,
+        permissions_read: bool,
         backend: Option<(String, String, String)>,
         id: TerminalId,
     ) -> Task<Message> {
@@ -789,7 +831,9 @@ impl Cagents {
             let kept = self.decline_send(target, reason, note);
             return Task::batch([check, kept]);
         } else if automatic_account
-            && matches!(provider, Provider::Claude | Provider::Codex)
+            // A Codex draft's other account is read while it is routed, and
+            // only a read-only mode is named for its start.
+            && provider == Provider::Claude
             && matches!(
                 recipe_permission_mode(recipe, provider),
                 PermissionPreview::ReadConfig
@@ -804,7 +848,7 @@ impl Cagents {
             // can't keep as it is can still start on its own. A mode drafts
             // don't offer can't be asked of the other account at all.
             if !draft_permission_modes(provider).contains(&shown) {
-                return self.start_chat_draft_with(target, None, backend, id);
+                return self.start_chat_draft_with(target, None, false, backend, id);
             }
             clear_draft_permission_override(recipe, provider);
             if backend.is_some() {
@@ -922,6 +966,8 @@ impl Cagents {
             attachments,
             model,
             expected_permission,
+            unnamed_arguments: None,
+            unread_account: automatic_account && !permissions_read,
             automatic_account,
         };
         if let Some((shown, account)) = verify_route {
@@ -937,8 +983,20 @@ impl Cagents {
     /// project where the person wants to be asked.
     pub(super) fn checkpoint_draft_start(
         &mut self,
-        pending: DraftStartCheckpoint,
+        mut pending: DraftStartCheckpoint,
     ) -> Task<Message> {
+        // The draft was read some time ago, and Codex may have been told to
+        // trust its project since. What reads "Read only" starts that way. On
+        // an account whose configuration nobody read, the mode is only checked
+        // once Codex reports it.
+        if !pending.unread_account {
+            let shown = self
+                .chat_runtime(pending.target)
+                .and_then(|runtime| runtime.chosen_permission_mode());
+            let launch = &mut pending.candidate.launch;
+            pending.unnamed_arguments =
+                name_shown_read_only(&mut launch.recipe, launch.provider, shown);
+        }
         match self.check_project_trust(pending) {
             Ok(checking) => checking,
             Err(pending) => self.save_draft_start(*pending),
@@ -1020,7 +1078,7 @@ impl Cagents {
         cosmic::task::future(async move {
             let resolution = tokio::task::spawn_blocking(move || {
                 cagents_conversation_history::remote::remembered_draft_permission(
-                    launch, preference,
+                    launch, preference, true,
                 )
             })
             .await
@@ -1083,7 +1141,7 @@ impl Cagents {
             Err(error) => {
                 tracing::warn!(%error, "could not check the Device account's draft permissions");
                 if self.draft_can_stay(target) {
-                    return self.start_routed_draft(target, None, checkpoint.candidate.id);
+                    return self.start_routed_draft(target, None, false, checkpoint.candidate.id);
                 }
                 return self.decline_send(target, SendRefusal::DevicePermissionUnconfirmed, "The device couldn't check the available account's permissions. Your message wasn't sent.");
             }
@@ -1091,7 +1149,7 @@ impl Cagents {
         let effective = resolution.mode.as_deref();
         if !draft_permission_preserves_authority(provider, Some(&shown), effective) {
             if self.draft_can_stay(target) {
-                return self.start_routed_draft(target, None, checkpoint.candidate.id);
+                return self.start_routed_draft(target, None, false, checkpoint.candidate.id);
             }
             return self.decline_send(target, SendRefusal::PermissionModeChanged, "The available account couldn't keep this draft's permissions. Your message wasn't sent.");
         }
@@ -1194,7 +1252,7 @@ impl Cagents {
         if let Some(shown_mode) = shown.as_deref() {
             if !draft_permission_preserves_authority(provider, Some(shown_mode), effective) {
                 if account.is_some() && self.draft_can_stay(target) {
-                    return self.start_routed_draft(target, None, checkpoint.candidate.id);
+                    return self.start_routed_draft(target, None, false, checkpoint.candidate.id);
                 }
                 let note = if account.is_some() {
                     "The available account couldn't keep this draft's permissions. Your message wasn’t sent."
@@ -1665,6 +1723,7 @@ impl Cagents {
                     .environment
                     .contains_key(REMEMBERED_DRAFT_PERMISSION))
             .then(|| pending.source.launch.recipe.clone()),
+            unnamed_arguments: pending.unnamed_arguments,
             draft: pending.candidate.clone(),
             shared_source: (!allow_local).then(|| CardKind::Chat(pending.source.clone())),
             chosen,
@@ -1762,9 +1821,14 @@ impl Cagents {
             }
             Some(CardRuntime::Chat(runtime)) => {
                 let readiness = runtime.readiness(false, fresh);
+                let crashed = runtime.resumes_after_stop();
                 runtime.hold_update_resume(held);
                 let target = runtime.target;
                 self.persist();
+                // It stopped by itself, so only the reader starts it again.
+                if crashed {
+                    return Some(Task::none());
+                }
                 Some(match readiness {
                     stopped::Readiness::Recovers(press) => {
                         if waiting_for_workspace {
@@ -1942,7 +2006,15 @@ impl Cagents {
             let readiness = self
                 .chat_card_runtime_mut(target)
                 .filter(|runtime| !runtime.followups.is_empty())
-                .map(|runtime| runtime.readiness(false, fresh));
+                .map(|runtime| {
+                    if runtime.resumes_after_stop() {
+                        // It stopped by itself, so only the reader starts
+                        // it again.
+                        stopped::Readiness::Cannot
+                    } else {
+                        runtime.readiness(false, fresh)
+                    }
+                });
             match readiness {
                 Some(stopped::Readiness::Cannot) => {}
                 Some(stopped::Readiness::Recovers(press)) => {
@@ -2644,6 +2716,29 @@ impl Cagents {
         self.restore_unadmitted_first_send(rollback.composer, rollback.shared_source)
     }
 
+    /// Puts the first message of draft `card` back in its composer, as
+    /// [`Runtime::unqueue`] does. The draft is saved again without a mode only
+    /// its start named; a shared one goes back to what its pane still holds.
+    pub(super) fn unqueue_draft(&mut self, card: CardId) -> Option<chat::Session> {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
+            return None;
+        };
+        let named = runtime
+            .queued
+            .as_ref()
+            .filter(|queued| queued.unnamed_arguments.is_some() && queued.shared_source.is_none())
+            .map(|queued| queued.draft.clone());
+        let draft = runtime.unqueue()?;
+        // Another window may have changed the saved draft since.
+        if named.is_some_and(|named| {
+            matches!(self.card_state(card).map(|state| &state.kind),
+                Some(CardKind::Chat(saved)) if *saved == named)
+        }) {
+            self.replace_chat_conversation(card, draft.clone());
+        }
+        Some(draft)
+    }
+
     /// Takes back a first message its conversation does not have yet.
     ///
     /// A start still under way is abandoned, which retires whatever it
@@ -2673,7 +2768,9 @@ impl Cagents {
                 .device_draft_recipe
                 .as_ref()
                 .map(|_| queued.draft.clone());
-            let draft = runtime.unqueue().expect("cancel has a queued draft");
+            let draft = self
+                .unqueue_draft(target.card)
+                .expect("cancel has a queued draft");
             self.chat_ui.admission_holds.remove(&target.card);
             if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.remove(&target.card)
                 && attempt.reopening_admission.is_none()
@@ -3215,10 +3312,41 @@ impl Cagents {
                 }
                 self.chat_send(target, Command::SetPermissionMode { mode }, false)
             }
+            IdleResumeAction::AllowEdits => {
+                // The chat may be back in another mode than it was left in.
+                if !self.edits_still_offered(target) {
+                    return Task::none();
+                }
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.mode_to_remember = None;
+                }
+                let mode = EDITING_MODE.to_owned();
+                self.chat_send(target, Command::SetPermissionMode { mode }, false)
+            }
+            IdleResumeAction::Edit(edited) => self.ask_edited(target, edited),
             IdleResumeAction::Command(command) => {
                 self.handle_chat_ui(Action::Command(target, command))
             }
         }
+    }
+
+    /// Whether "Allow edits", drawn or pressed a while ago, still changes
+    /// nothing else about `target`'s permissions. The composer says so if not.
+    pub(super) fn edits_still_offered(&mut self, target: Target) -> bool {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return false;
+        };
+        let offered = runtime.offers_edits();
+        // Pressed twice, it has done its work.
+        if !offered && runtime.chosen_permission_mode() != Some(EDITING_MODE) {
+            // Closed, so the note shows.
+            runtime.permission_picker = false;
+            runtime.composer_actions = false;
+            runtime.note_attempt(
+                "Allow edits no longer fits this chat's permissions, so they didn't change. Choose them in the permissions menu.",
+            );
+        }
+        offered
     }
 
     /// Sends a model or permission `command` chosen in `target`'s pane, or
@@ -3524,6 +3652,12 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        // Nothing goes to a chat that is on its way back.
+        if runtime.commands.awaits_chat()
+            || (runtime.reconnects_quietly() && !runtime.commands.only_reads_history())
+        {
+            return Task::none();
+        }
         // What the daemon last said is open, which may not be shown yet.
         let open = runtime
             .handle()
@@ -3680,8 +3814,8 @@ impl Cagents {
         })
     }
 
-    /// Asks the daemon what became of `target`'s messages that it has yet to
-    /// be asked about, instead of ever sending one again by itself.
+    /// Asks the daemon what became of `target`'s messages not confirmed that
+    /// it has yet to be asked about, none of which goes again by itself.
     pub(super) fn ask_unconfirmed(&mut self, target: Target) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
@@ -3734,7 +3868,8 @@ impl Cagents {
     /// A visible streaming conversation brings several actions per
     /// presentation: its wake, then the layouts, prose and Find work the new
     /// text starts. Each confines itself to the conversation's own runtime
-    /// unless it changes the facts [`ProjectionInputs`] holds, so it reports
+    /// unless it changes the facts [`ProjectionInputs`] holds, or its row no
+    /// longer says what the runtime does, so it otherwise reports
     /// [`Projection::Unchanged`] then, rather than rebuilding every card's
     /// sidebar row and chrome. `None` leaves the update's own choice.
     pub(in crate::app) fn update_chat_ui(
@@ -3747,11 +3882,16 @@ impl Cagents {
         let card = scope.card(self).cloned();
         let before = ProjectionInputs::capture(self, scope);
         let task = self.handle_chat_ui(action);
-        let projection = before.projection(
-            &ProjectionInputs::capture(self, scope),
-            card.as_ref(),
-            scope.card(self),
-        );
+        let outdated = matches!(scope, LocalScope::Card(card) if self.chat_row_outdated(card));
+        let projection = if outdated {
+            Projection::Full
+        } else {
+            before.projection(
+                &ProjectionInputs::capture(self, scope),
+                card.as_ref(),
+                scope.card(self),
+            )
+        };
         (task, Some(projection))
     }
 
@@ -3875,15 +4015,19 @@ impl Cagents {
                 .iter()
                 .map(|message| message.id.clone())
                 .collect();
-            if !self.returned_chat_queue(card, key) {
+            let returned = self.returned_chat_queue(card, key)
+                || self.settle_queue_under_other_ids(card, &receipt.source, key);
+            let unreturned = self.take_unreturned_messages(&receipt.source, receipt.messages);
+            if !returned && !unreturned.is_empty() {
                 if RecoveredDelivery::for_provider_exit(receipt.source.launch.provider)
                     == RecoveredDelivery::Uncertain
                 {
                     delivery = RecoveredDelivery::Uncertain;
                 }
-                messages.extend(receipt.messages);
-                self.checkpoint_returned_chat_queue(card, key, card);
+                messages.extend(unreturned);
             }
+            let conversation = kept_draft::QueueConversation::of(&receipt.source);
+            self.checkpoint_returned_chat_queue(card, key, card, conversation);
             releases.push((receipt.source, key, ids));
         }
 
@@ -3956,14 +4100,14 @@ impl Cagents {
     pub(super) fn restore_authenticated_chat_exit_queue(
         &mut self,
         card: CardId,
-        source: TerminalId,
-        provider: Provider,
+        session: &chat::Session,
         messages: &[chat::QueuedMessage],
     ) {
+        let source = session.id;
         let key = completed_queue_key(source, messages);
         let returned = key.is_some_and(|key| self.returned_chat_queue(card, key));
         let complete = messages.iter().all(|message| message.editable);
-        let delivery = RecoveredDelivery::for_provider_exit(provider);
+        let delivery = RecoveredDelivery::for_provider_exit(session.launch.provider);
         let runtime = match self.cards.get_mut(&card) {
             Some(CardRuntime::Chat(runtime)) => Some(runtime),
             _ => self.chat_ui.parked.get_mut(&card),
@@ -3985,7 +4129,8 @@ impl Cagents {
                 .settle_waiting(card, |id| messages.iter().any(|message| message.id == id));
         }
         if !returned && let Some(key) = key {
-            self.checkpoint_returned_chat_queue(card, key, card);
+            let conversation = kept_draft::QueueConversation::of(session);
+            self.checkpoint_returned_chat_queue(card, key, card, conversation);
         }
         // Save the recovered composer before Ready or a later close can
         // change the original descriptor.
@@ -4009,7 +4154,29 @@ impl Cagents {
         }
     }
 
+    /// `action` for the chat as it is now, where it was typed just as its chat
+    /// came back. Dropped, the next Enter would send the message without it.
+    /// What moves the caret or steps through the message goes along, so that
+    /// what follows lands where it was typed. A Send doesn't: it was for the
+    /// connection it was pressed under.
+    fn follow_typing(&self, mut action: Action) -> Action {
+        if let Action::Composer(target, _)
+        | Action::ComposerUp(target)
+        | Action::ComposerCursor(target, _)
+        | Action::ComposerUndo(target, _)
+        | Action::HistoryOlder(target)
+        | Action::HistoryNewer(target)
+        | Action::AcceptSuggestion(target, _) = &mut action
+            && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card)
+            && runtime.typed_as == Some(*target)
+        {
+            *target = runtime.target;
+        }
+        action
+    }
+
     pub(in crate::app) fn handle_chat_ui(&mut self, action: Action) -> Task<Message> {
+        let action = self.follow_typing(action);
         if let Some(sent) = self.send_quick_chat(&action) {
             return sent;
         }

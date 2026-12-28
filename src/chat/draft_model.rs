@@ -17,19 +17,16 @@ use std::path::{Path, PathBuf};
 
 /// The model `recipe` itself or `provider`'s settings on this machine start it
 /// on, as they spell it; `None` where they leave it to the provider's default.
-pub fn configured(recipe: &LaunchRecipe, provider: Provider) -> Option<String> {
+///
+/// `project_off` tells whether the project is turned off (in which case project
+/// settings files are ignored); it is only consulted for Claude.
+pub fn configured(
+    recipe: &LaunchRecipe,
+    provider: Provider,
+    project_off: impl FnOnce() -> bool,
+) -> Option<String> {
     (provider == Provider::Claude)
-        .then(|| {
-            // A chat starts without the files of a project that is off.
-            // Settings that can't be read may say so of any.
-            let off = crate::instance::settings_path()
-                .and_then(|path| crate::project_trust::readable(crate::settings::read_file(&path)))
-                .is_none_or(|settings| {
-                    let home = recipe.environment.get("HOME").map(Path::new);
-                    crate::project_trust::is_off_around(&recipe.working_directory, home, &settings)
-                });
-            claude_configured(recipe, claude_managed_directory(), off)
-        })
+        .then(|| claude_configured(recipe, claude_managed_directory(), project_off()))
         .flatten()
 }
 
@@ -111,6 +108,17 @@ fn primary_checkout(directory: &Path) -> Option<PathBuf> {
         .is_some_and(|name| name == ".git")
         .then(|| git.common.parent().map(Path::to_path_buf))
         .flatten()
+}
+
+/// Names Claude Code always takes, for whichever model each means now. Its
+/// list can have one of them only as its default's label.
+const CLAUDE_ALIASES: [&str; 6] = ["opus", "sonnet", "haiku", "fable", "best", "opusplan"];
+
+/// Whether Claude Code takes `model` without listing it: an alias or a full
+/// ID, either with a context size.
+pub fn claude_takes_unlisted(model: &str) -> bool {
+    let bare = model.split_once('[').map_or(model, |(bare, _)| bare);
+    model.contains("claude") || CLAUDE_ALIASES.contains(&bare)
 }
 
 /// The one of `models` that `configured` means. Settings take a listed
@@ -247,7 +255,7 @@ mod tests {
             assert_eq!(fixture.configured(), None, "{settings}");
         }
         fixture.write("account/settings.json", r#"{"model":"haiku"}"#);
-        assert_eq!(configured(&fixture.recipe, Provider::Codex), None);
+        assert_eq!(configured(&fixture.recipe, Provider::Codex, || false), None);
     }
 
     #[test]

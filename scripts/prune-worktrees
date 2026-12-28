@@ -27,6 +27,11 @@ A linked worktree is eligible for removal only when ALL of the following hold:
 - it has no ignored files, such as .env, outside folders that tools recreate,
   such as target/ and node_modules/. docs/configuration.md explains how to
   change the list of those;
+- something in each such folder named build/, coverage/ or dist/ shows that a
+  tool made it, such as compiled files or source maps, and no file directly in
+  it is of a kind people write, such as notes.md or .env. Your own files deeper
+  in such a folder, or of other kinds, aren't noticed once a tool has built
+  there. Folders the clone's own list names go by their name alone;
 - it has nothing else its status leaves out: a repository inside such a folder,
   files marked assume-unchanged or skip-worktree, or refs under refs/worktree/;
 - no commit it moved away from, by a reset, an amend, a rebase or leaving a
@@ -110,6 +115,50 @@ DISPOSABLE_DIRECTORIES = (
     ".parcel-cache",
     "coverage",
 )
+# Of those, the ones named by ordinary words, by which a person may keep files
+# of their own. The app also asks this of target/, but executables that a build
+# on another host brings back into one carry no mark of the tool that made them.
+AMBIGUOUS_DIRECTORIES = ("build", "coverage", "dist")
+# What tells whether a tool made such a directory, as the app does before it
+# deletes a finished worktree by itself: the lists and rules of
+# crates/cagents-host/src/host/work/removal/generated.rs.
+MADE_FILES = (
+    "CACHEDIR.TAG",
+    ".rustc_info.json",
+    "CMakeCache.txt",
+    "build.ninja",
+    "lcov.info",
+    "coverage-final.json",
+    "coverage-summary.json",
+    "clover.xml",
+    "cobertura-coverage.xml",
+    ".resultset.json",
+    ".last_run.json",
+    "asset-manifest.json",
+)
+MADE_KINDS = ("class", "o", "obj", "pyc", "whl", "tsbuildinfo")
+# Kinds of files that people write, and that tools seldom leave at the top of
+# what they make.
+WRITTEN_KINDS = (
+    "md", "txt", "rst", "adoc", "org", "tex", "doc", "docx", "odt", "rtf", "csv", "tsv", "xls",
+    "xlsx", "ods", "ipynb", "sql", "py", "sh", "bash", "zsh", "fish", "ps1", "bat", "rb", "pl",
+    "lua", "rs", "go", "java", "kt", "swift", "c", "cc", "cpp", "h", "hpp", "cs", "ts", "tsx",
+    "jsx", "vue", "svelte", "toml", "yaml", "yml", "ini", "conf", "env", "pem", "key", "patch",
+    "diff", "drawio", "psd", "fig", "sketch",
+)
+# Files of those kinds that tools do leave there: they show nothing either way.
+MADE_ANYWAY = (
+    "robots.txt",
+    "3rdpartylicenses.txt",
+    "install_manifest.txt",
+    "config.h",
+    "builder-debug.yml",
+    "latest.yml",
+    "config.yaml",
+    "checksums.txt",
+)
+# How many entries of one directory are read to find out.
+MADE_LIMIT = 10_000
 SHOWN_NAMES = 3
 
 
@@ -290,11 +339,12 @@ def is_clean_worktree(path: Path) -> bool:
     return result.returncode == 0 and result.stdout == ""
 
 
-def disposable_directories(repo: Path) -> frozenset[str]:
-    """Return the names of the ignored directories a removal may delete without asking."""
+def disposable_directories(repo: Path) -> frozenset[str] | None:
+    """Return the names somebody listed for this clone of the ignored
+    directories a removal may delete without asking, or None for the default."""
     result = run_git(repo, "config", "--local", "--get", DISPOSABLE_CONFIG)
     if result.returncode == 1:
-        return frozenset(DISPOSABLE_DIRECTORIES)
+        return None
     if result.returncode != 0:
         raise RuntimeError(f"Could not read {DISPOSABLE_CONFIG}: {result.stderr.strip()}")
     try:
@@ -315,10 +365,90 @@ def shown_names(names: list[str]) -> str:
     return f"{shown} and {len(names) - SHOWN_NAMES} more" if len(names) > SHOWN_NAMES else shown
 
 
+def is_made(name: str) -> bool:
+    """Whether only a tool names a file so."""
+    if name in MADE_FILES:
+        return True
+    stem, dot, kind = name.rpartition(".")
+    if not dot:
+        return False
+    if kind == "map":
+        # A source map is named after what it maps, unlike a game's map.
+        return "." in stem
+    if kind in ("ts", "mts", "cts"):
+        return stem.endswith(".d")
+    if kind in ("js", "mjs", "css"):
+        return is_hash(re.split(r"[-.]", stem)[-1])
+    return kind in MADE_KINDS
+
+
+def is_hash(part: str) -> bool:
+    """Whether `part` of a name is what a bundler makes of a file's content, rather than a word or a date."""
+    return (
+        re.fullmatch(r"[0-9A-Za-z]{8,}", part) is not None
+        and re.search(r"[0-9]", part) is not None
+        and (re.search(r"[A-Z]", part) is not None or re.fullmatch(r"[0-9]*[a-f][0-9a-f]*", part) is not None)
+    )
+
+
+def is_written(name: str) -> bool:
+    """Whether a file by this name is of a kind that people write."""
+    if (
+        name in MADE_ANYWAY
+        or name.endswith((".LICENSE.txt", "_checksums.txt"))
+        or (name.startswith("latest-") and name.endswith(".yml"))
+    ):
+        return False
+    _, dot, kind = name.rpartition(".")
+    return name.startswith(".env") or (dot != "" and kind.lower() in WRITTEN_KINDS)
+
+
+def maybe_handmade(path: Path, directory: str) -> str | None:
+    """Say why the build directory `directory` of the worktree `path` may hold a
+    person's files, or None when a tool made it or there is nothing in it but
+    folders and what tools install.
+
+    Raises OSError where a directory in it can't be read."""
+    # What a package manager or an interpreter put there says nothing about the
+    # directory around it.
+    foreign = frozenset(DISPOSABLE_DIRECTORIES) - {*AMBIGUOUS_DIRECTORIES, "target"}
+    made = False
+    empty = True
+    left = MADE_LIMIT
+    level = [path / directory]
+    top = True
+    while level:
+        below: list[Path] = []
+        for current in level:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    left -= 1
+                    if left < 0:
+                        return f"too many files to tell whether a tool made them ({shown_names([directory])})"
+                    if entry.is_dir(follow_symlinks=False):
+                        made |= entry.name.startswith("bdist.")
+                        if entry.name not in foreign:
+                            below.append(Path(entry.path))
+                        continue
+                    empty = False
+                    if is_made(entry.name):
+                        made = True
+                    elif top and is_written(entry.name):
+                        return f"a file somebody may have written ({shown_names([directory + entry.name])})"
+        if made:
+            return None
+        level = below
+        top = False
+    return None if empty else f"files that nothing shows a tool made ({shown_names([directory])})"
+
+
 def lost_with_worktree(
-    repo: Path, path: Path, disposable: frozenset[str], base_ref: str | None
+    repo: Path, path: Path, disposable: frozenset[str] | None, base_ref: str | None
 ) -> str | None:
-    """Say what removing `path` would lose that its status leaves out, or None when that is nothing."""
+    """Say what removing `path` would lose that its status leaves out, or None when that is nothing.
+
+    `disposable` is what `disposable_directories` returned."""
+    names = frozenset(DISPOSABLE_DIRECTORIES) if disposable is None else disposable
     # A directory by itself here is one an ignore pattern names, so a tool
     # may have filled it. `ls-files --directory` would also list build/ where
     # only build/.env is ignored.
@@ -330,7 +460,7 @@ def lost_with_worktree(
     built: list[str] = []
     kept: list[str] = []
     for entry in ignored:
-        (built if entry.endswith("/") and Path(entry).name in disposable else kept).append(entry)
+        (built if entry.endswith("/") and Path(entry).name in names else kept).append(entry)
     if kept:
         return f"ignored files ({shown_names(kept)})"
 
@@ -341,6 +471,17 @@ def lost_with_worktree(
                 return f"a repository inside ({shown_names([os.path.relpath(root, path)])})"
     if unreadable:
         return "ignored files unreadable"
+    # Whoever listed the names has said that nothing of theirs is there.
+    if disposable is None:
+        for directory in built:
+            if Path(directory).name not in AMBIGUOUS_DIRECTORIES:
+                continue
+            try:
+                doubt = maybe_handmade(path, directory)
+            except OSError:
+                return "ignored files unreadable"
+            if doubt is not None:
+                return doubt
 
     # A lowercase tag is assume-unchanged. S is skip-worktree, whose file a
     # sparse checkout leaves out: one that is there may have been edited.
@@ -851,7 +992,7 @@ class PartlyRemoved(RuntimeError):
 
 
 def remove_worktree(
-    repo: Path, item: WorktreeDecision, disposable: frozenset[str], base_ref: str | None
+    repo: Path, item: WorktreeDecision, disposable: frozenset[str] | None, base_ref: str | None
 ) -> None:
     # Re-check active processes, HEAD SHA, and unsaved files immediately
     # before removing each worktree so concurrent commits or processes

@@ -14,6 +14,9 @@ use cosmic::widget::text_editor::{Action, Content, Cursor, Edit};
 use std::ops::{Deref, DerefMut, Range};
 use std::sync::{Arc, Mutex, PoisonError};
 
+/// What a person reads for [`quotation::REPORTED`], which stays in the message.
+const EDIT: &str = "an agent’s edit";
+
 /// One quote, with the text it was read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Quote {
@@ -100,8 +103,18 @@ impl Quote {
     }
 
     /// Its first line, which the message says before what is quoted.
-    pub fn heading(&self) -> &str {
-        self.raw.lines().next().unwrap_or_default()
+    pub fn heading(&self) -> String {
+        let Range { start, end } = self.comparison;
+        let rest = self.raw[end..].lines().next().unwrap_or_default();
+        format!("{}{}{rest}", &self.raw[..start], self.comparison())
+    }
+
+    /// What the lines are of, as a person reads it.
+    fn comparison(&self) -> &str {
+        match &self.raw[self.comparison.clone()] {
+            quotation::REPORTED => EDIT,
+            comparison => comparison,
+        }
     }
 
     /// The number of the pull request it is from.
@@ -135,7 +148,7 @@ impl Quote {
                 Quoted::Lines => {}
             }
         }
-        let comparison = &self.raw[self.comparison.clone()];
+        let comparison = self.comparison();
         let comparison = comparison
             .strip_prefix("the ")
             .and_then(|kind| kind.strip_suffix(" changes"))
@@ -574,6 +587,30 @@ mod tests {
         assert_eq!(&**quotes[1].code(), "```");
         assert_eq!(quotes[1].note(), Some("The first 1 of 3 lines."));
         assert_eq!(quotes[1].name(), "a, in b.rs, old line 7, commit 12ab");
+    }
+
+    /// The message keeps the words that tell a quote from the person's own,
+    /// also to a service of another version.
+    #[test]
+    fn a_quoted_edit_is_named_plainly_and_sent_as_before() {
+        for (reference, place) in [
+            ("src/a.rs:4", "line 4, an agent’s edit"),
+            ("src/a.rs", "an agent’s edit"),
+        ] {
+            let text = quotation::about(reference, quotation::REPORTED, "rs", "x\n");
+            assert!(text.starts_with(&format!("About {reference}, in a reported edit:\n")));
+            let mut composer = composer("");
+            assert!(composer.quote(&text));
+            let quote = &composer.quotes()[0];
+            assert_eq!(quote.subject(), Quoted::Lines);
+            assert_eq!(quote.place(), place);
+            assert_eq!(quote.name(), format!("src/a.rs, {place}"));
+            assert_eq!(
+                quote.heading(),
+                format!("About {reference}, in an agent’s edit:")
+            );
+            assert_eq!(composer.text().trim_end(), text.trim_end());
+        }
     }
 
     /// Whatever is folded, saving or sending the message gives the same text.

@@ -101,4 +101,22 @@ class InlineRunsTest {
         assertFalse(isWebAddress("/etc/passwd"))
         assertFalse(isWebAddress("javascript:alert(1)"))
     }
+
+    @Test
+    fun aMessageStartsOnOneLineWithoutItsMarks() {
+        assertEquals("Suite passes All 12 tests pass, in ci.yml", openingWords("## Suite passes\n\n**All 12**\ntests pass, in `ci.yml`"))
+        assertEquals("first second", openingWords("- first\n- second"))
+        assertEquals("", openingWords("---"))
+        assertTrue(openingWords("word ".repeat(1000)).length <= 300)
+    }
+
+    @Test
+    fun aMessageDoesNotRepeatItsSummary() {
+        val summary = "Agent \"Check `links`\" failed"
+        assertEquals("the glossary is missing", openingWords("Agent \"Check `links`\" failed: the glossary is missing", after = summary))
+        assertEquals("", openingWords(summary, after = summary))
+        assertEquals("All 12.", openingWords("Suite passes. All 12.", after = "Suite passes"))
+        assertEquals("Agents failed", openingWords("Agents failed", after = "Agent"))
+        assertEquals("The glossary is missing", openingWords("The glossary is missing", after = summary))
+    }
 }

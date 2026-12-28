@@ -27,7 +27,7 @@ use crate::{
             ShutdownOutcome, ShutdownPreflight, TerminalDescriptor, TerminalSnapshot,
             TerminalVisibility,
             client_session::{DeadlineReader, DeadlineWriter, connect_until},
-            read_frame, write_frame,
+            write_frame,
         },
     },
     workspace_model::{ModelEdit, ModelProject, WorkspaceModel, canonical_repository},
@@ -53,6 +53,8 @@ pub mod transcript_output;
 mod typing;
 pub use typing::TypedOnce;
 
+#[cfg(test)]
+use crate::terminal_ipc::read_frame;
 #[cfg(test)]
 use handshake::HandshakePolicy;
 #[cfg(target_os = "linux")]
@@ -174,7 +176,7 @@ pub enum ControlError {
     Configure(#[source] io::Error),
     #[error(transparent)]
     Frame(#[from] FrameError),
-    #[error("the daemon did not answer within {}", reply_budget(*timeout))]
+    #[error("{}", unanswered(*timeout))]
     ReplyTimeout {
         timeout: Duration,
         #[source]
@@ -295,6 +297,13 @@ pub fn is_daemon_stopping(code: ProtocolErrorCode, message: &str) -> bool {
         && message.starts_with(crate::terminal_ipc::DAEMON_STOPPING)
 }
 
+/// Whether a refusal is that of a daemon that has yet to finish taking over
+/// from another, given before it did anything.
+fn is_daemon_taking_over(code: ProtocolErrorCode, message: &str) -> bool {
+    code == ProtocolErrorCode::TerminalUnavailable
+        && message == crate::terminal_ipc::DAEMON_TAKING_OVER
+}
+
 /// Whether the daemon wrote this refusal for the person to act on. Its other
 /// answers may pass on a store, file or parse error in that error's own words.
 pub fn written_for_a_person(code: ProtocolErrorCode, message: &str, retryable: bool) -> bool {
@@ -355,11 +364,24 @@ impl ControlError {
             Self::Remote { code, message, .. } | Self::ConnectionRejected { code, message, .. } => {
                 *code == ProtocolErrorCode::DaemonShutdownCommitted
                     || is_daemon_stopping(*code, message)
-                    || *code == ProtocolErrorCode::TerminalUnavailable
-                        && message == crate::terminal_ipc::DAEMON_TAKING_OVER
+                    || is_daemon_taking_over(*code, message)
             }
             _ => self.is_connection_closed(),
         }
+    }
+
+    /// Whether the daemon refused before it did anything because it is still
+    /// taking up the sessions an earlier one left. The same daemon does what
+    /// was asked once it is done with them.
+    ///
+    /// [`Self::ConnectionRejected`] answers no request in particular, so it
+    /// doesn't say that of one.
+    pub fn is_taking_over(&self) -> bool {
+        matches!(
+            self,
+            Self::Remote { code, message, retryable: true }
+                if is_daemon_taking_over(*code, message)
+        )
     }
 
     /// Whether the connection to the daemon or remote device was lost, timed
@@ -396,8 +418,7 @@ impl ControlError {
             Self::Remote { code, message, .. } => {
                 *code == ProtocolErrorCode::DaemonShutdownCommitted
                     || is_daemon_stopping(*code, message)
-                    || *code == ProtocolErrorCode::TerminalUnavailable
-                        && message == crate::terminal_ipc::DAEMON_TAKING_OVER
+                    || is_daemon_taking_over(*code, message)
             }
             _ => false,
         }
@@ -432,9 +453,10 @@ impl ControlError {
         }
     }
 
-    /// [`Self::reason`] for a command. A window recognizes a lost connection by
-    /// the transport's words and explains it in its own; on a terminal they
-    /// would be all there is, and say nothing of what became of the request.
+    /// [`Self::reason`] for a command, or a pane that shows nothing else. A
+    /// window recognizes a lost connection by the transport's words and
+    /// explains it in its own; on a terminal they would be all there is, and
+    /// say nothing of what became of the request.
     pub fn told(&self) -> String {
         match self {
             Self::NotSent(error) if error.is_connection_closed() => {
@@ -489,19 +511,39 @@ impl RequestDeadline {
 
 /// Why a request a person is waiting on did not complete, separating the
 /// daemon's refusals before it did anything, after which the same request may
-/// be sent again, from every other failure.
+/// be sent again, and reply timeouts after the request reached the daemon from
+/// every other failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RequestError {
     #[error(transparent)]
     Refused(Refusal),
+    /// The request reached the background service, which had not answered when
+    /// the wait ended; the work may still be running and finish on its own.
+    #[error("{0}")]
+    TimedOut(String),
     #[error("{0}")]
     Failed(String),
+}
+
+impl RequestError {
+    /// Classifies an error that happened before the request was sent (such as
+    /// connecting or authenticating), so a timeout there is never reported as
+    /// work still running on the daemon.
+    pub fn before_send(error: ControlError) -> Self {
+        match error.refusal() {
+            Some(refusal) => Self::Refused(refusal),
+            None => Self::Failed(error.reason()),
+        }
+    }
 }
 
 impl From<ControlError> for RequestError {
     fn from(error: ControlError) -> Self {
         match error.refusal() {
             Some(refusal) => Self::Refused(refusal),
+            None if matches!(error, ControlError::ReplyTimeout { .. }) => {
+                Self::TimedOut(error.reason())
+            }
             None => Self::Failed(error.reason()),
         }
     }
@@ -4825,18 +4867,14 @@ fn write_frame_for<T: serde::Serialize>(
 
 /// Reads a daemon's message as a daemon of `protocol` encoded it, which is
 /// older than this one when it is an update source.
-fn read_frame_from<T: serde::de::DeserializeOwned>(
-    protocol: u16,
-    reader: &mut impl std::io::Read,
-) -> Result<Option<T>, crate::terminal_ipc::FrameError> {
-    crate::terminal_ipc::decoding_from(protocol, || read_frame(reader))
-}
-
 fn read_server_frame_from(
     protocol: u16,
     reader: &mut impl std::io::Read,
 ) -> Result<Option<ServerEnvelope>, FrameError> {
-    let mut envelope: Option<ServerEnvelope> = read_frame_from(protocol, reader)?;
+    use crate::terminal_ipc::{decoding_from, named};
+
+    let frame = decoding_from(protocol, || named::read_response(reader))?;
+    let mut envelope = frame.map(named::Frame::baseline).transpose()?;
     if let Some(envelope) = &mut envelope
         && envelope.version == protocol
         && let ServerMessage::Error(error) = &mut envelope.message
@@ -4856,6 +4894,28 @@ pub(crate) fn reply_budget(timeout: Duration) -> String {
     } else {
         format!("{seconds:.1} s")
     }
+}
+
+/// What a request that got no reply within `timeout` reports, in the words the
+/// window's notice about the background service uses too.
+pub fn unanswered(timeout: Duration) -> String {
+    format!(
+        "the background service did not answer within {}",
+        reply_budget(timeout)
+    )
+}
+
+/// Whether `message` tells of a request that got no reply, as [`unanswered`]
+/// does. A device, a daemon or an update of an older version says it of "the
+/// daemon". Either may begin a sentence.
+pub fn says_unanswered(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "the background service did not answer within",
+        "the daemon did not answer within",
+    ]
+    .iter()
+    .any(|unanswered| message.contains(unanswered))
 }
 
 fn reply_error(error: FrameError, timeout: Option<Duration>) -> ControlError {

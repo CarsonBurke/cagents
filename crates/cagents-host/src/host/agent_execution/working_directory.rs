@@ -252,13 +252,16 @@ pub(in crate::host) fn open_for_start(
 ) -> Result<Opened, String> {
     let path = &agent.spec.target.directory;
     let directory = open(path)?;
-    let judged = if matches!(agent.origin, Origin::Automation { .. }) {
+    let (judged, project_agnostic) = if let Origin::Automation { id } = agent.origin {
         let current =
             AutomationDirectoryIdentity::capture(&directory).map_err(|error| error.to_string())?;
-        let recorded = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .automation_agent_directory(agent.id)?;
+        let (recorded, project_agnostic) = {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                registry.automation_agent_directory(agent.id)?,
+                registry.automation_is_project_agnostic(id)?,
+            )
+        };
         if let Some(recorded) = recorded {
             let matches = if recorded.has_fingerprint() {
                 recorded.matches(&current)
@@ -277,7 +280,7 @@ pub(in crate::host) fn open_for_start(
                 });
             }
         }
-        Judged::Automation(current)
+        (Judged::Automation(current), project_agnostic)
     } else {
         let found = identity(&directory)?;
         if registry
@@ -291,13 +294,18 @@ pub(in crate::host) fn open_for_start(
                 judged: None,
             });
         }
-        Judged::Agent(found)
+        (Judged::Agent(found), false)
     };
-    let projects = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .projects()?;
-    judge(path, &directory, &agent.spec.target.repository, &projects)?;
+    if project_agnostic {
+        let exact = identity(&directory)?;
+        reopen(path, exact)?;
+    } else {
+        let projects = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .projects()?;
+        judge(path, &directory, &agent.spec.target.repository, &projects)?;
+    }
     Ok(Opened {
         directory,
         judged: Some((agent.id, judged)),
@@ -346,12 +354,38 @@ pub(in crate::host) fn for_launch(
     // A conversation the agent took over where it already ran keeps that
     // directory. It is judged as the agent's own is; the record stays the
     // agent's own, which the agent service's prompts still require.
-    let projects = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .projects()?;
+    let project_agnostic = match agent.origin {
+        Origin::Automation { id } => registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .automation_is_project_agnostic(id)?,
+        _ => false,
+    };
+    let directory = if project_agnostic {
+        let has_parent = path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir));
+        if !path.is_absolute() || has_parent || !path.starts_with(&agent.spec.target.directory) {
+            return Err(format!(
+                "{} is outside this bot's workspace {}",
+                path.display(),
+                agent.spec.target.directory.display()
+            ));
+        }
+        // Verify the bot's approved workspace root itself has not been replaced.
+        let _ = open_for_start(registry, &agent)?;
+        let directory = open(path)?;
+        let judged = identity(&directory)?;
+        reopen(path, judged)?
+    } else {
+        let projects = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .projects()?;
+        admit(path, &agent.spec.target.repository, &projects)?
+    };
     Ok(Some(Opened {
-        directory: admit(path, &agent.spec.target.repository, &projects)?,
+        directory,
         judged: None,
     }))
 }

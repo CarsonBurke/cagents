@@ -97,7 +97,7 @@ impl Codex {
             self.stop_active_items(step);
             return;
         }
-        self.compaction_item = None;
+        self.compaction.clear_running();
         for (id, mut item) in std::mem::take(&mut self.active_items) {
             let command = matches!(item.content, ItemContent::Command { .. });
             if (!command || (stopped && !self.terminals.holds(&id)))

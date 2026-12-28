@@ -7,7 +7,9 @@ use cosmic::iced::{Pixels, alignment};
 
 /// The line's height, kept for as long as the content overflows, so that
 /// scrolling to the end moves nothing under it.
-const NOTICE_HEIGHT: f32 = design::LINE_CAPTION + space::XXS;
+fn notice_height() -> f32 {
+    design::line_caption() + space::XXS
+}
 
 /// Says under a vertical scrollable how much of it is still out of view.
 ///
@@ -62,11 +64,11 @@ struct Reach {
 }
 
 /// The widget's state: its content's reach, and the notice it last drew
-/// with that notice's width, measured once as its words change.
+/// with that notice's width, measured once as its words or the typography change.
 #[derive(Default)]
 struct State {
     reach: Reach,
-    notice: std::cell::RefCell<Option<(String, f32)>>,
+    notice: std::cell::RefCell<Option<(String, u64, f32)>>,
 }
 
 #[derive(Default)]
@@ -153,10 +155,13 @@ impl<Message> Widget<Message, Theme, Renderer> for MoreBelow<'_, Message> {
             content = self.content.as_widget_mut().layout(
                 child,
                 renderer,
-                &limits.shrink(Size::new(0.0, NOTICE_HEIGHT)),
+                &limits.shrink(Size::new(0.0, notice_height())),
             );
             reach = self.reach(child, Layout::new(&content), renderer);
-            size = Size::new(content.size().width, content.size().height + NOTICE_HEIGHT);
+            size = Size::new(
+                content.size().width,
+                content.size().height + notice_height(),
+            );
         }
         tree.state.downcast_mut::<State>().reach = reach;
         layout::Node::with_children(size, vec![content])
@@ -260,7 +265,7 @@ impl<Message> Widget<Message, Theme, Renderer> for MoreBelow<'_, Message> {
         let bounds = layout.bounds();
         let line = Rectangle {
             y: content.bounds().y + content.bounds().height,
-            height: NOTICE_HEIGHT,
+            height: notice_height(),
             ..bounds
         };
         let Some(clip) = line.intersection(viewport) else {
@@ -269,9 +274,9 @@ impl<Message> Widget<Message, Theme, Renderer> for MoreBelow<'_, Message> {
         fn notice<C>(content: C) -> Text<C> {
             Text {
                 content,
-                bounds: Size::new(f32::INFINITY, design::LINE_CAPTION),
-                size: Pixels(design::TEXT_CAPTION),
-                line_height: text::LineHeight::Absolute(Pixels(design::LINE_CAPTION)),
+                bounds: Size::new(f32::INFINITY, design::line_caption()),
+                size: Pixels(design::text_caption()),
+                line_height: text::LineHeight::Absolute(Pixels(design::line_caption())),
                 font: cosmic::font::default(),
                 align_x: text::Alignment::Left,
                 align_y: alignment::Vertical::Bottom,
@@ -281,16 +286,17 @@ impl<Message> Widget<Message, Theme, Renderer> for MoreBelow<'_, Message> {
             }
         }
         let words = (self.notice)(below);
+        let typography = design::typography_epoch();
         let natural = {
             let mut measured = state.notice.borrow_mut();
             match measured.as_ref() {
-                Some((said, width)) if *said == words => *width,
+                Some((said, set_in, width)) if *said == words && *set_in == typography => *width,
                 _ => {
                     use text::Paragraph as _;
                     let width =
                         <Renderer as text::Renderer>::Paragraph::with_text(notice(words.as_str()))
                             .min_width();
-                    *measured = Some((words.clone(), width));
+                    *measured = Some((words.clone(), typography, width));
                     width
                 }
             }
@@ -389,7 +395,7 @@ mod tests {
         assert_eq!((size.height, reach), (150.0, Reach::default()));
 
         let (size, reach) = laid_out(500.0, 0.0);
-        let overflow = 500.0 - (200.0 - NOTICE_HEIGHT);
+        let overflow = 500.0 - (200.0 - notice_height());
         assert_eq!(size.height, 200.0);
         assert_eq!(
             reach,

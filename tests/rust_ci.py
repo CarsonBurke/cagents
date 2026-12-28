@@ -3,15 +3,19 @@
 import contextlib
 from datetime import datetime, timezone
 import hashlib
+import http.server
 import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import tomllib
 import unittest
 from unittest import mock
@@ -27,6 +31,7 @@ import warm_target as warm  # noqa: E402
 ci = script_loader.load_repo_script(ROOT, "scripts/rust-ci", name="rust_ci", register=False)
 WORKFLOW = (ROOT / ".github/workflows/rust.yml").read_text()
 COMPILE_WORKFLOW = (ROOT / ".github/workflows/rust-compile.yml").read_text()
+MACOS_WORKFLOW = (ROOT / ".github/workflows/rust-macos.yml").read_text()
 SHA = "a" * 40
 
 
@@ -61,49 +66,8 @@ class Planning(unittest.TestCase):
     def needed(self, event, lanes="", sha="", **environment):
         return [lane for lane in ci.LANES if ci.needed(lane, event, lanes, sha, environment)]
 
-    def of_main(self, conclusion, **left):
-        """Which lanes a run of main tests, or what refuses each, after a `Rust compile` run that ended in CONCLUSION
-        and LEFT these verdicts, None for one GitHub refuses; with what it printed, by lane."""
-        class Kept:
-            def read(self, path):
-                lane = re.fullmatch(r"actions/runs/9/artifacts\?name=rust-compile-(\w+)-2", path)[1]
-                if left.get(lane, "") is None:
-                    raise warm.Cold("HTTP 502")
-                return {"artifacts": [lane] if lane in left else []}
-
-            def download(self, lane, path):
-                with zipfile.ZipFile(path, "w") as packed:
-                    packed.writestr("verdict.json", json.dumps({"sha": SHA, "lane": lane, "result": left[lane][0], "step": left[lane][1],
-                                                                "diagnostics": ["said"], "failed_tests": []}))
-
-        event = self.repo / "event.json"
-        event.write_text(json.dumps({"workflow_run": {"id": 9, "run_attempt": 2, "head_sha": SHA, "conclusion": conclusion,
-                                                      "html_url": "https://github.example/runs/9"}}))
-        answers, said = {}, {}
-        for lane in ci.LANES:
-            with mock.patch.object(ci.warm_target, "GitHub", return_value=Kept()), contextlib.redirect_stderr(io.StringIO()) as printed:
-                try:
-                    answers[lane] = ci.needed(lane, "workflow_run", "", "", {"GITHUB_EVENT_PATH": str(event)})
-                except ci.Refused as error:
-                    answers[lane] = str(error)
-            said[lane] = printed.getvalue()
-        return answers, said
-
-    def test_a_commit_of_main_that_compiled_runs_every_lane(self):
-        self.assertEqual(self.of_main("success"), (dict.fromkeys(ci.LANES, True), dict.fromkeys(ci.LANES, "")))
-
-    def test_a_commit_of_main_that_did_not_runs_the_lanes_that_do(self):
-        # Warnings and what only the shipped executable lacks leave the tests to run, and
-        # so does a lane whose verdict says nothing of the code, is missing or can't be read.
-        for others in ({"cli": ("passed", None), "ui": ("failed", "lint"), "host": ("failed", "shipped")}, {"cli": ("none", "setup"), "ui": None}):
-            with self.subTest(others=others):
-                answers, said = self.of_main("failure", editor=("failed", "check"), **others)
-                refusal = f"the editor lane does not compile at {SHA}, as https://github.example/runs/9 says"
-                self.assertEqual(answers, dict.fromkeys(ci.LANES, True) | {"editor": refusal})
-                self.assertEqual(json.loads(said["editor"]), {"sha": SHA, "lane": "editor", "result": "none", "step": "compile",
-                                                              "diagnostics": [], "failed_tests": []})
-                self.assertEqual({lane for lane in ci.LANES if "to see whether it compiles" in said[lane]},
-                                 {lane for lane in ci.LANES if lane != "editor" and not others.get(lane)})
+    def test_a_commit_of_main_runs_every_lane(self):
+        self.assertEqual(self.needed("push"), list(ci.LANES))
 
     def test_only_scripts_the_lane_is_known_to_use_stay_in_its_checkout(self):
         self.assertEqual(ci.hide_scripts(self.repo, "editor"), ["scripts/install-ceditor", "scripts/release"])
@@ -141,7 +105,7 @@ class Planning(unittest.TestCase):
             self.assertEqual(shown.getvalue(), "")
 
     def test_any_other_event_is_refused(self):
-        for event in ("push", "pull_request", "pull_request_target"):
+        for event in ("workflow_run", "pull_request", "pull_request_target"):
             with self.subTest(event=event), self.assertRaises(ci.Refused):
                 self.needed(event)
 
@@ -151,7 +115,7 @@ class Requests(unittest.TestCase):
     OLD = "b" * 40
 
     def setUp(self):
-        self.runs, self.repository = [], "CarsonBurke/cagents"
+        self.runs, self.repository, self.workflow = [], "CarsonBurke/cagents", "rust.yml"
         self.sent, self.asked, self.now = [], [], 1_800_000_000
         self.head, self.refuse = SHA, lambda path: None
 
@@ -192,7 +156,7 @@ class Requests(unittest.TestCase):
         elif path.endswith("/jobs"):
             answer = {"jobs": next(run["jobs"] for run in self.runs if str(run["id"]) == path.split("/")[-2])}
         else:
-            self.assertEqual(path, "actions/workflows/rust.yml/runs")
+            self.assertEqual(path, f"actions/workflows/{self.workflow}/runs")
             asked.pop("per_page")
             asked["head_branch"] = asked.pop("branch", None)
             answer = {"workflow_runs": [run for run in self.runs if all(
@@ -357,6 +321,34 @@ class Requests(unittest.TestCase):
             self.assertIn('places={"ui": "place-3"}', self.sent[0])
             self.assertEqual(self.cancelled(), [replaced["id"]])
 
+    def test_a_check_for_a_mac_takes_its_turn_where_the_fewest_others_do(self):
+        self.workflow = "rust-macos.yml"
+        ask = ci.MacosRequests(ROOT)
+        for busy, place in ([], "mac-1"), (["mac-1"], "mac-2"), (["mac-1", "mac-2", "mac-2"], "mac-1"):
+            with self.subTest(busy=busy):
+                self.runs.clear(), self.sent.clear()
+                self.add(["cli"], "completed", "success", title="Rust for a Mac in mac-1")
+                for taken in busy:
+                    self.add(["cli"], title=f"Rust for a Mac in {taken}")
+                ask.start("fix/it")
+                self.assertEqual(self.sent, [["workflow", "run", "rust-macos.yml", "-R", ci.REPOSITORY, "--ref", "fix/it",
+                                              "-f", f"place={place}"]])
+
+    def test_a_lane_is_judged_by_its_build_and_test_steps(self):
+        def job(conclusion, *ended, status="completed"):
+            return {"status": status, "conclusion": conclusion, "steps": [
+                {"name": name, "conclusion": end} for name, end in zip(("Set up job", "Build and lint", "Test"), ended)]}
+        for verdict, *said in (("passed", "success", "success", "success", "success"),
+                               ("failed", "failure", "success", "failure", "skipped"),
+                               ("failed", "failure", "success", "success", "failure"),
+                               (None, "success", "success", "skipped", "skipped"),    # nothing to do
+                               (None, "failure", "failure"),
+                               (None, "failure", "success", None, None),              # its machine was lost
+                               (None, "cancelled", "success", "cancelled", "skipped")):
+            with self.subTest(said=said):
+                self.assertEqual(ci.verdict_of(job(*said)), verdict)
+        self.assertEqual(ci.verdict_of(job(None, "success", status="in_progress")), "running")
+
     def test_the_steps_a_request_judges_a_job_by_are_the_workflows(self):
         for step in (ci.PLAN_STEP, *ci.RUST_STEPS):
             self.assertIn(f"- name: {step}\n", WORKFLOW)
@@ -420,6 +412,66 @@ class Running(unittest.TestCase):
                 self.assertEqual(command, ["check" if word == "test" else word for word in tests if word != "--no-fail-fast"])
                 self.assertNotIn("--allow-warnings", command)
 
+    def macos(self, *endings):
+        """What `macos` ends with and prints when the lanes end as ENDINGS say: (status, log)."""
+        endings, commands = iter(endings), []
+
+        def run(command, log, environment):
+            commands.append((command, environment))
+            status, text = next(endings)
+            log.write_text(text)
+            return status
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, \
+                mock.patch.dict(os.environ, {"RUST_CI_OUT": out, "GITHUB_STEP_SUMMARY": f"{out}/summary"}), \
+                mock.patch.object(ci, "lane_environment", lambda lane: {
+                    "LANE": lane, "CARGO_BUILD_JOBS": "2", "RUSTC_WORKSPACE_WRAPPER": "clippy-driver"}), \
+                mock.patch.object(ci, "run", run), contextlib.redirect_stdout(io.StringIO()) as shown:
+            status = ci.main(["macos"])
+            self.assertIn("### macos: ", Path(out, "summary").read_text())
+        # As scripts/land-pr reads it from the job's log.
+        return status, ci.landing().sentinel.github_runs.rust_verdict(shown.getvalue()), commands
+
+    ERROR = "error[E0433]: cannot find `Ordering`\n  --> src/lib.rs:3:9\n"
+
+    def test_what_ships_for_a_mac_compiles_as_its_mise_task_compiles_it(self):
+        status, found, commands = self.macos((0, ""), (0, "warning: unused\n --> src/lib.rs:1:1\n"), (0, ""))
+        self.assertEqual((status, found["result"], found["diagnostics"]), (0, "passed", []))
+        tasks = tomllib.loads((ROOT / "mise.toml").read_text())
+        for (command, environment), lane in zip(commands, ("cli", "host", "ui"), strict=True):
+            self.assertEqual(tasks["tasks"][f"check:macos:{lane}"]["run"].partition("exec ")[2],
+                             f'scripts/check-macos {{{{vars.{lane}}}}} "$@"')
+            self.assertEqual(command, [str(ROOT / "scripts/check-macos"), "--gate", "cargo",
+                                       *tasks["vars"][lane].split(), "--lib", "--bins"])
+            self.assertEqual(environment, {"LANE": lane, "CARGO_BUILD_JOBS": str(os.cpu_count())})
+
+    def test_only_an_error_in_the_code_fails_the_check_for_a_mac(self):
+        status, found, commands = self.macos((101, "warning: unused\n --> src/a.rs:1:1\n" + self.ERROR), (101, self.ERROR), (0, ""))
+        self.assertEqual((status, found["result"], len(commands)), (1, "failed", 3))
+        self.assertEqual(found["diagnostics"], [{"level": "error", "message": "cannot find `Ordering`", "path": "src/lib.rs", "line": 3}])
+        for case, ending in {
+                "a build script's tool failed": (101, "error: failed to run custom build command for `ghostty-vt-sys`\n"),
+                "a killed compiler": (101, self.ERROR + "process didn't exit successfully: `rustc` (signal: 9, SIGKILL: kill)\n"),
+                "a dependency's output that doesn't fit": (101, "error[E0514]: found crate `os` compiled by another\n --> src/lib.rs:1:1\n"),
+                "Cargo never ran": (2, self.ERROR)}.items():
+            with self.subTest(case):
+                status, found, _ = self.macos((0, ""), ending, (0, ""))
+                self.assertEqual((status, found["result"], found["diagnostics"]), (1, "none", []))
+
+    def test_the_check_for_a_mac_can_run_without_the_build_gate(self):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as folder:
+            scripts = Path(folder, "scripts")
+            scripts.mkdir()
+            shutil.copy(ROOT / "scripts/check-macos", scripts)
+            (scripts / "cargo-lane").write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            (scripts / "cargo-lane").chmod(0o755)
+
+            def lane(*arguments):
+                return subprocess.run([str(scripts / "check-macos"), *arguments], capture_output=True, text=True, check=True).stdout.split("\n")
+            self.assertEqual(lane("--locked")[:3], ["clippy", "--target", "aarch64-apple-darwin"])
+            gated = lane("--gate", "my cargo", "--locked", "--lib")
+            self.assertEqual(gated[:4], ["--allow-warnings", "--gate", "my cargo", "check"])
+            self.assertEqual(gated[-3:], ["--locked", "--lib", ""])
+
     def test_the_build_leaves_warnings_to_the_test_step_which_fails_on_them(self):
         commands = []
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, \
@@ -429,7 +481,7 @@ class Running(unittest.TestCase):
             self.assertEqual([ci.main([step, "cli"]) for step in ("build", "test")], [7, 7])
         (build_log, build), (test_log, test) = commands
         self.assertEqual((build_log, test_log), ("build.log", "test.log"))
-        # The tests, and not the build, run below the user's own systemd manager.
+        # The tests, and not this lane's build, run below the user's own systemd manager.
         self.assertEqual(test[:len(ci.USER_SCOPE)], list(ci.USER_SCOPE))
         test = test[len(ci.USER_SCOPE):]
         self.assertEqual(test[-2:], ["--", "--show-output"])
@@ -438,6 +490,38 @@ class Running(unittest.TestCase):
         self.assertEqual([word for word in build if word not in ("--allow-warnings", "--no-run")], ci.lane_command(ROOT, "cli"))
         self.assertLess(build.index("--allow-warnings"), build.index("test"))
         self.assertEqual(build[-1], "--no-run")
+
+    def test_only_the_build_of_ui_is_kept_from_taking_all_of_the_machines_memory(self):
+        limit = [*ci.USER_SCOPE, "--property=MemoryMax=87%"]
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, mock.patch.dict(os.environ, {"RUST_CI_OUT": out}), \
+                mock.patch.object(ci, "lane_environment", lambda lane: {}), \
+                mock.patch.object(ci, "MEMINFO", Path(out, "no-meminfo")), mock.patch.object(ci, "run", return_value=7) as run:
+            for lane in ci.LANES:
+                with self.subTest(lane=lane):
+                    self.assertEqual(ci.main(["build", lane]), 7)
+                    self.assertEqual(run.call_args.args[0], [*(limit if lane == "ui" else ()),
+                                                             *ci.lane_command(ROOT, lane, "--allow-warnings"), "--no-run"])
+
+    def test_a_failed_build_says_that_processes_were_killed_for_memory(self):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as out:
+            vmstat = Path(out, "vmstat")
+
+            def build(status, before, after):
+                vmstat.write_text(before)
+                written = []
+                with mock.patch.dict(os.environ, {"RUST_CI_OUT": out}), mock.patch.object(ci, "VMSTAT", vmstat), \
+                        mock.patch.object(ci, "MEMINFO", Path(out, "no-meminfo")), \
+                        mock.patch.object(ci, "lane_environment", lambda lane: {}), \
+                        mock.patch.object(ci, "_write_stdout", lambda data: written.append(data.decode())), \
+                        mock.patch.object(ci, "run", lambda *_: vmstat.write_text(after) and status):
+                    self.assertEqual(ci.main(["build", "ui"]), status)
+                return written
+
+            self.assertEqual(build(101, "pgfault 9\noom_kill 2\n", "pgfault 12\noom_kill 5\n"),
+                             ["rust-ci: the kernel killed 3 processes for memory during the build\n"])
+            self.assertEqual(build(101, "oom_kill 2\n", "oom_kill 2\n"), [])
+            self.assertEqual(build(0, "oom_kill 2\n", "oom_kill 5\n"), [])
+            self.assertEqual(build(101, "pgfault 9\n", "pgfault 9\n"), [])
 
     def test_the_host_tests_get_the_daemon_built_for_them(self):
         runs = []
@@ -555,6 +639,9 @@ print("said by", os.path.basename(sys.argv[0]))
                 # What the build scripts take for "leave the checkout's commit alone".
                 self.assertEqual((environment["CAGENTS_BUILD_METADATA_SUPPLIED"], environment["CAGENTS_BUILD_METADATA"]), ("1", ""))
                 self.assertEqual(ci.JOBS["ui"], 2)
+                # Only where fewer compilers run than there are cores.
+                self.assertEqual([ci.lane_environment(lane).get("CAGENTS_COMPILER_TOKENS") for lane in ("ui", "host", "cli")],
+                                 [str(ci.COMPILER_TOKENS)] * 2 + [None])
                 self.assertLessEqual(int(ci.lane_environment("ui")["CARGO_BUILD_JOBS"]), 2)
                 self.assertEqual(environment["RUSTC_WORKSPACE_WRAPPER"], str(driver))
                 self.assertTrue(os.access(environment["RUSTC_WRAPPER"], os.X_OK))
@@ -859,8 +946,8 @@ class Verdicts(unittest.TestCase):
 
     def test_a_run_of_main_fails_on_a_skipped_check_and_a_dispatch_only_says_so(self):
         skipped = {"result": "passed", "stopped": [], "skipped_tests": [{"test": "a::b", "says": "skipped: no keyring"}]}
-        for event, found, status in (("workflow_run", skipped, 1), ("workflow_dispatch", skipped, 0),
-                                     ("workflow_run", skipped | {"skipped_tests": []}, 0)):
+        for event, found, status in (("push", skipped, 1), ("workflow_dispatch", skipped, 0),
+                                     ("push", skipped | {"skipped_tests": []}, 0)):
             with self.subTest(event=event, found=found), mock.patch.object(ci, "verdict", return_value=found), \
                     mock.patch.dict(os.environ, RUST_CI_OUT=str(self.out), GITHUB_EVENT_NAME=event), \
                     contextlib.redirect_stdout(io.StringIO()):
@@ -928,7 +1015,7 @@ class Verdicts(unittest.TestCase):
 
         # `verdict` CLI writes retried-report.json and sets GITHUB_OUTPUT retried=true.
         gh_out = self.out / "gh_output"
-        with mock.patch.dict(os.environ, RUST_CI_OUT=str(self.out), GITHUB_EVENT_NAME="workflow_run",
+        with mock.patch.dict(os.environ, RUST_CI_OUT=str(self.out), GITHUB_EVENT_NAME="push",
                              GITHUB_OUTPUT=str(gh_out)), contextlib.redirect_stdout(io.StringIO()):
             os.environ.pop("GITHUB_STEP_SUMMARY", None)
             self.assertEqual(ci.main(["verdict", "cli"]), 0)
@@ -994,7 +1081,7 @@ class Verdicts(unittest.TestCase):
         with mock.patch.object(ci, "run", side_effect=fake_run), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(ci.run_retry("cli", ["cargo", "test"], self.out, {}, entries), 0)
         gh_out = self.out / "gh_output"
-        with mock.patch.dict(os.environ, RUST_CI_OUT=str(self.out), GITHUB_EVENT_NAME="workflow_run",
+        with mock.patch.dict(os.environ, RUST_CI_OUT=str(self.out), GITHUB_EVENT_NAME="push",
                              GITHUB_OUTPUT=str(gh_out)), contextlib.redirect_stdout(io.StringIO()):
             os.environ.pop("GITHUB_STEP_SUMMARY", None)
             self.assertEqual(ci.main(["verdict", "cli"]), 1)
@@ -1123,11 +1210,6 @@ class Verdicts(unittest.TestCase):
 KEEPING = ["Pack the build output for later runs", "Keep the build output"]
 
 
-# That a run tests main: a push's commit was checked, and none after it was tested yet.
-OF_MAIN = ("contains(fromJSON('[\"success\", \"failure\"]'), github.event.workflow_run.conclusion) && github.event.workflow_run.event == 'push' "
-           "&& (github.event.workflow_run.run_attempt == 1 || github.event.workflow_run.head_sha == github.sha)")
-
-
 def steps(workflow=WORKFLOW):
     """The WORKFLOW's steps, by name: each one's text."""
     return dict(re.findall(r"^      - name: (.+)\n((?:(?!      - name: ).*\n)*)", workflow, re.MULTILINE))
@@ -1142,7 +1224,7 @@ def step_script(name):
 class Workflow(unittest.TestCase):
     def test_it_runs_for_main_and_dispatches_with_nothing_to_steal(self):
         triggers = WORKFLOW[WORKFLOW.index("\non:"):WORKFLOW.index("\npermissions:")]
-        self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["workflow_run", "workflow_dispatch"])
+        self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["push", "workflow_dispatch"])
         self.assertEqual(re.findall(r"permissions:\n((?:  +.+\n)+)", WORKFLOW), ["  contents: read\n  # To start from what an earlier run of main built.\n  actions: read\n"])
         self.assertNotIn("secrets.", WORKFLOW)
         self.assertNotIn("actions/cache", WORKFLOW)
@@ -1162,19 +1244,20 @@ class Workflow(unittest.TestCase):
                                        "Keep the build output"})
         self.assertLessEqual(sum(limits.values()) + 5, int(job))
 
-    def test_main_is_tested_at_each_commit_that_was_checked_and_no_other(self):
-        self.assertIn("  workflow_run:\n    workflows:\n      - Rust compile\n    types:\n      - completed\n    branches:\n      - main\n", WORKFLOW)
-        self.assertTrue(COMPILE_WORKFLOW.startswith("name: Rust compile\n"))
-        [condition] = re.findall(r"^    if: >-\n((?:      .+\n)+)", WORKFLOW, re.MULTILINE)
-        self.assertEqual(" ".join(condition.split()), f"github.event_name == 'workflow_dispatch' || {OF_MAIN}")
+    def test_main_is_tested_beside_its_compile_check_at_the_same_pushes(self):
+        def push(workflow):
+            return re.search(r"^  push:\n(?:    .*\n)+", workflow, re.MULTILINE)[0]
+
+        self.assertEqual(push(WORKFLOW), push(COMPILE_WORKFLOW))
+        self.assertIn("    branches:\n      - main\n", push(WORKFLOW))
+        self.assertNotRegex(WORKFLOW, r"(?m)^    if:")
 
     def test_every_job_tests_the_commit_its_run_is_named_after(self):
-        self.assertIn("      TESTED: ${{ github.event.workflow_run.head_sha || github.sha }}\n", WORKFLOW)
+        self.assertIn("      TESTED: ${{ github.sha }}\n", WORKFLOW)
         self.assertEqual(re.findall(r"^\s*ref: (.+)$", WORKFLOW, re.MULTILINE), ["${{ env.TESTED }}"])
         self.assertIn('test "$(git rev-parse HEAD)" = "$TESTED"\n', steps()["Verify the source remains unchanged"])
         [title] = re.findall(r"^run-name: >-\n((?:  .+\n)+)", WORKFLOW, re.MULTILINE)
-        self.assertEqual(" ".join(title.split()), "${{ github.event_name == 'workflow_run' && format(github.event.workflow_run.conclusion == 'failure' "
-                                                  "&& 'Rust at {0}, where it compiles' || 'Rust at {0}', github.event.workflow_run.head_sha) "
+        self.assertEqual(" ".join(title.split()), "${{ github.event_name == 'push' && format('Rust at {0}', github.sha) "
                                                   "|| inputs.places && format('Rust in {0}', inputs.places) || 'Rust' }}")
 
     def test_no_run_step_expands_what_a_caller_wrote(self):
@@ -1360,6 +1443,15 @@ class Workflow(unittest.TestCase):
                 self.assertTrue(any(line.startswith("rm -f ") and line.endswith("/mnt/cagents-ci-swapfile") for line in recorded), recorded)
                 self.assertEqual(leftover, [])
 
+        # Turns zswap on last, once it knows how to compress; a kernel without it still gets the swap.
+        for fail_step in ("", "tee", "sysctl"):
+            with self.subTest(fail_step=fail_step):
+                code, _, recorded, leftover = run_swap(["/dev/sdb1 ext4 70000 {mnt}"], fail_cmd=fail_step)
+                self.assertEqual((code, len(leftover)), (0, 1))
+                self.assertEqual([line.rsplit("/", 1)[1] for line in recorded if line.startswith("tee ")],
+                                 ["compressor", "max_pool_percent", "enabled"])
+                self.assertIn("sysctl vm.page-cluster=0 vm.swappiness=100", recorded)
+
         # Skips cleanly without failing when no local disk has enough room or swapfile already exists.
         code, out, recorded, _ = run_swap(["/dev/loop0 ext4 90000 {loop_dir}", "/dev/sda1 ext4 4096 {disk_root}"])
         self.assertEqual(code, 0)
@@ -1405,7 +1497,7 @@ class Workflow(unittest.TestCase):
             self.assertEqual(conditions.pop(name), [f"always() && {needed}"])
         self.assertIn("        id: verdict\n", steps()["Record the verdict"])
         self.assertEqual(conditions.pop("Keep the retried tests"),
-                         ["always() && steps.verdict.outputs.retried == 'true' && github.event_name == 'workflow_run' && !cancelled()"])
+                         ["always() && steps.verdict.outputs.retried == 'true' && github.event_name == 'push' && !cancelled()"])
         for name in ("Install the fonts the UI's tests lay text out in", "Add swap for the UI build"):
             self.assertEqual(conditions.pop(name), [f"{needed} && matrix.lane == 'ui'"])
         for name in ("Install the CEF runtime libraries and headless compositor", "Prepare the pinned CEF distribution"):
@@ -1419,7 +1511,7 @@ class Workflow(unittest.TestCase):
         # Only main's own runs leave anything that another run builds on, and only
         # of the sources their commit has.
         self.assertEqual([conditions.pop(name) for name in KEEPING],
-                         [["steps.build.outcome != 'skipped' && steps.source.outcome == 'success' && github.event_name == 'workflow_run' && !cancelled()"],
+                         [["steps.build.outcome != 'skipped' && steps.source.outcome == 'success' && github.event_name == 'push' && !cancelled()"],
                           ["steps.keep.outcome == 'success' && !cancelled()"]])
         self.assertEqual({condition for found in conditions.values() for condition in found}, {needed})
         self.assertTrue(all(len(found) == 1 for found in conditions.values()), conditions)
@@ -1449,13 +1541,10 @@ class Workflow(unittest.TestCase):
                       steps()["Decide whether the lane has to run"])
 
     def test_landings_made_while_main_is_tested_share_the_next_run(self):
-        # Two groups, so that one run of main compiles while the other tests. One where
-        # only some lanes compile, or that has nothing to test, is in neither, and so
-        # replaces none that waits to test them all.
+        # Two groups, so that one run of main compiles while the other tests.
         group = " ".join(re.search(r"^  group: >-\n((?:    .*\n)+)", WORKFLOW, re.MULTILINE)[1].split())
         even = " || ".join(f"endsWith(github.run_number, '{digit}')" for digit in "02468")
-        self.assertEqual(group, f"rust-${{{{ {OF_MAIN} && (github.event.workflow_run.conclusion == 'failure' && 'main-partly' "
-                                f"|| ({even}) && 'main-even' || 'main-odd') || github.run_id }}}}")
+        self.assertEqual(group, f"rust-${{{{ github.event_name == 'push' && (({even}) && 'main-even' || 'main-odd') || github.run_id }}}}")
         self.assertNotIn("cancel-in-progress", WORKFLOW)
 
     def test_a_branchs_job_waits_for_its_place_and_mains_only_for_a_runner(self):
@@ -1577,6 +1666,60 @@ class CompileWorkflow(unittest.TestCase):
             with self.subTest(workflow=workflow), mock.patch.object(github, "read", read):
                 self.assertEqual(github.newest("ui", "main")["id"], 1)
                 self.assertTrue(asked[0].endswith(f"name={warm.artifact_name('ui', workflow)}"), asked)
+
+
+class MacosWorkflow(unittest.TestCase):
+    """What says before a landing whether a change compiles for a Mac."""
+
+    def test_it_runs_for_main_and_on_request(self):
+        triggers = MACOS_WORKFLOW[MACOS_WORKFLOW.index("\non:"):MACOS_WORKFLOW.index("\npermissions:")]
+        self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["push", "workflow_dispatch"])
+        self.assertEqual(re.search(r"^  push:\n(?:    .*\n)+", MACOS_WORKFLOW, re.MULTILINE)[0],
+                         re.search(r"^  push:\n(?:    .*\n)+", WORKFLOW, re.MULTILINE)[0])
+        self.assertIn("run-name: ${{ inputs.place && format('Rust for a Mac in {0}', inputs.place) || 'Rust for a Mac' }}\n", MACOS_WORKFLOW)
+        # A branch's newer head replaces its older one, and a started run of main ends.
+        self.assertIn("  group: rust-macos-${{ github.ref }}\n  cancel-in-progress: ${{ github.event_name != 'push' }}\n", MACOS_WORKFLOW)
+        self.assertIn("      group: rust-macos-${{ inputs.place || github.run_id }}\n      queue: max\n", MACOS_WORKFLOW)
+        # Together branches hold as many machines as before there was this one.
+        self.assertEqual(len({*ci.PLACES, *ci.MACOS_PLACES}), 12)
+
+    def test_a_branch_leaves_nothing_and_there_is_nothing_to_steal(self):
+        self.assertEqual(re.findall(r"permissions:\n((?:  +.+\n)+)", MACOS_WORKFLOW), re.findall(
+            r"permissions:\n((?:  +.+\n)+)", COMPILE_WORKFLOW))
+        self.assertNotIn("secrets.", MACOS_WORKFLOW)
+        self.assertNotIn("actions/cache", MACOS_WORKFLOW)
+        self.assertEqual(MACOS_WORKFLOW.count("uses: actions/checkout@"), MACOS_WORKFLOW.count("persist-credentials: false"))
+        for action in re.findall(r"uses: (\S+)", MACOS_WORKFLOW):
+            self.assertIn(action, re.findall(r"uses: (\S+)", WORKFLOW))
+        found = steps(MACOS_WORKFLOW)
+        self.assertNotIn("${{", "".join(step.partition("        run: ")[2] for step in found.values()))
+        self.assertIn("github.event_name == 'push'", found[KEEPING[0]])
+        self.assertIn("if: steps.keep.outcome == 'success' && !cancelled()\n", found[KEEPING[1]])
+        self.assertIn(f"          name: {warm.artifact_name(ci.MACOS, warm.MACOS_WORKFLOW)}\n", found[KEEPING[1]])
+        self.assertIn("scripts/rust-ci warm macos\n", found["Start from main's build output"])
+        self.assertIn('scripts/rust-ci keep macos "$RUNNER_TEMP/warm"\n', found[KEEPING[0]])
+
+    def test_it_builds_with_what_the_other_checks_build_with(self):
+        def script(workflow, name):
+            return steps(workflow)[name].split("        run: ")[1].split("\n      #")[0].strip()
+
+        for name in ("Download crates", "Download Ghostty's release", "Install the pinned Zig", "Verify the source remains unchanged"):
+            self.assertEqual(script(MACOS_WORKFLOW, name), script(COMPILE_WORKFLOW, name))
+        self.assertEqual(script(MACOS_WORKFLOW, "Install the pinned toolchain").replace(" --target aarch64-apple-darwin", ""),
+                         script(COMPILE_WORKFLOW, "Install the pinned toolchain"))
+        environment = r"^env:\n(?:  .+\n)+"
+        self.assertEqual(re.search(environment, MACOS_WORKFLOW, re.MULTILINE)[0], re.search(environment, WORKFLOW, re.MULTILINE)[0])
+        self.assertEqual([name for name, text in steps(MACOS_WORKFLOW).items() if "continue-on-error: true" in text],
+                         ["Start from main's build output", *KEEPING])
+
+    def test_it_starts_from_mains_output_for_a_mac_and_no_other(self):
+        for lane, options, workflow in ("macos", [], warm.MACOS_WORKFLOW), ("ui", ["--compile"], warm.COMPILE_WORKFLOW), ("ui", [], warm.WORKFLOW):
+            with self.subTest(lane=lane, options=options), tempfile.TemporaryDirectory(prefix="rust-ci-") as out, \
+                    mock.patch.dict(os.environ, {"RUST_CI_OUT": out, "GITHUB_EVENT_NAME": "push"}), \
+                    mock.patch.object(ci.warm_target, "start", return_value="") as start, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ci.main(["warm", *options, lane]), 0)
+                self.assertEqual((start.call_args.args[3], start.call_args.args[4].workflow), (lane, workflow))
+        self.assertEqual(warm.artifact_name("macos", warm.MACOS_WORKFLOW), "rust-warm-macos")
 
 
 class WarmStart(unittest.TestCase):
@@ -1721,6 +1864,105 @@ class WarmStart(unittest.TestCase):
                 newest(changed, by)
 
 
+class WarmDownload(unittest.TestCase):
+    """Reading a kept output from GitHub's storage in parts."""
+
+    CONTENT = bytes(range(256)) * 5000 + b"end"
+
+    def setUp(self):
+        test, self.asked, self.breaks, self.whole = self, [], set(), False
+        self.trickles, self.garbles = False, False
+
+        class Answers(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                asked = self.headers.get("Range")
+                test.asked.append((self.path, asked, self.headers.get("Authorization")))
+                if self.path != "/stored?signed":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/stored?signed")
+                    self.end_headers()
+                    return
+                if test.garbles:
+                    self.wfile.write(b"no answer\r\n")
+                    return
+                start, end = map(int, asked.removeprefix("bytes=").split("-"))
+                body = test.CONTENT[start:end + 1]
+                self.send_response(200 if test.whole else 206)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if start in test.breaks:
+                    test.breaks.remove(start)
+                    body = body[:1000]
+                while test.trickles and body:
+                    try:
+                        # The client hangs up, and a signal would end the tests.
+                        self.connection.send(body[:1], socket.MSG_NOSIGNAL)
+                    except OSError:
+                        return
+                    body = body[1:]
+                    test.pause.wait(0.02)
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        self.pause = threading.Event()
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Answers)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(self.pause.set)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        scratch = self.enterContext(tempfile.TemporaryDirectory(prefix="rust-ci-"))
+        self.path = Path(scratch, "warm.zip")
+        gh = Path(scratch, "gh")
+        gh.write_text('#!/bin/sh\n[ "$*" = "auth token" ] && echo secret\n')
+        gh.chmod(0o755)
+        self.enterContext(mock.patch.dict(os.environ, PATH=f"{scratch}:{os.environ['PATH']}", no_proxy="*"))
+        self.enterContext(mock.patch.object(warm.time, "sleep"))
+        self.github = warm.GitHub("a/b")
+        self.github.API = f"http://127.0.0.1:{server.server_port}"
+
+    def download(self, content=CONTENT):
+        self.github.download({"id": 5, "size_in_bytes": len(self.CONTENT),
+                              "digest": f"sha256:{hashlib.sha256(content).hexdigest()}"}, self.path)
+
+    def test_the_parts_make_the_whole_and_storage_never_sees_the_token(self):
+        self.download()
+        self.assertEqual(self.path.read_bytes(), self.CONTENT)
+        self.assertEqual(self.asked[0], ("/repos/a/b/actions/artifacts/5/zip", None, "Bearer secret"))
+        self.assertEqual({(path, token) for path, _, token in self.asked[1:]}, {("/stored?signed", None)})
+        self.assertEqual(len(self.asked), 1 + warm.CONNECTIONS)
+
+    def test_a_part_whose_connection_broke_goes_on_from_there(self):
+        self.breaks = {0}
+        self.download()
+        self.assertEqual(self.path.read_bytes(), self.CONTENT)
+        self.assertEqual(len([asked for _, asked, _ in self.asked if asked and asked.startswith("bytes=1000-")]), 1)
+
+    def test_an_answer_that_is_not_the_part_or_not_what_github_lists_is_refused(self):
+        with self.assertRaisesRegex(warm.Cold, "not what GitHub lists"):
+            self.download(b"another")
+        self.whole = True
+        with self.assertRaisesRegex(warm.Cold, "storage answered 200"):
+            self.download()
+
+    def test_storage_that_only_trickles_ends_at_the_deadline(self):
+        # No single read is silent for long.
+        self.trickles = True
+        began = time.monotonic()
+        with mock.patch.object(warm, "DEADLINE", 0.3), self.assertRaisesRegex(warm.Cold, "took over 0.3 seconds"):
+            self.download()
+        self.assertLess(time.monotonic() - began, 10)
+        self.assertEqual(len(self.asked), 1 + warm.CONNECTIONS)
+
+    def test_a_part_that_never_comes_leaves_nothing_to_start_from(self):
+        # An answer that isn't HTTP is no OSError, which would end `rust-ci plan` in a traceback.
+        self.garbles = True
+        with self.assertRaisesRegex(warm.Cold, "did not send a part of the output: BadStatusLine"):
+            self.download()
+        self.assertEqual(len(self.asked), 1 + warm.CONNECTIONS * warm.TRIES)
+
+
 class BuildMemoryWatch(unittest.TestCase):
     """Low-memory and swap monitoring during `rust-ci build`."""
 
@@ -1744,9 +1986,9 @@ class BuildMemoryWatch(unittest.TestCase):
             meminfo = Path(scratch, "meminfo")
             self.assertIsNone(ci.read_meminfo(meminfo))
             self.write_meminfo(meminfo, 2048, swap_total_mib=12288, swap_used_mib=512)
-            self.assertEqual(ci.read_meminfo(meminfo), (2048 * 1024, 512 * 1024))
+            self.assertEqual(ci.read_meminfo(meminfo), (2048 * 1024, 512 * 1024, 0, 0))
             self.write_meminfo(meminfo, 600, swap_total_mib=4096, swap_used_mib=100, omit_available=True)
-            self.assertEqual(ci.read_meminfo(meminfo), (600 * 1024, 100 * 1024))
+            self.assertEqual(ci.read_meminfo(meminfo), (600 * 1024, 100 * 1024, 0, 0))
 
     def test_logs_stepped_low_watermarks_under_1gb_and_final_summary(self):
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
@@ -1789,6 +2031,22 @@ class BuildMemoryWatch(unittest.TestCase):
                 "rust-ci: memory: least available 0 MiB, most swap used 2600 MiB\n",
             ])
 
+    def test_the_lines_on_swap_say_what_zswap_held_of_it(self):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
+            meminfo = Path(scratch, "meminfo")
+            emitted = []
+            watch = ci.MemoryWatch(meminfo, interval=60.0, write=lambda data: emitted.append(data.decode()))
+            for available, swap, held, takes in ((3000, 3500, 3106, 842), (900, 2000, 1200, 300), (4000, 100, 0, 0)):
+                self.write_meminfo(meminfo, available, swap_used_mib=swap)
+                with meminfo.open("a") as more:
+                    more.write(f"Zswap: {takes * 1024} kB\nZswapped: {held * 1024} kB\n")
+                watch.sample()
+            watch.emit_summary()
+            self.assertEqual(emitted, [
+                "rust-ci: memory low: 900 MiB available, 2000 MiB swap used, 1200 MiB held by zswap in 300 MiB\n",
+                "rust-ci: memory: least available 900 MiB, most swap used 3500 MiB, at most 3106 MiB held by zswap in 842 MiB\n",
+            ])
+
     def test_build_command_emits_memory_summary_at_end(self):
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
             out = Path(scratch, "out")
@@ -1799,6 +2057,7 @@ class BuildMemoryWatch(unittest.TestCase):
             with mock.patch.dict(os.environ, {"RUST_CI_OUT": str(out)}), \
                     mock.patch.object(ci, "MEMINFO", meminfo), \
                     mock.patch.object(ci, "MEMORY_POLL_SECONDS", 0.05), \
+                    mock.patch.object(ci, "BUILD_SCOPES", {}), \
                     mock.patch.object(ci, "lane_environment", lambda lane: dict(os.environ)), \
                     mock.patch.object(ci, "lane_command", lambda root, lane, *opts, **kw: [
                         sys.executable, "-c",
@@ -1848,6 +2107,7 @@ class BuildMemoryWatch(unittest.TestCase):
                 f"ci = script_loader.load_repo_script(Path({str(ROOT)!r}), 'scripts/rust-ci', name='rust_ci', register=False)\n"
                 f"ci.MEMINFO = Path({str(meminfo)!r})\n"
                 "ci.lane_environment = lambda lane: dict(os.environ)\n"
+                "ci.BUILD_SCOPES = {}\n"
                 f"ci.lane_command = lambda root, lane, *opts, **kw: [sys.executable, '-c', {child_code!r}]\n"
                 "sys.exit(ci.main(['build', 'ui']))\n"
             )

@@ -1319,7 +1319,7 @@ fn prompts(state: &Path) -> usize {
 }
 
 /// Where Muse keeps its login, which its account is known by.
-fn install_muse_account() {
+pub(super) fn install_muse_account() {
     let config = std::env::var_os("XDG_CONFIG_HOME").unwrap();
     std::fs::create_dir_all(Path::new(&config).join("muse")).unwrap();
 }
@@ -1395,6 +1395,10 @@ fn a_crashed_acp_chat_resumes_in_place_without_repeating_its_message() {
             "a running provider was offered a second one"
         );
         assert_eq!(
+            crate::host::chat::resumes_after_stop(&host, id),
+            Some(false)
+        );
+        assert_eq!(
             crate::host::agent_execution::resume::reopen(
                 &host,
                 &running,
@@ -1432,6 +1436,10 @@ fn a_crashed_acp_chat_resumes_in_place_without_repeating_its_message() {
             crate::host::chat::crash_resume(&host, &source),
             Some(crate::host::chat::CrashResume::Refused(_))
         ));
+        assert_eq!(
+            crate::host::chat::resumes_after_stop(&host, id),
+            Some(false)
+        );
         assert!(resume().is_err());
         assert_eq!(loads(&state), loaded);
         owe(None);
@@ -2655,7 +2663,7 @@ fn first_prompt_follows_the_sign_in(
         Some((session, _)) => {
             let from = crate::agent_execution::mailbox::short(session);
             assert!(
-                text.starts_with(&format!("[cagents message from session {from}"))
+                text.starts_with(&format!("[cagents task from session {from}"))
                     && text.contains(&format!("]\n{}\n[", request.prompt)),
                 "{text}"
             );

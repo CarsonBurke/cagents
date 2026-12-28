@@ -30,6 +30,7 @@ use std::{
 };
 #[cfg(test)]
 use std::{os::unix::process::CommandExt, process::Command as Process};
+mod branching;
 mod change_file;
 mod child_diagnostics;
 mod child_excerpt;
@@ -161,6 +162,9 @@ fn session_id_if_available<T>(
 }
 /// How many prompts may await the provider's own answer at once.
 const MAX_PROMPT_REPLIES: usize = 64;
+/// How long the asker waits for a conversation made from this one: longer than
+/// [`branching`] gives the provider, so that it hears how that went.
+const BRANCH_ACKNOWLEDGEMENT: Duration = Duration::from_secs(75);
 /// How long a caller waits for the actor to acknowledge a command before its
 /// outcome is unknown.
 const COMMAND_ACKNOWLEDGEMENT: Duration = Duration::from_secs(10);
@@ -329,6 +333,10 @@ enum ActorCommand {
         written: Option<crossbeam_channel::Sender<()>>,
     },
     IdleCompact(Option<uuid::Uuid>),
+    /// Dispatches [`Command::SendQueuedNow`] only if the adapter still holds
+    /// its queue solely for a usage limit (`limit_held_queue()`), preventing a
+    /// race against a concurrent reader Stop upgrading the hold to `ForReader`.
+    SendLimitHeldQueueNow,
     /// See [`super::protocol::Adapter::goal_stayed_behind`].
     GoalStayedBehind(String),
     CheckUpdateReadiness(crossbeam_channel::Sender<UpdateReadiness>),
@@ -363,6 +371,12 @@ enum ActorCommand {
     /// Stops one task left running, by its `item`; see
     /// [`super::protocol::Adapter::stop_task`].
     StopTask(String),
+    /// See [`super::protocol::Adapter::branch_before`]. It is answered once
+    /// the new conversation is made, or why it wasn't is known.
+    BranchBefore {
+        item: String,
+        name: String,
+    },
 }
 
 impl ActorCommand {
@@ -412,6 +426,10 @@ enum CommandRequest {
 struct IdleCloseRequest {
     generation: u64,
     mode: IdleClose,
+    /// True only when the caller is taking custody of a usage-limit-held queue
+    /// to carry onto a successor, so the actor clears `state.queued_messages`
+    /// while leaving `exited_recovery_queue` populated for handover.
+    carry_limit_queue: bool,
     reply: crossbeam_channel::Sender<Result<IdleCloseOutcome, Rejection>>,
     deadline: Instant,
     /// Serializes the caller's timeout with publication of the decision.
@@ -589,6 +607,8 @@ const COURIER_NOT_STEERABLE: &str = "The conversation's turn no longer takes a m
 /// it noted so gave it. [`Handle::already_taken`] says what.
 pub const ALREADY_TAKEN: &str = "The conversation already has part of this input";
 const COMPACT_UNSUPPORTED: &str = "This conversation does not support compaction";
+const LIMIT_HELD_QUEUE_GONE: &str =
+    "The conversation no longer has a usage-limit-held queue to send";
 const COMPACTION_PENDING: &str = "A compaction request is still waiting for the provider";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -979,6 +999,7 @@ struct Inner {
     prompt_cache: PromptCache,
     /// Also set while a stop is unconfirmed: either way no turn may start yet.
     compaction_pending: Arc<AtomicBool>,
+    limit_held_queue: Arc<AtomicBool>,
     courier_steering: Arc<CourierSteering>,
     courier_names: Arc<Mutex<LocalNames>>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
@@ -997,6 +1018,9 @@ struct Inner {
     /// Whether a permission mode was refused because the chat was ending or had
     /// ended, so the one the provider had isn't the person's last choice.
     mode_refused: Arc<AtomicBool>,
+    /// [`super::protocol::Adapter::mode_tells_all`], as of the last thing the
+    /// provider said.
+    mode_tells_all: Arc<AtomicBool>,
     /// [`super::protocol::Adapter::unanswered_permission_mode`] as the provider
     /// stopped.
     unanswered_mode: Arc<Mutex<Option<String>>>,
@@ -1340,6 +1364,8 @@ impl super::protocol::LaunchCleanup for LocalHandle {
 struct Actor {
     /// See [`Inner::mode_refused`].
     mode_refused: Arc<AtomicBool>,
+    /// See [`Inner::mode_tells_all`].
+    mode_tells_all: Arc<AtomicBool>,
     /// A restart the adapter asked for, which ends [`Actor::run`] for the
     /// worker to carry out; see [`Adapter::take_restart`].
     restart: Option<super::protocol::ProviderRestart>,
@@ -1367,6 +1393,11 @@ struct Actor {
     agent_addresses: AgentAddresses,
     prompt_cache: PromptCache,
     compaction_pending: Arc<AtomicBool>,
+    limit_held_queue: Arc<AtomicBool>,
+    /// Set when [`IdleClose::AccountSwitch`] closes a provider whose queue was
+    /// held solely for a usage limit, so its snapshot clears `queued_messages`
+    /// while `exited_recovery_queue` hands the exact messages to the move.
+    carried_limit_queue: bool,
     courier_steering: Arc<CourierSteering>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
     tracked_compaction: Option<uuid::Uuid>,
@@ -1433,6 +1464,9 @@ struct Actor {
     /// adapter knows only the provider's own.
     request_ids: request_ids::RequestIds,
     login_probe: Option<login_probe::Probe>,
+    branching: Option<branching::Branching>,
+    /// Whoever asked for the conversation now being made from this one.
+    branch_asked: Option<CommandReply>,
     dirty: bool,
     activity: ActivityState,
     /// What was last published beside `activity`.

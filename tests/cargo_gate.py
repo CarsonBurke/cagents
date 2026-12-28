@@ -370,6 +370,30 @@ class ParallelFrontend(unittest.TestCase):
                 self.assertEqual(self.compile(environment={"CAGENTS_FRONTEND_THREADS": setting}),
                                  ([f"-Zthreads={threads}", "-Zallow-features="], "fixture"))
 
+    def test_a_workspace_crates_threads_get_a_jobserver_of_their_own_when_the_build_asks(self):
+        """In a pool they shared, a compiler that ended kept tokens that others then never got."""
+        self.rustc.write_text(textwrap.dedent(f"""\
+            #!{sys.executable}
+            import json, os
+            flags = os.environ["CARGO_MAKEFLAGS"]
+            tokens = 0
+            if flags != "cargo's":
+                reader, writer = map(int, flags.removeprefix("-j --jobserver-auth=").split(","))
+                os.write(writer, b"+")
+                tokens = len(os.read(reader, 99)) - 1
+            print(json.dumps([[tokens], None]))
+            """))
+        elsewhere = str(self.root / "registry/dependency")
+        for tokens, given in (("2", 2), ("", 0), ("0", 0), ("off", 0)):
+            for manifest, expected in ((str(self.source), given), (elsewhere, 0)):
+                with self.subTest(tokens=tokens, manifest=manifest):
+                    result = subprocess.run(
+                        [str(ROOT / "scripts/cargo-incremental-retry.py"), str(self.rustc), "--crate-name", "fixture"],
+                        env=self.env | {"CARGO_MAKEFLAGS": "cargo's", "CAGENTS_COMPILER_TOKENS": tokens,
+                                        "CARGO_MANIFEST_DIR": manifest},
+                        cwd=self.source, capture_output=True, text=True, timeout=HANG_GUARD)
+                    self.assertEqual((result.returncode, result.stdout), (0, f"[[{expected}], null]\n"), result.stderr)
+
     def test_an_incremental_compile_keeps_each_modules_code_apart(self):
         """Rustc merges units above its default count by size, so an edit
         can rename a large crate's other units and discard their code."""
@@ -1090,7 +1114,6 @@ class HeldCommand(unittest.TestCase):
         self.env = os.environ | {
             "CAGENTS_BUILD_LOCK": str(self.lock),
             "CAGENTS_BUILD_SLOTS": "1",
-            "CAGENTS_BUILD_EXTRA_SHARES": "0",
             "CAGENTS_BUILD_YIELD": "0",
             "CARGO_BUILD_JOBS": "1",
             # This copy of the gate, not a newer installed one, building here.

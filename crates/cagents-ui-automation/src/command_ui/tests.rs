@@ -518,6 +518,8 @@ fn run(subject: Option<crate::commands::Subject>, input: Option<&str>) -> RunSum
         routing: None,
         accepted_ms: 1,
         state: crate::agent_execution::State::Succeeded,
+        waits: None,
+        slots: None,
     }
 }
 
@@ -678,7 +680,53 @@ fn shown_states(state: &State) -> Vec<&'static str> {
     let History::Read(runs) = &state.history else {
         panic!("the runs are listed");
     };
-    runs.iter().map(|run| run_state(run.state)).collect()
+    runs.iter().map(run_state).collect()
+}
+
+#[test]
+fn history_shows_when_an_accepted_run_waits_for_a_slot_or_busy_agent() {
+    use crate::{agent_execution::concurrency::SlotOccupancy, commands::RunWait};
+
+    let starting = under_way(run(None, None));
+    let waiting_slot = RunSummary {
+        waits: Some(RunWait::Slot),
+        slots: Some(SlotOccupancy {
+            running: 4,
+            limit: 4,
+            interrupted: 3,
+            your_interrupted: 0,
+        }),
+        ..under_way(run(None, None))
+    };
+    let waiting_agent = RunSummary {
+        waits: Some(RunWait::Agent),
+        ..under_way(run(None, None))
+    };
+    let waiting_other = RunSummary {
+        waits: Some(RunWait::Other),
+        ..under_way(run(None, None))
+    };
+    let mut state = State::default();
+    let effect = state.update(Action::Select(Uuid::from_u128(7)));
+    let history = reply(
+        &mut state,
+        effect,
+        Response::Command(Box::new(command("Review", 3))),
+    );
+    reply(
+        &mut state,
+        history,
+        Response::History(vec![waiting_slot, waiting_agent, waiting_other, starting]),
+    );
+    assert_eq!(
+        shown_states(&state),
+        [
+            "Waiting for an agent slot",
+            "Waiting for agent",
+            "Waiting",
+            "Starting",
+        ]
+    );
 }
 
 /// An open page's runs go on without it being opened again, and are read only
@@ -1041,4 +1089,38 @@ fn the_form_that_was_open_opens_again_with_what_was_written() {
     let (step, _) = state.take_step().unwrap();
     state.update(step);
     assert_eq!(state.draft.as_ref().unwrap().name, "Triage");
+}
+
+#[test]
+fn cancelling_a_command_draft_returns_focus_to_the_control_that_opened_it() {
+    fn focused(effect: Option<Effect>) -> Option<widget::Id> {
+        match effect {
+            Some(Effect::Focus(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    // Cancelling a new command with nothing open behind it returns to New command.
+    let mut state = State::default();
+    state.start_new();
+    assert_eq!(focused(state.update(Action::CancelEdit)), Some(new_id()));
+
+    // Cancelling an edit of an open saved command returns to its Edit button.
+    let mut state = State::default();
+    open(&mut state, command("Review PR", 3));
+    assert_eq!(focused(state.update(Action::Edit)), Some(name_id()));
+    assert_eq!(focused(state.update(Action::CancelEdit)), Some(edit_id()));
+
+    // Discarding a dirty edit through the confirmation prompt also returns to Edit.
+    assert_eq!(focused(state.update(Action::Edit)), Some(name_id()));
+    type_name(&mut state, "Changed");
+    assert_eq!(
+        focused(state.update(Action::CancelEdit)),
+        Some(keep_editing_id())
+    );
+    assert_eq!(focused(state.update(Action::DiscardDraft)), Some(edit_id()));
+
+    // Cancelling a new command opened while a saved command is open returns to New command.
+    assert_eq!(focused(state.update(Action::New)), Some(name_id()));
+    assert_eq!(focused(state.update(Action::CancelEdit)), Some(new_id()));
 }

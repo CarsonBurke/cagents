@@ -515,26 +515,34 @@ pub(super) fn card_view(app: &Cagents, target: Target, width: f32) -> Element<'_
 #[test]
 fn composer_text_reach_stops_inside_its_border() {
     let padding = composer_editor_padding();
-    let reach = (COMPOSER_TEXT_REACH, COMPOSER_TEXT_REACH);
-    // The editor itself is borderless: the border is the composer's.
-    let own_border = composer_editor_style(
-        &cosmic::Theme::dark(),
-        iced::widget::text_editor::Status::Active,
-    )
-    .border
-    .width;
-    for scale in [0.8, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
+    let reach = (composer_text_reach(), composer_text_reach());
+    // The editor itself is borderless, as the border is the composer's, but
+    // for its focus ring in a high-contrast theme.
+    let own_borders = [cosmic::Theme::dark(), cosmic::Theme::dark_hc()].map(|theme| {
+        composer_editor_style(
+            &theme,
+            iced::widget::text_editor::Status::Focused { is_hovered: false },
+        )
+        .border
+        .width
+    });
+    assert_eq!(own_borders, [0.0, design::BORDER_WIDTH]);
+    let scales = [0.8, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
+    for (scale, own_border) in scales
+        .into_iter()
+        .flat_map(|scale| own_borders.map(|border| (scale, border)))
+    {
         for top in [0.0, 573.73, 580.4, 580.5, 611.15, 777.95] {
             let bounds = iced::Rectangle {
                 x: 326.3,
                 y: top,
                 width: 720.0,
-                height: 12.0 * COMPOSER_LINE_HEIGHT + 2.0 * COMPOSER_INSET_Y,
+                height: 12.0 * composer_line_height() + 2.0 * composer_inset_y(),
             };
             let (drawn, depth) = crate::ui_controls::field::padding_fade_geometry(
                 bounds, padding, reach, own_border, reach, None, scale,
             );
-            let context = format!("scale {scale}, top {top}: {drawn:?}");
+            let context = format!("border {own_border}, scale {scale}, top {top}: {drawn:?}");
             let border_top = ((bounds.y + design::BORDER_WIDTH) * scale).ceil();
             let border_bottom = ((bounds.y + bounds.height - design::BORDER_WIDTH) * scale).floor();
             let drawn_top = (drawn.y * scale).round();
@@ -545,6 +553,52 @@ fn composer_text_reach_stops_inside_its_border() {
             assert!(drawn_top - border_top <= 1.0, "{context}");
             assert!(border_bottom - drawn_bottom <= 1.0, "{context}");
             assert!(depth.0 > 0.0 && depth.1 > 0.0, "{context}");
+        }
+    }
+}
+
+/// A draft in larger text gets more room than one at the default size only up
+/// to its share of the pane, and the default keeps its lines in any pane.
+#[test]
+fn a_long_draft_in_large_text_leaves_the_transcript_its_room() {
+    let default = composer_lines_ceiling(design::TEXT_TRANSCRIPT);
+    for pane in [300.0, 600.0, 900.0, 1400.0, f32::INFINITY] {
+        assert_eq!(composer_ceiling(design::TEXT_TRANSCRIPT, pane), default);
+    }
+    assert!(composer_lines_ceiling(40.0) > 670.0);
+    assert_eq!(composer_ceiling(40.0, 900.0), 900.0 * COMPOSER_SHARE);
+    assert_eq!(composer_ceiling(40.0, 300.0), default);
+    // Smaller text still stops at its lines.
+    assert!(composer_ceiling(8.0, 900.0) < default);
+}
+
+/// The caret alone marks the composer's focus, except in a high-contrast
+/// theme, which rings the draft in full ink while it has the keyboard and
+/// only then (#11494).
+#[test]
+fn only_high_contrast_rings_the_focused_composer() {
+    use iced::widget::text_editor::Status;
+    let focused = [
+        Status::Focused { is_hovered: false },
+        Status::Focused { is_hovered: true },
+    ];
+    let resting = [Status::Active, Status::Hovered];
+    for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
+        for status in focused.into_iter().chain(resting) {
+            let border = composer_editor_style(&theme, status).border;
+            assert_eq!(border, iced::Border::default(), "{status:?}");
+        }
+    }
+    for theme in [cosmic::Theme::dark_hc(), cosmic::Theme::light_hc()] {
+        for status in focused {
+            let border = composer_editor_style(&theme, status).border;
+            assert_eq!(border.width, design::BORDER_WIDTH, "{status:?}");
+            assert_eq!(border.color, design::field_edge_focused(&theme));
+            assert_ne!(border.color, design::hairline(&theme));
+        }
+        for status in resting {
+            let border = composer_editor_style(&theme, status).border;
+            assert_eq!(border, iced::Border::default(), "{status:?}");
         }
     }
 }
@@ -9047,6 +9101,183 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
     }
 }
 
+/// A settled Codex conversation in `mode`, offering Codex's modes.
+fn furnished_codex(mode: Option<&str>) -> (Runtime, Arc<ClientHandle>) {
+    let (mut runtime, handle) = furnished_runtime();
+    runtime.session.launch.provider = Provider::Codex;
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.capabilities.permission_modes = draft_permission_modes(Provider::Codex);
+    snapshot.permission_mode = mode.map(str::to_owned);
+    (runtime, handle)
+}
+
+/// A wide pane offers a read-only Codex chat its edits before the mode. Where
+/// there is no room for that the menu alone does, and nothing is squeezed.
+#[test]
+fn a_read_only_codex_chat_offers_edits_where_the_footer_has_room() {
+    let roles = [
+        "chat-model-picker",
+        "chat-permission-picker",
+        ALLOW_EDITS_CONTROL,
+    ];
+    for width in [280.0_f32, 439.0, 470.0, 599.0, 600.0, 900.0] {
+        let (runtime, _handle) = furnished_codex(Some("readOnly"));
+        let laid = lay_out(&runtime, width, Some(fixture_accounts()), &roles);
+        let footer = laid.footer;
+        assert!(laid.controls.contains_key("chat-permission-picker"));
+        let wide = FooterFit::for_width(width) == FooterFit::Wide;
+        assert_eq!(laid.controls.contains_key(ALLOW_EDITS_CONTROL), wide);
+        if !wide {
+            continue;
+        }
+        let mode = laid.controls["chat-permission-picker"];
+        let edits = laid.controls[ALLOW_EDITS_CONTROL];
+        assert!(edits.x + edits.width <= mode.x, "{mode:?} {edits:?}");
+        for role in roles {
+            let control = laid.controls[role];
+            assert!(
+                control.x >= footer.x && control.x + control.width <= footer.x + footer.width,
+                "{role} stays inside the footer at {width}: {control:?} in {footer:?}"
+            );
+        }
+        assert!(
+            laid.footer_names.iter().any(|name| name == "Allow edits"),
+            "{:?}",
+            laid.footer_names
+        );
+    }
+
+    let offered = |runtime: &Runtime| {
+        lay_out(runtime, 900.0, None, &roles)
+            .controls
+            .contains_key(ALLOW_EDITS_CONTROL)
+    };
+    assert!(offered(&furnished_codex(Some("on-request/read-only")).0));
+    // The press would also change when Codex asks in the first three.
+    for mode in [
+        Some("untrusted/read-only"),
+        Some("on-failure/read-only"),
+        Some("never/read-only"),
+        Some("workspaceWrite"),
+        Some("yolo"),
+        None,
+    ] {
+        assert!(!offered(&furnished_codex(mode).0), "{mode:?}");
+    }
+    let (mut runtime, _handle) = furnished_codex(Some("readOnly"));
+    runtime.read_only_is_default.set(true);
+    assert!(!offered(&runtime), "the person made this the default");
+    runtime.read_only_is_default.set(false);
+    runtime.draft_permission.pending = Some(1);
+    assert!(!offered(&runtime), "what it starts in is still being read");
+    runtime.draft_permission.pending = None;
+    Arc::make_mut(&mut runtime.snapshot)
+        .capabilities
+        .permission_modes
+        .retain(|mode| mode != EDITING_MODE);
+    assert!(!offered(&runtime), "Codex doesn't offer it here");
+}
+
+/// Codex takes no change during a turn, so the button is gone until it ends.
+/// Nothing else in the footer moves for that.
+#[test]
+fn a_turn_hides_allow_edits_and_moves_nothing() {
+    let roles = [
+        "chat-model-picker",
+        "chat-permission-picker",
+        ALLOW_EDITS_CONTROL,
+    ];
+    for width in [600.0_f32, 900.0] {
+        let (mut runtime, _handle) = furnished_codex(Some("readOnly"));
+        let mut laid = |busy| {
+            Arc::make_mut(&mut runtime.snapshot).busy = busy;
+            lay_out(&runtime, width, Some(fixture_accounts()), &roles)
+        };
+        let mut resting = laid(false);
+        let turn = laid(true);
+        assert!(resting.controls.remove(ALLOW_EDITS_CONTROL).is_some());
+        assert_eq!(turn.controls, resting.controls, "at {width}");
+        assert_eq!(turn.footer.height, resting.footer.height);
+        assert!(!turn.footer_names.iter().any(|name| name == "Allow edits"));
+    }
+}
+
+/// A mode that nobody can name is said to be Codex's own, and only once that
+/// is known: until then the control names no permissions at all.
+#[test]
+fn permissions_codex_does_not_name_are_said_to_be_its_own() {
+    let says = |runtime: &Runtime| {
+        let laid = lay_out(runtime, 900.0, None, &[]);
+        let shown = |label: &str| laid.footer_text.iter().any(|text| text == label);
+        (shown("Codex’s own permissions"), shown("Permissions"))
+    };
+    let (mut runtime, _handle) = furnished_codex(None);
+    Arc::make_mut(&mut runtime.snapshot).ready = true;
+    assert_eq!(says(&runtime), (true, false));
+    Arc::make_mut(&mut runtime.snapshot).ready = false;
+    assert_eq!(says(&runtime), (false, true));
+
+    runtime.connection = Connection::Draft;
+    assert_eq!(says(&runtime), (false, true), "nothing was read yet");
+    let recipe = runtime.session.launch.recipe.clone();
+    runtime
+        .draft_permission
+        .select(Provider::Codex, &recipe, None);
+    assert_eq!(says(&runtime), (true, false));
+    runtime.draft_permission.pending = Some(1);
+    assert_eq!(says(&runtime), (false, true));
+    runtime.draft_permission.pending = None;
+
+    // Codex's own don't stand in for a mode the person used last.
+    let recipe = &mut runtime.session.launch.recipe;
+    recipe
+        .environment
+        .insert(REMEMBERED_DRAFT_PERMISSION.into(), "readOnly".into());
+    let recipe = recipe.clone();
+    runtime
+        .draft_permission
+        .select(Provider::Codex, &recipe, None);
+    assert_eq!(says(&runtime), (false, true));
+}
+
+/// One press asks for edits in this chat only.
+/// During a turn, which Codex takes no change in, a press sends nothing.
+#[test]
+fn allow_edits_takes_one_press_and_only_between_turns() {
+    use iced::{advanced::Layout, mouse};
+    for busy in [false, true] {
+        let (mut runtime, _handle) = furnished_codex(Some("readOnly"));
+        Arc::make_mut(&mut runtime.snapshot).busy = busy;
+        let renderer = crate::app::tests::headless_renderer();
+        let viewport = iced::Rectangle::with_size(iced::Size::new(360.0, 80.0));
+        let mut element = runtime.allow_edits();
+        let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+        let accessible =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let button = button_bounds(&accessible, "Allow edits").expect("the button is mounted");
+        let mut messages = vec![];
+        click(
+            &mut element,
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            mouse::Cursor::Available(centre(button)),
+            &viewport,
+            &mut messages,
+        );
+        let asked = messages.iter().any(|message| {
+            matches!(
+                message,
+                Message::ChatUi(Action::AllowEdits(target)) if *target == runtime.target
+            )
+        });
+        assert_eq!(asked, !busy);
+        assert!(!busy || messages.is_empty());
+    }
+}
+
 #[test]
 fn composer_status_bar_hides_branch_cost_and_schedule_by_default_and_toggles_every_item() {
     use crate::settings::{ComposerStatusBar, ComposerStatusBarItem};
@@ -12050,6 +12281,7 @@ fn queued_and_notice_widgets_copy_through_logical_catalog() {
         model: None,
         expected_permission: None,
         device_draft_recipe: None,
+        unnamed_arguments: None,
         draft: runtime.session.clone(),
         shared_source: None,
         chosen: (None, None),
@@ -14449,22 +14681,6 @@ fn an_open_list_takes_only_the_keys_it_answers_to() {
     }
     // Keys the list does not answer to stay with the editor.
     assert!(route(Named::ArrowLeft, none, &list(true)).is_none());
-}
-
-/// The hint says which named skills reach the agent as words, and why.
-#[test]
-fn the_unloaded_hint_names_the_skills_and_the_rule() {
-    assert_eq!(
-        unloaded_hint(&["/beta"], chat::SkillReach::Leading).as_deref(),
-        Some("/beta goes as plain text: only a skill that starts the message is loaded with it")
-    );
-    assert_eq!(
-        unloaded_hint(&["/skill:b", "/skill:c"], chat::SkillReach::First).as_deref(),
-        Some(
-            "/skill:b, /skill:c go as plain text: only the first skill a message names is loaded with it"
-        )
-    );
-    assert_eq!(unloaded_hint(&[], chat::SkillReach::Leading), None);
 }
 
 /// The composer is the product's primary input: the chords must reach the
@@ -21451,7 +21667,7 @@ fn single_command_with_surrounding_thoughts_renders_flat_without_duplicate_strip
     assert!(!runtime.strip_stands_for_step(turn));
     assert_eq!(
         runtime.steps_row_estimate(turn),
-        3.0 * TIMELINE_ROW + 2.0 * step::GAP_XS
+        3.0 * timeline_row() + 2.0 * step::GAP_XS
     );
 
     let mut view = runtime.turn_part_view(turn, TurnPart::Steps, settings);
@@ -21620,7 +21836,7 @@ fn single_work_step_with_thoughts_across_tools_edits_pauses_and_failures_renders
     assert!(rt_pause.flat_steps(turn_pause));
     assert_eq!(
         rt_pause.steps_row_estimate(turn_pause),
-        3.0 * TIMELINE_ROW + 2.0 * step::GAP_XS
+        3.0 * timeline_row() + 2.0 * step::GAP_XS
     );
     let mut pause_view = rt_pause.turn_part_view(turn_pause, TurnPart::Steps, settings);
     let pause_said = texts(&mut pause_view, iced::Size::new(640.0, 400.0));
@@ -21681,7 +21897,7 @@ fn two_work_steps_with_thoughts_still_group_under_collapsible_strip() {
     let turn = &runtime.turns[0];
     assert!(!runtime.flat_steps(turn));
     assert!(!runtime.steps_shown(turn));
-    assert_eq!(runtime.steps_row_estimate(turn), TIMELINE_ROW);
+    assert_eq!(runtime.steps_row_estimate(turn), timeline_row());
 
     let mut collapsed = runtime.turn_part_view(turn, TurnPart::Steps, settings);
     let collapsed_said = texts(&mut collapsed, iced::Size::new(640.0, 400.0));

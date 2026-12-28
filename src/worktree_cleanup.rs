@@ -463,7 +463,8 @@ fn take_away(
             removal.let_go().map_err(|error| {
                 format!("Git's lock on the worktree couldn't be removed: {error}. Nothing was deleted.")
             })?;
-            retire(service, repository, path, &removal.to_share(), deadline)
+            let hold = removal.share();
+            retire(service, repository, path, &hold, deadline)
         });
     if let Err(reason) = settled {
         return Err(removal.put_back(&reason));

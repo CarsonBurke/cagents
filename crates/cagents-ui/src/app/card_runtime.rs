@@ -127,6 +127,10 @@ pub(super) struct BrowserRuntime {
     /// Its page can't load more until it is reloaded, and the person hasn't
     /// put that off.
     pub(super) cut_off: bool,
+    /// Its page opens once another version of cagents lets go of the browser.
+    pub(super) waiting: bool,
+    /// Its page, an agent's, is in another window.
+    pub(super) elsewhere: bool,
     /// The pointer's shape over the page, from engines that report it.
     pub(super) cursor: Option<cosmic::iced::mouse::Interaction>,
     pub(super) load_state: Option<String>,
@@ -150,6 +154,23 @@ pub(super) struct BrowserRuntime {
     pub(super) agent_connected: bool,
     /// The pane whose page opened this one's as a window.
     pub(super) opener: Option<CardId>,
+    /// Where the page is, once another window went somewhere else with the
+    /// tab and the saved session followed that window. It is `None` while the
+    /// saved session is where the page is.
+    pub(super) kept: Option<Box<crate::model::BrowserSession>>,
+}
+
+#[cfg(target_os = "linux")]
+impl BrowserRuntime {
+    /// Tells the engine that another window went to `session` with the tab.
+    pub(super) fn follow_page(&self, session: &crate::model::BrowserSession) {
+        // An engine that is gone says so itself.
+        let _ = self.handle.follow_page(
+            session.current_url.clone(),
+            session.history.clone(),
+            session.history_index,
+        );
+    }
 }
 
 /// A control of a browser pane's toolbar or find bar.
@@ -391,11 +412,19 @@ pub(super) struct PullRequestPane {
     /// The pull request that was opened from the candidates, whose list a
     /// step from it then goes through, until the pane leaves it.
     pub(super) from_candidates: Option<u64>,
+    /// The comment box is to have the keyboard once it is drawn.
+    pub(super) focus_answer: bool,
+    /// Which way to go on through the candidates once the draft just sent is
+    /// saved as gone.
+    pub(super) goes_on: Option<bool>,
     /// Lines of it on their way to the chat of whoever made it.
     pub(super) asking_about: Vec<AskedLines>,
     /// The file last chosen was opened from its row with the keyboard; see
     /// [`super::Cagents::return_to_file_row`].
     pub(super) opened_file: Option<OpenedFile>,
+    /// A branch without a pull request that was opened from the candidates.
+    /// The pane shows what it changes until a pull request is asked for.
+    pub(super) branch: Option<Box<crate::candidates_ui::BranchPage>>,
 }
 
 /// A file opened from its row in a pull request pane's file list.
@@ -406,6 +435,12 @@ pub(super) struct OpenedFile {
 }
 
 impl PullRequestPane {
+    /// Whether its lists or a review are on it, rather than beneath a branch,
+    /// where they need no reads. They catch up once the branch is gone.
+    pub(super) fn shows_review(&self) -> bool {
+        self.branch.is_none()
+    }
+
     /// Forgets that a pull request came from the candidates once the pane
     /// shows neither it nor why it didn't open.
     pub(super) fn keep_origin(&mut self) {
@@ -413,6 +448,16 @@ impl PullRequestPane {
         self.from_candidates = self
             .from_candidates
             .filter(|number| review.is_on(*number) || review.unfound() == Some(*number));
+        if self.from_candidates.is_none() {
+            self.leave_candidates();
+        }
+    }
+
+    /// Has what is shown be a pull request opened by itself.
+    pub(super) fn leave_candidates(&mut self) {
+        self.from_candidates = None;
+        self.focus_answer = false;
+        self.goes_on = None;
     }
 
     pub(super) fn project(&self, model: &sidebar::SidebarModel) -> Option<ProjectId> {
@@ -434,10 +479,14 @@ pub(super) fn narrow_review(width: f32) -> bool {
 /// person's choice, or else whether a narrow card needs the room for the
 /// pull request's description or a file's diff. Until one is chosen the panel
 /// holds the pull requests to choose from, and the rest of the card is empty,
-/// so it is never folded away unasked.
+/// so it is never folded away unasked. One of the candidates is read on a
+/// single page, with its files beneath its description.
 pub(super) fn review_files_collapsed(pane: &PullRequestPane, width: f32) -> bool {
-    pane.file_panel_collapsed
-        .unwrap_or(narrow_review(width) && pane.review.is_open())
+    pane.file_panel_collapsed.unwrap_or(
+        pane.review.is_open()
+            && (narrow_review(width)
+                || (pane.from_candidates.is_some() && pane.review.shows_description())),
+    )
 }
 
 /// What a pull request pane with no review open says in place of one, and

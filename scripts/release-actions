@@ -43,30 +43,43 @@
 #   test-verdicts COMMIT...
 #                 Print {"verdicts":{COMMIT:true|false|null,...}} for the named
 #                 commits from main's GitHub Rust workflow runs.
+#   test-progress COMMIT...
+#                 Print how the tests of each commit of main stand: passed,
+#                 failed, broken (it doesn't compile), testing, compiling,
+#                 waiting for their turn or none, with the page of the run.
+#   build-progress COMMIT
+#                 Print how far the qualification runs of COMMIT are with its
+#                 complete bundle: complete, building, waiting for their turn,
+#                 failed, ended without one or none, with the newest run.
+#   build-check COMMIT
+#                 Print whether main's sentinel found that COMMIT compiles as it
+#                 ships for Linux and Apple Silicon: passed, failed, suspect (the
+#                 last commit before it that has an answer failed) or none, with
+#                 the commit the answer is about, a page and the first error.
 #   require-qualifiable COMMIT
 #                 In a run of the release workflow on main, require that a
 #                 release could use bundles of COMMIT built there: it is on
 #                 main, after the newest release tag, and its release workflow
-#                 is the one running, so its tag would build it the same way.
-#   prepared-bundle COMMIT [linux|macos|release]
-#                 Find a live bundle for COMMIT (default: linux) from a manual
-#                 release run on main in this repository whose job for that
-#                 platform succeeded, whatever the run's conclusion, taking the
-#                 artifact of the attempt in which it succeeded. Writes run_id=
-#                 and artifact_id= to $GITHUB_OUTPUT on a hit. `release` is
-#                 the complete bundle of both platforms with its file lists,
-#                 whose metadata by itself is metadata_artifact_id=.
+#                 is the one running. The newest tag's own commit counts too,
+#                 as its bundle may be gone before it is signed.
+#   complete-bundle COMMIT
+#                 Require the live complete bundle that a qualification run on
+#                 main made of COMMIT: both platforms' files, built, installed
+#                 and run there, with their file lists. Writes run_id=,
+#                 artifact_id= and, for its metadata by itself,
+#                 metadata_artifact_id= to $GITHUB_OUTPUT when set.
+#   macos-bundle RUN COMMIT
+#                 Wait for the Apple Silicon build of COMMIT that qualification
+#                 run RUN asked for (release-macos.yml), and write run_id= and
+#                 artifact_id= of its package to $GITHUB_OUTPUT when set. Writes
+#                 neither, and succeeds, when GitHub had no Mac to give. Fails
+#                 when a job of it that had one failed: as soon as one could not
+#                 compile the code, whose other jobs it then cancels.
 #   qualified-commits [COMMIT]
 #                 List recent main commits (newest first), or COMMIT alone, that
-#                 already have an unexpired qualified Linux bundle on GitHub
-#                 Actions, as tab-separated `COMMIT\tMACOS_READY` lines (`true`
-#                 or `false`). From 0.2.20 on, a run's bundles count only once
-#                 its file lists and pieces are made and checked; a commit that
-#                 lacks only that is a `COMMIT\tunchecked\tREASON` line.
-#   require-checked-files COMMIT
-#                 From 0.2.20 on, require a live qualified Linux bundle of
-#                 COMMIT whose file lists and pieces are made and checked, so
-#                 that a fault in them shows before its tag is pushed.
+#                 GitHub Actions has built bundles of, as tab-separated
+#                 `COMMIT\ttrue` lines for those with a complete bundle and
+#                 `COMMIT\tfalse\tREASON` lines for the others.
 #   keygen        Make the Actions signing key in memory, store it as the
 #                 release environment's secret RELEASE_SIGNING_KEY, and its
 #                 public half and the keys releases may then trust as the
@@ -75,11 +88,11 @@
 #                 one), with GH_TOKEN, which must be allowed to write them.
 #                 Refuses when the secret exists. However it ends, deletes
 #                 the release-keygen environment secret RELEASE_KEYGEN_TOKEN.
-#   sign DIR VERSION COMMIT [listed]
-#                 Verify the combined desktop bundle DIR, or with `listed` only
-#                 that DIR's metadata lists a complete one, then sign that
-#                 metadata with RELEASE_SIGNING_KEY and check the signature
-#                 against RELEASE_SIGNING_PUBLIC_KEY. Write metadata_sha256=.
+#   sign DIR VERSION COMMIT
+#                 Verify that the metadata in DIR lists a complete desktop
+#                 bundle, whose files publication compares with it, then sign
+#                 it with RELEASE_SIGNING_KEY and check the signature against
+#                 RELEASE_SIGNING_PUBLIC_KEY. Write metadata_sha256=.
 #   status-keygen Make the key that signs update statuses, and nothing else, in
 #                 memory, and store it as the update-status environment's secret
 #                 UPDATE_STATUS_SIGNING_KEY. Prints its public half, and how a
@@ -101,6 +114,12 @@ REPOSITORY=${CAGENTS_RELEASE_GITHUB_REPOSITORY:-CarsonBurke/cagents}
 source "$ROOT_DIR/scripts/release-github-tags.sh"
 VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 FW16_TESTS_CONTEXT=cagents/fw16-tests
+# The commit status scripts/main-build-sentinel writes on what it compiled.
+BUILD_CHECK_CONTEXT=cagents/main-build
+# How far back an answer is looked for: the sentinel checks main's tip every few minutes.
+BUILD_CHECK_WALK_LIMIT=8
+# The step of release-macos.yml that runs only when the compiler rejected the code.
+MACOS_BROKEN_STEP='The code does not compile for Apple Silicon'
 RUST_TEST_LANES=(cli editor ui host dictate cef)
 RUST_RUNS_CHECKED=5
 RUST_RUN_PAGES=10
@@ -694,18 +713,115 @@ test_verdicts() {
     ' <<< "$entries"
 }
 
+# How the tests of each COMMIT of main stand on GitHub, as tab-separated `COMMIT
+# STATE URL`, with - for no URL: passed, failed, broken (it does not compile, or has
+# a lint error), testing, compiling, waiting for its turn, or none, for one GitHub
+# has no run of or left out, as a newer commit takes the place of one that waits.
+# A run cancelled after a lane began, as when GitHub lost its machine, is failed:
+# only running it again can still make it pass.
+# A failure counts as soon as its step ends, and URL is then that job. A compile
+# check that failed at anything else, such as a download, is failed. It looks at
+# the newest runs only: test-verdicts has the last word on one that passed.
+test_progress() {
+    local commit tested tests compiles rows row state url run jobs job began
+    (($# >= 1)) || fail 'test-progress needs one or more full commit SHAs'
+    tests=$(rust_workflow_runs) || exit 1
+    compiles=$(gh api --method GET "repos/$REPOSITORY/actions/workflows/rust-compile.yml/runs" \
+        -f branch=main -f event=push -F per_page=100) || fail "cannot list main's Rust compile runs from GitHub"
+    rows=$(jq -rs "$RUST_TESTED_COMMIT"'
+        def going: .status != "completed";
+        [(.[0].workflow_runs[] | . + {commit: rust_tested_commit, tests: true}),
+         (.[1].workflow_runs[] | . + {commit: .head_sha, tests: false})]
+        | map(select(.head_branch == "main" and .commit != null)) | group_by(.commit)[]
+        | sort_by(.id) | reverse | . as $runs
+        | [.[] | select(.tests)] as $tests | [.[] | select(.tests | not)] as $compiles
+        | first(
+            ($tests[] | select(.conclusion == "success") | {state: "passed", url: .html_url}),
+            ($compiles[] | select(.conclusion | IN("failure", "timed_out", "startup_failure")) | {state: "broken", url: .html_url, run: .id}),
+            ($tests[] | select(.conclusion | IN("failure", "timed_out", "startup_failure")) | {state: "failed", url: .html_url}),
+            ($tests[] | select(going and .status != "pending") | {state: "testing", url: .html_url, run: .id}),
+            ($tests[] | select(going) | {state: "waiting", url: .html_url}),
+            ($compiles[] | select(going) | {state: (if .status == "pending" then "waiting" else "compiling" end), url: .html_url, run: .id}),
+            ($tests[] | select(.conclusion == "cancelled") | {state: "cancelled", url: .html_url, run: .id}),
+            {state: "none"})
+        | [$runs[0].commit, .state, .url // "-", .run // "-"] | @tsv' <<< "$tests$compiles") \
+        || fail "cannot inspect main's Rust runs from GitHub"
+    for commit in "$@"; do
+        [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail "test-progress needs full commit SHAs, got $commit"
+        row=$(grep -m1 "^$commit"$'\t' <<< "$rows") || {
+            tested=$(resolve_rust_tested_commit "$commit") || exit 1
+            row=$(grep -m1 "^$tested"$'\t' <<< "$rows") || row=$commit$'\tnone\t-\t-'
+        }
+        IFS=$'\t' read -r _ state url run <<< "$row"
+        if [[ $state == testing || $state == compiling || $state == broken || $state == cancelled ]]; then
+            # The other lanes go on after one failed, and only then does the run end.
+            jobs=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/jobs" -F per_page=100) \
+                || [[ $state != broken && $state != cancelled ]] || fail "cannot list the jobs of run $run from GitHub"
+            job=$(jq -r 'first(.jobs[] | select(any(.steps[]?; .conclusion == "failure"
+                    and (.name | IN("Check and lint every target", "Check the executable as it ships", "Build and lint", "Test")))) | .html_url)' <<< "$jobs" 2>/dev/null) || job=''
+            if [[ -n $job ]]; then
+                [[ $state == testing || $state == cancelled ]] && state=failed || state=broken
+                url=$job
+            elif [[ $state == broken ]]; then
+                state=failed
+            elif [[ $state == cancelled ]]; then
+                # One that a newer commit replaced while it waited has no jobs.
+                began=$(jq -r 'any(.jobs[]; (.steps // []) != [])' <<< "$jobs") \
+                    || fail "cannot inspect the jobs of run $run from GitHub"
+                if [[ $began == true ]]; then state=failed; else state=none url=-; fi
+            fi
+        fi
+        printf '%s\t%s\t%s\n' "$commit" "$state" "$url"
+    done
+}
+
+# What main's sentinel found of COMMIT, as tab-separated `STATE CHECKED URL TEXT`,
+# with - for nothing: passed or failed, if CHECKED is COMMIT or differs from it only
+# in paths Rust does not read; suspect, if neither has an answer and the commit
+# before them that was last checked failed; or none.
+build_check() {
+    local commit=$1 current=$1 tested same=true steps statuses row state url text
+    [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail 'build-check needs a full commit SHA'
+    tested=$(resolve_rust_tested_commit "$commit") || exit 1
+    for ((steps = 0; steps < BUILD_CHECK_WALK_LIMIT; steps++)); do
+        statuses=$(gh api --method GET "repos/$REPOSITORY/commits/$current/status" -F per_page=100) \
+            || fail "cannot read the statuses of $current from GitHub"
+        row=$(jq -r --arg context "$BUILD_CHECK_CONTEXT" 'first(.statuses[] | select(.context == $context))
+            | [.state, .target_url // "", .description // ""] | map(gsub("[[:cntrl:]]"; " ") | if . == "" then "-" else . end)
+            | join("\t")' <<< "$statuses") || fail "cannot inspect the statuses of $current from GitHub"
+        IFS=$'\t' read -r state url text <<< "$row"
+        case $state in
+            success)
+                [[ $same == false ]] || { printf 'passed\t%s\t%s\t%s\n' "$current" "$url" "$text"; return; }
+                break ;;
+            failure)
+                [[ $same == true ]] && state=failed || state=suspect
+                printf '%s\t%s\t%s\t%s\n' "$state" "$current" "$url" "$text"
+                return ;;
+        esac
+        [[ $current != "$tested" ]] || same=false
+        current=$(repository_git rev-parse --verify --quiet "$current^1") || break
+    done
+    printf 'none\t-\t-\t-\n'
+}
+
 require_qualifiable() {
-    local commit=$1 running=${GITHUB_SHA:-} path=.github/workflows/release.yml newest
+    local commit=$1 running=${GITHUB_SHA:-} path newest
     [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail 'require-qualifiable needs a full commit SHA'
     [[ $running =~ ^[0-9a-f]{40}$ && ${GITHUB_REF:-} == refs/heads/main ]] \
         || fail 'only a run on main qualifies a named commit'
     repository_git merge-base --is-ancestor "$commit" "$running" 2>/dev/null || fail "$commit is not on main"
     newest=$(repository_git tag --list 'v*' | grep -E "^v${VERSION_PATTERN#^}" | sort -V | tail -n1) || newest=
-    if [[ -n $newest ]] && repository_git merge-base --is-ancestor "$commit" "refs/tags/$newest"; then
+    if [[ -n $newest && $commit != "$(repository_git rev-parse "refs/tags/$newest^{commit}")" ]] \
+        && repository_git merge-base --is-ancestor "$commit" "refs/tags/$newest"; then
         fail "$commit is in $newest already"
     fi
-    repository_git diff --quiet "$commit" "$running" -- "$path" \
-        || fail "$path at $commit is not the workflow running ($running); qualify a newer commit"
+    # The jobs are main's, and what they call the named commit's. Unlike diff,
+    # diff-tree reads no file, which the workflow's checkout leaves out.
+    for path in .github/workflows/release.yml .github/workflows/release-macos.yml; do
+        repository_git diff-tree -r --quiet "$commit" "$running" -- "$path" \
+            || fail "$path at $commit is not the workflow running ($running); qualify a newer commit"
+    done
 }
 
 # The commit a qualification run on main built, for jq: a run named for a commit
@@ -715,31 +831,76 @@ QUALIFIED_COMMIT='def qualified_commit:
     if .display_title == "Release" then .head_sha
     else (.display_title // "" | capture("^Qualify (?<sha>[0-9a-f]{40})$").sha) // null end;'
 
-# Bounds on how much of the qualification history prepared-bundle and
-# qualified-commits read: the newest few matching runs, and bounded API calls.
-PREPARED_RUNS=5
-PREPARED_JOB_LISTS=10
-QUALIFIED_ARTIFACT_LISTS=25
-QUALIFIED_READY_LIMIT=3
+# How many qualification runs are read, newest first, and how many complete
+# commits qualified-commits lists.
+QUALIFICATIONS_READ=25
+QUALIFIED_READY_LIMIT=10
 
-# The job that makes and checks a run's file lists and pieces, as the tag's own
-# run will, and the first version that isn't qualified without it.
+# The job whose last steps keep the complete bundle.
 FILES_JOB='Compress the files updates fetch'
-FILES_JOB_SINCE=0.2.20
 
-# Whether COMMIT declares a version that needs the files job. One this checkout
-# lacks cannot be cut from it either, so nothing asks more of it.
-needs_files_job() {
-    local version
-    version=$(repository_git show "$1:Cargo.toml" 2>/dev/null \
-        | sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}') || return 1
-    [[ $version =~ $VERSION_PATTERN \
-        && $(printf '%s\n%s\n' "$FILES_JOB_SINCE" "$version" | sort -V | tail -n1) == "$version" ]]
+# Whether the run at commit HEAD that GitHub shows on "main" ran on that branch:
+# it shows a run at a tag of that name alike, whose workflow anybody who can push
+# could have changed.
+MAIN_READ=
+ran_on_main() {
+    if [[ -z $MAIN_READ ]]; then
+        MAIN_READ=$(repository_git ls-remote --refs origin refs/heads/main | cut -f 1) && [[ -n $MAIN_READ ]] \
+            || fail 'cannot read main on origin'
+        repository_git cat-file -e "$MAIN_READ^{commit}" 2>/dev/null \
+            || repository_git fetch --quiet --no-tags --no-write-fetch-head --refmap= origin "$MAIN_READ" \
+            || fail 'cannot fetch main from origin'
+    fi
+    repository_git merge-base --is-ancestor "$1" "$MAIN_READ" 2>/dev/null
+}
+
+# main's qualification runs, newest first, or those of ONLY, as tab-separated
+# `RUN ATTEMPTS STATUS COMMIT HEAD CONCLUSION STARTER`. A run may have started at
+# a later commit of main than the one it built, so GitHub cannot filter by that. One that
+# waits for its turn has made nothing, and is listed only if WAITING is true;
+# one that was cancelled only among those of ONLY. STARTER, at the end, is `Bot`
+# for one that no person started.
+qualification_runs() {
+    gh api --method GET "repos/$REPOSITORY/actions/workflows/release.yml/runs" \
+        -f branch=main -f event=workflow_dispatch -F per_page=100 \
+        | jq -r --arg only "$1" --argjson repo "$2" --argjson waiting "${3:-false}" --argjson limit "$QUALIFICATIONS_READ" "$QUALIFIED_COMMIT"'
+            [.workflow_runs[]
+                | select(.path == ".github/workflows/release.yml" and .head_branch == "main"
+                    and .event == "workflow_dispatch" and ($waiting or .status != "pending")
+                    and ($only != "" or .conclusion != "cancelled")
+                    and .repository.id == $repo and .head_repository.id == $repo
+                    and ((.head_sha // "") | test("^[0-9a-f]{40}$"))
+                    and qualified_commit != null and ($only == "" or qualified_commit == $only))]
+            | sort_by(.id) | reverse | .[:$limit][]
+            | [.id, (.run_attempt // 1), .status, qualified_commit, .head_sha, (.conclusion // "-"),
+                (.triggering_actor.type // "-")] | @tsv
+        ' || fail 'cannot list the qualification runs of main'
+}
+
+# What RUN, started at HEAD on main in this repository, has made, as
+# tab-separated `BUILT ATTEMPT BUNDLE METADATA`: whether it has a bundle of
+# either platform, and the newest attempt that kept a complete bundle with the
+# IDs of that and of its metadata, or 0 for each. An attempt that did not run
+# the files job again keeps none of its own. One with two artifacts of a name
+# counts for nothing.
+qualification_artifacts() {
+    local run=$1 head=$2 repository_id=$3
+    gh api --method GET "repos/$REPOSITORY/actions/runs/$run/artifacts" -F per_page=100 \
+        | jq -r --arg sha "$head" --argjson run "$run" --argjson repo "$repository_id" '
+            [.artifacts[] | select(.expired == false and (.workflow_run as $source
+                | $source.id == $run and $source.repository_id == $repo and $source.head_repository_id == $repo
+                and $source.head_sha == $sha and $source.head_branch == "main"))]
+            | group_by(.name) | map(select(length == 1) | {key: .[0].name, value: .[0].id}) | from_entries as $ids
+            | [$ids | keys[] | capture("^qualified-release-(?<n>[1-9][0-9]*)$").n | tonumber
+                | select($ids["qualified-release-metadata-\(.)"] != null)] | (max // 0) as $attempt
+            | [($ids | any(keys[]; test("^qualified-(linux|macos)-[1-9][0-9]*$"))), $attempt,
+               ($ids["qualified-release-\($attempt)"] // 0), ($ids["qualified-release-metadata-\($attempt)"] // 0)] | @tsv
+        ' || fail "cannot list the artifacts of qualification run $run"
 }
 
 # Why the files job of RUN, which has STATUS and started at HEAD, does not count
-# in its newest ATTEMPT; nothing if it passed. GitHub lists a job only once the
-# jobs it needs have ended.
+# in ATTEMPT; nothing if it passed. GitHub lists a job only once the jobs it
+# needs have ended.
 files_job_missing() {
     local run=$1 attempt=$2 status=$3 head=$4
     gh api --method GET "repos/$REPOSITORY/actions/runs/$run/attempts/$attempt/jobs" -F per_page=100 \
@@ -747,256 +908,221 @@ files_job_missing() {
             --arg url "https://github.com/$REPOSITORY/actions/runs/$run" '
             [.jobs[] | select(.name == $job and .head_sha == $sha)][0] as $files
             | "the job \"\($job)\" of its qualification run" as $it
-            | if $files.conclusion == "success" then empty
+            | if $files.status == "completed" and $files.conclusion == "success" then empty
               elif $files == null and $status == "completed" then "its qualification run has no job \"\($job)\" (\($url))"
               elif $files == null or $files.status != "completed" then "\($it) has not finished (\($url))"
               else "\($it) ended \($files.conclusion) (\($url))" end
-        '
+        ' || fail "cannot list the jobs of qualification run $run attempt $attempt"
 }
 
-# When JOB (or, when REQUIRED_STEP is set, JOB or any racing "JOB (…)" job
-# whose REQUIRED_STEP succeeded) ran and finished in RUN's ATTEMPT, itself
-# started at HEAD, if it succeeded there, as a tab-separated pair.
-qualified_job_span() {
-    local run=$1 attempt=$2 job=$3 head=$4 required_step=${5:-}
-    gh api --method GET "repos/$REPOSITORY/actions/runs/$run/attempts/$attempt/jobs" -F per_page=100 \
-        | jq -r --arg job "$job" --arg step "$required_step" --arg sha "$head" \
-            --argjson run "$run" --argjson attempt "$attempt" '
-            [.jobs[] | select(
-                (if $step != "" then
-                    (.name == $job or (.name | startswith($job + " (")))
-                    and (
-                        ((.steps // []) | length) == 0
-                        or any((.steps // [])[]; .name == $step and .conclusion == "success")
-                    )
-                 else
-                    .name == $job
-                 end)
-                and .run_id == $run and .run_attempt == $attempt
-                and .head_sha == $sha and .status == "completed" and .conclusion == "success"
-                and (.started_at | type) == "string" and (.completed_at | type) == "string")]
-            | select(length == 1) | .[0] | [.started_at, .completed_at] | @tsv
-        '
-}
-
-# Reuse the one unexpired qualified-PLATFORM-ATTEMPT artifact of COMMIT that RUN,
-# started at HEAD on main in this repository, made, if there is one: write its
-# run and artifact IDs and succeed.
-# For both platforms together that includes the artifact with only their metadata.
-reuse_qualified_artifact() {
-    local run=$1 attempt=$2 platform=$3 label=$4 commit=$5 repository_id=$6 head=$7 artifact metadata=
-    artifact=$(qualified_artifact "$run" "qualified-$platform-$attempt" "$repository_id" "$head") || exit 1
-    [[ $artifact =~ ^[1-9][0-9]*$ ]] || return 1
-    if [[ $platform == release ]]; then
-        metadata=$(qualified_artifact "$run" "qualified-release-metadata-$attempt" "$repository_id" "$head") || exit 1
-        [[ $metadata =~ ^[1-9][0-9]*$ ]] || return 1
-        output "metadata_artifact_id=$metadata"
+# Sets QUALIFICATION to `complete`, with BUNDLE_ATTEMPT, BUNDLE_ID and
+# METADATA_ID, when RUN kept a complete bundle and the job that did passed;
+# otherwise to why it has none, or to nothing when it built nothing.
+QUALIFICATION='' BUNDLE_ATTEMPT='' BUNDLE_ID='' METADATA_ID=''
+read_qualification() {
+    local run=$1 attempts=$2 status=$3 head=$4 repository_id=$5 artifacts built
+    artifacts=$(qualification_artifacts "$run" "$head" "$repository_id") || exit 1
+    IFS=$'\t' read -r built BUNDLE_ATTEMPT BUNDLE_ID METADATA_ID <<< "$artifacts"
+    if ((BUNDLE_ATTEMPT > 0)); then
+        QUALIFICATION=$(files_job_missing "$run" "$BUNDLE_ATTEMPT" "$status" "$head") || exit 1
+        QUALIFICATION=${QUALIFICATION:-complete}
+    elif [[ $built == true ]]; then
+        QUALIFICATION=$(files_job_missing "$run" "$attempts" "$status" "$head") || exit 1
+        QUALIFICATION=${QUALIFICATION:-"its qualification run made no Apple Silicon bundle (https://github.com/$REPOSITORY/actions/runs/$run)"}
+    else
+        QUALIFICATION=
     fi
-    output "run_id=$run" "artifact_id=$artifact"
-    notice "Reusing the verified $label bundle for $commit from release run $run, attempt $attempt."
 }
 
-# The ID of the one unexpired artifact NAME that RUN, started at HEAD on main in
-# this repository, made; nothing without one.
-qualified_artifact() {
-    local run=$1 name=$2 repository_id=$3 head=$4
-    gh api --method GET "repos/$REPOSITORY/actions/runs/$run/artifacts" -f "name=$name" \
-        | jq -r --arg name "$name" --arg sha "$head" --argjson run "$run" --argjson repo "$repository_id" '
-            [.artifacts[] | select(.name == $name and .expired == false and (.workflow_run as $source
-                | $source.id == $run and $source.repository_id == $repo and $source.head_repository_id == $repo
-                and $source.head_sha == $sha and $source.head_branch == "main"))]
-            | select(length == 1) | .[0].id
-        ' || fail "cannot list prepared release artifacts for run $run"
-}
-
-prepared_bundle() {
-    local commit=$1 platform=${2:-linux} repository_id=${GITHUB_REPOSITORY_ID:-} runs run attempts attempt head
-    local job fallback='' label span pending origin lists=0
-    [[ $commit =~ ^[0-9a-f]{40}$ && $repository_id =~ ^[1-9][0-9]*$ ]] \
-        || fail 'prepared-bundle needs a full commit SHA and GITHUB_REPOSITORY_ID'
-    case $platform in
-        linux) label='Linux' job='Qualify the Linux bundle' ;;
-        macos) label='Apple Silicon' job='Qualify the Apple Silicon bundle'
-               fallback='Keep the verified Apple Silicon assets' ;;
-        release) label='complete' job=$FILES_JOB ;;
-        *) fail "prepared-bundle platform must be linux, macos or release, not $platform" ;;
-    esac
-    # A run qualifies a platform when that platform's job succeeded, whatever
-    # became of the other job or the run as a whole: runner capacity can cancel
-    # one platform, and rerunning it starts another attempt of the same run.
-    # It may have run at a later commit of main, so GitHub cannot filter by one.
-    runs=$(gh api --method GET "repos/$REPOSITORY/actions/workflows/release.yml/runs" \
-        -f branch=main -f event=workflow_dispatch -F per_page=100 \
-        | jq -r --arg sha "$commit" --argjson repo "$repository_id" --argjson limit "$PREPARED_RUNS" "$QUALIFIED_COMMIT"'
-            [.workflow_runs[]
-                | select(.path == ".github/workflows/release.yml" and .head_branch == "main"
-                    and .event == "workflow_dispatch" and qualified_commit == $sha
-                    and .repository.id == $repo and .head_repository.id == $repo)]
-            | sort_by(.id) | reverse | .[:$limit][] | [.id, .run_attempt, .head_sha] | @tsv
-        ') || fail 'cannot list prepared release builds'
-    while IFS=$'\t' read -r run attempts head; do
-        [[ $run =~ ^[1-9][0-9]*$ && $attempts =~ ^[1-9][0-9]*$ && $head =~ ^[0-9a-f]{40}$ ]] || continue
-        # Each attempt lists every job of the run under its own number, those
-        # it did not rerun included, with their original start and end. A
-        # success belongs to the earliest of the consecutive attempts listing
-        # it with the same times: the one that ran it and uploaded its artifact.
-        pending= origin=
-        for ((attempt = attempts; attempt >= 1 && lists < PREPARED_JOB_LISTS; attempt--)); do
-            lists=$((lists + 1))
-            span=$(qualified_job_span "$run" "$attempt" "$job" "$head" "$fallback") \
-                || fail "cannot list the jobs of prepared release run $run attempt $attempt"
-            if [[ -n $pending && $span == "$pending" ]]; then
-                origin=$attempt
-                continue
-            fi
-            if [[ -n $pending ]] \
-                && reuse_qualified_artifact "$run" "$origin" "$platform" "$label" "$commit" "$repository_id" "$head"; then
-                return
-            fi
-            pending=$span origin=$attempt
-        done
-        # Out of attempts or of the listing budget, the earliest attempt read
-        # is the best known origin; its artifact's name settles it.
-        if [[ -n $pending ]] \
-            && reuse_qualified_artifact "$run" "$origin" "$platform" "$label" "$commit" "$repository_id" "$head"; then
+complete_bundle() {
+    local commit=$1 repository_id runs run attempts status head reason=
+    [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail 'complete-bundle needs a full commit SHA'
+    repository_id=$(github_repository_id) || exit 1
+    runs=$(qualification_runs "$commit" "$repository_id") || exit 1
+    while IFS=$'\t' read -r run attempts status _ head _; do
+        [[ -n $run ]] && ran_on_main "$head" || continue
+        read_qualification "$run" "$attempts" "$status" "$head" "$repository_id"
+        if [[ $QUALIFICATION == complete ]]; then
+            output "run_id=$run" "artifact_id=$BUNDLE_ID" "metadata_artifact_id=$METADATA_ID"
+            notice "The complete bundle of $commit is from qualification run $run, attempt $BUNDLE_ATTEMPT."
             return
         fi
+        # The newest run says it best.
+        reason=${reason:-$QUALIFICATION}
     done <<< "$runs"
-    notice "No prepared $label bundle for $commit. Building and smoke-testing the tag."
+    fail "$commit has no complete bundle: ${reason:-no recent qualification run on GitHub has built it}; unless a run of it is still going, start one: gh workflow run release.yml -R $REPOSITORY --ref main -f commit=$commit -f verify_macos=true. It refuses a commit whose release.yml or release-macos.yml is not main's any more: cut a newer one then, or sign one whose tag is pushed with a key of your own: scripts/release cut --commit $commit --key KEY"
+}
+
+# How far GitHub is with the files of COMMIT, as tab-separated `STATE RUN DETAIL`,
+# with - for nothing: complete, with the attempt that kept the bundle; building,
+# with `linux` once those files are kept; waiting for other runs, with `automatic`
+# if no person started any that waits; failed, with the page of the job if a Mac
+# could not compile it, which counts while the run still goes on; ended, for a run
+# that broke off, was cancelled or got no Mac; or none.
+build_progress() {
+    local commit=$1 repository_id runs run attempts status head conclusion starter state=none number=- detail=- mac broken=
+    [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail 'build-progress needs a full commit SHA'
+    repository_id=$(github_repository_id) || exit 1
+    runs=$(qualification_runs "$commit" "$repository_id" true) || exit 1
+    while IFS=$'\t' read -r run attempts status _ head conclusion starter; do
+        [[ -n $run ]] && ran_on_main "$head" || continue
+        if [[ $status == pending ]]; then
+            [[ $state != building && -z $broken ]] || continue
+            if [[ $starter != Bot && ( $state != waiting || $detail == automatic ) ]]; then
+                state=waiting number=$run detail=-
+            elif [[ $state != waiting ]]; then
+                state=waiting number=$run detail=automatic
+            fi
+            continue
+        fi
+        read_qualification "$run" "$attempts" "$status" "$head" "$repository_id"
+        if [[ $QUALIFICATION == complete ]]; then
+            state=complete number=$run detail=$BUNDLE_ATTEMPT
+            break
+        elif [[ $state == none && ( $status != completed || $conclusion == failure ) ]] \
+            && mac=$(macos_run "Apple Silicon $commit for run $run") && [[ -n $mac ]] \
+            && broken=$(macos_jobs "${mac%%$'\t'*}" | macos_broken_job) && [[ -n $broken ]]; then
+            # Only a complete bundle from an older run says otherwise.
+            state=failed number=$run detail=$broken
+        elif [[ $status != completed ]]; then
+            [[ $state != building && -z $broken ]] || continue
+            state=building number=$run detail=-
+            # It has nothing else until it is complete.
+            [[ -z $QUALIFICATION ]] || detail=linux
+        elif [[ $state == none ]]; then
+            state=ended number=$run
+            case $conclusion in failure|timed_out|startup_failure) state=failed ;; esac
+        fi
+    done <<< "$runs"
+    printf '%s\t%s\t%s\n' "$state" "$number" "$detail"
+}
+
+# The newest Apple Silicon build named TITLE, as tab-separated `RUN STATUS HEAD`;
+# nothing if it has not started.
+macos_run() {
+    local branch=${GITHUB_REF_NAME:-main}
+    gh api --method GET "repos/$REPOSITORY/actions/workflows/release-macos.yml/runs" \
+        -f branch="$branch" -f event=workflow_dispatch -F per_page=50 \
+        | jq -r --arg title "$1" --arg branch "$branch" --argjson repo "${GITHUB_REPOSITORY_ID:-null}" '
+            [.workflow_runs[]
+                | select(.display_title == $title and .path == ".github/workflows/release-macos.yml"
+                    and .event == "workflow_dispatch" and .head_branch == $branch
+                    and .repository.id == .head_repository.id and ($repo == null or .repository.id == $repo))]
+            | max_by(.id) // empty | [.id, .status, .head_sha // "-"] | @tsv'
+}
+
+macos_jobs() {
+    gh api --method GET "repos/$REPOSITORY/actions/runs/$1/jobs" -F per_page=100
+}
+
+# The page of the job, of those read from standard input, whose Mac could not
+# compile the code; nothing without one.
+macos_broken_job() {
+    jq -r --arg step "$MACOS_BROKEN_STEP" 'first(.jobs[] | select(any(.steps[]?; .name == $step and .conclusion == "success")) | .html_url)'
+}
+
+# Where the newest Apple Silicon build named TITLE is, as tab-separated `RUN
+# STATUS ARTIFACT RELATION`: nothing if it has not started, and artifact 0 while it
+# has kept no package. RELATION is that of the branch to the commit it ran from,
+# `ahead` or `identical` if the branch has it. Its status is read first, so that one that ended has kept all
+# it ever will.
+macos_build() {
+    local branch=${GITHUB_REF_NAME:-main} row run status head tip artifact relation=-
+    row=$(macos_run "$1") || return 1
+    [[ -n $row ]] || return 0
+    IFS=$'\t' read -r run status head <<< "$row"
+    artifact=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/artifacts" -F per_page=100 \
+        | jq -r '[.artifacts[] | select(.expired == false and (.name | startswith("qualified-macos-")))]
+            | max_by([.created_at, .id]).id // 0') || return 1
+    if [[ $artifact != 0 ]]; then
+        # GitHub calls a run at a tag by the tag's name, which may be the branch's.
+        tip=$(gh api "repos/$REPOSITORY/git/ref/heads/$branch" --jq .object.sha) \
+            && relation=$(gh api "repos/$REPOSITORY/compare/$head...$tip" --jq .status) || return 1
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$run" "$status" "$artifact" "$relation"
+}
+
+macos_bundle() {
+    local commit=$2 title="Apple Silicon $2 for run $1" build run status artifact relation jobs broken failed
+    local said='' misses=0 seconds=${CAGENTS_RELEASE_POLL_SECONDS:-30} url="https://github.com/$REPOSITORY/actions/runs"
+    [[ $1 =~ ^[1-9][0-9]*$ && $commit =~ ^[0-9a-f]{40}$ ]] || fail 'macos-bundle needs a run ID and a full commit SHA'
+    while :; do
+        # GitHub may take a while to list the run, and now and then does not answer.
+        if build=$(macos_build "$title") && [[ -n $build ]]; then
+            misses=0
+            IFS=$'\t' read -r run status artifact relation <<< "$build"
+            if [[ $artifact != 0 ]]; then
+                [[ $relation == identical || $relation == ahead ]] \
+                    || fail "the Apple Silicon build ran from a commit that is not on ${GITHUB_REF_NAME:-main}: $url/$run"
+                output "run_id=$run" "artifact_id=$artifact"
+                notice "The Apple Silicon package of $commit is from $url/$run."
+                return
+            fi
+            if jobs=$(macos_jobs "$run"); then
+                broken=$(macos_broken_job <<< "$jobs") || fail "cannot inspect the jobs of $url/$run"
+                if [[ -n $broken ]]; then
+                    # Its other jobs would build what nobody can use.
+                    [[ $status == completed ]] || gh run cancel "$run" -R "$REPOSITORY" >/dev/null 2>&1 \
+                        || echo "::warning::Cannot cancel the rest of the Apple Silicon build: $url/$run"
+                    fail "$commit does not compile for Apple Silicon: $broken"
+                fi
+            elif [[ $status == completed ]]; then
+                fail "cannot list the jobs of $url/$run"
+            fi
+            [[ $status != completed ]] || break
+            [[ -n $said ]] || { said=1; echo "Waiting for the Apple Silicon build: $url/$run"; }
+        else
+            ((++misses < 10)) || fail "cannot find the run \"$title\" of release-macos.yml"
+        fi
+        sleep "$seconds"
+    done
+    # A job that got no Mac was cancelled before its first step.
+    failed=$(jq -r '[.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out"
+            or (.conclusion == "cancelled" and (.steps | length) > 0)) | .name] | join(", ")' <<< "$jobs") \
+        || fail "cannot inspect the jobs of $url/$run"
+    [[ -z $failed ]] || fail "the Apple Silicon build failed ($failed): $url/$run"
+    printf '::warning::GitHub had no Mac to give the Apple Silicon build (%s), so this run makes no complete bundle. Start another: gh workflow run release.yml -R %s --ref main -f commit=%s -f verify_macos=true\n' \
+        "$url/$run" "$REPOSITORY" "$commit"
 }
 
 qualified_commits() {
-    local only=${1:-} repository_id runs run newest sha head status conclusion lists=0
-    local artifacts linux_attempts macos_attempts attempt span both_ready=0 candidate reason
-    local -a order=()
-    local linux_ready=$'\n' macos_ready=$'\n' seen=$'\n' unchecked=$'\n'
+    local only=${1:-} repository_id runs run attempts status sha head ready=0
+    local seen=$'\n' complete=$'\n' incomplete=''
     repository_id=$(github_repository_id) || exit 1
-    # Skip queued/waiting/pending runs that cannot have artifacts, and scan
-    # enough history to look past bursts of superseded cancelled dispatches.
-    runs=$(gh api --method GET "repos/$REPOSITORY/actions/workflows/release.yml/runs" \
-        -f branch=main -f event=workflow_dispatch -F per_page=100 \
-        | jq -r --arg only "$only" --argjson repo "$repository_id" --argjson limit "$QUALIFIED_ARTIFACT_LISTS" "$QUALIFIED_COMMIT"'
-            [.workflow_runs[]
-                | select(.path == ".github/workflows/release.yml" and .head_branch == "main"
-                    and .event == "workflow_dispatch"
-                    and (.status == "completed" or .status == "in_progress")
-                    and .repository.id == $repo and .head_repository.id == $repo
-                    and (.head_sha | type) == "string" and qualified_commit != null
-                    and ($only == "" or qualified_commit == $only))]
-            | sort_by(.id) | reverse | .[:$limit][]
-            | [.id, (.run_attempt // 1), qualified_commit, .head_sha, .status, (.conclusion // "-")] | @tsv
-        ') || fail 'cannot list qualified release runs'
-    while IFS=$'\t' read -r run newest sha head status conclusion; do
-        [[ $run =~ ^[1-9][0-9]*$ && $newest =~ ^[1-9][0-9]*$ && $sha =~ ^[0-9a-f]{40}$ && $head =~ ^[0-9a-f]{40}$ ]] || continue
-        lists=$((lists + 1))
-        ((lists <= QUALIFIED_ARTIFACT_LISTS)) || break
-        # Match reuse_qualified_artifact uniqueness: ignore duplicate artifact
-        # names within a run and extract exact attempt numbers for each platform.
-        artifacts=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/artifacts" -F per_page=100 \
-            | jq -r --arg sha "$head" --argjson run "$run" --argjson repo "$repository_id" '
-                [.artifacts[] | select(.expired == false and (.workflow_run as $source
-                    | $source.id == $run and $source.repository_id == $repo and $source.head_repository_id == $repo
-                    and $source.head_sha == $sha and $source.head_branch == "main"))]
-                | group_by(.name) | map(select(length == 1) | .[0].name) as $unique
-                | [([$unique[] | capture("^qualified-linux-(?<n>[1-9][0-9]*)$").n] | if length == 0 then "-" else join(",") end),
-                   ([$unique[] | capture("^qualified-macos-(?<n>[1-9][0-9]*)$").n] | if length == 0 then "-" else join(",") end)]
-                | @tsv
-            ') || fail "cannot list prepared release artifacts for run $run"
-        IFS=$'\t' read -r linux_attempts macos_attempts <<< "$artifacts"
-        [[ $linux_attempts == - ]] && linux_attempts=''
-        [[ $macos_attempts == - ]] && macos_attempts=''
-        [[ -n $linux_attempts || -n $macos_attempts ]] || continue
-        if [[ $seen != *$'\n'"$sha"$'\n'* ]]; then
-            seen+="$sha"$'\n'
-            order+=("$sha")
-        fi
-        if needs_files_job "$sha"; then
-            reason=$(files_job_missing "$run" "$newest" "$status" "$head") \
-                || fail "cannot list the jobs of prepared release run $run attempt $newest"
-            if [[ -n $reason ]]; then
-                # The newest run says it best. Without a Linux bundle, that is what the commit lacks.
-                [[ -z $linux_attempts || $unchecked == *$'\n'"$sha"$'\t'* ]] \
-                    || unchecked+="$sha"$'\t'unchecked$'\t'"$reason"$'\n'
-                continue
-            fi
-        fi
-        # A completed+success run proves every non-skipped job succeeded; for
-        # in-progress, failed or cancelled runs, verify each attempt's job
-        # succeeded just as prepared-bundle does.
-        if [[ -n $linux_attempts && $linux_ready != *$'\n'"$sha"$'\n'* ]]; then
-            if [[ $status == completed && $conclusion == success ]]; then
-                linux_ready+="$sha"$'\n'
-            else
-                for attempt in ${linux_attempts//,/ }; do
-                    span=$(qualified_job_span "$run" "$attempt" 'Qualify the Linux bundle' "$head") \
-                        || fail "cannot list the jobs of prepared release run $run attempt $attempt"
-                    if [[ -n $span ]]; then
-                        linux_ready+="$sha"$'\n'
-                        break
-                    fi
-                done
-            fi
-        fi
-        if [[ -n $macos_attempts && $macos_ready != *$'\n'"$sha"$'\n'* ]]; then
-            if [[ $status == completed && $conclusion == success ]]; then
-                macos_ready+="$sha"$'\n'
-            else
-                for attempt in ${macos_attempts//,/ }; do
-                    span=$(qualified_job_span "$run" "$attempt" 'Qualify the Apple Silicon bundle' "$head" \
-                        'Keep the verified Apple Silicon assets') \
-                        || fail "cannot list the jobs of prepared release run $run attempt $attempt"
-                    if [[ -n $span ]]; then
-                        macos_ready+="$sha"$'\n'
-                        break
-                    fi
-                done
-            fi
-        fi
-        if [[ $linux_ready == *$'\n'"$sha"$'\n'* && $macos_ready == *$'\n'"$sha"$'\n'* ]]; then
-            both_ready=0
-            for candidate in "${order[@]}"; do
-                [[ $linux_ready == *$'\n'"$candidate"$'\n'* && $macos_ready == *$'\n'"$candidate"$'\n'* ]] \
-                    && both_ready=$((both_ready + 1))
-            done
-            ((both_ready < QUALIFIED_READY_LIMIT)) || break
+    runs=$(qualification_runs "$only" "$repository_id") || exit 1
+    while IFS=$'\t' read -r run attempts status sha head _; do
+        [[ -n $run && $complete != *$'\n'"$sha"$'\n'* ]] && ran_on_main "$head" || continue
+        read_qualification "$run" "$attempts" "$status" "$head" "$repository_id"
+        [[ -n $QUALIFICATION ]] || continue
+        [[ $seen == *$'\n'"$sha"$'\n'* ]] || seen+="$sha"$'\n'
+        if [[ $QUALIFICATION == complete ]]; then
+            complete+="$sha"$'\n'
+            (((ready += 1) < QUALIFIED_READY_LIMIT)) || break
+        else
+            incomplete+="$sha"$'\tfalse\t'"$QUALIFICATION"$'\n'
         fi
     done <<< "$runs"
-    for sha in ${order[@]+"${order[@]}"}; do
-        if [[ $linux_ready != *$'\n'"$sha"$'\n'* ]]; then
-            grep "^$sha"$'\t' <<< "$unchecked" || :
-        elif [[ $macos_ready == *$'\n'"$sha"$'\n'* ]]; then
+    while IFS= read -r sha; do
+        if [[ -z $sha ]]; then
+            continue
+        elif [[ $complete == *$'\n'"$sha"$'\n'* ]]; then
             printf '%s\ttrue\n' "$sha"
         else
-            printf '%s\tfalse\n' "$sha"
+            # The newest run says it best.
+            grep -m1 "^$sha"$'\t' <<< "$incomplete"
         fi
-    done
+    done <<< "$seen"
 }
 
-require_checked_files() {
-    local commit=$1 row state reason
-    [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail 'require-checked-files needs a full commit SHA'
-    needs_files_job "$commit" || return 0
-    row=$(qualified_commits "$commit") || exit 1
-    IFS=$'\t' read -r _ state reason <<< "$row"
-    case $state in
-        true|false) return ;;
-        unchecked) ;;
-        *) reason='no recent qualification run on GitHub has finished its Linux bundle' ;;
-    esac
-    fail "$commit is not qualified: $reason; unless a run of it is still going, start one: gh workflow run release.yml -R $REPOSITORY --ref main -f commit=$commit -f verify_macos=true. It refuses a commit whose release.yml is not main's any more; cut a newer one then"
-}
-
-# Signs the metadata in DIST, after comparing it with the bundle beside it, or
-# with `listed`, of a bundle that is elsewhere: publication compares that one.
+# Signs the metadata in DIST of a bundle that is elsewhere, after checking that
+# it lists all of a release's files: publication compares each with it.
 sign() {
-    local dist=$1 version=$2 commit=$3 files=${4:-} private public metadata_sha256
-    local -a check=(check --dir "$dist" --require-assets desktop)
-    [[ -z $files || $files == listed ]] || fail "sign takes 'listed' after the commit, not $files"
-    [[ -z $files ]] || check=(check-listed --metadata "$dist/release-metadata.json")
+    local dist=$1 version=$2 commit=$3 private public metadata_sha256
     [[ $version =~ $VERSION_PATTERN && $commit =~ ^[0-9a-f]{40}$ ]] || fail 'sign needs DIR VERSION COMMIT'
     [[ ! -e $dist/release-metadata.json.sig && ! -L $dist/release-metadata.json.sig ]] || fail "$dist is signed already"
-    metadata_sha256=$("$ROOT_DIR/scripts/release-metadata" "${check[@]}" --version "$version" --source-commit "$commit") \
-        || fail 'the bundle does not match its metadata, version or commit'
+    metadata_sha256=$("$ROOT_DIR/scripts/release-metadata" check-listed --metadata "$dist/release-metadata.json" \
+        --version "$version" --source-commit "$commit") \
+        || fail 'the metadata does not list the complete bundle of this version and commit'
     public=$(keys_of "${RELEASE_SIGNING_PUBLIC_KEY:-}")
     [[ -n $public && $(wc -l <<< "$public") == 1 ]] || fail 'RELEASE_SIGNING_PUBLIC_KEY must be one key'
     [[ -n ${RELEASE_SIGNING_KEY:-} ]] || fail 'RELEASE_SIGNING_KEY is not available to this job'
@@ -1099,11 +1225,14 @@ case ${1:-} in
     record-tests) (($# == 2)) || fail 'usage: record-tests COMMIT'; record_tests "$2" ;;
     require-tests) (($# == 2)) || fail 'usage: require-tests COMMIT'; require_tests "$2" ;;
     test-verdicts) (($# >= 2)) || fail 'usage: test-verdicts COMMIT...'; shift; test_verdicts "$@" ;;
+    test-progress) (($# >= 2)) || fail 'usage: test-progress COMMIT...'; shift; test_progress "$@" ;;
+    build-check) (($# == 2)) || fail 'usage: build-check COMMIT'; build_check "$2" ;;
+    build-progress) (($# == 2)) || fail 'usage: build-progress COMMIT'; build_progress "$2" ;;
     require-qualifiable) (($# == 2)) || fail 'usage: require-qualifiable COMMIT'; require_qualifiable "$2" ;;
-    prepared-bundle) (($# == 2 || $# == 3)) || fail 'usage: prepared-bundle COMMIT [linux|macos|release]'; prepared_bundle "$2" "${3:-linux}" ;;
+    complete-bundle) (($# == 2)) || fail 'usage: complete-bundle COMMIT'; complete_bundle "$2" ;;
+    macos-bundle) (($# == 3)) || fail 'usage: macos-bundle RUN COMMIT'; macos_bundle "$2" "$3" ;;
     qualified-commits) (($# <= 2)) || fail 'usage: qualified-commits [COMMIT]'; qualified_commits "${2:-}" ;;
-    require-checked-files) (($# == 2)) || fail 'usage: require-checked-files COMMIT'; require_checked_files "$2" ;;
-    sign) (($# == 4 || $# == 5)) || fail 'usage: sign DIR VERSION COMMIT [listed]'; sign "$2" "$3" "$4" "${5:-}" ;;
+    sign) (($# == 4)) || fail 'usage: sign DIR VERSION COMMIT'; sign "$2" "$3" "$4" ;;
     status-keygen) (($# == 1)) || fail 'usage: status-keygen'; status_keygen ;;
     require-status-environment) (($# == 1)) || fail 'usage: require-status-environment'; require_status_environment ;;
     sign-status) (($# == 4)) || fail 'usage: sign-status DOCUMENT SHA256 STATUS'; sign_status "$2" "$3" "$4" ;;

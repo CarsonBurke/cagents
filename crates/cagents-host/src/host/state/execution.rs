@@ -12,7 +12,7 @@
 //! `HostState` can still clear terminal entries atomically.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex, PoisonError, Weak},
     time::{Duration, Instant},
 };
@@ -79,6 +79,9 @@ struct Inner {
     /// reopened for them, so a retry or a racing delivery still reports the
     /// reopening. Bounded, and lost with the daemon.
     reopened_runs: VecDeque<RunId>,
+    /// The conversations being opened with what their automation is defined to
+    /// run with, rather than with what their last process had.
+    opening_as_defined: BTreeSet<String>,
     /// The run at the head of an agent's queue that waits to have its
     /// conversation opened again. Lost with the daemon: the next one starts
     /// over.
@@ -88,6 +91,20 @@ struct Inner {
     /// The runs whose chats their subagents keep open. Lost with the daemon,
     /// after which they have the whole time again.
     left_at_work: BTreeMap<RunId, LeftAtWork>,
+}
+
+/// Holds a conversation [`opened as defined`](ExecutionCoordination::open_as_defined).
+pub(in crate::host) struct OpeningAsDefined(ExecutionCoordination, String);
+
+impl Drop for OpeningAsDefined {
+    fn drop(&mut self) {
+        self.0
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .opening_as_defined
+            .remove(&self.1);
+    }
 }
 
 impl ExecutionCoordination {
@@ -118,6 +135,27 @@ impl ExecutionCoordination {
             inner.reopened_runs.pop_front();
         }
         inner.reopened_runs.push_back(id);
+    }
+
+    /// Has the provider's `conversation` open without anything that was set in
+    /// its last process, until what this returns is dropped.
+    pub(in crate::host) fn open_as_defined(&self, conversation: String) -> OpeningAsDefined {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .opening_as_defined
+            .insert(conversation.clone());
+        OpeningAsDefined(self.clone(), conversation)
+    }
+
+    pub(in crate::host) fn opens_as_defined(&self, conversation: Option<&str>) -> bool {
+        conversation.is_some_and(|conversation| {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .opening_as_defined
+                .contains(conversation)
+        })
     }
 
     /// Whether opening the conversation of `agent` for `run` failed so

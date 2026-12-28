@@ -20,6 +20,9 @@ pub enum CapacityRouteOutcome {
     /// blocked after refreshing stale alternates, or daemon shutdown
     /// committed).
     Refused { refusal: SendRefusal, note: String },
+    /// The daemon selected another account, whose own configuration would
+    /// start the draft with other permissions than it shows.
+    OtherPermissions,
 }
 
 /// Provenance captured when drawing request answer controls so submission can
@@ -220,7 +223,7 @@ pub enum Action {
     /// The person chose whether to trust the project a draft asks about.
     AnswerProjectTrust(Target, bool),
     /// The person has chats and automations in this project use this key or
-    /// gateway of its settings; see [`cagents::project_trust::payer`].
+    /// gateway of its settings; see [`cagents_project_trust::payer`].
     UseProjectPayer(String, String),
     /// That answer was kept, or why not.
     ProjectPayerKept(Result<(), String>),
@@ -321,7 +324,7 @@ pub enum Action {
     /// Takes back the message waiting for an automatic account switch to
     /// send it, keeping it in the composer.
     CancelAutomaticSend(CardId),
-    CommandFinished(Target, u64, Result<(), String>),
+    CommandFinished(Target, u64, Result<(), chat::client::CommandFailure>),
     /// The Stop with this ID was for a turn that had ended, so the agent's
     /// next one runs on.
     StopCameLate(Target, u64),
@@ -420,6 +423,13 @@ pub enum Action {
     SessionLinkToken(String, TerminalId, Option<String>),
     Copy(Target, RowTarget, CopyPart),
     CopyMessage(Target, RowTarget, Option<chat::TextCopySource>),
+    /// Opens a chat that holds what came before one of the reader's messages,
+    /// with that message to edit.
+    EditInNewChat(Target, RowTarget),
+    /// How asking for that chat went.
+    EditedAnswered(Target, chat::BranchedBefore),
+    /// Whether messages can be edited that way is known, where it wasn't.
+    EditsKnown(Target),
     /// Copies a step whose row shows only an excerpt of its output, reading
     /// the whole output from its source.
     CopyStep(Target, RowTarget, CopyPart, chat::TextCopySource),
@@ -549,6 +559,9 @@ pub enum Action {
     /// Puts away the notice that messages a provider was holding when it
     /// stopped are back in the composer.
     DismissRestoredWaiting(Target),
+    /// Copies the messages that notice says stayed out of the composer, as
+    /// they were queued.
+    CopyLeftOutMessages(Target),
     /// Puts away the composer's note of something that didn't happen.
     DismissComposerNote(Target),
     /// What the person decides about a conversation that waits for usage.
@@ -619,6 +632,9 @@ pub enum Action {
     TaskStopOverdue(Target, String, Instant),
     /// Whether one command can be stopped alone is known, where it wasn't.
     TaskStopsKnown(Target),
+    /// Whether the chat can start again where its provider stopped by itself,
+    /// where the daemon said.
+    AfterStopKnown(Target, Option<bool>),
     /// Runs a job or wakeup that came due while the agent had exited, as
     /// soon as the conversation can take it.
     RunMissed(Target, view::ScheduleStop),
@@ -787,7 +803,13 @@ pub enum Action {
     AttachmentOpened(Target, uuid::Uuid, images::Loaded),
     Model(Target, String),
     Reasoning(Target, String, Option<String>),
-    PermissionMode(Target, String),
+    /// Changes the permission mode. New chats of the agent start in it too,
+    /// unless a default was made, where the last field is `true`: the person
+    /// chose it in the mode menu, not for this chat only, as plan mode is.
+    PermissionMode(Target, String, bool),
+    /// Lets this read-only Codex chat, and no other, edit files, if that still
+    /// changes nothing else about its permissions.
+    AllowEdits(Target),
     PermissionRetry(Target, String),
     PermissionDismiss(Target, String),
     PermissionPage(Target, permissions::Page),
@@ -1215,6 +1237,9 @@ impl Action {
             Self::SessionLinkToken(..) => "SessionLinkToken",
             Self::Copy(..) => "Copy",
             Self::CopyMessage(..) => "CopyMessage",
+            Self::EditInNewChat(..) => "EditInNewChat",
+            Self::EditedAnswered(..) => "EditedAnswered",
+            Self::EditsKnown(..) => "EditsKnown",
             Self::CopyStep(..) => "CopyStep",
             Self::MessageCopied(..) => "MessageCopied",
             Self::LogicalProseRead(..) => "LogicalProseRead",
@@ -1277,6 +1302,7 @@ impl Action {
             Self::SendQueuedNow(..) => "SendQueuedNow",
             Self::SendQueueByKey(..) => "SendQueueByKey",
             Self::DismissRestoredWaiting(..) => "DismissRestoredWaiting",
+            Self::CopyLeftOutMessages(..) => "CopyLeftOutMessages",
             Self::DismissComposerNote(..) => "DismissComposerNote",
             Self::ChangeLimitWait(..) => "ChangeLimitWait",
             Self::LimitWaitRead(..) => "LimitWaitRead",
@@ -1301,6 +1327,7 @@ impl Action {
             Self::TaskStopFinished(..) => "TaskStopFinished",
             Self::TaskStopOverdue(..) => "TaskStopOverdue",
             Self::TaskStopsKnown(..) => "TaskStopsKnown",
+            Self::AfterStopKnown(..) => "AfterStopKnown",
             Self::RunMissed(..) => "RunMissed",
             Self::ScheduleShown(..) => "ScheduleShown",
             Self::ChangesPicker(..) => "ChangesPicker",
@@ -1369,6 +1396,7 @@ impl Action {
             Self::Model(..) => "Model",
             Self::Reasoning(..) => "Reasoning",
             Self::PermissionMode(..) => "PermissionMode",
+            Self::AllowEdits(..) => "AllowEdits",
             Self::PermissionRetry(..) => "PermissionRetry",
             Self::PermissionDismiss(..) => "PermissionDismiss",
             Self::PermissionPage(..) => "PermissionPage",
@@ -1532,6 +1560,7 @@ impl Action {
             | Self::OpenAgent(..)
             | Self::Copy(..)
             | Self::CopyMessage(..)
+            | Self::EditInNewChat(..)
             | Self::CopyStep(..)
             | Self::RetryMarkdown(..)
             | Self::OpenUrl(..)
@@ -1560,6 +1589,7 @@ impl Action {
             | Self::SendQueuedNow(..)
             | Self::SendQueueByKey(..)
             | Self::DismissRestoredWaiting(..)
+            | Self::CopyLeftOutMessages(..)
             | Self::DismissComposerNote(..)
             | Self::ChangeLimitWait(..)
             | Self::DismissSideQuestion(..)
@@ -1620,6 +1650,7 @@ impl Action {
             | Self::Model(..)
             | Self::Reasoning(..)
             | Self::PermissionMode(..)
+            | Self::AllowEdits(..)
             | Self::PermissionRetry(..)
             | Self::PermissionDismiss(..)
             | Self::PermissionPage(..)
@@ -1742,6 +1773,9 @@ impl Action {
             | Self::TaskStopFinished(..)
             | Self::TaskStopOverdue(..)
             | Self::TaskStopsKnown(..)
+            | Self::EditedAnswered(..)
+            | Self::EditsKnown(..)
+            | Self::AfterStopKnown(..)
             | Self::AgentsHover(..)
             | Self::ContinuedOn(..)
             | Self::FailureCopied(..)
@@ -1851,6 +1885,7 @@ impl Action {
             | Self::RetryRefusedView(target)
             | Self::SendAgain(target)
             | Self::BranchPicker(target, true)
+            | Self::EditInNewChat(target, _)
             | Self::Command(target, Command::Branch { .. }) => Some(target.card),
             Self::Switch(card)
             | Self::StartFresh(card)
@@ -1911,6 +1946,7 @@ impl Action {
             | Self::ChooseAccount(target, _)
             | Self::NewChatOnAvailableAccount(target)
             | Self::MoveDraftToNewChat(target)
+            | Self::EditInNewChat(target, _)
             | Self::AccountPicker(target, _)
             | Self::ScopePicker(target, _, _)
             | Self::ScopeQuery(target, _)
@@ -1951,7 +1987,8 @@ impl Action {
             | Self::SendQueueByKey(target, _)
             | Self::Model(target, _)
             | Self::Reasoning(target, _, _)
-            | Self::PermissionMode(target, _)
+            | Self::PermissionMode(target, ..)
+            | Self::AllowEdits(target)
             | Self::PermissionRetry(target, _)
             | Self::PermissionDismiss(target, _)
             | Self::PermissionPage(target, _)
@@ -2119,7 +2156,8 @@ impl Action {
             | Self::ChooseAccount(target, _)
             | Self::Model(target, _)
             | Self::Reasoning(target, ..)
-            | Self::PermissionMode(target, _) => Some(*target),
+            | Self::PermissionMode(target, ..)
+            | Self::AllowEdits(target) => Some(*target),
             _ => None,
         }
     }

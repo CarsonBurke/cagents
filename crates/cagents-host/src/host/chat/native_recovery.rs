@@ -1256,14 +1256,25 @@ fn publish_reopened_owner(
             .unwrap_or_else(|p| p.into_inner())
             .adopt_authenticated_agent_session(retained, &successor)?
     };
-    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    let claims = state.workspace_deferred_interaction.get(&id) == Some(&instance)
-        && state.chats.get(&id).is_some_and(|record| {
+    // A person can claim it as well while an answer of theirs is noted.
+    let mut noted = (false, false);
+    let mut state = loop {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let owned = state.chats.get(&id).is_some_and(|record| {
             record.execution_instance() == instance
                 && record.handle().same_attachment(handle)
                 && record.handle().owns_work()
         });
-    if claims {
+        let claims = owned && state.workspace_deferred_interaction.get(&id) == Some(&instance);
+        let used = state
+            .workspace_deferred_use
+            .get(&id)
+            .filter(|(used, _)| owned && *used == instance)
+            .map(|(_, before)| before.clone());
+        if (claims, used.is_some()) == noted {
+            break state;
+        }
+        noted = (claims, used.is_some());
         drop(state);
         let bound = registry
             .lock()
@@ -1277,15 +1288,18 @@ fn publish_reopened_owner(
                         .as_ref()
                         .is_some_and(|bound| bound.same_process(&successor)) =>
             {
-                super::super::agent_execution::claim_from_owner(host, registry, &bound)?;
+                if claims {
+                    super::super::agent_execution::claim_from_owner(host, registry, &bound, used)?;
+                } else {
+                    super::super::agent_execution::note_use(host, registry, &bound, used)?;
+                }
             }
             (None, None) => {}
             _ => {
                 return Err("The native agent changed before restoring interactive control".into());
             }
         }
-        state = host.lock().unwrap_or_else(|p| p.into_inner());
-    }
+    };
     // Inspecting an absent claim and removing deferred admission is atomic
     // with respect to an arriving user command recording that claim.
     clear_deferred_owner(&mut state, id, instance);
@@ -1302,6 +1316,7 @@ fn clear_deferred_owner(state: &mut HostState, id: TerminalId, instance: uuid::U
     if state.workspace_deferred_native.get(&id) == Some(&instance) {
         state.workspace_deferred_native.remove(&id);
         state.workspace_deferred_interaction.remove(&id);
+        state.workspace_deferred_use.remove(&id);
         state
             .chat_presentation
             .set_has_deferred_native(!state.workspace_deferred_native.is_empty());
@@ -1339,9 +1354,15 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
     {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         records.retain(|record| {
-            (!stopped.blocks_id(record.terminal) || preserved.contains(&record.terminal))
-                && !refused.contains(&record.terminal)
-                && !state.chats.contains_key(&record.terminal)
+            if refused.contains(&record.terminal) || state.chats.contains_key(&record.terminal) {
+                return false;
+            }
+            let blocked =
+                stopped.blocks_id(record.terminal) && !preserved.contains(&record.terminal);
+            if blocked {
+                tracing::warn!(name: "stopped_chat_holder_left", terminal = %record.terminal, "an update stopped this chat, so its holder is not taken up in this pass");
+            }
+            !blocked
         });
     }
     let taking_up = host.lifecycle().taking_up();

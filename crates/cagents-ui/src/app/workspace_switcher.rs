@@ -461,7 +461,7 @@ impl Cagents {
                 Some(Row {
                     destination,
                     action,
-                    project: Some(current.project().id),
+                    project: current.project().map(|project| project.id),
                     name,
                     place,
                 })
@@ -966,7 +966,17 @@ impl Cagents {
         self.chrome_ui.workspace_switcher_preview = wanted;
         self.advance_start_line();
         self.trim_warm_chats();
-        self.lifecycle_sweep()
+        let sweep = self.lifecycle_sweep();
+        let outdated = [current, wanted]
+            .into_iter()
+            .flatten()
+            .any(|card| self.chat_row_outdated(card));
+        if !outdated {
+            return sweep;
+        }
+        // The update has projected already, before the pane was brought up or
+        // put back, and nothing else would refresh the chat's row.
+        Task::batch([sweep, self.project_workspace(false)])
     }
 
     pub(super) fn workspace_switcher(&self) -> Option<Element<'_, Message>> {
@@ -1306,11 +1316,15 @@ impl Cagents {
                         ),
                     }
                 }
-                CardKind::Browser(session) => (
-                    session.site().to_owned(),
-                    crate::ui_controls::FadeEdge::End,
-                    None,
-                ),
+                CardKind::Browser(session) => {
+                    #[cfg(target_os = "linux")]
+                    let session = self.browser_own_session(card).unwrap_or(session);
+                    (
+                        session.site().to_owned(),
+                        crate::ui_controls::FadeEdge::End,
+                        None,
+                    )
+                }
                 _ => (
                     self.card_labels(Some(&state.kind)).type_label.to_owned(),
                     crate::ui_controls::FadeEdge::End,

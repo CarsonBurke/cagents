@@ -5,8 +5,9 @@ use super::{
         mailbox::Courier,
         process,
         tests::{
-            acp_mode, fixture, fixture_after_a_reboot, fixture_served, install_console, isolated,
-            isolated_retained, isolated_with_console_cli, settled as run_ended, when_reopening,
+            acp_mode, ask_by_name, fixture, fixture_after_a_reboot, fixture_served,
+            fixture_with_codex_listener, install_console, isolated, isolated_retained,
+            isolated_with_console_cli, settled as run_ended, when_reopening,
         },
     },
     *,
@@ -32,15 +33,30 @@ use crate::{
     model::{AgentId, LaunchRecipe},
     terminal_ipc::{
         ChatCloseOutcome, ClientRequest,
-        named::{LimitWaitChange, LimitWaitState, LimitWaits},
+        named::{
+            BranchAsk, BranchPlace, ChatBranchBefore, ChatBranchBeforeReply, LimitWaitChange,
+            LimitWaitState, LimitWaits,
+        },
     },
     test_timing::eventually,
     update::in_flight::ResumePoint,
 };
 use std::{
+    io::Write as _,
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
+
+thread_local! {
+    /// Runs once an agent's mode was read and before it is saved.
+    pub(super) static BEFORE_AGENT_MODE_IS_SAVED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Runs once the record of a conversation was read and names a narrower mode,
+    /// before that counts.
+    pub(super) static BEFORE_A_NARROWER_MODE_COUNTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 const WINDOW: u64 = 1;
 /// The connection of a window that was closed and is open again.
@@ -110,6 +126,8 @@ struct Limited {
     conversation: OnceLock<String>,
     /// Dropped first, so no move outlives its host.
     courier: Option<Courier>,
+    /// Where a Codex server listens, for as long as one can.
+    sockets: Option<tempfile::TempDir>,
     /// Keeps the modes somebody picked, where the daemon does.
     picks: Option<unfinished::Writer>,
     daemon: Option<Daemon>,
@@ -156,6 +174,115 @@ fn ran_out(handle: &runtime::Handle) -> bool {
         && (handle.finished_at().is_some() || !handle.background_subagents().is_empty())
 }
 
+/// A Codex server under `home` that runs out on `USAGE_LIMIT`, answers any
+/// other prompt, and has no goal. It keeps each prompt as [`Limited::prompts`]
+/// reads it.
+fn serve_codex(root: &Path, home: PathBuf) {
+    // Usage is read with another command of the program, which fails here.
+    let program = root.join("bin/codex");
+    let script = r#"#!/bin/sh
+set -eu
+case " $* " in *" --listen "*) ;; *) exit 1 ;; esac
+printf '%s\n' "$@" > "$HOME/../codex-arguments.partial"
+mv "$HOME/../codex-arguments.partial" "$HOME/../codex-arguments"
+exec /bin/sleep 100
+"#;
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = root.to_owned();
+    std::thread::spawn(move || {
+        let socket = loop {
+            let arguments = std::fs::read_to_string(root.join("codex-arguments"));
+            if let Some(socket) = arguments
+                .unwrap_or_default()
+                .lines()
+                .find_map(|argument| argument.strip_prefix("unix://"))
+            {
+                break PathBuf::from(socket);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let listener = crate::descriptor::bind(&socket).unwrap();
+        while let Ok((stream, _)) = crate::descriptor::accept(&listener) {
+            let (root, home) = (root.clone(), home.clone());
+            std::thread::spawn(move || {
+                // Some only look whether anything listens.
+                if let Ok(mut client) = tungstenite::accept(stream) {
+                    while let Ok(message) = client.read() {
+                        for reply in
+                            codex_replies(&root, &home, message.to_text().unwrap_or_default())
+                        {
+                            let reply = tungstenite::Message::Text(reply.to_string().into());
+                            if client.send(reply).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// What that server sends for `request`.
+fn codex_replies(root: &Path, home: &Path, request: &str) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    const THREAD: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let Ok(request) = serde_json::from_str::<serde_json::Value>(request) else {
+        return Vec::new();
+    };
+    let (Some(id), Some(method)) = (request.get("id"), request["method"].as_str()) else {
+        return Vec::new();
+    };
+    let result = match method {
+        "initialize" => {
+            json!({"userAgent": "codex/0.166.0", "codexHome": home})
+        }
+        "thread/start" => json!({
+            "thread": {"id": THREAD, "canAcceptDirectInput": true, "status": {"type": "idle"}},
+            "model": "fixture-model",
+        }),
+        "thread/read" => json!({"thread": {"id": THREAD, "turns": []}}),
+        "config/read" => json!({"config": {}}),
+        "model/list" | "skills/list" => json!({"data": []}),
+        "thread/queue/list"
+        | "thread/backgroundTerminals/list"
+        | "thread/list"
+        | "thread/turns/list" => json!({"data": [], "nextCursor": null}),
+        "thread/goal/get" => json!({"goal": null}),
+        "thread/goal/clear" => json!({"cleared": true}),
+        "thread/goal/set" => json!({"goal": {
+            "objective": request["params"]["objective"], "status": "active",
+        }}),
+        "turn/start" => {
+            let input = request["params"]["input"].to_string();
+            let mut frames = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(root.join("user-frames"))
+                .unwrap();
+            writeln!(frames, "{input}").unwrap();
+            let turn = uuid::Uuid::new_v4().to_string();
+            let ended = if input.contains("USAGE_LIMIT") {
+                json!({"id": turn, "status": "failed", "items": [], "error": {
+                    "message": "You've hit your usage limit",
+                    "codexErrorInfo": "usageLimitExceeded",
+                }})
+            } else {
+                json!({"id": turn, "status": "completed", "items": [
+                    {"id": "answer", "type": "agentMessage", "text": "Done."},
+                ]})
+            };
+            return vec![
+                json!({"id": id, "result": {"turn": {"id": turn}}}),
+                json!({"method": "turn/completed", "params": {"threadId": THREAD, "turn": ended}}),
+            ];
+        }
+        _ => return vec![json!({"id": id, "error": {"code": -32601, "message": "not here"}})],
+    };
+    vec![json!({"id": id, "result": result})]
+}
+
 /// Whether this computer has no network, for a test in a process of its own.
 fn set_offline(offline: bool) {
     network::OFFLINE.store(offline, std::sync::atomic::Ordering::Relaxed);
@@ -195,6 +322,12 @@ impl Limited {
         let (host, request, path) = fixture();
         let root = path.parent().unwrap().to_owned();
         std::fs::write(root.join("capture-user-frames"), "").unwrap();
+        let accounts = Self::open_for(&host, provider);
+        (host, request, root, accounts)
+    }
+
+    /// Registers those accounts of `provider`, and a window.
+    fn open_for(host: &SharedHost, provider: Provider) -> Accounts {
         let accounts = Accounts::of(provider);
         accounts.edit(|registry| {
             registry.set_label(&accounts.default, Some("Personal".into()));
@@ -203,7 +336,7 @@ impl Limited {
         accounts.keep(&accounts.default, UsageStatus::Limited, 1.0);
         accounts.keep(&accounts.other, UsageStatus::Ok, 0.1);
         host.lock().unwrap().register_client(WINDOW);
-        (host, request, root, accounts)
+        accounts
     }
 
     fn held(marker: &str, prepare: impl FnOnce(&Accounts, &Path)) -> Self {
@@ -277,12 +410,16 @@ impl Limited {
         Self::started(host, root, accounts, session)
     }
 
+    /// The window starts `session`.
     fn started(
         host: SharedHost,
         root: PathBuf,
         accounts: Accounts,
         session: chat::Session,
     ) -> Self {
+        // A retained helper takes requests only from the daemon that owns the
+        // runtime directory.
+        let daemon = Daemon::of(&host);
         let started = process_request(
             &host,
             WINDOW,
@@ -305,9 +442,42 @@ impl Limited {
             chat,
             conversation: OnceLock::new(),
             courier,
+            sockets: None,
             picks: None,
-            daemon: None,
+            daemon,
         }
+    }
+
+    /// As [`Self::waiting`], in Codex.
+    fn waiting_in_codex() -> Self {
+        let (sockets, host, _, path) = fixture_with_codex_listener();
+        let root = path.parent().unwrap().to_owned();
+        let accounts = Self::open_for(&host, Provider::Codex);
+        let deliveries = runtime::Deliveries::in_memory().unwrap();
+        host.services()
+            .set_chat_deliveries(Some(std::sync::Arc::new(deliveries)));
+        serve_codex(&root, accounts.default.resolved_home().unwrap());
+        let mut session = chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            root.join("project").canonicalize().unwrap(),
+            &accounts.default,
+        )
+        .unwrap();
+        session
+            .launch
+            .recipe
+            .environment
+            .insert(AUTOMATIC_MARKER.into(), "0".into());
+        let mut chat = Self::started(host, root, accounts, session);
+        chat.sockets = Some(sockets);
+        let handle = chat.handle(chat.chat.id);
+        eventually("Codex becoming ready", || handle.is_ready());
+        chat.prompt(chat.chat.id, "USAGE_LIMIT");
+        eventually("the account running out", || ran_out(&handle));
+        chat.settled();
+        assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+        chat
     }
 
     fn command(&self, chat: TerminalId, command: Command) {
@@ -602,6 +772,7 @@ impl Limited {
             },
             conversation: OnceLock::new(),
             courier: None,
+            sockets: None,
             picks: None,
             daemon: None,
         };
@@ -778,6 +949,18 @@ impl Limited {
             self.scan();
         }
         assert_eq!(self.prompts().len(), 2, "it is asked once");
+    }
+
+    /// `command` comes instead of the stopped turn.
+    fn assert_ended_by(&self, command: &str) {
+        let command = command.into();
+        self.command(self.chat.id, Command::Slash { command });
+        eventually("the wait ending", || {
+            self.scan();
+            self.wait().is_none()
+        });
+        self.account_is_back();
+        self.assert_rests();
     }
 
     /// The person has the default account's entry archived as a duplicate of
@@ -2157,6 +2340,198 @@ fn an_interrupt_or_a_message_ends_the_wait() {
     chat.assert_stays(2);
 }
 
+/// Asking Codex for its goal, or a `/goal` it refuses, begins nothing that
+/// comes instead of the stopped turn.
+#[test]
+fn a_question_leaves_the_wait_as_it_was() {
+    if isolated("host::agent_execution::continuation::tests::a_question_leaves_the_wait_as_it_was")
+        .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting_in_codex();
+    let chat_id = chat.chat.id;
+    let slash = |command: &str| Command::Slash {
+        command: command.into(),
+    };
+    chat.command(chat_id, slash("/goal"));
+    chat.prompt(chat_id, "/GOAL ");
+    // As the composer sends it.
+    process_request(
+        &chat.host,
+        WINDOW,
+        ClientRequest::ChatDeliver {
+            chat_id,
+            command: slash("/goal"),
+            delivery: uuid::Uuid::new_v4(),
+        },
+    )
+    .unwrap();
+    chat.assert_rests();
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+
+    // What it refuses is the last thing that went wrong there, which says
+    // nothing about usage.
+    let edit = ClientRequest::ChatCommand {
+        chat_id,
+        command: slash("/goal edit"),
+    };
+    assert!(process_request(&chat.host, WINDOW, edit).is_err());
+    let handle = chat.handle(chat_id);
+    eventually("the refusal being shown", || !ran_out(&handle));
+    chat.assert_rests();
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+
+    chat.account_is_back();
+    chat.assert_goes_on_where_it_is();
+}
+
+/// The person stopped it, and asking for the goal takes nothing of that back.
+#[test]
+fn a_question_leaves_a_stop_as_it_was() {
+    if isolated("host::agent_execution::continuation::tests::a_question_leaves_a_stop_as_it_was")
+        .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting_in_codex();
+    let id = chat.chat.id;
+    let (chats, _writer) = unfinished::Handle::at(&chat.root.join("chats.sqlite3")).unwrap();
+    chat.host.services().set_unfinished(Some(chats));
+    let halted = || {
+        with_registry(&chat.host, |registry| {
+            unfinished::is_halted(&chat.host, registry, id)
+        })
+    };
+    chat.plan(Some(LimitWaitChange::Stop));
+    assert_eq!(halted(), Ok(Some(true)));
+    chat.command(
+        id,
+        Command::Slash {
+            command: "/goal".into(),
+        },
+    );
+    chat.prompt(id, "/goal");
+    assert_eq!(halted(), Ok(Some(true)));
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Ended));
+    chat.account_is_back();
+    chat.assert_rests();
+
+    // Telling it something does.
+    chat.prompt(id, "/goal clear");
+    assert_eq!(halted(), Ok(Some(false)));
+}
+
+/// Only a command that directs the agent takes it over from its owner.
+#[test]
+fn a_question_leaves_an_agent_to_its_owner() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_question_leaves_an_agent_to_its_owner",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (sockets, host, mut request, path) = fixture_with_codex_listener();
+    let root = path.parent().unwrap().to_owned();
+    let accounts = Limited::open_for(&host, Provider::Codex);
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    serve_codex(&root, accounts.default.resolved_home().unwrap());
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Codex;
+    spec.account = Some(accounts.default.id());
+    let courier = Some(Courier::start(&host).unwrap());
+    let run = submitted(&host, request);
+    assert_eq!(run_ended(&host, run.id).state, RunState::Succeeded);
+    let id = session(&host, run.agent);
+    let shown = {
+        let mut state = host.lock().unwrap();
+        let record = state.chats.get_mut(&id).unwrap();
+        record.stream().subscribers.insert(WINDOW, false);
+        record.current_session()
+    };
+    let chat = Limited {
+        host,
+        root,
+        accounts,
+        chat: shown,
+        conversation: OnceLock::new(),
+        courier,
+        sockets: Some(sockets),
+        picks: None,
+        daemon: None,
+    };
+    let taken = || {
+        with_registry(&chat.host, |registry| {
+            registry.agent_is_interactive(run.agent)
+        })
+    };
+    chat.prompt(id, "/goal");
+    assert_eq!(taken(), Ok(false));
+    chat.prompt(id, "/goal clear");
+    assert_eq!(taken(), Ok(true));
+}
+
+/// A message takes a move back that the daemon began. A question doesn't, so
+/// it is told to come again instead.
+#[test]
+fn a_question_during_a_move_is_refused_and_leaves_the_move() {
+    if isolated("host::agent_execution::continuation::tests::a_question_during_a_move_is_refused_and_leaves_the_move").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_in_codex();
+    let id = chat.chat.id;
+    let courier = chat.continuations();
+    courier.continuations().state().moving = Some(Moving {
+        source: id,
+        turn: Turn::of(&chat.host, id),
+        successor: None,
+        ..moving_to(id)
+    });
+    chat.host
+        .lock()
+        .unwrap()
+        .account_moves
+        .insert(id, TerminalId::new());
+    let refused = process_request(
+        &chat.host,
+        WINDOW,
+        ClientRequest::ChatCommand {
+            chat_id: id,
+            command: Command::Slash {
+                command: "/goal".into(),
+            },
+        },
+    )
+    .map(drop)
+    .unwrap_err();
+    assert_eq!(refused.message, super::super::CHANGING_ACCOUNTS);
+    let moving = courier.continuations().state().moving.take().unwrap();
+    assert!(!moving.wrote);
+    chat.host.lock().unwrap().account_moves.remove(&id);
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+}
+
+#[test]
+fn clearing_the_goal_ends_the_wait() {
+    if isolated("host::agent_execution::continuation::tests::clearing_the_goal_ends_the_wait")
+        .is_some()
+    {
+        return;
+    }
+    Limited::waiting_in_codex().assert_ended_by("/goal clear");
+}
+
+#[test]
+fn a_new_goal_ends_the_wait() {
+    if isolated("host::agent_execution::continuation::tests::a_new_goal_ends_the_wait").is_some() {
+        return;
+    }
+    Limited::waiting_in_codex().assert_ended_by("/goal Fix the build");
+}
+
 #[test]
 fn a_closed_conversation_waits_for_nothing() {
     if isolated(
@@ -2635,6 +3010,7 @@ fn paused_on_a_removed_account() -> (Limited, Begin, AgentId) {
         chat: source,
         conversation: OnceLock::new(),
         courier,
+        sockets: None,
         picks: None,
         daemon,
     };
@@ -5071,7 +5447,9 @@ fn the_most_a_waiting_chat_may_have_is_not_given_to_it_after_a_reboot() {
         instead: None,
         mode: "acceptEdits".into(),
     };
-    assert!(modes.offer(&conversation, offer));
+    let held = modes.hold(&conversation, Duration::ZERO).unwrap();
+    held.offer(offer);
+    drop(held);
     owed_modes::save(&chat.host).unwrap();
     chat.change_wait(|wait| wait.kept.permission_mode = None);
     chat.account_is_back();
@@ -5905,6 +6283,7 @@ impl LimitedAgent {
             chat,
             conversation: OnceLock::new(),
             courier,
+            sockets: None,
             picks: None,
             daemon,
         };
@@ -6520,10 +6899,7 @@ fn an_agents_prompt_lost_with_the_power_goes_again_under_its_name() {
         keeps_conversation: true,
         keeps_file: true,
     });
-    assert!(
-        prompt.contains("[cagents message from session "),
-        "{prompt}"
-    );
+    assert!(prompt.contains("[cagents task from session "), "{prompt}");
     assert!(prompt.contains(chat::GIVEN_AGAIN), "{prompt}");
     let shown = agent.shows_asked();
     assert!(
@@ -6613,6 +6989,7 @@ impl LimitedAgent {
             chat,
             conversation: OnceLock::new(),
             courier,
+            sockets: None,
             picks: None,
             daemon: None,
         };
@@ -9446,12 +9823,20 @@ fn a_mode_given_back_is_forgotten_while_another_conversation_moves() {
     if isolated("host::agent_execution::continuation::tests::a_mode_given_back_is_forgotten_while_another_conversation_moves").is_some() {
         return;
     }
-    let agent = LimitedAgent::new(|_, _| {});
+    let mut agent = LimitedAgent::new(|_, _| {});
     let chat = agent.chat.chat.id;
-    agent.chat.choose_mode(chat, "plan");
+    // Nothing is noted while somebody holds the mode. The courier can, and so
+    // does the thread that follows a mode a window chose, over and over.
+    agent.chat.courier = None;
+    let courier = Courier::paused_for_test(&agent.chat.host).unwrap();
     let handle = agent.chat.handle(chat);
+    eventually("the provider becoming ready", || handle.is_ready());
+    let mode = "plan".into();
+    handle.command(Command::SetPermissionMode { mode }).unwrap();
+    eventually("the mode changing", || {
+        handle.permission_mode().as_deref() == Some("plan")
+    });
     let owed = place(&agent.chat.host, chat).unwrap().name;
-    let courier = agent.chat.continuations();
     courier.continuations().state().moving = Some(moving_to(chat));
     owed_modes::owe(&agent.chat.host, &owed, Some("plan")).unwrap();
     let modes = agent.chat.host.services().owed_modes();
@@ -10394,6 +10779,71 @@ fn a_narrower_mode_chosen_is_there_again_each_time_a_chat_is_opened() {
     assert_eq!(chat.prompts().len(), 1);
 }
 
+/// What an agent has is saved after its turn and during it. The person can
+/// choose another mode in between, which counts for its next process.
+#[test]
+fn a_mode_chosen_while_the_one_before_is_being_saved_stays_saved() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_chosen_while_the_one_before_is_being_saved_stays_saved").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, request| {
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some("acceptEdits".into());
+    });
+    // Nothing else saves it here.
+    agent.chat.courier = None;
+    let id = agent.chat.chat.id;
+    let agent = Arc::new(agent);
+    let conversation = place(&agent.chat.host, id).unwrap().name;
+    let modes = agent.chat.host.services().owed_modes();
+    let keep = || keep_agent_mode(&agent.chat.host, id, &agent.chat.handle(id));
+    let last = || last_looks(&agent.chat.host, &[id], POLL).unwrap();
+    for save in [&keep as &dyn Fn(), &last] {
+        let forgotten = |registry: &mut Registry| registry.choose_agent_mode(agent.agent, None);
+        with_registry(&agent.chat.host, forgotten).unwrap();
+        owed_modes::owe(&agent.chat.host, &conversation, None).unwrap();
+        let saved = || agent.registry(|registry| registry.agent_chosen_mode(agent.agent).unwrap());
+
+        // Somebody began to choose one before the conversation had its name.
+        let (choosing, chosen) = std::sync::mpsc::channel();
+        BEFORE_AGENT_MODE_IS_SAVED.set(Some(Box::new({
+            let modes = Arc::clone(&modes);
+            move || {
+                let held = modes.hold(&id.to_string(), Duration::ZERO).unwrap();
+                choosing.send(held).unwrap();
+            }
+        })));
+        save();
+        assert_eq!(saved(), None);
+        drop(chosen.recv().unwrap());
+
+        BEFORE_AGENT_MODE_IS_SAVED.set(Some(Box::new({
+            let agent = Arc::clone(&agent);
+            move || agent.chat.choose_mode_unadmitted("plan")
+        })));
+        save();
+        assert!(BEFORE_AGENT_MODE_IS_SAVED.take().is_none());
+        assert_eq!(saved().as_deref(), Some("plan"));
+    }
+
+    // Nothing looks after the last time, so that waits for who chooses none.
+    let forgotten = |registry: &mut Registry| registry.choose_agent_mode(agent.agent, None);
+    with_registry(&agent.chat.host, forgotten).unwrap();
+    owed_modes::owe(&agent.chat.host, &conversation, None).unwrap();
+    BEFORE_AGENT_MODE_IS_SAVED.set(Some(Box::new(move || {
+        let held = modes.hold(&id.to_string(), Duration::ZERO).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(POLL);
+            drop(held);
+        });
+    })));
+    last_looks(&agent.chat.host, &[id], CONFIRM).unwrap();
+    let saved = agent.registry(|registry| registry.agent_chosen_mode(agent.agent).unwrap());
+    assert_eq!(saved.as_deref(), Some("plan"));
+}
+
 /// A wider mode that no process ever had doesn't count for the next one.
 #[test]
 fn a_wider_mode_that_was_refused_does_not_outlive_its_process() {
@@ -10847,7 +11297,11 @@ fn a_mode_found_where_the_launch_names_none_is_kept_if_it_asks() {
     assert_eq!(chat.mode_kept(&conversation), None);
 
     chat.takes_mode_unseen("plan");
-    Continuations::default().keep_modes(&chat.host, now());
+    // Nothing is noted while the one chosen before is still being followed.
+    eventually("the mode being kept", || {
+        Continuations::default().keep_modes(&chat.host, now());
+        chat.mode_kept(&conversation).is_some()
+    });
     assert_eq!(chat.mode_kept(&conversation).as_deref(), Some("plan"));
 }
 
@@ -11753,6 +12207,263 @@ fn a_mode_only_the_record_names_outlasts_a_process_that_starts_slowly() {
     chat.show(id);
     chat.prompt(id, "Go on");
     assert_eq!(handle.permission_mode().as_deref(), Some("plan"));
+}
+
+impl Limited {
+    /// What a window hears that asks for a new chat from `chat`, for `ask`.
+    fn copied(&self, chat: TerminalId, ask: BranchAsk) -> chat::BranchedBefore {
+        let asked = ChatBranchBefore { chat, ask };
+        match ask_by_name(&self.host, &self.session(chat), asked) {
+            ChatBranchBeforeReply::Branched(outcome) => outcome,
+            reply => panic!("{reply:?}"),
+        }
+    }
+
+    /// What it hears for each message that a new chat can take: a later one,
+    /// and the one that began the conversation.
+    fn copies(&self, chat: TerminalId) -> [chat::BranchedBefore; 2] {
+        let place = BranchPlace {
+            item: "aaaaaaaa-0000-4000-8000-000000000001:0".into(),
+            name: "Edited".into(),
+        };
+        [BranchAsk::Before(place), BranchAsk::First].map(|ask| self.copied(chat, ask))
+    }
+
+    /// A chat launched in full access that the person narrowed to Plan, opened
+    /// again by a daemon that is still to tell its process so.
+    fn reopened_owing_plan(prepare: impl FnOnce(&Self)) -> (Self, TerminalId) {
+        let mut chat = Self::worked_as(&FULL_ACCESS);
+        let session = chat.session(chat.chat.id);
+        let conversation = session.launch.session_id.clone().unwrap();
+        chat.left_in(&session, "another-boot", "plan");
+        owed_modes::owe(&chat.host, &conversation, Some("plan")).unwrap();
+        prepare(&chat);
+        let opened = resume::reopen(&chat.host, &session, resume::Basis::Boot)
+            .unwrap()
+            .session
+            .id;
+        (chat, opened)
+    }
+}
+
+/// Such a chat first shows the mode it was launched with, which a new chat made
+/// from it then would run in.
+#[test]
+fn a_new_chat_from_one_still_owed_its_mode_starts_in_that() {
+    if isolated("host::agent_execution::continuation::tests::a_new_chat_from_one_still_owed_its_mode_starts_in_that").is_some() {
+        return;
+    }
+    let (chat, id) = Limited::reopened_owing_plan(|chat| {
+        std::fs::write(chat.root.join("hold-initialize"), "").unwrap();
+    });
+    let handle = chat.handle(id);
+    assert!(owed_mode(&chat.host, id, &handle).is_some());
+    for outcome in chat.copies(id) {
+        assert_eq!(
+            outcome,
+            chat::BranchedBefore::Refused(
+                "This chat isn't ready yet. Edit this message once it is.".into()
+            )
+        );
+    }
+
+    chat.arrive();
+    eventually("the process being ready", || handle.is_ready());
+    assert_eq!(
+        chat.copied(id, BranchAsk::First),
+        chat::BranchedBefore::New("plan".into())
+    );
+    assert_eq!(handle.permission_mode().as_deref(), Some("plan"));
+}
+
+#[test]
+fn no_new_chat_starts_from_one_whose_mode_claude_refuses() {
+    if isolated("host::agent_execution::continuation::tests::no_new_chat_starts_from_one_whose_mode_claude_refuses").is_some() {
+        return;
+    }
+    let mut refusal = None;
+    let (chat, id) = Limited::reopened_owing_plan(|chat| {
+        refusal = Some(refuse_modes(&chat.accounts.default));
+    });
+    let handle = chat.handle(id);
+    eventually("the process being ready", || handle.is_ready());
+    for outcome in chat.copies(id) {
+        assert_eq!(
+            outcome,
+            chat::BranchedBefore::Refused(
+                "This chat's permission mode should be Plan, and isn't yet. Choose a permission mode, then edit this message.".into()
+            )
+        );
+    }
+    assert_eq!(
+        handle.permission_mode().as_deref(),
+        Some("bypassPermissions"),
+        "what it shows is not what the person chose"
+    );
+
+    std::fs::remove_file(refusal.unwrap()).unwrap();
+    eventually("the chat taking its mode", || {
+        chat.copied(id, BranchAsk::First) == chat::BranchedBefore::New("plan".into())
+    });
+}
+
+#[test]
+fn no_new_chat_starts_from_one_whose_mode_is_unknown() {
+    if isolated("host::agent_execution::continuation::tests::no_new_chat_starts_from_one_whose_mode_is_unknown").is_some() {
+        return;
+    }
+    // It leaves the mode to settings, and Claude doesn't say which that is.
+    let chat = Limited::worked_as(&["--setting-sources", "project"]);
+    let id = chat.chat.id;
+    assert_eq!(chat.handle(id).permission_modes(), (None, None));
+    for outcome in chat.copies(id) {
+        assert_eq!(
+            outcome,
+            chat::BranchedBefore::Refused(
+                "This chat's permission mode isn't known. Choose a permission mode, then edit this message.".into()
+            )
+        );
+    }
+    chat.choose_mode(id, "acceptEdits");
+    assert_eq!(
+        chat.copied(id, BranchAsk::First),
+        chat::BranchedBefore::New("acceptEdits".into())
+    );
+}
+
+/// Any window can change the mode while the copy is made, and the one that asked
+/// for the copy may not know of it yet.
+#[test]
+fn a_copy_opens_only_in_the_mode_its_chat_has_once_it_is_made() {
+    if isolated("host::agent_execution::continuation::tests::a_copy_opens_only_in_the_mode_its_chat_has_once_it_is_made").is_some() {
+        return;
+    }
+    const ANSWER: &str = "aaaaaaaa-0000-4000-8000-000000000002";
+    const EDITED: &str = "aaaaaaaa-0000-4000-8000-000000000003";
+    let chat = Limited::worked_as(&FULL_ACCESS);
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    let record = |kind: &str, id: &str, parent: Option<&str>| {
+        let message = serde_json::json!({"role": kind, "content": "Text"});
+        let record = serde_json::json!({
+            "type": kind, "uuid": id, "parentUuid": parent, "message": message,
+        });
+        format!("{record}\n")
+    };
+    let conversation = [
+        record("user", "aaaaaaaa-0000-4000-8000-000000000001", None),
+        record(
+            "assistant",
+            ANSWER,
+            Some("aaaaaaaa-0000-4000-8000-000000000001"),
+        ),
+        record("user", EDITED, Some(ANSWER)),
+    ]
+    .concat();
+    std::fs::write(chat.history(&chat.accounts.default), conversation).unwrap();
+    // What the window that asks hears where another chooses `mode` meanwhile.
+    let copied_while_choosing = |mode: &str| {
+        let place = BranchPlace {
+            item: format!("{EDITED}:0"),
+            name: "Edited".into(),
+        };
+        let asked = ChatBranchBefore {
+            chat: id,
+            ask: BranchAsk::Before(place),
+        };
+        let (host, session) = (Arc::clone(&chat.host), chat.session(id));
+        let asks = std::thread::spawn(move || ask_by_name(&host, &session, asked));
+        eventually("the copy being made", || {
+            chat.root.join("copy-asked").exists()
+        });
+        let mode = mode.to_owned();
+        chat.command(id, Command::SetPermissionMode { mode });
+        std::fs::write(chat.root.join("copy-release"), "").unwrap();
+        match asks.join().unwrap() {
+            ChatBranchBeforeReply::Branched(outcome) => outcome,
+            reply => panic!("{reply:?}"),
+        }
+    };
+    let copy = || handle.snapshot(None).unwrap().forked.clone().unwrap();
+
+    let made = copied_while_choosing("acceptEdits");
+    let first = copy();
+    assert_eq!(
+        made,
+        chat::BranchedBefore::Made {
+            chat: first.clone(),
+            mode: "acceptEdits".into()
+        }
+    );
+
+    refuse_modes(&chat.accounts.default);
+    let refused = copied_while_choosing("plan");
+    assert_ne!(copy(), first, "that copy was made too");
+    assert_eq!(handle.permission_mode().as_deref(), Some("acceptEdits"));
+    let chat::BranchedBefore::Refused(reason) = refused else {
+        panic!("it would open in more than the person chose: {refused:?}");
+    };
+    assert!(reason.starts_with("This chat's permission mode should be Plan"));
+    assert!(reason.ends_with("is under Resume chat."));
+}
+
+/// A Codex chat is held to the same check, whichever message is edited.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_new_chat_starts_from_one_whose_mode_codex_refuses() {
+    if isolated("host::agent_execution::continuation::tests::no_new_chat_starts_from_one_whose_mode_codex_refuses").is_some() {
+        return;
+    }
+    let mut chat = Limited::codex();
+    chat.courier = None;
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    eventually("Codex taking messages", || handle.takes_courier());
+    assert_eq!(
+        chat.copied(id, BranchAsk::First),
+        chat::BranchedBefore::New("workspaceWrite".into())
+    );
+
+    let conversation = chat.named(id);
+    let home = chat.accounts.default.resolved_home().unwrap();
+    std::fs::write(home.join("fixture-mode-updates"), "refused").unwrap();
+    owed_modes::owe(&chat.host, &conversation, Some("readOnly")).unwrap();
+    for outcome in chat.copies(id) {
+        let chat::BranchedBefore::Refused(reason) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(
+            reason.starts_with("This chat's permission mode should be"),
+            "{reason}"
+        );
+    }
+    assert_eq!(handle.permission_mode().as_deref(), Some("workspaceWrite"));
+}
+
+/// The mode shown says nothing of what a permission profile of the person's own
+/// denies, and a new chat launched in that mode would allow it.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_new_chat_begins_without_the_codex_profile_of_the_one_it_is_from() {
+    if isolated("host::agent_execution::continuation::tests::no_new_chat_begins_without_the_codex_profile_of_the_one_it_is_from").is_some() {
+        return;
+    }
+    let mut chat = Limited::codex_launched(
+        &[],
+        r#"{"approvalPolicy":"on-request","sandbox":{"type":"workspaceWrite"},
+            "activePermissionProfile":{"id":"mine","extends":":workspace"}}"#,
+    );
+    chat.courier = None;
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    eventually("Codex taking messages", || handle.takes_courier());
+    let chat::BranchedBefore::Refused(reason) = chat.copied(id, BranchAsk::First) else {
+        panic!("a new chat starts");
+    };
+    assert!(
+        reason.starts_with("This chat may have a Codex permission profile"),
+        "{reason}"
+    );
 }
 
 /// Its client hears that it wasn't sent, before this daemon goes. A run waits on
@@ -12864,6 +13575,63 @@ fn a_mode_narrowed_outside_cagents_while_a_chat_waits_counts_when_it_goes_on() {
     );
 }
 
+/// The record can take a while to read. Whoever opens the chat meanwhile finds
+/// the narrower mode as well, and what the person chooses meanwhile is newer.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chat_opened_while_its_record_is_read_has_the_narrower_mode_too() {
+    if isolated("host::agent_execution::continuation::tests::a_chat_opened_while_its_record_is_read_has_the_narrower_mode_too").is_some() {
+        return;
+    }
+    let (mut chat, session, saved) = Limited::kept_in_workspace_write(CODEX_FULL_ACCESS_CONFIG);
+    let conversation = session.launch.session_id.clone().unwrap();
+    chat.reboot_into("opened-while-it-is-read");
+    let home = chat.accounts.default.resolved_home().unwrap();
+    record_read_only(&home, &conversation, "2099-01-01T00:00:00.000Z");
+    let modes = chat.host.services().owed_modes();
+    let wide = || Some("workspaceWrite".to_owned());
+    let finds = |meanwhile: Box<dyn FnOnce()>| {
+        with_registry(&chat.host, |registry| {
+            registry.save_owed_modes(&saved)?;
+            modes.start_again(registry);
+            Ok(())
+        })
+        .unwrap();
+        BEFORE_A_NARROWER_MODE_COUNTS.set(Some(meanwhile));
+        let kept = Kept {
+            permission_mode: wide(),
+            ..Kept::default()
+        };
+        let found = narrowed_meanwhile(&chat.host, &session, &kept);
+        assert!(BEFORE_A_NARROWER_MODE_COUNTS.take().is_none());
+        found
+    };
+
+    let (host, opened) = (Arc::clone(&chat.host), session.clone());
+    let (named, noted) = (conversation.clone(), Arc::clone(&modes));
+    assert!(finds(Box::new(move || {
+        narrowed_elsewhere(&host, &opened, &opened.launch, wide());
+        opens(&host, &opened, None);
+        assert_eq!(noted.kept(&named).as_deref(), Some("readOnly"));
+    })));
+    assert_eq!(modes.kept(&conversation).as_deref(), Some("readOnly"));
+
+    // A last look finds that its process ended, before it was narrowed.
+    let (named, looked) = (conversation.clone(), Arc::clone(&modes));
+    assert!(finds(Box::new(move || looked.knows(&named, now()))));
+    assert_eq!(modes.kept(&conversation).as_deref(), Some("readOnly"));
+
+    // The record says when to the millisecond, as Codex does.
+    let narrowed = jiff::Timestamp::from_millisecond(now().try_into().unwrap()).unwrap();
+    record_read_only(&home, &conversation, &narrowed.to_string());
+    let (named, chosen) = (conversation.clone(), Arc::clone(&modes));
+    assert!(!finds(Box::new(move || {
+        let held = chosen.hold(&named, Duration::ZERO).unwrap();
+        held.note_choice(wide());
+    })));
+    assert_eq!(modes.kept(&conversation).as_deref(), Some("workspaceWrite"));
+}
+
 /// An update notes until when the service knew the mode of each chat. One whose
 /// process had ended before can have gone on elsewhere in a narrower one since.
 #[cfg(target_os = "linux")]
@@ -12985,7 +13753,9 @@ fn restores_the_most_it_may_have(sandbox: &str, has_more: bool) {
         instead: None,
         mode: "workspaceWrite".into(),
     };
-    assert!(modes.offer(&conversation, offer));
+    let held = modes.hold(&conversation, Duration::ZERO).unwrap();
+    held.offer(offer);
+    drop(held);
     let home = chat.accounts.default.resolved_home().unwrap();
     record_granular(&home, &conversation, sandbox);
     if has_more {
@@ -13436,6 +14206,77 @@ fn a_narrower_mode_chosen_after_the_process_ended_counts_for_the_next_one() {
     choosing.refused(&chat.host);
     let modes = chat.host.services().owed_modes();
     assert_eq!(modes.kept(&conversation).as_deref(), Some("workspaceWrite"));
+}
+
+/// A Codex chat started in Read only and widened to Workspace write keeps
+/// Workspace write across a service restart and an update, even though its
+/// saved launch arguments still name Read only.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_only_codex_chat_widened_to_workspace_write_keeps_it_across_restart_and_update() {
+    if isolated("host::agent_execution::continuation::tests::a_read_only_codex_chat_widened_to_workspace_write_keeps_it_across_restart_and_update").is_some() {
+        return;
+    }
+    let reads = ["--ask-for-approval", "on-request", "--sandbox", "read-only"];
+    let read_only = r#"{"approvalPolicy":"on-request","sandbox":{"type":"readOnly"},"forgetsPermissions":true}"#;
+    let mut chat = Limited::codex_launched(&reads, read_only);
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    eventually("Codex becoming ready", || handle.is_ready());
+    assert_eq!(chat.mode(id).as_deref(), Some("readOnly"));
+    chat.prompt(id, "Hello");
+    eventually("the turn ending", || {
+        handle.finished_at().is_some() && handle.is_idle()
+    });
+    chat.choose_mode(id, "workspaceWrite");
+    let conversation = chat.named(id);
+    eventually("the choice being saved", || {
+        let next = owed_modes::OwedModes::default();
+        with_registry(&chat.host, |registry| next.load(registry)).unwrap();
+        next.chose(&conversation, |mode| mode == "workspaceWrite")
+    });
+    let session = chat.session(id);
+    let home = chat.accounts.default.resolved_home().unwrap();
+
+    // Codex records the mode change in its rollout; the launch still names
+    // Read only and the fixture configuration still defaults to Read only.
+    let applied = serde_json::json!({
+        "timestamp": "2020-01-01T00:00:00.000Z", "type": "event_msg", "payload": {
+            "type": "thread_settings_applied", "thread_id": &conversation, "thread_settings": {
+                "approval_policy": "on-request", "sandbox_policy": {"type": "workspace-write"},
+            },
+        },
+    });
+    record(&home, &conversation, &applied.to_string());
+    chat.reboot_into("after-restart");
+    let reopened = chat.opened_from_before(&session);
+    chat.attach(reopened);
+    chat.settles_in_its_mode(reopened);
+    assert_eq!(chat.mode(reopened).as_deref(), Some("workspaceWrite"));
+
+    // Through an update, EndedMode notes Workspace write (as_launched = false)
+    // and owe_modes_had saves it as owed; on reopen that wins over both the
+    // Read only launch arguments and an older Read only rollout record.
+    let snapshot = chat.handle(reopened).snapshot(None).unwrap();
+    let current = chat.session(reopened);
+    let mut hosted = crate::update::Hosted::default();
+    hosted.note(None, &current, &snapshot);
+    assert_eq!(hosted.modes.len(), 1);
+    assert_eq!(hosted.modes[0].mode, "workspaceWrite");
+    assert!(!hosted.modes[0].as_launched);
+    let note = chat.root.join("hosted-read-only.json");
+    std::fs::write(&note, serde_json::to_vec(&hosted).unwrap()).unwrap();
+    record_read_only(&home, &conversation, "2020-01-01T00:00:01.000Z");
+    chat.reboot_into("after-update");
+    crate::host::update_recovery::continue_ended(&chat.host, &note).unwrap();
+    assert_eq!(
+        chat.mode_kept(&conversation).as_deref(),
+        Some("workspaceWrite")
+    );
+    let updated = chat.opened_from_before(&current);
+    chat.attach(updated);
+    chat.settles_in_its_mode(updated);
+    assert_eq!(chat.mode(updated).as_deref(), Some("workspaceWrite"));
 }
 
 /// The one file whose name ends in `name` somewhere in `directory`.
@@ -15551,4 +16392,1619 @@ fn a_freshly_held_other_provider_usage_run_stays_held_when_limits_map_is_empty()
         "must remain held when handle.failure() still reports a usage limit"
     );
     assert!(agent.is_held(run));
+}
+
+impl Limited {
+    fn install_exited_queue_archive(&self) {
+        let boot = self.host.lock().unwrap().proof().boot_id.clone();
+        self.host
+            .lock()
+            .unwrap()
+            .exited_queue_archive
+            .replace(Arc::new(crate::host::chat::queue_transfer::Archive::new(
+                &self.root, boot,
+            )));
+    }
+
+    fn queue_prompt(&self, chat: TerminalId, text: &str) {
+        self.command(
+            chat,
+            Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Queue,
+            },
+        );
+    }
+
+    fn prompt_texts(&self) -> Vec<String> {
+        self.prompts()
+            .into_iter()
+            .map(|line| {
+                let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+                frame["message"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn read_exited_queue(&self, source: &chat::Session) -> Option<chat::ExitedQueue> {
+        let (ServerResponse::ChatExitedQueue { queued, .. }, _, _) = process_request(
+            &self.host,
+            WINDOW,
+            ClientRequest::ChatReadExitedQueue {
+                source: source.clone(),
+                execution: None,
+            },
+        )
+        .unwrap() else {
+            panic!("expected ChatExitedQueue response");
+        };
+        queued.map(|page| postcard::from_bytes::<chat::ExitedQueue>(&page.bytes).unwrap())
+    }
+
+    fn commit_exited_queue(&self, source: &chat::Session, queue_ids: Vec<String>) {
+        let (ServerResponse::Accepted, _, _) = process_request(
+            &self.host,
+            WINDOW,
+            ClientRequest::ChatCommitExitedQueue {
+                source: source.clone(),
+                queue_ids,
+            },
+        )
+        .unwrap() else {
+            panic!("expected Accepted response");
+        };
+    }
+
+    fn read_retired_queue_attestation(&self, source: &chat::Session) -> Option<chat::ExitedQueue> {
+        let (ServerResponse::ChatExitedQueue { queued, .. }, _, _) = process_request(
+            &self.host,
+            WINDOW,
+            ClientRequest::ChatReadRetiredQueueAttestation {
+                source: source.clone(),
+            },
+        )
+        .unwrap() else {
+            panic!("expected ChatExitedQueue response");
+        };
+        queued.map(|page| postcard::from_bytes::<chat::ExitedQueue>(&page.bytes).unwrap())
+    }
+
+    fn watch_queue_ended(
+        &self,
+        subscriber: ClientId,
+    ) -> std::sync::mpsc::Receiver<(chat::Session, uuid::Uuid, bool)> {
+        let queue = self.host.lock().unwrap().register_client(subscriber);
+        let (sent, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Some(outbound) = queue.pop() {
+                if let crate::terminal_ipc::ServerMessage::ChatQueueEnded {
+                    source,
+                    execution,
+                    current,
+                } = outbound.into_message()
+                {
+                    let _ = sent.send((source, execution, current));
+                }
+            }
+        });
+        heard
+    }
+
+    /// Opens a Claude turn that pauses until `limit-release`, queues `queued`
+    /// while it runs, waits for session confirmation, and returns the original
+    /// handle and confirmed session descriptor before releasing the limit.
+    fn open_claude_limit_turn_with_queue(
+        &self,
+        queued: &[&str],
+    ) -> (runtime::Handle, chat::Session) {
+        let original = self.handle(self.chat.id);
+        eventually("the provider becoming ready", || original.is_ready());
+        let history = self.history(&self.accounts.default);
+        std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+        std::fs::write(history, TOOL_RAN).unwrap();
+        self.prompt(self.chat.id, "USAGE_LIMIT LIMIT_ONCE_RELEASED");
+        eventually("turn 1 open", || self.root.join("turn-open").is_file());
+        eventually("session confirmed", || {
+            original.confirmed_session_id().is_some()
+        });
+        for text in queued {
+            self.queue_prompt(self.chat.id, text);
+        }
+        assert_eq!(self.prompt_texts(), ["USAGE_LIMIT LIMIT_ONCE_RELEASED"]);
+        let original_session = self.session(self.chat.id);
+        (original, original_session)
+    }
+}
+
+/// A Claude prompt held locally for a usage limit moves with the conversation
+/// onto another account, runs once each in order, and neither stays waiting
+/// nor triggers an extra continuation prompt.
+#[test]
+fn a_claude_prompt_held_for_a_limit_goes_on_under_another_account_once() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_claude_prompt_held_for_a_limit_goes_on_under_another_account_once",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("1", |accounts, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+        // Keep Account B temporarily out of usage so we can prove [P1, P2]
+        // stay held on Account A before #11180 carries them to Account B.
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    chat.install_exited_queue_archive();
+    let (original, original_session) = chat.open_claude_limit_turn_with_queue(&["P1", "P2"]);
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually(
+        "Account A hitting the usage limit with [P1, P2] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    assert!(!original.takes_courier());
+    assert!(original.takes_courier_for_limit_move());
+    assert_eq!(chat.prompt_texts(), ["USAGE_LIMIT LIMIT_ONCE_RELEASED"]);
+    let held_on_a: Vec<_> = original
+        .snapshot(None)
+        .unwrap()
+        .queued_messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(held_on_a, ["P1", "P2"]);
+
+    // Give Account B room and let #11180 carry the conversation on.
+    chat.accounts
+        .keep(&chat.accounts.other, UsageStatus::Ok, 0.1);
+    chat.look_now();
+    let successor = chat.assert_moved();
+    assert_ne!(successor, chat.chat.id);
+    let next = chat.handle(successor);
+    eventually("P1 and P2 running on Account B and settling idle", || {
+        chat.prompts().len() == 3 && next.takes_courier()
+    });
+    for _ in 0..3 {
+        chat.scan();
+    }
+    assert_eq!(
+        chat.prompt_texts(),
+        ["USAGE_LIMIT LIMIT_ONCE_RELEASED", "P1", "P2"],
+        "P1 and P2 must run exactly once each in order on Account B with no CONTINUE_ON_ACCOUNT prompt"
+    );
+    assert!(next.is_idle());
+    assert!(next.snapshot(None).unwrap().queued_messages.is_empty());
+    let successor_session = chat.session(successor);
+    assert!(chat.read_exited_queue(&original_session).is_none());
+    assert!(chat.read_exited_queue(&successor_session).is_none());
+    assert!(original.snapshot(None).unwrap().queued_messages.is_empty());
+    assert!(chat.wait().is_none());
+}
+
+/// Manual continue_on accepts a Claude chat whose queue is held for a usage
+/// limit, moves it to the chosen account, sends [P1, P2] once each, and leaves
+/// no archived or waiting duplicate.
+#[test]
+fn continue_on_moves_a_claude_chat_with_a_limit_held_queue_and_sends_it_once() {
+    if isolated(
+        "host::agent_execution::continuation::tests::continue_on_moves_a_claude_chat_with_a_limit_held_queue_and_sends_it_once",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("0", |_, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+    });
+    chat.install_exited_queue_archive();
+    let (original, original_session) = chat.open_claude_limit_turn_with_queue(&["P1", "P2"]);
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually(
+        "Account A hitting the usage limit with [P1, P2] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    chat.settled();
+    chat.assert_stays(1);
+
+    assert_eq!(
+        chat.continue_on(chat.chat.id, &chat.accounts.other),
+        Ok(ChatContinueOnReply::Continued)
+    );
+    let successor = chat.assert_moved();
+    let next = chat.handle(successor);
+    eventually("P1 and P2 running on Account B and settling idle", || {
+        chat.prompts().len() == 3 && next.takes_courier()
+    });
+    for _ in 0..3 {
+        chat.scan();
+    }
+    assert_eq!(
+        chat.prompt_texts(),
+        ["USAGE_LIMIT LIMIT_ONCE_RELEASED", "P1", "P2"]
+    );
+    assert!(next.is_idle());
+    assert!(next.snapshot(None).unwrap().queued_messages.is_empty());
+    let successor_session = chat.session(successor);
+    assert!(chat.read_exited_queue(&original_session).is_none());
+    assert!(chat.read_exited_queue(&successor_session).is_none());
+    assert!(original.snapshot(None).unwrap().queued_messages.is_empty());
+}
+
+/// A reader Stop outranks a usage limit (`limit_held_queue() == false`), so
+/// neither #11180 nor manual continue_on auto-sends a Stop-held prompt.
+#[test]
+fn a_claude_prompt_held_by_a_reader_stop_does_not_auto_send_across_a_limit() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_claude_prompt_held_by_a_reader_stop_does_not_auto_send_across_a_limit",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("1", |_, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+    });
+    let (original, _) = chat.open_claude_limit_turn_with_queue(&["P1"]);
+    // Reader Stop upgrades the queue hold to ForReader before the usage limit
+    // result settles.
+    original.command(Command::Interrupt).unwrap();
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually("Account A finishing at the usage limit", || {
+        ran_out(&original)
+    });
+    assert!(!original.limit_held_queue());
+    assert!(!original.takes_courier_for_limit_move());
+    assert!(original.snapshot(None).unwrap().capabilities.queue_holds);
+    chat.assert_stays(1);
+    chat.assert_refused(&chat.accounts.other, "message waiting");
+    assert_eq!(chat.prompt_texts(), ["USAGE_LIMIT LIMIT_ONCE_RELEASED"]);
+}
+
+/// If Account B refuses to start after Account A closed, the carried Claude
+/// queue remains durably recoverable in the host archive (with the stale
+/// local RAM copy cleared) so [P1, P2] are never silently lost.
+#[test]
+fn a_failed_account_move_keeps_the_limit_held_claude_queue_recoverable() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_failed_account_move_keeps_the_limit_held_claude_queue_recoverable",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("0", |accounts, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("refuse-start"), "").unwrap();
+    });
+    chat.install_exited_queue_archive();
+    let (original, original_session) = chat.open_claude_limit_turn_with_queue(&["P1", "P2"]);
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually(
+        "Account A hitting the usage limit with [P1, P2] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    chat.settled();
+
+    chat.assert_refused(&chat.accounts.other, "didn't move to that account");
+    assert!(original.is_completed());
+    assert!(
+        original.exited_recovery_queue().is_none(),
+        "local handle clears its stale RAM copy once archived durably"
+    );
+    let archived = chat
+        .read_exited_queue(&original_session)
+        .expect("archive keeps exited queue after failed move");
+    let archived_texts: Vec<_> = archived
+        .messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(archived_texts, ["P1", "P2"]);
+    // Closing the closed original while the archived receipt is uncommitted
+    // must succeed without failing `retain_beside` or losing `[P1, P2]`.
+    assert!(matches!(
+        process_request(
+            &chat.host,
+            WINDOW,
+            ClientRequest::ChatClose {
+                chat_id: original_session.id,
+            },
+        )
+        .unwrap(),
+        (ServerResponse::ChatClosed { .. }, _, _)
+    ));
+    let after_close = chat
+        .read_exited_queue(&original_session)
+        .expect("archive still holds [P1, P2] after ChatClose on original");
+    let after_close_texts: Vec<_> = after_close
+        .messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(after_close_texts, ["P1", "P2"]);
+    assert_eq!(chat.prompt_texts(), ["USAGE_LIMIT LIMIT_ONCE_RELEASED"]);
+}
+
+/// When the chat's own account resets while a Claude queue is held for a usage
+/// limit, the actor-guarded `send_limit_held_queue_now` runs [P1, P2] once
+/// each without sending `CONTINUE_PAST_LIMIT`.
+#[test]
+fn same_account_reset_sends_limit_held_queue_once() {
+    if isolated(
+        "host::agent_execution::continuation::tests::same_account_reset_sends_limit_held_queue_once",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("1", |accounts, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    let (original, _) = chat.open_claude_limit_turn_with_queue(&["P1", "P2"]);
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually(
+        "Account A hitting the usage limit with [P1, P2] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    chat.settled();
+    assert!(chat.wait().is_some());
+    assert_eq!(chat.prompt_texts(), ["USAGE_LIMIT LIMIT_ONCE_RELEASED"]);
+
+    chat.account_is_back();
+    eventually(
+        "P1 and P2 running on Account A after reset and settling idle",
+        || {
+            chat.scan();
+            chat.prompts().len() == 3 && original.takes_courier()
+        },
+    );
+    eventually("the wait ending", || {
+        chat.scan();
+        chat.wait().is_none()
+    });
+    assert_eq!(
+        chat.prompt_texts(),
+        ["USAGE_LIMIT LIMIT_ONCE_RELEASED", "P1", "P2"]
+    );
+    assert!(original.is_idle());
+    assert!(original.snapshot(None).unwrap().queued_messages.is_empty());
+}
+
+/// The actor-side guard on `send_limit_held_queue_now` refuses if a reader
+/// Stop upgraded a usage-limit-held queue to `ForReader` before dispatch.
+#[test]
+fn send_limit_held_queue_now_refuses_after_idle_stop() {
+    if isolated(
+        "host::agent_execution::continuation::tests::send_limit_held_queue_now_refuses_after_idle_stop",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("0", |_, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+    });
+    let (original, _) = chat.open_claude_limit_turn_with_queue(&["P1"]);
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually("Account A hitting the usage limit with P1 held", || {
+        ran_out(&original) && original.limit_held_queue()
+    });
+    original.command(Command::Interrupt).unwrap();
+    eventually("Stop clearing limit_held_queue", || {
+        !original.limit_held_queue()
+    });
+    assert!(matches!(
+        original.send_limit_held_queue_now(),
+        Err(runtime::Rejection::Refused(_))
+    ));
+    assert_eq!(chat.prompt_texts(), ["USAGE_LIMIT LIMIT_ONCE_RELEASED"]);
+}
+
+fn assert_carried_queue_archived_before_successor_ready(retained: bool) {
+    let chat = Limited::held("0", |accounts, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("refuse-start"), "").unwrap();
+    });
+    chat.install_exited_queue_archive();
+    let (original, original_session) = chat.open_claude_limit_turn_with_queue(&["P1", "P2", "P3"]);
+    assert_eq!(original.actor_identity().is_some(), retained);
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually(
+        "Account A hitting the usage limit with [P1, P2, P3] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    chat.settled();
+
+    let retained_queue_path = retained.then(|| {
+        let record = original.actor_identity().expect("retained actor").record;
+        crate::daemon::holder_registry::directory(crate::daemon::holder_registry::Kind::Native)
+            .unwrap()
+            .join(format!(
+                "{}-{}-{}.final-queue",
+                record.terminal, record.holder.pid, record.holder.start
+            ))
+    });
+    let boot = chat.host.lock().unwrap().proof().boot_id.clone();
+    let archive_root = chat.root.clone();
+    let other_account = chat.accounts.other.clone();
+    let original_for_hook = original_session.clone();
+    let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed_hook = Arc::clone(&observed);
+    *crate::host::chat::AFTER_CARRIED_QUEUE_ARCHIVED
+        .lock()
+        .unwrap() = Some(Box::new(move |handle, source, _execution| {
+        let fresh = crate::host::chat::queue_transfer::Archive::new(&archive_root, boot);
+        let from_original = fresh
+            .read_for_test(&original_for_hook, None)
+            .unwrap()
+            .expect("fresh archive must load [P1, P2, P3] for original before successor ready");
+        let original_texts: Vec<_> = from_original
+            .messages
+            .into_iter()
+            .map(|message| message.text)
+            .collect();
+        assert_eq!(original_texts, ["P1", "P2", "P3"]);
+
+        let mut moved = source.account_successor();
+        moved.proof = source.proof.clone();
+        other_account.bind_launch(&mut moved.launch.recipe).unwrap();
+        let from_moved = fresh
+            .read_for_test(&moved, None)
+            .unwrap()
+            .expect("fresh archive must load [P1, P2, P3] for moved successor session");
+        let moved_texts: Vec<_> = from_moved
+            .messages
+            .into_iter()
+            .map(|message| message.text)
+            .collect();
+        assert_eq!(moved_texts, ["P1", "P2", "P3"]);
+
+        if retained {
+            let record = handle.actor_identity().expect("retained actor").record;
+            let queue_path = crate::daemon::holder_registry::directory(
+                crate::daemon::holder_registry::Kind::Native,
+            )
+            .unwrap()
+            .join(format!(
+                "{}-{}-{}.final-queue",
+                record.terminal, record.holder.pid, record.holder.start
+            ));
+            assert!(
+                queue_path.is_file(),
+                "retained .final-queue must remain untouched before successor is ready"
+            );
+            let strict_texts: Vec<_> = handle
+                .read_carried_limit_queue()
+                .unwrap()
+                .into_iter()
+                .map(|message| message.text)
+                .collect();
+            assert_eq!(strict_texts, ["P1", "P2", "P3"]);
+        }
+        observed_hook.store(true, std::sync::atomic::Ordering::Release);
+    }));
+
+    chat.assert_refused(&chat.accounts.other, "didn't move to that account");
+    *crate::host::chat::AFTER_CARRIED_QUEUE_ARCHIVED
+        .lock()
+        .unwrap() = None;
+    assert!(
+        observed.load(std::sync::atomic::Ordering::Acquire),
+        "expected archival hook to run before start_successor"
+    );
+    if let Some(queue_path) = retained_queue_path {
+        assert!(
+            !queue_path.exists(),
+            "release_for_person must clear .final-queue so no duplicate durable copy remains"
+        );
+    }
+    let released = chat
+        .read_exited_queue(&original_session)
+        .expect("exited_queue_archive holds the single durable copy after release_for_person");
+    let released_texts: Vec<_> = released
+        .messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(released_texts, ["P1", "P2", "P3"]);
+    assert_eq!(chat.prompt_texts(), ["USAGE_LIMIT LIMIT_ONCE_RELEASED"]);
+}
+
+/// A daemon crash between closing the original and starting the successor keeps
+/// [P1, P2, P3] durably in `exited_queue_archive` for both the original and a
+/// moved session (local actor).
+#[test]
+fn carried_queue_survives_daemon_loss_between_close_and_successor_ready_local() {
+    if isolated(
+        "host::agent_execution::continuation::tests::carried_queue_survives_daemon_loss_between_close_and_successor_ready_local",
+    )
+    .is_some()
+    {
+        return;
+    }
+    assert_carried_queue_archived_before_successor_ready(false);
+}
+
+/// Same as above through a retained Claude helper: before the successor is
+/// ready, `exited_queue_archive` holds [P1, P2, P3] on disk and `.final-queue`
+/// is untouched.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn carried_queue_survives_daemon_loss_between_close_and_successor_ready_retained() {
+    if isolated_retained() {
+        return;
+    }
+    assert_carried_queue_archived_before_successor_ready(true);
+}
+
+/// `P1` stays saved until it is handed over. If the daemon ends after that and
+/// before `P2`:
+/// - `WaitPhase::Asking` was persisted before `P1`, so a restart/scan never
+///   sends `CONTINUE_ON_ACCOUNT` on top of `P1`.
+/// - `P1` ran once.
+/// - A fresh `Archive::new` loads `[P2, P3]` (without `P1`) readable on `started`.
+#[test]
+fn carried_queue_survives_daemon_loss_between_submits() {
+    if isolated(
+        "host::agent_execution::continuation::tests::carried_queue_survives_daemon_loss_between_submits",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("1", |accounts, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    chat.install_exited_queue_archive();
+    let (original, _) = chat.open_claude_limit_turn_with_queue(&["P1", "P2", "P3"]);
+    let original_execution = chat
+        .host
+        .lock()
+        .unwrap()
+        .chats
+        .get(&chat.chat.id)
+        .unwrap()
+        .execution_instance();
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually(
+        "Account A hitting the usage limit with [P1, P2, P3] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    chat.settled();
+    assert!(chat.wait().is_some());
+
+    // A daemon that ends before the successor has taken P1 still has it saved.
+    let before = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&before);
+    let (root, boot) = (
+        chat.root.clone(),
+        chat.host.lock().unwrap().proof().boot_id.clone(),
+    );
+    *BEFORE_CARRIED_SUBMIT.lock().unwrap() = Some(Box::new(move |started, message, _| {
+        let saved = crate::host::chat::queue_transfer::Archive::new(&root, boot.clone())
+            .read_for_test(started, None)
+            .unwrap()
+            .map(|queue| {
+                queue
+                    .messages
+                    .into_iter()
+                    .map(|message| message.text)
+                    .collect::<Vec<_>>()
+            });
+        seen.lock()
+            .unwrap()
+            .get_or_insert((message.text.clone(), saved));
+        None
+    }));
+    // Simulate daemon termination once P1 is handed over.
+    *AFTER_CARRIED_SUBMIT.lock().unwrap() = Some(Box::new(|_started, sent_any| sent_any));
+    chat.accounts
+        .keep(&chat.accounts.other, UsageStatus::Ok, 0.1);
+    chat.look_now();
+    let successor = chat.assert_moved();
+    *AFTER_CARRIED_SUBMIT.lock().unwrap() = None;
+    *BEFORE_CARRIED_SUBMIT.lock().unwrap() = None;
+    assert_eq!(
+        before.lock().unwrap().take(),
+        Some((
+            "P1".to_owned(),
+            Some(["P1", "P2", "P3"].map(str::to_owned).to_vec())
+        ))
+    );
+    let next = chat.handle(successor);
+    eventually("P1 running on Account B and settling idle", || {
+        chat.prompts().len() == 2 && next.is_idle()
+    });
+    let saved_wait = chat.wait().expect("WaitPhase::Asking remains persisted");
+    assert_eq!(saved_wait.phase, WaitPhase::Asking);
+    assert!(saved_wait.unsaid.is_none());
+
+    // Scanning again never sends CONTINUE_ON_ACCOUNT or replays P1.
+    for _ in 0..3 {
+        chat.scan();
+    }
+    assert_eq!(
+        chat.prompt_texts(),
+        ["USAGE_LIMIT LIMIT_ONCE_RELEASED", "P1"]
+    );
+
+    // A fresh daemon loading the archive from disk sees only [P2, P3] on `started`.
+    let boot = chat.host.lock().unwrap().proof().boot_id.clone();
+    let successor_session = chat.session(successor);
+    let successor_execution = chat
+        .host
+        .lock()
+        .unwrap()
+        .chats
+        .get(&successor)
+        .unwrap()
+        .execution_instance();
+    let fresh = crate::host::chat::queue_transfer::Archive::new(&chat.root, boot);
+    let remainder = fresh
+        .read_for_test(&successor_session, None)
+        .unwrap()
+        .expect("fresh archive must hold [P2, P3] after crash between submits");
+    let texts: Vec<_> = remainder
+        .messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(texts, ["P2", "P3"]);
+    assert_eq!(
+        fresh.prior_execution_for_test(&successor_session, &successor_session, successor_execution),
+        Some(original_execution)
+    );
+}
+
+fn assert_mid_queue_failure_surfaces_remainder(forced_error: runtime::Rejection) {
+    let chat = Limited::held("0", |_, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+    });
+    chat.install_exited_queue_archive();
+    let (original, original_session) = chat.open_claude_limit_turn_with_queue(&["P1", "P2", "P3"]);
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually(
+        "Account A hitting the usage limit with [P1, P2, P3] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    chat.settled();
+
+    let subscriber = 9_101;
+    let announcements = chat.watch_queue_ended(subscriber);
+    let host_for_hook = Arc::clone(&chat.host);
+    let mut forced = Some(forced_error);
+    *BEFORE_CARRIED_SUBMIT.lock().unwrap() = Some(Box::new(move |started, message, sent_any| {
+        if !sent_any {
+            if let Some(record) = host_for_hook.lock().unwrap().chats.get(&started.id) {
+                record.stream().subscribers.insert(subscriber, true);
+            }
+            return None;
+        }
+        if message.text == "P2" {
+            return Some(Err(forced.take().expect("forced error used once")));
+        }
+        None
+    }));
+
+    assert_eq!(
+        chat.continue_on(chat.chat.id, &chat.accounts.other),
+        Ok(ChatContinueOnReply::Continued)
+    );
+    *BEFORE_CARRIED_SUBMIT.lock().unwrap() = None;
+    let successor = chat.assert_moved();
+    let next = chat.handle(successor);
+    eventually("P1 finishing on Account B", || {
+        chat.prompts().len() == 2 && next.is_idle()
+    });
+
+    let (announced_source, _execution, current) = announcements
+        .recv_timeout(Duration::from_secs(5))
+        .expect("attached subscriber on started must receive ChatQueueEnded");
+    assert_eq!(announced_source.id, successor);
+    assert!(!current);
+
+    let successor_session = chat.session(successor);
+    let recovered = chat
+        .read_exited_queue(&successor_session)
+        .expect("ChatReadExitedQueue on started must return [P2, P3]");
+    let texts: Vec<_> = recovered
+        .messages
+        .iter()
+        .map(|message| message.text.clone())
+        .collect();
+    assert_eq!(texts, ["P2", "P3"]);
+    let ids: Vec<_> = recovered
+        .messages
+        .into_iter()
+        .map(|message| message.id)
+        .collect();
+
+    // Closing the closed original while `[P2, P3]` is uncommitted must succeed
+    // without failing `retain_beside` or resurrecting already-sent `P1`.
+    assert!(matches!(
+        process_request(
+            &chat.host,
+            WINDOW,
+            ClientRequest::ChatClose {
+                chat_id: original_session.id,
+            },
+        )
+        .unwrap(),
+        (ServerResponse::ChatClosed { .. }, _, _)
+    ));
+    let still_remainder = chat
+        .read_exited_queue(&successor_session)
+        .expect("archive must still hold only [P2, P3] after ChatClose on original");
+    let still_texts: Vec<_> = still_remainder
+        .messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(still_texts, ["P2", "P3"]);
+
+    chat.commit_exited_queue(&successor_session, ids);
+    assert!(chat.read_exited_queue(&successor_session).is_none());
+    assert!(chat.read_exited_queue(&original_session).is_none());
+
+    for _ in 0..3 {
+        chat.scan();
+    }
+    assert_eq!(
+        chat.prompt_texts(),
+        ["USAGE_LIMIT LIMIT_ONCE_RELEASED", "P1"]
+    );
+}
+
+/// If `P2` is refused after `P1` is accepted, `[P2, P3]` is broadcast live to
+/// attached subscribers on `started`, readable and committable via
+/// `ChatReadExitedQueue` / `ChatCommitExitedQueue`, with zero auto-retry.
+#[test]
+fn carried_queue_refused_mid_queue_surfaces_remainder_to_attached_subscriber() {
+    if isolated(
+        "host::agent_execution::continuation::tests::carried_queue_refused_mid_queue_surfaces_remainder_to_attached_subscriber",
+    )
+    .is_some()
+    {
+        return;
+    }
+    assert_mid_queue_failure_surfaces_remainder(runtime::Rejection::Refused(
+        "provider refused P2".into(),
+    ));
+}
+
+/// If `P2` is unacknowledged after `P1` is accepted, `[P2, P3]` (including
+/// `P2`'s exact text) is broadcast to attached subscribers on `started` so the
+/// person sees `P2` with Claude's uncertain-delivery warning and no auto-retry.
+#[test]
+fn carried_queue_unacknowledged_mid_queue_surfaces_exact_message_to_attached_subscriber() {
+    if isolated(
+        "host::agent_execution::continuation::tests::carried_queue_unacknowledged_mid_queue_surfaces_exact_message_to_attached_subscriber",
+    )
+    .is_some()
+    {
+        return;
+    }
+    assert_mid_queue_failure_surfaces_remainder(runtime::Rejection::Unacknowledged(
+        chat::failure::COMMAND_UNACKNOWLEDGED.into(),
+    ));
+}
+
+/// Through a retained Claude helper (`Owner::Remote`, `.final` + `.final-queue`):
+/// - Before `started` is ready, `.final-queue` on `original` is untouched.
+/// - On `P1` accepted + `P2` refused on retained `started`, `.final-queue` on
+///   `original` is cleared (`ChatReadRetiredQueueAttestation` returns `None`),
+///   and `[P2, P3]` are in `exited_queue_archive` and delivered to BOTH
+///   attached AND reattaching subscribers on retained `started`.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn retained_carried_queue_mid_failure_clears_retired_receipt_and_surfaces_on_successor() {
+    if isolated_retained() {
+        return;
+    }
+    let chat = Limited::held("0", |_, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+    });
+    chat.install_exited_queue_archive();
+    let (original, original_session) = chat.open_claude_limit_turn_with_queue(&["P1", "P2", "P3"]);
+    let original_record = original
+        .actor_identity()
+        .expect("retained actor identity")
+        .record;
+    let final_queue_path =
+        crate::daemon::holder_registry::directory(crate::daemon::holder_registry::Kind::Native)
+            .unwrap()
+            .join(format!(
+                "{}-{}-{}.final-queue",
+                original_record.terminal, original_record.holder.pid, original_record.holder.start
+            ));
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually(
+        "Account A hitting the usage limit with [P1, P2, P3] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    chat.settled();
+
+    let untouched_before_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let untouched_hook = Arc::clone(&untouched_before_ready);
+    let queue_path_for_hook = final_queue_path.clone();
+    *crate::host::chat::AFTER_CARRIED_QUEUE_ARCHIVED
+        .lock()
+        .unwrap() = Some(Box::new(move |_handle, _source, _execution| {
+        assert!(
+            queue_path_for_hook.is_file(),
+            ".final-queue must not be deleted before successor is ready"
+        );
+        untouched_hook.store(true, std::sync::atomic::Ordering::Release);
+    }));
+
+    let subscriber = 9_102;
+    let live_announcements = chat.watch_queue_ended(subscriber);
+    let host_for_hook = Arc::clone(&chat.host);
+    let mut refused = Some(runtime::Rejection::Refused("retained P2 refused".into()));
+    *BEFORE_CARRIED_SUBMIT.lock().unwrap() = Some(Box::new(move |started, message, sent_any| {
+        if !sent_any {
+            if let Some(record) = host_for_hook.lock().unwrap().chats.get(&started.id) {
+                record.stream().subscribers.insert(subscriber, true);
+            }
+            return None;
+        }
+        if message.text == "P2" {
+            return Some(Err(refused.take().expect("forced refusal used once")));
+        }
+        None
+    }));
+
+    assert_eq!(
+        chat.continue_on(chat.chat.id, &chat.accounts.other),
+        Ok(ChatContinueOnReply::Continued)
+    );
+    *BEFORE_CARRIED_SUBMIT.lock().unwrap() = None;
+    *crate::host::chat::AFTER_CARRIED_QUEUE_ARCHIVED
+        .lock()
+        .unwrap() = None;
+    assert!(untouched_before_ready.load(std::sync::atomic::Ordering::Acquire));
+
+    let successor = chat.assert_moved();
+    let next = chat.handle(successor);
+    assert!(next.actor_identity().is_some(), "successor is retained");
+    eventually("P1 finishing on retained Account B", || {
+        chat.prompts().len() == 2 && next.is_idle()
+    });
+
+    // `.final-queue` on original is cleared as soon as custody moves onto `started`.
+    assert!(!final_queue_path.exists());
+
+    // Attached subscriber on retained `started` received `ChatQueueEnded { current: false }`.
+    let (live_source, _, live_current) = live_announcements
+        .recv_timeout(Duration::from_secs(5))
+        .expect("live subscriber on retained started must receive ChatQueueEnded");
+    assert_eq!(live_source.id, successor);
+    assert!(!live_current);
+
+    // A reattaching subscriber on retained `started` also receives `ChatQueueEnded { current: false }`.
+    let reattach_client = 9_103;
+    let reattach_announcements = chat.watch_queue_ended(reattach_client);
+    let successor_session = chat.session(successor);
+    let (ServerResponse::ChatAttached { .. }, _, _) = process_request(
+        &chat.host,
+        reattach_client,
+        ClientRequest::ChatAttach {
+            session: successor_session.clone(),
+        },
+    )
+    .unwrap() else {
+        panic!("expected ChatAttached on retained successor");
+    };
+    let (reattach_source, _, reattach_current) = reattach_announcements
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reattaching subscriber on retained started must receive ChatQueueEnded");
+    assert_eq!(reattach_source.id, successor);
+    assert!(!reattach_current);
+
+    // Reading and committing on retained `started` returns `[P2, P3]` and clears it.
+    let recovered = chat
+        .read_exited_queue(&successor_session)
+        .expect("retained started must expose [P2, P3]");
+    let texts: Vec<_> = recovered
+        .messages
+        .iter()
+        .map(|message| message.text.clone())
+        .collect();
+    assert_eq!(texts, ["P2", "P3"]);
+    let ids: Vec<_> = recovered
+        .messages
+        .into_iter()
+        .map(|message| message.id)
+        .collect();
+    chat.commit_exited_queue(&successor_session, ids);
+    assert!(chat.read_exited_queue(&successor_session).is_none());
+
+    // Only after verifying `started` (closing `original` cascades to its moved
+    // successor via `closed_wherever`), close `original` and confirm retired
+    // queue attestation returns `None`.
+    assert!(matches!(
+        process_request(
+            &chat.host,
+            WINDOW,
+            ClientRequest::ChatClose {
+                chat_id: original_session.id,
+            },
+        )
+        .unwrap(),
+        (ServerResponse::ChatClosed { .. }, _, _)
+    ));
+    assert!(
+        !chat
+            .host
+            .lock()
+            .unwrap()
+            .chats
+            .contains_key(&original_session.id)
+    );
+    assert!(
+        chat.read_retired_queue_attestation(&original_session)
+            .is_none()
+    );
+}
+
+/// A move left [P3] in the conversation's receipt, and no window has taken it
+/// when the conversation's helper ends with [P2] queued. Reopening the chat
+/// brings back both: [P2] as it is prepared, and [P3] once it has started,
+/// without waiting for a window to attach.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_reopened_chat_gets_its_helpers_queue_beside_an_untaken_receipt() {
+    if isolated_retained() {
+        return;
+    }
+    let chat = Limited::held("0", |_, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+    });
+    chat.install_exited_queue_archive();
+    let (ended, _) = chat.open_claude_limit_turn_with_queue(&["P2"]);
+    assert!(ended.actor_identity().is_some(), "the chat is retained");
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually("the usage limit with [P2] held", || {
+        ran_out(&ended) && ended.limit_held_queue()
+    });
+    chat.settled();
+
+    let source = chat.session(chat.chat.id);
+    let mut moved_from = source.clone();
+    moved_from.id = TerminalId::new();
+    chat.host
+        .exited_queue_archive()
+        .retain_for_test(
+            moved_from.clone(),
+            moved_from,
+            uuid::Uuid::new_v4(),
+            chat::ExitedQueue {
+                messages: vec![chat::QueuedMessage::new("refused-p3".into(), "P3".into())],
+                confirmed_session: source.launch.session_id.clone(),
+                account_scope: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        process_request(
+            &chat.host,
+            WINDOW,
+            ClientRequest::ChatClose { chat_id: source.id },
+        )
+        .unwrap(),
+        (ServerResponse::ChatClosed { .. }, _, _)
+    ));
+
+    let (
+        ServerResponse::ChatResumePreparedWithQueue {
+            queued, prepared, ..
+        },
+        _,
+        _,
+    ) = process_request(
+        &chat.host,
+        WINDOW,
+        ClientRequest::ChatPrepareResumeWithQueue {
+            source: source.clone(),
+        },
+    )
+    .unwrap()
+    else {
+        panic!("expected ChatResumePreparedWithQueue response");
+    };
+    let texts = |queue: chat::ExitedQueue| {
+        queue
+            .messages
+            .into_iter()
+            .map(|message| message.text)
+            .collect::<Vec<_>>()
+    };
+    let queued = queued.expect("the helper's own queue must come back");
+    assert_eq!(texts(postcard::from_bytes(&queued.bytes).unwrap()), ["P2"]);
+
+    // The start announces the receipt, which still holds the other one.
+    let reopened = 9_201;
+    let announced = chat.watch_queue_ended(reopened);
+    let (
+        ServerResponse::ChatAttached {
+            session: started, ..
+        },
+        _,
+        _,
+    ) = process_request(
+        &chat.host,
+        reopened,
+        ClientRequest::ChatStart {
+            session: prepared.unwrap(),
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    )
+    .unwrap()
+    else {
+        panic!("expected ChatAttached for the reopened chat");
+    };
+    let (announced_on, execution, current) = announced
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the start must announce the untaken receipt");
+    assert_eq!(announced_on.id, started.id);
+    assert!(!current);
+
+    // A window attaching before it is taken hears of the same receipt, which
+    // is what a window tells a repeat by.
+    let attach = |client| {
+        let heard = chat.watch_queue_ended(client);
+        let (ServerResponse::ChatAttached { .. }, _, _) = process_request(
+            &chat.host,
+            client,
+            ClientRequest::ChatAttach {
+                session: chat.session(started.id),
+            },
+        )
+        .unwrap() else {
+            panic!("expected ChatAttached");
+        };
+        heard
+    };
+    let (_, again, _) = attach(9_202)
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the receipt is still untaken");
+    assert_eq!(again, execution);
+
+    let queue = chat
+        .read_exited_queue(&announced_on)
+        .expect("the receipt can be read as the reopened chat");
+    let ids = queue.messages.iter().map(|it| it.id.clone()).collect();
+    assert_eq!(texts(queue), ["P3"]);
+    chat.commit_exited_queue(&announced_on, ids);
+    assert!(chat.read_exited_queue(&announced_on).is_none());
+    // Once taken, nothing is announced again.
+    assert!(
+        attach(9_203)
+            .recv_timeout(Duration::from_millis(200))
+            .is_err()
+    );
+}
+
+/// Deleting or corrupting a retained helper's `.final-queue` makes
+/// `recover_account` return `Err(AccountSwitchSourceClosed)`, starts zero
+/// successors, sends zero `CONTINUE_ON_ACCOUNT`, leaves `.final` untouched, and
+/// lets go of the queue, which the windows on the original are told of.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn corrupt_retained_final_queue_stops_account_move_without_starting_successor() {
+    if isolated_retained() {
+        return;
+    }
+    let chat = Limited::held("0", |_, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+    });
+    chat.install_exited_queue_archive();
+    let (original, _) = chat.open_claude_limit_turn_with_queue(&["P1", "P2"]);
+    let original_record = original
+        .actor_identity()
+        .expect("retained actor identity")
+        .record;
+    let native_dir =
+        crate::daemon::holder_registry::directory(crate::daemon::holder_registry::Kind::Native)
+            .unwrap();
+    let stem = format!(
+        "{}-{}-{}",
+        original_record.terminal, original_record.holder.pid, original_record.holder.start
+    );
+    let final_path = native_dir.join(format!("{stem}.final"));
+    let final_queue_path = native_dir.join(format!("{stem}.final-queue"));
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually(
+        "Account A hitting the usage limit with [P1, P2] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    chat.settled();
+
+    let subscriber = 9_301;
+    let announcements = chat.watch_queue_ended(subscriber);
+    let execution = {
+        let state = chat.host.lock().unwrap();
+        let record = &state.chats[&chat.chat.id];
+        record.stream().subscribers.insert(subscriber, true);
+        record.execution_instance()
+    };
+    let source = chat.session(chat.chat.id);
+    let generation = original.snapshot(None).unwrap().generation;
+    let mut replacement = source.account_successor();
+    chat.accounts
+        .other
+        .bind_launch(&mut replacement.launch.recipe)
+        .unwrap();
+
+    *crate::host::chat::BEFORE_CARRIED_QUEUE_READ.lock().unwrap() = Some(Box::new(move |_| {
+        assert!(
+            final_queue_path.is_file(),
+            "retained helper must have published .final-queue before strict read"
+        );
+        std::fs::write(&final_queue_path, b"corrupted-final-queue-payload").unwrap();
+    }));
+
+    let mut carried_queue = None;
+    let result = crate::host::chat::recover_account(
+        &chat.host,
+        WINDOW,
+        source,
+        replacement,
+        Some(crate::host::chat::AutomaticSwitch {
+            generation,
+            shared: None,
+            until: Instant::now() + Duration::from_secs(10),
+            withdrawn: &|| false,
+            chosen: true,
+            keeps_settings: false,
+            carried_queue: Some(&mut carried_queue),
+        }),
+        Default::default(),
+    );
+    *crate::host::chat::BEFORE_CARRIED_QUEUE_READ.lock().unwrap() = None;
+
+    let error = result.expect_err("corrupt .final-queue must stop the account move");
+    assert_eq!(error.code, ProtocolErrorCode::AccountSwitchSourceClosed);
+    assert!(carried_queue.is_none());
+    let (announced, ended, _) = announcements
+        .recv_timeout(Duration::from_secs(5))
+        .expect("windows on the original are told that its queue is theirs again");
+    assert_eq!((announced.id, ended), (chat.chat.id, execution));
+    assert_eq!(
+        chat.starts(&chat.accounts.other),
+        0,
+        "must not start any successor when reading the held queue fails"
+    );
+    assert_eq!(
+        chat.prompt_texts(),
+        ["USAGE_LIMIT LIMIT_ONCE_RELEASED"],
+        "must not send CONTINUE_ON_ACCOUNT"
+    );
+    assert!(
+        final_path.is_file() || final_path.with_extension("final-spared").is_file(),
+        ".final receipt must remain untouched on disk"
+    );
+}
+
+/// Refusing manual `continue_on` for a signed-out Claude chat with a message
+/// waiting tells the person to sign in again or send/remove the waiting
+/// messages, and does not tell them to "Try again once it stops".
+#[test]
+fn sign_in_held_queue_continue_on_refusal_mentions_sign_in_and_waiting_messages() {
+    if isolated(
+        "host::agent_execution::continuation::tests::sign_in_held_queue_continue_on_refusal_mentions_sign_in_and_waiting_messages",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("0", |accounts, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+        accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    });
+    let original = chat.handle(chat.chat.id);
+    eventually("the provider becoming ready", || original.is_ready());
+    let history = chat.history(&chat.accounts.default);
+    std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+    std::fs::write(history, TOOL_RAN).unwrap();
+    chat.prompt(chat.chat.id, "SIGNED_OUT SIGNED_OUT_ONCE_RELEASED");
+    eventually("turn 1 open", || chat.root.join("turn-open").is_file());
+    eventually("session confirmed", || {
+        original.confirmed_session_id().is_some()
+    });
+    chat.queue_prompt(chat.chat.id, "P1");
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually(
+        "Account A failing authentication with P1 held for sign-in",
+        || {
+            original.is_idle()
+                && super::signed_out(Provider::Claude, &original)
+                && !original.limit_held_queue()
+                && !original.snapshot(None).unwrap().queued_messages.is_empty()
+        },
+    );
+
+    let refusal = chat
+        .continue_on(chat.chat.id, &chat.accounts.other)
+        .expect_err("sign-in held queue must refuse manual account move");
+    assert!(refusal.contains("Sign in again"), "{refusal}");
+    assert!(
+        refusal.contains("send or remove the waiting messages"),
+        "{refusal}"
+    );
+    assert!(
+        !refusal.contains("Try again once it stops"),
+        "idle held queue refusal must not tell the person to wait for it to stop: {refusal}"
+    );
+}
+
+impl Limited {
+    /// A Claude conversation whose login ran out in its first turn, with "P1"
+    /// queued behind it.
+    fn signed_out_with_queue() -> (Self, runtime::Handle) {
+        let chat = Self::held("0", |accounts, root| {
+            std::fs::write(root.join("takes-steers"), "").unwrap();
+            accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+        });
+        let handle = chat.handle(chat.chat.id);
+        eventually("the provider becoming ready", || handle.is_ready());
+        chat.prompt(chat.chat.id, "SIGNED_OUT SIGNED_OUT_ONCE_RELEASED");
+        eventually("turn 1 open", || chat.root.join("turn-open").is_file());
+        chat.queue_prompt(chat.chat.id, "P1");
+        std::fs::write(chat.root.join("limit-release"), "").unwrap();
+        eventually("P1 waiting for a sign-in", || {
+            handle.is_idle()
+                && super::signed_out(Provider::Claude, &handle)
+                && chat.queued_texts(&handle) == ["P1"]
+        });
+        chat.scan();
+        (chat, handle)
+    }
+
+    fn queued_texts(&self, handle: &runtime::Handle) -> Vec<String> {
+        let snapshot = handle.snapshot(None).unwrap();
+        let messages = snapshot.queued_messages.iter();
+        messages.map(|message| message.text.clone()).collect()
+    }
+
+    /// Whether the provider was asked about the login since its turn ended.
+    fn was_asked_about_login(&self, handle: &runtime::Handle) -> bool {
+        let courier = self.continuations();
+        let state = courier.continuations().state();
+        state
+            .signed_out
+            .get(&self.chat.id)
+            .is_none_or(|waits| Some(waits.since) != handle.finished_at())
+    }
+}
+
+/// No window has to show the conversation: the daemon sees the account signed
+/// in again, and what waited for that goes once.
+#[test]
+fn a_queue_held_for_a_sign_in_goes_once_the_account_is_signed_in_again() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_queue_held_for_a_sign_in_goes_once_the_account_is_signed_in_again",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (chat, handle) = Limited::signed_out_with_queue();
+    let account = &chat.accounts.default;
+    std::fs::write(chat.root.join("signed-in"), "").unwrap();
+    // It was last read before the login ran out.
+    chat.scan();
+    assert!(!chat.was_asked_about_login(&handle));
+
+    // Someone else signed in there.
+    let mut entry = crate::account::cache::Cache::installation()
+        .unwrap()
+        .load(now())
+        .remove(&account.cache_key().unwrap())
+        .unwrap();
+    entry.identity.as_mut().unwrap().email = Some("someone-else@example.invalid".into());
+    entry.snapshot.observed_at = now() + 1;
+    crate::account::cache::Cache::installation()
+        .unwrap()
+        .store_account(account, entry)
+        .unwrap();
+    chat.scan();
+    assert!(!chat.was_asked_about_login(&handle));
+    assert_eq!(chat.queued_texts(&handle), ["P1"]);
+
+    let accounts = &chat.accounts;
+    accounts.reported(account, UsageStatus::Ok, 0.1, 0.0, now() + 2);
+    chat.scan();
+    eventually("P1 going to the provider", || {
+        chat.prompt_texts().len() == 2 && handle.takes_courier()
+    });
+    accounts.reported(account, UsageStatus::Ok, 0.1, 0.0, now() + 3);
+    chat.scan();
+    chat.scan();
+    assert_eq!(
+        chat.prompt_texts(),
+        ["SIGNED_OUT SIGNED_OUT_ONCE_RELEASED", "P1"]
+    );
+}
+
+/// The person stopped the conversation, so a sign-in sends nothing of theirs.
+#[test]
+fn a_queue_stopped_while_it_waited_for_a_sign_in_stays() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_queue_stopped_while_it_waited_for_a_sign_in_stays",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (chat, handle) = Limited::signed_out_with_queue();
+    chat.command(chat.chat.id, Command::Interrupt);
+    std::fs::write(chat.root.join("signed-in"), "").unwrap();
+    let accounts = &chat.accounts;
+    accounts.reported(&accounts.default, UsageStatus::Ok, 0.1, 0.0, now() + 1);
+    chat.scan();
+    eventually("the login being accepted", || handle.failure().is_none());
+    chat.scan();
+    assert_eq!(chat.queued_texts(&handle), ["P1"]);
+    assert_eq!(chat.prompt_texts(), ["SIGNED_OUT SIGNED_OUT_ONCE_RELEASED"]);
+}
+
+/// An earlier unreturned archived prompt `[E1]` for the same Claude
+/// conversation survives a subsequent carried limit move of `[P1, P2]` without
+/// being auto-sent or overwritten, and is released onto `started` once
+/// `[P1, P2]` finish submitting.
+#[test]
+fn earlier_unreturned_archived_prompt_survives_carried_limit_move() {
+    if isolated(
+        "host::agent_execution::continuation::tests::earlier_unreturned_archived_prompt_survives_carried_limit_move",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("0", |_, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+    });
+    chat.install_exited_queue_archive();
+    let (original, original_session) = chat.open_claude_limit_turn_with_queue(&["P1", "P2"]);
+
+    // Seed an earlier unreturned archived prompt `[E1]` for this conversation.
+    let earlier_execution = uuid::Uuid::new_v4();
+    let earlier_queue = chat::ExitedQueue {
+        messages: vec![chat::QueuedMessage {
+            id: "earlier-e1".into(),
+            text: "E1".into(),
+            editable: true,
+            delivery: Default::default(),
+            attachments: Vec::new(),
+        }],
+        confirmed_session: original_session.launch.session_id.clone(),
+        account_scope: None,
+    };
+    chat.host
+        .exited_queue_archive()
+        .retain_for_test(
+            original_session.clone(),
+            original_session.clone(),
+            earlier_execution,
+            earlier_queue,
+        )
+        .unwrap();
+
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually(
+        "Account A hitting the usage limit with [P1, P2] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    chat.settled();
+
+    let subscriber = 9_104;
+    let announcements = chat.watch_queue_ended(subscriber);
+    let host_for_hook = Arc::clone(&chat.host);
+    *BEFORE_CARRIED_SUBMIT.lock().unwrap() = Some(Box::new(move |started, _message, sent_any| {
+        if !sent_any && let Some(record) = host_for_hook.lock().unwrap().chats.get(&started.id) {
+            record.stream().subscribers.insert(subscriber, true);
+        }
+        None
+    }));
+
+    assert_eq!(
+        chat.continue_on(chat.chat.id, &chat.accounts.other),
+        Ok(ChatContinueOnReply::Continued)
+    );
+    *BEFORE_CARRIED_SUBMIT.lock().unwrap() = None;
+    let successor = chat.assert_moved();
+    let next = chat.handle(successor);
+    eventually("P1 and P2 running on Account B and settling idle", || {
+        chat.prompts().len() == 3 && next.takes_courier()
+    });
+    for _ in 0..3 {
+        chat.scan();
+    }
+    assert_eq!(
+        chat.prompt_texts(),
+        ["USAGE_LIMIT LIMIT_ONCE_RELEASED", "P1", "P2"],
+        "E1 must never be auto-sent during the carried move"
+    );
+
+    let (announced_source, _execution, current) = announcements
+        .recv_timeout(Duration::from_secs(5))
+        .expect("attached subscriber on started must receive ChatQueueEnded for preserved [E1]");
+    assert_eq!(announced_source.id, successor);
+    assert!(!current);
+
+    let successor_session = chat.session(successor);
+    let recovered = chat
+        .read_exited_queue(&successor_session)
+        .expect("preserved earlier [E1] must remain readable on started");
+    let texts: Vec<_> = recovered
+        .messages
+        .iter()
+        .map(|message| message.text.clone())
+        .collect();
+    assert_eq!(texts, ["E1"]);
+
+    let boot = chat.host.lock().unwrap().proof().boot_id.clone();
+    let fresh = crate::host::chat::queue_transfer::Archive::new(&chat.root, boot);
+    let persisted = fresh
+        .read_for_test(&successor_session, None)
+        .unwrap()
+        .expect("preserved earlier [E1] must be durable on disk");
+    let persisted_texts: Vec<_> = persisted
+        .messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(persisted_texts, ["E1"]);
+
+    chat.commit_exited_queue(&successor_session, vec!["earlier-e1".into()]);
+    assert!(chat.read_exited_queue(&successor_session).is_none());
+    assert!(chat.read_exited_queue(&original_session).is_none());
+}
+
+/// When a move falls back to the closed original after merging an earlier
+/// unreturned prompt `[E1]` ahead of `[P1, P2]` in `exited_queue_archive`,
+/// reading by explicit `execution: Some(original_execution)` must return the
+/// merged `[E1, P1, P2]` from the archive, and committing stale `[P1, P2]`
+/// IDs must not mark the execution returned or hide `[E1]`.
+#[test]
+fn failed_move_fallback_with_earlier_archived_prompt_returns_merged_queue_by_execution() {
+    if isolated(
+        "host::agent_execution::continuation::tests::failed_move_fallback_with_earlier_archived_prompt_returns_merged_queue_by_execution",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("0", |accounts, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("refuse-start"), "").unwrap();
+    });
+    chat.install_exited_queue_archive();
+    let (original, original_session) = chat.open_claude_limit_turn_with_queue(&["P1", "P2"]);
+    let original_execution = chat
+        .host
+        .lock()
+        .unwrap()
+        .chats
+        .get(&chat.chat.id)
+        .unwrap()
+        .execution_instance();
+
+    let earlier_execution = uuid::Uuid::new_v4();
+    let earlier_queue = chat::ExitedQueue {
+        messages: vec![chat::QueuedMessage {
+            id: "earlier-e1".into(),
+            text: "E1".into(),
+            editable: true,
+            delivery: Default::default(),
+            attachments: Vec::new(),
+        }],
+        confirmed_session: original_session.launch.session_id.clone(),
+        account_scope: None,
+    };
+    chat.host
+        .exited_queue_archive()
+        .retain_for_test(
+            original_session.clone(),
+            original_session.clone(),
+            earlier_execution,
+            earlier_queue,
+        )
+        .unwrap();
+
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually(
+        "Account A hitting the usage limit with [P1, P2] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    chat.settled();
+
+    let subscriber = 9_105;
+    let announcements = chat.watch_queue_ended(subscriber);
+    chat.host
+        .lock()
+        .unwrap()
+        .chats
+        .get(&chat.chat.id)
+        .unwrap()
+        .stream()
+        .subscribers
+        .insert(subscriber, true);
+
+    chat.assert_refused(&chat.accounts.other, "didn't move to that account");
+    let (announced_source, announced_exec, current) = announcements
+        .recv_timeout(Duration::from_secs(5))
+        .expect("subscriber on completed original must receive ChatQueueEnded");
+    assert_eq!(announced_source.id, original_session.id);
+    assert_eq!(announced_exec, original_execution);
+    assert!(
+        current,
+        "announcement on completed original must carry current: true"
+    );
+
+    let read_by_exec = || {
+        let (ServerResponse::ChatExitedQueue { queued, .. }, _, _) = process_request(
+            &chat.host,
+            WINDOW,
+            ClientRequest::ChatReadExitedQueue {
+                source: original_session.clone(),
+                execution: Some(original_execution),
+            },
+        )
+        .unwrap() else {
+            panic!("expected ChatExitedQueue response");
+        };
+        queued.map(|page| postcard::from_bytes::<chat::ExitedQueue>(&page.bytes).unwrap())
+    };
+    let merged = read_by_exec().expect("explicit execution read must return merged archive");
+    let texts: Vec<_> = merged
+        .messages
+        .iter()
+        .map(|message| message.text.clone())
+        .collect();
+    assert_eq!(texts, ["E1", "P1", "P2"]);
+    let all_ids: Vec<_> = merged
+        .messages
+        .iter()
+        .map(|message| message.id.clone())
+        .collect();
+    let stale_only_carried_ids = all_ids[1..].to_vec();
+
+    // Committing only `[P1, P2]` must NOT mark `original_execution` returned or hide `[E1]`.
+    chat.commit_exited_queue(&original_session, stale_only_carried_ids);
+    let still_merged = read_by_exec().expect("mismatched commit must leave merged archive intact");
+    let still_texts: Vec<_> = still_merged
+        .messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(still_texts, ["E1", "P1", "P2"]);
+
+    // Committing the exact merged `[E1, P1, P2]` IDs clears it everywhere.
+    chat.commit_exited_queue(&original_session, all_ids);
+    assert!(read_by_exec().is_none());
+    assert!(chat.read_exited_queue(&original_session).is_none());
 }

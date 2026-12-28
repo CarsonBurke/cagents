@@ -1,12 +1,21 @@
 name: Daily script contracts
+run-name: "${{ inputs.suites && format('Script suites: {0}', inputs.suites) || 'Daily script contracts' }}"
 
 # Every script suite, whatever changed. A landing runs only those that say they
 # read what it changed, and a suite can depend on a file without anything
 # noticing. Once a day on main, or by hand.
+#
+# By hand on a branch it also runs only the suites named, before the change
+# lands: some have tests that no agent's session can run.
 on:
   schedule:
     - cron: "17 13 * * *"
   workflow_dispatch:
+    inputs:
+      suites:
+        description: Only these suites, with commas between their names; not on main
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -15,4 +24,8 @@ permissions:
 jobs:
   suites:
     name: Every suite
+    # A pass of a few on main would read as main's daily one.
+    if: github.ref != 'refs/heads/main' || !inputs.suites
     uses: ./.github/workflows/script-contracts.yml
+    with:
+      suites: ${{ inputs.suites || '' }}

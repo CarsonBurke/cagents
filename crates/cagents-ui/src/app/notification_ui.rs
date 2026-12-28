@@ -1228,7 +1228,9 @@ impl Cagents {
         // A pane can open another review without the durable workspace
         // changing, and the review it shows names the alert it focuses.
         let review = focused_card.and_then(|card| match self.cards.get(&card) {
-            Some(CardRuntime::PullRequests(pane)) => Some(pane.review.selection_generation()),
+            Some(CardRuntime::PullRequests(pane)) if pane.branch.is_none() => {
+                Some(pane.review.selection_generation())
+            }
             _ => None,
         });
         let focus = (focused_card, self.refresh_ui.focused, qualified, review);
@@ -1271,7 +1273,7 @@ impl Cagents {
             let CardRuntime::PullRequests(pane) = self.cards.get(&id)? else {
                 return None;
             };
-            let target = pane.review.target()?;
+            let target = (pane.review.target()).filter(|_| pane.branch.is_none())?;
             self.refresh_ui
                 .review_requests
                 .target(&target.repository, target.pull_request.number)
@@ -2105,6 +2107,7 @@ impl Cagents {
             }
             updates.unread.insert(card);
             let concern = match notice.event.evidence.kind {
+                Kind::Failed if notice.event.evidence.out_of_usage() => continue,
                 Kind::Failed => UpdateConcern::Failed,
                 Kind::Interrupted => UpdateConcern::Unconfirmed,
                 _ => continue,

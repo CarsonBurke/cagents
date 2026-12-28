@@ -3,7 +3,7 @@
 
   scripts/release-warm start SHARD --target DIR --state FILE --commit SHA
       [--repository OWNER/REPO] [--branch main] [--date-root DIR]
-      [--builder ID] [--fallback SHARD]... [--renews]
+      [--builder ID] [--renews]
       Download main's newest release-warm-SHARD artifact, unpack into DIR, and
       record the dated source mtimes in FILE (applying them to --date-root if
       given). Always exits 0 on cold/download/unpack errors: losing a warm start
@@ -43,7 +43,6 @@ SHARDS = (
     "linux-full-ui",
     "linux-core",
     "linux-editor",
-    "linux-monolithic",
     "macos-15-ui",
     "macos-26-ui",
     "macos-15-core",
@@ -64,7 +63,6 @@ def main(argv=None):
     start.add_argument("--branch", default="main")
     start.add_argument("--date-root", default=None)
     start.add_argument("--builder", default=None)
-    start.add_argument("--fallback", action="append", default=[], choices=SHARDS)
     start.add_argument("--renews", action="store_true")
 
     date = commands.add_parser("date")
@@ -80,13 +78,14 @@ def main(argv=None):
 
     options = parser.parse_args(argv)
     if options.command == "start":
-        github = warm_target.GitHub(options.repository, warm_target.RELEASE_WORKFLOW)
+        workflow = (warm_target.RELEASE_MACOS_WORKFLOW if options.shard.startswith("macos-")
+                    else warm_target.RELEASE_WORKFLOW)
+        github = warm_target.GitHub(options.repository, workflow)
         date_root = Path(options.date_root) if options.date_root else False
         print(warm_target.start(
             ROOT, Path(options.target), Path(options.state), options.shard, github,
             renews=options.renews, branch=options.branch, ref=options.commit,
             date_root=date_root, builder=options.builder, check_settings=False,
-            fallback_lanes=tuple(options.fallback),
         ))
         return 0
     if options.command == "date":

@@ -485,7 +485,7 @@ contract remain Linux-specific until a qualified target has its own contract.
 
 ## Publishing
 
-A release promotes something main has already made:
+One command takes a commit of main to a nightly:
 
 ```bash
 mise run release -- ship
@@ -494,24 +494,58 @@ mise run release -- ship
 It takes the newest commit of main whose tests passed and whose files for Linux,
 Apple Silicon and updates GitHub Actions has built and checked. It says how many
 commits that is behind main and which it leaves out, shows what people will
-read, and asks for the version once. Then it tags the commit, waits while the
+read, and asks for the version once. If no commit is that far, it takes the one
+likely ready first and [waits for it](#waiting-for-a-commit). Then it tags the
+commit, waits while the
 [Release workflow](#signing-in-github-actions) signs those files and leaves a
 draft, and publishes the draft as a [nightly](#nightlies). The [canaries](#canaries), a fresh Linux and a fresh Mac machine, start
 with the tag: they set the release before to work meanwhile, and update to this
 one from GitHub once it is published. When both did, it offers the nightly to
 those who get nightlies and starts the next version on main. Each step says how long it took.
 
-- `--dry-run` shows what it would release and changes nothing. `--commit SHA`
-  names the commit, and `--yes` asks nothing.
+- `--dry-run` shows what it would release, and what that still needs, and changes
+  nothing. `--commit SHA` names the commit, which may have only just landed, and
+  `--yes` asks nothing.
 - Interrupted or refused, run the same command again: it reads on GitHub where
-  the release stands and goes on from there, on any computer. A failed job of
-  the workflow is run again once by itself.
+  the release stands and goes on from there, on any computer. A failed run of
+  the workflow is started again once by itself.
 - If a canary could not update, it gives the version up, as
   [below](#canaries), and says where the logs are. Canaries that never got a
   machine or broke off say nothing about the release: `ship` starts them once
   more by itself, and again each time you run it.
 - From a checkout whose release tooling isn't main's, it goes on in a worktree of
   main that it keeps in `.worktrees/ship`.
+
+### Waiting for a commit
+
+A release needs a commit that passed its tests and that GitHub built for every
+platform. `ship` asks for the version first, then waits for what is missing. It
+looks about once a minute and says so when what it waits for changes.
+
+- Files that nothing is building, it has GitHub build, in a run that waits for no
+  other. If that run got no Mac, it starts another, up to three in all. GitHub has
+  only so many Macs to give, so it cancels the automatic builds of older commits
+  that still need one, and any that wait for their turn. Those at work it names
+  before it asks for the version, and cancels no others: another person's `ship`
+  may be waiting for one, and `--commit` with that commit releases it instead.
+- A lint error, a failed test or a failed build ends it at the next look, while the
+  other lanes still run, with a link. Nothing is tagged then. If the commit doesn't
+  compile, the build `ship` started for it is cancelled too.
+- It also reads what [main's sentinel](development.md#watching-main-after-merges) found, minutes
+  after a commit landed: whether the code compiles as it ships, for Linux and Apple
+  Silicon. If not, `ship` ends with the lane and its first error. A commit that differs
+  only in paths Rust ignores has the answer of the one before it. If neither has one, `ship` says
+  so and doesn't wait for it, and names the last commit before them that failed.
+- As soon as a Mac could not compile the code, it ends too, and cancels what the other
+  Macs still build of it.
+- GitHub tests a waiting commit only if no newer one lands before its turn. If
+  one did, `ship` says so: release a newer commit, which has the change too.
+- Once `scripts/release-rehearsal` is on main, it has the update to those files
+  [rehearsed](#rehearsing) and tags only a commit that passed. It asks again for the
+  draft's own archive before it publishes that, also for a tag you pushed by hand.
+
+Without `--commit`, it prefers a commit that is being built, then one whose tests
+have passed. That may not be the newest, so read what it leaves out.
 
 Main never waits for a release: a commit is named by its SHA, and landing goes
 on. The rehearsal of the draft (`rehearse --from-draft`) is no part of it, since
@@ -651,69 +685,43 @@ fetches main's by itself, and pushing a tag any other way skips these checks.
    metadata. The temporary bundle is removed afterward.
 
 2. `mise run release -- rehearse VERSION` rehearses installed cagents updating
-   from the latest release to the signed cut, on the build host,
-   the way a person updates in the app. It uses the released commit's
-   `scripts/rehearse-update`
-   ([Rehearsing an update](development.md#rehearsing-an-update)):
+   from the latest release to the cut, on the build host, the way a person
+   updates in the app. It uses the released commit's `scripts/prove-update`
+   ([Proving updates](development.md#proving-updates)):
    - a private user with its own headless desktop installs the published
-     release;
-   - it opens three windows, one holding nothing, and seeds chats, agents, a
-     channel and terminals with a long-lived child;
-   - it also seeds a chat whose provider has already stopped when the
-     **published source tag** lists `ended-provider` in
-     `scripts/release-rehearsal-capabilities.txt`. That capability requires
-     both the stopped-provider lifecycle fix (#4832) and the checkpoint
-     verification fix (#3860). Before declaring the capability, verify
-     that the source reports the chat as exited or omits it from its live
-     inventory before the update begins, including when the provider
-     outlives the worker. Published 0.2.3 and 0.2.4 run the standard matrix
-     without that seed;
-   - when the published source tag still has the Permission reviewer's own
-     command (`crates/cagents-cli/src/control/permission_review.rs`, 0.2.9
-     through 0.2.12), it turns the reviewer on and has it decide a request
-     with `--permission-reviewer`. After the update, the built-in automation
-     must have carried the reviewer over and closed its agents. A source
-     without that command skips this seed;
-   - the published build's own updater finds the cut in a file feed made
-     from the cut bundle, checks its signature against the release keys, and
-     updates;
-   - it requires every pane, chat, agent and terminal to survive, NEW to
-     serve, the windows to reopen on NEW, and no reopened window to show
-     "Update failed" or "Update not installed";
-   - then, as after a reboot, it closes the windows, deliberately stops
-     NEW's daemon and reopens the windows. The update must still read
-     `Complete` with NEW serving. A note that saved panes could not
-     reconnect is expected for the seeded terminal and console panes after
-     this stop. The harness verifies that they survived the update before
-     it stops their daemon.
+     release, opens a window with a chat and a draft, and seeds chats of two
+     providers, a bot, channels and terminals;
+   - the published build's own updater finds the cut in a file feed, checks
+     its signature and updates while chats are in the middle of a turn, prompts
+     wait in their queues and commands go on;
+   - every prompt must run exactly once, every chat, bot, terminal, approval
+     and the draft must be there afterwards, and the window must follow to the
+     new version;
+   - then it goes through what people do with the app: make, run and pause a bot,
+     delete a worktree with a terminal in it, stop a turn, reopen a killed chat,
+     and press the window's main controls with the pointer;
+   - then, as after a reboot, it closes the window, stops the service and
+     starts both again. Nothing may be lost, and the window must not show the
+     update as failed.
 
-   It takes about 12 minutes, plus the published release's download the
-   first time. Interrupting it stops the run on the host too. The options
-   it passes come from this checkout and the harness defaults to the cut
-   commit. A draft can select a later harness when testing a harness fix.
+   It takes about 5 minutes, plus the published release's download the
+   first time. Interrupting it stops the run on the host too. The harness
+   defaults to the cut commit. A draft can select a later harness when testing
+   a harness fix. The app is gone through as the cut commit does it all the same,
+   if it has a `scripts/prove_update_app.py`.
 
-   Either way the update must end `Complete` with no refusal. A reopened
-   window reports anything else as "Update failed" or "Update not installed",
-   even when the work survived. In the app it is the published build's worker
-   that writes that status, so a worker that refuses the cut's protocol after
-   a good install fails the rehearsal (#3877). With `--staged` it instead runs
-   the cut's own staged `cagents daemon upgrade`, which needs no signature.
+   A cut that isn't signed yet is rehearsed as well: `scripts/rehearsal-key`
+   signs the host's copy of its metadata with a key made there, and changes the
+   trusted key in a private copy of the published release. Nothing else differs,
+   and publishing still takes a release key's signature.
 
-   The rehearsal's private user goes in `/var/tmp/cr/release-VERSION` on the
-   host. If `/var/tmp` has a `.git` above it, such as the empty mountpoints
-   a sandbox masking `.git` leaves behind, it goes in `/dev/shm/cr` instead.
-   It takes about 700 MB and is removed once the rehearsal passes; the
-   report in `~/.cache/cagents-release-rehearsal/passed-VERSION.txt` records
-   the harness commit. An in-app pass also records the SHA-256 of the
-   metadata the update read and the release it updated from.
-   A later rehearsal of the version removes it as soon as it starts on the
-   host, so only the latest outcome stands. If a
-   `.git` appears above the root while the rehearsal runs, a failure says
-   so instead of reporting it as a regression, and you rehearse again. A
-   rehearsal that fails in `/var/tmp` keeps its report, records and
-   screenshots there until the next rehearsal of that version replaces them.
-   One that fails in `/dev/shm`, which is memory, keeps only its report and
-   screenshots, in `~/.cache/cagents-release-rehearsal/failed-VERSION`.
+   The report in `~/.cache/cagents-release-rehearsal/passed-VERSION.txt` on the
+   host begins with the SHA-256 of the metadata the update read, the release it
+   updated from and the harness commit. A later rehearsal of the version removes
+   it as soon as it starts, so only the latest outcome stands. One that fails
+   keeps its report and output in `failed-VERSION` beside it, and the private
+   user's files in the `root` its report names, until the version is rehearsed
+   again.
 3. `mise run release -- publish VERSION` asks you to type the version, then
    runs `scripts/publish-release --push-tag`. It checks the signature against
    the keys the tag lists, the metadata against every asset, the checksums,
@@ -801,7 +809,13 @@ time. Never delete it, and leave GitHub's immutable releases off, or the file co
 not be replaced. The file is not signed, as GitHub's `latest` isn't either: whoever
 can write to the repository's releases can choose which signed release is offered,
 but nobody can make a computer run one that no release key signed. While the file
-is missing or can't be read, computers are offered what everybody is.
+is missing or can't be read, computers are offered what everybody is. A new file is
+uploaded as `cagents-nightly.uploading.json` and then takes the place of the old one.
+If that is cut off, run the same command again.
+
+If the nightly leads builds of an older [trust generation](#trust-generations) to a
+release that everybody isn't offered any more, `ship` says so, withholds the nightly
+and still starts the next version.
 
 Each nightly has its own version number, and need not ever be offered to anybody.
 When one has proved itself, offer it to everybody:
@@ -824,7 +838,14 @@ mise run release -- withhold VERSION
 ```
 
 They are offered the stable release until the next nightly. Computers that have
-VERSION keep it. `ship` doesn't offer it to them again; `nightly VERSION` does.
+VERSION keep it, but one that only has it ready lets go of it, also if a newer
+nightly is out and not ready there yet. The same goes for every nightly before
+VERSION, unless it is the one named. `ship` doesn't offer VERSION to them again;
+`nightly VERSION` does.
+
+`withhold` fails if they are offered a newer nightly that leads builds of an older
+[trust generation](#trust-generations) to VERSION, and names that one: withhold it
+too.
 
 If a stable release turns out to need more time, make it a nightly again:
 
@@ -936,10 +957,8 @@ next version instead.
 
 ### Rehearsing
 
-When the target release bundles Ceditor, `release rehearse` opens the installed
-editor after the upgrade. It checks that the window comes from the selected
-release and that the matching daemon stays running. This includes rehearsals of
-an Actions draft.
+`release rehearse` also opens the editor the new release bundles, after the update.
+Its window must come from that release, and the matching service must stay running.
 
 `mise run release -- feed 0.2.0 --feed DIR` adds the signed bundle to a file
 feed with GitHub's layout: `DIR/download/v0.2.0/` holds every asset and,
@@ -948,6 +967,108 @@ metadata. Add the previous release the same way to rehearse an update from it.
 An installed build reads that feed only when it is a development build or was
 built with `CAGENTS_UPDATE_REHEARSAL_KEYS`, and `CAGENTS_UPDATE_FEED` is
 `file:///DIR`; see [Rehearsing an update](development.md#rehearsing-an-update).
+
+#### Before a release is cut
+
+`scripts/release-rehearsal` rehearses updates to what qualified for a release, without
+a person and before anything is tagged. On fw16 a timer runs it every five minutes. It
+takes the unsigned Linux bundle of the commit that qualified last, signs its copy with a
+key of its own (`scripts/rehearsal-key`), and has private users update to it, one from the
+release everybody is offered and one from the newest nightly if that is newer. Each goes
+through [`prove-update --windows --button --restart`](development.md#proving-updates), and the
+first also through what people do with the app (`--app`), as every update ends in the same app.
+That is done as the rehearsed commit's own `scripts/prove_update_app.py` does it, which knows
+what its controls are called.
+
+The verdict is the commit status `cagents/release-rehearsal`. It names the version, the
+releases it was updated from and the SHA-256 of the Linux archive, and counts for nothing
+else:
+
+```sh
+scripts/release-rehearsal require SHA --bundle SHA256  # exits 0 only for a pass that covers these
+scripts/release-rehearsal ask SHA [--bundle SHA256]    # rehearse this one next
+scripts/release-rehearsal ready SHA                    # exits 0 if it has a pass, or the timer runs
+```
+
+`require` exits 1 when the update failed, and 3 when there is no verdict that counts (none
+yet, other bytes, or people have another release by now). It exits 2 when it can't tell:
+GitHub couldn't be asked, three rehearsals ended without a verdict, or one began over two
+hours ago and never ended. A run that broke off by itself says nothing about the update and
+is tried again, three times in all; `ask` allows three more.
+
+Others use the host too. Before each switch the rehearsal waits up to ten minutes for a
+quiet moment. An update that only took longer than allowed, or after which only something
+in the app went wrong (`app_...`), is done once more, and passes only if nothing fails
+then. What failed only the first time is named at the end of a pass (`; failed once:
+app_tabs`), which `require` and `ship` print, and in full in `verdict.json`: a control
+that fails now and then isn't refused, but whoever ships is told. That report and its
+pictures are kept as `from-VERSION-first.*`. An app or a service that ended meanwhile
+(`window_gone`, `service_gone`) is refused without a second try. If both were too slow,
+it failed, unless both got to the end and other people's work on the host explains every
+failure in both ([`too_busy`](development.md#proving-updates)): then the status says
+"Can't tell" with the shares, which is no pass, and counts as one of the three tries. A
+commit that qualified again has another bundle. `ask` with the digest of its archive has
+that one rehearsed, as `ship` does. `ship` first checks with `ready`, before it asks for
+confirmation or waits for builds. Reports and output are in
+`~/.local/state/cagents-release-rehearsal/reports/SHA/` on fw16.
+
+One rehearsal runs at a time, for two hours at most, and it takes one native slot. It
+begins only while 8 GiB of memory are available and a slot is free, or three if nobody
+asked for the commit. Until then it asks GitHub nothing.
+
+What it holds on fw16 is bounded:
+
+- In `~/.local/state/cagents-release-rehearsal`, the two releases people update from, with
+  a copy of each that trusts the rehearsal key, the reports of the last 20 commits, and
+  while one runs the bundle in `work/`.
+- While one runs, a private user in `/var/tmp`. If a run was killed, the next one first
+  ends that user's processes and removes its files. While that fails it rehearses nothing,
+  so no second one is left.
+
+Its checkout is a worktree that follows main. Create it on fw16 from the repository with
+`git worktree add --detach .worktrees/release-rehearsal origin/main`, and put this in
+`~/.config/systemd/user/cagents-release-rehearsal.service`, replacing
+`/absolute/path/to/cagents`:
+
+```ini
+[Unit]
+Description=Rehearse updates to what qualified for a release
+
+[Service]
+Type=oneshot
+WorkingDirectory=/absolute/path/to/cagents/.worktrees/release-rehearsal
+ExecStartPre=/usr/bin/git -c maintenance.auto=false fetch -q --no-tags origin main
+ExecStartPre=/usr/bin/git checkout -q --force --detach FETCH_HEAD
+ExecStart=/absolute/path/to/cagents/.worktrees/release-rehearsal/scripts/release-rehearsal run
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+TimeoutStartSec=infinity
+TimeoutStopSec=5min
+KillMode=mixed
+```
+
+and this in `cagents-release-rehearsal.timer` beside it:
+
+```ini
+[Unit]
+Description=Rehearse updates every five minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target
+```
+
+`PATH` has to name the folder of `niri-harness`, `niri` and `wtype`, which on fw16 is
+`~/.local/bin`: a user manager that started without a login has only the system's folders.
+
+Then run `systemctl --user daemon-reload` and
+`systemctl --user enable --now cagents-release-rehearsal.timer`. `gh` there must be
+signed in with push access, which writing a status takes. Without
+`loginctl enable-linger`, the timer stops when you log out and doesn't start after a reboot
+until you log in. Follow it with
+`journalctl --user -u cagents-release-rehearsal`.
 
 ### Abandoned tags
 
@@ -1071,36 +1192,43 @@ it. The security key stays listed in `release-keys.pub` as the
 recovery key. Local signing is required for maintenance-branch releases
 because the workflow only admits commits in main's history.
 
-1. `.github/workflows/qualify-main.yml` automatically dispatches
-   `gh workflow run release.yml --ref main -f commit=SHA -f verify_macos=true`
-   whenever `main`'s six-lane GitHub `Rust` workflow passes, so GitHub Actions
-   qualifies Linux and Apple Silicon ahead of time and keeps the bundles for
-   three days. A qualification run that has started finishes; one still queued
-   is replaced only by a newer commit (an older `Rust` run leaves any waiting,
-   active, or succeeded qualification of a newer commit alone). You can also
-   dispatch it by hand; without `commit` it qualifies the tip. The run refuses
-   a commit that is not on `main`, that the newest release tag contains, or
-   whose `release.yml` differs from the one running.
+1. `.github/workflows/qualify-main.yml` starts a qualification run of `release.yml`
+   whenever the tests of a commit of `main` start, beside them, so that GitHub
+   Actions has Linux and Apple Silicon bundles of the commits that get a verdict. A
+   commit already known not to compile gets none. They are kept for three
+   days. These runs wait for one another: one that has started finishes, and one
+   still queued is replaced only by a newer commit's. If the tests of its commit
+   fail, a run is cancelled with its Apple Silicon run, so that the next commit's
+   can start. Tests run again start another, unless a newer commit has one by then;
+   if they pass then, `scripts/release ship --commit SHA` has the commit built. When
+   GitHub took a lane's machine away and the lane is run again by itself, the build
+   goes on. A commit you choose waits for none of them:
+   `gh workflow run release.yml --ref main -f commit=SHA -f verify_macos=true`.
+   Without `commit` it qualifies the tip. While one that somebody started is
+   going, no automatic run starts, as they would compete for the same Macs; when
+   it ends, one starts for the newest commit whose tests have started. `ship --commit SHA`
+   also takes up an automatic run that has your commit already, and cancels those
+   that would hold the Macs. The run refuses
+   a commit that is not on `main`, that is older than the newest release tag's
+   own, or whose `release.yml` or `release-macos.yml` differs from `main`'s.
 
    `mise run release -- cut --actions` picks the newest `main` commit with both
-   a passing six-lane GitHub `Rust` verdict and qualified Actions bundles
-   (preferring commits where both Linux and Apple Silicon are ready), falling
-   back to fw16's newest prebuilt bundle when none is qualified on Actions yet.
-   From 0.2.20, a qualification run counts only if its **files** job passed
-   too; the cut names each newer commit it passes over for that, and what
-   became of the job. Pass `--commit SHA` to tag a specific `main` commit
+   a passing six-lane GitHub `Rust` verdict and a complete Actions bundle,
+   falling back to fw16's newest prebuilt bundle when there is none on Actions
+   yet. A complete bundle has both platforms' files, and the run's **files** job
+   made and checked their lists and pieces. The cut names each newer commit it
+   passes over for lacking one, and why. Pass `--commit SHA` to tag a specific `main` commit
    `vVERSION` locally, even if main has moved: the cut requires the exact
    passing GitHub `Rust` verdict. From 0.2.5, the source must include the
    workflow that builds both desktop packages. The cut copies and signs
    nothing.
 2. `mise run release -- publish VERSION --actions` checks the tag as the
-   workflow's admission will. From 0.2.20 it also refuses a commit without a
-   qualification run whose **files** job passed, however the commit was chosen:
-   the tag's own run would fail at the same fault, with the tag already pushed.
-   The message names the job's page and the command that starts such a run,
-   which refuses the commit if `release.yml` on `main` has changed since: cut a
-   newer one then;
-   bundles of a run older than three days no longer count. If eligible, it
+   workflow's admission will, which refuses a commit without a complete bundle:
+   a tag's own run builds nothing. The message says what the commit lacks, with
+   the page that shows it, and the command that starts a qualification run.
+   That run refuses the commit if `release.yml` or `release-macos.yml` on `main`
+   has changed since; cut a newer one then, or sign one whose tag is pushed with a
+   key of your own (`cut --commit SHA --key KEY`). Bundles are kept for three days. If eligible, it
    requires the tagged commit's passing six-lane GitHub `Rust` run and records
    the `cagents/fw16-tests` commit status before pushing the tag. The
    publishing account needs write access to commit statuses. The push starts
@@ -1112,7 +1240,7 @@ because the workflow only admits commits in main's history.
    VERSION --from-draft` rehearses the in-app update to it, as
    [Publishing](#publishing) describes. It refuses while the tag's workflow
    run is still going, or if it did not succeed, and then names the jobs that
-   ended it and the `gh run rerun RUN_ID --failed` that runs those again. The
+   ended it and the `gh run rerun RUN_ID` that runs it again. The
    build host downloads the draft itself, so `gh` there must be logged in with
    access to the repository's drafts (push access). It serves the draft in a
    file feed under its published names, so the published build reads the same
@@ -1141,9 +1269,9 @@ because the workflow only admits commits in main's history.
    version's bump, and `mise run release -- offer VERSION` offers it to everybody
    once you decide that, as [Publishing](#publishing) describes.
 
-The workflow's jobs, of which a tag runs only **admit**, **sign** and
-**publish** when a qualification run on main has made its commit's complete
-bundle:
+A qualification run on main builds; a tag's run only signs and publishes what one
+built. A tag runs **admit**, **sign** and **publish**, which take a few minutes, and
+a qualification runs the other jobs:
 
 - **admit** proceeds only for a tag on a commit on main whose manifests declare
   the tag's version, which is newer than every published release and not
@@ -1161,89 +1289,58 @@ bundle:
     lanes (`cli`, `editor`, `ui`, `host`, `dictate`, `cef`); a lane skipped
     because nothing in it changed counts as green.
 
-  It then looks for the complete bundle that **files** kept in a manual run on
-  main of exactly this commit. Of that it takes only the metadata, which lists
-  every file's size and digest, and gives it the notes of
-  [this release](#release-notes). Without such a bundle, or if anything about this step fails, the jobs
-  below make one in the tag's own run. If **publish** can't use the bundle that
-  was found, delete the qualification run's `qualified-release-N` artifact and
-  rerun all jobs of the tag's run, which then make their own.
+  It then requires the complete bundle that **files** kept in a qualification run
+  of exactly this commit, on this repository's `main`. A run named "Qualify SHA"
+  built that commit, and one named "Release" built the commit it ran at. Of the
+  bundle it takes only the metadata, which lists every file's size and digest, and
+  gives it the notes of [this release](#release-notes). Without one, it fails and
+  says what is missing, and nothing has been signed. To go on, qualify the tag's
+  commit, which is allowed until a newer version is tagged, and rerun all jobs
+  of the tag's run (`gh run rerun RUN_ID`, without `--failed`): **admit** chooses
+  the bundle for the others. That is also the way back if the bundle is older than
+  three days, or if **publish** can't use it: delete that run's
+  `qualified-release-N` artifact first.
 
   The release is cut, signed and published locally for 0.2.4, for any change
   of trusted keys or generation, and when no Actions key is configured.
-- **build** has no signing secrets. It uses the qualified bundle of a manual
-  Release run on this repository's `main` branch that built the exact tagged
-  commit and whose "Qualify the Linux bundle" job succeeded, whatever became of
-  its Apple Silicon job or the run as a whole. A run named "Qualify SHA" built
-  that commit, and one named "Release" built the commit it ran at. It reads the
-  jobs of each attempt, newest
-  first, to find the attempt that ran that job. A rerun attempt lists the jobs
-  it did not rerun under its own number with their original start and end, so
-  a success belongs to the earliest of the consecutive attempts listing it
-  with the same times.
-  Rerunning only a cancelled or failed Apple Silicon job therefore keeps the
-  Linux bundle of the attempt that built it. It considers the five newest
-  such runs, reading at most ten attempts' jobs between them, and takes the
-  newest qualification. It selects that attempt's unexpired artifact by ID,
-  checks all Linux assets and checksums, including both AppImage names, and
-  writes the notes of [this release](#release-notes). When the prepared artifact is
-  missing or fails verification, it builds, packages and smoke-tests the
-  admitted commit with `scripts/build-release-linux`. A cold build and smoke
-  took 96 minutes in a workflow rehearsal. Prepare Linux before pushing the
-  tag to move that time off the signing path.
-  [November 24 rehearsal](https://github.com/CarsonBurke/cagents/actions/runs/45322015183)
-- **build-macos** (and **build-macos-fallback**) have no signing secrets. Like
-  **build**, they first look for the unexpired `qualified-macos-*` artifact of
-  the attempt that ran a successful "Qualify the Apple Silicon bundle" (or its
-  fallback) job in a Release qualification run (`verify_macos=true`) from this
-  repository's `main` branch that built the exact tagged commit, whatever became
-  of its Linux job. They select the artifact by ID, verify its asset inventory,
-  `SHA256SUMS-macos`, disk image alias and mounted disk image (code signature,
-  version metadata, launcher, bundled archive and installer), and reuse it
-  without rebuilding when every check passes. When no valid prepared artifact
-  exists, they export the admitted commit on an Apple Silicon runner, build and
-  smoke-test the archive and verify the disk image. When GitHub has no
-  `macos-15` runner to give, it ends the job after about 15 minutes, and
-  **build-macos-fallback** runs on `macos-26`, reusing the shards if both are
-  complete, or the prepared bundle. It does not run after a step failed, but it
-  does after a job hit its time limit, which looks the same as no runner. The
-  whole run still ends as failed, though its release is complete; `rehearse
-  --from-draft` and `publish --actions` look at the jobs. If there is no
-  `macos-26` runner either, rerun the failed jobs later. The artifact contains
-  the archive, installer, checksums, and both disk image names. The app bundle
-  uses macOS ad hoc code signing.
-- **files** has no signing secrets. It takes both artifacts by ID, and makes and
-  checks the [file lists and pieces](#file-lists-and-pieces) of both platforms.
-  A manual Release run does the same with what it built, and `publish --actions`
-  pushes no tag of a commit that didn't pass there, so a fault in them shows
-  before a tag is pushed. With both platforms' bundles, that run also joins them
-  and these files into the complete bundle a tag signs and publishes, and keeps
-  it for three days. It makes them of the Linux archive alone, and keeps
-  nothing, when it has no Apple Silicon one.
+- **build-linux-shard** and **build** have no signing secrets. They build the
+  commit's binaries in three parts, then package and smoke-test them with
+  `scripts/build-release-linux`.
+- **ask-macs** starts `release-macos.yml`, a run of its own named "Apple Silicon
+  SHA for run ID", which has no signing secrets. It builds the Apple Silicon
+  binaries in two parts, `ui` and `core`. The Mac that finishes the last part
+  packages both, smoke-tests the archive and verifies the mounted disk image: its
+  code signature, version, launcher, bundled archive and installer. When GitHub has
+  no Mac to give, it ends a job after about 15 minutes, so each part is asked of
+  both `macos-15` and `macos-26`, and once more if neither comes; the first Mac to
+  start does the work. GitHub marks a run failed if it had no machine for one of its
+  jobs, even when the other Mac built the part, so a red run of this workflow may
+  have its package. The app bundle uses macOS ad hoc code signing.
+- **files** has no signing secrets. It makes and checks the [file lists and
+  pieces](#file-lists-and-pieces) of both platforms, then joins them and both
+  platforms' files into the complete bundle a tag signs and publishes, and keeps it
+  for three days. It waits for the Apple Silicon run, and fails if a job there that
+  had a Mac failed. If the compiler rejected the code there, it fails at once and
+  cancels the rest of that run. After any other failure, rerun that run's failed jobs, then those of the
+  qualification. If there was no Mac to give, it warns, checks the files of the Linux
+  archive alone, and keeps nothing: the run succeeds without a complete bundle, and
+  the commit needs another. If you cancel a qualification, cancel its Apple Silicon
+  run too, or that goes on holding Macs.
 - **sign** signs the metadata of the complete bundle, after checking that it
-  lists all of a release's files; **publish** compares the files with it.
-  Otherwise it takes the three artifacts by ID and verifies them as one
-  inventory before signing its metadata. The `release` environment exposes
+  lists all of a release's files; **publish** compares the files with it. The `release` environment exposes
   `RELEASE_SIGNING_KEY` to this job's signing step on `v*` tags. The step uses
   memory-backed storage and checks the result against
   `RELEASE_SIGNING_PUBLIC_KEY`. The job uploads what it signed with its
   signature in one artifact.
 - **publish** downloads that signed artifact by ID, and the complete bundle from
   the run that made it, and pins the metadata digest to the signing job's
-  output. Every file must have the size and digest that were signed. It installs
-  and runs the Linux files offline first, except those of a complete bundle:
-  its qualification did that, and mounted and checked its disk image. It checks
+  output. Every file must have the size and digest that were signed. It does not
+  install and run them: their qualification did that, and mounted and checked the
+  disk image. It checks
   the files, trust history and bridges, then creates a draft and compares what
   GitHub serves against the verified bytes. Draft verification and promotion
   require that same desktop inventory from 0.2.5 onward, with the file lists and
   pieces from 0.2.20. Earlier drafts retain their original asset contract.
-
-Manual Release runs qualify unsigned packages. A run on `refs/heads/main`
-can supply its Linux bundle—and, when run with `verify_macos=true`, its Apple
-Silicon bundle—for a later release tag. Each platform's bundle counts once its
-own job and, from 0.2.20, the run's **files** job succeed: when GitHub has no Mac
-runner, the Linux bundle still qualifies, and rerunning the failed jobs can
-qualify Apple Silicon too without rebuilding Linux.
 
 One-time setup, by the repository owner. First make a fine-grained personal
 access token at <https://github.com/settings/personal-access-tokens/new>:
@@ -1359,7 +1456,6 @@ the published status may be newer than the one you started from.
 | `--withdraw V --reason TEXT` | V is taken back, on every platform unless `--target PLATFORM` after it names some. Can be given several times |
 | `--go-back` | after `--withdraw`: computers that run V should leave it (0.2.20 doesn't act on this yet). Only a release key can say this |
 | `--restore V` | V is no longer taken back |
-| `--candidate V` | V, published but newer than the latest release, is offered to 0.2.20 and 0.2.21 with `early_updates = true`; `none` ends that. Later builds don't read it: they are offered [nightlies](#nightlies) |
 | `--latest V` | a note of the latest release, which no build acts on; `none` drops it |
 | `--new-turn` | begins a new turn, see below |
 
@@ -1367,12 +1463,7 @@ A status replaces the one before it as a whole, so `make` never drops anything
 unsaid. A `--withdraw` for a version that is taken back already must cover the
 same platforms and keep its `--go-back`, or come with `--restore`. A release that
 everybody was offered and that is a prerelease now was taken back, so every
-status has to name it, and it can't be a candidate again, unless
-`release nightly` made it a [nightly](#nightlies).
-
-Once everybody is offered a candidate, publish a status without it. Until then,
-those computers would keep to it even if it is taken off `latest`
-again. `make` without any option leaves it out by itself.
+status has to name it, unless `release nightly` made it a [nightly](#nightlies).
 
 #### Turns
 

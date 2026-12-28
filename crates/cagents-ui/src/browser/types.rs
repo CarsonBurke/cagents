@@ -579,9 +579,26 @@ pub enum BrowserEvent {
         reason: String,
         backtrace: Option<String>,
     },
-    /// The browser didn't start, as another cagents window's runs with the
-    /// profile they share.
-    InUse,
+    /// The browser never served this window. `reason` says why and what the
+    /// person can do, in sentences.
+    Unreached {
+        reason: String,
+    },
+    /// The browser served this window and then stopped responding, so its page is
+    /// lost. `reason` says so and what the person can do, in sentences.
+    Hung {
+        reason: String,
+    },
+    /// Whether the page waits for another version of cagents to let go of the
+    /// browser, which only windows of one version share.
+    Waiting(bool),
+    /// The pane has no page open here, and opens the one its window last said
+    /// to follow: see
+    /// [`BrowserHandle::follow_page`](super::BrowserHandle::follow_page).
+    Followed,
+    /// Whether the page, an agent's, is in another window: it runs in one at a
+    /// time.
+    Elsewhere(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

@@ -117,6 +117,10 @@ pub(super) enum Cause {
     ProviderStopped,
     /// Earlier messages are being loaded to find the reader's own in.
     FindingOwnMessage,
+    /// The chat that takes an edited message is being started.
+    StartingEdited,
+    /// Another chat is being started from this one, edited or not.
+    StartingAnother,
 }
 
 /// A state of the pane the composer tells of until it ends.
@@ -716,6 +720,14 @@ impl Runtime {
         self.composer_notes.attempt = None;
     }
 
+    /// Puts away why the draft wasn't sent: the chat was in no state to take
+    /// it, and no longer is in that one.
+    pub(super) fn withdraw_declined_send(&mut self) {
+        if std::mem::take(&mut self.composer_notes.declined) {
+            self.drop_attempt_note();
+        }
+    }
+
     /// Puts away what answered an earlier send, such as a refused account
     /// switch, once sending again is under way or no longer the way on.
     pub(super) fn withdraw_send_answer(&mut self) {
@@ -738,6 +750,8 @@ impl Runtime {
             Cause::Sending(id) => self.followup_sending(id),
             Cause::ProviderStopped => self.provider_stopped(),
             Cause::FindingOwnMessage => self.loads_for_own_message(),
+            Cause::StartingEdited => self.starting_edited(),
+            Cause::StartingAnother => self.wakes_to_edit() || self.copy_under_way(),
         }
     }
 

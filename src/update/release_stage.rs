@@ -358,6 +358,7 @@ mod tests {
             installer: asset.clone(),
             archive: asset.clone(),
             checksums: asset,
+            nightly: false,
         };
         let lease = retention::lease_extraction(stage.path()).unwrap();
         let lease_path = retention::extraction_lease_path(stage.path());

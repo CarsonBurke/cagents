@@ -73,9 +73,28 @@ pub fn interface_density() -> Density {
     COSMIC_TK.read().unwrap().interface_density
 }
 
+/// The family the application sets its interface in instead of the toolkit's.
+static INTERFACE_FONT_FAMILY: RwLock<Option<&'static str>> = RwLock::new(None);
+
+/// Sets the interface in `family`, or in the toolkit's font for `None`. A later
+/// change of the toolkit's settings leaves it in place.
+#[allow(clippy::missing_panics_doc)]
+pub fn set_interface_font_family(family: Option<&'static str>) {
+    *INTERFACE_FONT_FAMILY.write().unwrap() = family;
+}
+
 #[allow(clippy::missing_panics_doc)]
 pub fn interface_font() -> FontConfig {
-    COSMIC_TK.read().unwrap().interface_font.clone()
+    let toolkit = COSMIC_TK.read().unwrap().interface_font.clone();
+    match *INTERFACE_FONT_FAMILY.read().unwrap() {
+        Some(family) => FontConfig {
+            family: family.to_owned(),
+            weight: iced::font::Weight::Normal,
+            stretch: iced::font::Stretch::Normal,
+            style: iced::font::Style::Normal,
+        },
+        None => toolkit,
+    }
 }
 
 #[allow(clippy::missing_panics_doc)]

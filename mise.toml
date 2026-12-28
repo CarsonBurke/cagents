@@ -19,9 +19,9 @@ zig = "0.17.1"
 # and a test lane, the one whose graph links it; see
 # docs/development.md#feature-boundaries.
 [vars]
-cli = "--locked --no-default-features --package cagents --package cagents-build-meta --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-cli --package cagents-terminal-client --package cagents-work-client --package cagents-mobile-api --package cagents-window-keeper"
-host = "--locked --no-default-features --package cagents --package cagents-build-meta --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-daemon-process --package cagents-chat-host --package cagents-terminal-host --package cagents-stage --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-host --package ghostty-vt --package ghostty-vt-sys --features cagents/host"
-ui = "--locked --no-default-features --package cagents --package cagents-build-meta --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-ui --package cagents-ui-accounts --package cagents-ui-automation --package cagents-ui-composer --package cagents-ui-kit --package cagents-ui-review --package cagents-terminal-client --package cagents-work-client --package cagents-ui-terminal --package cagents-ui-settings --package cagents-ui-transcript --package cagents-ui-work --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-browser-import --package cagents-iced-contracts --package cagents-cosmic-text-contracts --package iced_wgpu --features cagents/ui"
+cli = "--locked --no-default-features --package cagents --package cagents-build-meta --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-project-trust --package cagents-cli --package cagents-terminal-client --package cagents-work-client --package cagents-mobile-api --package cagents-window-keeper"
+host = "--locked --no-default-features --package cagents --package cagents-build-meta --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-project-trust --package cagents-pull-request-signals --package cagents-daemon-process --package cagents-chat-host --package cagents-terminal-host --package cagents-stage --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-host --package ghostty-vt --package ghostty-vt-sys --features cagents/host"
+ui = "--locked --no-default-features --package cagents --package cagents-build-meta --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-project-trust --package cagents-pull-request-signals --package cagents-ui --package cagents-ui-accounts --package cagents-ui-automation --package cagents-ui-composer --package cagents-ui-kit --package cagents-ui-review --package cagents-terminal-client --package cagents-work-client --package cagents-ui-terminal --package cagents-ui-settings --package cagents-ui-transcript --package cagents-ui-work --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-browser-import --package cagents-iced-contracts --package cagents-cosmic-text-contracts --package iced_wgpu --features cagents/ui"
 # The browser's profile import with the desktop keyring it ships with, which
 # the Linux UI links.
 browser_import = "--locked --no-default-features --package cagents-browser-import --features desktop-keyring"
@@ -314,15 +314,16 @@ exec scripts/cargo-gate test --locked --no-default-features -p cagents-ui --feat
 """
 
 [tasks."test:scripts"]
-description = "Verify and run the script contract suites CI runs (optionally one GROUP, or a CI job's --units)"
+description = "Verify and run the script contract suites CI runs (optionally one GROUP, what a branch changes with --base, or a CI job's --units)"
 usage = '''
 flag "--verbose" help="Print every test and each tested file's digest, as CI's log does"
 flag "--units <units>" help="A CI job's JSON list of [SUITE, \"I/N\"] units, as its log shows"
+flag "--base <base>" help="Run what the branch's commits since BASE, such as origin/main, affect"
 arg "[group]" help="One group of suites, such as tooling; default: every group, then the source job's suites"
 '''
 run = [
   "/usr/bin/python3 -I -B scripts/script-contracts verify",
-  '/usr/bin/python3 -I -B scripts/script-contracts run ${usage_verbose:+--verbose} ${usage_units:+--units "$usage_units"} ${usage_group:+"$usage_group"}',
+  '/usr/bin/python3 -I -B scripts/script-contracts run ${usage_verbose:+--verbose} ${usage_units:+--units "$usage_units"} ${usage_base:+--base "$usage_base"} ${usage_group:+"$usage_group"}',
 ]
 
 # Formatting -----------------------------------------------------------------

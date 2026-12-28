@@ -893,7 +893,7 @@ impl State {
         let code = |text: String| {
             widget::text(text)
                 .font(view.font)
-                .size(design::TEXT_DESCRIPTION)
+                .size(design::text_description())
                 .wrapping(Wrapping::None)
         };
         let content = widget::row::with_children(vec![
@@ -906,7 +906,7 @@ impl State {
                 // A line that goes on before what it shows fades in.
                 crate::ui_controls::fade_text(before.text)
                     .font(view.font)
-                    .size(design::TEXT_DESCRIPTION)
+                    .size(design::text_description())
                     .line_height(iced::widget::text::LineHeight::default())
                     .edge(crate::ui_controls::FadeEdge::Start)
                     .continues(before.cut)

@@ -354,12 +354,15 @@ impl Cagents {
             tracing::debug!(%card, why, "a chat that lost its connection is left to its pane");
             return Task::none();
         }
-        // One that was never connected has nothing to show in the meantime,
-        // and another device's service isn't replaced under this window.
+        // One that was never connected has nothing to show in the meantime.
+        // Another device's service can be out of reach for long, unless it
+        // said that it gives way to the next.
         let quiet = !coming_up
-            && self
-                .card_endpoint(card)
-                .is_ok_and(|endpoint| !endpoint.is_remote());
+            && (matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+                    if runtime.handle().is_some_and(|handle| handle.daemon_left()))
+                || self
+                    .card_endpoint(card)
+                    .is_ok_and(|endpoint| !endpoint.is_remote()));
         let lost = self.chat_ui.reattach.chats.entry(card).or_insert(Lost {
             attempts: 0,
             step: Step::Held(now),
@@ -469,8 +472,8 @@ impl Cagents {
             State::Responsive => Task::none(),
         };
         // Each pane waiting on the outage says so, or stops saying so.
-        self.show_reattaching(now);
-        task
+        let given_up = self.show_reattaching(now);
+        Task::batch([task, given_up])
     }
 
     /// This computer woke from sleep. Whatever lost its connection while it
@@ -666,7 +669,7 @@ impl Cagents {
             lost.quiet_until = None;
             lost.held_quiet = None;
         }
-        self.show_reattaching(Instant::now());
+        drop(self.show_reattaching(Instant::now()));
     }
 
     /// The daemon answers again after it could not be reached. Whatever a
@@ -935,8 +938,7 @@ impl Cagents {
                         .get_or_insert((registry, runtime.target));
                 }
             }
-            self.show_reattaching(now);
-            return Task::none();
+            return self.show_reattaching(now);
         }
         self.chat_ui.reattach.chats.retain(|card, lost| {
             lost.waiting_for_workspace
@@ -1043,7 +1045,7 @@ impl Cagents {
                 Step::Held(since) => now.saturating_duration_since(since) < SETTLED_AFTER,
             }
         });
-        self.show_reattaching(now);
+        tasks.push(self.show_reattaching(now));
         self.report_reattach();
         tasks.push(self.arm_reattach(now));
         Task::batch(tasks)
@@ -1122,7 +1124,7 @@ impl Cagents {
         // What the pane's own Reconnect waits for, and an update about to
         // replace the daemon.
         if self.window_exit.update_prepared
-            || !runtime.commands.is_idle()
+            || runtime.commands.awaits_outcome()
             || runtime.choosing_attachments()
             || runtime.attachment_inserts.count() > 0
         {
@@ -1137,11 +1139,13 @@ impl Cagents {
     /// One whose own attempt found nothing to reach before the banner did
     /// says it is reconnecting until the banner appears, rather than naming
     /// an outage nothing else on screen confirms. One that lost its
-    /// connection only a moment ago says nothing, unless the banner does.
-    fn show_reattaching(&mut self, now: Instant) {
+    /// connection only a moment ago says nothing, unless the banner does, and
+    /// what was on its way to it is given up only then.
+    fn show_reattaching(&mut self, now: Instant) -> Task<Message> {
         let away = self.daemon_out_of_reach();
         let reattach = &self.chat_ui.reattach;
         let mut told = Vec::new();
+        let mut given_up = Vec::new();
         for (card, runtime) in &mut self.cards {
             if let CardRuntime::Chat(runtime) = runtime {
                 let pending = reattach.pending(*card);
@@ -1160,8 +1164,15 @@ impl Cagents {
                 };
                 let quiet = runtime.reconnects_quietly();
                 runtime.set_rejoin(rejoin);
-                if quiet && runtime.disconnected && !runtime.reconnects_quietly() {
+                if !runtime.disconnected || runtime.reconnects_quietly() {
+                    continue;
+                }
+                if quiet {
                     told.push(*card);
+                }
+                // A first message waits out an attempt that is under way.
+                if !runtime.commands.is_idle() || runtime.queued.is_some() {
+                    given_up.push(runtime.target);
                 }
             }
         }
@@ -1173,6 +1184,11 @@ impl Cagents {
             }
             self.chat_loss_shows(card);
         }
+        Task::batch(
+            given_up
+                .into_iter()
+                .map(|target| self.give_up_put_off(target)),
+        )
     }
 
     /// Arms the timer for the earliest attempt still to come, unless one
@@ -1304,7 +1320,7 @@ fn automatic_intent(
 const FAILED_NEXT: &str = "Each one says why in its pane.";
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::tests::{
         answer_start, chat_runtime, chat_runtime_mut, fixture_handle, live_chat,
         live_chat_for_provider, settle, submit, visible_text, write,
@@ -1312,7 +1328,7 @@ mod tests {
     use super::*;
     use crate::daemon_health::State as Health;
 
-    fn test_app() -> Cagents {
+    pub(in crate::app::chat_ui) fn test_app() -> Cagents {
         crate::app::tests::context_inspector_test_app(false)
     }
 
@@ -1342,7 +1358,7 @@ mod tests {
         drop(app.chat_connection_lost(card, now));
     }
 
-    fn attempt(app: &Cagents, card: CardId) -> Option<Target> {
+    pub(in crate::app::chat_ui) fn attempt(app: &Cagents, card: CardId) -> Option<Target> {
         app.chat_ui.attempt(card).map(|attempt| attempt.target)
     }
 
@@ -1368,8 +1384,23 @@ mod tests {
         answer_start(app, target, Ok(handle));
     }
 
+    /// The time is over for which a chat reconnects in silence.
+    pub(in crate::app::chat_ui) fn end_the_silence(app: &mut Cagents) {
+        drop(app.pump_reattach(Instant::now() + UNMENTIONED));
+    }
+
+    /// The attempt that is out for `card` finds nobody.
+    pub(in crate::app::chat_ui) fn nobody_is_there(app: &mut Cagents, card: CardId) {
+        let target = attempt(app, card).expect("an attempt is out");
+        let refusal = chat::StartFailure {
+            message: "fixture: nobody there".into(),
+            recovery: chat::Recovery::Unreached,
+        };
+        super::super::tests::answer_start(app, target, Err(refusal));
+    }
+
     /// Makes the attempt `card` waits for, and returns when it was due.
-    fn make_attempt(app: &mut Cagents, card: CardId) -> Instant {
+    pub(in crate::app::chat_ui) fn make_attempt(app: &mut Cagents, card: CardId) -> Instant {
         let due = app.chat_ui.reattach.due(card).expect("an attempt to come");
         drop(app.pump_reattach(due));
         assert!(attempt(app, card).is_some(), "the attempt started when due");
@@ -2093,7 +2124,7 @@ mod tests {
                 .get_mut(&card)
                 .unwrap()
                 .quiet_until = Some(lost);
-            app.show_reattaching(lost);
+            drop(app.show_reattaching(lost));
             assert_eq!(chat_runtime(&app, card).idle_resume.is_some(), attempting);
             if attempting {
                 refuse(&mut app, card, chat::Recovery::Unreached);
@@ -3755,6 +3786,186 @@ mod tests {
         );
     }
 
+    /// Types `text` after what `card`'s message box holds, as keys do.
+    fn type_on(app: &mut Cagents, card: CardId, text: &str) {
+        use cosmic::iced::widget::text_editor::{Action as Editing, Edit, Motion};
+        let target = chat_runtime(app, card).target;
+        let keys = text.chars().map(|key| Editing::Edit(Edit::Insert(key)));
+        for editing in std::iter::once(Editing::Move(Motion::DocumentEnd)).chain(keys) {
+            drop(app.update(Message::ChatUi(Action::Composer(target, editing))));
+        }
+    }
+
+    /// Someone typing while the daemon restarts loses nothing of it (#11793):
+    /// not while the window tries again after the pane says that the chat is
+    /// lost, nor as an attempt is refused, nor under the start they ask for.
+    #[test]
+    fn typing_goes_on_through_a_restart_of_the_daemon() {
+        for refusal in [
+            None,
+            Some(chat::Recovery::Retry),
+            Some(chat::Recovery::DaemonLost),
+        ] {
+            let mut app = test_app();
+            let card = working_chat_quietly_lost(&mut app, Instant::now());
+            type_on(&mut app, card, "One");
+            make_attempt(&mut app, card);
+            type_on(&mut app, card, " two");
+            end_the_silence(&mut app);
+            type_on(&mut app, card, " three");
+            assert!(!app.chat_composer_read_only(card), "{refusal:?}");
+            if let Some(refusal) = refusal {
+                refuse(&mut app, card, refusal);
+                type_on(&mut app, card, " four");
+                assert!(!app.chat_composer_read_only(card), "{refusal:?}");
+                if refusal == chat::Recovery::DaemonLost {
+                    drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
+                } else {
+                    make_attempt(&mut app, card);
+                }
+            } else {
+                type_on(&mut app, card, " four");
+            }
+            assert!(app.chat_start_pending(card), "{refusal:?}");
+            type_on(&mut app, card, " five");
+            assert!(!app.chat_composer_read_only(card), "{refusal:?}");
+            assert!(app.chat_input_drawn(card), "{refusal:?}");
+            reconnect(&mut app, card);
+            type_on(&mut app, card, " six");
+            assert_eq!(
+                chat_runtime(&app, card).composer.text().trim_end(),
+                "One two three four five six",
+                "{refusal:?}"
+            );
+        }
+    }
+
+    /// Keys pressed as the chat comes back are still addressed to it as it was
+    /// drawn before. They land in the message, and Enter sends nothing yet
+    /// (#11793).
+    #[test]
+    fn what_is_typed_in_the_moment_a_chat_comes_back_is_kept() {
+        use cosmic::iced::widget::text_editor::{Action as Editing, Edit, Motion};
+        let mut app = test_app();
+        let card = working_chat_quietly_lost(&mut app, Instant::now());
+        type_on(&mut app, card, "Dont");
+        make_attempt(&mut app, card);
+        let drawn = chat_runtime(&app, card).target;
+        reconnect(&mut app, card);
+        assert_ne!(chat_runtime(&app, card).target, drawn);
+
+        for editing in [
+            Editing::Edit(Edit::Insert('!')),
+            Editing::Move(Motion::DocumentStart),
+            Editing::Edit(Edit::Insert('>')),
+        ] {
+            drop(app.update(Message::ChatUi(Action::Composer(drawn, editing))));
+        }
+        let text = |app: &Cagents| {
+            chat_runtime(app, card)
+                .composer
+                .text()
+                .trim_end()
+                .to_owned()
+        };
+        assert_eq!(text(&app), ">Dont!");
+        drop(app.update(Message::ChatUi(Action::ComposerUndo(drawn, false))));
+        assert_eq!(text(&app), "Dont!");
+        drop(app.update(Message::ChatUi(Action::ComposerUndo(drawn, true))));
+        assert_eq!(text(&app), ">Dont!");
+        drop(app.update(Message::ChatUi(Action::Submit(
+            drawn,
+            chat::PromptMode::Send,
+        ))));
+        assert_eq!(text(&app), ">Dont!");
+    }
+
+    /// Reopen chat waits for a file that is being chosen or read, and says so
+    /// rather than doing nothing.
+    #[test]
+    fn reopening_says_that_it_waits_for_an_attachment() {
+        let mut app = test_app();
+        let card = working_chat_quietly_lost(&mut app, Instant::now());
+        make_attempt(&mut app, card);
+        end_the_silence(&mut app);
+        refuse(&mut app, card, chat::Recovery::DaemonLost);
+        crate::app::chat_ui::with_attachment_chooser_open_for_test(&mut app, card, |app| {
+            drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
+            assert!(!app.chat_start_pending(card));
+            assert_eq!(
+                crate::app::chat_ui::chat_composer_note_for_test(app, card),
+                Some("Finish or cancel the file chooser before reconnecting the chat.")
+            );
+        });
+        drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
+        assert!(app.chat_start_pending(card));
+    }
+
+    /// A chat whose helper ended with its daemon is resumed by Reopen chat. To
+    /// repeat its start is refused for such a chat, so it never opened, and the
+    /// line that was there before stayed as if the agent still ran (#11793).
+    #[test]
+    fn reopening_a_chat_whose_helper_ended_resumes_it() {
+        let mut app = test_app();
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some(THREAD));
+        let kept = chat::NativeContinuity::RetainedClaudeActor {
+            protocol: chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .session
+            .native_continuity = kept;
+        let session = chat_runtime(&app, card).session.clone();
+        app.card_state_mut(card).unwrap().kind = crate::model::CardKind::Chat(session.clone());
+        lose_quietly(&mut app, card, Instant::now());
+        make_attempt(&mut app, card);
+        end_the_silence(&mut app);
+        refuse(&mut app, card, chat::Recovery::DaemonLost);
+        type_on(&mut app, card, "One");
+
+        drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
+        let reopened = app.chat_ui.attempt(card).expect("the reader's reopen");
+        assert_eq!(reopened.intent, chat::Intent::Resume);
+        assert_eq!(reopened.session, session);
+        assert!(app.chat_opens_to_page(card), "it connects to its page");
+        type_on(&mut app, card, " two");
+        reconnect(&mut app, card);
+        type_on(&mut app, card, " three");
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim_end(), "One two three");
+        assert!(runtime.connected() && runtime.start_blocked.is_none());
+    }
+
+    /// Reopening a chat whose agent ended with its daemon says that it
+    /// connects, no longer that the connection was lost, nor that the message
+    /// is to wait for the reopen it now has (#11793).
+    #[test]
+    fn reopening_puts_away_what_was_said_before_it() {
+        let mut app = test_app();
+        let card = working_chat_quietly_lost(&mut app, Instant::now());
+        make_attempt(&mut app, card);
+        end_the_silence(&mut app);
+        refuse(&mut app, card, chat::Recovery::DaemonLost);
+        type_on(&mut app, card, "Go on.");
+        submit(&mut app, card);
+        assert!(chat_runtime(&app, card).declined_send_note().is_some());
+
+        drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
+        assert_eq!(chat_runtime(&app, card).declined_send_note(), None);
+        let shown = visible_text(&app, card).join("\n");
+        assert!(!shown.contains("Lost the connection"), "{shown}");
+        assert!(!shown.contains("Reopen this chat"), "{shown}");
+        assert!(app.chat_opens_to_page(card), "it connects to its page");
+
+        reconnect(&mut app, card);
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim_end(),
+            "Go on."
+        );
+    }
+
     /// A managed Codex conversation's reconnect says that its closed project
     /// may pass. Its pane offers the way back at once instead.
     #[test]
@@ -4293,8 +4504,8 @@ mod tests {
     }
 
     /// A chat that disconnects while a turn is settling and a queued message
-    /// waits behind it drains the waiting command and starts its reattach
-    /// attempt on schedule instead of spinning on `RECHECK`.
+    /// waits behind it starts its reattach attempt on schedule instead of
+    /// spinning on `RECHECK`, and sends the message once it is back.
     #[test]
     fn a_chat_disconnected_while_a_turn_is_settling_reattaches_without_spinning() {
         let mut app = test_app();
@@ -4325,10 +4536,16 @@ mod tests {
         ))));
         make_attempt(&mut app, card);
         reconnect(&mut app, card);
-        assert!(!chat_runtime(&app, card).disconnected);
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.disconnected);
+        assert_eq!(runtime.composer.text().trim_end(), "");
         assert_eq!(
-            chat_runtime(&app, card).composer.text().trim_end(),
-            "Second prompt"
+            runtime
+                .commands
+                .outgoing()
+                .map(|outgoing| outgoing.prompt.text().trim_end().to_owned())
+                .collect::<Vec<_>>(),
+            ["Second prompt"]
         );
     }
 

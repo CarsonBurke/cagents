@@ -21,6 +21,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
+    os::fd::OwnedFd,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -29,10 +30,13 @@ use std::{
 
 use base64::Engine as _;
 use cagents_browser::{
+    clients::ClientId,
     protocol::{self as wire, Event, Request, Size, SnapshotOutcome, SnapshotView},
     snapshot as policy, transport,
 };
 use cef::*;
+
+use crate::links;
 
 /// Whether this process is the snapshot host, or one of its subprocesses,
 /// which inherit [`wire::ROLE_ENV`].
@@ -158,16 +162,24 @@ thread_local! {
     static SNAPSHOTS: RefCell<Snapshots> = RefCell::new(Snapshots::default());
 }
 
+/// Sends the one window this host serves an event with what it carries.
+fn tell(event: Event, fds: Vec<OwnedFd>) {
+    if let Some(client) = links::first() {
+        links::tell(client, event, fds);
+    }
+}
+
 fn with<R>(f: impl FnOnce(&mut Snapshots) -> R) -> R {
     SNAPSHOTS.with(|snapshots| f(&mut snapshots.borrow_mut()))
 }
 
 /// Serves a request the UI sent the snapshot host, on the message loop.
 /// `None` is the UI closing its end.
-pub fn handle(request: Option<Request>, page: Option<Vec<u8>>) {
+pub fn handle(client: ClientId, request: Option<Request>, page: Option<Vec<u8>>) {
     match request {
         None => quit(),
         Some(Request::Hello { protocol, .. }) => {
+            links::greeted(client, true);
             crate::host::send(
                 Event::Ready {
                     protocol: wire::PROTOCOL_VERSION,
@@ -526,7 +538,7 @@ fn answered(serial: u64, id: i32, success: bool, result: &[u8]) {
             match transport::sealed_bytes("cagents-page-snapshot", &image) {
                 Ok(fd) => {
                     let size = Size::new(width, height);
-                    crate::host::send(
+                    tell(
                         Event::Snapshot {
                             job,
                             outcome: SnapshotOutcome::Drawn { size },
@@ -627,6 +639,7 @@ wrap_task! {
 /// A request the UI sent, with the page it attached, for the message loop.
 #[derive(Clone)]
 struct Posted {
+    client: ClientId,
     request: Option<Request>,
     page: Option<Arc<Mutex<Option<Vec<u8>>>>>,
 }
@@ -643,15 +656,16 @@ wrap_task! {
                 .page
                 .as_ref()
                 .and_then(|page| page.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
-            handle(self.posted.request.clone(), page);
+            handle(self.posted.client, self.posted.request.clone(), page);
         }
     }
 }
 
 /// Hands a request the UI sent, with the page attached to it, to the
 /// message loop; `None` is the UI closing its end.
-pub fn post(request: Option<Request>, page: Option<Vec<u8>>) {
+pub fn post(client: ClientId, request: Option<Request>, page: Option<Vec<u8>>) {
     let mut task = PostedBuilder::new(Posted {
+        client,
         request,
         page: page.map(|page| Arc::new(Mutex::new(Some(page)))),
     });

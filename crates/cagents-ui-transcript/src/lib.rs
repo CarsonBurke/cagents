@@ -16,6 +16,7 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 // These modules name the shared library's modules and the kit's from this
 // crate's root, as they did when they were the application's.
 use cagents::*;
+pub use cagents_pull_request_signals as pull_request_signals;
 use cagents_ui_kit::{
     design, diff_view, editor_history, interaction, repository_widget, sidebar, text_selection,
     ui_controls, workspace_widget,

@@ -374,10 +374,7 @@ fn frame_read_error(error: ipc::FrameError, timeout: Duration) -> String {
     if !frame_timed_out(&error) {
         return format!("Cannot decode matched daemon protocol: {error}");
     }
-    format!(
-        "the daemon did not answer within {}",
-        crate::control::reply_budget(timeout)
-    )
+    crate::control::unanswered(timeout)
 }
 
 /// A conversation's subagents by the address their provider gives them, each
@@ -587,8 +584,14 @@ struct PendingCommand {
     /// daemon answers, rather than failed: a message, which the conversation
     /// may have all the same.
     uncertain: bool,
-    reply: crossbeam_channel::Sender<Result<Answer, StartFailure>>,
+    reply: crossbeam_channel::Sender<Result<Answer, CommandFailure>>,
 }
+
+/// How long the daemon has to answer a request.
+const REPLY_WAIT: Duration = Duration::from_secs(40);
+/// How long it has to start a conversation from before a message: a little
+/// longer than it waits for the agent itself.
+const BRANCH_WAIT: Duration = Duration::from_secs(85);
 
 /// What the daemon answered a request it carried out.
 #[derive(Debug, Clone, PartialEq)]
@@ -602,6 +605,12 @@ enum Answer {
     StopsTasks(bool),
     /// How stopping one went.
     Task(super::TaskStop),
+    /// Whether a provider that stopped by itself can start again here.
+    ResumesAfterStop(bool),
+    /// Whether a conversation from before a message can be started here.
+    BranchesBefore(bool),
+    /// How starting one went.
+    Branched(super::BranchedBefore),
 }
 
 impl From<Option<crate::model::TerminalSession>> for Answer {
@@ -611,13 +620,87 @@ impl From<Option<crate::model::TerminalSession>> for Answer {
 }
 
 impl PendingCommand {
-    fn disconnected(self, detail: &str) {
-        let error = if self.uncertain {
+    fn disconnected(self, detail: &str, fate: Fate) {
+        let failure = CommandFailure::unanswered(detail, self.uncertain, fate);
+        let _ = self.reply.try_send(Err(failure));
+    }
+}
+
+/// Why a command didn't end in "done".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandFailure {
+    /// What there is to say of it, unless the command is sent again.
+    pub failure: StartFailure,
+    pub fate: Fate,
+}
+
+/// What became of a command that didn't end in "done", which decides whether it
+/// may be sent again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// The failure says it: the daemon refused the command, or ended the chat,
+    /// or it goes on and just hasn't answered. Nothing more is to come of it.
+    Settled,
+    /// Nobody did anything with it: it never arrived whole, or the daemon said
+    /// that it leaves without having answered it, or turned it away for being
+    /// about to leave or not ready yet. Sent again, it is carried out once.
+    NotTaken,
+    /// The connection ended without a word on it. It may have been carried out.
+    Unknown,
+}
+
+impl CommandFailure {
+    /// A command without an answer, for the reason `detail` gives. For an
+    /// `uncertain` one that is the lesser news: the conversation may have it.
+    fn unanswered(detail: &str, uncertain: bool, fate: Fate) -> Self {
+        let message = if uncertain {
             super::failure::delivery::LOST_DELIVERY_OUTCOME
         } else {
             detail
         };
-        let _ = self.reply.try_send(Err(error.into()));
+        Self {
+            failure: message.into(),
+            fate,
+        }
+    }
+}
+
+impl From<ipc::ProtocolError> for CommandFailure {
+    fn from(error: ipc::ProtocolError) -> Self {
+        use super::failure::{SETTINGS_ON_THE_WAY, delivery};
+
+        let turned_away = error.is_turned_away()
+            // The conversation's own process, which outlives daemons, is on
+            // its way from one to the next.
+            || [
+                delivery::HANDOVER_INPUT,
+                delivery::RECONNECTING_INPUT,
+                SETTINGS_ON_THE_WAY,
+            ]
+            .contains(&error.message.as_str());
+        Self {
+            failure: start_failure(error),
+            fate: if turned_away {
+                Fate::NotTaken
+            } else {
+                Fate::Settled
+            },
+        }
+    }
+}
+
+impl From<String> for CommandFailure {
+    fn from(message: String) -> Self {
+        Self {
+            failure: message.into(),
+            fate: Fate::Settled,
+        }
+    }
+}
+
+impl From<&str> for CommandFailure {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
     }
 }
 
@@ -706,6 +789,8 @@ struct InnerPayload {
     next: Arc<AtomicU64>,
     places: Arc<Places>,
     alive: Arc<AtomicBool>,
+    /// Set before `alive` is cleared, where the daemon said that it leaves.
+    left: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
     reads: Arc<Reads>,
     wake: Arc<dyn Fn(Wake) + Send + Sync>,
@@ -719,6 +804,15 @@ struct InnerPayload {
     can_stop_seen: bool,
     /// Whether the daemon can be asked to stop one task left running.
     can_stop_tasks: bool,
+    /// Whether the daemon says if a provider that stopped by itself can start
+    /// again in its chat.
+    can_tell_resumes: bool,
+    /// Whether the daemon can be asked for a conversation from before one of
+    /// the reader's messages.
+    can_branch_before: bool,
+    asked_branches_before: AtomicBool,
+    /// Whether it can for this chat's agent, once it has said.
+    branches_before: std::sync::OnceLock<bool>,
     asked_stops_tasks: AtomicBool,
     /// Whether it can for this chat's agent, once it has said.
     stops_tasks: std::sync::OnceLock<bool>,
@@ -1235,6 +1329,12 @@ enum AttachmentTarget {
     Exact,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowEnvironment {
+    Inherit,
+    Withhold,
+}
+
 impl ClientHandle {
     /// A handle whose snapshot the UI can render without a daemon.
     ///
@@ -1308,6 +1408,7 @@ impl ClientHandle {
                     next: Arc::new(AtomicU64::new(1)),
                     places: Arc::default(),
                     alive: Arc::new(AtomicBool::new(true)),
+                    left: Arc::default(),
                     visible: Arc::new(AtomicBool::new(true)),
                     wake: Arc::new(|_| {}),
                     reader: Mutex::new(None),
@@ -1317,6 +1418,10 @@ impl ClientHandle {
                     can_find: false,
                     can_stop_seen: false,
                     can_stop_tasks: false,
+                    can_tell_resumes: false,
+                    can_branch_before: false,
+                    asked_branches_before: AtomicBool::new(false),
+                    branches_before: std::sync::OnceLock::new(),
                     asked_stops_tasks: AtomicBool::new(false),
                     stops_tasks: std::sync::OnceLock::new(),
                     text_copy_pending: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1588,6 +1693,21 @@ impl ClientHandle {
         self.inner.alive.store(false, Ordering::Release);
     }
 
+    /// [`Self::disconnect_for_test`], after the daemon said that it leaves.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn leave_for_test(&self) {
+        self.inner.left.store(true, Ordering::Release);
+        self.disconnect_for_test();
+    }
+
+    /// Has a fixture nobody shares yet be connected to `turn` of its daemon.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_turn_for_test(&mut self, turn: crate::model::DaemonTurn) {
+        Arc::get_mut(&mut self.inner).unwrap().turn = Some(turn);
+    }
+
     /// Deliver a full snapshot the way the reader thread takes a daemon's
     /// `ChatSnapshot` reply, sharing unchanged items with a kept body.
     #[cfg(any(test, feature = "test-support"))]
@@ -1656,6 +1776,31 @@ impl ClientHandle {
             terminate_source,
             None,
             None,
+            wake,
+        )
+    }
+
+    /// Like [`Self::connect`], without overlaying this window's environment
+    /// over the daemon's. Used when taking over a terminal's conversation so a
+    /// window started with a different API key does not replace the terminal's
+    /// account settings.
+    pub fn connect_without_window_environment(
+        endpoint: DeviceEndpoint,
+        session: Session,
+        intent: Intent,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Result<Self, StartFailure> {
+        Self::connect_on_with_pane_and_environment(
+            endpoint,
+            chat_stream(endpoint, intent)?,
+            session,
+            intent,
+            None,
+            false,
+            None,
+            None,
+            None,
+            WindowEnvironment::Withhold,
             wake,
         )
     }
@@ -1750,6 +1895,30 @@ impl ClientHandle {
             None,
             None,
             Some(PaneConnection::Resume(origin)),
+            wake,
+        )
+    }
+
+    /// Like [`Self::resume_in_pane`], without overlaying this window's
+    /// environment over the daemon's.
+    pub fn resume_in_pane_without_window_environment(
+        endpoint: DeviceEndpoint,
+        origin: ipc::PaneResumeOrigin,
+        session: Session,
+        intent: Intent,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Result<Self, StartFailure> {
+        Self::connect_on_with_pane_and_environment(
+            endpoint,
+            chat_stream(endpoint, intent)?,
+            session,
+            intent,
+            None,
+            false,
+            None,
+            None,
+            Some(PaneConnection::Resume(origin)),
+            WindowEnvironment::Withhold,
             wake,
         )
     }
@@ -2071,6 +2240,35 @@ impl ClientHandle {
         pane: Option<PaneConnection>,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
+        Self::connect_on_with_pane_and_environment(
+            endpoint,
+            stream,
+            session,
+            intent,
+            source,
+            terminate_source,
+            account_recovery,
+            attachment,
+            pane,
+            WindowEnvironment::Inherit,
+            wake,
+        )
+    }
+
+    fn connect_on_with_pane_and_environment(
+        endpoint: DeviceEndpoint,
+        stream: impl Into<ChatStream>,
+        session: Session,
+        intent: Intent,
+        source: Option<HostSessionProof>,
+        terminate_source: bool,
+        account_recovery: Option<AccountMove<'_>>,
+        attachment: Option<AttachmentTarget>,
+        pane: Option<PaneConnection>,
+        window_environment: WindowEnvironment,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Result<Self, StartFailure> {
+        let allow_window_environment = window_environment == WindowEnvironment::Inherit;
         let (pane, resume_origin) = match pane {
             Some(PaneConnection::FirstSend(pane)) => (Some(pane), None),
             Some(PaneConnection::Resume(origin)) => (None, Some(origin)),
@@ -2278,13 +2476,14 @@ impl ClientHandle {
                 source,
                 wake.as_ref(),
                 capabilities,
+                allow_window_environment,
             )?)
         } else if intent == Intent::Resume {
             // Only this daemon's own proof names the ended actor it still
             // holds. A card from an earlier incarnation has no actor here to
             // retire, and its ordinary restore already resumes it from disk.
             AttachRequest::baseline(if session.proof.as_ref() != Some(&proof) {
-                restore(
+                restore_with_environment(
                     &mut stream,
                     &mut codec,
                     &mut attach_request,
@@ -2296,6 +2495,7 @@ impl ClientHandle {
                     capabilities,
                     resume_origin,
                     wake.as_ref(),
+                    allow_window_environment,
                 )?
             } else {
                 resume_retained(
@@ -2309,6 +2509,7 @@ impl ClientHandle {
                     resume_origin,
                     wake.as_ref(),
                     capabilities,
+                    allow_window_environment,
                 )?
             })
         } else if intent == Intent::Start
@@ -2348,7 +2549,8 @@ impl ClientHandle {
                 ),
             };
             resumed_from = Some(session);
-            let execution_environment = native_environment(&prepared, true, capabilities);
+            let execution_environment =
+                native_environment(&prepared, allow_window_environment, capabilities);
             AttachRequest::baseline(ClientRequest::ChatStart {
                 session: prepared,
                 source: None,
@@ -2374,8 +2576,11 @@ impl ClientHandle {
                     wake.as_ref(),
                 )?;
             }
-            let execution_environment =
-                native_environment(&session, source.is_none(), capabilities);
+            let execution_environment = native_environment(
+                &session,
+                allow_window_environment && source.is_none(),
+                capabilities,
+            );
             AttachRequest::baseline(match pane {
                 Some(pane) => ClientRequest::ChatStartInPane {
                     pane,
@@ -2390,7 +2595,7 @@ impl ClientHandle {
                 },
             })
         } else {
-            AttachRequest::baseline(restore(
+            AttachRequest::baseline(restore_with_environment(
                 &mut stream,
                 &mut codec,
                 &mut attach_request,
@@ -2402,6 +2607,7 @@ impl ClientHandle {
                 capabilities,
                 resume_origin,
                 wake.as_ref(),
+                allow_window_environment,
             )?)
         };
         let baseline = match &request {
@@ -2483,13 +2689,13 @@ impl ClientHandle {
             #[cfg(feature = "ui")]
             let health_request = crate::daemon_health::begin();
             let mut reader = DeadlineReader::new(&mut stream, attach_deadline);
-            let frame = if open_history {
-                codec.read_decoding(&mut reader, |payload| {
+            let frame = codec.read_decoding(&mut reader, |payload| {
+                if open_history {
                     read_history_attachment(payload, attach_request)
-                })
-            } else {
-                codec.read(&mut reader)
-            };
+                } else {
+                    ipc::named::Frame::decode(payload)?.baseline()
+                }
+            });
             #[cfg(feature = "ui")]
             match &frame {
                 Err(error) => crate::daemon_health::frame_with_budget(
@@ -2651,6 +2857,7 @@ impl ClientHandle {
                     }
                     return Err(failure);
                 }
+                ServerMessage::HostShuttingDown => return Err("Daemon disconnected".into()),
                 _ => return Err("Daemon did not attach the exact native chat".into()),
             }
         };
@@ -2747,6 +2954,7 @@ impl ClientHandle {
         let publication = Arc::new(Publications::new(initial));
         let next = Arc::new(AtomicU64::new(attach_request + 1));
         let alive = Arc::new(AtomicBool::new(true));
+        let left = Arc::new(AtomicBool::new(false));
         let visible = Arc::new(AtomicBool::new(false));
         let reads = Arc::new(Reads::new(publication.clone(), body_requested.clone()));
         let pending: Pending = Arc::new(Mutex::new(BTreeMap::new()));
@@ -2778,6 +2986,7 @@ impl ClientHandle {
                 next: next.clone(),
                 places: Arc::default(),
                 alive: alive.clone(),
+                left: left.clone(),
                 wake: wake.clone(),
                 visible: visible.clone(),
                 reads: reads.clone(),
@@ -2788,6 +2997,11 @@ impl ClientHandle {
                 can_find: capabilities.contains(ipc::named::ChatFind::CAPABILITY),
                 can_stop_seen: capabilities.contains(ipc::named::ChatStop::CAPABILITY),
                 can_stop_tasks: capabilities.contains(ipc::named::ChatTaskStop::CAPABILITY),
+                can_tell_resumes: capabilities
+                    .contains(ipc::named::ChatResumesAfterStop::CAPABILITY),
+                can_branch_before: capabilities.contains(ipc::named::ChatBranchBefore::CAPABILITY),
+                asked_branches_before: AtomicBool::new(false),
+                branches_before: std::sync::OnceLock::new(),
                 asked_stops_tasks: AtomicBool::new(false),
                 stops_tasks: std::sync::OnceLock::new(),
                 text_copy_pending: text_copy_pending.clone(),
@@ -2916,10 +3130,15 @@ impl ClientHandle {
                 Ok(mut queue_read) => loop {
                 let envelope: ServerEnvelope = match codec.read_decoding(&mut reader_stream, ipc::named::Frame::decode) {
                     Ok(Some(ipc::named::Frame::Baseline(envelope))) => envelope,
-                    // Only a search and the two kinds of Stop are asked by
-                    // name here, and whoever asked may have stopped waiting.
+                    // A search, the two kinds of Stop, whether a stopped chat
+                    // resumes and a conversation from before a message are asked
+                    // by name here, and whoever asked may have stopped waiting.
                     Ok(Some(ipc::named::Frame::Named(answer))) => {
                         if answer.version != codec.protocol() || answer.proof != proof { break "Chat daemon identity/version changed; refusing replacement".into(); }
+                        if ipc::named::Leaving::is_said_by(&answer) {
+                            left.store(true, Ordering::Release);
+                            break "Chat daemon is shutting down".into();
+                        }
                         if let Some(reply) = find_pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&answer.request_id) {
                             let found = answer.decode_payload::<ipc::named::ChatFindReply>();
                             let _ = reply.try_send(found.map(|found| found.0).map_err(|error| error.to_string()));
@@ -2928,6 +3147,13 @@ impl ClientHandle {
                                 answer.decode_payload::<ipc::named::ChatTaskStopReply>().map(|reply| match reply {
                                     ipc::named::ChatTaskStopReply::Able(able) => Answer::StopsTasks(able),
                                     ipc::named::ChatTaskStopReply::Stop(outcome) => Answer::Task(outcome),
+                                })
+                            } else if answer.capability() == Some(ipc::named::ChatResumesAfterStop::CAPABILITY) {
+                                answer.decode_payload::<ipc::named::ChatResumesAfterStopReply>().map(|reply| Answer::ResumesAfterStop(reply.resumes))
+                            } else if answer.capability() == Some(ipc::named::ChatBranchBefore::CAPABILITY) {
+                                answer.decode_payload::<ipc::named::ChatBranchBeforeReply>().map(|reply| match reply {
+                                    ipc::named::ChatBranchBeforeReply::Able(able) => Answer::BranchesBefore(able),
+                                    ipc::named::ChatBranchBeforeReply::Branched(outcome) => Answer::Branched(outcome),
                                 })
                             } else {
                                 answer.decode_payload::<ipc::named::ChatStopReply>().map(|taken| if taken.late { Answer::StopCameLate } else { Answer::Done })
@@ -2999,7 +3225,7 @@ impl ClientHandle {
                         if Some(request) == envelope.request_id {
                             let _ = reply.reply.try_send(Ok(terminal.clone().into()));
                         } else {
-                            reply.disconnected("Chat was explicitly closed");
+                            reply.disconnected("Chat was explicitly closed", Fate::Settled);
                         }
                     }
                     for (_,reply) in std::mem::take(&mut *file_pending.lock().unwrap_or_else(|p|p.into_inner())) {let _=reply.try_send(Err("Chat was explicitly closed".into()));}
@@ -3037,7 +3263,7 @@ impl ClientHandle {
                     if reply.prompt && matches!(&envelope.message, ServerMessage::Response { response: ServerResponse::Accepted }) {
                         prompt_accepted.store(true, Ordering::Release);
                     }
-                    let result = match envelope.message { ServerMessage::Response { response: ServerResponse::Accepted | ServerResponse::Detached } => Ok(Answer::Done), ServerMessage::Error(error) => Err(start_failure(error)), _ => Err("Unexpected chat command response".into()) };
+                    let result = match envelope.message { ServerMessage::Response { response: ServerResponse::Accepted | ServerResponse::Detached } => Ok(Answer::Done), ServerMessage::Error(error) => Err(error.into()), _ => Err("Unexpected chat command response".into()) };
                     let _ = reply.reply.try_send(result);
                     // Request-specific command failures are delivered to the
                     // caller; they do not make presentation unavailable.
@@ -3252,8 +3478,9 @@ impl ClientHandle {
                 activity.pending = false;
             }
             let _=visibility_stop.try_send(());
+            let fate = if left.load(Ordering::Acquire) { Fate::NotTaken } else { Fate::Unknown };
             for (_, reply) in std::mem::take(&mut *pending.lock().unwrap_or_else(|p| p.into_inner())) {
-                reply.disconnected(&failure);
+                reply.disconnected(&failure, fate);
             }
             for (_,reply) in std::mem::take(&mut *file_pending.lock().unwrap_or_else(|p|p.into_inner())) {
                 let _=reply.try_send(Err(failure.clone()));
@@ -3308,6 +3535,11 @@ impl ClientHandle {
     }
     pub fn is_connected(&self) -> bool {
         self.inner.alive.load(Ordering::Acquire)
+    }
+    /// Whether the connection ended because the daemon let another take its
+    /// place.
+    pub fn daemon_left(&self) -> bool {
+        self.inner.left.load(Ordering::Acquire)
     }
 
     /// Whether a chat shown again may still hold what it held when it was
@@ -3490,7 +3722,7 @@ impl ClientHandle {
         &self,
         request: ClientRequest,
         place: Option<Place>,
-    ) -> Result<Answer, StartFailure> {
+    ) -> Result<Answer, CommandFailure> {
         let uncertain = match &request {
             ClientRequest::ChatDeliver { .. } => true,
             ClientRequest::ChatCommand { command, .. } => {
@@ -3508,7 +3740,7 @@ impl ClientHandle {
                 ..
             }
         );
-        self.await_reply(place, uncertain, prompt, |id| {
+        self.await_reply(place, uncertain, prompt, REPLY_WAIT, |id| {
             transmit(&self.inner.wire, &self.inner.proof, id, request)
         })
     }
@@ -3521,19 +3753,23 @@ impl ClientHandle {
         place: Option<Place>,
         uncertain: bool,
         prompt: bool,
+        wait: Duration,
         send: impl FnOnce(u64) -> Result<(), String>,
-    ) -> Result<Answer, StartFailure> {
+    ) -> Result<Answer, CommandFailure> {
         let disconnected = "Chat is disconnected; exact reattachment is required";
+        let unsent = |detail: &str| CommandFailure::unanswered(detail, false, Fate::NotTaken);
         if let Some(place) = &place {
             place.reach();
         }
         if !self.is_connected() {
-            return Err(disconnected.into());
+            return Err(unsent(disconnected));
         }
         let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
         let (reply, response) = crossbeam_channel::bounded(1);
         {
-            let mut pending = self.lock_pending_reply(&self.inner.pending, disconnected)?;
+            let mut pending = self
+                .lock_pending_reply(&self.inner.pending, disconnected)
+                .map_err(unsent)?;
             if pending.len() >= 64 {
                 return Err("Chat client command capacity reached".into());
             }
@@ -3550,22 +3786,21 @@ impl ClientHandle {
         drop(place);
         let result = sent
             .map_err(|error| {
-                if uncertain && error != super::failure::delivery::OVERSIZED_INPUT {
-                    super::failure::delivery::LOST_DELIVERY_OUTCOME.into()
+                if error == super::failure::delivery::OVERSIZED_INPUT {
+                    error.into()
                 } else {
-                    StartFailure::from(error)
+                    // It didn't arrive whole, and a daemon acts on no less.
+                    CommandFailure::unanswered(&error, uncertain, Fate::NotTaken)
                 }
             })
             .and_then(|()| {
-                response
-                    .recv_timeout(Duration::from_secs(40))
-                    .map_err(|_| {
-                        if uncertain {
-                            super::failure::delivery::LOST_DELIVERY_OUTCOME
-                        } else {
-                            super::failure::REQUEST_UNACKNOWLEDGED
-                        }
-                    })?
+                response.recv_timeout(wait).map_err(|_| {
+                    if uncertain {
+                        super::failure::delivery::LOST_DELIVERY_OUTCOME
+                    } else {
+                        super::failure::REQUEST_UNACKNOWLEDGED
+                    }
+                })?
             });
         self.inner
             .pending
@@ -3577,18 +3812,18 @@ impl ClientHandle {
     fn request(&self, request: ClientRequest) -> Result<(), String> {
         self.request_response(request, None)
             .map(|_| ())
-            .map_err(|failure| failure.message)
+            .map_err(|error| error.failure.message)
     }
 
     /// The daemon retains and replays the resulting terminal across lost replies.
     /// Credentials stay entirely within the host's native/PTY execution context.
     pub fn return_terminal(&self) -> Result<crate::model::TerminalSession, StartFailure> {
-        let answer = self.request_response(
-            ClientRequest::ChatReturnTerminal {
-                chat_id: self.inner.id,
-            },
-            None,
-        )?;
+        let request = ClientRequest::ChatReturnTerminal {
+            chat_id: self.inner.id,
+        };
+        let answer = self
+            .request_response(request, None)
+            .map_err(|error| error.failure)?;
         let Answer::Terminal(terminal) = answer else {
             return Err("Daemon did not return the exact replacement terminal".into());
         };
@@ -3831,13 +4066,14 @@ impl ClientHandle {
     /// describes, so that sending it again after an unknown outcome cannot
     /// deliver it twice. Keeps the daemon's admission classification with a
     /// refused delivery. A keyed one that was written and not answered fails
-    /// as an unknown [`super::failure::DeliveryOutcome`], and only then.
+    /// as an unknown [`super::failure::DeliveryOutcome`], and only then. What a
+    /// failure means for sending it again is its [`Fate`].
     pub fn send_from(
         &self,
         place: Place,
         command: Command,
         key: Option<super::DeliveryKey>,
-    ) -> Result<(), StartFailure> {
+    ) -> Result<(), CommandFailure> {
         let chat_id = self.inner.id;
         let request = match key {
             Some(delivery) => ClientRequest::ChatDeliver {
@@ -3855,7 +4091,7 @@ impl ClientHandle {
     /// has started since run on; one that predates telling them apart stops
     /// whatever runs. Answers whether the Stop came late, and so stopped
     /// nothing.
-    pub fn stop_from(&self, place: Place, seen: u64) -> Result<bool, StartFailure> {
+    pub fn stop_from(&self, place: Place, seen: u64) -> Result<bool, CommandFailure> {
         if !self.inner.can_stop_seen {
             return self
                 .send_from(place, Command::Interrupt, None)
@@ -3875,8 +4111,18 @@ impl ClientHandle {
         place: Option<Place>,
         uncertain: bool,
         operation: O,
-    ) -> Result<Answer, StartFailure> {
-        self.await_reply(place, uncertain, false, |id| {
+    ) -> Result<Answer, CommandFailure> {
+        self.await_named_within(REPLY_WAIT, place, uncertain, operation)
+    }
+
+    fn await_named_within<O: ipc::named::Operation>(
+        &self,
+        wait: Duration,
+        place: Option<Place>,
+        uncertain: bool,
+        operation: O,
+    ) -> Result<Answer, CommandFailure> {
+        self.await_reply(place, uncertain, false, wait, |id| {
             let mut wire = self.inner.wire.lock().unwrap_or_else(|p| p.into_inner());
             let frame = ipc::named::NamedEnvelope::new(
                 wire.codec.protocol(),
@@ -3930,11 +4176,112 @@ impl ClientHandle {
         };
         match self.await_named(None, true, stop) {
             Ok(Answer::Task(outcome)) => outcome,
-            Err(failure) if failure.message != super::failure::delivery::LOST_DELIVERY_OUTCOME => {
-                super::TaskStop::Refused(failure.message)
+            Err(error)
+                if error.failure.message != super::failure::delivery::LOST_DELIVERY_OUTCOME =>
+            {
+                super::TaskStop::Refused(error.failure.message)
             }
             _ => super::TaskStop::Unanswered,
         }
+    }
+
+    /// Whether [`Self::resumes_after_stop`] can be asked here.
+    pub fn tells_resumes_after_stop(&self) -> bool {
+        self.inner.can_tell_resumes
+    }
+
+    /// Whether this chat's provider, which stopped by itself, can start again
+    /// where it stopped, or `None` when nothing says. Call off the UI thread:
+    /// the daemon first waits for proof that the provider is gone.
+    pub fn resumes_after_stop(&self) -> Option<bool> {
+        if !self.inner.can_tell_resumes {
+            return None;
+        }
+        let question = ipc::named::ChatResumesAfterStop {
+            chat: self.inner.id,
+        };
+        match self.await_named(None, false, question) {
+            Ok(Answer::ResumesAfterStop(resumes)) => Some(resumes),
+            _ => None,
+        }
+    }
+
+    /// Whether [`Self::branch_before`] may start a conversation from before a
+    /// message of this chat: the daemon can, and hasn't answered
+    /// [`Self::ask_branches_before`] that this chat's agent can't.
+    pub fn branches_before(&self) -> bool {
+        let known = self.inner.branches_before.get().copied();
+        known.unwrap_or(self.inner.can_branch_before)
+    }
+
+    /// Whether the daemon has yet to say so, and can. Says it once for each
+    /// question, so whoever hears it asks.
+    pub fn should_ask_branches_before(&self) -> bool {
+        self.inner.can_branch_before
+            && self.inner.branches_before.get().is_none()
+            && !self
+                .inner
+                .asked_branches_before
+                .swap(true, Ordering::AcqRel)
+    }
+
+    /// Asks the daemon whether that can be done here. Call off the UI thread.
+    pub fn ask_branches_before(&self) {
+        let question = ipc::named::ChatBranchBefore {
+            chat: self.inner.id,
+            ask: ipc::named::BranchAsk::Able,
+        };
+        match self.await_named(None, false, question) {
+            Ok(Answer::BranchesBefore(able)) => {
+                let _ = self.inner.branches_before.set(able);
+            }
+            // The next change to the chat asks again.
+            _ => self
+                .inner
+                .asked_branches_before
+                .store(false, Ordering::Release),
+        }
+    }
+
+    /// Starts a conversation called `name` that holds what came before the
+    /// reader's message `item`. Call off the UI thread: it can take a minute.
+    pub fn branch_before(&self, item: String, name: String) -> super::BranchedBefore {
+        let place = ipc::named::BranchPlace { item, name };
+        self.ask_branch(ipc::named::BranchAsk::Before(place))
+    }
+
+    /// As [`Self::branch_before`], for the message that began the
+    /// conversation: the answer is the permission mode a new one that takes it
+    /// is to have.
+    pub fn branch_first(&self) -> super::BranchedBefore {
+        self.ask_branch(ipc::named::BranchAsk::First)
+    }
+
+    fn ask_branch(&self, ask: ipc::named::BranchAsk) -> super::BranchedBefore {
+        use super::BranchedBefore;
+        if !self.inner.can_branch_before {
+            return BranchedBefore::Refused(super::BRANCHES_ELSEWHERE.into());
+        }
+        let request = ipc::named::ChatBranchBefore {
+            chat: self.inner.id,
+            ask,
+        };
+        match self.await_named_within(BRANCH_WAIT, None, true, request) {
+            Ok(Answer::Branched(outcome)) => outcome,
+            Err(error)
+                if error.failure.message != super::failure::delivery::LOST_DELIVERY_OUTCOME =>
+            {
+                BranchedBefore::Refused(error.failure.message)
+            }
+            _ => BranchedBefore::Unanswered,
+        }
+    }
+
+    /// Lets a fixture's chat start others from before its messages.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn fixture_branches_before(&self) {
+        let _ = self.inner.branches_before.set(true);
     }
 
     /// Lets a fixture's chat stop one task.

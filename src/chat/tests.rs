@@ -482,6 +482,44 @@ fn a_side_question_is_refused_before_it_reaches_a_provider() {
     assert!(!command.queries_file_changes());
 }
 
+/// Only a command that starts nothing and changes nothing is a question to
+/// the provider, however it is typed or sent.
+#[test]
+fn a_command_only_asks_where_nothing_comes_of_it() {
+    use super::PromptMode;
+    use crate::agent::Provider;
+    let slash = |text: &str| Command::Slash {
+        command: text.into(),
+    };
+    let steer = |text: &str| Command::Prompt {
+        text: text.into(),
+        attachments: Vec::new(),
+        mode: PromptMode::Steer,
+    };
+    for text in ["/goal", " /GOAL\n", "/goal edit"] {
+        assert!(slash(text).only_asks(Provider::Codex), "{text:?}");
+        assert!(steer(text).only_asks(Provider::Codex), "{text:?}");
+        for other in [Provider::Claude, Provider::Omp] {
+            assert!(!slash(text).only_asks(other), "{text:?} to {other:?}");
+        }
+    }
+    for text in [
+        "/goal Fix the build",
+        "/goal edit the readme",
+        "/goal clear",
+        "/goal pause",
+        "/goal resume",
+        "/goals",
+        "/clear",
+        "goal",
+        "What is the goal?",
+    ] {
+        assert!(!slash(text).only_asks(Provider::Codex), "{text:?}");
+        assert!(!steer(text).only_asks(Provider::Codex), "{text:?}");
+    }
+    assert!(!Command::Compact.only_asks(Provider::Codex));
+}
+
 /// A message whose outcome only the provider's reply tells is not taken for
 /// refused where that reply never comes.
 #[test]
@@ -2230,4 +2268,44 @@ fn displayed_field_keys_prefer_unique_short_labels_and_fall_back_to_ids() {
             ("Need another?", false),
         ]
     );
+}
+
+/// Of what waited, only a message known to be all another's isn't the person's.
+/// What they sent from a shell of theirs is, without the lines around it.
+#[test]
+fn a_waiting_message_is_anothers_only_when_all_of_it_is_known_to_be() {
+    use super::QueuedMessage;
+    use crate::agent_execution::mailbox::{Party, TaskFrame, owner_frame};
+    let words = |text: String| {
+        let message = QueuedMessage::new("queued".into(), text);
+        message.persons_text().map(std::borrow::Cow::into_owned)
+    };
+    let session = Party {
+        session: Some(crate::model::TerminalId::new()),
+        title: Some("you".into()),
+        ..Party::user()
+    };
+    for frame in [TaskFrame::Short, TaskFrame::Earlier] {
+        let from = |from: &Party, body: &str| format!("{}]", owner_frame(from, body, frame));
+        let sent = from(&session, "Go on");
+        assert_eq!(words(sent.clone()), None);
+        assert_eq!(
+            words(from(&Party::user(), "Go on\n\nThen stop")).as_deref(),
+            Some("Go on\n\nThen stop")
+        );
+        let away = Party {
+            device: Some("laptop".into()),
+            ..Party::user()
+        };
+        assert_eq!(words(from(&away, "Go on")), None, "only its word for it");
+
+        // A paste too long to be listed whole can end in the person's question.
+        let long = from(&session, &"x".repeat(QueuedMessage::PREVIEW_BYTES));
+        let cut = QueuedMessage::new("queued".into(), format!("{long}\nWhat is this?"));
+        assert!(cut.cut_text().is_some() && !cut.sent_by_others());
+
+        let mut with_file = QueuedMessage::new("queued".into(), sent.clone());
+        with_file.attachments = vec![super::Attachment::file("/work/plan.txt")];
+        assert_eq!(with_file.persons_text().as_deref(), Some(sent.as_str()));
+    }
 }

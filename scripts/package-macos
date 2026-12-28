@@ -512,8 +512,20 @@ if [ "$DMG" -eq 1 ]; then
         ''|*[!0-9]*) fail 'could not measure the disk image payload' ;;
     esac
     DMG_SIZE_KIB=$((DMG_PAYLOAD_KIB + DMG_PAYLOAD_KIB / 4 + 65536))
-    hdiutil create -srcfolder "$DMG_ROOT" -volname Cagents -size "${DMG_SIZE_KIB}k" -format UDZO \
-        "$WORK_DIR/$DMG_NAME" || fail 'could not create the disk image'
+    # Another process on the Mac can hold the volume for a moment, and hdiutil then
+    # says "Resource busy". The build before it takes most of an hour, so ask again.
+    DMG_TRY=1
+    until hdiutil create -srcfolder "$DMG_ROOT" -volname Cagents -size "${DMG_SIZE_KIB}k" -format UDZO \
+        "$WORK_DIR/$DMG_NAME" 2> "$WORK_DIR/hdiutil.log"; do
+        cat "$WORK_DIR/hdiutil.log" >&2
+        if [ "$DMG_TRY" -ge 5 ] || ! grep -q 'Resource busy' "$WORK_DIR/hdiutil.log"; then
+            fail 'could not create the disk image'
+        fi
+        DMG_TRY=$((DMG_TRY + 1))
+        rm -f "$WORK_DIR/$DMG_NAME"
+        sleep 10
+    done
+    cat "$WORK_DIR/hdiutil.log" >&2
     sign "$WORK_DIR/$DMG_NAME"
     codesign --verify --strict "$WORK_DIR/$DMG_NAME" || fail 'signature check failed for the disk image'
     mv -f "$WORK_DIR/$DMG_NAME" "$DIST_DIR/$DMG_NAME"

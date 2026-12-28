@@ -6,10 +6,11 @@ the files it tests therefore always come from the same commit; there is no
 older-head applicability case to tolerate.
 
   verify            refuse missing, symlinked or unlisted suites, bad shell
-                    syntax, and suites whose source shows them loading a
-                    script that they don't declare; every problem is reported
-                    at once
-  plan [--base REV | --since-passed] [--outputs]
+                    syntax, suites whose source shows them loading a
+                    script that they don't declare, and Python that uses a name
+                    it defines nowhere, unless `# noqa: F821` marks the line;
+                    every problem is reported at once
+  plan [--base REV | --since-passed | --suites NAMES] [--outputs | --names]
                     print what each CI job runs: the selected suites, a long
                     one split into shards, packed into at most MAX_JOBS jobs
                     that each run WORKERS units at once, by the durations
@@ -21,13 +22,18 @@ older-head applicability case to tolerate.
                     edit here to suites' entries alone gets those suites.
                     --since-passed takes the commit of main that last passed on
                     GitHub for REV, and plans every suite when it learns none.
-                    --outputs prints the plan as the workflow's step outputs
+                    --suites plans those it names. --outputs prints the plan as
+                    the workflow's step outputs, and --names only the suites,
+                    which of them have tests that no agent's session can run,
+                    and how long they take in all
   protocol-base     print the commit the protocol contract compares with
-  run [--verbose] [--workers N] [--units JSON | GROUP]
+  run [--verbose] [--workers N] [--units JSON | --base REV | GROUP]
                     run one group's suites, or the [SUITE, "I/N"] units a
                     planned job lists: shard I of N runs every Nth test of the
                     suite, so its shards cover it exactly, and 1/1 runs it
-                    whole. Without either, run every group, one after another,
+                    whole. --base runs the suites that `plan --base` picks, and
+                    those of the source checks that load a changed file.
+                    Without any of these, run every group, one after another,
                     then the source checks' suites. --workers runs that many
                     units at once: one by default, and WORKERS on GitHub
                     Actions. Each suite that passes gets one line, and one
@@ -46,6 +52,7 @@ older-head applicability case to tolerate.
 
 import argparse
 import ast
+import builtins
 import collections
 import contextlib
 import hashlib
@@ -59,6 +66,7 @@ import resource
 import signal
 import stat
 import subprocess
+import symtable
 import sys
 import tempfile
 import threading
@@ -117,7 +125,7 @@ CARGO_GATE = ("scripts/cargo-gate", "scripts/cargo-gate-command.py", "scripts/ca
 SENTINEL = ("mise.toml", "scripts/main-build-sentinel", "scripts/cargo_warnings.py", "scripts/git_fetch.py",
             "scripts/github_runs.py", "scripts/lane_manifest.py", "scripts/script_loader.py")
 LANDING = ("scripts/land-pr", "scripts/landing_checks.py", "scripts/rust_items.py", "scripts/script_reads.py",
-           "scripts/check-older-clients",
+           "scripts/rust-ci", "scripts/warm_target.py", "scripts/check-older-clients",
            "scripts/check-docs-links", "scripts/check-protocol-contract", "scripts/gh-pr-status", "scripts/cargo_artifacts.py",
            "crates/cagents-repository/src/github/merging/ai_credit.txt", *SENTINEL)
 # The tool rows' Codex peer, which other fixtures build on:
@@ -125,19 +133,17 @@ CODEX_PEER = ("tests/fixtures/codex-tool-rows.py", "tests/fixtures/terminal-esca
 # Every Cargo manifest, which `cargo metadata` and the lane manifest read:
 MANIFESTS = ("Cargo.toml", "crates/*/Cargo.toml", "vendor/*/Cargo.toml")
 
-# What the update rehearsal's suites load from scripts/, and the fixtures its
-# private user runs in place of providers and GitHub.
-REHEARSAL_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/rehearse-update", "scripts/git-ancestry.sh", "scripts/native_slots.py",
-                     "scripts/script_loader.py",
-                     *(f"scripts/rehearse_update_{module}.py" for module in (
-                         "records", "run", "restart", "fault", "standby_fault", "pty", "driver", "queued", "carried", "reviewer",
-                         "unfinished", "automations", "during")))
+# What the private user of update rehearsals loads from scripts/, and the fixtures
+# it runs in place of providers and GitHub.
+REHEARSAL_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/rehearse-update", "scripts/rehearse_update_pty.py",
+                     "scripts/git-ancestry.sh", "scripts/native_slots.py")
 REHEARSAL_FIXTURES = tuple(f"tests/fixtures/{fixture}" for fixture in (
     "chat-composer-claude.sh", "fixture-gh.sh", "rehearsal-codex.sh", "rehearsal-codex.py",
     "codex-tool-rows.py", "codex-permission-review.py", "terminal-escape-codex.py"))
 
-PROOF_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/prove-update", "scripts/prove_update_flushes.py",
-                 "scripts/prove_update_past.py", "scripts/prove_update_providers.py", "scripts/torture-restart", "scripts/git_ancestry.py",
+PROOF_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/prove-update", "scripts/prove_update_app.py",
+                 "scripts/prove_update_flushes.py", "scripts/prove_update_github.py", "scripts/prove_update_past.py",
+                 "scripts/prove_update_providers.py", "scripts/torture-restart", "scripts/git_ancestry.py",
                  "scripts/script_loader.py")
 
 JOBS = (
@@ -204,7 +210,8 @@ JOBS = (
                        "scripts/cargo_lease_timing.py", "scripts/git_ancestry.py")),
         Suite("worktree pruning", "tests/prune_worktrees.py",
               sources=("scripts/prune-worktrees", "scripts/script_loader.py",
-                       "src/repository/ignored_worktree_files.rs")),
+                       "src/repository/ignored_worktree_files.rs",
+                       "crates/cagents-host/src/host/work/removal/generated.rs")),
         Suite("build directory seeding", "tests/seed_build_dir.py",
               sources=("scripts/seed-build-dir", "scripts/cargo_build_layout.py", "rust-toolchain.toml",
                        "tests/cargo_fixture.py"),
@@ -218,7 +225,7 @@ JOBS = (
         Suite("workload time limit", "tests/bounded.py", sources=("scripts/bounded", "scripts/script_loader.py")),
         Suite("focused lib tests", "tests/test_lib.py",
               sources=("scripts/test-lib", "scripts/rust_modules.py", "scripts/cargo_build_layout.py",
-                       "scripts/lane_manifest.py", "mise.toml", "scripts/build-disk-guard", "scripts/build-host",
+                       "scripts/lane_manifest.py", "scripts/script_loader.py", "mise.toml", "scripts/build-disk-guard", "scripts/build-host",
                        "scripts/cargo-gate", "scripts/cargo-gate-command.py", "scripts/seed-build-dir")),
         Suite("lane isolation", "tests/check_lane_isolation.py",
               sources=("scripts/check-lane-isolation", "scripts/lane_manifest.py", "scripts/script_loader.py",
@@ -249,9 +256,9 @@ JOBS = (
     )),
     Job("tooling", suites=(
         Suite("fixture home guard", "tests/fixture_home_guard.py",
-              sources=(*FIXTURE_HOME_HELPERS, "tests/fixtures/fixture-ssh.sh", "scripts/rehearse_update_fault.py",
+              sources=(*FIXTURE_HOME_HELPERS, "tests/fixtures/fixture-ssh.sh",
                        "scripts/run-redraw-latency", "scripts/measure-work-polling", "scripts/fixture-workspace",
-                       "scripts/git_ancestry.py", "scripts/native-evidence-seed.py"),
+                       "scripts/git_ancestry.py", "scripts/native-evidence-seed.py", "scripts/device-traffic"),
               reads=("tests/fixtures/**", "scripts/fixture_workspace/*.py"),
               syntax=(("sh", "tests/fixtures/lib/fixture-home.sh"),
                       ("bash", "scripts/measure-work-polling"),
@@ -445,8 +452,8 @@ JOBS = (
         Suite("release signing in Actions", "tests/release_actions.py",
               sources=("scripts/release-actions", "scripts/release-github-tags.sh", "scripts/release-metadata",
                        "scripts/lane_manifest.py", "scripts/release-warm", "scripts/warm_target.py",
-                       "scripts/release-macos-claim",
-                       ".github/workflows/release.yml", ".github/workflows/rust-compile.yml",
+                       ".github/workflows/release.yml", ".github/workflows/release-macos.yml", ".github/workflows/rust-compile.yml",
+                       ".github/workflows/rust.yml",
                        ".github/actions/release-macos-shard/action.yml",
                        ".github/actions/release-macos-bundle/action.yml",
                        ".github/release-macos-steps", "scripts/check-update-sources",
@@ -454,8 +461,6 @@ JOBS = (
                        ".github/release-runner-setup", ".github/workflows/release-signing-key.yml"),
               syntax=(("bash", "scripts/release-actions"), ("bash", ".github/release-runner-setup"),
                       ("bash", ".github/release-macos-steps"))),
-        Suite("release macOS twin claim", "tests/release_macos_claim.py",
-              sources=("scripts/release-macos-claim", "scripts/script_loader.py")),
         Suite("release canary", "tests/release_canary.py",
               sources=("scripts/release-canary", "scripts/rehearse-update", "scripts/rehearse_update_pty.py",
                        "scripts/torture-restart", "scripts/prove_update_providers.py",
@@ -463,12 +468,12 @@ JOBS = (
                        "scripts/fixture_home.py", *REHEARSAL_FIXTURES,
                        "tests/fixtures/lib/fixture-home.sh",
                        ".github/workflows/release-canary.yml")),
-        Suite("qualify tested main", "tests/qualify_main.py",
-              sources=(".github/workflows/qualify-main.yml",)),
-        Suite("retry unacquired macOS qualification", "tests/retry_macos_qualify.py",
-              sources=(".github/workflows/retry-macos-qualify.yml",)),
+        Suite("qualify main", "tests/qualify_main.py",
+              sources=(".github/workflows/qualify-main.yml", ".github/workflows/rust.yml",
+                       ".github/workflows/release.yml")),
         Suite("Rust lane follow-up", "tests/rust_follow_up.py",
-              sources=(".github/workflows/rust-follow-up.yml",)),
+              sources=(".github/workflows/rust-follow-up.yml", ".github/workflows/rust.yml",
+                       "tests/fixtures/rust-lost-machines.json")),
         Suite("update status", "tests/release_status.py",
               sources=("scripts/release-status", "scripts/release-metadata", "scripts/script_loader.py",
                        "scripts/release-actions", "scripts/release-github-tags.sh", "scripts/publish-release",
@@ -482,7 +487,7 @@ JOBS = (
               sources=("scripts/gh-observe", "scripts/script_loader.py")),
         Suite("GitHub request coordination", "tests/gh-coordinate.py", sources=("scripts/gh-coordinate.py",)),
         Suite("pull request landing", "tests/land_pr.py",
-              sources=(*LANDING, "scripts/rust-ci", ".github/workflows/rust.yml", "scripts/script-contracts",
+              sources=(*LANDING, ".github/workflows/rust.yml", "scripts/script-contracts",
                        "scripts/script-contracts-durations.json", "scripts/protocol_contract_source.py",
                        "scripts/native-evidence-remote", "scripts/git-ancestry.sh", "scripts/cargo-gate-command.py",
                        "scripts/offload_client.py", "scripts/native_slots.py"),
@@ -493,12 +498,13 @@ JOBS = (
               scans=("scripts/**",)),
         Suite("Rust items a file defines", "tests/rust_items.py", sources=("scripts/rust_items.py",)),
         Suite("Rust lanes in CI", "tests/rust_ci.py",
-              sources=(*LANDING, "scripts/rust-ci", "scripts/warm_target.py", ".github/workflows/rust.yml",
-                       ".github/workflows/rust-compile.yml", "scripts/cargo-lane", "scripts/cargo-incremental-retry.py",
+              sources=(*LANDING, ".github/workflows/rust.yml",
+                       ".github/workflows/rust-compile.yml", ".github/workflows/rust-macos.yml", "scripts/check-macos",
+                       "scripts/cargo-lane", "scripts/cargo-incremental-retry.py",
                        "scripts/package-linux.sh")),
         Suite("fetches beside others", "tests/git_fetch.py", sources=(*LANDING, "scripts/merge-train")),
         Suite("merge train", "tests/merge_train.py",
-              sources=(*LANDING, "scripts/merge-train", "scripts/rust-ci", ".github/workflows/rust.yml",
+              sources=(*LANDING, "scripts/merge-train", ".github/workflows/rust.yml",
                        "scripts/cargo-offload", "scripts/cargo_build_layout.py", "scripts/cargo_lease_timing.py",
                        "scripts/git_ancestry.py", "scripts/native_slots.py", "scripts/offload_client.py")),
         Suite("main test sentinel reads", "tests/gh_test_sentinel.py",
@@ -544,30 +550,31 @@ JOBS = (
                        "tests/fixtures/fake-acp-agent.py", "tests/fixtures/fixture-acp.sh",
                        "tests/fixtures/lib/fixture-home.sh")),
     )),
-    # The rehearsal's pure contracts: records, comparison, staging and retry.
-    # The desktop, installed archives and a real update run only on fw16 (see
-    # "Rehearsing an update" in docs/development.md).
+    # What the rehearsals' scripts promise by themselves. The desktop, installed
+    # archives and a real update run only on fw16 (see "Proving updates" in
+    # docs/development.md).
     Job("update rehearsal", suites=(
         Suite("update rehearsal", "tests/rehearse_update.py", sources=(*REHEARSAL_SCRIPTS, *REHEARSAL_FIXTURES),
               syntax=(("bash", "scripts/rehearse-update"),)),
-        Suite("update rehearsal staging", "tests/rehearse_update_staging.py", sources=(*REHEARSAL_SCRIPTS, "install.sh")),
-        Suite("update rehearsal retry", "tests/rehearse_update_retry.py",
-              sources=("scripts/rehearse_update_retry.py", *REHEARSAL_SCRIPTS, *REHEARSAL_FIXTURES,
-                       "tests/fixtures/rehearsal-startup-bind.c", "scripts/script-contracts", "scripts/script_imports.py"),
-              reads=("src/update/review.rs", "src/update/terminal_review.rs", "src/update/floor_display.rs",
-                     "src/update/installed.rs")),
-        Suite("update rehearsal startup bind fixture", "tests/rehearse_update_retry_bind.py",
-              sources=("tests/fixtures/rehearsal-startup-bind.c",)),
         Suite("update rehearsal Codex peer", "tests/rehearse_codex.py",
               sources=(*CODEX_PEER, "tests/fixtures/rehearsal-codex.py", "tests/fixtures/codex-permission-review.py")),
         # The proof's own rules: routes, comparisons, reports. The switches run
         # only on fw16 (see "Proving updates" in docs/development.md).
-        Suite("update proof", "tests/prove_update.py", sources=PROOF_SCRIPTS),
+        Suite("update proof", "tests/prove_update.py", sources=(*PROOF_SCRIPTS, "scripts/rehearse-update")),
+        # Reads the window's source for the names of the controls that a rehearsal presses.
+        Suite("update proof controls", "tests/prove_update_controls.py",
+              sources=("scripts/prove_update_app.py", "src/chat/permission_mode.rs",
+                       "crates/cagents-chat-host/src/chat/protocol/claude/session_prompts.rs"),
+              reads=("crates/cagents-ui*/src/**.rs",)),
         Suite("update proof providers", "tests/prove_update_providers.py",
               sources=(*PROOF_SCRIPTS, *REHEARSAL_FIXTURES, "tests/fixtures/fake-acp-agent.py",
                        "tests/fixtures/fixture-acp.sh", "tests/fixtures/fixture-omp.sh",
                        "tests/fixtures/omp-child-errors.py"),
               reads=("src/chat.rs",)),
+        Suite("rehearsal key", "tests/rehearsal_key.py",
+              sources=("scripts/rehearsal-key", "scripts/script_loader.py", "src/update/release-keys.pub")),
+        Suite("release rehearsal", "tests/release_rehearsal.py",
+              sources=("scripts/release-rehearsal", "scripts/native_slots.py", "scripts/script_loader.py")),
         Suite("update proof computers", "tests/computers_ssh.py", sources=("tests/fixtures/computers-ssh.py",)),
         Suite("update proof network", "tests/prove_network.py",
               sources=("scripts/prove-network", "scripts/script_loader.py", "tests/fixtures/computers-ssh.py")),
@@ -606,9 +613,13 @@ SHELL_SYNTAX = (("sh", "scripts/run-development"), ("sh", "scripts/refuse-compil
                 ("sh", "packaging/macos/smoke"),
                 ("bash", "packaging/macos/make-icns"))
 
+# What a test's reason for skipping says where it can't run in a session that an
+# agent works in. GitHub runs it, so there it can fail that no agent saw it.
+PERSONS_SHELL = "genuine user shell"
+
 # Run as `python3 -I -B -c SUITE FIXTURE INDEX COUNT VERBOSITY READS`: execute
 # the fixture as __main__ and write to READS the paths it opened, or named to a
-# process it started. With a COUNT above one, let its unittest.main() run only
+# process it started, and why it skipped each test it did. With a COUNT above one, let its unittest.main() run only
 # every COUNT-th test, in id order, starting at INDEX. unittest's own loader
 # enumerates the tests, so inherited and generated tests are included and the
 # shards partition the suite.
@@ -622,7 +633,8 @@ from pathlib import Path
 
 fixture, index, count, verbosity, reads = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
 called = False
-opened = set()
+opened, skipped = set(), []
+add_skip = unittest.TestResult.addSkip
 process = os.getpid()
 
 
@@ -659,6 +671,11 @@ def audit(event, arguments):
                 note(word, directory)
 
 
+def skip(result, test, reason):
+    skipped.append(str(reason))
+    add_skip(result, test, reason)
+
+
 def flatten(suite):
     for test in suite:
         if isinstance(test, unittest.TestSuite):
@@ -692,6 +709,7 @@ if not sys.flags.isolated:
 # A module's source is read even where an earlier run left it compiled.
 sys.pycache_prefix = os.devnull
 sys.addaudithook(audit)
+unittest.TestResult.addSkip = skip
 try:
     runpy.run_path(script, run_name="__main__")
 except SystemExit as exit:
@@ -702,7 +720,7 @@ finally:
     # Not in a child it forked, which has only its own reads.
     if os.getpid() == process:
         with open(reads, "w") as record:
-            json.dump(sorted(opened), record)
+            json.dump({"opened": sorted(opened), "skipped": skipped}, record)
 if count > 1 and not called:
     print(f"{fixture} never called unittest.main(), so it cannot be sharded", file=sys.stderr)
     raise SystemExit(2)
@@ -839,6 +857,115 @@ def undeclared_imports(root, suites):
             if not may_read(suite, path)]
 
 
+# Where the repository's Python is.
+PYTHON = ("scripts", "tests", "packaging")
+
+
+def python_files(root):
+    """The Python scripts and modules under ROOT, by their name or first line."""
+    for top in PYTHON:
+        for directory, _, names in os.walk(root / top):
+            for path in (Path(directory, name) for name in sorted(names)):
+                if path.suffix not in ("", ".py") or path.is_symlink() or not path.is_file():
+                    continue
+                if not path.suffix:
+                    with path.open("rb") as script:
+                        if not re.match(rb"#!.*\bpython", script.readline(200)):
+                            continue
+                yield path
+
+
+def undefined_names(text, name="<script>"):
+    """(name, the function or class using it) for each name that the Python source TEXT uses and
+    defines nowhere, so that running that line fails. A line marked `# noqa: F821` may."""
+    module = symtable.symtable(text, name, "exec")
+    scopes, defined = [(module, ())], set(dir(builtins))
+    for scope, inside in scopes:  # Grows as it goes.
+        scopes += [(child, (*inside, child.get_name())) for child in scope.get_children()]
+        defined |= {symbol.get_name() for symbol in scope.get_symbols()
+                    if (scope is module or symbol.is_declared_global())
+                    and (symbol.is_assigned() or symbol.is_imported() or symbol.is_annotated())}
+    # Python sets those like __file__ itself.
+    unknown = [(symbol.get_name(), scope, inside) for scope, inside in scopes for symbol in scope.get_symbols()
+               if symbol.is_referenced() and (scope is module or symbol.is_global())
+               and symbol.get_name() not in defined and not re.fullmatch("__.*__", symbol.get_name())]
+    if not unknown:
+        return []
+    tree = ast.parse(text)
+    # From Python 3.12 symtable doesn't say that := in a module's own comprehension defines a name of the module.
+    running = [tree]
+    for node in running:  # Grows as it goes.
+        if isinstance(node, ast.NamedExpr):
+            defined.add(node.target.id)
+        running += [child for child in ast.iter_child_nodes(node)
+                    if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))]
+    unknown = [entry for entry in unknown if entry[0] not in defined]
+    nodes, lines = [node for node in ast.walk(tree) if hasattr(node, "lineno")], text.split("\n")
+    if any(isinstance(node, ast.ImportFrom) and node.names[0].name == "*" for node in nodes):
+        return []
+    found = []
+    for used, scope, inside in unknown:
+        start = scope.get_lineno()
+        end = len(lines) if scope is module else max(node.end_lineno for node in nodes if node.lineno == start)
+        if any(isinstance(node, ast.Name) and node.id == used and start <= node.lineno <= end
+               and not re.search(r"#\s*noqa:.*\bF821\b", lines[node.lineno - 1]) for node in nodes):
+            found.append((used, ".".join(inside)))
+    return found
+
+
+def name_problems(root):
+    problems = []
+    for path in python_files(root):
+        relative = path.relative_to(root).as_posix()
+        try:
+            # Without a line number: scripts/land-pr compares these with main's, where the line may be another.
+            problems += [f"{relative}: {f'{inside} uses' if inside else 'uses'} `{name}`, which nothing defines or imports; "
+                         "if code run by exec does, mark the line `# noqa: F821`"
+                         for name, inside in undefined_names(path.read_text(encoding="utf-8"), relative)]
+        except (SyntaxError, ValueError) as error:
+            problems.append(f"{relative}: Python can't read it: {error}")
+    return problems
+
+
+SKIPS = {"skipIf", "skipUnless", "skipTest", "SkipTest"}
+
+
+def skips(text):
+    """Each call in TEXT that skips a test: its line, and the names and the strings in its arguments."""
+    for call in ast.walk(ast.parse(text)):
+        if isinstance(call, ast.Call) and getattr(call.func, "attr", getattr(call.func, "id", None)) in SKIPS:
+            inside = [node for argument in call.args for node in ast.walk(argument)]
+            yield (call.lineno, [node.id for node in inside if isinstance(node, ast.Name)],
+                   [node.value for node in inside if isinstance(node, ast.Constant) and isinstance(node.value, str)])
+
+
+def for_persons(said):
+    return any(PERSONS_SHELL in text for text in said)
+
+
+def unmarked_skips(text):
+    """The lines of TEXT with a skip that turns on an agent's authority and whose reason
+    doesn't say PERSONS_SHELL, so that nothing would tell it from any other."""
+    if "AUTHORITY" not in text:
+        return []
+    return sorted(line for line, names, said in skips(text)
+                  if any("AUTHORITY" in name for name in (*names, *said)) and not for_persons(said))
+
+
+def persons_suites(root, suites, head):
+    """The names of those SUITES that have, at HEAD, tests no agent's session can run."""
+    def shown(path):
+        return subprocess.run(["git", "-C", str(root), "show", f"{head}:{path}"], capture_output=True, text=True).stdout
+
+    fixtures = {suite.fixture: suite.name for suite in suites if suite.fixture.endswith(".py")}
+    if not fixtures:
+        return []
+    found = subprocess.run(["git", "-C", str(root), "grep", "-lzF", PERSONS_SHELL, head, "--", *fixtures],
+                           capture_output=True, text=True).stdout.split("\0")
+    paths = [path.removeprefix(f"{head}:") for path in found if path]
+    return [fixtures[path] for path in paths if any(for_persons(said) for *_, said in skips(shown(path)))]
+
+
 def files_and_syntax(root, suites, extra_paths=(), extra_syntax=()):
     """Problems with the suites' files and shell syntax; nothing is executed."""
     paths = sorted({path for suite in suites
@@ -874,6 +1001,10 @@ def verify(root, jobs=JOBS, unscheduled=UNSCHEDULED, source_fixtures=SOURCE_FIXT
     problems += [f"{suite.name}: reads {glob}, which matches no file" for suite in suites
                  for glob in (*suite.reads, *suite.scans, *suite.unaffected_by) if not any(glob_matches(root, glob))]
     problems += undeclared_imports(root, suites)
+    problems += name_problems(root)
+    problems += [f"{suite.fixture}:{line}: skips for an agent's authority without saying \"{PERSONS_SHELL}\" in its reason"
+                 for suite in suites if (root / suite.fixture).suffix == ".py" and (root / suite.fixture).is_file()
+                 for line in unmarked_skips((root / suite.fixture).read_text())]
     return problems + files_and_syntax(root, suites, source_fixtures, shell_syntax)
 
 
@@ -1096,6 +1227,13 @@ def select(jobs, changed, unselected=(*SOURCE_FIXTURES, *UNSCHEDULED, DURATIONS.
                              f"{' or have a new entry' if entries else ''} ({paths})")
 
 
+def select_since(root, base, head="HEAD"):
+    """`select` for what HEAD changes since BASE, and those paths."""
+    changed = changed_paths(root, base, head) if base else None
+    entries = redeclared(root, base, head) if RUNNER[0] in (changed or ()) else None
+    return *select(JOBS, changed, entries=entries), changed
+
+
 def parse_shard(suite, text, shards):
     """SHARD's zero-based index and count, or None for the whole suite."""
     try:
@@ -1126,7 +1264,7 @@ def default_verbose():
 
 
 def outcome(log, seconds):
-    """What unittest's closing lines say about a run that passed, such as '12 tests, 1 skipped, 0.4s'."""
+    """What unittest's closing lines say about a run in which none failed, such as '12 tests, 1 skipped, 0.4s'."""
     ran = re.findall(r"^Ran (\d+) tests? in ", log, re.MULTILINE)
     skipped = re.findall(r"^OK \(.*?skipped=(\d+)", log, re.MULTILINE)
     counted = f"{ran[-1]} tests" + (f", {skipped[-1]} skipped" if skipped else "") if ran else "passed"
@@ -1172,6 +1310,8 @@ class RunningUnit:
         # hold the run open after the suite itself has exited.
         self.captured = None if live and verbose else tempfile.TemporaryFile()
         self.reads = tempfile.NamedTemporaryFile(prefix="script-contracts-reads-")
+        # How many of its tests can't run in an agent's session, which this is.
+        self.kept_out = 0
         self.started = time.monotonic()
         try:
             self.process = subprocess.Popen(
@@ -1212,10 +1352,9 @@ class RunningUnit:
             print("::endgroup::")
         sys.stdout.flush()
 
-    def undeclared(self):
-        """The checked-out files that the unit read and its suite does not declare."""
-        recorded = self.reads.read()
-        opened = {os.path.relpath(path, self.root) for path in json.loads(recorded or "[]")
+    def undeclared(self, opened):
+        """The checked-out files among those the unit OPENED that its suite does not declare."""
+        opened = {os.path.relpath(path, self.root) for path in opened
                   if path.startswith(f"{self.root}/")}
         return sorted(path for path in opened & self.tracked
                       if not may_read(self.suite, path))
@@ -1224,7 +1363,9 @@ class RunningUnit:
         """Report the unit, which exited with RETURNCODE after SECONDS, and
         return its status: one that passed still fails when it read a file
         that its suite does not declare."""
-        undeclared = [] if returncode else self.undeclared()
+        recorded = json.loads(self.reads.read() or '{"opened": [], "skipped": []}')
+        self.kept_out = sum(PERSONS_SHELL in reason for reason in recorded["skipped"])
+        undeclared = [] if returncode else self.undeclared(recorded["opened"])
         status = UNDECLARED if undeclared else returncode
         self.report(status, seconds)
         if undeclared:
@@ -1249,7 +1390,7 @@ class RunningUnit:
         else:
             if not self.live:
                 self.begin()
-            print(f"ok ({outcome(self.log(), seconds)})", flush=True)
+            print(f"{'NOT ALL RUN' if self.kept_out else 'ok'} ({outcome(self.log(), seconds)})", flush=True)
         self.close()
 
     def interrupted(self):
@@ -1271,8 +1412,9 @@ def stop(units):
             unit.process.wait()
 
 
-def run_units(root, selected, verbose, workers):
-    """Run the (suite, shard) pairs, WORKERS at once, starting them in order.
+def run_units(root, selected, verbose, workers, kept_out):
+    """Run the (suite, shard) pairs, WORKERS at once, starting them in order, and
+    count in KEPT_OUT, by suite, the tests that can't run in an agent's session.
     Returns each one's exit status, in the same order."""
     waiting = collections.deque(enumerate(selected))
     statuses = [None] * len(selected)
@@ -1290,7 +1432,10 @@ def run_units(root, selected, verbose, workers):
                 running[index] = unit = RunningUnit(root, suite, shard, verbose, live=workers == 1, tracked=tracked)
                 threading.Thread(target=watch, args=(index, unit), name="watch", daemon=True).start()
             index, returncode, seconds = ended.get()
-            statuses[index] = running.pop(index).finished(returncode, seconds)
+            unit = running.pop(index)
+            statuses[index] = unit.finished(returncode, seconds)
+            if unit.kept_out:
+                kept_out[unit.suite.name] += unit.kept_out
     except BaseException:
         # Interrupted, terminated or unable to report: stop what still runs
         # before anything else, then give the units that had already ended
@@ -1328,8 +1473,17 @@ def planned(units, jobs, durations):
     return resolved
 
 
-def run(root, job_name=None, jobs=JOBS, verbose=None, units=None, durations=None, workers=1):
-    """Run group JOB_NAME's suites whole, or the units of a planned job, WORKERS at once."""
+def tell_kept_out(kept_out):
+    """Say last which tests did not run, as the status can't: nobody here could make them run."""
+    if kept_out:
+        tests = ", ".join(f"{count} of {name}" for name, count in kept_out.items())
+        print(f"Not run, so not passed: {tests}. These tests can't run in an agent's session. "
+              "`scripts/land-pr PR --dry-run` gives the command that has GitHub run them", file=sys.stderr)
+
+
+def run(root, job_name=None, jobs=JOBS, verbose=None, units=None, durations=None, workers=1, kept_out=None):
+    """Run group JOB_NAME's suites whole, or the units of a planned job, WORKERS at once.
+    Tests that can't run in an agent's session are counted in KEPT_OUT, or told without it."""
     if units is not None:
         selected = planned(units, jobs, recorded_durations() if durations is None else durations)
     else:
@@ -1342,7 +1496,8 @@ def run(root, job_name=None, jobs=JOBS, verbose=None, units=None, durations=None
         raise ContractError("; ".join(problems))
     verbose = default_verbose() if verbose is None else verbose
     started = time.monotonic()
-    statuses = run_units(root, selected, verbose, workers)
+    counted = collections.Counter() if kept_out is None else kept_out
+    statuses = run_units(root, selected, verbose, workers, counted)
     if verbose and workers > 1:
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
         print(f"Ran {len(selected)} units, {workers} at once, in {time.monotonic() - started:.0f}s "
@@ -1350,25 +1505,41 @@ def run(root, job_name=None, jobs=JOBS, verbose=None, units=None, durations=None
     failures = [(unit_name(*unit), status) for unit, status in zip(selected, statuses) if status]
     for name, returncode in failures:
         print(f"Failed: {name} (exit {returncode})", file=sys.stderr)
+    if kept_out is None:
+        tell_kept_out(counted)
     return failures[0][1] if failures else 0
+
+
+def run_since(root, base, verbose=None, workers=1):
+    """Run the suites that HEAD's changes since it left BASE affect; the first failure's status."""
+    since = merge_base(root, base)
+    if since is None:
+        raise ContractError(f"HEAD has no commit in common with {base}")
+    jobs, reason, changed = select_since(root, since)
+    print(reason, flush=True)
+    imports = script_imports.Imports(root)
+    source = [fixture for fixture in SOURCE_FIXTURES
+              if changed is None or not {fixture, *imports.reached(fixture)}.isdisjoint(changed)]
+    return run_all(root, jobs, source, verbose, workers)
 
 
 def run_all(root, jobs=JOBS, source_fixtures=SOURCE_FIXTURES, verbose=None, workers=1):
     """Run every suite CI runs, continuing past failures; the first failure's status."""
-    failures = []
+    failures, kept_out = [], collections.Counter()
     for job in jobs:
-        returncode = run(root, job.name, jobs=jobs, verbose=verbose, workers=workers)
+        returncode = run(root, job.name, jobs=jobs, verbose=verbose, workers=workers, kept_out=kept_out)
         if returncode:
             failures.append((job.name, returncode))
     if source_fixtures:
         # Every CI run makes these, whatever they read.
         source = Job("source", tuple(Suite(Path(fixture).stem, fixture, unaffected_by=("**",))
                                      for fixture in source_fixtures))
-        returncode = run(root, source.name, jobs=(source,), verbose=verbose, workers=workers)
+        returncode = run(root, source.name, jobs=(source,), verbose=verbose, workers=workers, kept_out=kept_out)
         if returncode:
             failures.append((source.name, returncode))
     for name, returncode in failures:
         print(f"Failed job: {name} (exit {returncode})", file=sys.stderr)
+    tell_kept_out(kept_out)
     return failures[0][1] if failures else 0
 
 
@@ -1447,6 +1618,20 @@ def record_durations(lines, jobs=JOBS, path=DURATIONS):
     return logged
 
 
+def outputs(planned_jobs):
+    """PLANNED_JOBS as a GitHub step's outputs."""
+    first, *others = (compact(job["units"]) for job in planned_jobs)
+    return f"units={first}\nmore={compact([{'job': number, 'units': units} for number, units in enumerate(others, 2)])}"
+
+
+def named(names, jobs=JOBS):
+    """A job of the suites called NAMES."""
+    suites = {suite.name: suite for job in jobs for suite in job.suites}
+    if unknown := [name for name in names if name not in suites]:
+        raise ContractError(f"No suite is named {unknown[0]!r}")
+    return (Job("named", tuple(suites[name] for name in dict.fromkeys(names))),)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=ROOT, help=argparse.SUPPRESS)
@@ -1457,8 +1642,14 @@ def main():
     since.add_argument("--base", help="plan only what HEAD's committed changes since its merge base with BASE affect")
     since.add_argument("--since-passed", action="store_true",
                        help="plan only what changed since the commit of main that last passed on GitHub")
-    plan_parser.add_argument("--outputs", action="store_true",
-                             help="print the first job's units and a matrix of the other jobs, as a GitHub step's outputs")
+    since.add_argument("--suites", metavar="NAMES", help="plan these suites, with commas between their names")
+    plan_parser.add_argument("--head", default="HEAD", help="with --base, the commit whose changes to plan for")
+    shape = plan_parser.add_mutually_exclusive_group()
+    shape.add_argument("--outputs", action="store_true",
+                       help="print the first job's units and a matrix of the other jobs, as a GitHub step's outputs")
+    shape.add_argument("--names", action="store_true",
+                       help="print as JSON the names of the suites, whether that is every one, those with tests that no "
+                            "agent's session can run, and the seconds they take one after another")
     base_parser = commands.add_parser("protocol-base")
     base_parser.add_argument("--event", required=True)
     base_parser.add_argument("--before")
@@ -1469,6 +1660,7 @@ def main():
                             default=WORKERS if default_verbose() else 1,
                             help=f"units to run at once (default 1, and {WORKERS} on GitHub Actions)")
     run_parser.add_argument("--units", type=unit_list, help='a planned job\'s JSON list of [SUITE, "I/N"] units')
+    run_parser.add_argument("--base", help="run what HEAD's committed changes since its merge base with BASE affect")
     run_parser.add_argument("job", nargs="?", metavar="group")
     durations_parser = commands.add_parser("durations")
     durations_parser.add_argument("logs", nargs="*", type=Path)
@@ -1488,18 +1680,24 @@ def main():
             print(protocol_base(root, args.event, args.before))
             return 0
         if args.command == "plan":
-            base = last_passed(root) if args.since_passed else merge_base(root, args.base) if args.base is not None else None
-            changed = changed_paths(root, base) if base else None
-            entries = redeclared(root, base) if RUNNER[0] in (changed or ()) else None
-            jobs, reason = select(JOBS, changed, entries=entries)
+            if args.suites is not None:
+                jobs = named([name.strip() for name in args.suites.split(",")])
+                print(compact(plan(jobs)) if not args.outputs else outputs(plan(jobs)))
+                return 0
+            base = last_passed(root) if args.since_passed \
+                else merge_base(root, args.base, args.head) if args.base is not None else None
+            jobs, reason, _ = select_since(root, base, args.head)
             print(f"Selected {sum(len(job.suites) for job in jobs)} suites{f' since {base}' if base else ''}: {reason}",
                   file=sys.stderr)
+            if args.names:
+                durations, suites = recorded_durations(), [suite for job in jobs for suite in job.suites]
+                print(compact({"suites": [suite.name for suite in suites],
+                               "every": len(suites) == sum(len(job.suites) for job in JOBS),
+                               "persons": persons_suites(root, suites, args.head),
+                               "seconds": round(sum(total_seconds(suite, durations) for suite in suites))}))
+                return 0
             planned_jobs = plan(jobs)
-            if args.outputs:
-                first, *others = (compact(job["units"]) for job in planned_jobs)
-                print(f"units={first}\nmore={compact([{'job': number, 'units': units} for number, units in enumerate(others, 2)])}")
-            else:
-                print(compact(planned_jobs))
+            print(outputs(planned_jobs) if args.outputs else compact(planned_jobs))
             return 0
         if args.command == "durations":
             lines = [line for log in args.logs for line in log.read_text(errors="replace").splitlines()] \
@@ -1507,8 +1705,10 @@ def main():
             logged = record_durations(lines)
             print(f"Recorded the durations of {len(logged)} suites in {DURATIONS.name}", file=sys.stderr)
             return 0 if logged else 1
-        if args.units is not None and args.job is not None:
-            raise ContractError("--units lists a planned job's suites; give it or a GROUP, not both")
+        if sum(given is not None for given in (args.units, args.base, args.job)) > 1:
+            raise ContractError("--units, --base and a GROUP each say which suites to run; give one")
+        if args.base is not None:
+            return run_since(root, args.base, args.verbose, args.workers)
         if args.units is None and args.job is None:
             return run_all(root, verbose=args.verbose, workers=args.workers)
         return run(root, args.job, verbose=args.verbose, units=args.units, workers=args.workers)

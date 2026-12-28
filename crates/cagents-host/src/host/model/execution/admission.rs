@@ -22,7 +22,7 @@ use crate::{
     agent_execution::{
         AcceptanceError, Accepted, Agent, Destination, DirectoryIdentity, MAX_PARENT_DEPTH, Origin,
         Placement, ResultSummary, Run, Spec, State, Submit, Submitted, Update, WAITS_FOR_SLOT,
-        concurrency::{self, Holder, LimitReached},
+        concurrency::{self, Holder, LimitReached, SlotOccupancy},
     },
     chat::{
         self,
@@ -140,7 +140,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(command_runs::unavailable)?;
-        if let Some(outcome) = command_runs::previous_or_running_in(&tx, origin, prepared)? {
+        if let Some(outcome) = command_runs::previous_or_running_in(&tx, origin, prepared, slots)? {
             tx.commit().map_err(command_runs::unavailable)?;
             return Ok(AcceptedCommand {
                 outcome,
@@ -190,7 +190,7 @@ impl Registry {
                 RunError::InvalidRequest("The agent is in a different project".into()).into(),
             );
         }
-        let outcome = command_runs::record_run_in(&tx, origin, prepared, &accepted)?;
+        let outcome = command_runs::record_run_in(&tx, origin, prepared, &accepted, slots)?;
         if let Some(repository) = prepared.remember_project
             && matches!(origin, Origin::User)
         {
@@ -243,6 +243,12 @@ impl Registry {
         let origin_json = encode(origin)?;
         check_parent_depth(tx, origin)?;
 
+        let project_agnostic_bot = match origin {
+            Origin::Automation { id } => {
+                crate::host::model::automations::is_project_agnostic(tx, *id)?
+            }
+            _ => false,
+        };
         let mut ahead = None;
         let agent = match &request.destination {
             Destination::Existing(id) => {
@@ -287,16 +293,19 @@ impl Registry {
                     return Err(EARLIER_MESSAGES.into());
                 }
                 // A removed channel must never be resurrected by a follow-up.
-                require_placement(tx, &agent.placement, &agent.spec.target.repository)?;
+                if !project_agnostic_bot {
+                    require_placement(tx, &agent.placement, &agent.spec.target.repository)?;
+                }
                 let mut agent = agent;
                 // Worktree strips take no new panes. An agent the startup
                 // repair left in one keeps it while its pane is there; one
                 // whose pane is gone moves to its checkout's channel, where
                 // its pane reopens.
-                if let Placement::Worktree {
-                    repository: owner,
-                    path,
-                } = &agent.placement
+                if !project_agnostic_bot
+                    && let Placement::Worktree {
+                        repository: owner,
+                        path,
+                    } = &agent.placement
                     && !pane_in_placement(tx, &agent)?
                 {
                     let creator = match &agent.origin {
@@ -344,56 +353,63 @@ impl Registry {
                     )
                     .into());
                 }
-                let repository = repository_key(&spec.target.repository)?;
-                let exists: bool = tx
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM projects WHERE repository = ?1)",
-                        [&repository],
-                        |row| row.get(0),
-                    )
-                    .map_err(|error| error.to_string())?;
-                if !exists {
-                    return Err(format!(
-                        "{TARGET_PROJECT_NOT_OPEN}. `cagents project open {}` opens it",
-                        crate::process::shell_quote(
-                            &crate::workspace_model::primary_checkout(&spec.target.repository)
-                                .to_string_lossy()
+                let placement = if project_agnostic_bot {
+                    Placement::Worktree {
+                        repository: spec.target.repository.clone(),
+                        path: spec.target.directory.clone(),
+                    }
+                } else {
+                    let repository = repository_key(&spec.target.repository)?;
+                    let exists: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM projects WHERE repository = ?1)",
+                            [&repository],
+                            |row| row.get(0),
                         )
-                    )
-                    .into());
-                }
-                let mut left = None;
-                if let Destination::Saved(_, saved) = &request.destination {
-                    saved_conversation::require_unopened(
-                        tx,
-                        spec.provider,
-                        &saved.conversation,
-                        None,
-                    )?;
-                    left = saved_conversation::channel_of_failed_start(
-                        tx,
-                        &origin_json,
-                        spec,
-                        &saved.conversation,
-                    )?;
-                }
-                // Work placed in a worktree goes to its checkout's channel, made
-                // in this transaction so a refused submission leaves none.
-                let creator = match origin {
-                    Origin::Child { parent } => Some(*parent),
-                    _ => None,
-                };
-                // A saved conversation's channel is named after it rather
-                // than after the prompt that goes on with it, and a saved
-                // command's after the command.
-                let placement = match left {
-                    Some(channel) => Placement::Channel(channel),
-                    None => {
-                        let title = selection
-                            .title
-                            .map(str::to_owned)
-                            .or_else(|| request_title(request.subject()));
-                        place_new_agent(tx, spec, title, creator)?
+                        .map_err(|error| error.to_string())?;
+                    if !exists {
+                        return Err(format!(
+                            "{TARGET_PROJECT_NOT_OPEN}. `cagents project open {}` opens it",
+                            crate::process::shell_quote(
+                                &crate::workspace_model::primary_checkout(&spec.target.repository)
+                                    .to_string_lossy()
+                            )
+                        )
+                        .into());
+                    }
+                    let mut left = None;
+                    if let Destination::Saved(_, saved) = &request.destination {
+                        saved_conversation::require_unopened(
+                            tx,
+                            spec.provider,
+                            &saved.conversation,
+                            None,
+                        )?;
+                        left = saved_conversation::channel_of_failed_start(
+                            tx,
+                            &origin_json,
+                            spec,
+                            &saved.conversation,
+                        )?;
+                    }
+                    // Work placed in a worktree goes to its checkout's channel, made
+                    // in this transaction so a refused submission leaves none.
+                    let creator = match origin {
+                        Origin::Child { parent } => Some(*parent),
+                        _ => None,
+                    };
+                    // A saved conversation's channel is named after it rather
+                    // than after the prompt that goes on with it, and a saved
+                    // command's after the command.
+                    match left {
+                        Some(channel) => Placement::Channel(channel),
+                        None => {
+                            let title = selection
+                                .title
+                                .map(str::to_owned)
+                                .or_else(|| request_title(request.subject()));
+                            place_new_agent(tx, spec, title, creator)?
+                        }
                     }
                 };
                 let mut spec = spec.clone();
@@ -602,6 +618,12 @@ impl Registry {
     /// Whether `run` waits, unsent, for a free agent slot.
     pub(crate) fn agent_run_waits_for_slot(&self, run: RunId) -> Result<bool, String> {
         run_waits_for_slot(&self.db, run)
+    }
+
+    /// How many agent slots are currently held across the daemon, and how many
+    /// of those are unacknowledged interrupted runs.
+    pub(crate) fn slot_occupancy(&self, origin: &Origin) -> Result<SlotOccupancy, String> {
+        slot_occupancy_in(&self.db, origin, self.concurrency())
     }
 
     /// Whether an unacknowledged interruption blocks further work.
@@ -939,7 +961,7 @@ fn check_parent_depth(db: &Connection, origin: &Origin) -> Result<(), String> {
 /// own record says so, in the words its owner reads, so a daemon that words
 /// it otherwise starts it as any queued run. Expects the run's table alias
 /// `r`.
-pub(super) fn awaits_slot() -> String {
+pub(in crate::host::model) fn awaits_slot() -> String {
     format!(
         "r.state = 'accepted'
          AND json_extract(r.record, '$.result.diagnostic') IS '{WAITS_FOR_SLOT}'"
@@ -955,31 +977,20 @@ pub(super) fn run_waits_for_slot(db: &Connection, run: RunId) -> Result<bool, St
     .map_err(|error| error.to_string())
 }
 
-/// The refusal of a submission by `origin` that would exceed `slots`, naming
-/// the caller's own runs among those that hold them and counting the rest:
-/// another caller's agents are not this caller's to wait on or close. A run
-/// holds one while it is its agent's head and either starting or running, or
-/// while its interruption is unacknowledged, its agent is open, and its
-/// process may still run. A run whose provider waits for an answer to a
-/// question or a permission prompt holds none: whoever has to answer may need
-/// a slot to be reached, and with every slot held by such runs nobody could.
-/// Once answered it goes on at once, even past the limit.
-/// Runs queued behind a head wait for it and hold nothing. Neither does a
-/// head that waits for a slot, nor an automation's run that waits for its
-/// account, which may take days, nor one not sent yet that waits for a later
-/// version of cagents.
-fn concurrency_refusal(
+struct SlotCount {
+    running: usize,
+    interrupted: usize,
+    your_interrupted: usize,
+    yours: usize,
+    holders: Vec<Holder>,
+}
+
+fn slot_holders_in(
     db: &Connection,
     origin: &Origin,
     slots: usize,
-) -> Result<Option<LimitReached>, String> {
-    // Other agents' work waits for the answers of such an automation, so it
-    // doesn't wait for unrelated runs to finish.
-    if let Origin::Automation { id } = origin
-        && super::super::automation_prompts::answers_prompts(db, *id)?
-    {
-        return Ok(None);
-    }
+    only_if_full: bool,
+) -> Result<Option<SlotCount>, String> {
     let mut query = db
         .prepare_cached(&format!(
             "SELECT r.agent, r.id, r.state, r.origin = ?1
@@ -1012,10 +1023,12 @@ fn concurrency_refusal(
         .map_err(|error| error.to_string())?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|error| error.to_string())?;
-    if rows.len() < slots {
+    if only_if_full && rows.len() < slots {
         return Ok(None);
     }
     let mut running = 0;
+    let mut interrupted = 0;
+    let mut your_interrupted = 0;
     let mut holders = Vec::new();
     for (agent, run, state, mine) in rows {
         let holder = Holder {
@@ -1029,20 +1042,86 @@ fn concurrency_refusal(
             continue;
         }
         running += 1;
+        if holder.state == State::Interrupted {
+            interrupted += 1;
+            if mine {
+                your_interrupted += 1;
+            }
+        }
         if mine {
             holders.push(holder);
         }
     }
-    if running < slots {
+    if only_if_full && running < slots {
         return Ok(None);
     }
     let yours = holders.len();
-    holders.truncate(concurrency::MAX_NAMED_HOLDERS);
-    Ok(Some(LimitReached {
+    Ok(Some(SlotCount {
         running,
-        limit: slots,
+        interrupted,
+        your_interrupted,
         yours,
         holders,
+    }))
+}
+
+/// How many agent slots are currently held across the daemon, and how many of
+/// those are unacknowledged interrupted runs.
+pub(in crate::host::model) fn slot_occupancy_in(
+    db: &Connection,
+    origin: &Origin,
+    slots: usize,
+) -> Result<SlotOccupancy, String> {
+    let count = slot_holders_in(db, origin, slots, false)?.unwrap_or(SlotCount {
+        running: 0,
+        interrupted: 0,
+        your_interrupted: 0,
+        yours: 0,
+        holders: Vec::new(),
+    });
+    Ok(SlotOccupancy {
+        running: count.running,
+        limit: slots,
+        interrupted: count.interrupted,
+        your_interrupted: count.your_interrupted,
+    })
+}
+
+/// The refusal of a submission by `origin` that would exceed `slots`, naming
+/// the caller's own runs among those that hold them and counting the rest:
+/// another caller's agents are not this caller's to wait on or close. A run
+/// holds one while it is its agent's head and either starting or running, or
+/// while its interruption is unacknowledged, its agent is open, and its
+/// process may still run. A run whose provider waits for an answer to a
+/// question or a permission prompt holds none: whoever has to answer may need
+/// a slot to be reached, and with every slot held by such runs nobody could.
+/// Once answered it goes on at once, even past the limit.
+/// Runs queued behind a head wait for it and hold nothing. Neither does a
+/// head that waits for a slot, nor an automation's run that waits for its
+/// account, which may take days, nor one not sent yet that waits for a later
+/// version of cagents.
+fn concurrency_refusal(
+    db: &Connection,
+    origin: &Origin,
+    slots: usize,
+) -> Result<Option<LimitReached>, String> {
+    // Other agents' work waits for the answers of such an automation, so it
+    // doesn't wait for unrelated runs to finish.
+    if let Origin::Automation { id } = origin
+        && super::super::automation_prompts::answers_prompts(db, *id)?
+    {
+        return Ok(None);
+    }
+    let Some(mut count) = slot_holders_in(db, origin, slots, true)? else {
+        return Ok(None);
+    };
+    count.holders.truncate(concurrency::MAX_NAMED_HOLDERS);
+    Ok(Some(LimitReached {
+        running: count.running,
+        limit: slots,
+        yours: count.yours,
+        holders: count.holders,
+        interrupted: count.interrupted,
     }))
 }
 
@@ -1324,6 +1403,9 @@ fn pane_in_placement(db: &Connection, agent: &Agent) -> Result<bool, String> {
 /// channel or worktree view is gone, or its pane left a view whose checkout,
 /// where the pane would reopen, is gone.
 fn placement_lost(db: &Connection, agent: &Agent) -> Result<bool, String> {
+    if super::is_project_agnostic_bot_agent(db, &agent.origin)? {
+        return Ok(false);
+    }
     let repository = &agent.spec.target.repository;
     match &agent.placement {
         Placement::Channel(channel) => Ok(!channel_open(db, *channel)?),

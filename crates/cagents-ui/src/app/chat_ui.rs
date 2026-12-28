@@ -145,7 +145,7 @@ use cagents_ui_transcript::chat_ui::{
 };
 use draft_images::TrayPlace;
 mod ask_about_lines;
-mod ask_about_pull_request;
+pub(super) mod ask_about_pull_request;
 mod asked_steps;
 pub(in crate::app) mod attachment_inserts;
 mod auth_recovery;
@@ -173,6 +173,7 @@ mod coordination;
 mod diagnostic_chronology_tests;
 mod dictation;
 mod draft_permissions;
+mod edit_in_new_chat;
 mod pull_request_labels;
 #[cfg(test)]
 mod test_helpers;
@@ -960,6 +961,12 @@ struct DraftStartCheckpoint {
     model: Option<(String, Option<String>)>,
     /// The permission mode to verify before giving the draft to the provider.
     expected_permission: Option<String>,
+    /// The candidate's arguments before its start named the read-only mode
+    /// the draft shows, which nobody chose.
+    unnamed_arguments: Option<Vec<String>>,
+    /// Whether the draft goes to another account whose configuration wasn't
+    /// read for the permissions it starts with.
+    unread_account: bool,
     automatic_account: bool,
 }
 
@@ -1162,6 +1169,10 @@ impl PendingCompletedChatQueues {
 
 pub(super) struct State {
     channel_names: HashMap<Target, ChannelNameObservation>,
+    /// What the full projection last read of each chat for the rows that
+    /// speak for it, or nothing where some rows were refreshed since from
+    /// something else.
+    pub(super) projected_readings: HashMap<CardId, Option<super::standing::ChatReading>>,
     /// Opening-name reads belonging to each pane's conversation.
     opening_names: HashMap<(CardId, String), opening_name::ReadState>,
     /// The Muse conversations whose saved titles were checked.
@@ -1202,6 +1213,9 @@ pub(super) struct State {
     /// Transient user intent, never an execution proof. Automatic restoration
     /// cannot acquire this permission; an exact failed History start can retry.
     explicit_starts: HashMap<CardId, (chat::Session, chat::Intent)>,
+    /// Chat cards taking over a terminal's conversation, which start with the
+    /// terminal/daemon environment rather than this window's overrides.
+    pub(in crate::app) terminal_origin_cards: HashSet<CardId>,
     /// Starts and restart closes still in flight for a card that has since
     /// been closed, with the conversation each one concerns.
     ///
@@ -1282,6 +1296,13 @@ pub(super) struct State {
     restored_queues: HashMap<CardId, RestoredQueue>,
     /// Complete queue recoveries awaiting their first ordered workspace offer.
     pub(super) pending_queue_checkpoints: HashSet<(CardId, ExitedQueueKey)>,
+    /// The conversation each of the workspace's `returned_chat_queues` was left
+    /// in, where this window knows it. The saved checkpoint doesn't name it, so
+    /// after a restart it is known only while the pane still has that chat.
+    returned_queue_conversations: HashMap<(CardId, ExitedQueueKey), kept_draft::QueueConversation>,
+    /// The messages of those receipts by ID, since this window opened. Another
+    /// receipt of the conversation can hold some of them among others.
+    returned_queue_messages: HashMap<kept_draft::QueueConversation, HashSet<String>>,
     /// An authenticated exit can be delivered before its start installs the runtime.
     completed_queues: HashMap<CardId, PendingCompletedChatQueues>,
     /// The chats whose docked queue the reader folded, so that each action
@@ -1342,6 +1363,9 @@ pub(super) struct State {
     /// Messages a chat without a runtime may already have, for the one it
     /// opens with next: see [`crate::model::UnconfirmedMessage`].
     unconfirmed: HashMap<CardId, Vec<crate::model::UnconfirmedMessage>>,
+    /// Earlier messages being edited, by the chat each was sent in, until the
+    /// new chat that takes one opens.
+    editing: HashMap<CardId, cagents_ui_composer::history::Prompt>,
     /// Cards given a message to resume stopped work that are on their way
     /// to taking it, with how many more of their pane's ways back they may
     /// still take for it. Once attached, one whose provider is still stopped
@@ -1389,6 +1413,7 @@ impl Default for State {
         Self {
             image_dialog: None,
             channel_names: HashMap::new(),
+            projected_readings: HashMap::new(),
             opening_names: HashMap::new(),
             checked_titles: HashSet::new(),
             sender,
@@ -1408,6 +1433,7 @@ impl Default for State {
             admission_holds: HashSet::new(),
             view_refusals: HashSet::new(),
             explicit_starts: HashMap::new(),
+            terminal_origin_cards: HashSet::new(),
             abandoned: HashMap::new(),
             rebinding: HashSet::new(),
             retiring: HashSet::new(),
@@ -1435,6 +1461,8 @@ impl Default for State {
             waiting: HashMap::new(),
             restored_queues: HashMap::new(),
             pending_queue_checkpoints: HashSet::new(),
+            returned_queue_conversations: HashMap::new(),
+            returned_queue_messages: HashMap::new(),
             completed_queues: HashMap::new(),
             folded_queues: HashSet::new(),
             confirmed_losses: HashMap::new(),
@@ -1456,6 +1484,7 @@ impl Default for State {
             held_for_update: HashMap::new(),
             held_until_saved: HashMap::new(),
             unconfirmed: HashMap::new(),
+            editing: HashMap::new(),
             resuming_on_attach: HashMap::new(),
             update_recovery: update_recovery::Watch::default(),
             reattach: reattach::Reattach::default(),
@@ -1487,6 +1516,19 @@ impl State {
             .held_for_update
             .clone_from(&workspace.chat_update_held);
         state.unconfirmed.clone_from(&workspace.chat_unconfirmed);
+        for card in workspace.cards.iter() {
+            if let CardKind::Chat(session) = &card.kind
+                && let Some(queues) = workspace.returned_chat_queues.get(&card.id)
+                && let Some(conversation) = kept_draft::QueueConversation::of(session)
+            {
+                state.returned_queue_conversations.extend(
+                    queues
+                        .keys()
+                        .filter(|(source, _)| *source == session.id)
+                        .map(|key| ((card.id, *key), conversation.clone())),
+                );
+            }
+        }
         state
             .draft_deliveries
             .clone_from(&workspace.chat_draft_deliveries);
@@ -1533,6 +1575,7 @@ impl State {
             held_for_update,
             held_until_saved,
             unconfirmed,
+            editing,
             resuming_on_attach,
             waiting,
             restored_queues,
@@ -1554,6 +1597,7 @@ impl State {
             choosing_continue,
             pull_request_chats,
             agent_attach_fallbacks,
+            terminal_origin_cards,
             // Handled by `chat_forget`, `forget_saved_chat_draft`, and the
             // phase/abandonment transition in `chat_discard`:
             phases: _,
@@ -1601,6 +1645,8 @@ impl State {
             // Offered again once its page is gone, to let go of what started.
             held_ready: _,
             pending_queue_checkpoints: _,
+            returned_queue_conversations: _,
+            returned_queue_messages: _,
             update_recovery: _,
             reattach: _,
             held_workspace_transitions: _,
@@ -1615,6 +1661,8 @@ impl State {
             filed_turn: _,
             // Each goes with its answer.
             session_links_sought: _,
+            // Each full projection notes them anew, without the card.
+            projected_readings: _,
         } = self;
 
         channel_names.retain(|target, _| target.card != card);
@@ -1630,6 +1678,7 @@ impl State {
         held_for_update.remove(&card);
         held_until_saved.remove(&card);
         unconfirmed.remove(&card);
+        editing.remove(&card);
         resuming_on_attach.remove(&card);
         waiting.remove(&card);
         restored_queues.remove(&card);
@@ -1650,6 +1699,7 @@ impl State {
         choosing_continue.remove(&card);
         pull_request_chats.retain(|_, remembered| *remembered != card);
         agent_attach_fallbacks.retain(|target, _| target.card != card);
+        terminal_origin_cards.remove(&card);
     }
 
     #[cfg(test)]
@@ -3752,10 +3802,14 @@ fn run_chat_command(
                     })
                 })
             }
-            None => Err("The chat disconnected before this was sent.".into()),
+            None => Err(chat::client::CommandFailure {
+                failure: "The chat disconnected before this was sent.".into(),
+                fate: chat::client::Fate::NotTaken,
+            }),
         };
         let action = if prompt
-            && result.as_ref().err().is_some_and(|failure| {
+            && result.as_ref().err().is_some_and(|error| {
+                let failure = &error.failure;
                 failure.recovery == chat::Recovery::NotAdmitted
                     && failure.message == chat::failure::PARKED_BEFORE_INPUT
             }) {
@@ -3763,8 +3817,7 @@ fn run_chat_command(
         } else if matches!(result, Ok(true)) {
             Action::StopCameLate(target, id)
         } else {
-            let result = result.map(|_| ()).map_err(|failure| failure.message);
-            Action::CommandFinished(target, id, result)
+            Action::CommandFinished(target, id, result.map(|_| ()))
         };
         Message::ChatUi(action)
     })
@@ -3854,6 +3907,9 @@ struct Queued {
     model: Option<(String, Option<String>)>,
     expected_permission: Option<String>,
     device_draft_recipe: Option<LaunchRecipe>,
+    /// The arguments the draft goes back to where its start named the
+    /// read-only mode it showed, so that it doesn't come back as one chosen.
+    unnamed_arguments: Option<Vec<String>>,
     /// The draft as its start was asked for, which the card goes back to if
     /// the conversation never takes the message.
     draft: chat::Session,
@@ -4384,9 +4440,18 @@ impl RecoveredDelivery {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RestoredWaiting {
+    /// How many of the person's messages came back.
     count: usize,
+    /// Those saved only by their beginning, which is no message to send and may
+    /// not even be the person's.
+    cut: Vec<chat::QueuedMessage>,
+    /// What is marked as sent by another agent or cagents. It never goes in the
+    /// draft, from where it would be sent as the person's: the run or message
+    /// it came as says to its sender how it ended. The notice offers a copy, as
+    /// a person can have pasted such a message.
+    others: Vec<chat::QueuedMessage>,
     /// Whether every message came back whole; a provider lists only a
     /// preview of a long message or of input the composer cannot hold, and
     /// may list an attachment without a file it can name.
@@ -4403,16 +4468,26 @@ impl RestoredWaiting {
         let mut attachments = Vec::new();
         let mut notice = Self {
             count: 0,
+            cut: Vec::new(),
+            others: Vec::new(),
             whole: true,
             delivery,
         };
         for message in messages {
+            if message.cut_text().is_some() {
+                notice.cut.push(message.clone());
+                continue;
+            }
+            let Some(words) = message.persons_text() else {
+                notice.others.push(message.clone());
+                continue;
+            };
             notice.count += 1;
             notice.whole &= message.editable;
             if !message.editable {
                 continue;
             }
-            let body = message.text.trim_end();
+            let body = words.trim_end();
             if !body.is_empty() {
                 if !text.is_empty() {
                     text.push('\n');
@@ -4428,24 +4503,79 @@ impl RestoredWaiting {
                 }
             }
         }
-        (notice.count != 0).then_some((text, attachments, notice))
+        (notice.count + notice.cut.len() + notice.others.len() != 0).then_some((
+            text,
+            attachments,
+            notice,
+        ))
     }
 
     fn including(self, previous: Option<Self>) -> Self {
+        let Some(previous) = previous else {
+            return self;
+        };
+        let uncertain = [&self, &previous]
+            .iter()
+            .any(|notice| notice.count != 0 && notice.delivery == RecoveredDelivery::Uncertain);
         Self {
-            count: self.count + previous.map_or(0, |notice| notice.count),
-            whole: self.whole && previous.is_none_or(|notice| notice.whole),
-            delivery: if previous
-                .is_some_and(|notice| notice.delivery == RecoveredDelivery::Uncertain)
-            {
+            count: self.count + previous.count,
+            cut: [previous.cut, self.cut].concat(),
+            others: [previous.others, self.others].concat(),
+            whole: self.whole && previous.whole,
+            delivery: if uncertain {
                 RecoveredDelivery::Uncertain
             } else {
-                self.delivery
+                RecoveredDelivery::Undelivered
             },
         }
     }
 
-    fn caption(self) -> String {
+    /// What is left to say once the draft it describes is cleared away.
+    fn without_draft(self) -> Option<Self> {
+        (self.cut.len() + self.others.len() != 0).then_some(Self {
+            count: 0,
+            whole: true,
+            ..self
+        })
+    }
+
+    /// The messages that aren't in the draft.
+    fn left_out(&self) -> impl Iterator<Item = &chat::QueuedMessage> {
+        self.cut.iter().chain(&self.others)
+    }
+
+    fn caption(&self) -> String {
+        let cut = match self.cut.len() {
+            0 => None,
+            1 => Some(
+                "A long message was still queued when this chat stopped. Only part of it was saved, so it isn’t in your draft."
+                    .to_owned(),
+            ),
+            count => Some(format!(
+                "{count} long messages were still queued when this chat stopped. Only part of each was saved, so they aren’t in your draft."
+            )),
+        };
+        let others = (!self.others.is_empty()).then(|| {
+            let mut senders = self.others.iter().map(chat::QueuedMessage::named_sender);
+            let sender = senders
+                .next()
+                .flatten()
+                .filter(|first| senders.all(|other| other.as_ref() == Some(first)));
+            match (self.others.len(), sender) {
+                (1, sender) => format!(
+                    "A message from {} was still queued when this chat stopped. Copy it if you still want the agent to have it.",
+                    sender.as_deref().unwrap_or("another agent or cagents")
+                ),
+                (count, sender) => format!(
+                    "{count} messages from {} were still queued when this chat stopped. Copy them if you still want the agent to have them.",
+                    sender.as_deref().unwrap_or("other agents or cagents")
+                ),
+            }
+        });
+        let left_out: Vec<_> = cut.into_iter().chain(others).collect();
+        if self.count == 0 {
+            return left_out.join(" ");
+        }
         let mut text = match (self.delivery, self.count) {
             (RecoveredDelivery::Undelivered, 1) =>
                 "The agent didn’t receive a queued message. It’s back in your draft.".to_owned(),
@@ -4460,6 +4590,10 @@ impl RestoredWaiting {
             text.push_str(
                 " Only part of what was queued could be restored; check it before sending.",
             );
+        }
+        for left_out in left_out {
+            text.push(' ');
+            text.push_str(&left_out);
         }
         text
     }
@@ -4549,6 +4683,17 @@ fn last_turn_user_item(snapshot: &chat::Snapshot) -> Option<String> {
         .map(|item| item.id.clone())
 }
 
+/// What the daemon says of a provider that stopped by itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum AfterStop {
+    /// Nothing yet, or its provider runs.
+    #[default]
+    Unasked,
+    Asked,
+    /// Whether it can start again in this chat.
+    Known(bool),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum IdleResumeAction {
     /// Submit the composer draft (prompt, slash command, or `/btw` side question).
@@ -4557,8 +4702,13 @@ pub(super) enum IdleResumeAction {
     RetrySideQuestion,
     /// Apply a permission mode chosen from the mode picker or `+` menu Plan toggle.
     PermissionMode { mode: String, remember: bool },
+    /// Let a read-only Codex chat edit files, if its mode is still one that
+    /// this changes nothing else about.
+    AllowEdits,
     /// Send a provider command once the resumed provider is live and ready.
     Command(Command),
+    /// Ask for the chat that takes an edited message.
+    Edit(edit_in_new_chat::Edited),
 }
 
 /// The open model picker. Each opening starts afresh: the query typed last
@@ -4653,6 +4803,9 @@ pub(super) struct Runtime {
     /// Whether the person was having the conversation continue on another
     /// account when the pane was last drawn, which sends nothing again.
     continuing: std::cell::Cell<bool>,
+    /// Whether the person made "Read only" the default for new Codex chats,
+    /// when the pane was last drawn.
+    read_only_is_default: std::cell::Cell<bool>,
     /// Whether the keyboard belonged to the pane when it was last drawn.
     has_keyboard: std::cell::Cell<bool>,
     /// How far the inspector's toggle, floating at the pane's top right,
@@ -4723,6 +4876,11 @@ pub(super) struct Runtime {
     /// The turn whose end sends what is held here even if it is stopped: the
     /// reader stopped it here, or wrote what is held after it was stopped.
     pub(super) followups_go: Option<u64>,
+    /// Whether this conversation's provider stopped by itself and was started
+    /// again, and hasn't finished a turn since.
+    pub(super) restarted_after_stop: bool,
+    /// Whether it can start again here, now that it stopped by itself.
+    pub(super) after_stop: AfterStop,
     /// The turn on screen as the last Stop said what it was for, and whether
     /// that Stop came late: see [`Self::name_seen_turn`].
     pub(super) stop_named: Option<(u64, bool)>,
@@ -4754,6 +4912,9 @@ pub(super) struct Runtime {
     /// Whether the queue docked on the composer is folded to its heading.
     queue_collapsed: bool,
     restored_queue: Option<RestoredQueue>,
+    /// The target this runtime had until its chat came back. What was typed in
+    /// the same moment, before the window was drawn again, still names it.
+    typed_as: Option<Target>,
     complete_exit_queue: bool,
     /// How the draft was queued before it was taken back, which is how
     /// sending it again queues it unless the reader chooses otherwise.
@@ -4807,6 +4968,10 @@ pub(super) struct Runtime {
     /// The provider's draft with its hidden characters written out, when it
     /// holds any.
     revealed_draft: Option<String>,
+    copy_asked: Option<edit_in_new_chat::CopyAsked>,
+    /// The copy that took an edited message last. The conversation can name it
+    /// only later, when it isn't to be taken for a fork asked for since.
+    edited_into: Option<String>,
     snapshot: Arc<Snapshot>,
     prose_layout: Arc<logical_prose::Layout>,
     provider_queue: std::cell::RefCell<prompt::ProviderQueue>,
@@ -5247,6 +5412,10 @@ pub(super) fn matching_accounts<'a>(
 }
 pub(super) const MODEL_PICKER_CONTROL: &str = "chat-model-picker";
 pub(super) const PERMISSION_PICKER_CONTROL: &str = "chat-permission-picker";
+/// The button beside a read-only Codex chat's mode that lets it edit files.
+const ALLOW_EDITS_CONTROL: &str = "chat-allow-edits";
+/// The Codex mode that button changes to.
+const EDITING_MODE: &str = "workspaceWrite";
 /// The footer's control for permissions a conversation was refused.
 pub(super) const PERMISSION_RESOLVE_CONTROL: &str = "chat-permission-resolve";
 /// The `+` menu's search field.

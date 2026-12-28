@@ -58,10 +58,13 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::OpenWorktree { .. }
         | SidebarAction::Refresh
         | SidebarAction::RefreshProject { .. }
+        | SidebarAction::CloseProjectPanes { .. }
+        | SidebarAction::ToggleProjectErrorDetails(_)
         // Only this computer's windows adopt shared checkouts, so a device
         // window never draws an unavailable one.
         | SidebarAction::RetryUnavailableProject(_)
         | SidebarAction::RemoveUnavailableProject(_)
+        | SidebarAction::ToggleUnavailableErrorDetails(_)
         | SidebarAction::ToggleProjects
         | SidebarAction::SetProjectsCollapsed(_)
         | SidebarAction::ToggleProject(_)
@@ -73,6 +76,14 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::WindowMenu
         | SidebarAction::OpenSettings
         | SidebarAction::OpenAutomations
+        | SidebarAction::EnterBotMode
+        | SidebarAction::ExitBotMode
+        | SidebarAction::ToggleBotsSection
+        | SidebarAction::BotSearchChanged(_)
+        | SidebarAction::OpenBot(_)
+        | SidebarAction::TogglePinBot { .. }
+        | SidebarAction::NewBot
+        | SidebarAction::AddBuiltinBot(_)
         | SidebarAction::OpenWork
         | SidebarAction::NextDecision
         | SidebarAction::NextFailed
@@ -555,10 +566,10 @@ impl FileList {
     pub(super) fn built(&self, count: usize) -> std::ops::Range<usize> {
         // A resize that makes every row fit stops the scrollable reporting
         // its size. Keep short lists whole even under the previous viewport.
-        if FILE_ROWS.content(count) <= FILE_DIALOG_MAX_HEIGHT {
+        if file_rows().content(count) <= FILE_DIALOG_MAX_HEIGHT {
             0..count
         } else {
-            FILE_ROWS.built(self.scroll.offset(), self.viewport(), count)
+            file_rows().built(self.scroll.offset(), self.viewport(), count)
         }
     }
 

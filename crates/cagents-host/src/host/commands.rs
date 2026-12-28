@@ -493,6 +493,15 @@ pub(super) fn accept(
             &origin,
             id,
         )?;
+        // Its mode, checked below, doesn't show an answer that lasts.
+        agent_execution::refuse_widened(
+            &registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            ceiling.as_ref(),
+            id,
+        )
+        .map_err(RunError::PermissionDenied)?;
         let (route, constraints) =
             existing_destination(host, &definition, &agent, ceiling.as_ref())?;
         existing_ceilings = constraints;
@@ -546,6 +555,7 @@ pub(super) fn accept(
         &run,
         launch,
         led,
+        ceiling.as_ref(),
     )?;
     if matches!(
         outcome,

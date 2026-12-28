@@ -6,7 +6,6 @@ use super::paused_goal::PausedGoals;
 use super::*;
 use std::time::{Duration, Instant};
 
-const COMMAND: &str = "goal";
 /// Codex refuses a longer objective.
 const MAX_OBJECTIVE: usize = 4_000;
 /// How long an idle Codex is given to begin its goal's next turn, which takes it
@@ -29,18 +28,9 @@ const NO_GOAL: &str = "No goal is set. Send /goal followed by what to finish.";
 
 pub(super) fn listed() -> chat::SlashCommand {
     chat::SlashCommand {
-        name: COMMAND.into(),
+        name: chat::GOAL_COMMAND.into(),
         description: "Give Codex a goal to keep working on; also pause, resume, clear".into(),
     }
-}
-
-/// What follows `/goal`, when `text` is that command.
-pub(super) fn arguments(text: &str) -> Option<&str> {
-    let rest = text.trim().strip_prefix('/')?;
-    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-    let (name, arguments) = rest.split_at(end);
-    name.eq_ignore_ascii_case(COMMAND)
-        .then(|| arguments.trim_start())
 }
 
 #[derive(Clone)]
@@ -139,6 +129,10 @@ pub(super) struct Goals {
     /// Which goals were paused so and have yet to go on, for the next opening
     /// should this chat close first.
     pub(super) own_pauses: PausedGoals,
+    /// Whose stop, as a pause's origin, came while the chat opened and no goal
+    /// rested here yet. It is applied once Codex has told of the goal, unless
+    /// the person had Codex work again before that.
+    early_stop: Option<&'static str>,
     /// Codex didn't tell whether the last server left one.
     pub(super) unread: bool,
     /// The goal the last process paused while the permission mode changed, as
@@ -218,6 +212,11 @@ impl Goals {
 
     pub(super) fn forget_resting(&mut self) {
         self.resting = None;
+    }
+
+    /// What the person starts now is no longer what that stop was for.
+    pub(super) fn forget_early_stop(&mut self) {
+        self.early_stop = None;
     }
 
     /// `message`, which ends the resume, with what became of a goal that rests.
@@ -672,10 +671,10 @@ impl Codex {
     pub(super) fn change_goal_model(&mut self, step: &mut Step) {
         let settings = self.chosen_settings();
         match self.call(step, "thread/settings/update", settings, Pending::GoalModel) {
-            Ok(()) => step.events.push(Event::Status {
-                busy: self.activity.is_busy(),
-                detail: "Model/reasoning selection will apply from the goal's next turn".into(),
-            }),
+            Ok(()) => step.events.push(self.status_event(
+                self.activity.is_busy(),
+                "Model/reasoning selection will apply from the goal's next turn".into(),
+            )),
             Err(message) => self.goal_keeps_model(&message, step),
         }
     }
@@ -729,7 +728,7 @@ impl Codex {
                 "Codex is still answering the last /goal. Send this again in a moment.".into(),
             );
         }
-        let arguments = arguments(typed).ok_or("Not a /goal command")?;
+        let arguments = chat::goal_arguments(typed).ok_or("Not a /goal command")?;
         let call = match arguments.to_ascii_lowercase().as_str() {
             "" => Call::Get,
             "clear" => Call::Clear,
@@ -1147,6 +1146,7 @@ impl Codex {
                 // One whose chat closed before it could go on again still rests.
                 self.goals.resting = Some(left.clone());
             }
+            self.apply_early_stop(step);
             return self.attach_thread(step);
         }
         self.call(
@@ -1184,7 +1184,57 @@ impl Codex {
         {
             self.goals.own_pauses.note(thread, &result["goal"]);
         }
+        self.apply_early_stop(step);
         self.attach_thread(step)
+    }
+
+    /// Keeps the goal that now rests paused, where a stop came before Codex
+    /// had told of it. False where there was no such stop, or none rests.
+    fn apply_early_stop(&mut self, step: &mut Step) -> bool {
+        let Some(origin) = self.goals.early_stop.take() else {
+            return false;
+        };
+        self.keep_resting(origin, step)
+    }
+
+    /// As [`Self::apply_early_stop`], for a goal that Codex was never asked for
+    /// or didn't pause in time: one that goes on is paused now. `reported` says
+    /// that Codex has just told of it.
+    pub(super) fn stop_goal_once_known(&mut self, reported: bool, step: &mut Step) {
+        if !self.ready || !(reported || self.goals.heard || self.goals.waits()) {
+            return;
+        }
+        let Some(origin) = self.goals.early_stop else {
+            return;
+        };
+        if self.apply_early_stop(step) || !self.goals.goes_on() {
+            return;
+        }
+        // The turn that the stop interrupted. Any that the goal began since
+        // ends once Codex has paused it.
+        let turn = match &self.interrupted {
+            InterruptedTurn::Named(turn) => Some(turn.clone()),
+            InterruptedTurn::None | InterruptedTurn::Ended => None,
+        };
+        if turn.is_none() && self.turn().is_none() && self.held_stop != HeldStop::Waiting {
+            self.stop_queue();
+        }
+        if let Err(message) = self.pause_goal(turn, origin, step) {
+            step.events.push(not_paused(&message));
+        }
+    }
+
+    /// Leaves a goal that rests paused, for a stop. False where none does.
+    fn keep_resting(&mut self, origin: &str, step: &mut Step) -> bool {
+        let Some(goal) = self.goals.stay_paused() else {
+            return false;
+        };
+        // A stop of the daemon's own leaves it to go on at the next opening.
+        if origin == "user" {
+            self.forget_own_pause();
+        }
+        self.goal_reported(&goal, step);
+        true
     }
 
     /// Opens a chat whose goal Codex didn't pause, where the goal can go on at
@@ -1341,14 +1391,20 @@ impl Codex {
         stopped: Result<Step, String>,
         origin: &'static str,
     ) -> Result<Step, String> {
-        if let Some(goal) = self.goals.stay_paused() {
-            // A stop of the daemon's own leaves it to go on at the next opening.
-            if origin == "user" {
-                self.forget_own_pause();
-            }
+        let mut kept = Step::default();
+        // Until Codex has paused it, the goal may yet go on as the chat opens.
+        let pausing = self
+            .pending
+            .values()
+            .any(|pending| matches!(pending, Pending::LeftGoalPause { .. }));
+        if !pausing && self.keep_resting(origin, &mut kept) {
             let mut step = stopped.unwrap_or_default();
-            self.goal_reported(&goal, &mut step);
+            step.events.append(&mut kept.events);
             return Ok(step);
+        }
+        // The person's stop outlasts one of the daemon's.
+        if !self.ready && stopped.is_ok() && self.goals.early_stop != Some("user") {
+            self.goals.early_stop = Some(origin);
         }
         let withheld = self.withhold_goal();
         if !self.ready || !(withheld || self.goals.goes_on()) {
@@ -1356,7 +1412,7 @@ impl Codex {
         }
         // Between two of the goal's turns there is none to interrupt, and
         // the goal is all there is to stop.
-        let between = self.turn().is_none() && !self.starting_turn();
+        let between = self.turn().is_none() && self.held_stop != HeldStop::Waiting;
         let mut step = match stopped {
             Err(_) if between => Step::default(),
             stopped => stopped?,

@@ -371,9 +371,14 @@ def main():
             def request(self, frame, codex_home):
                 responses = super().request(frame, codex_home)
                 if retained and frame.get("method") == "initialize":
+                    # As Codex does, name the client that asks. It is another
+                    # version of cagents once an update takes the chat over.
+                    client = (frame.get("params") or {}).get("clientInfo") or {}
                     for response in responses:
                         if "result" in response:
-                            response["result"]["userAgent"] = f"cagents/{FIXTURE_VERSION} offline rehearsal"
+                            response["result"]["userAgent"] = (
+                                f"cagents/{FIXTURE_VERSION} (offline rehearsal) unknown "
+                                f"({client.get('name')}; {client.get('version')})")
                 params = frame.get("params") or {}
                 record("request", method=frame.get("method"), request_id=frame.get("id"),
                        socket=str(path), parent=params.get("threadId") == self.thread,

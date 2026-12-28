@@ -1,6 +1,10 @@
 use super::*;
 
 impl Adapter for Codex {
+    fn provider(&self) -> Option<crate::agent::Provider> {
+        Some(crate::agent::Provider::Codex)
+    }
+
     fn trust_project(&mut self, trust: crate::project_trust::CodexTrust) {
         // What the launch names stands, except where the project's limits come
         // first. A resumed thread keeps its own.
@@ -39,6 +43,10 @@ impl Adapter for Codex {
                 service_tier: self.idle_retirement.launch_tier.clone(),
             });
         super::super::ProviderMetadata::Codex { idle_policy }
+    }
+
+    fn mode_tells_all(&self) -> bool {
+        self.confirmed_policy.has_no_own_profile()
     }
 
     fn thread_loaded(&self) -> bool {
@@ -119,7 +127,7 @@ impl Adapter for Codex {
             && !self.queue_stale
             && !self.awaits_answer()
             && self.requests.is_empty()
-            && self.execution.is_none()
+            && self.execution.is_empty()
     }
 
     fn mode_pending(&self) -> bool {
@@ -227,14 +235,16 @@ impl Adapter for Codex {
         let inactive = crate::chat::runtime::RUN_NO_LONGER_ACTIVE;
         let execution = self
             .execution
-            .as_ref()
+            .active()
             .filter(|execution| execution.run == run)
             .ok_or(inactive)?;
         let mut step = Step::default();
-        if let Some(turn) = execution.turn.clone() {
+        if let Some(turn) = execution.meta.turn.clone() {
+            self.clear_held_stop();
             self.send_interrupt(turn, &mut step)?;
+            self.publish_stopping(&mut step);
         } else if self.starting_turn() {
-            self.held_stop = HeldStop::Waiting;
+            self.hold_stop(HeldStopTarget::Turn, &mut step);
         } else {
             return Err(inactive.into());
         }
@@ -343,7 +353,7 @@ impl Adapter for Codex {
     }
 
     fn compaction_pending(&self) -> bool {
-        self.compaction_starting
+        self.compaction.pending()
             || self
                 .pending
                 .values()
@@ -357,12 +367,23 @@ impl Adapter for Codex {
             || self.unwanted_turn_runs()
     }
 
+    fn stop_reach(&self) -> StopReach {
+        if self.turn().is_some() && self.interrupted_turn.as_deref() == self.turn() {
+            StopReach::Reached
+        } else if self.stop_unconfirmed() {
+            StopReach::Open
+        } else {
+            StopReach::Missed
+        }
+    }
+
     fn outcome_deadline(&self) -> Option<std::time::Instant> {
         let stop = self.goal_stop_deadline();
         self.switch_deadline()
             .into_iter()
             .chain(self.quiet_deadline())
             .chain(self.fork_deadline())
+            .chain(self.edit_due())
             .chain(self.left_goal_deadline())
             .chain(stop)
             .min()
@@ -373,7 +394,8 @@ impl Adapter for Codex {
             .give_up_goal_stop(now)
             .or_else(|| self.give_up_left_goal(now))
             .or_else(|| self.quiet_enough(now))
-            .or_else(|| self.fork_overdue(now));
+            .or_else(|| self.fork_overdue(now))
+            .or_else(|| self.edit_overdue(now));
         let mut step = if let Some(mut step) = settled {
             self.set_goal_going(&mut step);
             self.keep_back(&mut step);
@@ -390,7 +412,7 @@ impl Adapter for Codex {
     }
 
     fn compacting(&self) -> bool {
-        self.compaction_item.as_ref().is_some_and(|(turn, _)| {
+        self.compaction.running().is_some_and(|(turn, _)| {
             self.activity.is_busy() && self.turn_boundary.current() == Some(turn)
         })
     }
@@ -476,7 +498,7 @@ impl Adapter for Codex {
                     pending,
                     Pending::Turn { .. }
                         | Pending::QueueAdd(_)
-                        | Pending::QueueStart(..)
+                        | Pending::QueueStart { .. }
                         | Pending::QueueList(_)
                         | Pending::LoginRecovery { .. }
                 )
@@ -492,16 +514,19 @@ impl Adapter for Codex {
         command: Command,
     ) -> Result<Step, String> {
         self.has_mode_for(&command)?;
-        let (
-            None,
-            Command::Prompt {
-                text,
-                attachments,
-                mode: mode @ PromptMode::Send,
-            },
-        ) = (&self.execution, command)
+        run_execution::admit_run(
+            "Codex",
+            &command,
+            self.execution.is_active() || self.activity.is_busy(),
+            false,
+        )?;
+        let Command::Prompt {
+            text,
+            attachments,
+            mode,
+        } = command
         else {
-            return Err("A correlated Codex run requires one idle direct prompt".into());
+            unreachable!("admit_run only accepts a direct Send prompt");
         };
         if !self.ready {
             return Err("Codex native connection is not ready".into());
@@ -512,6 +537,7 @@ impl Adapter for Codex {
         self.keeps_another()?;
         self.send_prompt(text, attachments, mode, &mut step)?;
         self.relinquish_compaction(&mut step);
+        self.goals.forget_early_stop();
         let request = sent_request(&step, "turn/start")?;
         // Codex saves this with the message, so the turn can still be found
         // once this process, which numbers its requests, is gone.
@@ -524,19 +550,15 @@ impl Adapter for Codex {
             frame["params"]["clientUserMessageId"] = json!(message);
         }
         self.submissions.renamed(&request, &message);
-        self.execution = Some(Execution {
+        self.execution.start(
             run,
-            request: request.clone(),
-            turn: None,
-            early: BTreeMap::new(),
-        });
-        step.events.insert(
-            0,
-            RunActivity::Started {
-                key: format!("codex:{message}"),
-            }
-            .event(run),
+            Execution {
+                request: request.clone(),
+                turn: None,
+                early: BTreeMap::new(),
+            },
         );
+        run_execution::publish_started(run, format!("codex:{message}"), &mut step.events);
         self.keep_back(&mut step);
         Ok(step)
     }
@@ -545,11 +567,16 @@ impl Adapter for Codex {
         self.initializing = true;
         self.ready = false;
         self.attached = false;
+        self.disconnected = false;
+        self.queue_starting = false;
         self.call(&mut step, "initialize", json!({"clientInfo":{"name":"cagents","title":"cagents native chat","version":crate::build_version::PRODUCT},"capabilities":{"experimentalApi":true}}), Pending::Initialize)?;
         Ok(step)
     }
     fn initialization_pending(&self) -> bool {
         self.initializing
+    }
+    fn branch_before(&mut self, item: &str, name: &str) -> Result<Step, String> {
+        self.edit_before(item, name)
     }
     fn stop_task(&mut self, item: &str) -> Result<Step, String> {
         self.stop_terminal(item)
@@ -559,6 +586,7 @@ impl Adapter for Codex {
         let mut step = Step::default();
         if !self.ready
             && !matches!(&command, Command::Answer { request_id, .. } if !self.requests.contains_key(request_id))
+            && !matches!(&command, Command::Interrupt)
         {
             return Err("Codex native connection is not ready".into());
         }
@@ -572,6 +600,13 @@ impl Adapter for Codex {
                 | Command::StartQueued { .. }
                 | Command::ResumeAfterLogin { .. }
         );
+        // A bare `/goal` only asks for it.
+        let asks_for_goal = match &command {
+            Command::Prompt { text, .. } | Command::Slash { command: text } => {
+                chat::goal_arguments(text) == Some("")
+            }
+            _ => false,
+        };
         if competing_input || matches!(command, Command::Compact | Command::Branch { .. }) {
             self.takes_work(&command)?;
         }
@@ -579,31 +614,83 @@ impl Adapter for Codex {
             // What the composer sends while Codex works arrives as a message, and
             // one that waited out the turn as a prompt.
             Command::Prompt { text, attachments, .. }
-                if goal::arguments(&text).is_some() => self.goal_command(&text, &attachments, &mut step)?,
+                if chat::goal_arguments(&text).is_some() => self.goal_command(&text, &attachments, &mut step)?,
             Command::Prompt { text, attachments, mode: PromptMode::Send }
                 if attachments.is_empty() && self.goes_on_with_goal(&text) => self.go_on_with_goal(text, &mut step)?,
             Command::Prompt { text, attachments, mode } => self.send_prompt(text, attachments, mode, &mut step)?,
-            // Only the exact start reply names this request's turn, so a Stop
-            // asked before a turn is known waits for that reply.
+            // Only the exact start/attach/history/compact/queue-start reply
+            // names this turn, so a Stop pressed before a turn ID is known
+            // waits for that work and drops if it ends first.
             Command::Interrupt => {
+                if self.disconnected {
+                    return Err("Codex native connection is not ready".into());
+                }
                 self.goals.keep_turn();
-                self.interrupted = match self.turn().map(str::to_owned) {
-                    Some(turn) => {
-                        self.send_interrupt(turn.clone(), &mut step)?;
-                        InterruptedTurn::Named(turn)
-                    }
-                    None if self.starting_turn() => {
-                        self.held_stop = HeldStop::Waiting;
-                        InterruptedTurn::None
-                    }
-                    // First, as it also keeps what it withholds from being sent.
-                    None if self.withhold_text_for_goal() => InterruptedTurn::None,
-                    // The turn has stopped, and what was written since is
-                    // about to start the next.
-                    None if self.stopped.as_ref().is_some_and(|stopped| !stopped.written.is_empty())
-                        && !self.pending.values().any(|pending| matches!(pending, Pending::QueueStart(..))) => InterruptedTurn::Ended,
-                    None => return Err("There is no known active Codex turn to interrupt".into()),
-                };
+                if self.held_stop == HeldStop::Waiting {
+                    self.publish_stopping(&mut step);
+                } else {
+                    self.interrupted = match self.turn().map(str::to_owned) {
+                        Some(turn) => {
+                            self.clear_held_stop();
+                            self.send_interrupt(turn.clone(), &mut step)?;
+                            self.publish_stopping(&mut step);
+                            InterruptedTurn::Named(turn)
+                        }
+                        None if self.starting_turn() => {
+                            self.hold_stop(HeldStopTarget::Turn, &mut step);
+                            InterruptedTurn::None
+                        }
+                        None if !self.ready => {
+                            let target = if self.attached && self.history_can_name_turn() {
+                                HeldStopTarget::History
+                            } else if self.attached && self.compaction.pending() {
+                                HeldStopTarget::Compact {
+                                    previous_turn: self.latest_turn.clone(),
+                                }
+                            } else if self.attached
+                                && (self.pending_queue_start().is_some() || self.queue_starting)
+                            {
+                                HeldStopTarget::QueueStart {
+                                    request: self.pending_queue_start(),
+                                }
+                            } else {
+                                HeldStopTarget::Startup
+                            };
+                            self.hold_stop(target, &mut step);
+                            InterruptedTurn::None
+                        }
+                        None if self.compaction.pending() => {
+                            self.hold_stop(
+                                HeldStopTarget::Compact {
+                                    previous_turn: self.latest_turn.clone(),
+                                },
+                                &mut step,
+                            );
+                            InterruptedTurn::None
+                        }
+                        None if self.pending_queue_start().is_some() || self.queue_starting => {
+                            let request = self.pending_queue_start();
+                            self.hold_stop(HeldStopTarget::QueueStart { request }, &mut step);
+                            InterruptedTurn::None
+                        }
+                        None if self.history_can_name_turn() => {
+                            self.hold_stop(HeldStopTarget::History, &mut step);
+                            InterruptedTurn::None
+                        }
+                        // First, as it also keeps what it withholds from being sent.
+                        None if self.withhold_text_for_goal() => InterruptedTurn::None,
+                        // The turn has stopped, and what was written since is
+                        // about to start the next.
+                        None if self
+                            .stopped
+                            .as_ref()
+                            .is_some_and(|stopped| !stopped.written.is_empty()) =>
+                        {
+                            InterruptedTurn::Ended
+                        }
+                        None => return Err("There is no known active Codex turn to interrupt".into()),
+                    };
+                }
                 self.stop_queue();
             }
             // The client's form of the model's own `interrupt_agent`: a child
@@ -639,11 +726,25 @@ impl Adapter for Codex {
                         id.clone(),
                         Pending::QueueDelete { id, since: now },
                     ),
-                    Command::StartQueued { id } => (
-                        "thread/queue/start",
-                        id,
-                        Pending::QueueStart(now, None),
-                    ),
+                    Command::StartQueued { id } => {
+                        if self.held_stop == HeldStop::Waiting {
+                            self.clear_held_stop();
+                            self.publish_stop_cleared(&mut step);
+                        }
+                        self.queue_starting = false;
+                        (
+                            "thread/queue/start",
+                            id,
+                            Pending::QueueStart {
+                                since: now,
+                                auto_id: None,
+                                early_completed: BTreeSet::new(),
+                                terminal_ids_overflowed: false,
+                                saw_start: false,
+                                saw_completion: false,
+                            },
+                        )
+                    }
                     _ => unreachable!(),
                 };
                 self.call(&mut step, method, json!({"threadId":self.thread,"queuedSubmissionId":id}), pending)?;
@@ -665,6 +766,7 @@ impl Adapter for Codex {
             Command::ListBranches => self.history(&mut step, None)?,
             Command::Branch { id } => {
                 if self.activity.is_busy() || !self.direct_input { return Err("Fork requires an idle writable Codex conversation".into()); }
+                if self.edit_under_way() { return Err(chat::BRANCH_UNDER_WAY.into()); }
                 if id.as_ref().is_some_and(|id| !self.branch_points.iter().any(|point| &point.id == id)) { return Err("Choose a completed turn from this conversation".into()); }
                 let mut params = self.fork_params();
                 params["lastTurnId"] = json!(id);
@@ -712,8 +814,13 @@ impl Adapter for Codex {
             Command::Compact => {
                 if self.stop_unconfirmed() { return Err(STILL_STOPPING.into()); }
                 if !self.capabilities().compact || self.activity.is_busy() || self.compaction_admission_pending() { return Err("Codex compaction requires an idle, writable thread".into()); }
+                if self.held_stop == HeldStop::Waiting {
+                    self.clear_held_stop();
+                    self.publish_stop_cleared(&mut step);
+                }
+                self.queue_starting = false;
                 self.call(&mut step, "thread/compact/start", json!({"threadId":self.thread}), Pending::Compact)?;
-                self.compaction_starting = true;
+                self.compaction.request(self.next_id);
                 self.compaction_attribution_lost |= self.tracked_compaction.is_some();
                 self.tracked_compaction = Some(TrackedCompaction::default());
             }
@@ -743,13 +850,16 @@ impl Adapter for Codex {
                 let cursor = self.cursor.clone().ok_or("No earlier Codex history is available")?;
                 self.history(&mut step, Some(cursor))?;
             }
-            Command::Slash { command } if goal::arguments(&command).is_some() => self.goal_command(&command, &[], &mut step)?,
+            Command::Slash { command } if chat::goal_arguments(&command).is_some() => self.goal_command(&command, &[], &mut step)?,
             Command::Slash { .. } => return Err("Codex app-server has no TUI slash-command dispatcher; use the native model, compact, interrupt and prompt controls".into()),
             Command::DismissPermissionDenial { tool_use_id } => step.events.push(Event::PermissionDenialDismissed { tool_use_id }),
             Command::RefreshPermissions | Command::UpdatePermissionSettings { .. } => return Err("Permission rule settings are available for Claude sessions".into()),
         }
         if competing_input {
             self.relinquish_compaction(&mut step);
+            if !asks_for_goal {
+                self.goals.forget_early_stop();
+            }
         }
         self.keep_back(&mut step);
         self.tell_next_mode(&mut step);
@@ -990,7 +1100,16 @@ impl Codex {
         let client = uuid::Uuid::new_v4().to_string();
         match mode {
             PromptMode::Send => {
-                self.held_stop = HeldStop::None;
+                let was_stopping = self.stopping_turn();
+                self.clear_held_stop();
+                self.interrupted_turn = None;
+                self.queue_starting = false;
+                if was_stopping && !self.is_child {
+                    step.events.push(Event::Status {
+                        busy: true,
+                        detail: "Waiting for provider turn".into(),
+                    });
+                }
                 let mut params =
                     json!({"threadId":self.thread,"clientUserMessageId":client,"input":input});
                 if self.selection_dirty {

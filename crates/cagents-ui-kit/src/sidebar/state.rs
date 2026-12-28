@@ -1,4 +1,103 @@
+use std::cell::OnceCell;
+
 use super::*;
+use crate::model::{CardKind, TerminalId};
+
+/// Where the window's channels and projects put its chats: what
+/// [`SidebarState::chat_rows`] looks up for each, indexed once for a whole
+/// refresh. Each index is built when a chat first needs it, so a refresh with
+/// nothing to tell of builds none.
+pub struct ChatPlaces<'a> {
+    durable: &'a crate::model::WorkspaceState,
+    projects: &'a [SidebarProject],
+    conversations: OnceCell<Conversations>,
+    roots: OnceCell<HashMap<&'a Path, Option<Checkout<'a>>>>,
+}
+
+/// A worktree or a Folder's root, with its project and its path.
+type Checkout<'a> = (&'a SidebarProject, WorktreeId, &'a Path);
+
+struct Conversations {
+    /// The conversation of each open chat.
+    chats: HashMap<CardId, TerminalId>,
+    /// The project whose channels hold a conversation, through any open card
+    /// of it. `None` where channels of two projects do.
+    channels: HashMap<TerminalId, Option<ProjectId>>,
+}
+
+impl<'a> ChatPlaces<'a> {
+    pub fn new(durable: &'a crate::model::WorkspaceState, projects: &'a [SidebarProject]) -> Self {
+        Self {
+            durable,
+            projects,
+            conversations: OnceCell::new(),
+            roots: OnceCell::new(),
+        }
+    }
+
+    fn conversations(&self) -> &Conversations {
+        self.conversations.get_or_init(|| {
+            let mut chats = HashMap::new();
+            let mut terminals = HashMap::new();
+            for card in self.durable.cards.iter() {
+                if !card.existence.is_open() {
+                    continue;
+                }
+                match &card.kind {
+                    CardKind::Chat(session) => {
+                        chats.insert(card.id, session.id);
+                    }
+                    CardKind::Terminal(session) => {
+                        terminals.insert(card.id, session.id);
+                    }
+                    _ => {}
+                }
+            }
+            let mut channels = HashMap::new();
+            for channel in &self.durable.channels {
+                for card in &channel.cards {
+                    let Some(conversation) = chats.get(card).or_else(|| terminals.get(card)) else {
+                        continue;
+                    };
+                    let holder = channels
+                        .entry(*conversation)
+                        .or_insert(Some(channel.project_id));
+                    if *holder != Some(channel.project_id) {
+                        *holder = None;
+                    }
+                }
+            }
+            Conversations { chats, channels }
+        })
+    }
+
+    /// The checkout whose own path is `path`, or `None` if it is no row's. One
+    /// two rows share is `Some(None)`: it places nothing, as in the attention
+    /// fold.
+    fn checkout_at(&self, path: &Path) -> Option<Option<Checkout<'a>>> {
+        let roots = self.roots.get_or_init(|| {
+            let mut roots = HashMap::new();
+            for project in self.projects {
+                for (worktree, root) in attention_roots(project) {
+                    roots
+                        .entry(root)
+                        .and_modify(|owner| *owner = None)
+                        .or_insert(Some((project, worktree, root)));
+                }
+            }
+            roots
+        });
+        roots.get(path).copied()
+    }
+
+    /// The checkout `worktree` of `project`, if the sidebar still has it.
+    fn checkout(&self, project: ProjectId, worktree: WorktreeId) -> Option<Checkout<'a>> {
+        let project = self.projects.iter().find(|entity| entity.id == project)?;
+        attention_roots(project)
+            .find(|(id, _)| *id == worktree)
+            .map(|(id, root)| (project, id, root))
+    }
+}
 
 /// How many worktrees' views are kept for going back to.
 const PARKED_VIEWS: usize = 64;
@@ -103,8 +202,8 @@ impl SidebarState {
         self.nav.lists_panes(project)
     }
 
-    /// What the list draws under `project`'s heading besides its channels,
-    /// and so whether pressing the heading has anything to fold.
+    /// What the list draws under `project`'s heading, and so whether pressing
+    /// the heading has anything to fold.
     pub fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
         self.nav.listed_under(project)
     }
@@ -230,7 +329,7 @@ impl SidebarState {
     pub fn hover_list(&mut self, model: &SidebarModel, compact: bool, over: bool) {
         if !over {
             self.release_list_hold();
-        } else if !self.list_hovered && !model.projects.is_empty() {
+        } else if !self.list_hovered && model.has_filtered_rows() {
             // A list still loading holds nothing worth keeping; the pointer's
             // next move over the loaded list takes the hold.
             self.list_hovered = true;
@@ -301,7 +400,7 @@ impl SidebarState {
     ) -> impl Iterator<Item = InProgressRow<'a>> {
         self.nav
             .in_progress_open
-            .then(|| in_progress_rows(&model.projects, &self.nav, compact))
+            .then(|| in_progress_rows(&model.projects, &model.other_folders, &self.nav, compact))
             .into_iter()
             .flatten()
     }
@@ -453,9 +552,12 @@ impl SidebarState {
     }
 
     pub fn reveal_project(&mut self, project: ProjectId) {
-        if self.nav.collapsed_projects.contains(&project) {
-            self.nav.collapsed_projects.remove(&project);
-        }
+        self.expand_project(project);
+        self.show_every_row();
+    }
+
+    /// Drops the search and the filter, for a row they hide.
+    pub fn show_every_row(&mut self) {
         if !self.nav.query.is_empty() {
             self.nav.query.clear();
         }
@@ -554,6 +656,12 @@ impl SidebarState {
                     .map(|channel| SelectionRow::Channel(channel.id))
                     .chain(project.panes.iter().map(|card| SelectionRow::Card(card.id)))
             })
+            .chain(
+                model
+                    .other_folders
+                    .iter()
+                    .map(|card| SelectionRow::Card(card.id)),
+            )
             .collect();
         if self
             .nav
@@ -667,6 +775,13 @@ impl SidebarState {
     pub fn set_worktrees_with_panes(&mut self, worktrees: BTreeSet<(ProjectId, WorktreeId)>) {
         if self.nav.worktrees_with_panes != worktrees {
             self.nav.worktrees_with_panes = worktrees;
+        }
+    }
+
+    /// Replaces the projects that can't be read and have panes open.
+    pub fn set_unreadable_with_panes(&mut self, projects: BTreeSet<ProjectId>) {
+        if self.nav.unreadable_with_panes != projects {
+            self.nav.unreadable_with_panes = projects;
         }
     }
 
@@ -841,15 +956,12 @@ impl SidebarState {
     }
 
     /// Where `card`'s attention shows when no channel holds it and it
-    /// records no checkout of its own. A chat that failed before this window
-    /// opened has reported nothing here, so the workspace's filing of its
-    /// pane places it.
+    /// records no checkout of its own. An agent that has reported nothing
+    /// here, as one whose chat failed before this window opened, is where the
+    /// workspace files its pane.
     fn attention_place(&self, card: CardId) -> Option<(ProjectId, WorktreeId)> {
-        self.attention_owner(card).or_else(|| {
-            (self.failures.contains_key(&card) || self.usage_waits.contains(&card))
-                .then(|| self.pane_checkouts.get(&card).copied())
-                .flatten()
-        })
+        self.attention_owner(card)
+            .or_else(|| self.pane_checkouts.get(&card).copied())
     }
 
     /// Replaces the chats whose last run went wrong and was not dealt with
@@ -1064,8 +1176,7 @@ impl SidebarState {
     /// running; see [`Self::chat_rows`].
     pub fn background_rows(
         &self,
-        durable: &crate::model::WorkspaceState,
-        projects: &[SidebarProject],
+        places: &ChatPlaces<'_>,
     ) -> BTreeMap<
         ChatRow,
         Vec<(
@@ -1074,8 +1185,7 @@ impl SidebarState {
         )>,
     > {
         self.chat_rows(
-            durable,
-            projects,
+            places,
             self.card_backgrounds
                 .keys()
                 .filter_map(|&card| Some((card, self.card_background(card)?))),
@@ -1103,12 +1213,10 @@ impl SidebarState {
     /// for; see [`Self::chat_rows`].
     pub fn scheduled_rows(
         &self,
-        durable: &crate::model::WorkspaceState,
-        projects: &[SidebarProject],
+        places: &ChatPlaces<'_>,
     ) -> BTreeMap<ChatRow, Vec<&crate::chat::Schedule>> {
         self.chat_rows(
-            durable,
-            projects,
+            places,
             self.card_schedules
                 .keys()
                 .filter_map(|&card| Some((card, self.card_schedule(card)?))),
@@ -1124,93 +1232,54 @@ impl SidebarState {
     /// under.
     pub fn chat_rows<T: Copy>(
         &self,
-        durable: &crate::model::WorkspaceState,
-        projects: &[SidebarProject],
+        places: &ChatPlaces<'_>,
         chats: impl IntoIterator<Item = (CardId, T)>,
     ) -> BTreeMap<ChatRow, Vec<T>> {
         let mut rows = BTreeMap::<_, Vec<_>>::new();
         for (card, told) in chats {
+            let conversations = places.conversations();
             // Only a chat is told of here, so a card since handed to a
             // terminal is stale.
-            if !durable.cards.iter().any(|open| {
-                open.id == card
-                    && open.existence.is_open()
-                    && matches!(open.kind, crate::model::CardKind::Chat(_))
-            }) {
+            let Some(conversation) = conversations.chats.get(&card) else {
                 continue;
-            }
+            };
             // As the attention fold counts a conversation once, a chat whose
             // conversation any channel holds, through this card or another,
             // shows on that channel's row, which words its own; no worktree
             // row shows it. Channels of two projects place it
             // nowhere, as the fold refuses to.
-            let session = durable
-                .cards
-                .iter()
-                .find(|open| open.id == card)
-                .and_then(|open| match &open.kind {
-                    crate::model::CardKind::Chat(session) => Some(session.id.as_uuid()),
-                    _ => None,
-                });
-            let conversation = durable
-                .cards
-                .iter()
-                .filter(|open| {
-                    open.id == card
-                        || open.existence.is_open()
-                            && match &open.kind {
-                                crate::model::CardKind::Chat(other) => {
-                                    Some(other.id.as_uuid()) == session
-                                }
-                                crate::model::CardKind::Terminal(other) => {
-                                    Some(other.id.as_uuid()) == session
-                                }
-                                _ => false,
-                            }
-                })
-                .map(|open| open.id)
-                .collect::<BTreeSet<_>>();
-            let channels = durable
-                .channels
-                .iter()
-                .filter(|channel| channel.cards.iter().any(|id| conversation.contains(id)))
-                .map(|channel| channel.project_id)
-                .collect::<BTreeSet<_>>();
-            match channels.len() {
-                0 => {}
-                1 => {
-                    rows.entry(ChatRow::Project(*channels.first().unwrap()))
+            if let Some(holder) = conversations.channels.get(conversation) {
+                if let Some(project) = holder {
+                    rows.entry(ChatRow::Project(*project))
                         .or_default()
                         .push(told);
-                    continue;
                 }
-                _ => continue,
+                continue;
             }
-            let placed = match durable.card_scopes.get(&card) {
-                Some(scope) => {
-                    let mut owners = projects.iter().flat_map(|project| {
-                        attention_roots(project)
-                            .filter(|(_, root)| *root == scope.as_path())
-                            .map(|(worktree, _)| (project.id, worktree))
-                    });
-                    // A path two rows share places nothing, as in the fold.
-                    owners.next().filter(|_| owners.next().is_none())
-                }
-                None => self
-                    .attention_owner(card)
-                    .or_else(|| self.pane_checkouts.get(&card).copied()),
+            let filed = || {
+                let (project, worktree) = self.pane_checkouts.get(&card).copied()?;
+                places.checkout(project, worktree)
             };
-            let Some((project, worktree)) = placed else {
-                continue;
+            // A path that is no row's own is where the workspace files it, as
+            // in the attention fold.
+            let placed = match places.durable.card_scopes.get(&card) {
+                Some(scope) => places.checkout_at(scope).unwrap_or_else(filed),
+                None => match self.attention_owner(card) {
+                    Some((project, worktree)) => places.checkout(project, worktree),
+                    None => filed(),
+                },
             };
-            let Some(entity) = projects.iter().find(|entity| entity.id == project) else {
-                continue;
+            // A pane outside every listed project has its own row, and no
+            // other speaks for it.
+            if let Some(row) = self.attention_card_row(card) {
+                rows.entry(ChatRow::Card(row)).or_default().push(told);
             };
             // A Folder's root has no row; its header shows the root's chats
             // as it shows their activity.
-            let Some((_, root)) = attention_roots(entity).find(|(id, _)| *id == worktree) else {
+            let Some((entity, worktree, root)) = placed else {
                 continue;
             };
+            let project = entity.id;
             rows.entry(ChatRow::Worktree(project, worktree))
                 .or_default()
                 .push(told);
@@ -1222,9 +1291,6 @@ impl SidebarState {
             rows.entry(ChatRow::Project(project))
                 .or_default()
                 .push(told);
-            if let Some(row) = self.attention_card_row(card) {
-                rows.entry(ChatRow::Card(row)).or_default().push(told);
-            }
         }
         rows
     }
@@ -1415,9 +1481,16 @@ impl SidebarState {
     }
 
     /// The current pane row, while the list may draw one: a list without
-    /// pane rows redraws nothing when focus moves between panes.
+    /// pane rows redraws nothing when focus moves between panes. One outside
+    /// every listed project always has its row.
     pub(super) fn drawn_followed_card(&self) -> Option<CardId> {
-        self.followed_card.filter(|_| self.draws_pane_rows())
+        self.followed_card.filter(|followed| {
+            self.draws_pane_rows()
+                || self
+                    .projected_cards()
+                    .iter()
+                    .any(|card| card.card == *followed && card.project.is_none())
+        })
     }
 
     /// Whether the list draws `card`'s row as the current one.
@@ -1646,8 +1719,15 @@ impl SidebarState {
                     .retained_attention
                     .contains_key(&SelectionRow::Card(card.card))
             })
-            .map(|card| (card.card, (card.project, card.worktree)))
+            .filter_map(|card| Some((card.card, (card.project?, card.worktree))))
             .collect();
+        // A filing that is no row's own path, as the Git directory that stood
+        // for a main checkout, is where the workspace resolved it to. One two
+        // rows share is in neither.
+        let filed = |card: CardId, scope: &Path| match roots.get(scope) {
+            Some(owner) => *owner,
+            None => self.pane_checkouts.get(&card).copied(),
+        };
         let mut channels = BTreeMap::new();
         for &(card, project, channel) in &inputs.members {
             let owner = (project, channel);
@@ -1680,8 +1760,20 @@ impl SidebarState {
         // as current.
         let mut quiet = Vec::new();
         // Conversations with news that no loaded project could own. A quiet
-        // card of one must not give it a row the news could not.
+        // card of one must not file that news under its own project.
         let mut unowned = BTreeSet::new();
+        // The panes no loaded project holds, or which of two does is
+        // unclear. Their rows follow the projects, so each is still found.
+        let mut outside: Vec<(usize, _, CardId, bool, Option<Provider>)> = Vec::new();
+        let provider = |card: &attention_inputs::Card| {
+            card.pane.provider().or_else(|| {
+                self.agent_activity
+                    .get(&card.id)
+                    .map(|entry| entry.activity.provider)
+            })
+        };
+        // Everything each conversation's cards have to show, for those.
+        let mut news: BTreeMap<_, AttentionSummary> = BTreeMap::new();
         for (position, card) in inputs.cards.iter().enumerate() {
             let resource = card.conversation;
             let summary = self.card_attention(card.id);
@@ -1697,14 +1789,11 @@ impl SidebarState {
                 quiet.push((position, card, resource));
                 continue;
             }
+            news.entry(resource).or_default().union(summary);
             let owner = if let Some(channel) = channels.get(&card.id) {
                 channel.map(|owner| owner.0)
             } else if let Some(scope) = &card.scope {
-                roots
-                    .get(scope.as_path())
-                    .copied()
-                    .flatten()
-                    .map(|owner| owner.0)
+                filed(card.id, scope).map(|owner| owner.0)
             } else {
                 self.attention_place(card.id)
                     .map(|owner| owner.0)
@@ -1712,6 +1801,16 @@ impl SidebarState {
             };
             let Some(owner) = owner.filter(|owner| loaded.contains(owner)) else {
                 unowned.insert(resource);
+                card_resources.insert(card.id, resource);
+                if !channels.contains_key(&card.id) && card.pane.is_pane() {
+                    outside.push((
+                        position,
+                        resource,
+                        card.id,
+                        card.pane.is_terminal(),
+                        provider(card),
+                    ));
+                }
                 continue;
             };
             // A channel's pane is opened, read and cleared from its channel
@@ -1721,7 +1820,7 @@ impl SidebarState {
             let worktree = if channels.contains_key(&card.id) {
                 None
             } else if let Some(scope) = &card.scope {
-                roots.get(scope.as_path()).copied().flatten()
+                filed(card.id, scope)
             } else {
                 self.attention_place(card.id).or_else(|| {
                     kept.get(&card.id)
@@ -1738,17 +1837,12 @@ impl SidebarState {
             if channels.contains_key(&card.id) {
                 channeled.insert(resource);
             } else if card.pane.is_pane() && seen.insert(resource) {
-                let provider = card.pane.provider().or_else(|| {
-                    self.agent_activity
-                        .get(&card.id)
-                        .map(|e| e.activity.provider)
-                });
                 panes.push((
                     position,
                     resource,
                     card.id,
                     card.pane.is_terminal(),
-                    provider,
+                    provider(card),
                 ));
             }
             conversations
@@ -1769,9 +1863,9 @@ impl SidebarState {
         }
         // A conversation none of whose cards has anything to show still has
         // a pane, which the list names while its checkout is hidden. Only
-        // the checkout its cards are open in can place it: the recorded
-        // scope, or else the one the workspace files the launch directory
-        // under, as for a plain terminal opened in a checkout.
+        // the checkout its cards are open in can place it in a project: the
+        // recorded scope, or else the one the workspace files the launch
+        // directory under, as for a plain terminal opened in a checkout.
         let mut idle: BTreeMap<_, Option<(ProjectId, Option<WorktreeId>)>> = BTreeMap::new();
         for &(position, card, resource) in &quiet {
             if conversations.contains_key(&resource) || unowned.contains(&resource) {
@@ -1785,11 +1879,18 @@ impl SidebarState {
                 continue;
             }
             let placed = match &card.scope {
-                Some(scope) => roots.get(scope.as_path()).copied().flatten(),
+                Some(scope) => filed(card.id, scope),
                 None => self.pane_checkouts.get(&card.id).copied(),
             };
             let Some((owner, worktree)) = placed.filter(|owner| loaded_worktrees.contains(owner))
             else {
+                outside.push((
+                    position,
+                    resource,
+                    card.id,
+                    card.pane.is_terminal(),
+                    provider(card),
+                ));
                 continue;
             };
             idle.entry(resource)
@@ -1804,24 +1905,19 @@ impl SidebarState {
                 })
                 .or_insert(Some((owner, Some(worktree))));
             if seen.insert(resource) {
-                let provider = card.pane.provider().or_else(|| {
-                    self.agent_activity
-                        .get(&card.id)
-                        .map(|e| e.activity.provider)
-                });
                 panes.push((
                     position,
                     resource,
                     card.id,
                     card.pane.is_terminal(),
-                    provider,
+                    provider(card),
                 ));
             }
         }
         panes.sort_by_key(|(position, ..)| *position);
         let mut cards = Vec::new();
         let mut rows = BTreeMap::new();
-        for (_, resource, card, terminal, provider) in panes {
+        for (position, resource, card, terminal, provider) in panes {
             if channeled.contains(&resource) {
                 continue;
             }
@@ -1831,13 +1927,45 @@ impl SidebarState {
                     Some((project, worktree, AttentionSummary::default()))
                 })
             else {
+                outside.push((position, resource, card, terminal, provider));
                 continue;
             };
             rows.insert(resource, card);
             cards.push(ProjectedCard {
                 card,
-                project,
+                project: Some(project),
                 worktree,
+                folder: None,
+                terminal,
+                provider,
+                summary,
+            });
+        }
+        outside.sort_by_key(|(position, ..)| *position);
+        for (position, resource, card, terminal, provider) in outside {
+            // Another card's row, in its project or here, already leads to
+            // the conversation.
+            if channeled.contains(&resource) || rows.contains_key(&resource) {
+                continue;
+            }
+            let summary = news.get(&resource).copied().unwrap_or_default();
+            // A sign-in or an install is no work in the folder it runs in.
+            // One the person dealt with keeps its row as any other does.
+            if inputs.cards[position].pane.is_errand()
+                && !summary.waits_on_user()
+                && !self
+                    .nav
+                    .retained_attention
+                    .contains_key(&SelectionRow::Card(card))
+            {
+                continue;
+            }
+            rows.insert(resource, card);
+            cards.push(ProjectedCard {
+                card,
+                project: None,
+                worktree: None,
+                folder: inputs.cards[position].folder().map(Path::to_path_buf),
                 terminal,
                 provider,
                 summary,
@@ -2653,6 +2781,20 @@ impl SidebarState {
         }
     }
 
+    pub fn bot_mode(&self) -> bool {
+        self.nav.bot_mode
+    }
+
+    pub fn set_bot_mode(&mut self, active: bool) {
+        if self.nav.bot_mode != active {
+            let nav = &mut *self.nav;
+            nav.bot_mode = active;
+            if !active {
+                nav.bot_query.clear();
+            }
+        }
+    }
+
     pub fn project_expanded(&self, project: ProjectId) -> bool {
         self.nav.project_expanded(project)
     }
@@ -2689,6 +2831,28 @@ impl SidebarState {
                 } else {
                     self.in_progress_fold_pending = true;
                     self.fold_in_progress();
+                }
+            }
+            SidebarAction::EnterBotMode => {
+                self.release_rows();
+                if !self.nav.bot_mode {
+                    self.nav.bot_mode = true;
+                }
+            }
+            SidebarAction::ExitBotMode => {
+                self.release_rows();
+                if self.nav.bot_mode || !self.nav.bot_query.is_empty() {
+                    let nav = &mut *self.nav;
+                    nav.bot_mode = false;
+                    nav.bot_query.clear();
+                }
+            }
+            SidebarAction::ToggleBotsSection => {
+                self.nav.bots_collapsed = !self.nav.bots_collapsed;
+            }
+            SidebarAction::BotSearchChanged(query) => {
+                if self.nav.bot_query != *query {
+                    self.nav.bot_query.clone_from(query);
                 }
             }
             SidebarAction::ToggleControls => {
@@ -2946,13 +3110,18 @@ impl SidebarState {
                     paths: paths.clone(),
                 });
             }
-            SidebarAction::RequestAbortOperation { key, kind } => {
+            SidebarAction::RequestAbortOperation {
+                key,
+                kind,
+                extra_changed_files,
+            } => {
                 if !self.is_active_worktree(key) {
                     return;
                 }
                 self.git_confirmation = Some(GitConfirmation::AbortOperation {
                     key: key.clone(),
                     kind: *kind,
+                    extra_changed_files: *extra_changed_files,
                 });
             }
             SidebarAction::StashesRead { key, stashes } => {
@@ -3001,6 +3170,18 @@ impl SidebarState {
             SidebarAction::ToggleGitOutput { .. } => {
                 self.git_output_shown = !self.git_output_shown;
             }
+            SidebarAction::ToggleProjectErrorDetails(project_id) => {
+                let nav = &mut *self.nav;
+                if !nav.expanded_error_details.remove(project_id) {
+                    nav.expanded_error_details.insert(*project_id);
+                }
+            }
+            SidebarAction::ToggleUnavailableErrorDetails(repository) => {
+                let nav = &mut *self.nav;
+                if !nav.expanded_unavailable_details.remove(repository) {
+                    nav.expanded_unavailable_details.insert(repository.clone());
+                }
+            }
             SidebarAction::CancelPublish { .. } | SidebarAction::Push { .. } => self.publish = None,
             SidebarAction::TogglePullChoice { key } => {
                 self.pull_choice = match self.pull_choice.take() {
@@ -3047,6 +3228,7 @@ impl SidebarState {
             | SidebarAction::RefreshProject { .. }
             | SidebarAction::RetryUnavailableProject(_)
             | SidebarAction::RemoveUnavailableProject(_)
+            | SidebarAction::CloseProjectPanes { .. }
             | SidebarAction::RefreshWorktree { .. }
             | SidebarAction::CreatePullRequest { .. }
             | SidebarAction::OpenSettings
@@ -3086,7 +3268,19 @@ impl SidebarState {
             | SidebarAction::MarkDone(_)
             | SidebarAction::DeleteRow(_)
             | SidebarAction::DeleteSelectedRows
-            | SidebarAction::ClearRowSelection => {}
+            | SidebarAction::ClearRowSelection
+            | SidebarAction::OpenBot(_)
+            | SidebarAction::TogglePinBot { .. }
+            | SidebarAction::NewBot
+            | SidebarAction::AddBuiltinBot(_) => {}
+        }
+    }
+
+    /// Collapses any open technical-error details disclosure for `project_id`.
+    pub fn clear_project_error_details(&mut self, project_id: ProjectId) {
+        // Checked first, as a mutable borrow counts as a change to the list.
+        if self.nav.expanded_error_details.contains(&project_id) {
+            self.nav.expanded_error_details.remove(&project_id);
         }
     }
 }

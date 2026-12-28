@@ -20,6 +20,8 @@ struct Known {
     source: Source,
     text: String,
     room: Room,
+    /// The typography `cut` was measured in.
+    typography: u64,
     cut: bool,
     open: bool,
 }
@@ -149,7 +151,7 @@ fn is_cut(text: &str, width: f32) -> bool {
     paragraph(
         text,
         width,
-        design::TEXT_CAPTION,
+        design::text_caption(),
         text::LineHeight::default(),
     )
     .buffer()
@@ -207,6 +209,7 @@ impl Cagents {
         if self.chrome_ui.open_popup() != Some(chrome_ui::Popup::Notices) {
             return;
         }
+        let typography = design::typography_epoch();
         let mut before = std::mem::take(&mut self.chrome_ui.notice_details.known);
         let known = self
             .shown_notice_details()
@@ -219,12 +222,13 @@ impl Cagents {
                 match kept.map(|index| before.swap_remove(index)) {
                     Some(known) => Known {
                         source: shown.source,
-                        cut: if known.room == shown.room {
+                        cut: if known.room == shown.room && known.typography == typography {
                             known.cut
                         } else {
                             measure(&known.text)
                         },
                         room: shown.room,
+                        typography,
                         ..known
                     },
                     None => Known {
@@ -232,6 +236,7 @@ impl Cagents {
                         cut: measure(&shown.text),
                         text: shown.text.into_owned(),
                         room: shown.room,
+                        typography,
                         open: false,
                     },
                 }

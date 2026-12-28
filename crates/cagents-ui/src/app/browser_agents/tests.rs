@@ -753,6 +753,8 @@ fn run_page(app: &mut Cagents, card: CardId, profile: Option<crate::browser::Pro
             address_error: false,
             unverified: false,
             cut_off: false,
+            waiting: false,
+            elsewhere: false,
             cursor: None,
             load_state: None,
             title: None,
@@ -764,6 +766,7 @@ fn run_page(app: &mut Cagents, card: CardId, profile: Option<crate::browser::Pro
             profile,
             agent_connected: false,
             opener: None,
+            kept: None,
         })),
     );
 }
@@ -1055,6 +1058,23 @@ fn a_page_its_agent_left_warns_of_the_agents_code_until_the_person_loads_it_anew
             "Ada has finished, but code it ran on this page may still be running and could see what you type. Reload before entering anything private."
         )
     );
+    // In another window the person may load anything in it, unseen here.
+    drop(app.update(Message::BrowserReload(card)));
+    app.browser_document_started(card, Reload);
+    assert_eq!(app.agent_code_warning(card, browser), None);
+    report(
+        &mut app,
+        card,
+        crate::browser::BrowserEvent::Elsewhere(true),
+    );
+    // While it is there, this pane has no page to warn about.
+    assert_eq!(app.agent_code_warning(card, browser), None);
+    report(
+        &mut app,
+        card,
+        crate::browser::BrowserEvent::Elsewhere(false),
+    );
+    assert!(app.agent_code_warning(card, browser).is_some());
     // An address the person opens ends it once its document arrives; a
     // link or going back doesn't.
     if let Some(CardRuntime::Browser(runtime)) = app.cards.get_mut(&card) {
@@ -1730,4 +1750,153 @@ fn browser_agent_label_never_falls_back_to_bare_browser() {
             "{unusable:?}"
         );
     }
+}
+
+/// Lists `card` in a view whose pane for it is at `url`, where another window
+/// went, and has the window take that in.
+#[cfg(target_os = "linux")]
+fn goes_elsewhere_in_another_window(app: &mut Cagents, card: CardId, url: &Url) {
+    let mut pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
+    let CardKind::Browser(session) = &mut pane.kind else {
+        unreachable!()
+    };
+    session.current_url = url.clone();
+    session.history.push(url.clone());
+    session.history_index = session.history.len() - 1;
+    let channel = crate::model::ChannelId::new();
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(crate::model::ProjectChannel {
+            id: channel,
+            project_id: crate::model::ProjectId::new(),
+            title: "Preview".into(),
+            title_source: Default::default(),
+            ordinal: 1,
+            shared: true,
+            cards: vec![card],
+            focused: None,
+            checkout: None,
+        });
+    let mut view = View::empty(channel);
+    view.panes.push(pane);
+    drop(app.project_shared_view(&view, &HashSet::from([card])));
+}
+
+/// Where the engine was told since the last look that `card`'s tab went.
+#[cfg(target_os = "linux")]
+fn follows(app: &Cagents, card: CardId) -> Vec<Url> {
+    let Some(CardRuntime::Browser(browser)) = app.cards.get(&card) else {
+        panic!("the pane must not open its page again");
+    };
+    std::iter::from_fn(|| browser.handle.mailbox.try_recv())
+        .filter_map(|command| match command {
+            crate::browser::Command::Follow { url, .. } => Some(url),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn saved_url(app: &Cagents, card: CardId) -> Url {
+    match &app.card_state(card).unwrap().kind {
+        CardKind::Browser(session) => session.current_url.clone(),
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_stays_where_it_is_while_another_window_goes_on_with_its_tab() {
+    use crate::browser::BrowserEvent;
+    let (mut app, card) = running_persons_page();
+    let here = saved_url(&app, card);
+    let mailbox = |app: &Cagents| match app.cards.get(&card) {
+        Some(CardRuntime::Browser(browser)) => std::sync::Arc::as_ptr(&browser.handle.mailbox),
+        _ => panic!("the page must keep running"),
+    };
+    let page = mailbox(&app);
+
+    let there = Url::parse("https://other.test/plan").unwrap();
+    goes_elsewhere_in_another_window(&mut app, card, &there);
+    assert_eq!(mailbox(&app), page, "it is the same page");
+    assert_eq!(saved_url(&app, card), there);
+    assert_eq!(app.browser_session(card).unwrap().current_url, here);
+
+    // The page says again where it is, which sends no window back there.
+    report(&mut app, card, BrowserEvent::UrlChanged(here.clone()));
+    assert_eq!(saved_url(&app, card), there);
+
+    // Once it hibernates, it follows the tab, which its engine did not while
+    // the page was open.
+    assert_eq!(follows(&app, card), [there.clone()]);
+    report(
+        &mut app,
+        card,
+        BrowserEvent::LifecycleChanged(crate::browser::BrowserLifecycle::Hibernated),
+    );
+    assert_eq!(follows(&app, card), [there.clone()]);
+    let CardKind::Browser(shared) = app.card_state(card).unwrap().kind.clone() else {
+        unreachable!()
+    };
+    report(&mut app, card, BrowserEvent::Followed);
+    assert_eq!(app.browser_session(card), Some(&shared));
+    let Some(CardRuntime::Browser(browser)) = app.cards.get(&card) else {
+        unreachable!()
+    };
+    assert_eq!(browser.address.editable_str(true), there.as_str());
+
+    // The person goes on in this window, and the tab with them.
+    let next = Url::parse("https://example.test/next").unwrap();
+    report(&mut app, card, BrowserEvent::UrlChanged(next.clone()));
+    assert_eq!(saved_url(&app, card), next);
+    assert!(app.browser_own_session(card).is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_another_window_comes_back_to_is_the_saved_one_again() {
+    let (mut app, card) = running_persons_page();
+    let CardKind::Browser(here) = app.card_state(card).unwrap().kind.clone() else {
+        unreachable!()
+    };
+    let mut there = here.clone();
+    there.current_url = Url::parse("https://other.test/").unwrap();
+    assert!(app.keep_browser_page(card, &here, &there));
+    assert_eq!(app.browser_own_session(card), Some(&here));
+    assert!(app.keep_browser_page(card, &there, &here));
+    assert!(app.browser_own_session(card).is_none());
+
+    // Without a page there is nothing to keep, and it opens where the tab is.
+    app.cards.insert(card, CardRuntime::Loading);
+    assert!(!app.keep_browser_page(card, &here, &there));
+}
+
+/// The page's new address can come before the word that it left, and its
+/// engine follows only a page it knows to be elsewhere.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agents_page_that_left_is_followed_again_once_it_is_known() {
+    use crate::browser::BrowserEvent;
+    let (mut app, card, _) = running_agent_page();
+    let there = Url::parse("https://other.test/plan").unwrap();
+    goes_elsewhere_in_another_window(&mut app, card, &there);
+    assert_eq!(follows(&app, card), [there.clone()]);
+    report(&mut app, card, BrowserEvent::Elsewhere(true));
+    assert_eq!(follows(&app, card), [there.clone()]);
+    report(&mut app, card, BrowserEvent::Followed);
+    assert_eq!(app.browser_session(card).unwrap().current_url, there);
+}
+
+/// A page this window never saw its agent leave has no warning to bring back.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_that_never_warned_comes_back_without_a_warning() {
+    use crate::browser::BrowserEvent;
+    let (mut app, card, browser) = app_with_agent_page(BrowserControl::Ended);
+    let profile = profile(app.workspace_model.browser_agents[0].lineage);
+    run_page(&mut app, card, profile);
+    drop(app.settle_browser_agents());
+    report(&mut app, card, BrowserEvent::Elsewhere(true));
+    report(&mut app, card, BrowserEvent::Elsewhere(false));
+    assert_eq!(app.agent_code_warning(card, browser), None);
 }

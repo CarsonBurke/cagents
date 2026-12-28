@@ -263,6 +263,12 @@ pub enum UpdateError {
     Invalid(String),
     #[error("No published release of cagents offers in-app updates yet.")]
     NoPublishedRelease,
+    #[error("cagents {0} is no longer published. Check for updates again.")]
+    Unpublished(String),
+    /// What is published as one version is another one, as where a build has to
+    /// go to an earlier one first.
+    #[error("the release's signed metadata names a different version")]
+    OtherVersion,
     #[error("The release server has no asset at {0}.")]
     ReleaseAssetMissing(String),
     #[error("another update is already running")]
@@ -340,6 +346,10 @@ pub struct Release {
     archive: Asset,
     checksums: Asset,
     installer: Asset,
+    /// Whether it was found as a nightly. For the window that found it alone:
+    /// the job reads the release again and compares it with the one chosen.
+    #[serde(skip)]
+    pub nightly: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -898,10 +908,18 @@ fn newest(
         return Ok(latest);
     }
     match (feed.release(&nightly, cancellation), latest) {
-        (Ok(release), _) => Ok(Some(release)),
+        (Ok(release), _) => Ok(Some(Release {
+            nightly: true,
+            ..release
+        })),
         (Err(error), Some(latest)) if !matches!(error, UpdateError::Cancelled) => {
             tracing::warn!(%error, nightly, "the newest nightly is unusable");
             Ok(Some(latest))
+        }
+        // Nobody can go to it from here, so there is nothing newer.
+        (Err(error @ (UpdateError::Unpublished(_) | UpdateError::OtherVersion)), None) => {
+            tracing::warn!(%error, nightly, "the newest nightly is none to go to from here");
+            Ok(None)
         }
         (Err(error), _) => Err(error),
     }

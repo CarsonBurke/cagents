@@ -470,7 +470,21 @@ pub struct Run {
     pub execution: agent_execution::Run,
 }
 
+/// Why an accepted saved-command run has not started yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunWait {
+    /// Every agent slot is taken; it starts once one is free.
+    Slot,
+    /// Its agent is already at work; it starts once that turn ends.
+    Agent,
+    /// A wait reason a newer daemon names.
+    #[serde(other)]
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct RunSummary {
     pub id: RunId,
     pub agent: AgentId,
@@ -483,6 +497,58 @@ pub struct RunSummary {
     pub routing: Option<RoutingDecision>,
     pub accepted_ms: u64,
     pub state: agent_execution::State,
+    /// Why an accepted run has not started yet. Carried in JSON (such as
+    /// [`crate::terminal_ipc::named::CommandJson`]); omitted in the positional
+    /// postcard layout older peers read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits: Option<RunWait>,
+    /// When [`Self::waits`] is [`Some(RunWait::Slot)`], what holds the agent
+    /// slots right now. Carried in JSON only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<agent_execution::concurrency::SlotOccupancy>,
+}
+
+/// The layout the numbered protocol recorded. Postcard is positional, so
+/// fields added since travel only as JSON (such as
+/// [`crate::terminal_ipc::named::CommandJson`]).
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "RunSummary", rename = "RunSummary")]
+struct BaselineRunSummary {
+    id: RunId,
+    agent: AgentId,
+    provenance: CommandRun,
+    origin: agent_execution::Origin,
+    subject: Option<Subject>,
+    input: Option<String>,
+    project: PathBuf,
+    session: Session,
+    routing: Option<RoutingDecision>,
+    accepted_ms: u64,
+    state: agent_execution::State,
+    #[serde(skip)]
+    waits: Option<RunWait>,
+    #[serde(skip)]
+    slots: Option<agent_execution::concurrency::SlotOccupancy>,
+}
+
+impl Serialize for RunSummary {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            RunSummary::serialize(self, serializer)
+        } else {
+            BaselineRunSummary::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RunSummary {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            RunSummary::deserialize(deserializer)
+        } else {
+            BaselineRunSummary::deserialize(deserializer)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -502,6 +568,7 @@ pub enum RunOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(remote = "Self")]
 pub enum RunError {
     #[error("Commands are not yet supported")]
     Unsupported,
@@ -541,6 +608,43 @@ pub enum RunError {
     Unavailable(String),
     #[error("A command named {name:?} already exists")]
     CommandNameTaken { name: String },
+    /// The run's record is missing or can't be read, and asking again won't
+    /// change that. Carried in JSON only (such as
+    /// [`crate::terminal_ipc::named::CommandJson`]): the numbered protocol
+    /// recorded its variants without it, so there it is [`Self::Unavailable`].
+    #[error("{0}")]
+    #[serde(skip_deserializing)]
+    RunUnreadable(String),
+}
+
+impl Serialize for RunError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::RunUnreadable(reason) if !serializer.is_human_readable() => {
+                RunError::serialize(&Self::Unavailable(reason.clone()), serializer)
+            }
+            error => RunError::serialize(error, serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RunError {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        enum Json {
+            RunUnreadable(String),
+            #[serde(untagged)]
+            Recorded(#[serde(deserialize_with = "RunError::deserialize")] RunError),
+        }
+
+        if !deserializer.is_human_readable() {
+            return RunError::deserialize(deserializer);
+        }
+        Ok(match Json::deserialize(deserializer)? {
+            Json::RunUnreadable(reason) => Self::RunUnreadable(reason),
+            Json::Recorded(error) => error,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -636,7 +740,7 @@ pub enum RefusalReason {
     AccountUnavailable,
     LowAllowance {
         window: ScoredWindow,
-        /// Remaining allowance after subtracting the in-flight debit.
+        /// Allowance the provider reported left: none.
         remaining_basis_points: u16,
         /// Unix milliseconds when all known low allowances have reset.
         reset_ms: Option<u64>,
@@ -807,5 +911,86 @@ mod tests {
             command: Uuid::new_v4(),
         };
         assert_eq!(error.to_string(), "This command was removed");
+    }
+
+    #[test]
+    fn an_unreadable_run_is_unavailable_to_a_reader_of_the_numbered_protocol() {
+        let reason = || "This run's record is missing".to_owned();
+        let refused = Response::Refused(RunError::RunUnreadable(reason()));
+        let json = serde_json::to_string(&refused).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), refused);
+
+        let older = Response::Refused(RunError::Unavailable(reason()));
+        let bytes = postcard::to_stdvec(&refused).unwrap();
+        assert_eq!(bytes, postcard::to_stdvec(&older).unwrap());
+        assert_eq!(postcard::from_bytes::<Response>(&bytes).unwrap(), older);
+
+        // The recorded variants read as they did, whatever their kind.
+        for error in [
+            RunError::Unsupported,
+            RunError::Unavailable(reason()),
+            RunError::CommandChanged {
+                current_revision: 3,
+            },
+        ] {
+            let json = serde_json::to_string(&error).unwrap();
+            assert_eq!(serde_json::from_str::<RunError>(&json).unwrap(), error);
+            let bytes = postcard::to_stdvec(&error).unwrap();
+            assert_eq!(postcard::from_bytes::<RunError>(&bytes).unwrap(), error);
+        }
+    }
+
+    #[test]
+    fn run_summary_carries_wait_reason_and_slots_in_json_only() {
+        let occupancy = agent_execution::concurrency::SlotOccupancy {
+            running: 4,
+            limit: 4,
+            interrupted: 3,
+            your_interrupted: 1,
+        };
+        let summary = RunSummary {
+            id: RunId::from(Uuid::from_u128(1)),
+            agent: AgentId::from(Uuid::from_u128(2)),
+            provenance: CommandRun {
+                command: Uuid::from_u128(3),
+                revision: 1,
+                hook: None,
+                cause_chain: Default::default(),
+            },
+            origin: agent_execution::Origin::User,
+            subject: None,
+            input: None,
+            project: PathBuf::from("/work/app"),
+            session: Session::Foreground,
+            routing: None,
+            accepted_ms: 42,
+            state: agent_execution::State::Accepted,
+            waits: Some(RunWait::Slot),
+            slots: Some(occupancy),
+        };
+        let json = serde_json::to_string(&summary).unwrap();
+        assert_eq!(serde_json::from_str::<RunSummary>(&json).unwrap(), summary);
+
+        // Older JSON without `waits` or `slots` deserializes cleanly.
+        let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+        legacy.as_object_mut().unwrap().remove("waits");
+        legacy.as_object_mut().unwrap().remove("slots");
+        let parsed: RunSummary = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.waits, None);
+        assert_eq!(parsed.slots, None);
+
+        // Unknown wait reasons from a newer daemon decode as `RunWait::Other`.
+        let mut future: serde_json::Value = serde_json::from_str(&json).unwrap();
+        future["waits"] = serde_json::json!("update");
+        let parsed: RunSummary = serde_json::from_value(future).unwrap();
+        assert_eq!(parsed.waits, Some(RunWait::Other));
+
+        // Postcard keeps the 11-field baseline layout.
+        let bytes = postcard::to_stdvec(&summary).unwrap();
+        let decoded: RunSummary = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.waits, None);
+        assert_eq!(decoded.slots, None);
+        assert_eq!(decoded.id, summary.id);
+        assert_eq!(decoded.state, summary.state);
     }
 }

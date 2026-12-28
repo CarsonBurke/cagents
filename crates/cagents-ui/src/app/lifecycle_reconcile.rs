@@ -233,6 +233,16 @@ impl Cagents {
         }
         if focus_changed {
             tasks.push(self.acknowledge_active_pane());
+            if !self.sidebar_model.bots.is_empty() {
+                self.sync_sidebar_bots();
+            }
+            if let Some(card) = focused
+                && self.pane_inspectors.is_visible(card)
+                && let Some(bot_id) = self.card_bot_id(card)
+                && !self.bot_inspector.cache.contains_key(&bot_id)
+            {
+                tasks.push(self.ensure_bot_loaded(bot_id));
+            }
         }
         if self.chrome_ui.tabs_focus != focused {
             self.chrome_ui.tabs_focus = focused;
@@ -243,6 +253,7 @@ impl Cagents {
         tasks.push(self.flush_settings_on_blur());
         let mut schedule_delayed_sweep = false;
         let mut reconcile_now = focus_changed;
+        let mut rows_outdated = false;
         for transition in update.transitions {
             tracing::debug!(target: "cagents::pane_open", stage = "visibility", card = ?transition.id, to = ?transition.to);
             self.set_exposure(transition.id, transition.to.into());
@@ -275,6 +286,7 @@ impl Cagents {
                     tasks.push(self.follow_chat_changes(target, chat_ui::FollowChanges::Shown));
                     tasks.push(self.reread_permission_settings(target));
                 }
+                rows_outdated |= self.chat_row_outdated(transition.id);
             }
             match transition.to {
                 VisibilityClass::Offscreen => {
@@ -290,6 +302,12 @@ impl Cagents {
                 }
                 VisibilityClass::Visible | VisibilityClass::Overscan => reconcile_now = true,
             }
+        }
+        // Some of what a chat's row says, such as that it is starting or
+        // stopping, is known only while it is on screen, and moving the
+        // camera alone doesn't refresh the rows.
+        if rows_outdated {
+            self.owe_projection(OwedProjection::full());
         }
         self.trim_warm_chats();
         self.advance_start_line();
@@ -1227,6 +1245,7 @@ impl Cagents {
                     && session.current_url != url
                 {
                     session.current_url = url;
+                    self.save_kept_page(id);
                     durable_changed = true;
                 }
                 // The person may have gone somewhere in a pane that stood in
@@ -1254,6 +1273,7 @@ impl Cagents {
                 {
                     session.history = entries;
                     session.history_index = current;
+                    self.save_kept_page(id);
                     durable_changed = true;
                 }
             }
@@ -1381,6 +1401,7 @@ impl Cagents {
                     browser.lifecycle = lifecycle;
                 }
                 if lifecycle == crate::browser::BrowserLifecycle::Hibernated {
+                    self.follow_kept_page(id);
                     self.browser_document_slept(id);
                     // So is the page that asked, which nothing else says.
                     self.refuse_browser_clipboard_read(id);
@@ -1406,12 +1427,26 @@ impl Cagents {
                 );
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
-            BrowserEvent::InUse => {
-                // Its pane says so, with what to do; nothing went wrong that
-                // a notice would add to.
-                let failure = terminal_failure::Failure::BrowserInUse;
-                self.fail_runtime_with(id, failure.message().to_owned(), failure);
+            BrowserEvent::Unreached { reason } => {
+                // Its pane says why; nothing the person had running stopped,
+                // so a notice would add nothing.
+                let failure = terminal_failure::Failure::Browser(reason.clone());
+                self.fail_runtime_with(id, reason, failure);
                 durable_changed = true;
+                tasks.push(cosmic::task::message(Message::LifecycleSweep));
+            }
+            BrowserEvent::Hung { reason } => {
+                let failure = terminal_failure::Failure::Browser(reason.clone());
+                self.fail_runtime_with(id, reason, failure);
+                durable_changed = true;
+                // A tab that isn't shown lost its page too.
+                self.status = Some(
+                    TransientNotice::error(
+                        Raised::Background,
+                        "The browser stopped responding".to_owned(),
+                    )
+                    .with_key(NoticeKey::PaneFailure(id)),
+                );
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
             BrowserEvent::ClosedByContent => {
@@ -1466,6 +1501,25 @@ impl Cagents {
                 tasks.push(self.browser_menu_document_started(id));
                 tasks.push(self.update_browser_view(id, browser_view::Action::CloseFind));
                 self.browser_document_started(id, arrival);
+            }
+            BrowserEvent::Waiting(waiting) => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.waiting = waiting;
+                }
+            }
+            BrowserEvent::Followed => self.browser_followed(id),
+            BrowserEvent::Elsewhere(elsewhere) => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.elsewhere = elsewhere;
+                }
+                if elsewhere {
+                    self.browser_page_left(id);
+                    // They were about the page as it was here.
+                    self.put_browser_document_away(id);
+                    self.refuse_browser_clipboard_read(id);
+                    tasks.push(self.browser_menu_document_started(id));
+                    tasks.push(self.update_browser_view(id, browser_view::Action::CloseFind));
+                }
             }
             BrowserEvent::CutOff(cut_off) => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
@@ -1542,6 +1596,8 @@ impl Cagents {
                     })
             }),
             CardKind::Browser(session) => self.sidebar_model.projects.iter().find_map(|project| {
+                #[cfg(target_os = "linux")]
+                let session = self.browser_own_session(card.id).unwrap_or(session);
                 project
                     .display_pull_requests()
                     .iter()

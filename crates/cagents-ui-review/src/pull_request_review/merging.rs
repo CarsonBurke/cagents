@@ -279,6 +279,7 @@ mod tests {
             started_at: None,
             state: RemoteValue("FAILURE".into()),
             workflow: "CI".into(),
+            workflow_id: None,
         });
         let state = reviewing(Some(failing)).with_agents();
         assert_eq!(offers(&state), [true, false]);

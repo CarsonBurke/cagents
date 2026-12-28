@@ -163,6 +163,7 @@ impl Host {
         host.send(Request::Hello {
             protocol: wire::PROTOCOL_VERSION,
             display: None,
+            relays: false,
         });
         match host.next(Duration::from_secs(30)) {
             Event::Ready { protocol, .. } => assert_eq!(protocol, wire::PROTOCOL_VERSION),
@@ -180,6 +181,7 @@ impl Host {
             hidden: true,
             focused: false,
             profile: profile.map(|key| Profile::new(key).unwrap()),
+            browser: None,
             driven: false,
             software: true,
             scroll: None,

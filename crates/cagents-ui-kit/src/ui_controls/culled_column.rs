@@ -109,13 +109,14 @@ impl<Message> CulledColumn<'_, Message> {
 
 #[derive(Default)]
 struct State {
-    /// Measured row heights, by key, at `width`.
+    /// Measured row heights, by key, at `width` and `typography`.
     heights: HashMap<u64, f32>,
     /// The sum of `heights`, for their mean.
     measured: f32,
     /// The height assumed for rows not yet measured.
     assumed: Option<f32>,
     width: f32,
+    typography: u64,
     /// The gap between rows, as the last layout placed them.
     spacing: f32,
     /// The keys whose trees are `tree.children`, in order.
@@ -377,9 +378,11 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
             let end = (tops[tops.len() - 1] - self.spacing + past_view).max(0.0);
             anchor.map(|(index, offset)| (tops[index] + offset).min(end))
         };
-        if (state.width - width).abs() > 0.5 {
+        let typography = crate::design::typography_epoch();
+        if (state.width - width).abs() > 0.5 || state.typography != typography {
             state.forget_heights();
             state.width = width;
+            state.typography = typography;
         }
         state.prune(&self.keys);
         let tops = self.tops(state);
@@ -1537,6 +1540,52 @@ mod tests {
             followed += usize::from(moved);
         }
         assert!(followed > 0, "no layout moved the rows on screen");
+    }
+
+    /// A list that follows its rows on a redraw scrolls by itself: Candidates
+    /// would hold back a new order for a person who isn't there.
+    #[test]
+    fn following_the_row_on_screen_is_not_the_person_scrolling() {
+        use std::cell::Cell;
+        let mut renderer = super::super::accessibility_probe::headless_renderer();
+        let (seen, scrolled) = (Cell::new(None::<f32>), Cell::new(false));
+        let view = crate::interaction::track_scroll_y_changes_with_user_scroll(
+            lane((0..3000).collect()),
+            &seen,
+            &scrolled,
+        );
+        let mut ui = UserInterface::build(view, SCREEN, Cache::new(), &mut renderer);
+        settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
+        ui.operate(
+            &renderer,
+            &mut operation::scrollable::scroll_to(
+                Id::new("lane"),
+                AbsoluteOffset {
+                    x: None,
+                    y: Some(1500.0 * (ROW + SPACING)),
+                },
+            ),
+        );
+        settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
+        let cursor = mouse::Cursor::Available(Point::new(150.0, 200.0));
+        let mut followed = 0;
+        for _ in 0..30 {
+            let _ = ui.update(
+                &[Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 100.0 },
+                })],
+                cursor,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+            assert!(scrolled.replace(false), "the wheel is the person's");
+            let before = Positions::of(&mut ui, &renderer).0;
+            settle(&mut ui, &mut renderer, cursor);
+            followed += usize::from(Positions::of(&mut ui, &renderer).0 != before);
+            assert!(!scrolled.get(), "the list followed its rows by itself");
+        }
+        assert!(followed > 0, "no redraw moved the rows on screen");
     }
 
     /// Scrolls a lane of 3,000 uneven rows far down, then lists each of

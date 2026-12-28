@@ -252,7 +252,8 @@ pub fn activity(state: ActivityState) -> api::Activity {
 /// What a session is doing where [`activity`] alone would mislead. What waits
 /// for the person comes first, and an exit is said by itself.
 fn standing(member: &directory::Member) -> Option<api::Standing> {
-    if member.waits_on_user() {
+    // An exit is said by itself, however it came about.
+    if member.exited || member.waits_on_user() {
         return None;
     }
     match member.shown()? {
@@ -1186,7 +1187,7 @@ fn notice(notice: &notifications::Notice) -> api::Notice {
             Kind::NotResumed => api::NoticeKind::NotResumed,
             Kind::MergedWorktree => api::NoticeKind::MergedWorktree,
         },
-        title: event.evidence.kind.label().into(),
+        title: event.evidence.label().into(),
         session: match &event.target {
             notifications::Target::Session(id) => Some(id.to_string()),
             notifications::Target::PullRequest(_)

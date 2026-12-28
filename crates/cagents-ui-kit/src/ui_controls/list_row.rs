@@ -85,7 +85,7 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
     }
 
     /// Adds a second line under the label, on the same text column, in the
-    /// caption role. The row grows to [`list::TWO_LINE_HEIGHT`] and stays
+    /// caption role. The row grows to [`list::two_line_height()`] and stays
     /// centred; a dense row stays dense only while it has one line.
     pub fn caption(self, caption: impl Into<Cow<'a, str>> + 'a) -> Self {
         self.caption_fading(caption, super::FadeEdge::End)
@@ -107,27 +107,27 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
             super::FadeText::caption(caption)
                 .edge(edge)
                 .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
-                    list::CAPTION_LINE.into(),
+                    list::caption_line().into(),
                 ))
                 .width(Length::Fill)
                 .into(),
         );
-        self.height = list::TWO_LINE_HEIGHT;
+        self.height = list::two_line_height();
         self
     }
 
     /// Replaces the second line with other one-line content, such as a row of
-    /// state chips. It is set in a [`list::CAPTION_LINE`] box like a caption.
+    /// state chips. It is set in a [`list::caption_line()`] box like a caption.
     pub fn caption_element(mut self, caption: impl Into<Element<'a, Message>>) -> Self {
         self.caption = Some(
             widget::container(caption.into())
                 .class(design::transparent())
-                .height(Length::Fixed(list::CAPTION_LINE))
+                .height(Length::Fixed(list::caption_line()))
                 .width(Length::Fill)
                 .align_y(Alignment::Center)
                 .into(),
         );
-        self.height = list::TWO_LINE_HEIGHT;
+        self.height = list::two_line_height();
         self
     }
 
@@ -431,7 +431,7 @@ mod tests {
             .caption("feature/sections · 5 changes")
             .trailing(widget::Space::new().width(40).height(16));
         let node = layout_row(row.into(), 240.0);
-        assert_eq!(node.size().height, list::TWO_LINE_HEIGHT);
+        assert_eq!(node.size().height, list::two_line_height());
         let mut parts = Vec::new();
         leaves(&node, cosmic::iced::Point::ORIGIN, &mut parts);
         let label = parts
@@ -440,12 +440,12 @@ mod tests {
             .expect("label");
         let caption = parts
             .iter()
-            .find(|part| part.height == list::CAPTION_LINE && part.width > 40.0)
+            .find(|part| part.height == list::caption_line() && part.width > 40.0)
             .expect("caption");
         assert_eq!(label.x, caption.x, "both lines start on the text column");
         assert_eq!(label.x, list::label_offset());
         let block = (label.y + caption.y + caption.height) / 2.0;
-        assert!((block - list::TWO_LINE_HEIGHT / 2.0).abs() <= 0.5);
+        assert!((block - list::two_line_height() / 2.0).abs() <= 0.5);
         assert!(caption.y >= label.y + label.height);
     }
 

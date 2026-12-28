@@ -202,6 +202,7 @@ fn a_draft_shows_and_starts_on_options_chosen_in_another_window() {
     let _ = app.update(Message::ChatUi(Action::PermissionMode(
         target,
         "acceptEdits".into(),
+        false,
     )));
     let (shown, session) = crate::app::chat_ui::draft_launch_for_test(&app, card);
     assert_eq!(shown.as_deref(), Some("acceptEdits"));

@@ -156,18 +156,19 @@ pub(super) fn begin_chat_command(
 ) -> Result<Begun, ProtocolError> {
     let reads_cache = reads_chat_cache(&command);
     let gives_work = command.gives_work();
-    // Whether the person says something with it. Send now does, though the
-    // messages it hurries were given earlier: a Stop holds those back.
-    let writes = gives_work && !matches!(command, chat::Command::Compact)
-        || matches!(command, chat::Command::SendQueuedNow);
     let stops = unfinished::stops(host);
     let delivery = delivery.filter(|_| gives_work);
     if host.lifecycle().shutting_down() {
-        return Err(unavailable("Daemon is shutting down"));
+        return Err(ProtocolError::daemon_shutdown_committed());
     }
     let (handle, provider) =
         host.chat_presentation()
             .command_target(client, chat_id, reads_cache)?;
+    let only_asks = command.only_asks(provider);
+    // Whether the person says something with it. Send now does, though the
+    // messages it hurries were given earlier: a Stop holds those back.
+    let writes = gives_work && !only_asks && !matches!(command, chat::Command::Compact)
+        || matches!(command, chat::Command::SendQueuedNow);
     if matches!(command, chat::Command::Interrupt) {
         // This runs on its connection's thread, so it waits for the disk once:
         // `stopping` follows whatever happens in between.
@@ -264,11 +265,14 @@ pub(super) fn begin_chat_command(
     // Whether this request tried to give its work, rather than being answered
     // from what became of its delivery key before.
     let tried = std::cell::Cell::new(false);
-    use super::super::agent_execution::{admit_answer, admit_chat_input, admit_turn_input};
+    use super::super::agent_execution::{
+        admit_answer, admit_chat_input, admit_chat_question, admit_turn_input,
+    };
     // Send now hands over messages that wait, and begins a turn with them
     // where none runs.
     let sends_now = matches!(command, chat::Command::SendQueuedNow);
     let admit = match &command {
+        _ if only_asks => admit_chat_question,
         chat::Command::Answer {
             request_id, action, ..
         } if chat::declines(action)
@@ -355,7 +359,9 @@ pub(super) fn begin_chat_command(
         })?
         .map_or(chat_id, |lineage| lineage.0);
         let aside = awaits_prompt_receipt;
-        sending = Sending::note(host, client, chat_id, &command);
+        if !only_asks {
+            sending = Sending::note(host, client, chat_id, &command);
+        }
         match handle.deliver(&deliveries, lineage, command, key, aside, || {
             begin().map(|work| {
                 torture_fault::hit(torture_fault::CHAT_DELIVER_AFTER_RESERVE_BEFORE_ENQUEUE);
@@ -378,7 +384,9 @@ pub(super) fn begin_chat_command(
             delivery => delivery.settle(),
         }
     } else if gives_work || sends_now {
-        sending = Sending::note(host, client, chat_id, &command);
+        if !only_asks {
+            sending = Sending::note(host, client, chat_id, &command);
+        }
         begin().and_then(|work| {
             let result = handle.try_command(command);
             work.finish(!matches!(
@@ -528,6 +536,11 @@ pub(in crate::host) fn answer_pending(
         answer,
         expires_at_ms,
     };
+    if widens {
+        super::super::agent_execution::note_answer(host, chat_id).map_err(|error| {
+            ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, error, true)
+        })?;
+    }
     super::super::agent_execution::submit_answer(host, chat_id, &handle, widens, || {
         handle.answer_pending(pending)
     })
@@ -731,7 +744,7 @@ pub(super) fn prepare_resume(
         retirement
     };
     if let Some(queue) = queue {
-        *queue = if unconfirmed
+        let left = if unconfirmed
             && ended
                 .proof
                 .as_ref()
@@ -747,6 +760,9 @@ pub(super) fn prepare_resume(
         } else {
             retirement.final_queue(&ended)
         };
+        // The conversation's receipt can hold other messages than its last
+        // helper did, such as those a move could not hand over.
+        *queue = left.and_then(|left| host.exited_queue_archive().without_archived(&ended, left));
     }
     // An orphaned Codex holder whose app-server already exited cannot be
     // restored. Release it (retaining its close receipt) so `has_native_owner`
@@ -980,14 +996,16 @@ pub(super) fn archive_completed_queue(
     if archive.returned(execution) {
         return Ok(());
     }
+    if archive.is_held_for_move(execution) && archive.has_execution_receipt(execution) {
+        return Ok(());
+    }
     let Some(queue) = capture_exited_queue(handle).filter(|queue| !queue.messages.is_empty())
     else {
         return Ok(());
     };
-    let bytes = queue_transfer::encode(&queue)?;
-    let identity =
-        chat::exited_queue_fingerprint(queue.messages.iter().map(|message| message.id.as_str()));
-    archive.retain(original.clone(), current, execution, identity, &bytes)
+    // An earlier receipt of the conversation, such as what a move could not
+    // hand over, holds other messages and must not keep these from being saved.
+    archive.retain_after_earlier(original.clone(), current, execution, queue)
 }
 
 /// Saves what a provider ended holding before its exit is announced, so a
@@ -1048,11 +1066,16 @@ pub(super) fn commit_completed_queue(
         None
     };
     let resident = verified.filter(|(instance, handle)| {
-        !archive.returned(*instance)
-            && handle.exited_recovery_queue().is_some_and(|queue| {
-                chat::exited_queue_fingerprint(queue.iter().map(|message| message.id.as_str()))
-                    == identity
-            })
+        if archive.returned(*instance) || archive.is_held_for_move(*instance) {
+            return false;
+        }
+        if let Some(archived_identity) = archive.execution_receipt_identity(*instance) {
+            return archived_identity == identity;
+        }
+        handle.exited_recovery_queue().is_some_and(|queue| {
+            chat::exited_queue_fingerprint(queue.iter().map(|message| message.id.as_str()))
+                == identity
+        })
     });
     let execution = resident.as_ref().map(|(instance, _)| *instance);
     if let Some((instance, handle)) = resident {
@@ -1097,37 +1120,38 @@ pub(super) fn completed_queue_page(
     } else {
         None
     };
-    // History names an exact descriptor without an execution. A replacement
-    // may already own the pane ID, but the prior archived receipt still needs
-    // to be returned before that ID can archive another receipt.
-    let archived = if execution.is_none() || owner.is_none() {
-        match archive.read(source, execution)? {
-            queue_transfer::ReceiptLookup::Found(bytes) => Some(bytes),
-            queue_transfer::ReceiptLookup::MissingExecution => None,
-            queue_transfer::ReceiptLookup::MissingSource => {
-                let stopped = if execution.is_none() && owner.is_none() {
-                    crate::upgrade::floor::exited_queue(source)
-                        .map_err(retryable_unavailable)?
-                        .map(|queue| queue_transfer::encode(&queue))
-                        .transpose()?
-                } else {
-                    None
-                };
-                if stopped.is_none()
-                    && let Some(mismatch) = &mismatch
-                {
-                    return Err(mismatch.clone());
-                }
-                stopped
+    // Always consult the durable archive first: it holds any merged earlier
+    // unreturned prompts or trimmed move remainder even when `owner` is still
+    // resident in `host.chats`.
+    let archived = match archive.read(source, execution)? {
+        queue_transfer::ReceiptLookup::Found(bytes) => Some(bytes),
+        queue_transfer::ReceiptLookup::MissingExecution => None,
+        queue_transfer::ReceiptLookup::MissingSource => {
+            let stopped = if execution.is_none() && owner.is_none() {
+                crate::upgrade::floor::exited_queue(source)
+                    .map_err(retryable_unavailable)?
+                    .map(|queue| queue_transfer::encode(&queue))
+                    .transpose()?
+            } else {
+                None
+            };
+            if stopped.is_none()
+                && let Some(mismatch) = &mismatch
+            {
+                return Err(mismatch.clone());
             }
+            stopped
         }
-    } else {
-        None
     };
     let (bytes, used_resident) = if let Some(bytes) = archived {
-        (Some(bytes), None)
+        let same_execution_owner = owner
+            .as_ref()
+            .filter(|(instance, _)| execution == Some(*instance))
+            .map(|(instance, handle)| (*instance, handle));
+        (Some(bytes), same_execution_owner)
     } else if let Some((instance, handle)) = &owner
         && !archive.returned(*instance)
+        && !archive.is_held_for_move(*instance)
     {
         (
             capture_exited_queue(handle)
@@ -1146,7 +1170,7 @@ pub(super) fn completed_queue_page(
         execution,
         used_resident,
         mismatch.is_some(),
-        |instance| archive.returned(instance),
+        |instance| archive.returned(instance) || archive.is_held_for_move(instance),
     );
     if host.shutting_down() || !same_source {
         return Err(retryable_unavailable(

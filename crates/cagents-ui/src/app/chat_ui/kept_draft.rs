@@ -18,11 +18,37 @@ use crate::model::{ConfirmedQueueSource, KeptChatDraft, SentAfter, UnconfirmedMe
 /// oldest give way, and the chat closed last always keeps its own.
 const KEPT_ATTACHMENT_BYTES: usize = if cfg!(test) { 1 << 20 } else { 256 << 20 };
 
+/// The conversation a queue was left in: what stays the same when reopening it
+/// gives its chat another ID.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct QueueConversation {
+    provider: Provider,
+    session: String,
+    working_directory: PathBuf,
+}
+
+impl QueueConversation {
+    /// None until the provider has named the conversation.
+    pub(super) fn of(session: &chat::Session) -> Option<Self> {
+        Self::named(session, session.launch.session_id.as_deref())
+    }
+
+    fn confirmed(proof: &ConfirmedQueueSource) -> Option<Self> {
+        Self::named(&proof.source, proof.confirmed_session.as_deref())
+    }
+
+    fn named(session: &chat::Session, name: Option<&str>) -> Option<Self> {
+        Some(Self {
+            provider: session.launch.provider,
+            session: name?.to_owned(),
+            working_directory: session.launch.recipe.working_directory.clone(),
+        })
+    }
+}
+
 fn same_queue_conversation(proof: &ConfirmedQueueSource, recipient: &chat::Session) -> bool {
-    proof.source.launch.provider == recipient.launch.provider
-        && proof.confirmed_session.is_some()
-        && proof.confirmed_session == recipient.launch.session_id
-        && proof.source.launch.recipe.working_directory == recipient.launch.recipe.working_directory
+    QueueConversation::confirmed(proof)
+        .is_some_and(|conversation| QueueConversation::of(recipient) == Some(conversation))
 }
 
 /// What was kept of a chat's unsent work, and for how long. Of several
@@ -199,6 +225,26 @@ impl Cagents {
             kept.append(&mut attachments);
             attachments = kept;
         }
+        // What a chat that stopped left out of its draft was only told of there,
+        // so it waits for the chat to be reopened, which tells of it again.
+        let notice = match runtime {
+            Some(runtime) => runtime.restored_waiting.as_ref(),
+            None => self.chat_ui.restored_draft_queues.get(&card),
+        };
+        if confirmed.is_none()
+            && let Some(notice) = notice
+        {
+            for message in notice.left_out() {
+                if !queue.messages.iter().any(|held| held.id == message.id) {
+                    queue.messages.push(message.clone());
+                }
+                if let Some(receipt) = &mut queue.restored {
+                    receipt.ids.retain(|id| *id != message.id);
+                }
+            }
+            // Each stop can add to the notice until it is dismissed.
+            queue.messages.truncate(chat::QueuedMessage::LIMIT);
+        }
         KeptChatDraft {
             text,
             attachments,
@@ -286,6 +332,28 @@ impl Cagents {
             self.forget_unsent_answers(card, session);
         }
         self.record_kept_draft(card, draft, unsent)
+    }
+
+    /// Keeps what a stopped chat's queue left, as a shared view takes its pane.
+    /// The pane goes without asking, as nothing written is left in it, so this
+    /// is all that still says a message was queued.
+    pub(in crate::app) fn keep_stopped_queue(&mut self, card: CardId) {
+        let runtime = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime),
+            _ => self.chat_ui.parked.get(&card),
+        };
+        let left = runtime.is_some_and(|runtime| {
+            runtime.restored_waiting.is_some()
+                || (runtime.latest_snapshot().exited
+                    && runtime.waiting_messages().iter().any(|message| {
+                        !(runtime.restored_queue.as_ref())
+                            .is_some_and(|receipt| receipt.contains(&message.id))
+                    }))
+        });
+        if left {
+            let kept = self.keep_unsent_on_close(card);
+            self.report_kept_chat_work(&[(card, kept)]);
+        }
     }
 
     /// A visibility change can remove the pane while the automation keeps
@@ -400,7 +468,7 @@ impl Cagents {
             }
             return KeptWork::Nothing;
         }
-        let has_work = !draft.is_empty();
+        let has_work = draft.holds_unsent_work();
         let now = unix_millis();
         draft.closed_at_unix_ms = now;
         Arc::make_mut(&mut self.durable)
@@ -866,6 +934,20 @@ impl Cagents {
         })
     }
 
+    /// What proves the queue the closed pane `origin` kept in `draft`, while any
+    /// message of it is the person's and has yet to go back to them.
+    pub(in crate::app) fn kept_queue_to_return<'a>(
+        &self,
+        origin: CardId,
+        draft: &'a KeptChatDraft,
+    ) -> Option<&'a ConfirmedQueueSource> {
+        let proof = draft.confirmed_waiting.as_deref()?;
+        let returned = proof
+            .receipt_key()
+            .is_some_and(|key| self.returned_chat_queue(origin, key));
+        (!returned && draft.persons_waiting().next().is_some()).then_some(proof)
+    }
+
     pub(in crate::app) fn returned_chat_queue(&self, origin: CardId, key: ExitedQueueKey) -> bool {
         self.durable
             .returned_chat_queues
@@ -873,12 +955,95 @@ impl Cagents {
             .is_some_and(|queues| queues.contains_key(&key))
     }
 
+    /// A reopened conversation has a new ID, and can be offered a receipt this
+    /// window read under an earlier one. Whether a draft already took these
+    /// messages. A closed pane still keeping them for the conversation gives
+    /// them up to `recipient`, which has them from now on.
+    ///
+    /// Only these providers' receipts follow a conversation to another ID.
+    /// Nothing shows that message IDs never repeat across chats, so they count
+    /// only within one conversation. Where either side's isn't known, this
+    /// settles nothing: messages returned twice beat messages lost.
+    pub(super) fn settle_queue_under_other_ids(
+        &mut self,
+        recipient: CardId,
+        source: &chat::Session,
+        (_, fingerprint): ExitedQueueKey,
+    ) -> bool {
+        if !matches!(source.launch.provider, Provider::Claude | Provider::Codex) {
+            return false;
+        }
+        let Some(conversation) = QueueConversation::of(source) else {
+            return false;
+        };
+        let returned = self
+            .durable
+            .returned_chat_queues
+            .iter()
+            .flat_map(|(origin, queues)| queues.keys().map(|key| (*origin, *key)))
+            .any(|returned| {
+                returned.1.1 == fingerprint
+                    && self.chat_ui.returned_queue_conversations.get(&returned)
+                        == Some(&conversation)
+            });
+        let kept: Vec<_> = self
+            .durable
+            .kept_chat_drafts
+            .iter()
+            .filter_map(|(closed, draft)| {
+                let proof = draft.confirmed_waiting.as_ref()?;
+                let key = proof.receipt_key()?;
+                (key.1 == fingerprint && same_queue_conversation(proof, source))
+                    .then(|| (*closed, key, draft.waiting.clone()))
+            })
+            .collect();
+        for (closed, key, queue) in kept {
+            self.checkpoint_returned_chat_queue(closed, key, recipient, Some(conversation.clone()));
+            // The checkpoint is saved only while the closed pane still names
+            // the chat it held, so it can't be all that keeps these from
+            // coming back after a restart.
+            self.give_up_kept_queue(closed, key.0, &queue);
+        }
+        returned
+    }
+
+    /// What of `source`'s receipt `messages` no draft has taken yet, now taken.
+    /// A move to another account keeps together what the conversation left
+    /// before and since, under its new ID, also where a draft already took the
+    /// earlier ones and the service had yet to hear of it. Like
+    /// [`Self::settle_queue_under_other_ids`], this goes by message ID only
+    /// within one conversation.
+    pub(super) fn take_unreturned_messages(
+        &mut self,
+        source: &chat::Session,
+        mut messages: Vec<chat::QueuedMessage>,
+    ) -> Vec<chat::QueuedMessage> {
+        if matches!(source.launch.provider, Provider::Claude | Provider::Codex)
+            && let Some(conversation) = QueueConversation::of(source)
+        {
+            let returned = self
+                .chat_ui
+                .returned_queue_messages
+                .entry(conversation)
+                .or_default();
+            messages.retain(|message| returned.insert(message.id.clone()));
+        }
+        messages
+    }
+
     pub(super) fn checkpoint_returned_chat_queue(
         &mut self,
         origin: CardId,
         key: ExitedQueueKey,
         recipient: CardId,
+        conversation: Option<QueueConversation>,
     ) {
+        if let Some(conversation) = conversation {
+            self.chat_ui
+                .returned_queue_conversations
+                .entry((origin, key))
+                .or_insert(conversation);
+        }
         let queues = Arc::make_mut(&mut self.durable)
             .returned_chat_queues
             .entry(origin)
@@ -947,8 +1112,25 @@ impl Cagents {
         }
 
         if let Some(key) = key {
-            self.checkpoint_returned_chat_queue(closed, key, winner);
+            self.checkpoint_returned_chat_queue(
+                closed,
+                key,
+                winner,
+                QueueConversation::of(destination),
+            );
         }
+        self.give_up_kept_queue(closed, source, queue);
+        true
+    }
+
+    /// Another chat's draft has `queue` now. The one kept for `closed` lets go
+    /// of it, in the same save, and remembers only that it came back.
+    fn give_up_kept_queue(
+        &mut self,
+        closed: CardId,
+        source: TerminalId,
+        queue: &[chat::QueuedMessage],
+    ) {
         let now = unix_millis();
         let drafts = &mut Arc::make_mut(&mut self.durable).kept_chat_drafts;
         if !queue.is_empty() || drafts.contains_key(&closed) {
@@ -972,7 +1154,6 @@ impl Cagents {
             }
             self.retain_kept_work(now);
         }
-        true
     }
 
     /// Takes back the draft kept when `closed` closed, to be moved with
@@ -1169,11 +1350,7 @@ impl Cagents {
                     || draft.unsent_attachments;
                 // A checked queue reopens in a chat of its own, together with
                 // what was written beside it.
-                let reopens_apart = draft.confirmed_waiting.as_ref().is_some_and(|proof| {
-                    !proof
-                        .receipt_key()
-                        .is_some_and(|key| self.returned_chat_queue(**origin, key))
-                });
+                let reopens_apart = self.kept_queue_to_return(**origin, draft).is_some();
                 holds_words
                     && !reopens_apart
                     && now.saturating_sub(draft.closed_at_unix_ms) <= KeptChatDraft::RETENTION_MS
@@ -1409,7 +1586,12 @@ impl Cagents {
             );
             checkpoint.restored_queue = self.chat_ui.restored_queues.remove(&closed);
             if let Some(key) = proof.receipt_key() {
-                self.checkpoint_returned_chat_queue(closed, key, closed);
+                self.checkpoint_returned_chat_queue(
+                    closed,
+                    key,
+                    closed,
+                    QueueConversation::confirmed(&proof),
+                );
             }
             checkpoint.closed_at_unix_ms = unix_millis();
         } else if !draft.waiting.is_empty() {
@@ -1550,16 +1732,15 @@ impl Cagents {
         }
     }
 
-    /// Whether answering `question` by closing `card` keeps anything for its
-    /// conversation to reopen with.
+    /// Whether answering `question` by closing `card` keeps anything of the
+    /// person's for its conversation to reopen with.
     pub(in crate::app) fn close_keeps_unsent(
         &self,
         card: CardId,
         question: dialog_ui::Question,
     ) -> bool {
-        !self
-            .draft_of_closing_chat(card, ConfirmedLoss::of(question))
-            .is_empty()
+        self.draft_of_closing_chat(card, ConfirmedLoss::of(question))
+            .holds_unsent_work()
     }
 
     /// Forgets what an earlier close of `card` was confirmed to discard.
@@ -2066,10 +2247,254 @@ pub(in crate::app) mod tests {
             runtime.restored_waiting,
             Some(RestoredWaiting {
                 count: 1,
+                cut: Vec::new(),
+                others: Vec::new(),
                 whole: true,
                 delivery: RecoveredDelivery::Uncertain,
             }),
             "the composer says the agent may have had the queued message"
+        );
+    }
+
+    /// A chat closed with only another agent's prompt queued keeps that, but
+    /// doesn't say that a message of the person's is kept.
+    #[test]
+    fn closing_with_only_anothers_message_queued_says_nothing_is_kept() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = CardId::new();
+        let mut draft = KeptChatDraft {
+            waiting: vec![super::super::tests::prompt_of_its_owner("sent")],
+            ..KeptChatDraft::default()
+        };
+        assert_eq!(
+            app.record_kept_draft(card, draft.clone(), None),
+            KeptWork::Nothing
+        );
+        assert_eq!(app.durable.kept_chat_drafts[&card].waiting, draft.waiting);
+        draft.waiting.push(queued("mine", "Then the tests"));
+        assert_eq!(app.record_kept_draft(card, draft, None), KeptWork::Saved);
+    }
+
+    /// Puts `card` in a channel of its own.
+    fn channel_with(app: &mut Cagents, card: CardId) -> crate::model::ChannelId {
+        let channel = crate::model::ChannelId::new();
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .push(crate::model::ProjectChannel {
+                id: channel,
+                project_id: crate::model::ProjectId::new(),
+                title: "Investigation".into(),
+                title_source: Default::default(),
+                ordinal: 0,
+                shared: false,
+                cards: vec![card],
+                focused: Some(card),
+                checkout: None,
+            });
+        channel
+    }
+
+    /// The registry says that `card` was closed in `channel`.
+    fn retire(app: &mut Cagents, channel: crate::model::ChannelId, card: CardId) {
+        use crate::workspace_model::views::{Scope, View};
+        let scope = Scope::Channel(channel);
+        app.initialize_terminal_save_test_scope(scope.clone());
+        app.workspace_model.views = vec![View {
+            scope,
+            revision: 1,
+            panes: Vec::new(),
+            retired: vec![card],
+            chat_pane_successions: Vec::new(),
+        }];
+        drop(app.reconcile_shared_views());
+    }
+
+    /// The window that closes a chat keeps its queue. Another window showing
+    /// the chat has the same queue, and a copy kept there would offer the
+    /// messages again after they were sent from the first.
+    #[test]
+    fn a_chat_closed_in_another_window_leaves_no_second_copy_of_its_queue() {
+        use crate::app::chat_ui::tests::{prompt_of_its_owner, publish};
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = tempfile::tempdir().unwrap();
+        let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        let channel = channel_with(&mut app, card);
+        let target = chat_runtime(&app, card).target;
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.queued_messages = vec![
+                queued("mine", "Then the tests"),
+                prompt_of_its_owner("theirs"),
+            ];
+            snapshot.exited = true;
+        });
+
+        retire(&mut app, channel, card);
+        assert!(!app.card_state(card).unwrap().existence.is_open());
+        assert!(app.durable.kept_chat_drafts.is_empty());
+        assert!(app.status.is_none(), "nothing was asked here");
+    }
+
+    /// A notice left standing adds up what each stop left out. What a close
+    /// keeps of it has the limit any queue has, the person's own first.
+    #[test]
+    fn a_closed_chat_keeps_no_more_messages_than_a_queue_holds() {
+        use crate::app::chat_ui::tests::{prompt_of_its_owner, publish};
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = tempfile::tempdir().unwrap();
+        let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        let target = chat_runtime(&app, card).target;
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        let mine = queued("mine", "Then the tests");
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.queued_messages = vec![mine.clone()];
+        });
+        let others: Vec<_> = (0..chat::QueuedMessage::LIMIT)
+            .map(|sent| prompt_of_its_owner(&format!("theirs-{sent}")))
+            .collect();
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.restored_waiting =
+            RestoredWaiting::collect(&others, RecoveredDelivery::Uncertain).map(|told| told.2);
+
+        let kept = app.draft_to_keep(card, None).waiting;
+        assert_eq!(kept.len(), chat::QueuedMessage::LIMIT);
+        assert_eq!(kept[0], mine);
+    }
+
+    /// A message saved only in part is told of until that is dismissed, not
+    /// again each time the chat is reopened.
+    #[test]
+    fn a_dismissed_message_saved_in_part_is_told_of_once() {
+        use crate::app::chat_ui::tests::publish;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = tempfile::tempdir().unwrap();
+        let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        let target = chat_runtime(&app, card).target;
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        let long = "x".repeat(chat::QueuedMessage::PREVIEW_BYTES + 1);
+        let cut = chat::QueuedMessage::new("long".into(), long);
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.queued_messages = vec![cut.clone()];
+            snapshot.exited = true;
+        });
+        app.chat_runtime_mut(target).unwrap().restore_exited_queue();
+        assert_eq!(app.draft_to_keep(card, None).waiting, [cut]);
+
+        drop(app.handle_chat_ui(Action::DismissRestoredWaiting(target)));
+        assert!(app.draft_to_keep(card, None).waiting.is_empty());
+        app.chat_runtime_mut(target).unwrap().restore_exited_queue();
+        assert_eq!(chat_runtime(&app, card).restored_waiting, None);
+    }
+
+    /// Deleting a channel stops its chat before the pane goes, which puts the
+    /// person's queued message in the draft that is kept. What another agent
+    /// sent stays out of it, and the reopened chat still tells of that.
+    #[test]
+    fn a_chat_reopened_after_its_channel_was_deleted_tells_of_anothers_message() {
+        use crate::app::channel_ui;
+        use crate::app::chat_ui::tests::{prompt_of_its_owner, publish};
+        // The registry can say the pane is gone before this window's deletion
+        // is through, and before the window has read that the chat stopped.
+        for (with_own, told, pane_first) in [
+            (false, true, false),
+            (true, true, false),
+            (false, true, true),
+            (true, true, true),
+            (false, false, true),
+            (true, false, true),
+        ] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let project = tempfile::tempdir().unwrap();
+            let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+            let channel = channel_with(&mut app, card);
+            let theirs = prompt_of_its_owner("theirs");
+            let mut messages = vec![theirs.clone()];
+            messages.extend(with_own.then(|| queued("mine", "Then the tests")));
+            let target = chat_runtime(&app, card).target;
+            let handle = chat_runtime(&app, card).handle().unwrap().clone();
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.busy = true;
+                snapshot.queued_messages = messages;
+            });
+
+            drop(app.delete_channel(channel));
+            let operation = app.channel_ui.close_operation(channel);
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.busy = false;
+                snapshot.exited = true;
+            });
+            if told {
+                app.chat_runtime_mut(target).unwrap().restore_exited_queue();
+            }
+            if pane_first {
+                retire(&mut app, channel, card);
+                // What the person wrote holds the pane until they delete it.
+                let held = with_own && told;
+                assert_eq!(app.card_state(card).unwrap().existence.is_open(), held);
+            }
+            drop(app.handle_channel_ui(channel_ui::Action::SessionsClosed(
+                channel,
+                operation,
+                Ok(()),
+            )));
+            assert!(!app.card_state(card).unwrap().existence.is_open());
+
+            let reopened = reopen_with(&mut app, card, Vec::new());
+            let target = chat_runtime(&app, reopened).target;
+            let runtime = chat_runtime(&app, reopened);
+            let draft = if with_own { "Then the tests" } else { "" };
+            assert_eq!(runtime.composer.text().trim_end(), draft);
+            let notice = runtime.restored_waiting.as_ref();
+            let mut said = "A message from “Land the open changes” was still queued when this chat stopped. Copy it if you still want the agent to have it.".to_owned();
+            // Read only from what is kept, the person's own is told of too.
+            if with_own && !told {
+                said.insert_str(0, "Back in your draft: a message that was still queued when this chat stopped. It has not been resent; the agent may already have received it. ");
+            }
+            assert_eq!(
+                notice.map(RestoredWaiting::caption),
+                Some(said),
+                "with the person's own: {with_own}, told: {told}, pane first: {pane_first}"
+            );
+            assert_eq!(notice.unwrap().others, [theirs]);
+
+            // Dismissed, it is told no more.
+            drop(app.handle_chat_ui(Action::DismissRestoredWaiting(target)));
+            close(&mut app, reopened);
+            let kept = app.durable.kept_chat_drafts.get(&reopened);
+            assert!(kept.is_none_or(|kept| kept.waiting.is_empty()));
+        }
+    }
+
+    /// Resuming a crashed Codex takes its queue out before the chat runs
+    /// again, so should it then not run, only the window still has it.
+    #[test]
+    fn a_queue_outlives_a_failed_resume_and_the_closing_of_its_tab() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = tempfile::tempdir().unwrap();
+        let card = live_chat_in(&mut app, Provider::Codex, project.path(), Some("kept"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        snapshot.exited = true;
+        snapshot.error = Some(format!("{}exit status: 3", chat::failure::PROVIDER_EXITED));
+        snapshot.queued_messages = vec![queued("q-1", "queued with Codex")];
+        handle.publish_snapshot_for_test(snapshot);
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.refresh();
+        runtime.after_stop = AfterStop::Known(true);
+
+        drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+        let attempt = app.chat_ui.attempt(card).expect("Resume starts").target;
+        answer_start(
+            &mut app,
+            attempt,
+            Err(chat::StartFailure::retry("fixture: Codex did not start")),
+        );
+        close(&mut app, card);
+        assert_eq!(
+            app.durable.kept_chat_drafts[&card].waiting,
+            [queued("q-1", "queued with Codex")]
         );
     }
 

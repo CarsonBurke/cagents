@@ -45,12 +45,16 @@ pub(super) use directory::{
     Live, everything_live, lineage_home, live_session, live_sessions, named, standings_of, tally,
 };
 pub(super) mod holds;
+mod kept_chat;
 pub(super) mod mailbox;
 mod named_agent;
 pub(super) mod observations;
 pub(super) mod owed_modes;
 mod ownership;
 pub(super) mod presenter;
+pub(super) use kept_chat::{is_at_work, note_answer};
+#[cfg(target_os = "linux")]
+pub(super) use kept_chat::{note_use, runs_with_now};
 pub(super) use observations::{flush_observations, note_provider_ended, observed};
 pub(super) mod prompt_cache;
 mod resume;
@@ -70,12 +74,12 @@ pub(super) use transcript::{Conversation, Rollouts, conversation, conversation_i
 pub(super) mod working_directory;
 pub(super) use ownership::{
     AutomationRelease, Reconciliation, cancel_agent_run_under_control, interactive_unless,
-    reconcile_agent_run_under_control, take_over,
+    reconcile_agent_run_under_control, refuse_widened, take_over,
 };
+#[cfg(target_os = "linux")]
+pub(in crate::host) use ownership::{allows_more, claim_from_owner, claims_deferred_interaction};
 #[cfg(test)]
 pub(super) use ownership::{cancel_agent_run, interactive, reconcile_agent_run};
-#[cfg(target_os = "linux")]
-pub(in crate::host) use ownership::{claim_from_owner, claims_deferred_interaction};
 
 // Client IDs allocated to external sockets begin at one. This subscriber owns
 // only accepted execution sessions and never requests presentation delivery.
@@ -92,6 +96,18 @@ pub(super) fn registry(host: &SharedHost) -> Result<SharedRegistry, String> {
 
 pub(super) fn origin(host: &SharedHost, authority: &Authority) -> Result<Origin, String> {
     caller(host, authority).map(|(origin, _)| origin)
+}
+
+/// How many agent slots are currently held across the daemon, and how many of
+/// those are unacknowledged interrupted runs (total and the caller's own).
+pub(in crate::host) fn slot_occupancy(
+    host: &SharedHost,
+    authority: &Authority,
+) -> Result<crate::agent_execution::concurrency::SlotOccupancy, String> {
+    let origin = origin(host, authority)?;
+    let registry = registry(host)?;
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    store.slot_occupancy(&origin)
 }
 
 /// The caller's origin, keyed by its lineage, and the exact live session its
@@ -127,7 +143,13 @@ pub(super) fn checked_caller(
         let live = match source {
             HostedSession::Chat(source) => host.chat_presentation().has_live_chat_source(&source),
             HostedSession::Terminal(source) => {
-                host.presentation().has_live_terminal_source(&source)
+                let presentation = host.presentation();
+                presentation
+                    .find_started(
+                        |id| id == source.id,
+                        || presentation.has_live_terminal_source(&source).then_some(()),
+                    )
+                    .is_some()
             }
         };
         if !live {
@@ -1185,6 +1207,14 @@ fn accept_with_acknowledgment(
         let start = start_with_interrupt(host, &previous, false);
         return Ok((without_slot_taken(&registry, previous), start));
     }
+    // Refused before earlier messages are handed over, and again where the
+    // prompt is accepted.
+    let ceiling = caller_ceiling(host, authority)?;
+    refuse_widened(
+        &registry.lock().unwrap_or_else(|p| p.into_inner()),
+        ceiling.as_ref(),
+        agent,
+    )?;
     // Messages sent to the agent earlier become runs first, so its runs keep
     // the order they were accepted in, behind one that interrupts. One sent
     // meanwhile is handed over too.
@@ -1210,6 +1240,7 @@ fn accept_with_acknowledgment(
             {
                 retry.require_current(host, &store, &origin)?;
             }
+            refuse_widened(&store, ceiling.as_ref(), agent)?;
             // Nothing waits ahead of a prompt that goes on from an
             // interrupted run.
             if interrupt && acknowledge_interrupted.is_none() {
@@ -1666,6 +1697,37 @@ fn start_with_interrupt(
         }
         Err(error)
     };
+    // A person used the chat since the automation's last run in it.
+    let put_back = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        // One that was opened for this very run may only have been slow to
+        // start.
+        let opened = matches!(provider, Some(Provider::Ready))
+            && store.agent_dispatch_is_authorized(agent.id, id)?;
+        store.run_puts_chat_back(&agent, id)?.filter(|_| !opened)
+    };
+    if let Some(with) = put_back
+        && matches!(provider, Some(Provider::Ready | Provider::Gone(_)))
+        && let Some(source) = hosted_chat(&agent)
+    {
+        let source = match kept_chat::end_process(host, &registry, &agent, source, &with)? {
+            kept_chat::Ended::Gone(source) => source,
+            kept_chat::Ended::Waits => return Ok((Start::Queued { behind: None }, None)),
+            kept_chat::Ended::GivenAway(why) => return Err(fail(why)),
+        };
+        if let super::model::PutBack::To(with) = &with
+            && let Err(error) = kept_chat::reopen(host, &registry, &agent, &source, id, with)
+        {
+            return give_up(Some(&source), error);
+        }
+        let agent = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent(agent.id)?;
+        dispatch_accepted(host, current(agent))?;
+        host.execution().remember_reopened_run(id, REOPENED_KEPT);
+        return Ok((Start::Sent { resumed: true }, None));
+    }
     match provider {
         Some(Provider::Busy(target)) => Ok((Start::Queued { behind: None }, target)),
         None | Some(Provider::Ready) => {
@@ -2770,9 +2832,11 @@ fn automatic_dispatch_is_authorized(
     #[cfg(target_os = "linux")]
     if let Some(HostedSession::Chat(source)) = &accepted.agent.session {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if ownership::deferred_interactive_record(&state, source.id).is_some_and(|record| {
-            crate::agent_execution::same_chat_process(&record.session(), source)
-        }) {
+        if ownership::deferred_use(&state, source.id)
+            && state.chats.get(&source.id).is_some_and(|record| {
+                crate::agent_execution::same_chat_process(&record.session(), source)
+            })
+        {
             return Ok(false);
         }
     }
@@ -3396,6 +3460,15 @@ fn dispatch_with_claim(
             tracing::warn!(run = %accepted.run.id, %error, "cannot show the automation's conversation");
         }
     }
+    let put_back = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .run_puts_chat_back(&accepted.agent, accepted.run.id)
+        .map_err(before_or_interrupted)?;
+    if let Some(with) = &put_back {
+        kept_chat::confirm(host, &registry, &accepted.agent, &session, &handle, with)
+            .map_err(before_or_interrupted)?;
+    }
     if request
         .idempotency_key
         .starts_with(super::model::command_runs::COMMAND_RUN_KEY)
@@ -3555,6 +3628,18 @@ fn dispatch_with_claim(
             )
         })
     };
+    // Whatever a person sets from here on is for after this run.
+    let goes_on_as_defined = || {
+        if put_back.is_some()
+            && let Err(error) = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .chat_goes_on_as_defined(run)
+        {
+            // The next run puts the chat back once more.
+            tracing::warn!(%run, %error, "cannot save that an automation's chat was put back");
+        }
+    };
     if has_once_name
         && matches!(
             &submission,
@@ -3574,6 +3659,7 @@ fn dispatch_with_claim(
             );
         }
         super::chat::retained_actor::wake(host, session.id);
+        goes_on_as_defined();
         return Ok(());
     }
     if submission
@@ -3590,6 +3676,7 @@ fn dispatch_with_claim(
         Rejection::Refused(error) => before_or_interrupted(error),
         Rejection::Unacknowledged(error) => (State::Interrupted, error),
     })?;
+    goes_on_as_defined();
     if let Some(active) = staged_claim.take()
         && let Err(error) = registry
             .lock()
@@ -3894,11 +3981,12 @@ fn owner_run_prompt(
         _ => None,
     };
     let linked = linked_owner(session, lineage);
+    let frame = handle.task_frame();
     let framed = handle
         .accepts_owner_frames()
         .then(|| match linked {
-            Some(linked) => mailbox::linked_run_prompt(host, linked, &request.prompt),
-            None => mailbox::owner_run_prompt(host, session, lineage, &request.prompt),
+            Some(linked) => mailbox::linked_run_prompt(host, linked, &request.prompt, frame),
+            None => mailbox::owner_run_prompt(host, session, lineage, &request.prompt, frame),
         })
         .flatten();
     framed_or_bare(linked.is_some(), framed)
@@ -4671,7 +4759,7 @@ pub(super) fn admit_chat_input(
     chat: TerminalId,
     handle: &chat::runtime::Handle,
 ) -> Result<WorkAttempt, Rejection> {
-    admit_input(host, chat, handle, Gives::Turn)
+    admit_input(host, chat, handle, Gives::Turn, true)
 }
 
 /// As [`admit_chat_input`], for what goes to the turn that runs. That turn may
@@ -4681,7 +4769,7 @@ pub(super) fn admit_turn_input(
     chat: TerminalId,
     handle: &chat::runtime::Handle,
 ) -> Result<WorkAttempt, Rejection> {
-    admit_input(host, chat, handle, Gives::ToTurn)
+    admit_input(host, chat, handle, Gives::ToTurn, true)
 }
 
 /// As [`admit_turn_input`], for an answer to what that turn asked. One that
@@ -4691,7 +4779,18 @@ pub(super) fn admit_answer(
     chat: TerminalId,
     handle: &chat::runtime::Handle,
 ) -> Result<WorkAttempt, Rejection> {
-    admit_input(host, chat, handle, Gives::Answer)
+    admit_input(host, chat, handle, Gives::Answer, true)
+}
+
+/// As [`admit_chat_input`], for a command that [only
+/// asks](chat::Command::only_asks): what the conversation does by itself once
+/// it has usage again stays as it was.
+pub(super) fn admit_chat_question(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+) -> Result<WorkAttempt, Rejection> {
+    admit_input(host, chat, handle, Gives::Answer, false)
 }
 
 /// What an input gives its conversation.
@@ -4702,16 +4801,18 @@ enum Gives {
     Answer,
 }
 
+/// `takes_back` says that a move the daemon began yields to the input.
 fn admit_input(
     host: &SharedHost,
     chat: TerminalId,
     handle: &chat::runtime::Handle,
     gives: Gives,
+    takes_back: bool,
 ) -> Result<WorkAttempt, Rejection> {
     let until = Instant::now() + SETTLING;
     // The person's Stop and approvals wait behind what they send.
     let starts = Instant::now() + continuation::STARTING;
-    let taken_back = continuation::wrote(host, chat);
+    let taken_back = takes_back && continuation::wrote(host, chat);
     loop {
         // Where a conversation goes on, it first gets back the settings it
         // had, such as a narrower permission mode than it was launched with.
@@ -5883,7 +5984,7 @@ pub(in crate::host) fn session_listing(
     directory::listing_with_answerers(host, authority, listed, answerers)
 }
 
-/// What every hosted agent is doing; see
+/// What every agent is doing that is hosted or was stopped by something; see
 /// [`crate::terminal_ipc::named::AgentStandings`].
 pub(in crate::host) fn standings(
     host: &SharedHost,
@@ -6785,6 +6886,10 @@ fn control(
                 return Err(why);
             }
             let widens = answer_widens(request, &action);
+            // An owner gives no more than it may, so only another agent's
+            // answer can.
+            let given = stranger
+                .and_then(|_| ownership::widening(target.provider(), request, choice, &answers));
             let command = Command::Answer {
                 request_id: request_id.clone(),
                 action,
@@ -6800,16 +6905,32 @@ fn control(
                 })?;
             } else {
                 let chat = target.session().ok_or(NO_LIVE_PROVIDER)?;
-                submit_answer(host, chat, handle, widens, || {
-                    if widens {
-                        rights.still_hold(host, authority)?;
+                // What is allowed for longer in an automation's chat isn't for
+                // its next run.
+                if let Target::Agent(agent, _) = &target
+                    && matches!(agent.origin, Origin::Automation { .. })
+                    && widens
+                {
+                    kept_chat::note_use(host, &registry(host)?, agent, None)?;
+                }
+                let answer = || {
+                    submit_answer(host, chat, handle, widens, || {
+                        if widens {
+                            rights.still_hold(host, authority)?;
+                        }
+                        if policy.is_limited() {
+                            handle.answer_by_agent(command)
+                        } else {
+                            handle.try_command(command)
+                        }
+                    })
+                };
+                match (&target, given) {
+                    (Target::Agent(agent, _), Some(given)) => {
+                        ownership::widen(host, agent, given, answer)?;
                     }
-                    if policy.is_limited() {
-                        handle.answer_by_agent(command)
-                    } else {
-                        handle.try_command(command)
-                    }
-                })?;
+                    _ => answer()?,
+                }
             }
             if let Some(synchronization) = synchronization {
                 torture_fault::hit(torture_fault::APPROVAL_AFTER_PROVIDER_BEFORE_SYNC);
@@ -7539,6 +7660,9 @@ fn operate_console(
                 return Err(String::from(error).into());
             }
             if let Some(mode) = mode {
+                if operator == Operator::Person {
+                    ownership::person_chose_mode(registry, id);
+                }
                 continuation::mode_chosen(host, terminal.id, &handle, mode);
             }
             Ok(Reply::Console(None))

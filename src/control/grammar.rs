@@ -18,6 +18,7 @@ mod handle;
 pub mod linear;
 pub mod messages;
 pub mod mobile_notify;
+pub mod models;
 pub mod providers;
 pub mod resume;
 pub mod sessions;
@@ -37,6 +38,7 @@ pub use gh::GhCommand;
 pub use handle::{Handle, starts_an_id};
 pub use linear::LinearCommand;
 pub use messages::{AskArgs, InboxArgs, ReplyArgs, SendArgs};
+pub use models::ModelsArgs;
 pub use providers::ProviderCommand;
 pub use resume::ResumeArgs;
 pub use sessions::SessionsArgs;
@@ -216,6 +218,7 @@ impl TopCommand {
             Self::Agent {
                 command: AgentCommand::List { fields },
             } => !fields.is_empty(),
+            Self::Models(arguments) => arguments.selects_fields(),
             Self::Work { command, list } => match command {
                 Some(WorkCommand::List(list)) => list.selects_fields(),
                 Some(_) => false,
@@ -352,6 +355,12 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: AgentCommand,
     },
+    /// List available models across providers and accounts.
+    #[command(
+        alias = "model",
+        after_help = "Reads what the background service last observed from each provider without spending usage; pass --refresh to ask the installed CLIs. `cagents agent spawn --model` accepts any listed ID, <provider>/<id>, or short family name such as `neon` or `astra`."
+    )]
+    Models(ModelsArgs),
     /// Message another agent.
     #[command(
         aliases = ["message", "tell"],
@@ -389,8 +398,8 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: CandidateCommand,
     },
-    /// Manage recurring work the background service runs, and its history.
-    #[command(alias = "automations")]
+    /// Manage persistent bots and recurring automations, their triggers, and history.
+    #[command(visible_alias = "bot", alias = "automations", alias = "bots")]
     Automation {
         #[command(subcommand)]
         command: AutomationCommand,
@@ -439,7 +448,7 @@ pub enum TopCommand {
     },
     /// Show what agents used, by project or by model.
     #[command(
-        after_help = "Counts every chat, agent in a terminal and helper this computer has records of, open or not, also those run outside cagents. A share weighs each response by what its tokens cost at API prices, so agents and models can be compared. Costs a provider reported are apart from those estimated from API prices, which a subscription isn't charged. What has no figures is listed below the table. For what is left of each account's limits, use `cagents account list`."
+        after_help = "Counts every chat, agent in a terminal and helper this computer has records of, open or not, also those run outside cagents. A share weighs each response by what its tokens cost at API prices, so agents and models can be compared. Costs a provider reported are apart from those estimated from API prices, which a subscription isn't charged. A turn of an open Claude chat is counted once it ends. What has no figures is listed below the table. For what is left of each account's limits, use `cagents account list`."
     )]
     Usage(UsageArgs),
     /// Inspect and update the provider CLIs the background service uses.

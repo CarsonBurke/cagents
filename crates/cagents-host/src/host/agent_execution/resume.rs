@@ -16,8 +16,8 @@ use super::{
 };
 use crate::{
     agent_execution::{
-        Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement, State,
-        Submit,
+        Accepted, Agent, Authority, Destination, HostedSession, Lineage, NO_CONVERSATION, Origin,
+        Placement, State, Submit,
         directory::{Member, Scope as Sessions, Surface},
         resume::{Resumed, Scope, Stopped, StoppedSessions},
     },
@@ -509,9 +509,6 @@ fn one_per_lineage<T, L: Eq + std::hash::Hash>(
     found
 }
 
-/// How a handle that names nothing current is refused.
-const NO_MATCH: &str = "No session or agent matches";
-
 /// The sessions to look for when nothing current is named `handle`, as it is
 /// the ID of a session whose conversation was resumed since: the latest one of
 /// its lineage, then the first, whose ID names the lineage.
@@ -525,6 +522,28 @@ pub(super) fn successors(
     };
     let latest = registry.lineage_succession(lineage)?.first().copied();
     Ok(latest.into_iter().chain([lineage.0]).collect())
+}
+
+/// Whether session `id` is still there, though no chat of it can be resumed:
+/// its terminal runs, a pane shows it, or nobody put its agent away.
+fn still_open(
+    host: &SharedHost,
+    registry: &Mutex<crate::host::model::Registry>,
+    id: TerminalId,
+) -> Result<bool, String> {
+    if super::live_session(host, id).is_some() {
+        return Ok(true);
+    }
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    if !registry.chat_placement(id)?.panes.is_empty() {
+        return Ok(true);
+    }
+    for agent in registry.agents_hosting([id])? {
+        if !registry.was_put_away(&agent)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Reopens the stopped conversation `handle` names, an open agent's `--name`
@@ -597,22 +616,35 @@ pub(super) fn resume(
         )
     };
     let found = match find(handle) {
-        Err(refused) if refused.starts_with(NO_MATCH) => {
+        Err(refused) if refused.starts_with(NO_CONVERSATION) => {
             let ids = successors(&registry, handle)?;
             // One that is here but can't be reopened says why; only when none
             // is here is the handle itself what is wrong.
             let mut why = refused;
             let mut found = None;
-            for id in ids {
+            for &id in &ids {
                 match find(&id.to_string()) {
                     Ok(resolved) => {
                         found = Some(resolved);
                         break;
                     }
-                    Err(error) if why.starts_with(NO_MATCH) && !error.starts_with(NO_MATCH) => {
+                    Err(error)
+                        if why.starts_with(NO_CONVERSATION)
+                            && !error.starts_with(NO_CONVERSATION) =>
+                    {
                         why = error;
                     }
                     Err(_) => {}
+                }
+            }
+            if found.is_none() && why.starts_with(NO_CONVERSATION) {
+                let named = handle.trim().parse::<TerminalId>().ok();
+                for id in named.into_iter().chain(ids) {
+                    if still_open(host, &registry, id)? {
+                        return Err(format!(
+                            "Session {id} is still open but has no stopped chat to resume; reopen it from its pane in the app"
+                        ));
+                    }
                 }
             }
             found.ok_or(why)?
@@ -2275,7 +2307,7 @@ pub(super) fn resolve<'a>(
                 "More than one agent matches {handle}; give more of the ID"
             )),
             (None, _) => Err(format!(
-                "{NO_MATCH} {handle}; `cagents resume` lists the stopped sessions you can resume"
+                "{NO_CONVERSATION} {handle}; `cagents resume` lists the stopped sessions you can resume"
             )),
         };
     };
@@ -3631,7 +3663,7 @@ mod tests {
         let Err(refused) = refused else {
             panic!("pane title alone must not match");
         };
-        assert!(refused.starts_with(NO_MATCH), "{refused}");
+        assert!(refused.starts_with(NO_CONVERSATION), "{refused}");
 
         // Closed agents with the same name are ignored.
         let mut closed_dup = make_agent(

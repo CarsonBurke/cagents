@@ -5,8 +5,9 @@ Cargo starts the harness through this script, as its runner, wherever the gate
 runs the tests: on the build host, in the slot that built them, or here after a
 local build. There it lists the harness, resolves the selection to exact names
 and replaces itself with the harness, so tests find the checkout that Cargo's
-CARGO_MANIFEST_DIR names. With --clippy, the lane's check follows the tests,
-in the same build host slot when there is one.
+CARGO_MANIFEST_DIR names. With --clippy, two checks follow the tests, in the
+same build host slot when there is one: of the library with its tests, and of
+the lane as it ships. A warning in either fails the command.
 
 A name or prefix that selects no test is an error. One the source shows to be
 empty is refused before the build. Any other is found empty once the harness is
@@ -19,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import stat
 import subprocess
@@ -65,6 +67,8 @@ LANES = {
     "os-ui": _lane("cagents-os", ("--features", "ui")),
     "repository": _lane("cagents-repository"),
     "repository-host": _lane("cagents-repository", ("--features", "host")),
+    "project-trust": _lane("cagents-project-trust"),
+    "pull-request-signals": _lane("cagents-pull-request-signals"),
     "install": _lane("cagents-install", ("--features", "host")),
     "stage": _lane("cagents-stage"),
     "terminal-client": _lane("cagents-terminal-client"),
@@ -96,13 +100,17 @@ LANES = {
     "ui-work": _lane("cagents-ui-work"),
     "window-keeper": _lane("cagents-window-keeper"),
 }
+# Features --clippy lints a lane's tests with beside those they are built with,
+# since main's check of every target has them on. `measurements` turns on test
+# code in the application's library.
+LINTED_WITH = {"ui": ("--features", "cagents-ui/measurements")}
 # The mise lane each is checked in with --clippy: built only under cfg(test),
 # or with test code's features, an item only tests may use looks usable, so once
 # the tests pass the lane's libraries and executables are checked as they ship.
 # The lane tasks check the same before review, so an iteration need not. mise.toml's [vars] define
 # the lanes. The transcript's leaves are checked alone, as main's `transcript`
 # lane is, so an edit to them is not followed by a check of the application.
-CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "os": "cli", "os-host": "host", "os-ui": "ui", "repository": "cli", "repository-host": "host", "install": "host", "stage": "host", "host": "host", "daemon-process": "host", "chat-host": "host", "terminal-host": "host", "source-control": "host", "source-control-ui": "ui", "conversation-history": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
+CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "os": "cli", "os-host": "host", "os-ui": "ui", "repository": "cli", "repository-host": "host", "project-trust": "cli", "pull-request-signals": "host", "install": "host", "stage": "host", "host": "host", "daemon-process": "host", "chat-host": "host", "terminal-host": "host", "source-control": "host", "source-control-ui": "ui", "conversation-history": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
               "terminal-client": "cli", "terminal-client-ui": "ui", "ui-terminal": "ui",
               "storage-host": "host", "storage-ui": "ui",
               "ui-accounts": "accounts",
@@ -276,8 +284,8 @@ def parser_for(runner):
     else:
         parser.add_argument("--profile", help="Cargo profile (default: Cargo's test profile)")
         parser.add_argument("--clippy", action="store_true",
-                            help="once the tests pass, lint the lane's libraries and "
-                                 "executables as they ship")
+                            help="once the tests pass, lint the library with its tests, then "
+                                 "the lane's libraries and executables as they ship")
     parser.add_argument("--test-threads", type=int, metavar="N")
     return parser
 
@@ -328,7 +336,15 @@ def main():
         sys.exit(status)
     lane = lane_manifest.lane_arguments(ROOT, [CHECKED_AS[args.lane]])[CHECKED_AS[args.lane]]
     sys.stdout.flush()
-    os.execv(ROOT / "scripts/cargo-lane", [str(ROOT / "scripts/cargo-lane"), "clippy", *lane, "--lib", "--bins"])
+    # In the `test` profile Cargo checks a library with its tests. A separate
+    # check costs less than building the tests through Clippy's driver would:
+    # Cargo keeps those builds apart, so it would generate the code of every
+    # crate edited since the last run without --clippy again.
+    os.execv(ROOT / "scripts/cargo-lane", [
+        str(ROOT / "scripts/cargo-lane"), "--gate", str(ROOT / "scripts/cargo-gate"),
+        "--then", shlex.join(["clippy", *lane, "--lib", "--bins"]),
+        "clippy", "--locked", "--no-default-features", "--package", package, "--lib", "--profile", "test", *features,
+        *LINTED_WITH.get(args.lane, ())])
 
 
 def terminal():

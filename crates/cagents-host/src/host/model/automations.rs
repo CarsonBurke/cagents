@@ -15,9 +15,13 @@ use super::{
 
 mod going_back;
 mod history;
+mod kept_chat;
+mod taking_turns;
 mod unsent;
 
-pub(super) use going_back::{settle_subagents, settle_unsent};
+pub(super) use going_back::{settle_subagents, settle_unsent, settle_unstarted};
+pub(in crate::host) use kept_chat::{PutBack, RanWith};
+pub(super) use taking_turns::{TRIGGERED, resume, set_aside};
 pub(crate) use unsent::Unsent as UnsentRun;
 
 pub(super) fn workspace_title(name: &str) -> String {
@@ -181,31 +185,44 @@ pub(super) fn close_project(
         .map_err(|e| e.to_string())?;
     for record in records {
         let mut automation: Automation = decode(&record)?;
+        if automation.definition.is_project_agnostic() {
+            continue;
+        }
         if another_open && answers_everywhere(&automation) {
             automation.channel = None;
             automation.updated_ms = now_ms;
             write_automation(tx, &automation)?;
             continue;
         }
-        let was_enabled = automation.enabled;
-        let target_identity =
-            read_target_identity(tx, automation.id, automation.execution_revision)?;
-        automation.revision = automation
-            .revision
-            .checked_add(1)
-            .ok_or("Automation revision overflow")?;
-        automation.execution_revision = automation.revision;
-        automation.enabled = false;
-        automation.next = None;
-        automation.channel = None;
-        automation.updated_ms = now_ms;
-        write_revision(tx, &automation, &target_identity)?;
-        write_automation(tx, &automation)?;
-        automation_merges::disarm(tx, automation.id)?;
-        automation_audit::record(tx, &automation, LifecycleCause::ProjectClosed, None)?;
-        if was_enabled {
-            automation_notifications::queue(tx, &automation, LifecycleCause::ProjectClosed, None)?;
-        }
+        stop_with_project(tx, &mut automation, now_ms)?;
+    }
+    Ok(())
+}
+
+/// Turns off `automation`, whose project closed. Turning it on again takes the
+/// person, once the project is open.
+fn stop_with_project(
+    tx: &Transaction<'_>,
+    automation: &mut Automation,
+    now_ms: u64,
+) -> Result<(), String> {
+    let was_enabled = automation.enabled;
+    let target_identity = read_target_identity(tx, automation.id, automation.execution_revision)?;
+    automation.revision = automation
+        .revision
+        .checked_add(1)
+        .ok_or("Automation revision overflow")?;
+    automation.execution_revision = automation.revision;
+    automation.enabled = false;
+    automation.next = None;
+    automation.channel = None;
+    automation.updated_ms = now_ms;
+    write_revision(tx, automation, &target_identity)?;
+    write_automation(tx, automation)?;
+    automation_merges::disarm(tx, automation.id)?;
+    automation_audit::record(tx, automation, LifecycleCause::ProjectClosed, None)?;
+    if was_enabled {
+        automation_notifications::queue(tx, automation, LifecycleCause::ProjectClosed, None)?;
     }
     Ok(())
 }
@@ -254,23 +271,7 @@ pub(super) fn end_after_damage(
         {
             automation.reuse_agent = None;
         }
-        if !row_exists(
-            tx,
-            "SELECT 1 FROM automation_revisions WHERE automation=?1 AND revision=?2",
-            params![automation.id.to_string(), automation.execution_revision],
-        )? {
-            tx.execute(
-                "INSERT INTO automation_revisions(automation,revision,definition,target_identity)
-                 VALUES(?1,?2,?3,?4)",
-                params![
-                    automation.id.to_string(),
-                    automation.execution_revision,
-                    encode(&automation.definition)?,
-                    encode(&TargetIdentity::from(automation.target_identity.clone()))?
-                ],
-            )
-            .map_err(|error| error.to_string())?;
-        }
+        keep_execution_revision(tx, &automation)?;
         let paused = pause && automation.enabled;
         if paused {
             automation.enabled = false;
@@ -283,6 +284,23 @@ pub(super) fn end_after_damage(
             automation_audit::record(tx, &automation, LifecycleCause::Disabled, None)?;
         }
     }
+    Ok(())
+}
+
+/// Writes the revision `automation` runs as again where it was lost, or pruned
+/// while the automation read as removed.
+fn keep_execution_revision(tx: &Transaction<'_>, automation: &Automation) -> Result<(), String> {
+    tx.execute(
+        "INSERT OR IGNORE INTO automation_revisions(automation,revision,definition,target_identity)
+         VALUES(?1,?2,?3,?4)",
+        params![
+            automation.id.to_string(),
+            automation.execution_revision,
+            encode(&automation.definition)?,
+            encode(&TargetIdentity::from(automation.target_identity.clone()))?
+        ],
+    )
+    .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -525,49 +543,70 @@ fn forget_automatic_pane(db: &Connection, id: crate::model::AgentId) -> Result<(
     .map_err(|error| error.to_string())
 }
 
-/// Hands an existing chat pane to the user in the transaction that accepted
-/// their action. A running firing keeps its history slot until its own result,
-/// but can no longer close or reuse this conversation.
+/// Has the workspace of a person who opened, moved or used the chat of `agent`
+/// keep it. The chat of a run that starts one of its own is theirs from here
+/// on, and a running firing keeps its history slot until its own result, but
+/// can no longer close this conversation. One that the automation goes on in
+/// stays with it as well, unless it waits for the person to look into it.
+/// Whether anything changed.
 pub(super) fn detach_automation_chat(
     db: &Connection,
     agent: &crate::agent_execution::Agent,
 ) -> Result<bool, String> {
     use crate::agent_execution::{Origin, Surface};
-    let Origin::Automation { id } = agent.origin else {
-        return Ok(false);
-    };
-    if agent.closed || agent.spec.surface != Surface::Chat {
+    if !matches!(agent.origin, Origin::Automation { .. })
+        || agent.closed
+        || agent.spec.surface != Surface::Chat
+        || automation_removed(db, agent)?
+    {
         return Ok(false);
     }
-    let record: Option<String> = db
-        .query_row(
-            "SELECT record FROM automations WHERE id=?1",
-            [id.to_string()],
-            |row| row.get(0),
-        )
-        .optional()
+    if !kept_chat::is_kept(db, agent)? || kept_chat::awaits_person(db, agent)? {
+        return kept_chat::give_away(db, agent);
+    }
+    let put_there = db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM automation_auto_panes WHERE agent=?1)")
+        .and_then(|mut query| query.query_row([agent.id.to_string()], |row| row.get(0)))
         .map_err(|error| error.to_string())?;
-    let Some(record) = record else {
-        return Ok(false);
-    };
-    let changed = db
-        .execute(
-            "INSERT OR IGNORE INTO automation_detached_agents(agent) VALUES(?1)",
-            [agent.id.to_string()],
-        )
-        .map_err(|error| error.to_string())?
-        != 0;
-    if changed {
-        let mut automation: Automation = decode(&record)?;
-        if automation.reuse_agent == Some(agent.id) {
-            automation.reuse_agent = None;
-            write_automation(db, &automation)?;
-        }
-        forget_automatic_pane(db, agent.id)?;
-        super::execution::set_workspace_agent_visible(db, agent.id, true)?;
-        super::execution_deltas::record_agent(db, agent.id)?;
+    if put_there {
+        kept_chat::show(db, agent.id)?;
+    }
+    Ok(put_there)
+}
+
+/// As [`detach_automation_chat`], for a person who directs the chat of `agent`,
+/// whose process ran with `before`. One whose automation could no longer put it
+/// back is theirs from here on.
+pub(super) fn person_directs_automation_chat(
+    db: &Connection,
+    agent: &crate::agent_execution::Agent,
+    before: &RanWith,
+    now_ms: u64,
+) -> Result<bool, String> {
+    if kept_chat::is_kept(db, agent)? && !kept_chat::stays(db, agent, before)? {
+        return kept_chat::give_away(db, agent);
+    }
+    let changed = detach_automation_chat(db, agent)?;
+    if kept_chat::is_kept(db, agent)? {
+        kept_chat::note_use(db, agent, before, now_ms)?;
     }
     Ok(changed)
+}
+
+/// Whether no automation is known any more for `agent`, one's.
+fn automation_removed(
+    db: &Connection,
+    agent: &crate::agent_execution::Agent,
+) -> Result<bool, String> {
+    let crate::agent_execution::Origin::Automation { id } = agent.origin else {
+        return Ok(true);
+    };
+    db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM automations WHERE id=?1)",
+        [id.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn ensure_automation_pane(
@@ -585,14 +624,41 @@ fn ensure_automation_pane(
     {
         return Err("The finished automation terminal is no longer in the workspace".into());
     }
-    let title: String = tx
+    let (title, project_agnostic): (String, bool) = tx
         .query_row(
-            "SELECT json_extract(record,'$.definition.name') FROM automations WHERE id=?1",
+            "SELECT json_extract(record,'$.definition.name'),
+                    COALESCE(json_extract(record,'$.definition.project_agnostic'), 0)
+             FROM automations WHERE id=?1",
             [automation.to_string()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
         )
         .map_err(|error| error.to_string())?;
     if super::views::publish_automation_pane(tx, agent, &title, Some(owned), &[])?.is_none() {
+        if project_agnostic {
+            // Project-agnostic bots live outside any open project's view_scopes
+            // row; synthesize their pane descriptor directly so the window can
+            // mount and focus them in the active workspace strip.
+            super::execution::set_workspace_agent_visible(tx, agent.id, true)?;
+            super::execution_deltas::record_agent(tx, agent.id)?;
+            let pane = crate::workspace_model::views::Pane {
+                id: crate::model::CardId::from_uuid(agent.id.as_uuid()),
+                title: workspace_title(&title),
+                user_title: None,
+                agent_title: None,
+                pending_terminal_start: false,
+                width_fraction: 0.5,
+                scope: Some(agent.spec.target.directory.clone()),
+                kind: match owned {
+                    crate::agent_execution::HostedSession::Chat(session) => {
+                        crate::model::CardKind::Chat(session.clone())
+                    }
+                    crate::agent_execution::HostedSession::Terminal(session) => {
+                        crate::model::CardKind::Terminal(session.clone())
+                    }
+                },
+            };
+            return Ok((pane, true));
+        }
         return Err("The automation agent's pane is no longer available".into());
     }
     // History can reopen a chat that was absent from the window inventory.
@@ -711,25 +777,31 @@ impl Registry {
         let Some(HostedSession::Chat(bound)) = &agent.session else {
             return Ok(false);
         };
-        if !matches!(agent.origin, Origin::Automation { .. })
-            || !source
-                .proof
-                .as_ref()
-                .is_some_and(crate::model::HostSessionProof::is_complete)
+        let Origin::Automation { id: automation_id } = agent.origin else {
+            return Ok(false);
+        };
+        if !source
+            .proof
+            .as_ref()
+            .is_some_and(crate::model::HostSessionProof::is_complete)
             || (source.launch.provider.keeps_history_by_session_id()
                 && source.launch.session_id.is_none())
             || !super::execution::process_ended(&tx, agent.id)?
         {
             return Ok(false);
         }
-        let matches = super::views::exact_agent_pane(&tx, &agent)?.is_some_and(|pane| {
-            let CardKind::Chat(current) = pane.kind else {
-                return false;
-            };
-            [bound, &current]
-                .into_iter()
-                .any(|saved| saved == source || source.is_saved_history_projection_of(saved))
-        });
+        let matches = if is_project_agnostic(&tx, automation_id)? {
+            bound == source || source.is_saved_history_projection_of(bound)
+        } else {
+            super::views::exact_agent_pane(&tx, &agent)?.is_some_and(|pane| {
+                let CardKind::Chat(current) = pane.kind else {
+                    return false;
+                };
+                [bound, &current]
+                    .into_iter()
+                    .any(|saved| saved == source || source.is_saved_history_projection_of(saved))
+            })
+        };
         tx.commit().map_err(|e| e.to_string())?;
         Ok(matches)
     }
@@ -880,6 +952,53 @@ impl Registry {
         Ok(previous)
     }
 
+    /// The run of `id` claimed with the manual `request`, at whatever revision.
+    /// Unlike [`Self::previous_manual_automation_firing`], this only tells what
+    /// became of it, and so refuses no other revision.
+    pub(crate) fn requested_firing(
+        &self,
+        id: Uuid,
+        request: Uuid,
+    ) -> Result<RequestedFiring, String> {
+        let key = occurrence_key(0, &crate::automations::Trigger::Manual { request });
+        let firing: Option<String> = self
+            .db
+            .query_row(
+                "SELECT record FROM automation_firings WHERE automation=?1 AND occurrence_key=?2",
+                params![id.to_string(), key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some(firing) = firing else {
+            return Ok(if history::manual_key_retired(&self.db, id, &key)? {
+                RequestedFiring::Expired
+            } else {
+                RequestedFiring::None
+            });
+        };
+        let firing: Firing = decode(&firing)?;
+        let sent = firing.started_ms.is_some()
+            || match firing.run {
+                Some(run) => self.agent_run(run)?.started_ms.is_some(),
+                None => false,
+            };
+        // Without a run, its own first command was cut off.
+        let cut_off = firing.state == FiringState::Interrupted
+            && match firing.run {
+                Some(run) => super::execution::surely_unsent(&self.db, run)?,
+                None => true,
+            };
+        let current = find_automation(&self.db, id)?
+            .is_some_and(|automation| automation.execution_revision == firing.revision);
+        Ok(RequestedFiring::Found {
+            firing: Box::new(firing),
+            sent,
+            cut_off,
+            current,
+        })
+    }
+
     pub(crate) fn automation_firing(&self, id: Uuid) -> Result<Firing, String> {
         read_firing(&self.db, id)
     }
@@ -904,6 +1023,51 @@ impl Registry {
             return Err("The automation firing changed before its transcript was saved".into());
         }
         Ok(())
+    }
+
+    /// Keep a bounded transcript on the agent's latest firing when closing
+    /// outside an explicit run settlement (such as daemon shutdown or
+    /// interrupted-exit recovery). Returns `Ok(false)` when no firing row
+    /// remains for the agent, for example after history retention pruned it.
+    pub(in crate::host) fn save_latest_automation_transcript(
+        &self,
+        agent: crate::model::AgentId,
+        transcript: &crate::upgrade::floor::StoppedSnapshot,
+    ) -> Result<bool, String> {
+        let changed = self
+            .db
+            .execute(
+                "UPDATE automation_firings
+             SET record=json_set(record, '$.workspace_transcript', json(?2))
+             WHERE id=(
+                 SELECT f.id
+                 FROM agent_runs r
+                 JOIN automation_firings f ON f.run_id=r.id
+                 WHERE r.agent=?1 AND json_extract(f.record, '$.agent')=?1
+                 ORDER BY f.rowid DESC LIMIT 1
+             )",
+                params![agent.to_string(), encode(transcript)?],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(changed > 0)
+    }
+
+    pub(in crate::host) fn has_automation_firing_for_agent(
+        &self,
+        agent: crate::model::AgentId,
+    ) -> Result<bool, String> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(
+                 SELECT 1
+                 FROM agent_runs r
+                 JOIN automation_firings f ON f.run_id=r.id
+                 WHERE r.agent=?1 AND json_extract(f.record, '$.agent')=?1
+             )",
+                [agent.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn automation_transcript(
@@ -1450,6 +1614,7 @@ impl Registry {
                 return Err("The automation session still requires a proved close".into());
             }
             if !agent.closed
+                && !kept_chat::is_kept(&tx, &agent)?
                 && tx
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM agent_policies WHERE agent=?1 AND interactive=1)",
@@ -1861,8 +2026,9 @@ impl Registry {
     /// automation and the run it last finished, and when the next of the
     /// others will have. `only` narrows it to one automation.
     ///
-    /// An agent is left out while its automation has a run going or one
-    /// waiting to be resolved, while the person has taken it over, and while
+    /// One whose chat a person used since counts from then. An agent is left
+    /// out while its automation has a run going or one waiting to be resolved,
+    /// while the person has taken it over for good, and while
     /// its last run is unfinished or ended uncertainly: those aren't idle.
     /// One whose records can't be read is left out too, so it doesn't hold
     /// up the others.
@@ -1918,9 +2084,11 @@ impl Registry {
         else {
             return Ok(None);
         };
-        if self.agent(agent)?.closed
+        let kept = self.agent(agent)?;
+        let used = kept_chat::used_at(&self.db, &kept)?;
+        if kept.closed
             || self.automation_chat_detached(agent)?
-            || self.agent_is_interactive(agent)?
+            || used.is_none() && self.agent_is_interactive(agent)?
         {
             return Ok(None);
         }
@@ -1931,7 +2099,8 @@ impl Registry {
         else {
             return Ok(None);
         };
-        let expires = finished.saturating_add(u64::from(minutes) * 60_000);
+        let last = used.map_or(finished, |used| used.max(finished));
+        let expires = last.saturating_add(u64::from(minutes) * 60_000);
         Ok(Some((automation.id, run, expires)))
     }
 
@@ -2041,6 +2210,7 @@ impl Registry {
             stopped_by: None,
             command: None,
             agreed_command: None,
+            trigger_source: None,
         };
         insert_firing(&tx, &firing, &key)?;
         if automation.definition.precheck.is_some() {
@@ -2131,8 +2301,8 @@ impl Registry {
                 next.local.replacen('T', " ", 1),
                 automation
                     .definition
-                    .when
-                    .schedule()
+                    .all_triggers()
+                    .find_map(|when| when.schedule())
                     .map_or("", |schedule| schedule.timezone.as_str())
             )),
             skipped_occurrences: None,
@@ -2141,6 +2311,7 @@ impl Registry {
             stopped_by: None,
             command: None,
             agreed_command: None,
+            trigger_source: None,
         };
         insert_firing(&tx, &firing, &key)?;
         // Where the latest can still run, the reader has that run instead.
@@ -2406,6 +2577,10 @@ impl Registry {
         })
     }
 
+    pub(crate) fn automation_is_project_agnostic(&self, id: Uuid) -> Result<bool, String> {
+        is_project_agnostic(&self.db, id)
+    }
+
     pub(crate) fn automation_for_start(
         &self,
         id: Uuid,
@@ -2462,7 +2637,8 @@ impl Registry {
         Ok(summary)
     }
 
-    /// As [`summary_now`](Self::summary_now), with why the system paused it.
+    /// As [`summary_now`](Self::summary_now), with why the system paused it
+    /// and why its last run failed.
     fn listed_summary(&self, record: &str) -> Result<Summary, String> {
         let mut summary = self.summary_now(record)?;
         if !summary.enabled {
@@ -2471,6 +2647,15 @@ impl Registry {
                 summary.blocked.is_some(),
                 summary.active_firing.is_some(),
             );
+        }
+        if summary.last_state == Some(FiringState::Failed) {
+            summary.failed_because = read_automation(&self.db, summary.id)
+                .and_then(|automation| last_told(&self.db, &automation))
+                .unwrap_or_else(|error| {
+                    tracing::warn!(id = %summary.id, %error, "cannot tell why an automation failed");
+                    None
+                })
+                .and_then(|firing| firing.diagnostic);
         }
         Ok(summary)
     }
@@ -2506,11 +2691,41 @@ impl Registry {
             .prepare_cached(
                 "SELECT id, record FROM automations
                  WHERE deleted_ms IS NULL
+                   AND COALESCE(json_extract(record, '$.definition.project_agnostic'), 0) = 0
                    AND COALESCE(json_extract(record, '$.definition.permission_prompt.scope'), json_extract(record, '$.definition.pull_request_merged.scope'), json_extract(record, '$.definition.steward_queue.scope')) = 'everywhere'
                    AND repository NOT IN (SELECT repository FROM projects)",
             )
             .map_err(|error| error.to_string())?;
         read_list("automations", &mut query, [])?.collect()
+    }
+
+    /// Enabled bots that declare at least one `When::ShellCommand` trigger,
+    /// along with their captured target identity. Includes bots with an active
+    /// firing so the broker preserves their poll timers across runs. The command
+    /// of one whose project isn't open doesn't run, as nothing could start.
+    pub(crate) fn enabled_command_trigger_automations(
+        &self,
+    ) -> Result<Vec<(Automation, crate::host::automations::target::Identity)>, String> {
+        let mut query = self
+            .db
+            .prepare_cached(
+                "SELECT id, record FROM automations
+                 WHERE deleted_ms IS NULL
+                   AND enabled = 1
+                   AND (COALESCE(json_extract(record, '$.definition.project_agnostic'), 0) = 1
+                        OR repository IN (SELECT repository FROM projects))",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut rows = Vec::new();
+        for item in read_list::<Automation>("automations", &mut query, [])? {
+            let automation = item?;
+            if automation.blocked.is_none() && automation.definition.has_shell_command() {
+                let identity =
+                    read_target_identity(&self.db, automation.id, automation.execution_revision)?;
+                rows.push((automation, identity));
+            }
+        }
+        Ok(rows)
     }
 
     /// Moves an automation answering prompts in every project, whose own
@@ -2603,15 +2818,17 @@ impl Registry {
         definition.settle_account(Some(&automation.definition));
         settle_question(&tx, &mut definition, Some(&automation.definition));
         fill_in_command(&tx, &mut definition, Some(&automation.definition))?;
+        // What only looks different runs nothing, so it needs no open project.
+        let looks_only = definition.only_looks_unlike(&automation.definition);
         // A place saved earlier may have closed since; the next run replaces it.
         let (chosen, saved) = (
             &definition.agent.target,
             &automation.definition.agent.target,
         );
-        if (&chosen.repository, &chosen.placement) == (&saved.repository, &saved.placement) {
-            require_open_project(&tx, &definition)?;
-        } else {
+        if (&chosen.repository, &chosen.placement) != (&saved.repository, &saved.placement) {
             require_project(&tx, &definition)?;
+        } else if !looks_only {
+            require_open_project(&tx, &definition)?;
         }
         let previous_target = read_target_identity(&tx, id, automation.execution_revision)?;
         let target_changed = !previous_target.matches(&target_identity);
@@ -2620,8 +2837,11 @@ impl Registry {
         // A presentation edit never refreshes filesystem authority.
         let material = !definition.same_execution_as(&automation.definition)
             || (definition.saved_as(&automation.definition) && target_changed);
-        let new_agent =
-            !definition.same_launch_as(&automation.definition) || (material && target_changed);
+        let scope_changed =
+            definition.is_project_agnostic() != automation.definition.is_project_agnostic();
+        let new_agent = !definition.same_launch_as(&automation.definition)
+            || (material && target_changed)
+            || scope_changed;
         let new_target = definition.agent.target != automation.definition.agent.target;
         if material && (automation.active_firing.is_some() || automation.blocked.is_some()) {
             return Err(match active_firing_waits(&tx, &automation)? {
@@ -2663,12 +2883,16 @@ impl Registry {
             automation.enabled = false;
             automation.next = None;
             if new_agent {
-                // A changed provider/account/target must not resume a
+                // A changed provider/account/target/scope must not resume a
                 // conversation accepted under a different session contract.
                 automation.reuse_agent = None;
             }
-            if new_target {
-                automation.channel = automation.definition.agent.target.channel();
+            if new_target || scope_changed || automation.definition.is_project_agnostic() {
+                automation.channel = if automation.definition.is_project_agnostic() {
+                    None
+                } else {
+                    automation.definition.agent.target.channel()
+                };
             }
         }
         if upgrade_identity {
@@ -3034,7 +3258,7 @@ pub(super) fn set_enabled_in(
     let mut automation = read_automation(tx, id)?;
     require_revision(&automation, expected_revision)?;
     if enabled {
-        if automation.definition.when.is_event() != next.is_none() {
+        if !automation.definition.has_schedule() != next.is_none() {
             return Err("Only a scheduled automation has a next occurrence".into());
         }
         require_open_project(tx, &automation.definition)?;
@@ -3129,6 +3353,7 @@ pub(super) fn create_automation_with_id(
         requested_by,
         also_active: Vec::new(),
         paused_because: None,
+        trigger_notes: Vec::new(),
     };
     require_one_builtin(tx, &automation)?;
     tx.execute(
@@ -3230,12 +3455,17 @@ fn told_of(db: &Connection, automation: &Automation) -> Result<Option<Firing>, S
     }))
 }
 
-/// How the run the list tells of stands: one under way, or else the newest
+/// How the run the list tells of stands.
+fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringState>, String> {
+    Ok(last_told(tx, automation)?.map(|firing| firing.state))
+}
+
+/// The run the list tells of: one under way, or else the newest
 /// there was. A time skipped because a run was under way says nothing that run
 /// doesn't, and would hide how it ends.
-fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringState>, String> {
+fn last_told(tx: &Connection, automation: &Automation) -> Result<Option<Firing>, String> {
     if let Some(firing) = told_of(tx, automation)? {
-        return Ok(Some(firing.state));
+        return Ok(Some(firing));
     }
     for which in [
         "json_extract(record,'$.skip') IS NOT 'overlap'",
@@ -3255,8 +3485,8 @@ fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringS
         )?
         .next()
         .transpose()?;
-        if let Some(newest) = newest {
-            return Ok(Some(newest.state));
+        if newest.is_some() {
+            return Ok(newest);
         }
     }
     Ok(None)
@@ -3362,7 +3592,26 @@ pub(super) fn require_project(tx: &Transaction<'_>, definition: &Definition) -> 
     Ok(())
 }
 
+pub(super) fn is_project_agnostic(db: &Connection, id: Uuid) -> Result<bool, String> {
+    let record: Option<String> = db
+        .query_row(
+            "SELECT record FROM automations WHERE id=?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some(record) = record else {
+        return Ok(false);
+    };
+    let automation: Automation = decode(&record)?;
+    Ok(automation.definition.is_project_agnostic())
+}
+
 fn require_open_project(tx: &Transaction<'_>, definition: &Definition) -> Result<(), String> {
+    if definition.is_project_agnostic() {
+        return Ok(());
+    }
     let repository = super::repository_key(&definition.agent.target.repository)?;
     let exists: bool = tx
         .query_row(
@@ -3512,6 +3761,39 @@ impl Registry {
         route: &AccountRoute,
         now_ms: u64,
     ) -> Result<Claimed, String> {
+        self.claim_automation_triggered(
+            id,
+            expected_execution_revision,
+            expected_next,
+            trigger,
+            next,
+            confirmed_manual,
+            input,
+            None,
+            false,
+            route,
+            now_ms,
+        )
+    }
+
+    /// Claims a firing with optional trigger `input` payload, human-readable
+    /// `trigger_source` label, and optional `require_enabled` enforcement
+    /// (for external / shell-command triggers).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn claim_automation_triggered(
+        &mut self,
+        id: Uuid,
+        expected_execution_revision: u64,
+        expected_next: Option<&Occurrence>,
+        trigger: crate::automations::Trigger,
+        next: Option<Occurrence>,
+        confirmed_manual: bool,
+        input: Option<&str>,
+        trigger_source: Option<&str>,
+        require_enabled: bool,
+        route: &AccountRoute,
+        now_ms: u64,
+    ) -> Result<Claimed, String> {
         use crate::automations::{SkipReason, Trigger};
         let slots = self.concurrency();
         let tx = self
@@ -3580,6 +3862,9 @@ impl Registry {
             Trigger::Manual { .. } if !confirmed_manual => {
                 return Err("Confirm unattended execution before running this automation".into());
             }
+            Trigger::Manual { .. } if require_enabled && !automation.enabled => {
+                return Err("This bot is paused; resume it before triggering".into());
+            }
             Trigger::Manual { .. } => {}
             Trigger::PermissionPrompts { .. } => {
                 if !automation.enabled
@@ -3616,7 +3901,8 @@ impl Registry {
         if automation.blocked.is_some() {
             return Err("Resolve the interrupted run before starting more work".into());
         }
-        let project_open = project_is_open(&tx, &automation.definition.agent.target.repository)?;
+        let project_open = automation.definition.is_project_agnostic()
+            || project_is_open(&tx, &automation.definition.agent.target.repository)?;
         // One answering in every project whose project just closed is moved
         // to an open one before it runs again; until then, nothing starts.
         if !project_open && answers_everywhere(&automation) {
@@ -3688,6 +3974,7 @@ impl Registry {
             stopped_by: None,
             command: None,
             agreed_command,
+            trigger_source: trigger_source.map(str::to_owned),
         };
         let definition = automation.definition.clone();
         let was_enabled = automation.enabled;
@@ -4254,10 +4541,22 @@ fn still_current(automation: &Automation, firing: &Firing) -> bool {
 }
 
 fn slot_wait_diagnostic(refusal: &crate::agent_execution::concurrency::LimitReached) -> String {
-    format!(
-        "Waiting for an agent slot: {} of the {} agent runs allowed at once are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run whose process may still be running keeps its slot until its agent is closed.",
+    let mut text = format!(
+        "Waiting for an agent slot: {} of the {} agent runs allowed at once are active or unconfirmed.",
         refusal.running, refusal.limit
-    )
+    );
+    if refusal.interrupted == 1 {
+        text.push_str(" 1 slot is held by an interrupted run.");
+    } else if refusal.interrupted > 1 {
+        text.push_str(&format!(
+            " {} slots are held by interrupted runs.",
+            refusal.interrupted
+        ));
+    }
+    text.push_str(
+        " This run starts once one finishes or its agent is closed; an interrupted run whose process may still be running keeps its slot until its agent is closed.",
+    );
+    text
 }
 
 fn accept_firing(
@@ -4283,6 +4582,16 @@ fn accept_firing(
     {
         automation.reuse_agent = None;
     }
+    // Nor does a run go on in a chat whose provider can't be put back to what
+    // the automation is to run with. A person who used it keeps it.
+    if let Some(id) = automation.reuse_agent {
+        let agent = super::execution::read_agent(tx, id).map_err(|error| error.to_string())?;
+        if kept_chat::put_back(tx, automation, &agent)? == Some(PutBack::Impossible) {
+            kept_chat::give_away(tx, &agent)?;
+            super::execution::claim_agent_interaction_in(tx, id, None)?;
+            automation.reuse_agent = None;
+        }
+    }
     // One of the steward queue works in its item's worktree, and is shown in
     // that worktree's channel rather than one the automation keeps.
     let work = steward_queue::work_of(tx, firing)?;
@@ -4307,7 +4616,7 @@ fn accept_firing(
             return Ok(None);
         }
     };
-    let keeps_channel = elsewhere.is_none();
+    let keeps_channel = elsewhere.is_none() && !definition.is_project_agnostic();
     let launch = open_launch(tx, automation, definition, elsewhere)?;
     let destination = if definition.session_mode == SessionMode::Reuse
         && let Some(agent) = automation.reuse_agent
@@ -4418,6 +4727,8 @@ fn accept_firing(
         .optional()
         .map_err(|error| error.to_string())?
         .flatten();
+    let sent_from_outside =
+        input.is_some() && matches!(firing.trigger, crate::automations::Trigger::Manual { .. });
     let prompt = match input {
         // The prompt is all the person's own, naming what it wants of the item.
         _ if work.is_some() => work
@@ -4435,10 +4746,11 @@ fn accept_firing(
     // One that no later try could change, a prompt too long with what its
     // event said for one, isn't tried again.
     if let Err(why) = request.validate() {
-        // Nor does what one item of the steward queue adds keep the next from
-        // its run.
-        let pause =
-            (!definition.when.answers_prompts() && work.is_none()).then_some(StartProblem::Request);
+        // Nor does what one item of the steward queue adds, or what came with
+        // one trigger from outside, keep the next from its run. A merge has
+        // input too, and is kept for once the person has seen to the prompt.
+        let pause = (!definition.when.answers_prompts() && work.is_none() && !sent_from_outside)
+            .then_some(StartProblem::Request);
         refuse_start(tx, automation, firing, why, pause, now_ms)?;
         return Ok(None);
     }
@@ -4910,6 +5222,22 @@ fn read_firing(db: &Connection, id: Uuid) -> Result<Firing, String> {
         .map_err(|error| error.to_string())?;
     decode(&record)
 }
+/// What [`Registry::requested_firing`] found.
+pub(crate) enum RequestedFiring {
+    None,
+    /// It ended, and has left the history since.
+    Expired,
+    Found {
+        firing: Box<Firing>,
+        /// Whether its agent was sent anything.
+        sent: bool,
+        /// Whether it was interrupted before anything can have been sent.
+        cut_off: bool,
+        /// Whether its automation still is what the run was claimed for.
+        current: bool,
+    },
+}
+
 fn read_firing_key(
     db: &Connection,
     id: Uuid,

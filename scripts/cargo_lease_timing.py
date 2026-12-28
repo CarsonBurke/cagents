@@ -22,12 +22,9 @@ SUMMARY_BYTES = 8 * 1024
 MAX_DURATION_MS = 7 * 24 * 60 * 60 * 1000
 DURATIONS = {"sync_ms", "prepare_ms", "build_ms", "probe_ms", "share_wait_ms", "combined_ms"}
 # A hold runs several commands, whose times add up.
-REPEATED = {"sync_ms", "prepare_ms", "build_ms", "combined_ms", "probe_ms", "share_wait_ms",
-            "conditional_shares"}
-CONDITIONAL_BLOCKERS = {"host_memory", "slice_memory", "pressure", "settling", "swap_unknown",
-                        "memory_unavailable", "reservation"}
-# A build's memory forecast and the peak it reached; a hold reports its largest.
-BYTES = {"forecast_bytes", "peak_bytes"}
+REPEATED = {"sync_ms", "prepare_ms", "build_ms", "combined_ms", "probe_ms", "share_wait_ms"}
+# The peak memory a build reached; a hold reports its largest.
+BYTES = {"peak_bytes"}
 RUN_MARKERS = {"run_started_ns", "run_finished_ns"}
 PACKAGE = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}")
 VERSION = re.compile(r"[0-9][a-zA-Z0-9.+-]{0,47}")
@@ -103,10 +100,6 @@ def valid(event, values):
     value = values[0]
     if event in DURATIONS:
         return number(value)
-    if event == "conditional_shares":
-        return type(value) is int and 0 <= value <= 1024
-    if event == "conditional_blocker":
-        return isinstance(value, str) and value in CONDITIONAL_BLOCKERS
     if event in BYTES:
         return type(value) is int and 0 < value <= 2**50
     if event in RUN_MARKERS:
@@ -152,7 +145,6 @@ def summarize(path):
     summary = {"version": 1}
     run = {}
     groups = {}
-    blockers = set()
     lanes = set()
     for line in data.splitlines():
         if not line or len(line) > RECORD_BYTES:
@@ -186,8 +178,6 @@ def summarize(path):
                 duration = summary.get("run_ms", 0) + (finish - start) // 1_000_000
                 if number(duration):
                     summary["run_ms"] = duration
-        elif event == "conditional_blocker":
-            blockers.add(values[0])
         elif event == "lane":
             lanes.add(values[0])
             run.clear()  # Another command, whether or not the last one's tests ended.
@@ -197,8 +187,6 @@ def summarize(path):
             summary[event] = max(summary.get(event, 0), values[0])
         else:
             summary[event] = values[0]
-    if blockers:
-        summary["conditional_blockers"] = sorted(blockers)
     if lanes:
         summary["lanes"] = sorted(lanes)
     if len(data) >= COMPILER_BYTES:

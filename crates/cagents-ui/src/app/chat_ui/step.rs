@@ -78,7 +78,7 @@ fn earlier_rows<'a>(group: &str, steps: usize, open: Action) -> virtualized::Row
     virtualized::Row::once(
         key.finish(),
         steps as u64,
-        GAP_XS + view::TIMELINE_ROW,
+        GAP_XS + view::timeline_row(),
         None,
         move || {
             widget::container(disclosure::row(
@@ -255,7 +255,7 @@ pub(super) fn code_surface(
 ) -> Element<'static, Message> {
     let body = widget::container(selectable_prose::plain(
         text,
-        design::TEXT_BODY,
+        design::text_body(),
         iced::Font::MONOSPACE,
         target,
     ))
@@ -2170,7 +2170,7 @@ impl Runtime {
                     );
                 } else {
                     let mut caption = settings;
-                    caption.text_size = design::TEXT_CAPTION.into();
+                    caption.text_size = design::text_caption().into();
                     if let Some(path) = literal_content::image_field(self, item, cached, 1, caption)
                     {
                         rows.push(path);

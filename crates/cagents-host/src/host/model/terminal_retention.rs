@@ -588,6 +588,7 @@ mod tests {
                     timezone: "UTC".into(),
                 }),
                 builtin: None,
+                bot: Default::default(),
                 visibility: None,
                 session_mode: SessionMode::Reuse,
                 reuse_minutes: None,
@@ -850,6 +851,7 @@ mod tests {
                 "automation_merge_starts",
                 "automation_steward_queue",
                 "holds",
+                "agent_widenings",
             ]
             .into_iter()
             .chain(super::super::command_schema::TABLE_NAMES)

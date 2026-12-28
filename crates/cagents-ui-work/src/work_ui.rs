@@ -301,6 +301,8 @@ pub enum Effect {
         url: String,
     },
     OpenUrl(String),
+    /// Open this pull request where the person merges it.
+    OpenOnGitHub(String),
     OpenFolder,
     FocusSession(TerminalId),
     /// Draft a chat about pull request `number`, in its worktree if it has
@@ -813,8 +815,12 @@ impl State {
                 Some(Effect::Copy(text))
             }
             Action::Pin(card, column) => {
-                self.item(&card)?;
+                let item = self.item(&card)?;
+                let already = item.pinned && column == Some(item.column);
                 self.close_card_menu(&card);
+                if already {
+                    return None;
+                }
                 let effect = if let Some(pin) = self
                     .pins
                     .get_mut(&card)
@@ -1720,7 +1726,7 @@ impl State {
                 widget::row::with_children(top)
                     .spacing(space::XS)
                     .align_y(Alignment::Start),
-                design::LINE_BODY,
+                design::line_body(),
             )
             .into(),
         ];
@@ -2239,28 +2245,23 @@ impl State {
             if !items.is_empty() {
                 items.push(design::horizontal_rule());
             }
+            items.push(
+                widget::container(design::caption("Pin to"))
+                    .padding([space::XS, design::list::INSET])
+                    .into(),
+            );
             for column in Column::ALL {
                 let current = item.pinned && item.column == column;
-                let description = if current {
-                    "Pinned here"
-                } else if column == item.derived {
-                    "Where its state puts it"
-                } else {
-                    "Pin here"
-                };
                 items.push(owned(
                     MenuTarget::Pin(Some(column)),
-                    popover_item(
-                        if current {
-                            Icon::Check.handle()
-                        } else {
-                            Icon::Board.handle()
-                        },
+                    popover_choice(
+                        Icon::Board.handle(),
                         column.label(),
-                        description,
+                        "",
+                        current,
                         Action::Pin(card.clone(), Some(column)),
                     )
-                    .on_press_maybe((!current).then(|| Action::Pin(card.clone(), Some(column)))),
+                    .name(format!("Pin to {}", column.label())),
                 ));
             }
             if item.pinned {
@@ -2330,7 +2331,7 @@ pub fn layout_switch<'a>(current: Layout, candidates: bool) -> Element<'a, Actio
 }
 
 /// Clipboard text cannot preserve an invalid branch name's raw bytes.
-fn copy_branch(item: &Item) -> Option<&String> {
+pub(crate) fn copy_branch(item: &Item) -> Option<&String> {
     if let ItemKey::Branch(identity) = &item.key
         && crate::work::branch_name(identity).to_str().is_none()
     {
@@ -2754,16 +2755,7 @@ fn details(item: &Item) -> Option<String> {
             None => title.clone(),
         });
     }
-    if let Some(comparison) = &item.comparison
-        && (comparison.ahead > 0 || comparison.behind > 0)
-    {
-        lines.push(format!(
-            "{} ahead of and {} behind {}",
-            commits(comparison.ahead),
-            commits(comparison.behind),
-            comparison.base
-        ));
-    }
+    lines.extend(item.comparison.as_ref().and_then(ahead_and_behind));
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
@@ -3122,6 +3114,21 @@ fn cards(count: usize) -> String {
     match count {
         1 => "1 card".to_owned(),
         count => format!("{count} cards"),
+    }
+}
+
+/// How far a branch has gone from its base, such as `3 commits ahead of main,
+/// 1 behind`, or nothing where it is level with it.
+pub(crate) fn ahead_and_behind(comparison: &crate::work::Comparison) -> Option<String> {
+    let base = &comparison.base;
+    match (comparison.ahead, comparison.behind) {
+        (0, 0) => None,
+        (ahead, 0) => Some(format!("{} ahead of {base}", commits(ahead))),
+        (0, behind) => Some(format!("{} behind {base}", commits(behind))),
+        (ahead, behind) => Some(format!(
+            "{} ahead of {base}, {behind} behind",
+            commits(ahead)
+        )),
     }
 }
 

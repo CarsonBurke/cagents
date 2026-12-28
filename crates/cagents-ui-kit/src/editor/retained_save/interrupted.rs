@@ -77,8 +77,10 @@ fn has_content(directory: &Root, name: &OsStr, hash: &str) -> Result<Option<bool
 }
 
 /// Starts the record of a save in its private `directory` and says that the
-/// save is going on.
-pub(super) fn begin(directory: &Root) -> io::Result<File> {
+/// save is going on until it is dropped. Closing the record wouldn't do: a
+/// process that another thread is starting has a copy of it until it runs its
+/// program, and the save would seem to go on for that long.
+pub(super) fn begin(directory: &Root) -> io::Result<OwnedLock> {
     let record = fs_safety::open_or_create_within(directory, OsStr::new(RECORD), 0o600)
         .map_err(io::Error::other)?;
     record.set_permissions(Permissions::from_mode(0o600))?;
@@ -86,7 +88,7 @@ pub(super) fn begin(directory: &Root) -> io::Result<File> {
     if let Err(error) = record.lock() {
         tracing::debug!(%error, "this filesystem doesn't lock the record of a save");
     }
-    Ok(record)
+    Ok(OwnedLock::held(record))
 }
 
 /// Writes down what the save does next.
@@ -289,7 +291,7 @@ fn unchanged_for(directory: &Root, time: Duration) -> bool {
 /// Finishes the save `directory` belongs to, if nobody else does. Whether it
 /// is empty now and can go.
 fn finish_one(directory: &Root) -> Result<bool, FileIoError> {
-    let mut file = match fs_safety::open_beneath(directory, Path::new(RECORD)) {
+    let file = match fs_safety::open_beneath(directory, Path::new(RECORD)) {
         Ok(file) => file,
         Err(error) if error.is_not_found() => {
             let (names, _) =
@@ -306,7 +308,8 @@ fn finish_one(directory: &Root) -> Result<bool, FileIoError> {
         Err(fs::TryLockError::Error(_)) if unchanged_for(directory, SETTLED_AFTER) => {}
         Err(fs::TryLockError::Error(_)) => return Ok(false),
     }
-    match read(&mut file)? {
+    let mut file = OwnedLock::held(file);
+    match read(file.file_mut())? {
         Some(record) => {
             if !settle(directory, &record)? {
                 return Ok(false);
@@ -698,6 +701,20 @@ mod tests {
         let file = directory.path().join("file");
         assert_eq!(fs::metadata(file).unwrap().len(), grown);
         assert!(left(&context).is_empty());
+    }
+
+    /// A process that another thread is starting has one until it runs its
+    /// program.
+    #[test]
+    fn a_copy_of_its_record_does_not_keep_a_save_going() {
+        let private = tempfile::tempdir().unwrap();
+        let directory = Root::open(private.path()).unwrap();
+        let record = begin(&directory).unwrap();
+        let _copy = record.try_clone().unwrap();
+        age(private.path());
+        assert!(!finish_one(&directory).unwrap(), "it is going on");
+        drop(record);
+        assert!(finish_one(&directory).unwrap());
     }
 
     #[test]

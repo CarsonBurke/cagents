@@ -46,7 +46,7 @@ use cosmic::iced::mouse::Interaction;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use url::Url;
 
-use crate::{browser_agent::devtools::Notice, model::BrowserId};
+use crate::model::BrowserId;
 
 use super::{
     AgentPane, BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserLifecycle,
@@ -62,6 +62,14 @@ use super::{
 
 /// What a pane reports when the host process ends under it.
 const HOST_GONE: &str = "The browser host stopped unexpectedly";
+
+/// What a pane says about a browser that never served it.
+fn could_not_start(why: &str) -> String {
+    format!("The browser couldn't start: {}.", why.trim_end_matches('.'))
+}
+
+/// Why no sign-ins are imported while another version's window has the browser.
+const IMPORT_WAITS: &str = "Another version of cagents is using the browser, so nothing was imported. Close its windows, then retry.";
 
 /// How long a cancelled import waits for the host to say what it set.
 const CANCEL_DEADLINE: Duration = Duration::from_secs(5);
@@ -120,6 +128,8 @@ const MAX_TYPED_PAGES: usize = 4;
 const DOWNLOAD_CLOSED: &str = "The download stopped when its page closed.";
 const DOWNLOAD_CLOSED_BY_PAGE: &str = "The page closed itself, which stopped the download.";
 const DOWNLOAD_PAGE_STOPPED: &str = "The page stopped, and the download with it.";
+/// Why a PDF fetch ended. What an agent's page saves goes on as it moves.
+const PAGE_MOVED: &str = "The page moved to another window before the PDF finished loading.";
 const DOWNLOAD_HOST_GONE: &str = "The browser stopped unexpectedly, and the download with it.";
 
 /// The last [`DownloadId`] given out.
@@ -209,7 +219,7 @@ pub(crate) fn register(
     Ok(())
 }
 
-/// Closes every pane, stops the host and joins the client thread, at the
+/// Closes every pane, lets go of the host and joins the client thread, at the
 /// end of the process.
 pub(crate) fn shutdown() {
     let live = {
@@ -274,12 +284,14 @@ struct LoadingIndicator {
     painted: bool,
     has_pane: bool,
     visible: bool,
+    /// For a host, which may be long.
+    waiting: bool,
     reported: bool,
 }
 
 impl LoadingIndicator {
     fn active(&self) -> bool {
-        self.browser_loading || (self.has_pane && self.visible && !self.painted)
+        !self.waiting && (self.browser_loading || (self.has_pane && self.visible && !self.painted))
     }
 
     fn sync(&mut self) -> Option<&'static str> {
@@ -319,6 +331,11 @@ impl LoadingIndicator {
         self.sync()
     }
 
+    fn set_waiting(&mut self, waiting: bool) -> Option<&'static str> {
+        self.waiting = waiting;
+        self.sync()
+    }
+
     fn set_painted(&mut self) -> Option<&'static str> {
         self.painted = true;
         self.sync()
@@ -343,11 +360,15 @@ struct Card {
     placement: SurfacePlacement,
     /// The agent profile its browsers run in; `None` for the person's.
     profile: Option<Profile>,
-    /// The agent's pane it is, which the daemon learns the DevTools target
-    /// of; `None` for the person's.
+    /// The agent's pane it is, by which its agent drives it; `None` for the
+    /// person's.
     browser: Option<BrowserId>,
     /// An agent's DevTools connection has a session on it.
     connected: bool,
+    /// Its page opens once another version's window lets go of the browser.
+    waiting: bool,
+    /// Its page, an agent's, is in another window.
+    elsewhere: bool,
     /// The agent controls it. It stays open and shown to the browser while
     /// off screen, so the agent's page runs on, and opens no input method,
     /// dialog or prompt.
@@ -405,6 +426,11 @@ impl Card {
         });
     }
 
+    /// No browser serves it, `reason` being why.
+    fn unreached(&mut self, reason: String) {
+        self.ended(BrowserEvent::Unreached { reason });
+    }
+
     /// Its browser is gone, for the reason `event` gives.
     fn ended(&mut self, event: BrowserEvent) {
         let _ = self.loading.closed();
@@ -413,18 +439,64 @@ impl Card {
         self.closed = true;
     }
 
-    /// Says whether an agent is connected to it, when that changed, and
-    /// returns whether it did.
-    fn set_connected(&mut self, connected: &HashSet<BrowserId>) -> bool {
-        let now = self
-            .browser
-            .is_some_and(|browser| connected.contains(&browser));
-        let changed = now != self.connected;
-        if changed {
-            self.connected = now;
-            self.events.semantic(BrowserEvent::AgentConnected(now));
+    /// Says whether an agent is connected to it, when that changed.
+    fn set_connected(&mut self, connected: bool) {
+        if std::mem::replace(&mut self.connected, connected) != connected {
+            self.events
+                .semantic(BrowserEvent::AgentConnected(connected));
         }
-        changed
+    }
+
+    /// Says whether another version's window has the browser, when that changed.
+    /// A page that waits for it isn't loading.
+    fn set_waiting(&mut self, waiting: bool) {
+        if std::mem::replace(&mut self.waiting, waiting) != waiting {
+            self.events.semantic(BrowserEvent::Waiting(waiting));
+            self.settle_waiting();
+        }
+    }
+
+    /// Whether the pane is on screen with something of the window's own over the
+    /// page, such as a PDF. A pane out of view presents nothing either, but its
+    /// residency ends too.
+    fn covered(&self) -> bool {
+        self.residency && !self.presentation
+    }
+
+    /// Says whether its page is in another window, when that changed. A page
+    /// that comes from one brings its history, and one that goes takes all
+    /// that is known of it but where it was.
+    fn set_elsewhere(&mut self, elsewhere: bool) {
+        if std::mem::replace(&mut self.elsewhere, elsewhere) == elsewhere {
+            return;
+        }
+        if elsewhere {
+            self.set_connected(false);
+            self.pdf_fetch_lost(PAGE_MOVED);
+            self.requests.clear();
+            self.typed = None;
+            self.field_focused = false;
+            for event in [
+                BrowserEvent::InputMethod(None),
+                BrowserEvent::CursorChanged(Interaction::Idle),
+                BrowserEvent::Dialog(None),
+                BrowserEvent::CutOff(false),
+            ] {
+                self.events.semantic(event);
+            }
+        } else {
+            self.history.arrived(&mut self.restore);
+            // Whether the person typed in it there isn't known.
+            self.typed = Some(Instant::now());
+        }
+        self.events.semantic(BrowserEvent::Elsewhere(elsewhere));
+        self.settle_waiting();
+    }
+
+    /// A page that isn't here to load isn't loading.
+    fn settle_waiting(&mut self) {
+        let change = self.loading.set_waiting(self.waiting || self.elsewhere);
+        self.emit_loading(change);
     }
 
     /// Its active PDF fetch ends, `reason` being why its browser stopped.
@@ -432,6 +504,8 @@ impl Card {
         if let Some((job, _)) = self.pdf_fetch.take() {
             let pdf_reason = if reason == DOWNLOAD_HOST_GONE {
                 "The browser stopped unexpectedly before the PDF finished loading."
+            } else if reason == PAGE_MOVED {
+                PAGE_MOVED
             } else {
                 "The page stopped before the PDF finished loading."
             };
@@ -493,12 +567,6 @@ impl Card {
             .semantic(BrowserEvent::LifecycleChanged(self.lifecycle.state()));
     }
 
-    /// Whether the browser runs as hidden: off screen, and no agent drives
-    /// it.
-    fn hidden(&self) -> bool {
-        !self.visible && !self.driven
-    }
-
     /// Whether the card wants a browser in the host.
     fn wants_browser(&self) -> bool {
         self.visible || self.driven
@@ -554,14 +622,9 @@ struct Client {
     wake: Arc<Wake>,
     cards: Vec<Card>,
     host: Option<host::Host>,
-    /// The host's DevTools relay to the daemon, while the host runs.
-    relay: Option<devtools::Relay>,
-    /// The panes an agent is connected to, as the running host's relay last
-    /// said, until this thread takes them. Each host's relay gets its own,
-    /// so one that is ending can't speak for the next.
-    reported: Arc<std::sync::Mutex<Option<Vec<BrowserId>>>>,
-    /// The panes an agent is connected to.
-    connected: HashSet<BrowserId>,
+    /// The sockets to the daemon this window makes for the host's DevTools
+    /// relay.
+    handoff: devtools::Handoff,
     presenter: Option<surface::Presenter>,
     /// A GPU-frame check DMA-BUF is in flight with the compositor, so the
     /// presenter must stay alive until the compositor answers.
@@ -611,9 +674,7 @@ impl Client {
             wake,
             cards: Vec::new(),
             host: None,
-            relay: None,
-            reported: Arc::default(),
-            connected: HashSet::new(),
+            handoff: devtools::Handoff::default(),
             presenter: None,
             checking_frames: false,
             panes: 0,
@@ -633,10 +694,11 @@ impl Client {
             client.wake.clear();
             client.accept_registrations();
             client.close_abandoned_windows();
-            client.take_connected();
+            client.pass_on_relay();
             client.serve_cards();
             client.serve_downloads();
             client.read_host();
+            client.give_up_on_host(Instant::now());
             client.watch_import();
             client.pass_on_offer();
             client.pass_on_unsandboxed();
@@ -651,9 +713,8 @@ impl Client {
             client.wait();
         }
         client.downloads_bridge.set_waker(None);
-        client.flush();
         if let Some(host) = client.host.take() {
-            host.stop();
+            host.leave();
         }
     }
 
@@ -708,6 +769,8 @@ impl Client {
             profile,
             browser,
             connected: false,
+            waiting: false,
+            elsewhere: false,
             driven,
             hibernation_deferred: false,
             field_focused: false,
@@ -726,7 +789,6 @@ impl Client {
             closed: false,
         });
         let last = self.cards.len() - 1;
-        self.cards[last].set_connected(&self.connected);
         if let Some(waiting) = window.and_then(|window| self.windows.take(&window)) {
             self.adopt(last, waiting);
         } else if self.cards[last].wants_browser() {
@@ -758,10 +820,14 @@ impl Client {
         card.software = software;
         card.opener = opener;
         let (size, scale) = (size(card.restore.viewport), card.restore.scale_factor);
-        let (hidden, focused) = (card.hidden(), card.focused);
+        let (hidden, covered, focused) = (!card.visible, card.covered(), card.focused);
         self.opened(index, pane, surface);
         self.send(index, |pane| Request::Resize { pane, size, scale });
-        self.send(index, |pane| Request::SetHidden { pane, hidden });
+        self.send(index, |pane| Request::SetHidden {
+            pane,
+            hidden,
+            covered,
+        });
         if focused {
             self.send(index, |pane| Request::SetFocus { pane, focused });
         }
@@ -813,7 +879,7 @@ impl Client {
     /// the presenter if this is the first.
     fn open(&mut self, index: usize) {
         if let Err(error) = self.try_open(index) {
-            self.cards[index].fault(format!("Browser initialization failed: {error}"));
+            self.cards[index].unreached(could_not_start(&error));
         }
     }
 
@@ -851,9 +917,12 @@ impl Client {
                 url,
                 size: size(card.restore.viewport),
                 scale: card.restore.scale_factor,
-                hidden: card.hidden(),
+                hidden: !card.visible,
                 focused: card.focused,
                 profile: card.profile.clone(),
+                // Another device's daemon knows its agents' panes, and no
+                // agent there reaches this host.
+                browser: card.browser.filter(|_| !crate::device::is_remote()),
                 driven: card.driven,
                 software: self.software,
                 scroll,
@@ -861,18 +930,21 @@ impl Client {
             fds,
         );
         card.software = self.software;
-        if card.connected {
-            host.send(Request::SetConnected {
+        let covered = card.covered();
+        self.opened(index, pane, surface);
+        if covered {
+            self.send(index, |pane| Request::SetHidden {
                 pane,
-                connected: true,
+                hidden: true,
+                covered,
             });
         }
-        self.opened(index, pane, surface);
         Ok(())
     }
 
     /// Card `index` has the browser `pane` in the host, shown on `surface`.
     fn opened(&mut self, index: usize, pane: PaneId, surface: surface::PaneSurface) {
+        let waiting = self.waits();
         let card = &mut self.cards[index];
         card.pane = Some(pane);
         card.closed_by_page = false;
@@ -884,11 +956,12 @@ impl Client {
         let _ = card.lifecycle.resources_created(card.visible);
         card.ready();
         card.lifecycle_changed();
+        card.set_waiting(waiting);
         let change = card.loading.opened(card.visible);
         card.emit_loading(change);
     }
 
-    /// Starts the host and the presenter, in card `index`'s window, unless
+    /// Reaches the host and starts the presenter, in card `index`'s window, unless
     /// they run, and returns that window's connection.
     fn start_host(&mut self, index: usize) -> Result<SharedWayland, String> {
         let shared = self.cards[index]
@@ -903,23 +976,9 @@ impl Client {
         let presenter = self.presenter.as_ref().ok_or("no presenter")?;
         if self.host.is_none() {
             // A window that shows another device's daemon can't hand it a
-            // socket, so its agents drive no pane of this one.
-            let devtools = !crate::device::is_remote();
-            let (host, pipe) = host::Host::spawn(presenter.display(), devtools)?;
-            self.host = Some(host);
-            self.reported = Arc::default();
-            let (reported, wake) = (self.reported.clone(), self.wake.clone());
-            self.relay = pipe.and_then(|pipe| {
-                devtools::Relay::start(
-                    pipe,
-                    Box::new(move |browsers| {
-                        *reported
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(browsers);
-                        wake.wake();
-                    }),
-                )
-            });
+            // socket.
+            let relays = !crate::device::is_remote();
+            self.host = Some(host::Host::reach(presenter.display(), relays)?);
         }
         Ok(shared)
     }
@@ -946,7 +1005,13 @@ impl Client {
             opener = card.opener.take();
             card.parted = None;
             if pane.is_some() {
-                gone(self.relay.as_ref(), card);
+                card.set_connected(false);
+                card.set_waiting(false);
+                // Not as if its page came: its history stays closed.
+                if std::mem::take(&mut card.elsewhere) {
+                    card.events.semantic(BrowserEvent::Elsewhere(false));
+                    card.settle_waiting();
+                }
                 card.pdf_fetch_lost(downloads);
                 // A closed browser has no text field for an input method, and
                 // its pointer shape goes with it.
@@ -1332,6 +1397,19 @@ impl Client {
                     past_cache,
                 })
             }
+            Command::Follow {
+                url,
+                history,
+                current,
+            } => {
+                let card = &mut self.cards[index];
+                if card.pane.is_none() || card.elsewhere {
+                    card.history
+                        .follow(&mut card.restore, url, history, current);
+                    card.events.semantic(BrowserEvent::Followed);
+                }
+            }
+            Command::Take => self.send(index, |pane| Request::Take { pane }),
             Command::Stop => self.send(index, |pane| Request::Stop { pane }),
             Command::Find {
                 text,
@@ -1427,6 +1505,15 @@ impl Client {
     /// history, which its browser may not hold.
     fn traverse(&mut self, index: usize, delta: isize) {
         let card = &mut self.cards[index];
+        // The page comes here for it, and its history is what it went through
+        // there.
+        if card.elsewhere {
+            self.send(index, |pane| match delta {
+                ..0 => Request::Back { pane },
+                _ => Request::Forward { pane },
+            });
+            return;
+        }
         let Some(step) = card.with_history(|history, restore| history.traverse(restore, delta))
         else {
             return;
@@ -1668,6 +1755,7 @@ impl Client {
 
         let card = &mut self.cards[index];
         if commands.residency.is_some() || commands.presented.is_some() {
+            let was_covered = card.covered();
             if let Some(residency) = commands.residency {
                 card.residency = residency;
             }
@@ -1675,16 +1763,24 @@ impl Client {
                 card.presentation = presented;
             }
             let visible = card.residency && card.presentation;
-            if visible != card.visible {
+            let covered = card.covered();
+            if visible == card.visible && covered != was_covered {
+                self.send(index, |pane| Request::SetHidden {
+                    pane,
+                    hidden: !visible,
+                    covered,
+                });
+            } else if visible != card.visible {
                 // A hibernation that waits still does: only the window's
                 // `Restore` ends that, and it sends none for a pane the
                 // camera merely crosses.
                 card.visible = visible;
+                let elsewhere = card.elsewhere;
                 if card.pane.is_some() {
                     let released = card
                         .surface
                         .as_mut()
-                        .and_then(|surface| surface.set_visible(visible));
+                        .and_then(|surface| surface.set_visible(visible && !elsewhere));
                     if card.lifecycle.set_visible(visible).is_ok() {
                         card.lifecycle_changed();
                     }
@@ -1697,8 +1793,11 @@ impl Client {
                             index: index_in_pool,
                         });
                     }
-                    let hidden = self.cards[index].hidden();
-                    self.send(index, |pane| Request::SetHidden { pane, hidden });
+                    self.send(index, |pane| Request::SetHidden {
+                        pane,
+                        hidden: !visible,
+                        covered,
+                    });
                 } else if visible && !card.closed_by_page {
                     self.restore(index);
                 }
@@ -1738,9 +1837,7 @@ impl Client {
             }
             return;
         }
-        let hidden = card.hidden();
         self.send(index, |pane| Request::SetDriven { pane, driven });
-        self.send(index, |pane| Request::SetHidden { pane, hidden });
         let card = &mut self.cards[index];
         if !driven && std::mem::take(&mut card.hibernation_deferred) && !card.visible {
             self.hibernate(index);
@@ -1836,6 +1933,10 @@ impl Client {
             let _ = result.send(Err(format!(
                 "The in-app browser couldn't start, so nothing was imported: {error}"
             )));
+            return;
+        }
+        if self.waits() {
+            let _ = result.send(Err(IMPORT_WAITS.to_owned()));
             return;
         }
         let Some(host) = &mut self.host else {
@@ -1952,72 +2053,118 @@ impl Client {
                     if error.kind() != std::io::ErrorKind::UnexpectedEof {
                         tracing::warn!(%error, "the browser host's socket failed");
                     }
-                    let reason = self
-                        .host
-                        .as_mut()
-                        .map_or_else(|| HOST_GONE.to_owned(), host::Host::ended);
-                    self.host_gone(reason);
+                    if host.starts_over() {
+                        self.start_over();
+                    } else {
+                        let reason = host.ended();
+                        self.host_gone(reason);
+                    }
                     return;
                 }
             }
         }
     }
 
-    /// Tells each agent's pane whether an agent is connected to it now, when
-    /// the relay said anything new.
-    fn take_connected(&mut self) {
-        let Some(browsers) = self
-            .reported
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        else {
+    /// Asks the host whether it still acts on requests, and lets go of one that
+    /// hangs: it answers nothing, whichever window started it.
+    fn give_up_on_host(&mut self, now: Instant) {
+        let Some(host) = &mut self.host else {
             return;
         };
-        self.set_connected(browsers.into_iter().collect());
+        host.ping(now);
+        if !host.is_hung(now) {
+            return;
+        }
+        let event = if host.ready {
+            tracing::warn!("the browser host doesn't answer");
+            BrowserEvent::Hung {
+                reason: wire::HUNG.to_owned(),
+            }
+        } else {
+            BrowserEvent::Unreached {
+                reason: could_not_start(host::UNANSWERED),
+            }
+        };
+        self.lose_host(event);
     }
 
-    /// Tells each card, and the host its pane is in, whether an agent is
-    /// connected to it now. The host holds a driven page's dialogs for the
-    /// agent only while one is.
-    fn set_connected(&mut self, connected: HashSet<BrowserId>) {
-        self.connected = connected;
-        for index in 0..self.cards.len() {
-            if self.cards[index].set_connected(&self.connected) {
-                let connected = self.cards[index].connected;
-                self.send(index, |pane| Request::SetConnected { pane, connected });
+    /// Gives the host the socket to the daemon it asked for, once there is one.
+    fn pass_on_relay(&mut self) {
+        if let Some(socket) = self.handoff.take()
+            && let Some(host) = &mut self.host
+        {
+            host.send_with(Request::Relay, vec![socket.into()]);
+        }
+    }
+
+    /// The host ended before it served this window, or another does: finds that
+    /// one, or starts one. The panes, which never showed anything, open there.
+    fn start_over(&mut self) {
+        let Some(host) = self.host.take() else {
+            return;
+        };
+        match host.start_over() {
+            Ok(host) => {
+                self.host = Some(host);
+                self.set_waiting(false);
+            }
+            Err(error) => self.host_gone(could_not_start(&error)),
+        }
+    }
+
+    /// Another version's window has the browser, which shares it with this one
+    /// no more than Chromium lets two have the profile. The panes say so, and
+    /// open once that window lets go.
+    fn wait_for_other(&mut self) {
+        if let Some(host) = &mut self.host {
+            host.wait_for_other();
+        }
+        self.set_waiting(true);
+        if let Some(import) = self.import.take() {
+            let _ = import.result.send(Err(IMPORT_WAITS.to_owned()));
+        }
+    }
+
+    fn set_waiting(&mut self, waiting: bool) {
+        for card in &mut self.cards {
+            if card.pane.is_some() {
+                card.set_waiting(waiting);
             }
         }
     }
 
-    /// Every open pane fails; the next one to open starts a new host.
+    /// Whether another version's window has the browser.
+    fn waits(&self) -> bool {
+        self.host.as_ref().is_some_and(host::Host::waits)
+    }
+
+    /// The host ended, `reason` being how.
     fn host_gone(&mut self, reason: String) {
-        self.host_ended(&BrowserEvent::Crashed {
-            reason,
-            backtrace: None,
+        let served = self.host.as_ref().is_some_and(|host| host.ready);
+        self.lose_host(if served {
+            BrowserEvent::Crashed {
+                reason,
+                backtrace: None,
+            }
+        } else {
+            BrowserEvent::Unreached { reason }
         });
     }
 
-    /// As [`Self::host_gone`], each pane saying `event`.
-    fn host_ended(&mut self, event: &BrowserEvent) {
-        if let Some(mut host) = self.host.take() {
-            host.kill();
-        }
+    /// Lets go of the host. Every open pane fails with `event`; the next one to
+    /// open reaches for a host again.
+    fn lose_host(&mut self, event: BrowserEvent) {
+        // One this window started ends its processes itself: see `host::watch`.
+        self.host = None;
         // The next host chooses its frames afresh.
         self.software = false;
         self.checking_frames = false;
         set_frame_mode(None);
-        // The daemon sees the relay end, and every target with it.
-        self.relay = None;
-        self.reported = Arc::default();
-        self.set_connected(HashSet::new());
         if let Some(import) = self.import.take() {
-            let _ = import.result.send(Err(if matches!(event, BrowserEvent::InUse) {
-                "Another cagents window is showing web pages, so sign-ins can't be imported from this one. Import them there, or close that window and retry."
-            } else {
+            let _ = import.result.send(Err(
                 "The in-app browser stopped during the import. Some cookies may not have been saved; retry it."
-            }
-            .into()));
+                    .into(),
+            ));
         }
         self.windows.clear();
         self.all_downloads_lost(DOWNLOAD_HOST_GONE);
@@ -2025,6 +2172,7 @@ impl Client {
         for card in &mut self.cards {
             if card.pane.take().is_some() {
                 card.surface = None;
+                card.set_connected(false);
                 card.pdf_fetch_lost(DOWNLOAD_HOST_GONE);
                 card.ended(event.clone());
             }
@@ -2059,15 +2207,19 @@ impl Client {
                 sandbox,
                 frames,
             } => {
-                if let Some(host) = &mut self.host {
-                    host.ready = true;
-                }
                 if *protocol != wire::PROTOCOL_VERSION {
-                    self.host_gone(
-                        "The browser host is from a different version of cagents. Restart cagents to use it."
-                            .to_owned(),
-                    );
+                    if self.host.as_ref().is_some_and(host::Host::is_ours) {
+                        self.host_gone(
+                            "The browser host is from a different version of cagents. Restart cagents to use it."
+                                .to_owned(),
+                        );
+                    } else {
+                        self.wait_for_other();
+                    }
                     return;
+                }
+                if let Some(host) = &mut self.host {
+                    host.serves();
                 }
                 tracing::info!(engine, ?sandbox, "the browser host is ready");
                 if let Some(mode) = frames {
@@ -2082,7 +2234,16 @@ impl Client {
                 set_frame_mode(Some(mode.clone()));
                 return;
             }
-            Event::Pong { .. } => return,
+            Event::Pong { serial } => {
+                if let Some(host) = &mut self.host {
+                    host.answered(*serial);
+                }
+                return;
+            }
+            Event::RelayWanted => {
+                self.handoff.begin(self.wake.clone());
+                return;
+            }
             Event::CookiesImported { job, outcome } => {
                 if let Some(import) = self.import.take_if(|import| import.job == *job) {
                     let _ = import.result.send(match outcome {
@@ -2181,7 +2342,11 @@ impl Client {
                 return;
             }
             Event::ProfileInUse => {
-                self.host_ended(&BrowserEvent::InUse);
+                self.wait_for_other();
+                return;
+            }
+            Event::Shared => {
+                self.start_over();
                 return;
             }
             Event::Failed {
@@ -2189,18 +2354,19 @@ impl Client {
                 message,
             } if self.host.as_ref().is_some_and(|host| !host.ready) => {
                 // Its last word before exiting.
-                self.host_gone(format!("The browser couldn't start: {message}"));
+                self.host_gone(could_not_start(message));
                 return;
             }
             Event::Failed {
                 pane: None,
                 message,
             } => {
-                tracing::warn!(message, "the browser host failed");
-                for card in self.cards.iter().filter(|card| card.pane.is_some()) {
-                    card.events
-                        .semantic(BrowserEvent::Error(BrowserError::Host(message.clone())));
-                }
+                // Its last word before it ends because it hangs, which another
+                // window noticed.
+                tracing::warn!(message, "the browser host hangs");
+                self.lose_host(BrowserEvent::Hung {
+                    reason: message.clone(),
+                });
                 return;
             }
             event => event.pane(),
@@ -2265,7 +2431,7 @@ impl Client {
                         if let Some(pane) = close {
                             lost_downloads = Some((pane, DOWNLOAD_PAGE_STOPPED));
                         }
-                        gone(self.relay.as_ref(), card);
+                        card.set_connected(false);
                         card.surface = None;
                         card.pdf_fetch_lost(DOWNLOAD_PAGE_STOPPED);
                         card.fault("The desktop can't show this browser's frames.".to_owned());
@@ -2485,9 +2651,14 @@ impl Client {
                         window,
                     }));
             }
-            Event::Target { target, .. } => {
-                if let (Some(relay), Some(browser)) = (&self.relay, card.browser) {
-                    relay.notice(Notice::Target { browser, target });
+            Event::Connected { connected, .. } => card.set_connected(connected),
+            Event::Elsewhere { elsewhere, .. } => {
+                card.set_elsewhere(elsewhere);
+                if let Some(surface) = &mut card.surface {
+                    released.extend(surface.set_visible(card.visible && !elsewhere));
+                }
+                if elsewhere {
+                    rehibernate = true;
                 }
             }
             Event::SoftwareNeeded { reason, .. } if !card.software => {
@@ -2500,7 +2671,7 @@ impl Client {
                     lost_downloads = Some((pane, DOWNLOAD_PAGE_STOPPED));
                 }
                 card.history.close(&mut card.restore);
-                gone(self.relay.as_ref(), card);
+                card.set_connected(false);
                 card.surface = None;
                 card.pdf_fetch_lost(DOWNLOAD_PAGE_STOPPED);
                 card.fault(reason);
@@ -2514,7 +2685,7 @@ impl Client {
                 parted = card.opener.take();
                 lost_downloads = Some((pane, DOWNLOAD_CLOSED_BY_PAGE));
                 card.history.close(&mut card.restore);
-                gone(self.relay.as_ref(), card);
+                card.set_connected(false);
                 card.surface = None;
                 let change = card.loading.closed();
                 card.emit_loading(change);
@@ -2551,6 +2722,7 @@ impl Client {
             Event::Download { .. }
             | Event::DownloadRetry { .. }
             | Event::Ready { .. }
+            | Event::RelayWanted
             | Event::FrameMode { .. }
             | Event::FrameCheck { .. }
             | Event::Pong { .. }
@@ -2558,6 +2730,7 @@ impl Client {
             | Event::CookiesImported { .. }
             | Event::OfferImport { .. }
             | Event::ProfileInUse
+            | Event::Shared
             | Event::CookiesWithoutKeyring => {}
         }
         for (pool, buffer) in released {
@@ -2761,10 +2934,16 @@ impl Client {
             && let Err(error) = host.flush()
         {
             tracing::warn!(%error, "could not send to the browser host");
-            // One that couldn't start says why before it exits.
+            // One that couldn't start says why before it exits, and one that
+            // ended is started over from.
             self.read_host();
-            if self.host.is_some() {
-                self.host_gone(HOST_GONE.to_owned());
+            // One that ended again already is read again, up to its last attempt.
+            if let Some(host) = &mut self.host
+                && host.flush().is_err()
+                && !host.starts_over()
+            {
+                let reason = host.ended();
+                self.host_gone(reason);
             }
         }
     }
@@ -2821,6 +3000,7 @@ impl Client {
             .and_then(|import| import.wake_within(now))
             .into_iter()
             .chain(parted)
+            .chain(self.host.as_ref().and_then(|host| host.wakes_within(now)))
             .min()
             .map_or(-1, |wait| {
                 // Rounded up, so it never wakes just short of the deadline.
@@ -2840,13 +3020,6 @@ impl Client {
                 tracing::debug!(%error, "reading the compositor's events");
             }
         }
-    }
-}
-
-/// Tells the daemon that agent pane `card` has no browser in the host now.
-fn gone(relay: Option<&devtools::Relay>, card: &Card) {
-    if let (Some(relay), Some(browser)) = (relay, card.browser) {
-        relay.notice(Notice::Gone { browser });
     }
 }
 
@@ -3139,9 +3312,7 @@ mod tests {
             wake: Arc::new(Wake::new().unwrap()),
             cards: Vec::new(),
             host: None,
-            relay: None,
-            reported: Arc::default(),
-            connected: HashSet::new(),
+            handoff: devtools::Handoff::default(),
             presenter: None,
             checking_frames: false,
             panes: 0,
@@ -3291,6 +3462,8 @@ mod tests {
             profile: None,
             browser: None,
             connected: false,
+            waiting: false,
+            elsewhere: false,
             driven: false,
             hibernation_deferred: false,
             field_focused: false,
@@ -3325,9 +3498,7 @@ mod tests {
             wake: Arc::new(Wake::new().unwrap()),
             cards: vec![card],
             host: None,
-            relay: None,
-            reported: Arc::default(),
-            connected: HashSet::new(),
+            handoff: devtools::Handoff::default(),
             presenter: None,
             checking_frames: false,
             panes: pane.0,
@@ -3917,46 +4088,271 @@ mod tests {
         peer.shutdown().unwrap();
         drop(peer);
 
-        client
-            .host
-            .as_mut()
-            .unwrap()
-            .send(Request::Ping { serial: 2 });
-        client.flush();
+        client.read_host();
         assert!(client.host.is_none());
         let reason =
             std::iter::from_fn(|| client.cards[0].events.try_recv().ok()).find_map(|event| {
                 match event {
-                    BrowserEvent::Crashed { reason, .. } => Some(reason),
+                    BrowserEvent::Unreached { reason } => Some(reason),
                     _ => None,
                 }
             });
         assert_eq!(
             reason.as_deref(),
-            Some("The browser couldn't start: the profile is in use")
+            Some("The browser couldn't start: the profile is in use.")
         );
     }
 
+    /// A window of another version has the browser, however this one learns it:
+    /// from the host it started, or from that window's own.
     #[test]
-    fn a_pane_says_that_another_window_has_the_browser() {
+    fn a_page_waits_while_another_versions_window_has_the_browser() {
+        let ready = Event::Ready {
+            protocol: wire::PROTOCOL_VERSION + 1,
+            engine: String::new(),
+            sandbox: wire::Sandbox::On,
+            frames: None,
+        };
+        for (event, connected) in [(Event::ProfileInUse, false), (ready, true)] {
+            let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
+            let (mut host, _peer) = host::Host::fixture();
+            host.ready = false;
+            if connected {
+                host.connected();
+            }
+            client.host = Some(host);
+            client.host_event(event, Vec::new());
+            let host = client.host.as_ref().expect("it waits for its end");
+            assert!(host.starts_over());
+            assert!(client.cards[0].waiting && !client.cards[0].closed);
+            let said: Vec<_> =
+                std::iter::from_fn(|| client.cards[0].events.try_recv().ok()).collect();
+            assert!(
+                said.iter()
+                    .any(|event| matches!(event, BrowserEvent::Waiting(true))),
+                "{said:?}"
+            );
+            assert!(
+                !said.iter().any(|event| matches!(
+                    event,
+                    BrowserEvent::Crashed { .. } | BrowserEvent::Unreached { .. }
+                )),
+                "{said:?}"
+            );
+        }
+    }
+
+    /// One that never answers served nothing, so nothing stopped: the pane says
+    /// what is in the way.
+    #[test]
+    fn a_page_says_why_the_shared_browser_never_answered() {
         let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
         let (mut host, _peer) = host::Host::fixture();
         host.ready = false;
+        host.connected();
         client.host = Some(host);
-        client.host_event(Event::ProfileInUse, Vec::new());
+        client.give_up_on_host(Instant::now());
+        assert!(client.host.is_some(), "it may still answer");
+        client.give_up_on_host(Instant::now() + Duration::from_secs(60));
+        client.give_up_on_host(Instant::now() + Duration::from_secs(70));
         assert!(client.host.is_none());
         let said: Vec<_> = std::iter::from_fn(|| client.cards[0].events.try_recv().ok()).collect();
         assert!(
-            said.iter()
-                .any(|event| matches!(event, BrowserEvent::InUse)),
+            said.iter().any(|event| matches!(
+                event,
+                BrowserEvent::Unreached { reason } if reason.contains(host::UNANSWERED)
+            )),
             "{said:?}"
         );
+    }
+
+    /// A host that served the window and then hangs leaves its pages frozen, which
+    /// only the window can say.
+    #[test]
+    fn a_page_says_that_the_browser_hangs_once_a_request_goes_unanswered() {
+        let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
+        let (host, peer) = host::Host::fixture();
+        client.host = Some(host);
+        let start = Instant::now();
+        let later = |seconds| start + Duration::from_secs(seconds);
+        client.give_up_on_host(later(600));
+        assert!(client.host.is_some(), "it was asked nothing");
+
+        let pinged = |client: &mut Client, now| {
+            client
+                .host
+                .as_mut()
+                .unwrap()
+                .send(Request::Stop { pane: PaneId(1) });
+            client.give_up_on_host(now);
+            client.flush();
+            loop {
+                match peer.recv::<Request>().unwrap().unwrap().message {
+                    Request::Ping { serial } => return serial,
+                    request => assert_eq!(request, Request::Stop { pane: PaneId(1) }),
+                }
+            }
+        };
+        let serial = pinged(&mut client, later(600));
+        // The window was held up, not the host, whose answer is read in time.
+        client.give_up_on_host(later(700));
+        assert!(client.host.is_some(), "it looks once more");
+        peer.send(&Event::Pong { serial }, &[]).unwrap();
+        client.read_host();
+        client.give_up_on_host(later(710));
+        assert!(client.host.is_some(), "it answered");
+
+        pinged(&mut client, later(800));
+        client.give_up_on_host(later(810));
+        assert!(client.host.is_some(), "it may still answer");
+        client.give_up_on_host(later(840));
+        client.give_up_on_host(later(842));
+        assert!(client.host.is_none());
+        let said: Vec<_> = std::iter::from_fn(|| client.cards[0].events.try_recv().ok()).collect();
         assert!(
-            !said
-                .iter()
-                .any(|event| matches!(event, BrowserEvent::Crashed { .. })),
+            said.iter().any(|event| matches!(
+                event,
+                BrowserEvent::Hung { reason } if reason == wire::HUNG
+            )),
             "{said:?}"
         );
+    }
+
+    /// Another window noticed the hang, and the host says so as it ends.
+    #[test]
+    fn a_page_whose_window_asked_nothing_hears_that_the_browser_hung() {
+        let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
+        let (mut host, peer) = host::Host::fixture();
+        host.serves();
+        client.host = Some(host);
+        peer.send(
+            &Event::Failed {
+                pane: None,
+                message: wire::HUNG.into(),
+            },
+            &[],
+        )
+        .unwrap();
+        drop(peer);
+        client.read_host();
+        assert!(client.host.is_none());
+        let ends: Vec<_> = std::iter::from_fn(|| client.cards[0].events.try_recv().ok())
+            .filter(|event| {
+                matches!(
+                    event,
+                    BrowserEvent::Hung { .. }
+                        | BrowserEvent::Crashed { .. }
+                        | BrowserEvent::Unreached { .. }
+                )
+            })
+            .collect();
+        assert!(
+            matches!(&ends[..], [BrowserEvent::Hung { reason }] if reason == wire::HUNG),
+            "{ends:?}"
+        );
+    }
+
+    /// Another window went on with the tab. A pane that hibernated opens where
+    /// it went, and one whose page is open keeps it.
+    #[test]
+    fn a_pane_without_a_page_follows_its_tab() {
+        let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
+        let before = client.cards[0].restore.url.clone();
+        let next: Url = "https://next.test/".parse().unwrap();
+        let follow = || Command::Follow {
+            url: next.clone(),
+            history: vec![before.clone(), next.clone()],
+            current: 1,
+        };
+        let followed = |client: &Client| {
+            std::iter::from_fn(|| client.cards[0].events.try_recv().ok())
+                .any(|event| matches!(event, BrowserEvent::Followed))
+        };
+        client.command(0, follow());
+        assert_eq!(client.cards[0].restore.url, before);
+        assert!(!followed(&client));
+
+        client.close_browser(0, false, "hibernated");
+        client.command(0, follow());
+        let restore = &client.cards[0].restore;
+        assert_eq!(restore.url, next);
+        assert_eq!(restore.history, [before.clone(), next.clone()]);
+        assert_eq!(restore.history_index, 1);
+        assert!(followed(&client));
+    }
+
+    /// What was known of the page goes with it, and it comes with its own
+    /// history, not after the one this window kept.
+    #[test]
+    fn a_page_that_moves_takes_what_it_waits_on_and_brings_its_history() {
+        let pane = PaneId(1);
+        let (mut client, _teardown) = test_client_with_card(pane, true);
+        client.cards[0].typed = Some(Instant::now());
+        client.cards[0].set_connected(true);
+        client.host_event(
+            Event::Elsewhere {
+                pane,
+                elsewhere: true,
+            },
+            Vec::new(),
+        );
+        let card = &client.cards[0];
+        assert!(card.elsewhere && !card.connected && card.typed.is_none());
+        client.host_event(
+            Event::Elsewhere {
+                pane,
+                elsewhere: false,
+            },
+            Vec::new(),
+        );
+        client.host_event(
+            Event::History {
+                pane,
+                entries: vec!["https://one.test/".into(), "https://two.test/".into()],
+                current: 1,
+                first: 0,
+            },
+            Vec::new(),
+        );
+        let card = &client.cards[0];
+        assert!(!card.elsewhere && card.typed.is_some());
+        let history: Vec<_> = card.restore.history.iter().map(Url::as_str).collect();
+        assert_eq!(history, ["https://one.test/", "https://two.test/"]);
+        assert_eq!(card.restore.history_index, 1);
+        let said: Vec<_> = std::iter::from_fn(|| card.events.try_recv().ok()).collect();
+        assert!(
+            said.iter()
+                .any(|event| matches!(event, BrowserEvent::Elsewhere(false))),
+            "{said:?}"
+        );
+    }
+
+    /// An agent's page goes on in the window that has it, so this one opens it
+    /// where it went. Once it is here, it says where it is itself.
+    #[test]
+    fn a_page_in_another_window_is_followed_until_it_comes_here() {
+        let pane = PaneId(1);
+        let (mut client, _teardown) = test_client_with_card(pane, true);
+        let next: Url = "https://next.test/".parse().unwrap();
+        let later: Url = "https://later.test/".parse().unwrap();
+        let follow = |url: &Url| Command::Follow {
+            url: url.clone(),
+            history: vec![url.clone()],
+            current: 0,
+        };
+        let elsewhere = |elsewhere| Event::Elsewhere { pane, elsewhere };
+        client.host_event(elsewhere(true), Vec::new());
+        client.command(0, follow(&next));
+        assert_eq!(client.cards[0].restore.url, next);
+        assert!(
+            std::iter::from_fn(|| client.cards[0].events.try_recv().ok())
+                .any(|event| matches!(event, BrowserEvent::Followed))
+        );
+        client.host_event(elsewhere(false), Vec::new());
+        client.command(0, follow(&later));
+        let card = &mut client.cards[0];
+        card.history.close(&mut card.restore);
+        assert_eq!(card.restore.url, next);
     }
 
     /// A page and the window it opened, both off screen, and what the host is
@@ -4222,6 +4618,41 @@ mod tests {
         assert!(client.cards[1].pane.is_none());
         // The fixture has no presenter, so opening one would have failed it.
         assert!(!client.cards[1].closed, "it tried to open a browser");
+    }
+
+    /// A PDF in the page's place leaves the pane on screen, and the host is told
+    /// once the pane leaves it, though the page was hidden already.
+    #[test]
+    fn the_host_hears_whether_a_hidden_page_is_only_covered() {
+        let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
+        let (host, peer) = host::Host::fixture();
+        client.host = Some(host);
+        client.cards[0].presentation = true;
+        for (residency, presented, said) in [
+            (true, false, (true, true)),
+            (false, false, (true, false)),
+            (true, false, (true, true)),
+            (true, true, (false, false)),
+        ] {
+            client.cards[0]
+                .mailbox
+                .update_coalesced(|state| {
+                    state.residency = Some(residency);
+                    state.presented = Some(presented);
+                })
+                .unwrap();
+            client.serve_cards();
+            client.flush();
+            let hears: Vec<_> = std::iter::from_fn(|| peer.try_recv::<Request>().ok().flatten())
+                .filter_map(|received| match received.message {
+                    Request::SetHidden {
+                        hidden, covered, ..
+                    } => Some((hidden, covered)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(hears, [said], "on screen {residency}, bare {presented}");
+        }
     }
 
     #[test]

@@ -74,8 +74,8 @@ impl Acp {
                 self.advance_settings(step);
             }
             Pending::Prompt => {
-                if self.tracked_compaction == Some(id) {
-                    self.tracked_compaction = None;
+                if self.compaction.requested() == Some(&id) {
+                    self.compaction.reset();
                     use crate::agent_execution::CompactionOutcome::{Failed, Unconfirmed};
                     // ACP confirms how a prompt ended but does not report
                     // whether a slash command replaced the model's context.

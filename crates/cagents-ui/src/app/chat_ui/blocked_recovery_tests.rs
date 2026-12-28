@@ -708,10 +708,12 @@ fn messages_on_their_way_back_open_in_the_conversation_that_replaces_theirs() {
 
     publish_peer_fresh(&mut app, card);
     let (kept, doubted) = match app.cards.get(&card) {
-        Some(CardRuntime::Chat(runtime)) => (runtime.composer.text(), runtime.restored_waiting),
+        Some(CardRuntime::Chat(runtime)) => {
+            (runtime.composer.text(), runtime.restored_waiting.clone())
+        }
         _ => (
             app.chat_ui.drafts[&card].clone(),
-            app.chat_ui.restored_draft_queues.get(&card).copied(),
+            app.chat_ui.restored_draft_queues.get(&card).cloned(),
         ),
     };
     assert_eq!(kept.trim_end(), "one\ntwo\nKeep this unsent note.");
@@ -2727,12 +2729,11 @@ fn update_recovery_rearms_and_releases_waiting_panes_under_a_dialog_or_menu() {
     }
 }
 
-/// A saved conversation the update refused takes no typing it has nowhere to
-/// send (#2905), but keeps its unsent message readable. One whose pane can
-/// start a new conversation in its place, which carries the message, and a
-/// refused first message stay editable.
+/// A refused conversation can't send, and says so (#2905), but the reader may
+/// be in the middle of a message when it is refused: they write on, and the
+/// message goes once the chat is open again (#11793).
 #[test]
-fn a_refused_saved_conversation_keeps_its_message_read_only() {
+fn a_refused_conversation_lets_its_message_be_written_on() {
     let composer = |app: &Cagents, card| {
         let (tree, _) = frame(app.card_view(card, true, false), 1200.0, None);
         a11y_nodes(&tree)
@@ -2743,14 +2744,14 @@ fn a_refused_saved_conversation_keeps_its_message_read_only() {
             .map(|node| node.node().is_read_only())
             .collect::<Vec<_>>()
     };
-    for (reopen, read_only) in [
-        (blocked_recovery::Reopen::Unproven, false),
-        (blocked_recovery::Reopen::AfterRestart, false),
-        (blocked_recovery::Reopen::UpdateRecovery, true),
-        (blocked_recovery::Reopen::UpdateStopped, true),
+    for reopen in [
+        blocked_recovery::Reopen::Unproven,
+        blocked_recovery::Reopen::AfterRestart,
+        blocked_recovery::Reopen::UpdateRecovery,
+        blocked_recovery::Reopen::UpdateStopped,
     ] {
         let (app, card) = blocked_app_with(true, true, true, reopen);
-        assert_eq!(composer(&app, card), [read_only], "{reopen:?}");
+        assert_eq!(composer(&app, card), [false], "{reopen:?}");
         assert_eq!(
             chat_runtime(&app, card).composer.text(),
             "Keep this unsent note."
@@ -3080,8 +3081,7 @@ fn a_conversation_the_update_stopped_offers_reopen_and_reopens_on_request() {
 
 /// A refused conversation keeps its message box for the unsent draft, and
 /// its Send says why it sends nothing instead of naming a chord (#2905).
-/// Pressing it says so at the composer and keeps the draft, whether the
-/// draft can still be edited or is held read-only (#5237).
+/// Pressing it says so at the composer and keeps the draft (#5237).
 #[test]
 fn blocked_send_says_why_it_cannot_send() {
     for (reopen, named, valid_recipe, expected) in [

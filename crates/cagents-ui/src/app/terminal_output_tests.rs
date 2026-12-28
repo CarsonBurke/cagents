@@ -128,6 +128,10 @@ pub(super) fn persists() -> usize {
 pub(super) fn projections() -> usize {
     PROJECTIONS.get()
 }
+/// How many times this thread has refreshed the panes' chrome.
+pub(super) fn chrome_syncs() -> usize {
+    CHROME_SYNCS.get()
+}
 fn counts() -> (usize, usize) {
     (PROJECTIONS.get(), PROTECTIONS.get())
 }

@@ -1246,6 +1246,10 @@ impl Cagents {
                 asked: Instant::now(),
                 chats: HashSet::new(),
                 other: false,
+                failed_deletions: overlay_stack::FailedDeletions {
+                    worktrees: self.project_ui.failed_deletions().collect(),
+                    channels: self.channel_ui.failed_deletions().collect(),
+                },
             });
             return dialog_ui::Question::CloseWithUnsavedWork.focus(
                 widget::Id::new(TRANSIENT_CLOSE_CANCEL),
@@ -1299,6 +1303,16 @@ impl Cagents {
             || self.notices.recent().any(|entry| {
                 entry.notice.severity == NoticeSeverity::Error && entry.raised_at >= awaited.asked
             })
+    }
+
+    /// Whether a deletion has failed since the open question about closing the
+    /// window was asked.
+    pub(super) fn deletion_failed_since_close_was_asked(&self) -> bool {
+        self.dialogs.awaited_close.as_ref().is_some_and(|awaited| {
+            let before = &awaited.failed_deletions;
+            (self.project_ui.failed_deletions()).any(|id| !before.worktrees.contains(&id))
+                || (self.channel_ui.failed_deletions()).any(|id| !before.channels.contains(&id))
+        })
     }
 
     /// Whether the window goes, with nothing more to answer, once the chats
@@ -1835,6 +1849,7 @@ impl Cagents {
                 DirtyCloseIntent::Application(window) => self.begin_window_close_save(window),
                 DirtyCloseIntent::Channel(channel) => self.resume_channel_deletion(channel),
                 DirtyCloseIntent::SelectedChannels => self.resume_sidebar_group_delete(),
+                DirtyCloseIntent::ProjectPanes(project) => self.finish_close_project_panes(project),
             };
         };
         self.ask_dirty_close(DirtyRepositoryClose {
@@ -1897,7 +1912,8 @@ impl Cagents {
             DirtyCloseIntent::PaneGroup => self.chrome_ui.closing_group.clear(),
             DirtyCloseIntent::Channel(channel) => self.cancel_channel_deletion(channel),
             DirtyCloseIntent::SelectedChannels => self.sidebar_selection_ui.resolving = None,
-            DirtyCloseIntent::Card(_) | DirtyCloseIntent::Application(_) => {}
+            DirtyCloseIntent::Application(_) => self.keep_unsent_changes(LeavingBy::Close),
+            DirtyCloseIntent::Card(_) | DirtyCloseIntent::ProjectPanes(_) => {}
         }
         self.focus_after_closing(ModalLayer::DirtyRepositoryClose)
     }
@@ -2032,6 +2048,7 @@ impl Cagents {
             DirtyCloseIntent::Application(window) => self.begin_window_close_save(window),
             DirtyCloseIntent::Channel(channel) => self.resume_channel_deletion(channel),
             DirtyCloseIntent::SelectedChannels => self.resume_sidebar_group_delete(),
+            DirtyCloseIntent::ProjectPanes(project) => self.finish_close_project_panes(project),
         }
     }
 

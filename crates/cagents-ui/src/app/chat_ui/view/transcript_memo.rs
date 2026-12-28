@@ -115,6 +115,7 @@ struct GlobalKey {
     failure_expanded_hash: u64,
     working_dir_hash: u64,
     provider_compacting: bool,
+    edits_messages: bool,
     has_incidents: bool,
     reset_controls_hash: Option<u64>,
     notice_context_hash: u64,
@@ -471,7 +472,7 @@ impl Runtime {
         let estimate = match (card, open) {
             (true, _) => 120.0,
             (false, true) => 140.0,
-            (false, false) => TIMELINE_ROW,
+            (false, false) => timeline_row(),
         };
         let spec = LogicalRowSpec {
             key: key.finish(),
@@ -524,7 +525,7 @@ impl Runtime {
 
         let items = &self.snapshot.items;
         let mut common = self.turn_common_hasher(turn, dark);
-        prose::inks(&settings.style).hash(&mut common);
+        prose::appearance(&settings).hash(&mut common);
         let mut leading = Vec::with_capacity(2);
         leading.push(self.find_anchor(&turn.key));
         let mut rows = 0usize;
@@ -716,7 +717,7 @@ impl Runtime {
                     self.attached_files_estimate(turn, part, content_width)
                 }
                 (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
-                (TurnPart::Worked, _) => TIMELINE_ROW,
+                (TurnPart::Worked, _) => timeline_row(),
                 (TurnPart::Card(_), Some(item)) => self.card_estimate(
                     item,
                     cached.and_then(|cached| cached.coordination.as_deref()),
@@ -1011,7 +1012,7 @@ impl Runtime {
             specs.push(LogicalRowSpec {
                 key: 0,
                 revision: 0,
-                estimate: TIMELINE_ROW,
+                estimate: timeline_row(),
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Line),
                 footer: 0.0,
@@ -1173,7 +1174,7 @@ impl Runtime {
             specs.push(LogicalRowSpec {
                 key: 0,
                 revision: 0,
-                estimate: TIMELINE_ROW,
+                estimate: timeline_row(),
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Line),
                 footer: 0.0,
@@ -1253,13 +1254,14 @@ impl Runtime {
             target: self.target,
             dark,
             syntax_theme: self.syntax_theme,
-            prose_inks: hash_value(&prose::inks(&settings.style)),
+            prose_inks: hash_value(&prose::appearance(&settings)),
             content_width_bits: content_width.to_bits(),
             tool_groups_expanded: self.tool_groups_expanded,
             failure_revision: self.failure_ui.revision,
             failure_expanded_hash,
             working_dir_hash: hash_value(&self.session.launch.recipe.working_directory),
             provider_compacting: self.provider_compacting(),
+            edits_messages: self.edits_messages(),
             has_incidents,
             reset_controls_hash,
             notice_context_hash,
@@ -2227,25 +2229,39 @@ mod tests {
         );
     }
 
+    /// Draws `runtime`, and says how many turns were built and how many draws
+    /// took what was there, both so far.
+    fn draw(runtime: &Runtime) -> (usize, usize) {
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let renderer = crate::app::tests::headless_renderer();
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(720.0, 600.0));
+        let mut element = super::super::tests::view_with(runtime, &shortcuts, 720.0);
+        let mut tree = Tree::new(&element);
+        let _ = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let memo = runtime.transcript_memo.borrow();
+        (memo.turn_rebuilds, memo.fast_hits)
+    }
+
     #[test]
     fn a_pass_that_changes_nothing_keeps_the_fast_path() {
-        fn draw(runtime: &Runtime) -> (usize, usize) {
-            let shortcuts = crate::settings::KeyboardShortcuts::default();
-            let renderer = crate::app::tests::headless_renderer();
-            let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(720.0, 600.0));
-            let mut element = super::super::tests::view_with(runtime, &shortcuts, 720.0);
-            let mut tree = Tree::new(&element);
-            let _ = element
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-            let memo = runtime.transcript_memo.borrow();
-            (memo.turn_rebuilds, memo.fast_hits)
-        }
         let (mut runtime, _handle) = frame_cost::live_runtime(&seeded_turns(8));
         let (rebuilds, hits) = draw(&runtime);
         let snapshot = runtime.snapshot.clone();
         drop(runtime.prepare_transcript_cache(&snapshot));
         assert_eq!(draw(&runtime), (rebuilds, hits + 1));
+    }
+
+    #[test]
+    fn hearing_whether_messages_can_be_edited_draws_them_again() {
+        let (runtime, handle) = frame_cost::live_runtime(&seeded_turns(8));
+        assert!(!runtime.edits_messages());
+        let (rebuilds, hits) = draw(&runtime);
+        handle.fixture_branches_before();
+        assert!(runtime.edits_messages());
+        assert_eq!(draw(&runtime), (rebuilds + 8, hits));
+        assert_eq!(draw(&runtime), (rebuilds + 8, hits + 1));
     }
 
     #[test]
@@ -3401,6 +3417,7 @@ mod tests {
             model: None,
             expected_permission: None,
             device_draft_recipe: None,
+            unnamed_arguments: None,
             draft: runtime.session.clone(),
             shared_source: None,
             chosen: (None, None),
@@ -3632,6 +3649,7 @@ mod tests {
             model: None,
             expected_permission: None,
             device_draft_recipe: None,
+            unnamed_arguments: None,
             draft: runtime.session.clone(),
             shared_source: None,
             chosen: (None, None),
@@ -3824,5 +3842,27 @@ mod tests {
         let _ = elem2.as_widget_mut().layout(&mut tree, &renderer, &limits);
         assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 1);
         assert_eq!(runtime.transcript_memo.borrow().fast_hits, 1);
+    }
+
+    #[test]
+    fn changing_chat_font_family_or_size_invalidates_prose_appearance_fingerprint() {
+        let theme = cosmic::theme::active();
+        let base = design::markdown_settings_with_font(&theme, 14.0, iced::Font::default());
+        let larger = design::markdown_settings_with_font(&theme, 18.0, iced::Font::default());
+        let serif = design::markdown_settings_with_font(
+            &theme,
+            14.0,
+            design::named_font("Source Serif 4", iced::Font::default()),
+        );
+        assert_ne!(
+            hash_value(&prose::appearance(&base)),
+            hash_value(&prose::appearance(&larger)),
+            "changing chat font size must invalidate retained prose rows"
+        );
+        assert_ne!(
+            hash_value(&prose::appearance(&base)),
+            hash_value(&prose::appearance(&serif)),
+            "changing chat font family must invalidate retained prose rows"
+        );
     }
 }

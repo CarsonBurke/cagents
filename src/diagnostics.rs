@@ -2079,7 +2079,10 @@ mod tests {
                 message: None,
             })
             .unwrap();
-        let data = serde_json::to_string(&inspect_at(path.clone()).unwrap()).unwrap();
+        let mut report = inspect_at(path.clone()).unwrap();
+        // The report names its folder, whose random name can hold any of these.
+        report.path = PathBuf::new();
+        let data = serde_json::to_string(&report).unwrap();
         for forbidden in [
             "terminal",
             "--prompt",

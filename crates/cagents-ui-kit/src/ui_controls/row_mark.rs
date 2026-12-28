@@ -61,6 +61,7 @@ pub fn row_mark<'a, Message>(
         region: None,
         sweep: None,
         line_center: None,
+        always_shown: false,
         width: design::PRIMARY_CONTROL_SIZE,
     }
 }
@@ -76,6 +77,7 @@ pub struct RowMark<'a, Message> {
     region: Option<Region>,
     sweep: Option<(MarkSweep, Message)>,
     line_center: Option<f32>,
+    always_shown: bool,
     width: f32,
 }
 
@@ -93,6 +95,13 @@ impl<Message> RowMark<'_, Message> {
     /// are in the middle of the row.
     pub fn line_center(mut self, y: f32) -> Self {
         self.line_center = Some(y);
+        self
+    }
+
+    /// Shows the tile wherever the pointer is, for a group that is there to be
+    /// selected whole.
+    pub fn always_shown(mut self) -> Self {
+        self.always_shown = true;
         self
     }
 
@@ -150,7 +159,8 @@ impl<Message> RowMark<'_, Message> {
         let over = points && cursor.is_over(bounds);
         let hovered = points && self.region.as_ref().is_some_and(Region::hovered);
         let checked = self.state != CheckState::Unchecked;
-        (over || hovered || checked || state.focus.held()).then_some(Look {
+        let shown = self.always_shown || over || hovered || checked || state.focus.held();
+        shown.then_some(Look {
             state: self.state,
             access,
             pointer: if over { Pointer::Over } else { Pointer::Away },

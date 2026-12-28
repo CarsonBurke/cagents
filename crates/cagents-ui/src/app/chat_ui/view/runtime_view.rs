@@ -2589,6 +2589,7 @@ impl Runtime {
     ) -> Element<'a, Message> {
         let transition = transition.into();
         let transitioning = transition.holds_pane();
+        let read_only = transition.holds_draft();
         let connecting_to_page = matches!(transition, ViewTransition::ConnectingToPage { .. });
         // A page that only waits for its agent says so where the agent's
         // model will be named, so that nothing moves when it connects.
@@ -2626,7 +2627,7 @@ impl Runtime {
         // ten pixels.
         let dark = cosmic::theme::is_dark();
         let active_theme = cosmic::theme::active();
-        let markdown_settings = design::markdown_settings(&active_theme, design::TEXT_TRANSCRIPT);
+        let markdown_settings = design::markdown_settings(&active_theme, design::text_transcript());
         let selected = self
             .selected_subagent
             .as_ref()
@@ -3326,7 +3327,7 @@ impl Runtime {
             && connecting.is_none()
             && self.queued.is_none()
             && (!matches!(transition, ViewTransition::Resuming) || self.silently_parked())
-            && !(matches!(transition, ViewTransition::Connecting)
+            && !(matches!(transition, ViewTransition::Connecting { .. })
                 && (says_opening || self.says_reconnecting()))
             && !(matches!(transition, ViewTransition::FirstStart) && says_starting)
         {
@@ -3583,23 +3584,8 @@ impl Runtime {
                     .into(),
             );
         }
-        // A skill the provider will not load reaches the agent as words; the
-        // draft says so rather than let the name pass for one that runs.
-        let reach = snapshot.capabilities.skill_reach;
-        let unloaded = if reach == chat::SkillReach::Anywhere || snapshot.skills.is_empty() {
-            Vec::new()
-        } else {
-            completion::unloaded(&self.composer.text(), &snapshot.skills, reach)
-        };
-        if let Some(hint) = unloaded_hint(&unloaded, reach) {
-            content.push(
-                design::caption(hint)
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .into(),
-            );
-        }
-        let attachment_tray = self.attachment_tray(target, transitioning);
-        let pictures = self.pictures_above(target, transitioning, pane_height);
+        let attachment_tray = self.attachment_tray(target, read_only);
+        let pictures = self.pictures_above(target, read_only, pane_height);
         if let Some(transfer) = self.attachment_transfer_row(target) {
             content.push(transfer);
         }
@@ -3746,14 +3732,13 @@ impl Runtime {
         // and a long one should not be read three lines at a time through a
         // scrollbar. `Shrink` measures the editor's wrapped extent, so a
         // single long line that wraps counts as the rows it actually draws,
-        // which counting newlines could not see. The ceiling keeps a very
-        // long paste from squeezing the transcript out, past which the editor
-        // scrolls as before.
-        let composer_ceiling = 12.0 * COMPOSER_LINE_HEIGHT + 2.0 * COMPOSER_INSET_Y;
+        // which counting newlines could not see. Past the ceiling the editor
+        // scrolls.
+        let chat_size = design::text_transcript();
         let composer_ceiling = if place.fitted {
-            composer_ceiling.min(self.boxed_text_ceiling(pane_height))
+            composer_lines_ceiling(chat_size).min(self.boxed_text_ceiling(pane_height))
         } else {
-            composer_ceiling
+            composer_ceiling(chat_size, pane_height)
         };
         let suggestion = if available && !transitioning {
             self.prompt_suggestion()
@@ -3782,20 +3767,20 @@ impl Runtime {
         } else {
             design::raised
         };
-        let read_only = self.composer_read_only(transitioning);
         let menu_open = self.has_open_menu();
         let editor = crate::ui_controls::field::editor("Message", &self.composer)
             .id(card_control_id(target.card, "chat-composer"))
             .placeholder(placeholder)
-            .size(design::TEXT_PROSE)
+            .font(design::chat_font())
+            .size(chat_size)
             .height(Length::Shrink)
             .max_height(composer_ceiling)
             .padding(composer_editor_padding())
-            .fade_into_surface(COMPOSER_TEXT_REACH, COMPOSER_TEXT_REACH, composer_fill)
+            .fade_into_surface(composer_text_reach(), composer_text_reach(), composer_fill)
             .class(cosmic::theme::iced::TextEditor::Custom(Box::new(
                 composer_editor_style,
             )))
-            .inline_chips(self.inline_chips(target, transitioning));
+            .inline_chips(self.inline_chips(target, read_only));
         // Held here, an Enter or Escape does no more than its press did: an
         // Enter that was ignored or chose from a list sends nothing after it,
         // and an Escape that closed something stops no turn and cancels no
@@ -4267,7 +4252,7 @@ impl Runtime {
         // single line of text.
         let control = |control: Element<'a, Message>| -> Element<'a, Message> {
             widget::container(control)
-                .padding(iced::Padding::ZERO.bottom(COMPOSER_CONTROL_INSET))
+                .padding(iced::Padding::ZERO.bottom(composer_control_inset()))
                 .into()
         };
         let (plus, menu) = match self.composer_actions(transitioning, waiting_for_workspace) {
@@ -4345,7 +4330,8 @@ impl Runtime {
             )
             .id(card_control_id(target.card, "chat-composer-surface"))
             // One quiet hairline whether or not the draft has focus: the
-            // caret says where typing goes.
+            // caret says where typing goes, and the editor's own ring in a
+            // high-contrast theme.
             .class(design::surface(
                 Some(composer_fill),
                 [design::RADIUS_M; 4],
@@ -4444,7 +4430,7 @@ impl Runtime {
                         crate::ui_controls::FadeText::caption(words).into()
                     },
                 ))
-                .height(design::LINE_CAPTION),
+                .height(design::line_caption()),
             ));
         }
         let notice = permissions::notice(snapshot).map(|notice| {
@@ -4655,9 +4641,15 @@ impl Runtime {
             })
         } else {
             widget::row::with_children(
-                [controls.model, permissions_control, spend]
-                    .into_iter()
-                    .flatten(),
+                [
+                    // First, where the room it leaves is no gap between others.
+                    controls.allow_edits,
+                    controls.model,
+                    permissions_control,
+                    spend,
+                ]
+                .into_iter()
+                .flatten(),
             )
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center)

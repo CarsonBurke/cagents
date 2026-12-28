@@ -11,7 +11,9 @@ mod ignored_worktree_files;
 mod isolated_git;
 mod managed_worktrees;
 mod missing_worktree;
-pub use ignored_worktree_files::{default_disposable_ignored_directories, ignored_beyond};
+pub use ignored_worktree_files::{
+    default_disposable_ignored_directories, ignored_beyond, is_disposable,
+};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use isolated_git::IsolatedGitChild;
@@ -120,8 +122,8 @@ mod review;
 mod sent_reply;
 pub use crate::git_lock::GitFileLock;
 pub use request::{
-    Discarded, GitHubRead, KeptDiscards, RepositoryReply, RepositoryRequest, SavedDiscard, Stash,
-    StrandedDiscard, UNREADABLE_REQUEST, predates_request,
+    AbortedOperation, Discarded, GitHubRead, KeptDiscards, RepositoryReply, RepositoryRequest,
+    SavedDiscard, Stash, StrandedDiscard, UNREADABLE_REQUEST, predates_request,
 };
 pub use review::{PictureBytes, PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
 mod pr_checkout;
@@ -1525,6 +1527,19 @@ pub struct InProgressOperation {
     /// step: `MERGE_MSG` without its comment lines for a merge, cherry-pick
     /// or revert, and the stopped commit's message for a rebase.
     pub message: Option<String>,
+    /// Files with staged or unstaged changes beyond the operation's own, or
+    /// beyond `HEAD` where the two can't be told apart ([`OperationBase`]).
+    #[serde(default)]
+    pub extra_changed_files: u32,
+}
+
+/// What the changes in a worktree stopped in an operation are compared with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationBase {
+    pub tree: String,
+    /// Whether this is the tree the operation left when it stopped. Otherwise
+    /// it is `HEAD`'s, and the operation's own changes are beyond it too.
+    pub left_by_operation: bool,
 }
 
 /// The longest `MERGE_MSG` adopted as a commit draft. Git writes the message

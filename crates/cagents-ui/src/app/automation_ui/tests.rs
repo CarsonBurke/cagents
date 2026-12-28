@@ -60,6 +60,7 @@ fn receipt() -> RunDetail {
             stopped_by: None,
             command: None,
             agreed_command: None,
+            trigger_source: None,
         },
         agent: None,
         run: Some(run),
@@ -579,9 +580,11 @@ fn opening_shows_the_list_read_ahead_without_waiting() {
         Ok(Response::Listed(vec![automation().summary(None)])),
     );
 
-    // Out of sight, a later change waits for the pane.
+    // With the sidebar Bots section always shown while the window is unoccluded,
+    // daemon changes refresh the sidebar even when no bots are pinned and the
+    // Automations pane is closed.
     drop(app.update_notifications(NotificationAction::AutomationsChanged));
-    assert_eq!(app.automation_subscription().units(), 0);
+    assert_ne!(app.automation_subscription().units(), 0);
 
     drop(app.open_automations());
     assert!(app.automation_ui.has_read());
@@ -763,6 +766,82 @@ fn discarding_automation_draft_restores_keyboard_focus() {
     assert_eq!(frames.focused, Some(expected));
 }
 
+/// Resume and Run now in a bot's inspector open Automations and, over unsaved
+/// changes there, the question of discarding them. No scroll reaches the panes
+/// beneath that, so Automations has to come into view after it, with what was
+/// asked of the bot on it, or with the changes that are kept.
+#[test]
+fn a_pane_opened_with_a_dialog_is_in_view_once_that_closes() {
+    use super::super::tests::AppFrames;
+    use std::sync::Mutex;
+
+    struct Offset(widget::Id, Arc<Mutex<Option<f32>>>);
+    impl iced::advanced::widget::Operation for Offset {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: iced::Rectangle,
+            _: iced::Rectangle,
+            translation: iced::Vector,
+            _: &mut dyn iced::advanced::widget::operation::Scrollable,
+        ) {
+            if id == Some(&self.0) {
+                *self.1.lock().unwrap() = Some(translation.x);
+            }
+        }
+    }
+    let offset = |app: &mut Cagents, frames: &mut AppFrames| {
+        let found = Arc::new(Mutex::new(None));
+        let read = Offset(app.workspace_scroll_id.clone(), Arc::clone(&found));
+        frames.settle(
+            app,
+            iced::advanced::widget::operate(read).map(|()| unreachable!()),
+        );
+        let found = found.lock().unwrap().take();
+        found.expect("the strip is shown")
+    };
+
+    // None of the scrolls to `card` is carried out, as under a dialog.
+    let go_to = |app: &mut Cagents, card: CardId| {
+        drop(app.update(Message::FocusCard(card)));
+        let start = std::time::Instant::now();
+        for frame in 0..100 {
+            let at = start + std::time::Duration::from_millis(16 * frame);
+            drop(app.update(Message::Frame(at)));
+        }
+    };
+
+    let answers: [(fn(u64) -> Action, bool); 2] =
+        [(Action::DiscardDraft, false), (Action::KeepDraft, true)];
+    for (answer, keeps_draft) in answers {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        app.workspace.resize_viewport(1_300.0);
+        app.settings.default_column_fraction = 1.0;
+        let beside = app.workspace.focused().unwrap();
+        drop(app.open_utility_card(CardKind::Automations));
+        let automations = app.workspace.focused().unwrap();
+        go_to(&mut app, beside);
+        let mut frames = AppFrames::new();
+        assert_eq!(offset(&mut app, &mut frames), 0.0);
+        go_to(&mut app, automations);
+        assert!(app.workspace.camera().offset() > 0.0);
+        assert_eq!(offset(&mut app, &mut frames), 0.0);
+
+        let generation = open_dirty_draft_prompt(&mut app, &mut frames, Action::CancelEdit);
+        let closed = app.update(Message::AutomationUi(answer(generation)));
+        assert!(!app.modal_is_open());
+        assert_eq!(app.automation_ui.has_draft(), keeps_draft);
+        frames.settle(&mut app, closed);
+        assert!(
+            offset(&mut app, &mut frames) > 0.0,
+            "in view, with the draft kept: {keeps_draft}"
+        );
+    }
+}
+
 /// When another modal sits beneath the draft discard prompt, keeping or
 /// replacing the draft restores focus onto that remaining modal rather than
 /// moving focus to the editor behind it.
@@ -861,6 +940,44 @@ fn keeping_automation_draft_focuses_editor_when_no_other_modal_is_open() {
     );
 }
 
+/// Pressing Edit on an open automation focuses the draft instructions editor
+/// instead of leaving keyboard focus nowhere.
+#[test]
+fn editing_an_automation_focuses_the_draft_instructions_editor() {
+    use super::super::tests::AppFrames;
+
+    let mut app = open_automations();
+    let mut frames = AppFrames::new();
+    let saved = automation();
+    let Some(Effect::Request { sequence, .. }) = app.automation_ui.update(Action::Select(saved.id))
+    else {
+        panic!("selecting an automation reads its definition");
+    };
+    listed(
+        &mut app,
+        sequence,
+        Ok(Response::Automation(Box::new(saved))),
+    );
+    listed(
+        &mut app,
+        sequence + 1,
+        Ok(Response::History(crate::automations::HistoryPage {
+            firings: Vec::new(),
+            next: None,
+        })),
+    );
+    assert!(!app.automation_ui.has_draft());
+
+    let edit = app.update(Message::AutomationUi(Action::Edit));
+    assert!(app.automation_ui.has_draft());
+    assert!(!app.modal_is_open());
+    frames.settle(&mut app, edit);
+    assert_eq!(
+        frames.focused,
+        Some(crate::automation_ui::draft_editor_focus_id())
+    );
+}
+
 /// Opening or closing the automation draft discard prompt while covered by a
 /// higher-precedence modal leaves keyboard focus untouched inside that
 /// covering modal.
@@ -934,4 +1051,33 @@ fn automation_draft_prompt_behind_higher_modal_preserves_covering_focus() {
     assert_eq!(app.top_modal(), Some(ModalLayer::TransientWorkClose));
     frames.settle(&mut app, discarded);
     assert_eq!(frames.focused, Some(discard_close));
+}
+
+/// The heading counts a failed bot, so its row has to be marked too.
+#[test]
+fn a_bot_whose_last_run_failed_says_so_in_its_row() {
+    let mut row = automation().summary(Some(FiringState::Succeeded));
+    row.enabled = true;
+    assert_eq!(super::bot_warning(&row), None);
+    let failed = |row: &crate::automations::Summary| {
+        let warning = super::bot_warning(row).unwrap();
+        assert!(warning.failed);
+        warning.reason
+    };
+    row.last_state = Some(FiringState::Failed);
+    assert_eq!(failed(&row), "Last run failed");
+    row.failed_because = Some("\nNo such folder\nat line 3".into());
+    assert_eq!(failed(&row), "Last run failed: No such folder");
+    row.failed_because = Some("a".repeat(300));
+    assert!(failed(&row).ends_with("aa…"));
+    // A run under way is what the row tells of, before the one that failed.
+    row.last_state = Some(FiringState::Running);
+    assert_eq!(super::bot_warning(&row), None);
+    row.last_state = Some(FiringState::Failed);
+    row.enabled = false;
+    assert_eq!(super::bot_warning(&row), None, "the person paused it");
+    row.paused_because = Some("Its project was closed.".into());
+    let paused = super::bot_warning(&row).unwrap();
+    assert_eq!(paused.reason, "Its project was closed.");
+    assert!(!paused.failed);
 }

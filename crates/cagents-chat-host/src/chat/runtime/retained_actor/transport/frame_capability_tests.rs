@@ -19,6 +19,35 @@ fn the_daemon_recognizes_its_prompts_only_for_a_helper_built_before_that() {
     assert!(!actor.shows_internal_prompts_as_users());
 }
 
+/// A helper that outlived an update opens only the frames it knows. One sent
+/// another would show it as the person's own prompt.
+#[test]
+fn an_earlier_helper_is_sent_its_owners_prompt_as_it_can_open_it() {
+    use crate::agent_execution::mailbox::{
+        EVIDENCE_CAPABILITY, OWNER_FRAMES_CAPABILITY, TASK_FRAMES_CAPABILITY,
+    };
+    let mut actor = RemoteActor::fixture();
+    for (capability, accepts) in [
+        (EVIDENCE_CAPABILITY, (false, false)),
+        (OWNER_FRAMES_CAPABILITY, (true, false)),
+        (TASK_FRAMES_CAPABILITY, (true, true)),
+    ] {
+        Arc::get_mut(&mut actor.0)
+            .unwrap()
+            .identity
+            .record
+            .build
+            .get_or_insert_with(|| registry::BuildIdentity::current(Kind::Native))
+            .capabilities
+            .push(capability.into());
+        assert_eq!(
+            (actor.accepts_owner_frames(), actor.accepts_task_frames()),
+            accepts,
+            "{capability}"
+        );
+    }
+}
+
 #[test]
 fn the_daemon_opens_frames_for_helpers_without_receipt_lookup() {
     use crate::agent_execution::mailbox::{

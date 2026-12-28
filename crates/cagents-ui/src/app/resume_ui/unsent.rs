@@ -32,24 +32,44 @@ pub(super) struct Unsent {
     pub(super) words: Vec<String>,
     /// Whether the conversation may have received some of it as it closed.
     doubtful: bool,
+    /// Whether some of it was saved only by its beginning. Who wrote that isn't
+    /// always known.
+    pub(super) cut: bool,
     /// When the first of it is let go of, in Unix milliseconds.
     kept_until_unix_ms: i64,
 }
 
+/// The person's messages that were still queued as `draft` was kept, unless
+/// they already went back to them. What another agent sent isn't theirs.
+fn waiting(draft: &KeptChatDraft, returned: bool) -> impl Iterator<Item = &chat::QueuedMessage> {
+    draft.persons_waiting().filter(move |_| !returned)
+}
+
+fn trimmed(text: Cow<'_, str>) -> Cow<'_, str> {
+    match text {
+        Cow::Borrowed(text) => Cow::Borrowed(text.trim()),
+        Cow::Owned(text) => Cow::Owned(text.trim().to_owned()),
+    }
+}
+
 /// The messages of `draft`, oldest first. `returned` is whether its queue
 /// already went back to the reader.
-fn messages(draft: &KeptChatDraft, returned: bool) -> impl Iterator<Item = &str> {
+fn messages(draft: &KeptChatDraft, returned: bool) -> impl Iterator<Item = Cow<'_, str>> {
     let sent = draft.unconfirmed.iter().map(|sent| sent.text.as_str());
-    let waiting = draft.waiting.iter().filter(move |_| !returned);
-    sent.chain(waiting.map(|message| message.text.as_str()))
-        .chain(std::iter::once(draft.text.as_str()))
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
+    let waiting = waiting(draft, returned).filter_map(|message| match message.cut_text() {
+        Some(beginning) => Some(Cow::Borrowed(beginning)),
+        None => message.persons_text(),
+    });
+    sent.map(Cow::Borrowed)
+        .chain(waiting)
+        .chain(std::iter::once(Cow::Borrowed(draft.text.as_str())))
+        .filter(|text| !text.trim().is_empty())
+        .map(trimmed)
 }
 
 fn files(draft: &KeptChatDraft, returned: bool) -> impl Iterator<Item = &chat::Attachment> {
     let sent = draft.unconfirmed.iter().flat_map(|sent| &sent.attachments);
-    let waiting = draft.waiting.iter().filter(move |_| !returned);
+    let waiting = waiting(draft, returned);
     sent.chain(waiting.flat_map(|message| &message.attachments))
         .chain(&draft.attachments)
 }
@@ -57,7 +77,7 @@ fn files(draft: &KeptChatDraft, returned: bool) -> impl Iterator<Item = &chat::A
 /// Whether the conversation may have received some of `draft` as it closed.
 fn in_doubt(draft: &KeptChatDraft, returned: bool) -> bool {
     // A queue nobody saw the end of may have been sent.
-    let queue = !returned && draft.confirmed_waiting.is_none() && !draft.waiting.is_empty();
+    let queue = draft.confirmed_waiting.is_none() && waiting(draft, returned).next().is_some();
     draft.sending || !draft.unconfirmed.is_empty() || queue
 }
 
@@ -80,7 +100,7 @@ impl Unsent {
                 .iter()
                 .flat_map(move |draft| messages(draft, returned))
         };
-        let begins = |text: &str| text.chars().take(SHOWN_CHARS).collect::<String>();
+        let begins = |text: Cow<'_, str>| text.chars().take(SHOWN_CHARS).collect::<String>();
         let shown: Vec<_> = written().take(SHOWN_ITEMS).map(begins).collect();
         let files: Vec<_> = drafts
             .iter()
@@ -94,7 +114,8 @@ impl Unsent {
         }
         let mut left = SEARCHED_CHARS;
         let mut words = Vec::new();
-        for text in files.iter().map(String::as_str).chain(written()) {
+        let named = files.iter().map(|file| Cow::Borrowed(file.as_str()));
+        for text in named.chain(written()) {
             if left == 0 {
                 break;
             }
@@ -106,6 +127,10 @@ impl Unsent {
             messages: shown,
             files,
             words,
+            cut: drafts
+                .iter()
+                .flat_map(|draft| waiting(draft, returned))
+                .any(|message| message.cut_text().is_some()),
             doubtful: drafts.iter().any(|draft| in_doubt(draft, returned)),
             kept_until_unix_ms: drafts
                 .iter()

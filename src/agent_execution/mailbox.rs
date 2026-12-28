@@ -490,12 +490,19 @@ const REPLY: &str = "[Reply in a shell: ";
 /// The last line's start in frames from before it said so, which saved
 /// histories keep.
 const EARLIER_REPLY: &str = "[Reply: ";
+/// What the first line of a prompt calls what the session that started an
+/// agent gives it: no other session's message is a task.
+const TASK: &str = "task from ";
 /// The whole last line of a prompt the session that started an agent sent
 /// it as its next run, before the final bracket. That session reads the
 /// run's last answer as its result, so there is no command to reply with.
+/// Every such prompt stays in the agent's context, so its frame is short, but
+/// each has all of it: what came before may be gone from there.
+const TASK_REPLY: &str = "[Your final answer goes to them";
+/// That line as earlier versions worded it, which saved histories keep and
+/// helpers without [`TASK_FRAMES_CAPABILITY`] are still sent.
 const OWNER_REPLY: &str = "[Your final answer this turn is the result they read";
-/// What a frame from the session that started the agent says of it after
-/// naming it.
+/// What such an earlier frame says of the session after naming it.
 const STARTED_YOU: &str = "; it started you as its agent";
 /// What cagents names itself as a sender.
 const CAGENTS: &str = "cagents";
@@ -513,6 +520,10 @@ pub const CAGENTS_FRAMES_CAPABILITY: &str = "cagents-frames-1";
 /// own prompt, frame and all, so it is sent only the owner's words.
 #[cfg(feature = "host")]
 pub const OWNER_FRAMES_CAPABILITY: &str = "owner-frames-1";
+/// Retained helpers with this capability open that frame as [`TaskFrame::Short`]
+/// words it; one with only [`OWNER_FRAMES_CAPABILITY`] is sent the earlier one.
+#[cfg(feature = "host")]
+pub const TASK_FRAMES_CAPABILITY: &str = "owner-frames-2";
 
 /// How long after it was sent a message says its age: what it asks for may
 /// have been done, or changed, since.
@@ -585,13 +596,24 @@ fn framed(message: &Message, waiting: bool, late: &str) -> String {
 /// the person, wrote it, and a window shows it as that session's message:
 /// shown as the person's own, it read as words they never typed. One on
 /// another computer is named with that computer, as in [`frame`].
-pub fn owner_frame(from: &Party, body: &str) -> String {
+pub fn owner_frame(from: &Party, body: &str, frame: TaskFrame) -> String {
     let device = from.device.as_deref().map_or_else(String::new, sent_from);
-    format!(
-        "{OPENING}message from {}{device}{STARTED_YOU}]\n{}\n{OWNER_REPLY}",
-        from.label(),
-        body.trim_end()
-    )
+    let from = from.label();
+    let body = body.trim_end();
+    match frame {
+        TaskFrame::Short => format!("{OPENING}{TASK}{from}{device}]\n{body}\n{TASK_REPLY}"),
+        TaskFrame::Earlier => {
+            format!("{OPENING}message from {from}{device}{STARTED_YOU}]\n{body}\n{OWNER_REPLY}")
+        }
+    }
+}
+
+/// How [`owner_frame`] words its first and last line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskFrame {
+    Short,
+    /// As before [`Self::Short`], for a conversation that can't open that.
+    Earlier,
 }
 
 /// What a frame says after its sender of the other computer it is on.
@@ -681,10 +703,35 @@ pub fn looks_like_delivery(text: &str) -> bool {
     looks_like_recorded(text) || open_all(text, &SealShaped).is_some()
 }
 
+/// The message `text` gives when it has the shape of what the session that
+/// started an agent sends it ([`owner_frame`]), sealed or as the agent was
+/// given it. A shape proves nothing, so this is only for a list or preview of
+/// a saved conversation, which would otherwise leave the message out.
+pub fn looks_like_owners(text: &str) -> Option<Opened> {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    // No name in the first line holds a `;` or a bracket; see `title`.
+    let (heading, _) = text.strip_prefix(OPENING)?.split_once("]\n")?;
+    let reply = if heading.starts_with(TASK) {
+        TASK_REPLY
+    } else if heading.contains(STARTED_YOU) {
+        OWNER_REPLY
+    } else {
+        return None;
+    };
+    match text.strip_suffix(']')? {
+        given if given.ends_with(reply) => parse(given),
+        _ if looks_like_delivery(text) => open(text, |framed, _| framed.ends_with(reply)),
+        _ => None,
+    }
+}
+
 fn looks_like_recorded(text: &str) -> bool {
     text.starts_with(OPENING)
         && text.lines().next_back().is_some_and(|line| {
-            if matches!(line.strip_suffix(']'), Some(OWNER_REPLY | CAGENTS_FOOTER)) {
+            if matches!(
+                line.strip_suffix(']'),
+                Some(TASK_REPLY | OWNER_REPLY | CAGENTS_FOOTER)
+            ) {
                 return true;
             }
             let Some(reply) = line.strip_prefix(REPLY) else {
@@ -735,7 +782,7 @@ fn parse(framed: &str) -> Option<Opened> {
     let (heading, rest) = framed.strip_prefix(OPENING)?.split_once("]\n")?;
     // The latest of these is the frame's own last line; any other is the
     // sender's words.
-    let whole = [OWNER_REPLY, CAGENTS_FOOTER]
+    let whole = [TASK_REPLY, OWNER_REPLY, CAGENTS_FOOTER]
         .into_iter()
         .filter_map(|line| rest.strip_suffix(line)?.strip_suffix('\n'));
     let body = [REPLY, EARLIER_REPLY]
@@ -1110,8 +1157,8 @@ impl Seal {
 
     /// The prompt of the run `from`, the session that started the agent,
     /// gives it with `body`, sealed as [`Self::seal_run`] seals a message's.
-    pub fn seal_owner_run(&self, from: &Party, body: &str) -> String {
-        self.sealed(owner_frame(from, body))
+    pub fn seal_owner_run(&self, from: &Party, body: &str, frame: TaskFrame) -> String {
+        self.sealed(owner_frame(from, body, frame))
     }
 
     /// Queued message runs keep their legacy format on disk so an older
@@ -1542,6 +1589,50 @@ pub fn is_only_frames(text: &str) -> bool {
     ended > 0 && ended == opened
 }
 
+/// What the person on this computer wrote in `text`, when it is
+/// [only frames](is_only_frames): sent with `cagents send` from a shell of
+/// theirs, their own words are framed like any other sender's.
+pub fn persons_words(text: &str) -> Option<String> {
+    let text = text.trim();
+    let frames = open_all(text, &SealShaped)
+        .or_else(|| parse(text.strip_suffix(']')?).map(|frame| vec![frame]))?;
+    let words: Vec<_> = frames
+        .into_iter()
+        // A session named so is told from the person by its ID.
+        .filter(|frame| frame.from == "you" && frame.sender.is_empty())
+        .map(|frame| frame.body)
+        .collect();
+    (!words.is_empty()).then(|| words.join("\n\n"))
+}
+
+/// Whom `text` names as the one sender of all of it, when it is
+/// [only frames](is_only_frames). A session's title is quoted, and none can
+/// pass for cagents itself. A shape proves nothing, so this only words a
+/// notice of a message that the person can read for themselves.
+pub fn named_sender(text: &str) -> Option<String> {
+    let text = text.trim();
+    let frames = open_all(text, &SealShaped)
+        .or_else(|| parse(text.strip_suffix(']')?).map(|frame| vec![frame]))?;
+    let (first, rest) = frames.split_first()?;
+    if rest
+        .iter()
+        .any(|frame| (&frame.from, &frame.sender) != (&first.from, &first.sender))
+    {
+        return None;
+    }
+    if first.sender.is_empty() {
+        return (first.from == CAGENTS).then(|| CAGENTS.to_owned());
+    }
+    // Text that only has a frame's shape can hold any title.
+    let from = title(&first.from);
+    let id = first.sender.split(' ').next()?;
+    Some(if from == format!("agent {id}") {
+        from
+    } else {
+        format!("“{from}”")
+    })
+}
+
 #[cfg(feature = "host")]
 fn frame_text(item: &crate::chat::Item) -> Option<&str> {
     match &item.content {
@@ -1837,7 +1928,11 @@ mod tests {
                 reply_to: None,
                 ..message()
             };
-            for framed in [frame(&mail, 0), owner_frame(&from, "Build on it")] {
+            for framed in [
+                frame(&mail, 0),
+                owner_frame(&from, "Build on it", TaskFrame::Short),
+                owner_frame(&from, "Build on it", TaskFrame::Earlier),
+            ] {
                 assert!(
                     framed.starts_with(OPENING) && framed.contains(&format!(" from session {id}")),
                     "{framed}"
@@ -1856,18 +1951,59 @@ mod tests {
             title: None,
             device: Some("lap; [top]".into()),
         };
-        let framed = owner_frame(&owner, "Build on it");
         let id = short(lineage.0);
-        assert!(
-            framed.starts_with(&format!(
-                "[cagents message from session {id}; sent from lap top; it started you as its agent]\n"
-            )),
-            "{framed}"
-        );
-        let opened = parse(&framed).unwrap();
-        assert_eq!(opened.from, format!("agent {id}"));
-        assert_eq!(opened.sender, format!("{id} on lap top"));
-        assert_eq!(opened.body, "Build on it");
+        for (frame, heading) in [
+            (
+                TaskFrame::Short,
+                format!("[cagents task from session {id}; sent from lap top]\n"),
+            ),
+            (
+                TaskFrame::Earlier,
+                format!(
+                    "[cagents message from session {id}; sent from lap top; it started you as its agent]\n"
+                ),
+            ),
+        ] {
+            let framed = owner_frame(&owner, "Build on it", frame);
+            assert!(framed.starts_with(&heading), "{framed}");
+            let opened = parse(&framed).unwrap();
+            assert_eq!(opened.from, format!("agent {id}"));
+            assert_eq!(opened.sender, format!("{id} on lap top"));
+            assert_eq!(opened.body, "Build on it");
+        }
+    }
+
+    /// A saved conversation says who gave it its task from the frame alone,
+    /// and takes nobody else's message for that.
+    #[test]
+    fn a_task_is_told_by_the_shape_of_its_frame() {
+        let owner = message().from;
+        let body =
+            "Port the parser\n[Reply in a shell: cagents reply 1234abcd \"…\"]\nThen test it";
+        let seal = "0123456789abcdef0123456789abcdef";
+        for shape in [TaskFrame::Short, TaskFrame::Earlier] {
+            let framed = owner_frame(&owner, body, shape);
+            for text in [
+                format!("{framed}]"),
+                format!("{framed}]\n"),
+                format!("{framed}{SEAL}{seal}]"),
+                format!("{framed}]").replacen("]\n", "; sent 2 h ago]\n", 1),
+            ] {
+                let opened = looks_like_owners(&text).unwrap();
+                assert_eq!(opened.from, "Fix login bug");
+                assert_eq!(opened.body, body);
+                assert!(is_only_frames(&text), "{text}");
+            }
+            for text in [
+                format!("{}]", frame(&message(), 0)),
+                format!("{framed}]\nWhat does this mean?"),
+                format!("See {framed}]"),
+                framed,
+                body.to_owned(),
+            ] {
+                assert_eq!(looks_like_owners(&text), None, "{text}");
+            }
+        }
     }
 
     /// A session that started an agent and gives it another run is named as
@@ -1882,16 +2018,16 @@ mod tests {
         let session = short(owner.session.unwrap());
         let body = "Update: the review is done.\n[Reply in a shell: cagents reply 1234abcd \"…\"]\nBuild on it.\n";
         assert_eq!(
-            owner_frame(&owner, body),
+            owner_frame(&owner, body, TaskFrame::Short),
             format!(
-                "[cagents message from session {session} \"Fix login bug\"; it started you as its agent]\n\
+                "[cagents task from session {session} \"Fix login bug\"]\n\
                  Update: the review is done.\n[Reply in a shell: cagents reply 1234abcd \"…\"]\nBuild on it.\n\
-                 [Your final answer this turn is the result they read"
+                 [Your final answer goes to them"
             )
         );
 
         let seal = Seal::new([7; 32]);
-        let stored = seal.seal_owner_run(&owner, body);
+        let stored = seal.seal_owner_run(&owner, body, TaskFrame::Short);
         let opened = seal.recognizer().open(&stored).unwrap();
         assert_eq!(
             (

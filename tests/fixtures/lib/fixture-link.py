@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -100,9 +101,29 @@ def written(path):
         return None
 
 
+class Recording:
+    """What a link carried, as the window's end saw it: a clock reading, the
+    direction (0 to the device, 1 from it), a length and that many bytes for
+    each piece. `scripts/device-traffic` reads it."""
+
+    PIECE = struct.Struct(">dBI")
+
+    def __init__(self, device):
+        self.file = None
+        directory = device / "link-recordings"
+        if directory.is_dir():
+            name = f"{time.time_ns()}-{os.getpid()}"
+            self.file = open(directory / name, "xb", buffering=0)
+
+    def add(self, direction, data):
+        if self.file and data:
+            self.file.write(self.PIECE.pack(time.time(), direction, len(data)) + bytes(data))
+
+
 class DeviceLink:
     def __init__(self, device, host):
         self.device = device
+        self.recording = Recording(device)
         self.host = host
         self.silence = device / "silence-open"
         self.silence_before = written(self.silence)
@@ -184,6 +205,7 @@ class DeviceLink:
                         chunk = os.read(0, min(READ_SIZE, BUFFER_LIMIT - outbound.size))
                         outbound.append(chunk, time.monotonic())
                         reading = bool(chunk)
+                        self.recording.add(0, chunk)
                         self.inspect_request(chunk)
                     elif fd == to_device:
                         outbound.write(to_device, up)
@@ -195,7 +217,9 @@ class DeviceLink:
                             if self.reply_prefix != 0:
                                 inbound.append(chunk, time.monotonic())
                     elif fd == 1:
+                        piece = inbound.chunks[0][1][:down]
                         sent = inbound.write(1, down)
+                        self.recording.add(1, piece[:sent])
                         if self.reply_prefix is not None:
                             self.reply_prefix -= sent
                             if self.reply_prefix == 0:

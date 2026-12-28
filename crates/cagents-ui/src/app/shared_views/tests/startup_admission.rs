@@ -864,12 +864,6 @@ fn retired_cached_draft_stays_readable_and_cannot_start_provider() {
         settle(&mut app, task);
     }
     assert!(daemon.requests().is_empty());
-    let refused = app.begin_chat_close(pane.id);
-    settle(&mut app, refused);
-    assert!(
-        app.card_state(pane.id).unwrap().existence.is_open(),
-        "offstrip close must refuse without spending its restart fence"
-    );
     assert!(app.durable.pending_chat_admissions.contains_key(&pane.id));
     let saved = app.persistent_workspace();
     assert_eq!(
@@ -924,6 +918,27 @@ fn retired_cached_draft_stays_readable_and_cannot_start_provider() {
             .durable
             .pending_chat_admissions
             .contains_key(&pane.id)
+    );
+
+    // Closed from another channel, it goes the same way and keeps its text.
+    assert!(!app.workspace.order().any(|card| card == pane.id));
+    let close = app.begin_chat_close(pane.id);
+    settle(&mut app, close);
+    assert!(daemon.requests().is_empty());
+    assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+    assert!(!app.durable.pending_chat_admissions.contains_key(&pane.id));
+    assert_eq!(
+        app.durable
+            .kept_chat_drafts
+            .get(&pane.id)
+            .map(|kept| kept.text.as_str()),
+        Some(text)
+    );
+    assert!(
+        app.recently_closed
+            .iter()
+            .any(|(card, _)| card.id == pane.id),
+        "it can be reopened"
     );
 }
 
@@ -2520,6 +2535,7 @@ fn exercise_canonical_upgrade(refuse_lineage: bool, retire_before_ready: bool) {
 
 #[derive(PartialEq, Eq)]
 enum ReopeningAttachment {
+    ReportedTitle,
     Succeeds,
     RegistryChanges,
     Retry,
@@ -2996,9 +3012,19 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
     } else {
         None
     };
+    let reported = "A title reported since";
+    if scenario == ReopeningAttachment::ReportedTitle {
+        app.card_state_mut(pane.id).unwrap().title = reported.into();
+        app.reported_title_save.cards.insert(pane.id);
+        drop(app.save_navigation_soon());
+    }
     let checkpoint = app.apply_workspace_model_update(update);
     assert!(app.chat_has_reopening_attachment(pane.id));
     assert_same_attachment(&app);
+    if scenario == ReopeningAttachment::ReportedTitle {
+        assert_eq!(app.card_state(pane.id).unwrap().title, reported);
+        return;
+    }
     let saved = app.persistent_workspace();
     assert_eq!(
         saved
@@ -3276,6 +3302,17 @@ fn reopening_workspace_retries_only_the_exact_retained_attachment() {
         return;
     }
     exercise_reopening_attachment(ReopeningAttachment::Retry);
+}
+
+/// The chat's new place is saved while the view that lists it is applied. That
+/// must not save the rest of the window halfway, which takes a title reported
+/// a moment ago as published, so the view's older one replaces it.
+#[test]
+fn reopening_chat_keeps_a_title_reported_before_its_successor_was_listed() {
+    if isolated("reopening_chat_keeps_a_title_reported_before_its_successor_was_listed") {
+        return;
+    }
+    exercise_reopening_attachment(ReopeningAttachment::ReportedTitle);
 }
 
 #[test]

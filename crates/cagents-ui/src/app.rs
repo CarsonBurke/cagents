@@ -3,6 +3,7 @@ mod agent_ui;
 mod automation_approval;
 mod automation_pane;
 mod automation_ui;
+mod bot_inspector;
 mod branch_ui;
 #[cfg(target_os = "linux")]
 mod browser_clipboard;
@@ -15,6 +16,7 @@ mod browser_menu;
 #[cfg(target_os = "linux")]
 mod browser_view;
 mod browser_window;
+mod candidate_comments;
 mod candidates_pane;
 mod card_index;
 #[cfg(test)]
@@ -195,6 +197,7 @@ pub use cagents_ui_settings::{SettingsCategory, SettingsField};
 use cagents_ui_settings::{
     SettingsDecision, SettingsDraft, SettingsFeedback, refusal, settings_update,
 };
+mod candidates_deletion;
 mod candidates_selection_ui;
 mod same_names;
 mod shared_views;
@@ -596,6 +599,8 @@ pub struct Cagents {
     lost_discards: HashMap<ActiveWorktreeKey, Vec<source_control_binding::LostDiscard>>,
     /// The worktrees asked what discards from before this window kept.
     kept_discards_asked: HashSet<ActiveWorktreeKey>,
+    /// Pre-abort snapshots offered for restoration from their post-abort notice.
+    abort_restores: HashMap<uuid::Uuid, source_control_binding::AbortRestoreOffer>,
     inspector_sources: source_control_ui::InspectorSources,
     inspector_action_card: Option<CardId>,
     operation_recovery: crate::operation_recovery::Shared,
@@ -604,6 +609,7 @@ pub struct Cagents {
     /// after every frame.
     sign_ins: account_ui::SignIns,
     automation_ui: crate::automation_ui::State,
+    bot_inspector: bot_inspector::State,
     /// The [`account_ui::Accounts`] revision the Automations pane last took
     /// its account names from.
     automation_accounts: u64,
@@ -613,6 +619,7 @@ pub struct Cagents {
     work_ui: crate::work_ui::State,
     worktrees_ui: crate::worktrees_ui::State,
     candidates_ui: crate::candidates_ui::State,
+    comment_chats: candidate_comments::Chats,
     /// Whether this window opens again by itself once closed, with what it
     /// saved: see [`instance::window_comes_back`].
     window_comes_back: bool,
@@ -712,6 +719,14 @@ pub struct Cagents {
     /// it opens afresh once that close commits.
     reopen_utility: Option<CardKind>,
     status: Option<TransientNotice>,
+}
+
+impl Startup {
+    /// Active shell and chat typography restored from persisted settings, for
+    /// seeding the application renderer before the window opens.
+    pub fn typography(&self) -> design::TypographyConfig {
+        design::TypographyConfig::from_settings(&self.bootstrap.settings)
+    }
 }
 
 impl Cagents {
@@ -820,40 +835,6 @@ impl Cagents {
         let focus = self.focus_workspace_card(id);
         let read = self.note_chosen(id);
         Task::batch([focus, read])
-    }
-
-    /// Brings `card` into view as [`Self::choose_workspace_card`] does, and
-    /// leaves the keyboard in `list`, where it was opened from, unless that
-    /// takes some of `list` out of view.
-    fn show_beside(&mut self, card: CardId, list: CardId) -> Task<Message> {
-        if self.closes_out_of_sight(card) {
-            return Task::none();
-        }
-        let back = self.bring_back(card);
-        let opened = self.open_in_slot(card).unwrap_or_else(Task::none);
-        let update = match self.workspace.focus(card) {
-            Ok(update) => update,
-            Err(error) => {
-                self.report_strip_error(StripAttempt::Focus, Some(card), &error);
-                return Task::batch([back, opened]);
-            }
-        };
-        // The list has the focus again before the panes hear of the move, so
-        // the keyboard never leaves it.
-        let kept = self
-            .workspace
-            .rests_in_view(list)
-            .then(|| self.workspace.focus_without_scrolling(list).ok())
-            .flatten();
-        let shown = self.apply_viewport(update, true, DurableChange::None);
-        let kept = match kept {
-            Some(update) => Task::batch([
-                self.apply_viewport(update, false, DurableChange::None),
-                self.note_chosen(list),
-            ]),
-            None => self.note_chosen(card),
-        };
-        Task::batch([back, opened, shown, kept])
     }
 
     /// Whether the wheel over `id` reads or chooses anything, so only those
@@ -1584,8 +1565,6 @@ impl Application for Cagents {
                 "Could not enable opt-in chat stage measurements");
         }
         std::thread::spawn(chat_ui::prune_pasted_images);
-        // Before any system theme is applied, so none shows the stock warning.
-        cosmic::theme::adjust_system_themes(crate::theme::attention_in_yellow);
         // Before anything is shaped: no text may select a face swash cannot shape.
         let unusable_faces = cagents_ui_terminal::drop_faces_without_advances();
         if unusable_faces > 0 {
@@ -1623,10 +1602,11 @@ impl Application for Cagents {
             keeps_stopping,
             settings_problem,
         } = startup.bootstrap;
+        design::set_typography(design::TypographyConfig::from_settings(&settings));
         reconcile_restored_projects(&mut projects, &mut worktrees, &durable.project_order);
         let browser_agents =
             browser_agents::State::beside(session.as_ref().map(|session| session.database_path()));
-        let mut retired = worktree_ui::retire_missing_worktrees(&mut worktrees);
+        let mut retired = worktree_ui::retire_missing_worktrees(&projects, &mut worktrees);
         retired.extend(worktree_ui::retire_key_rows(&projects, &mut worktrees));
         let scope_project = durable.active_worktree.as_ref().and_then(|scope| {
             worktrees
@@ -1838,6 +1818,7 @@ impl Application for Cagents {
             source_control_mutations: HashMap::new(),
             lost_discards: HashMap::new(),
             kept_discards_asked: HashSet::new(),
+            abort_restores: HashMap::new(),
             inspector_sources: source_control_ui::InspectorSources::default(),
             inspector_action_card: None,
             operation_recovery: Default::default(),
@@ -1849,6 +1830,7 @@ impl Application for Cagents {
             account_ui: account_ui::State::installation().into(),
             sign_ins: account_ui::SignIns::default(),
             automation_ui: crate::automation_ui::State::default(),
+            bot_inspector: bot_inspector::State::default(),
             automation_accounts: 0,
             automation_reads_ahead: automation_ui::ReadsAhead::default(),
             commands: command_ui::Commands::default(),
@@ -1856,6 +1838,7 @@ impl Application for Cagents {
             work_ui: crate::work_ui::State::default(),
             worktrees_ui: crate::worktrees_ui::State::default(),
             candidates_ui: crate::candidates_ui::State::default(),
+            comment_chats: candidate_comments::Chats::default(),
             window_comes_back: instance::window_comes_back(),
             automation_approval: automation_approval::State::default(),
             chrome_ui: chrome_ui::State::default()
@@ -2987,10 +2970,13 @@ fn spawn_browser(
             driven,
             agent_connected: false,
             opener: None,
+            kept: None,
             typing: None,
             address_error: false,
             unverified: false,
             cut_off: false,
+            waiting: false,
+            elsewhere: false,
             cursor: None,
             handle,
             ime: None,

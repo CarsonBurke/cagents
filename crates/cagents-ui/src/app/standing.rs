@@ -12,6 +12,26 @@ pub(super) fn terminal_occupied(session: &TerminalSession) -> bool {
     !terminal_ended(session) && !matches!(session.continuity, TerminalContinuity::Failed { .. })
 }
 
+/// What the rows that speak for a chat read of its runtime. The connection's
+/// own thread changes some of it before the chat's next wake is handled, and
+/// going off screen or coming back changes more. So whether a row is out of
+/// date shows only against what it was last projected from, never by reading
+/// the runtime before and after an update: see
+/// [`Cagents::chat_row_outdated`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ChatReading {
+    connected: bool,
+    /// Its provider ended.
+    exited: bool,
+    /// Its provider reports itself idle before it is up. Only a chat on
+    /// screen has a snapshot that says so.
+    coming_up: bool,
+    stopping: bool,
+    /// A turn runs in a chat that waits for usage, whose row leaves the wait
+    /// out meanwhile.
+    hides_wait: bool,
+}
+
 /// Whether the turn the agent works on was asked to stop. Only a chat on
 /// screen has a current snapshot: another's may tell of a stop that is long
 /// over.
@@ -22,14 +42,80 @@ fn stopping(runtime: &CardRuntime) -> bool {
 
 impl Cagents {
     /// Has the sidebar count the agents that are stopping as such.
+    ///
+    /// Every refresh of the rows does so, also one that projects nothing else.
+    /// Where that reads something else of a chat than the last full projection
+    /// did, the views no longer agree on it, so nothing the chat says next
+    /// counts as projected until they are all projected again, not even what
+    /// it said before.
     pub(super) fn mark_stopping(&mut self) {
-        let cards = self
-            .cards
-            .iter()
-            .filter(|(_, runtime)| stopping(runtime))
-            .map(|(card, _)| *card)
+        let readings: HashMap<_, _> = self.chat_readings().collect();
+        for (card, projected) in &mut self.chat_ui.projected_readings {
+            if projected.as_ref() != readings.get(card) {
+                *projected = None;
+            }
+        }
+        let stopping = readings
+            .into_iter()
+            .filter_map(|(card, reading)| reading.stopping.then_some(card))
             .collect();
-        self.sidebar_state.set_stopping(cards);
+        self.sidebar_state.set_stopping(stopping);
+    }
+
+    /// Whether a turn runs in the `chat` in `card`, as its provider last said.
+    /// Only a chat on screen is sent its turns. Of another the window hears
+    /// just what its agent does, and its snapshot stays as it was when it left.
+    pub(super) fn turn_runs(&self, card: CardId, chat: &chat_ui::Runtime) -> bool {
+        if chat.is_hydrated_live() {
+            chat.turn_runs()
+        } else {
+            self.sidebar_state
+                .card_activity(card)
+                .is_some_and(|activity| activity.state.is_unfinished())
+        }
+    }
+
+    fn chat_readings(&self) -> impl Iterator<Item = (CardId, ChatReading)> + '_ {
+        self.cards
+            .iter()
+            .filter_map(|(card, runtime)| Some((*card, self.chat_reading(*card, runtime)?)))
+    }
+
+    fn chat_reading(&self, card: CardId, runtime: &CardRuntime) -> Option<ChatReading> {
+        let CardRuntime::Chat(chat) = runtime else {
+            return None;
+        };
+        Some(ChatReading {
+            connected: chat.is_connected_live(),
+            exited: chat.latest_snapshot().exited,
+            coming_up: chat.first_start_unfinished(),
+            stopping: stopping(runtime),
+            hides_wait: self.turn_runs(card, chat)
+                && self.daemon_continues_after_limit(chat.session.id),
+        })
+    }
+
+    /// Notes what the chats' rows are about to be projected from. The full
+    /// projection does so before it reads any of it, so what the connection's
+    /// thread changes meanwhile counts as not projected yet.
+    pub(super) fn note_chat_readings(&mut self) {
+        let mut readings = std::mem::take(&mut self.chat_ui.projected_readings);
+        readings.clear();
+        readings.extend(
+            self.chat_readings()
+                .map(|(card, reading)| (card, Some(reading))),
+        );
+        self.chat_ui.projected_readings = readings;
+    }
+
+    /// Whether the rows that speak for the chat in `card` were projected from
+    /// something else than its runtime says now.
+    pub(super) fn chat_row_outdated(&self, card: CardId) -> bool {
+        let now = self
+            .cards
+            .get(&card)
+            .and_then(|runtime| self.chat_reading(card, runtime));
+        self.chat_ui.projected_readings.get(&card).copied() != now.map(Some)
     }
 
     /// The agent in `card` and what it is doing, or `None` for a pane that
@@ -40,6 +126,7 @@ impl Cagents {
         let (provider, evidence) = match &card.kind {
             CardKind::Chat(session) => {
                 let runtime = self.cards.get(&card.id);
+                let reading = runtime.and_then(|runtime| self.chat_reading(card.id, runtime));
                 // An automatic attempt to reconnect starts nothing: until it
                 // succeeds, nobody can say what the agent does. For the moment
                 // that it takes as a rule, what it did last stands.
@@ -50,21 +137,21 @@ impl Cagents {
                 // the connection went too.
                 let ended = session.is_unstarted()
                     || known.activity == Some(ActivityState::Unknown)
-                    || matches!(runtime, Some(CardRuntime::Chat(runtime))
-                        if runtime.latest_snapshot().exited);
+                    || reading.is_some_and(|reading| reading.exited);
                 // One this window has yet to open says nothing either way, and
                 // one it won't open by itself isn't starting.
                 let opening = !ended
                     && (matches!(runtime, None | Some(CardRuntime::Loading))
                         || self.chat_awaiting_admission(card.id)
                             && self.chat_opens_by_itself(card.id));
-                let starting = !lost && !quiet && (opening || self.chat_start_pending(card.id));
-                let connected = matches!(runtime, Some(CardRuntime::Chat(runtime))
-                    if runtime.is_connected_live());
+                let coming_up = !ended && reading.is_some_and(|reading| reading.coming_up);
+                let starting =
+                    !lost && !quiet && (opening || coming_up || self.chat_start_pending(card.id));
+                let connected = reading.is_some_and(|reading| reading.connected);
                 (
                     session.launch.provider,
                     Evidence {
-                        stopping: runtime.is_some_and(stopping),
+                        stopping: reading.is_some_and(|reading| reading.stopping),
                         starting,
                         ended,
                         out_of_reach: lost

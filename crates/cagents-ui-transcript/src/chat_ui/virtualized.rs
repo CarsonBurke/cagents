@@ -991,6 +991,8 @@ type LogicalIndex = HashMap<u64, Vec<(std::ops::Range<usize>, usize, bool)>>;
 struct State {
     axis: Axis,
     constraint: f32,
+    /// The fonts its rows were measured in; see [`design::typography_epoch`].
+    typography: u64,
     heights: HashMap<u64, Height>,
     cross_extents: std::collections::BTreeMap<u32, usize>,
     mounted: Vec<(usize, u64)>,
@@ -1467,7 +1469,11 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
             Axis::Vertical => limits.max().width,
             Axis::Horizontal => self.cross_estimate,
         };
-        let constraint_changed = state.constraint != constraint || state.axis != self.axis;
+        let typography = design::typography_epoch();
+        let constraint_changed = state.constraint != constraint
+            || state.axis != self.axis
+            || state.typography != typography;
+        state.typography = typography;
         state.axis = self.axis;
         state.constraint = constraint;
         match &self.rows {

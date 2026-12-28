@@ -974,6 +974,9 @@ impl Accounts {
     }
 }
 
+/// Codex's mode that reads files without changing them.
+const CODEX_READ_ONLY: &str = "readOnly";
+
 /// Who a new agent runs as.
 enum RunsAs {
     /// This account, settled before it launches, which the start names.
@@ -1007,19 +1010,45 @@ impl RunsAs {
     fn configured_model(&self, provider: Provider, directory: &std::path::Path) -> Option<String> {
         let mut recipe = new_agents::policy_recipe(provider, directory);
         self.first()?.bind_home(&mut recipe).ok()?;
-        draft_model::configured(&recipe, provider)
+        cagents_project_trust::draft_model_configured(&recipe, provider)
+    }
+
+    /// Whether a Codex agent in `directory` that is given no permission mode
+    /// is known to start read-only, whichever of the accounts it runs as. The
+    /// phone sends the mode back as one chosen, so it isn't said of a project
+    /// `settings` turn off, which may hold the agent to more.
+    fn starts_codex_read_only(&self, directory: &std::path::Path, settings: &AppSettings) -> bool {
+        let accounts = self.accounts();
+        !accounts.is_empty()
+            && cagents_project_trust::answers_readable()
+            && accounts.iter().all(|account| {
+                let mut recipe = new_agents::policy_recipe(Provider::Codex, directory);
+                account.bind_home(&mut recipe).is_ok()
+                    && cagents_project_trust::draft_permission::draft_with(
+                        &recipe,
+                        Provider::Codex,
+                        settings,
+                    )
+                    .as_deref()
+                        == Some(CODEX_READ_ONLY)
+            })
+    }
+
+    /// The accounts it may run as, none where that isn't known.
+    fn accounts(&self) -> &[Account] {
+        match self {
+            Self::Fixed(account) => std::slice::from_ref(account),
+            Self::Switched(accounts) => accounts,
+            Self::Unknown => &[],
+        }
     }
 
     /// The launches of `provider` in `directory` whose policy applies: one
     /// for each account it may run as. One whose home can't be bound reads
     /// as this process's launch would, as it does when no account is known.
     fn recipes(&self, provider: Provider, directory: &std::path::Path) -> Vec<LaunchRecipe> {
-        let accounts = match self {
-            Self::Fixed(account) => std::slice::from_ref(account),
-            Self::Switched(accounts) => accounts.as_slice(),
-            Self::Unknown => &[],
-        };
-        let mut recipes: Vec<_> = accounts
+        let mut recipes: Vec<_> = self
+            .accounts()
             .iter()
             .map(|account| {
                 let mut recipe = new_agents::policy_recipe(provider, directory);
@@ -1132,6 +1161,15 @@ fn offer(
     let catalog = accounts.catalog(provider, runs_as);
     let catalog = catalog.as_deref();
     let gone = |replaced: Replaced| replaced.sentence();
+    // Codex's own default is said by its name where it is known, so nobody
+    // starts an agent that can't edit files without having seen that.
+    let default_permission_mode = permission.mode.or_else(|| {
+        (provider == Provider::Codex
+            && !permission.must_choose()
+            && modes.iter().any(|mode| mode == CODEX_READ_ONLY)
+            && runs_as.starts_codex_read_only(directory, settings))
+        .then_some(CODEX_READ_ONLY)
+    });
     let permission_mode_replaced = permission.dropped.map(|chosen| {
         gone(Replaced::Permission {
             provider,
@@ -1162,7 +1200,7 @@ fn offer(
             .or_else(|| Some("default").filter(lists)),
     };
     api::StartOffer {
-        default_permission_mode: permission.mode.map(str::to_owned),
+        default_permission_mode: default_permission_mode.map(str::to_owned),
         permission_mode_replaced,
         must_choose_permission_mode: permission.must_choose(),
         model_replaced,

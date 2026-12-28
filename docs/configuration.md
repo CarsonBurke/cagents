@@ -223,9 +223,13 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `schema_version` | integer | `3` | Exactly `3`. Required |
 | `max_hot_cards` | integer | `6` | `1` through `9223372036854775807`. The number of panes kept live; extra background panes can hibernate |
 | `hibernation_delay_ms` | integer | `30000` | `0` through `9223372036854775807` milliseconds before a background pane hibernates |
-| `focus_follows_mouse` | boolean | `true` | Activates a pane, and puts the keyboard in its message input, terminal or editor, as soon as the pointer crosses into it. Passing over a pane does not mark it read. An open chat menu or picker, dialog or palette suppresses it. `false` activates panes only on click or keyboard navigation |
+| `focus_follows_mouse` | boolean | `true` | Activates a pane, and puts the keyboard in its message input, terminal or editor, as soon as the pointer crosses into it. Passing over a pane does not mark it read. An open chat menu or picker, dialog or palette suppresses it. `false` activates panes only on click or keyboard navigation. A shortcut that opens a pane, or the palette, counts as choosing the active pane: the new pane opens beside it, and it is marked read. A pane opened from the sidebar or a menu goes beside the one last chosen, not one the pointer crossed |
 | `app_theme` | string | `"system"` | `"system"`, `"dark"`, `"light"`, `"catppuccin_mocha"`, `"catppuccin_latte"`, `"dracula"`, `"nord"`, `"tokyo_night"`, `"gruvbox_dark"`, or `"solarized_light"`. Colors the application. Terminals and syntax colors left on `"auto"` use a named theme's own palette; for `"system"`, `"dark"` and `"light"`, terminals use the Dark or Light preset by tone, and syntax colors a dark palette or the Light preset's |
 | `ui_scale` | float | `1.0` | `0.8` through `1.5`. Multiplies display scaling |
+| `interface_font_family` | string | `""` | Empty for the system default font, or a font family of up to 128 bytes that is not only whitespace. Used for labels, menus, buttons, and inputs |
+| `interface_font_size` | float | `13.0` | `10.0` through `16.0` logical pixels. Base size for labels, headings, and captions; `ui_scale` enlarges everything |
+| `chat_font_family` | optional string | absent | Follows `interface_font_family` when absent or empty; otherwise a font family of up to 128 bytes that is not only whitespace, for chat messages and Markdown prose |
+| `chat_font_size` | optional float | absent | One logical pixel larger than `interface_font_size` when absent; otherwise `8.0` through `40.0` logical pixels for chat messages and Markdown prose |
 | `terminal_line_height` | float | `1.286` | `1.0` through `2.0`, relative to the font size |
 | `terminal_scroll_speed` | float | `1.0` | `0.25` through `4.0`. Multiplies wheel and trackpad scrolling. Mouse wheel events sent to applications that track the mouse are not scaled |
 | `terminal_scroll_on_input` | boolean | `true` | Typing in a terminal scrolled into its history returns it to the prompt |
@@ -741,7 +745,8 @@ git config --local cagents.cleanupDisposableDirectories '["node_modules","target
 While a clone has no list of its own, the automatic
 [deletion of finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves)
 also wants to see that a tool made each `build`, `coverage`, `dist` and `target`
-folder. Once you set the list, the names in it are enough. It replaces the whole
+folder. `mise run prune:worktrees` asks the same of `build`, `coverage` and
+`dist`. Once you set the list, the names in it are enough. It replaces the whole
 default list: with only `dist` in it, `node_modules` counts as your own files and
 keeps the worktree.
 

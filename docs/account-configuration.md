@@ -230,7 +230,9 @@ whose usage is unknown or stale are excluded; conflicting and archived ones
 always are. The account the draft shows stays the choice wherever evidence for
 another is lacking. Where some of these accounts' own model lists have the model
 asked for, the ones whose lists leave it out are passed over; an account that
-hasn't listed its models lately is still considered. Choosing an account
+hasn't listed its models lately is still considered. A Codex chat whose
+permissions come from its account's own configuration stays there where the
+chosen account's would start it with others. Choosing an account
 reserves it for that chat until the daemon hosts it, so chats sent
 together spread across accounts instead of all starting on the one that looked
 emptiest. A first message that names a skill goes to another account only when
@@ -336,7 +338,8 @@ it; a chat whose own provider keeps a wakeup or job stays where it is, since
 the move would cancel it.
 
 Sending a message or closing the chat keeps it from being asked to finish, and
-once it works again Stop stops it as usual. The message goes to an account with
+once it works again Stop stops it as usual. Asking Codex for its goal with
+`/goal` alone doesn't. The message goes to an account with
 usage left, and takes the chat there. With none left it stays in the composer,
 and the chat waits for you to send it. A message you lined up before the account
 ran out comes instead of the stopped turn too, also if you closed its window

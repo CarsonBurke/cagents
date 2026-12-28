@@ -714,7 +714,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Table<'_, Message> {
                 .iter()
                 .map(|node| node.size().height)
                 .fold(0.0, f32::max);
-            let line = height.min(design::LINE_BODY);
+            let line = height.min(design::line_body());
             for (column, node) in row.iter_mut().enumerate() {
                 // Align the first lines even when some cells wrap.
                 let top = y + ((line - node.size().height) / 2.0).max(0.0);

@@ -451,7 +451,7 @@ impl Runtime {
             .sum();
         let controls = usize::from(shown < tallies.len() || unfolded);
         let rows = shown + controls;
-        cards + controls as f32 * view::TIMELINE_ROW + rows.saturating_sub(1) as f32 * step::GAP_S
+        cards + controls as f32 * view::timeline_row() + rows.saturating_sub(1) as f32 * step::GAP_S
     }
 
     /// `turn`'s cards: one for each file its edits changed, in the order it

@@ -510,7 +510,7 @@ fn setting_row<'a>(setting: &str) -> Element<'a, Message> {
     let (label, value) = setting.split_once(": ").unwrap_or(("", setting));
     widget::row::with_children(vec![
         widget::selectable_text(label.to_owned())
-            .size(design::TEXT_BODY)
+            .size(design::text_body())
             .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
             .width(Length::Fixed(SETTING_LABEL_WIDTH))
             .class(cosmic::theme::Text::Custom(design::muted_text))
@@ -2205,6 +2205,7 @@ pub(super) mod tests {
             command: None,
             precheck: None,
             builtin: None,
+            bot: Default::default(),
         };
         crate::automations::Proposal {
             id: uuid::Uuid::new_v4(),

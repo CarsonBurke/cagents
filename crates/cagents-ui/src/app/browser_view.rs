@@ -19,6 +19,8 @@ pub enum Action {
     Zoom(i8),
     /// Goes on with a page that can't load more: see [`cut_off_notice`].
     LeaveCutOff,
+    /// Brings the page here from another window: see [`elsewhere_notice`].
+    ShowHere,
 }
 
 /// The find bar open over a page.
@@ -53,9 +55,11 @@ fn input_id(card: CardId) -> widget::Id {
 
 impl Cagents {
     pub(super) fn update_browser_view(&mut self, card: CardId, action: Action) -> Task<Message> {
-        // Neither touches anything an agent has.
-        if !matches!(action, Action::CloseFind | Action::LeaveCutOff)
-            && self.browser_input_waits_for_workspace(card)
+        // None touches anything an agent has.
+        if !matches!(
+            action,
+            Action::CloseFind | Action::LeaveCutOff | Action::ShowHere
+        ) && self.browser_input_waits_for_workspace(card)
             && self.refuse_workspace_write()
         {
             return Task::none();
@@ -92,6 +96,12 @@ impl Cagents {
                 }
                 Task::none()
             }
+            Action::ShowHere => browser_command(
+                &self.cards,
+                card,
+                |handle| handle.take_page(),
+                &mut self.status,
+            ),
             Action::Zoom(step) => {
                 if let Some((generation, _)) = self.browser_pdf(card) {
                     let zoom = match step {
@@ -127,11 +137,11 @@ impl Cagents {
     }
 
     /// Browser pane `card`, if it shows its page rather than something in the
-    /// page's place, and the page doesn't wait on a dialog.
+    /// page's place, and the page is here and doesn't wait on a dialog.
     fn page_of(&mut self, card: CardId) -> Option<&mut BrowserRuntime> {
         match self.cards.get_mut(&card) {
             Some(CardRuntime::Browser(browser))
-                if browser.document.is_none() && browser.dialog.is_none() =>
+                if browser.document.is_none() && browser.dialog.is_none() && !browser.elsewhere =>
             {
                 Some(browser)
             }
@@ -318,6 +328,36 @@ pub(super) fn unverified_mark() -> Element<'static, Message> {
     )
 }
 
+/// Says that the page opens once another version of cagents lets go of the
+/// browser, as while it is updated.
+pub(super) fn waiting_notice() -> Element<'static, Message> {
+    widget::container(crate::design::body(
+        "Another version of cagents is using the browser. This page opens once you close its windows.",
+    ))
+    .width(Length::Fill)
+    .padding([space::XS, space::S])
+    .into()
+}
+
+/// Says that the page, an agent's, is in another window, and offers to bring it
+/// here. It goes on there meanwhile, and as it moves.
+pub(super) fn elsewhere_notice(card: CardId) -> Element<'static, Message> {
+    let show = crate::ui_controls::button::primary("Show it here")
+        .id(card_control_id(card, "browser.show-here"))
+        .name("Show this page here")
+        .on_press(Message::BrowserView(card, Action::ShowHere));
+    widget::row::with_children(vec![
+        crate::design::body("This page is open in another window.")
+            .width(Length::Fill)
+            .into(),
+        show.into(),
+    ])
+    .align_y(Alignment::Center)
+    .spacing(space::S)
+    .padding([space::XS, space::S])
+    .into()
+}
+
 /// Says that the page can't load more from its server, which was let stand
 /// unverified, and offers to load it again. The page waits on nothing: it
 /// keeps the keyboard, and goes on as well as it can.
@@ -464,6 +504,50 @@ mod tests {
         drop(app.update_browser_view(card, Action::OpenFind));
         drop(app.update(Message::PaneWidgetFocused(card)));
         assert_eq!(typing(&app, card), None);
+    }
+
+    /// The page stays open and saved while it waits, and nothing failed.
+    #[test]
+    fn a_page_that_waits_for_another_version_says_so_and_stays() {
+        use super::super::tests::app_showing_a_page;
+        use crate::browser::BrowserEvent;
+        let (mut app, card) = app_showing_a_page();
+        let saved = app.card_state(card).unwrap().kind.clone();
+        let waits = |app: &Cagents| match app.cards.get(&card) {
+            Some(CardRuntime::Browser(browser)) => browser.waiting,
+            _ => panic!("the pane has a browser"),
+        };
+        app.status = None;
+        report(&mut app, card, BrowserEvent::Waiting(true));
+        assert!(waits(&app));
+        assert!(app.status.is_none());
+        assert_eq!(app.card_state(card).unwrap().kind, saved);
+        report(&mut app, card, BrowserEvent::Waiting(false));
+        assert!(!waits(&app));
+    }
+
+    /// Only its own button brings the page here: a press where it would be
+    /// neither does nor takes it from its agent, and nothing searches it.
+    #[test]
+    fn a_page_in_another_window_says_so_and_comes_when_asked() {
+        use super::super::dialog_ui::tests::key_control;
+        use super::super::tests::{KeyPress, app_showing_a_page};
+        use crate::browser::BrowserEvent;
+        let (mut app, card) = app_showing_a_page();
+        drop(app.update_browser_view(card, Action::OpenFind));
+        assert!(find(&app, card).is_some());
+        report(&mut app, card, BrowserEvent::Elsewhere(true));
+        assert!(find(&app, card).is_none());
+        assert!(app.page_of(card).is_none());
+        let show = card_control_id(card, "browser.show-here");
+        let enter = KeyPress::named(keyboard::key::Named::Enter).event();
+        let (pressed, _) = key_control(elsewhere_notice(card), show, enter);
+        assert!(
+            matches!(pressed[..], [Message::BrowserView(of, Action::ShowHere)] if of == card),
+            "{pressed:?}"
+        );
+        report(&mut app, card, BrowserEvent::Elsewhere(false));
+        assert!(app.page_of(card).is_some());
     }
 
     #[test]

@@ -35,6 +35,29 @@ impl ControlClient {
             .map(|opened| opened.0))
     }
 
+    /// Gives up what a trigger command of bot `id` found and no run took up,
+    /// by its [`crate::automations::TriggerNote::holds`].
+    pub fn discard_found(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        id: uuid::Uuid,
+        found: String,
+    ) -> Result<(), ControlError> {
+        use crate::terminal_ipc::{capabilities::Capability, named::AutomationDiscardFound};
+
+        let too_old = || service_too_old("discard what a trigger found");
+        if !self.supports(Capability::AutomationDiscardFound) {
+            return Err(too_old());
+        }
+        let authority = self.device_authority(authority)?;
+        self.request_named(AutomationDiscardFound {
+            authority,
+            id,
+            found,
+        })?
+        .ok_or_else(too_old)
+    }
+
     pub fn automation(
         &mut self,
         authority: crate::agent_execution::Authority,
@@ -67,7 +90,6 @@ impl ControlClient {
         deadline: Instant,
     ) -> Result<Response, ControlError> {
         use crate::terminal_ipc::{
-            ProtocolErrorCode,
             capabilities::Capability,
             named::{
                 AutomationJson, AutomationRunDetail, AutomationRunLookup, AutomationWithVisibility,
@@ -75,6 +97,11 @@ impl ControlClient {
         };
 
         if self.supports(Capability::AutomationJson) {
+            if !self.supports(Capability::BotAutomations)
+                && let Some(what) = bot_feature_lacks(&operation)
+            {
+                return Err(service_too_old(&format!("use {what}")));
+            }
             let request = self.for_device_with(
                 ClientRequest::Automation {
                     authority,
@@ -105,11 +132,7 @@ impl ControlClient {
                 });
         }
         if let Some(feature) = baseline_lacks(&operation) {
-            return Err(ControlError::Remote {
-                code: ProtocolErrorCode::InvalidRequest,
-                message: format!("Update the daemon to use {feature}"),
-                retryable: false,
-            });
+            return Err(service_too_old(&format!("use {feature}")));
         }
         let visibility = operation
             .definition_mut()
@@ -159,11 +182,7 @@ impl ControlClient {
             });
         }
         if visibility == Some(Visibility::Headfull) {
-            return Err(ControlError::Remote {
-                code: ProtocolErrorCode::InvalidRequest,
-                message: "Update the daemon to save headfull automations".into(),
-                retryable: false,
-            });
+            return Err(service_too_old("save headfull automations"));
         }
         let resolved = match &operation {
             Request::ResolveProposal { id, approved, .. }
@@ -274,6 +293,39 @@ impl ControlClient {
     }
 }
 
+/// Refuses what the connected service was released before.
+fn service_too_old(to: &str) -> ControlError {
+    ControlError::Remote {
+        code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+        message: format!(
+            "The running background service is too old to {to}. Update cagents there first."
+        ),
+        retryable: false,
+    }
+}
+
+/// What `operation` uses that a daemon with [`Capability::AutomationJson`]
+/// but without [`Capability::BotAutomations`] cannot understand.
+fn bot_feature_lacks(operation: &Request) -> Option<&'static str> {
+    match operation {
+        Request::RunNow {
+            external: Some(_), ..
+        } => Some("external bot triggers"),
+        Request::Create { definition, .. }
+        | Request::Edit { definition, .. }
+        | Request::Propose { definition, .. } => {
+            if definition.when.is_external() || definition.when.is_shell_command() {
+                Some("arbitrary bot triggers")
+            } else if !definition.bot.is_default() {
+                Some("bot settings and extra triggers")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// What `operation` uses that a daemon without
 /// [`crate::terminal_ipc::named::AutomationJson`] can't carry, as the
 /// refusal names it; `None` when it carries all of it.
@@ -283,6 +335,9 @@ fn baseline_lacks(operation: &Request) -> Option<&'static str> {
         Request::PromptAnswering
         | Request::SetSessionPrompts { .. }
         | Request::PromptDecisions { .. } => Some(ANSWERING),
+        Request::RunNow {
+            external: Some(_), ..
+        } => Some("bot triggers with event input"),
         Request::Create { definition, .. }
         | Request::Edit { definition, .. }
         | Request::Propose { definition, .. } => {
@@ -290,6 +345,8 @@ fn baseline_lacks(operation: &Request) -> Option<&'static str> {
                 Some(ANSWERING)
             } else if definition.when.stewards() {
                 Some("automations that work through the steward queue")
+            } else if definition.when.is_external() || definition.when.is_shell_command() {
+                Some("bot triggers")
             } else if definition.when.schedule().is_none() {
                 Some("automations that run when a pull request merges")
             } else if definition.builtin.is_some() {
@@ -298,6 +355,8 @@ fn baseline_lacks(operation: &Request) -> Option<&'static str> {
                 Some("a reuse time")
             } else if definition.command.is_some() {
                 Some("automations that run a saved command")
+            } else if !definition.bot.is_default() {
+                Some("bot settings")
             } else {
                 None
             }
@@ -668,10 +727,18 @@ mod tests {
                 waiting: None,
                 blocked: Some("example".into()),
                 paused_because: None,
+                failed_because: None,
+                trigger_notes: Vec::new(),
                 visibility: Visibility::Headless,
                 event: None,
                 command: None,
                 builtin: None,
+                pinned: false,
+                project_agnostic: false,
+                trigger_label: None,
+                trigger_count: 0,
+                channel: None,
+                reuse_agent: None,
             };
             write_frame(
                 &mut daemon,
@@ -706,5 +773,72 @@ mod tests {
                 .all(|row| row.visibility == Visibility::Headless)
         );
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn bot_features_are_refused_against_older_daemons_without_bot_capability() {
+        use crate::automations::{
+            BotOptions, ExternalTrigger, Schedule, SchedulePattern, When, builtin,
+        };
+
+        let target = crate::agent_execution::Target {
+            repository: "/repo".into(),
+            directory: "/repo".into(),
+            placement: None,
+        };
+        let mut plain = builtin::default(builtin::PERMISSION_REVIEWER, target).unwrap();
+        plain.builtin = None;
+        plain.when = When::Schedule(Schedule {
+            pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
+            timezone: "UTC".into(),
+        });
+
+        let mut def = plain.clone();
+        def.bot = BotOptions {
+            pinned: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            bot_feature_lacks(&Request::Create {
+                id: Some(uuid::Uuid::from_u128(1)),
+                definition: def,
+            }),
+            Some("bot settings and extra triggers")
+        );
+
+        let mut ext_def = plain.clone();
+        ext_def.when = When::External {
+            label: Some("wacli".into()),
+        };
+        assert_eq!(
+            bot_feature_lacks(&Request::Create {
+                id: Some(uuid::Uuid::from_u128(2)),
+                definition: ext_def,
+            }),
+            Some("arbitrary bot triggers")
+        );
+
+        assert_eq!(
+            bot_feature_lacks(&Request::RunNow {
+                id: uuid::Uuid::from_u128(3),
+                execution_revision: 1,
+                request: uuid::Uuid::from_u128(4),
+                confirmed: true,
+                shown_command: None,
+                external: Some(ExternalTrigger {
+                    input: Some("hi".into()),
+                    source: Some("cli".into()),
+                }),
+            }),
+            Some("external bot triggers")
+        );
+
+        assert_eq!(
+            bot_feature_lacks(&Request::Create {
+                id: Some(uuid::Uuid::from_u128(5)),
+                definition: plain,
+            }),
+            None
+        );
     }
 }

@@ -19,9 +19,18 @@
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-/// Bumped with every incompatible change. The UI and host are built together,
-/// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 29;
+use cagents_ids::BrowserId;
+
+/// Bumped with every incompatible change, and with every update of CEF, so that
+/// a window of the new version waits for the old engine to end rather than keep
+/// it running. The UI and the host it starts are built together; a mismatch
+/// means that an update left an older or newer one of either running.
+pub const PROTOCOL_VERSION: u32 = 32;
+
+/// What a pane says once the host that served its window hangs: the window
+/// noticed, or the host said so in an [`Event::Failed`] before it ended.
+pub const HUNG: &str =
+    "The browser stopped responding. Retry, or open the page in your system browser.";
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -53,17 +62,21 @@ pub const SANDBOX_ENV: &str = "CAGENTS_BROWSER_SANDBOX";
 /// [`SANDBOX_ENV`]'s value that turns the pane host's sandbox off.
 pub const SANDBOX_OFF: &str = "off";
 
-/// Set to `pipe` when the UI started the host with a DevTools pipe on file
-/// descriptors 3 (the host reads) and 4 (the host writes), for agents to
-/// drive their panes through. See `cagents::browser_agent::devtools`.
+/// Set when the UI started the host with a DevTools pipe on file descriptors 3
+/// (Chromium reads) and 4 (Chromium writes), for agents to drive their panes
+/// through. It names the pipe's other ends, which the host relays to the
+/// daemon: the descriptor numbers to read from and to write to, as `10,11`. See
+/// `cagents_os::browser_devtools`.
 pub const DEVTOOLS_ENV: &str = "CAGENTS_BROWSER_DEVTOOLS";
+
+/// Set by a window that knows [`Event::Shared`] on the host it starts. A window
+/// of a version that starts a host of its own and shares none doesn't, and is
+/// told [`Event::ProfileInUse`] instead.
+pub const SHARES_ENV: &str = "CAGENTS_BROWSER_SHARES";
 
 /// Set, for tests only, to run the pane host with no compositor and no GPU:
 /// its panes load pages and paint nothing.
 pub const HEADLESS_ENV: &str = "CAGENTS_BROWSER_HEADLESS";
-
-/// The longest DevTools target identifier [`Event::Target`] carries.
-pub const MAX_TARGET_ID: usize = 128;
 
 /// The largest message either side sends or accepts.
 pub const MAX_MESSAGE: usize = 64 * 1024;
@@ -139,6 +152,11 @@ impl PaneId {
     pub const fn opened(number: u64) -> Self {
         Self(1 << 63 | number)
     }
+
+    /// Whether the host gave this number: see [`Self::opened`].
+    pub const fn is_opened(self) -> bool {
+        self.0 >> 63 == 1
+    }
 }
 
 /// A pane the host opened for a page: see [`Event::Popup`].
@@ -150,7 +168,7 @@ pub struct Opened {
     pub window: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Size {
     pub width: u32,
     pub height: u32,
@@ -361,7 +379,13 @@ pub enum Request {
     Hello {
         protocol: u32,
         display: Option<Display>,
+        /// Whether this window can answer [`Event::RelayWanted`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        relays: bool,
     },
+    /// A socket whose other end the window handed the daemon, attached, for
+    /// the host's DevTools relay: see [`Event::RelayWanted`].
+    Relay,
     /// Opens a browser for a pane at `url`, `size` physical pixels at
     /// `scale` physical pixels per CSS pixel.
     Open {
@@ -375,6 +399,11 @@ pub enum Request {
         /// person's. See [`crate::agent`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<crate::agent::Profile>,
+        /// The agent's pane it is to the daemon, which confines each agent to
+        /// its own; `None` for the person's, and for one the daemon of
+        /// another device knows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        browser: Option<BrowserId>,
         /// Whether its agent drives it from the start, as
         /// [`Request::SetDriven`] says later; only a pane in an agent's
         /// profile is. Known before the browser exists, so its first page
@@ -446,10 +475,21 @@ pub enum Request {
         size: Size,
         scale: f32,
     },
-    /// A hidden pane paints nothing and gives up its buffers.
+    /// Whether the window shows the pane. One it doesn't show paints nothing
+    /// and gives up its buffers, unless an agent drives it.
     SetHidden {
         pane: PaneId,
         hidden: bool,
+        /// It is hidden only behind something of the window's own, such as a
+        /// PDF shown in its place: the person still has the pane there, so an
+        /// agent's page stays.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        covered: bool,
+    },
+    /// Bring the pane's page here from the window that has it: see
+    /// [`Event::Elsewhere`].
+    Take {
+        pane: PaneId,
     },
     SetFocus {
         pane: PaneId,
@@ -558,17 +598,6 @@ pub enum Request {
     SetDriven {
         pane: PaneId,
         driven: bool,
-    },
-    /// Whether an agent's DevTools connection has a session on the pane now.
-    /// While one has and the pane is driven, a page's `alert`, `confirm`,
-    /// `prompt` or `beforeunload` waits, with nothing shown, for the agent to
-    /// answer it with `Page.handleJavaScriptDialog`. One still waiting when
-    /// the agent goes or the person takes over is dismissed, as it is in a
-    /// pane no agent is connected to: a `beforeunload` lets the page go and
-    /// the others answer as cancelled.
-    SetConnected {
-        pane: PaneId,
-        connected: bool,
     },
     /// The system clipboard's text, answering [`Event::ClipboardRead`] or,
     /// once the person allows it, [`Event::ClipboardPermission`]; `None`
@@ -1053,6 +1082,11 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frames: Option<FrameMode>,
     },
+    /// The host's DevTools relay has no socket to the daemon, as at first and
+    /// after the daemon restarts. A window hands the daemon one end of a new
+    /// pair and answers with [`Request::Relay`] and the other; the host asks
+    /// again, perhaps another window, if none comes.
+    RelayWanted,
     /// How the pane host draws frames, sent once decided after the startup
     /// GPU check or if Chromium switches to software frames in place.
     FrameMode {
@@ -1267,12 +1301,18 @@ pub enum Event {
         /// The user agent a fetch of it should give, the pane's own.
         user_agent: String,
     },
-    /// The DevTools target the pane's browser is, which an agent's pane
-    /// reports once its browser exists, for the DevTools pipe. Its page
-    /// keeps the target across navigations.
-    Target {
+    /// Whether an agent's DevTools connection has a session on the pane, when
+    /// that changed. A new pane has none.
+    Connected {
         pane: PaneId,
-        target: String,
+        connected: bool,
+    },
+    /// Whether the pane's page, an agent's, is in another window, when that
+    /// changed. It runs in one window at a time, and a pane without it hears
+    /// nothing else of it. A new pane has its own.
+    Elsewhere {
+        pane: PaneId,
+        elsewhere: bool,
     },
     /// The pane can't go on: its page's process ended, or its frames can't
     /// be shown. `reason` is for the person using the app.
@@ -1300,9 +1340,14 @@ pub enum Event {
         pane: Option<PaneId>,
         message: String,
     },
-    /// Sent instead of [`Event::Ready`], before the host exits: another host
-    /// runs with this one's profile, which Chromium allows only one process.
+    /// Sent instead of [`Event::Ready`]: a host that shares its browser with
+    /// nobody, as those of earlier versions do, runs with this one's profile,
+    /// which Chromium allows only one process. This one closes its end once that
+    /// one is gone, for the window to start over.
     ProfileInUse,
+    /// Sent instead of [`Event::Ready`], before the host exits: another host
+    /// serves this profile's windows, and the window is to connect to it.
+    Shared,
     /// The answer to [`Request::Snapshot`] `job`.
     Snapshot {
         job: u64,
@@ -1417,6 +1462,55 @@ fn bound_history(entries: &mut Vec<String>, current: &mut usize, first: &mut usi
     }
 }
 
+/// The pane a [`Request`] names, if any, borrowed as `$request` is.
+macro_rules! request_pane {
+    ($request:expr) => {
+        match $request {
+            Request::Open { pane, .. }
+            | Request::Navigate { pane, .. }
+            | Request::Back { pane, .. }
+            | Request::Forward { pane, .. }
+            | Request::Reload { pane, .. }
+            | Request::Stop { pane, .. }
+            | Request::Find { pane, .. }
+            | Request::StopFinding { pane, .. }
+            | Request::Zoom { pane, .. }
+            | Request::Resize { pane, .. }
+            | Request::SetHidden { pane, .. }
+            | Request::Take { pane, .. }
+            | Request::SetFocus { pane, .. }
+            | Request::Released { pane, .. }
+            | Request::Close { pane, .. }
+            | Request::Retire { pane, .. }
+            | Request::Pointer { pane, .. }
+            | Request::Touch { pane, .. }
+            | Request::DragFiles { pane, .. }
+            | Request::DropFiles { pane, .. }
+            | Request::Wheel { pane, .. }
+            | Request::Key { pane, .. }
+            | Request::Ime { pane, .. }
+            | Request::SetDriven { pane, .. }
+            | Request::Paste { pane, .. }
+            | Request::ContextMenu { pane, .. }
+            | Request::AnswerDialog { pane, .. }
+            | Request::SignIn { pane, .. }
+            | Request::DownloadDecision { pane, .. }
+            | Request::StartDownload { pane, .. }
+            | Request::FetchPdf { pane, .. }
+            | Request::CancelPdfFetch { pane, .. } => Some(pane),
+            Request::Hello { .. }
+            | Request::Relay
+            | Request::FrameChecked { .. }
+            | Request::ReleaseProfile { .. }
+            | Request::Ping { .. }
+            | Request::Snapshot { .. }
+            | Request::ImportCookies { .. }
+            | Request::CancelImport { .. }
+            | Request::ImportOffered => None,
+        }
+    };
+}
+
 impl Request {
     /// The request with its text cut to fit one message.
     pub fn bounded(mut self) -> Self {
@@ -1460,6 +1554,94 @@ impl Request {
         }
         self
     }
+
+    /// The pane this request names, if any.
+    pub fn pane(&self) -> Option<PaneId> {
+        request_pane!(self).copied()
+    }
+
+    /// As [`Self::pane`], to rename it.
+    #[cfg(any(feature = "engine", test))]
+    pub(crate) fn pane_mut(&mut self) -> Option<&mut PaneId> {
+        request_pane!(self)
+    }
+
+    /// The same request of `pane`, if it names one at all.
+    #[cfg(any(feature = "engine", test))]
+    #[must_use]
+    pub fn of_pane(mut self, pane: PaneId) -> Self {
+        if let Some(named) = self.pane_mut() {
+            *named = pane;
+        }
+        self
+    }
+
+    /// Whether it is what the person does in a page, which means nothing to a
+    /// page they haven't seen.
+    pub fn is_input(&self) -> bool {
+        matches!(
+            self,
+            Self::Pointer { .. }
+                | Self::Touch { .. }
+                | Self::DragFiles { .. }
+                | Self::DropFiles { .. }
+                | Self::Wheel { .. }
+                | Self::Key { .. }
+                | Self::Ime { .. }
+                | Self::Paste { .. }
+        )
+    }
+}
+
+/// The pane an [`Event`] concerns, if any, borrowed as `$event` is.
+macro_rules! event_pane {
+    ($event:expr, $as:ident) => {
+        match $event {
+            Event::Buffer { pane, .. }
+            | Event::PoolRetired { pane, .. }
+            | Event::Frame { pane, .. }
+            | Event::Address { pane, .. }
+            | Event::Title { pane, .. }
+            | Event::Found { pane, .. }
+            | Event::Zoomed { pane, .. }
+            | Event::Loading { pane, .. }
+            | Event::Document { pane, .. }
+            | Event::CutOff { pane, .. }
+            | Event::History { pane, .. }
+            | Event::Scrolled { pane, .. }
+            | Event::Popup { pane, .. }
+            | Event::ContextMenu { pane, .. }
+            | Event::ContextMenuGone { pane, .. }
+            | Event::Refused { pane, .. }
+            | Event::Pdf { pane, .. }
+            | Event::Cursor { pane, .. }
+            | Event::TextInput { pane, .. }
+            | Event::ClipboardWrite { pane, .. }
+            | Event::ClipboardRead { pane, .. }
+            | Event::ClipboardPermission { pane, .. }
+            | Event::Dialog { pane, .. }
+            | Event::Connected { pane, .. }
+            | Event::Elsewhere { pane, .. }
+            | Event::Terminated { pane, .. }
+            | Event::SoftwareNeeded { pane, .. }
+            | Event::Download { pane, .. }
+            | Event::DownloadRetry { pane, .. }
+            | Event::PdfFetch { pane, .. }
+            | Event::Closed { pane } => Some(pane),
+            Event::Failed { pane, .. } => pane.$as(),
+            Event::Ready { .. }
+            | Event::RelayWanted
+            | Event::FrameMode { .. }
+            | Event::FrameCheck { .. }
+            | Event::Pong { .. }
+            | Event::ProfileInUse
+            | Event::Shared
+            | Event::Snapshot { .. }
+            | Event::CookiesImported { .. }
+            | Event::OfferImport { .. }
+            | Event::CookiesWithoutKeyring => None,
+        }
+    };
 }
 
 impl Event {
@@ -1538,7 +1720,6 @@ impl Event {
                 }
             }
             Self::Refused { scheme: text, .. } => clip(text, MAX_SCHEME),
-            Self::Target { target, .. } => clip(target, MAX_TARGET_ID),
             Self::Download { state, .. } => match state {
                 DownloadState::Started {
                     name, url, mime, ..
@@ -1561,48 +1742,13 @@ impl Event {
 
     /// The pane this event concerns, if any.
     pub fn pane(&self) -> Option<PaneId> {
-        match self {
-            Self::Buffer { pane, .. }
-            | Self::PoolRetired { pane, .. }
-            | Self::Frame { pane, .. }
-            | Self::Address { pane, .. }
-            | Self::Title { pane, .. }
-            | Self::Found { pane, .. }
-            | Self::Zoomed { pane, .. }
-            | Self::Loading { pane, .. }
-            | Self::Document { pane, .. }
-            | Self::CutOff { pane, .. }
-            | Self::History { pane, .. }
-            | Self::Scrolled { pane, .. }
-            | Self::Popup { pane, .. }
-            | Self::ContextMenu { pane, .. }
-            | Self::ContextMenuGone { pane, .. }
-            | Self::Refused { pane, .. }
-            | Self::Pdf { pane, .. }
-            | Self::Cursor { pane, .. }
-            | Self::TextInput { pane, .. }
-            | Self::ClipboardWrite { pane, .. }
-            | Self::ClipboardRead { pane, .. }
-            | Self::ClipboardPermission { pane, .. }
-            | Self::Dialog { pane, .. }
-            | Self::Target { pane, .. }
-            | Self::Terminated { pane, .. }
-            | Self::SoftwareNeeded { pane, .. }
-            | Self::Download { pane, .. }
-            | Self::DownloadRetry { pane, .. }
-            | Self::PdfFetch { pane, .. }
-            | Self::Closed { pane } => Some(*pane),
-            Self::Failed { pane, .. } => *pane,
-            Self::Ready { .. }
-            | Self::FrameMode { .. }
-            | Self::FrameCheck { .. }
-            | Self::Pong { .. }
-            | Self::ProfileInUse
-            | Self::Snapshot { .. }
-            | Self::CookiesImported { .. }
-            | Self::OfferImport { .. }
-            | Self::CookiesWithoutKeyring => None,
-        }
+        event_pane!(self, as_ref).copied()
+    }
+
+    /// As [`Self::pane`], to rename it.
+    #[cfg(any(feature = "engine", test))]
+    pub(crate) fn pane_mut(&mut self) -> Option<&mut PaneId> {
+        event_pane!(self, as_mut)
     }
 }
 
@@ -1650,6 +1796,7 @@ mod tests {
             scale: 1.5,
             hidden: false,
             focused: true,
+            browser: None,
             profile: Some(
                 crate::agent::Profile::new("0b8f3a52-5f0c-4a8e-9d7e-2c1f6a3b4d5e").unwrap(),
             ),
@@ -1709,6 +1856,7 @@ mod tests {
         let hello = Request::Hello {
             protocol: PROTOCOL_VERSION,
             display: None,
+            relays: false,
         };
         let text = serde_json::to_string(&hello).unwrap();
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), hello);
@@ -1775,16 +1923,13 @@ mod tests {
         let printed = format!("{sign_in:?}");
         assert!(!printed.contains("ada") && !printed.contains("engine"));
 
-        let connected = Request::SetConnected {
+        let connected = Event::Connected {
             pane: PaneId(7),
             connected: true,
         };
         let text = serde_json::to_string(&connected).unwrap();
-        assert_eq!(
-            text,
-            r#"{"type":"set_connected","pane":7,"connected":true}"#
-        );
-        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), connected);
+        assert_eq!(text, r#"{"type":"connected","pane":7,"connected":true}"#);
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), connected);
 
         let pdf = Event::Pdf {
             pane: PaneId(7),
@@ -2329,6 +2474,7 @@ mod tests {
             hidden: false,
             focused: false,
             profile: None,
+            browser: None,
             driven: false,
             software: false,
             scroll: Some(Scroll {
@@ -2583,5 +2729,30 @@ mod tests {
         }
         .bounded();
         assert!(serde_json::to_vec(&bounded).unwrap().len() <= MAX_MESSAGE);
+    }
+
+    /// After an update a window of a released version may start this host, and
+    /// a later one connect to it: each must understand the greeting and its
+    /// answer, whatever else changed.
+    #[test]
+    fn a_window_of_a_released_version_and_this_host_understand_the_greeting() {
+        // What 0.2.22 sends, and its answer to a window it can't serve.
+        let greeting = r#"{"type":"hello","protocol":29,"display":null}"#;
+        assert_eq!(
+            serde_json::from_str::<Request>(greeting).unwrap(),
+            Request::Hello {
+                protocol: 29,
+                display: None,
+                relays: false,
+            }
+        );
+        let answer = Event::Ready {
+            protocol: 31,
+            engine: "CEF".into(),
+            sandbox: Sandbox::On,
+            frames: None,
+        };
+        let text = r#"{"type":"ready","protocol":31,"engine":"CEF","sandbox":{"state":"on"}}"#;
+        assert_eq!(serde_json::to_string(&answer).unwrap(), text);
     }
 }

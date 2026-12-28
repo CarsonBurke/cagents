@@ -233,8 +233,8 @@ impl State {
                     Some(End::WaitsForInput) if !row.enabled => Some("Paused".to_owned()),
                     _ => None,
                 },
-                // An event says what starts it; a schedule, when. Pausing
-                // ends the run that waits then, so one waiting under a paused
+                // An event or arbitrary trigger says what starts it; a schedule, when.
+                // Pausing ends the run that waits then, so one waiting under a paused
                 // automation was started by hand since, and goes on.
                 match row.event.as_ref().and_then(When::event_summary) {
                     _ if !row.enabled && row.waiting.is_some() => {
@@ -244,7 +244,8 @@ impl State {
                     None => row
                         .next
                         .as_ref()
-                        .map(|next| format!("Next: {}", moment(calendar, next.due_ms))),
+                        .map(|next| format!("Next: {}", moment(calendar, next.due_ms)))
+                        .or_else(|| row.trigger_label.clone()),
                 },
             ]
             .into_iter()
@@ -317,10 +318,10 @@ fn run_label(firing: &Firing, named: bool, calendar: &Calendar) -> String {
         Trigger::Scheduled { occurrence } => {
             format!("{} · Scheduled", ago(calendar, occurrence.due_ms))
         }
-        trigger => format!(
+        _ => format!(
             "{} · {}",
             ago(calendar, firing.created_ms),
-            event_label(trigger)
+            started_by(firing)
         ),
     };
     format!(
@@ -339,8 +340,20 @@ fn run_label(firing: &Firing, named: bool, calendar: &Calendar) -> String {
     )
 }
 
+/// What started `firing`, without when: for one that a command or another
+/// program triggered, which.
+pub(super) fn started_by(firing: &Firing) -> String {
+    use crate::automations::Trigger;
+    match (&firing.trigger, firing.trigger_source.as_deref()) {
+        (Trigger::Manual { .. }, Some(source)) if !source.trim().is_empty() => {
+            format!("Triggered ({})", crate::hidden_text::shown_line(source))
+        }
+        (trigger, _) => event_label(trigger),
+    }
+}
+
 /// What started a run, without when: the event, for one that an event did.
-pub(super) fn event_label(trigger: &crate::automations::Trigger) -> String {
+fn event_label(trigger: &crate::automations::Trigger) -> String {
     use crate::automations::Trigger;
     match trigger {
         Trigger::Scheduled { .. } => "Scheduled".into(),
@@ -561,7 +574,18 @@ mod tests {
             stopped_by: None,
             command: None,
             agreed_command: None,
+            trigger_source: None,
         }
+    }
+
+    /// A run that a command or another program started was not started by hand.
+    #[test]
+    fn a_triggered_run_says_what_triggered_it() {
+        let mut run = firing(&owner(0), 0);
+        assert_eq!(started_by(&run), "Started by hand");
+        run.trigger_source = Some("cat news".into());
+        assert_eq!(started_by(&run), "Triggered (cat news)");
+        assert!(run_label(&run, false, &Calendar::now()).contains("Triggered (cat news)"));
     }
 
     fn history(owner: &Automation) -> HistoryPage {
@@ -763,6 +787,13 @@ mod tests {
         assert!(matches!(request, Request::ShowFiring { .. }));
         let detail = state.run.clone().unwrap();
         received(&mut state, sequence, Response::Detail(Box::new(detail)));
+        // The list behind it is read by itself, for the sidebar's bots.
+        let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
+            panic!("the list is read");
+        };
+        assert!(matches!(request, Request::List { .. }));
+        let rows = state.rows.to_vec();
+        received(&mut state, sequence, Response::Listed(rows));
         assert!(!state.read_owed());
         for action in leaves {
             state.update(action.clone());

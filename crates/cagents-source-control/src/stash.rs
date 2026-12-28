@@ -48,7 +48,7 @@ pub(crate) const LISTING_LIMIT: usize = 64 * 1024 * 1024;
 const DROPS: usize = 3;
 
 /// How many paths one command is given.
-const PATHS: usize = 200;
+pub(crate) const PATHS: usize = 200;
 
 /// The files in a folder that Git doesn't track, ignored or not.
 const UNTRACKED_IN: [&str; 5] = [

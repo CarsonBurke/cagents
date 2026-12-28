@@ -1,10 +1,13 @@
 pub(in crate::host) mod acp_mode;
 mod arrange;
 mod automation_removal;
+mod automation_transcript_durability;
 mod browser_panes;
 mod file_opens;
 mod full_access;
+mod kept_chat;
 mod late_stop;
+pub(super) use late_stop::ask_by_name;
 mod lead_mode;
 mod lost_helper;
 mod missing_cli;
@@ -53,7 +56,9 @@ pub(in crate::host) fn install_console(root: &Path) {
 }
 
 /// The offline Codex as `bin/codex` in the fixture `root`, where what it says
-/// on its error output is kept.
+/// on its error output is kept. It ends each turn at once, without the pause
+/// that lets a person watch one: a test that needs a turn under way asks for it
+/// with `running` in `fixture-turn.json`, or with `fixture-turn-pause`.
 #[cfg(target_os = "linux")]
 pub(in crate::host) fn install_codex(root: &Path) {
     std::fs::write(root.join(".cagents-fixture-root"), "").unwrap();
@@ -66,6 +71,7 @@ pub(in crate::host) fn install_codex(root: &Path) {
             r#"#!/bin/sh
 set -eu
 export CODEX_HOME=${{CODEX_HOME:-"$HOME/.codex"}}
+export CAGENTS_TOOL_ROWS_PAUSE=0
 export CAGENTS_TOOL_ROWS_FIXTURE_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.stderr"
 "#,
@@ -218,6 +224,25 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
 pub(in crate::host) fn install_claude(path: &Path) {
     std::fs::write(path, r#"#!/bin/sh
 set -eu
+# Copies a conversation up to a message, once the test lets it.
+case " $* " in
+  *" --fork-session "*)
+    for argument in "$@"; do
+      case "$argument" in
+        --resume=*) from=${argument#*=} ;;
+        --session-id=*) new=${argument#*=} ;;
+        --resume-session-at=*) at=${argument#*=} ;;
+      esac
+    done
+    : > "$HOME/../copy-asked"
+    while [ ! -e "$HOME/../copy-release" ]; do sleep 0.01; done
+    rm "$HOME/../copy-release" "$HOME/../copy-asked"
+    source=$(echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$from.jsonl")
+    sed "/\"uuid\":\"$at\"/q" "$source" > "$(dirname "$source")/$new.jsonl"
+    printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}\n' "$new"
+    exit
+    ;;
+esac
 printf 'spawn\n' >> "$HOME/../spawns"
 # The account of each, where it isn't the one of the CLI's own home.
 printf '%s\n' "${CLAUDE_CONFIG_DIR:-}" >> "$HOME/../spawn-accounts"
@@ -246,6 +271,8 @@ if [ -e "$HOME/../hold-start-once" ]; then
 fi
 n=0
 held=0
+# The question the open turn waits on, if any.
+asked=
 taking=0
 lifecycles=0
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
@@ -295,6 +322,11 @@ while IFS= read -r frame; do
           if [ "$held" = 1 ]; then
             held=0
             taking=0
+            # It takes back what it asked, which would keep the chat at work.
+            if [ -n "$asked" ]; then
+              printf '{"type":"control_cancel_request","request_id":"%s"}\n' "$asked"
+              asked=
+            fi
             printf '{"type":"result","uuid":"interrupted-%s","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming","session_id":"%s"}\n' "$n" "$session"
           fi
           ;;
@@ -394,6 +426,7 @@ while IFS= read -r frame; do
         *) printf 'deny\n' >> "$HOME/../decisions" ;;
       esac
       held=0
+      asked=
       printf '{"type":"assistant","uuid":"message-%s","message":{"id":"message-%s","role":"assistant","content":[{"type":"text","text":"SERVICE_RESULT_%s"}],"usage":{"input_tokens":7,"output_tokens":3}}}\n' "$n" "$n" "$n"
       printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":false,"session_id":"%s","usage":{"input_tokens":7,"output_tokens":3}}\n' "$n" "$session"
       ;;
@@ -464,6 +497,16 @@ while IFS= read -r frame; do
         # Refuses the turn as Claude does when the login has run out.
         *SIGNED_OUT*)
           case "$frame" in
+            *SIGNED_OUT_ONCE_RELEASED*)
+              printf '{"type":"assistant","uuid":"before-sign-out-%s","message":{"id":"before-sign-out-%s","role":"assistant","content":[{"type":"text","text":"WORK_BEFORE_SIGN_OUT"}],"usage":{"input_tokens":5,"output_tokens":2}}}\n' "$n" "$n"
+              : > "$HOME/../turn-open"
+              attempts=0
+              while [ ! -e "$HOME/../limit-release" ]; do
+                attempts=$((attempts + 1))
+                [ "$attempts" -lt 1000 ] || exit 1
+                sleep 0.01
+              done
+              ;;
             # A subagent stays listed as working until it is stopped.
             *SIGNED_OUT_BEHIND_SUBAGENT*)
               printf '{"type":"assistant","uuid":"launch-child","message":{"id":"launch-child","role":"assistant","content":[{"type":"tool_use","id":"signed-out-child","name":"Agent","input":{"run_in_background":true}}]}}\n'
@@ -627,18 +670,21 @@ while IFS= read -r frame; do
       case "$frame" in
         *ASK_PERMISSION*)
           held=1
-          printf '{"type":"control_request","request_id":"permission-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"}}}\n' "$n" "$n"
+          asked=permission-$n
+          printf '{"type":"control_request","request_id":"%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"}}}\n' "$asked" "$n"
           continue
           ;;
         # One that can be answered for the rest of the session.
         *ASK_LASTING*)
           held=1
-          printf '{"type":"control_request","request_id":"lasting-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"},"permission_suggestions":[{"type":"addRules","behavior":"allow","destination":"localSettings","rules":[{"toolName":"Bash","ruleContent":"true"}]}]}}\n' "$n" "$n"
+          asked=lasting-$n
+          printf '{"type":"control_request","request_id":"%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"},"permission_suggestions":[{"type":"addRules","behavior":"allow","destination":"localSettings","rules":[{"toolName":"Bash","ruleContent":"true"}]}]}}\n' "$asked" "$n"
           continue
           ;;
         *ASK_PLAN*)
           held=1
-          printf '{"type":"control_request","request_id":"plan-%s","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"tool-%s","requires_user_interaction":true,"input":{"plan":"1. Edit"}}}\n' "$n" "$n"
+          asked=plan-$n
+          printf '{"type":"control_request","request_id":"%s","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"tool-%s","requires_user_interaction":true,"input":{"plan":"1. Edit"}}}\n' "$asked" "$n"
           continue
           ;;
       esac
@@ -1814,6 +1860,7 @@ fn cancelled_automation_waits_for_its_starting_provider_before_release() {
                 timezone: "UTC".into(),
             }),
             builtin: None,
+            bot: Default::default(),
             visibility: None,
             session_mode: crate::automations::SessionMode::Fresh,
             reuse_minutes: None,
@@ -2019,6 +2066,7 @@ fn exercise_automation_takeover(deferred: bool) {
                 timezone: "UTC".into(),
             }),
             builtin: None,
+            bot: Default::default(),
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: None,
@@ -2176,7 +2224,7 @@ fn exercise_automation_takeover(deferred: bool) {
         dispatch_accepted(&host, next.clone()).unwrap();
         let why = taken_back(&host, &next.run);
         assert!(why.contains("automatic dispatch was cancelled"), "{why}");
-        super::super::chat::reconcile_reopened_authority(&host).unwrap();
+        reopened_authority_reconciles(&host);
         // Its scheduler tries it again, which ends it now that the takeover
         // is recorded.
         dispatch_accepted(&host, next.clone()).unwrap();
@@ -2343,6 +2391,7 @@ pub(in crate::host) fn automation_fixture(
                 timezone: "UTC".into(),
             }),
             builtin: None,
+            bot: Default::default(),
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: None,
@@ -2406,6 +2455,7 @@ fn delegating_run(host: &SharedHost, spec: Spec) -> Accepted {
                 timezone: "UTC".into(),
             }),
             builtin: None,
+            bot: Default::default(),
             visibility: None,
             session_mode: crate::automations::SessionMode::Fresh,
             reuse_minutes: None,
@@ -2576,6 +2626,7 @@ fn a_reused_agent_idle_past_its_reuse_time_stops_and_the_next_run_starts_anew() 
                 timezone: "UTC".into(),
             }),
             builtin: None,
+            bot: Default::default(),
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: Some(1),
@@ -3536,19 +3587,15 @@ fn an_owning_sessions_follow_up_arrives_as_its_message() {
     let parent_short = short(parent_session);
     // The task the session started the agent with is its message too.
     assert!(
-        sent[1].contains(&format!("[cagents message from session {parent_short}"))
-            && sent[1].contains(
-                "; it started you as its agent]\\nMeasure the gate\\n[Your final answer this turn is the result they read]"
-            ),
+        sent[1].contains(&format!("[cagents task from session {parent_short}"))
+            && sent[1].contains("]\\nMeasure the gate\\n[Your final answer goes to them]"),
         "{}",
         sent[1]
     );
     // Named by the session's title where it has one, after its ID.
     assert!(
-        sent[2].contains(&format!("[cagents message from session {parent_short}"))
-            && sent[2].contains(
-                "; it started you as its agent]\\nBuild on the review\\n[Your final answer this turn is the result they read]"
-            ),
+        sent[2].contains(&format!("[cagents task from session {parent_short}"))
+            && sent[2].contains("]\\nBuild on the review\\n[Your final answer goes to them]"),
         "{}",
         sent[2]
     );
@@ -3718,7 +3765,14 @@ fn a_linked_sessions_follow_up_names_its_computer() {
     );
     under_origin(follow_up("Waited", &owner_run_key(linked.0, "waited")));
     // An earlier version put back here reads the same key as a session's.
-    let earlier = mailbox::owner_run_prompt(&host, linked.0, Some(linked), "Waited").unwrap();
+    let earlier = mailbox::owner_run_prompt(
+        &host,
+        linked.0,
+        Some(linked),
+        "Waited",
+        crate::agent_execution::mailbox::TaskFrame::Earlier,
+    )
+    .unwrap();
     assert!(
         earlier.contains(&format!(
             "[cagents message from session {}; it started you as its agent]\nWaited\n",
@@ -3733,14 +3787,14 @@ fn a_linked_sessions_follow_up_names_its_computer() {
     let id = short(linked.0);
     assert!(
         sent[1].contains(&format!(
-            "[cagents message from session {id}; sent from laptop; it started you as its agent]\\nMeasure the gate\\n"
+            "[cagents task from session {id}; sent from laptop]\\nMeasure the gate\\n"
         )),
         "{}",
         sent[1]
     );
     assert!(
         sent[2].contains(&format!(
-            "[cagents message from session {id}; sent from laptop; it started you as its agent]\\nBuild on it\\n"
+            "[cagents task from session {id}; sent from laptop]\\nBuild on it\\n"
         )),
         "{}",
         sent[2]
@@ -3752,7 +3806,7 @@ fn a_linked_sessions_follow_up_names_its_computer() {
     );
     assert!(
         sent[4].contains(&format!(
-            "[cagents message from session {id}; sent from another computer; it started you as its agent]\\nWaited\\n"
+            "[cagents task from session {id}; sent from another computer]\\nWaited\\n"
         )),
         "{}",
         sent[4]
@@ -4385,7 +4439,8 @@ fn failed_shutdown_stop_keeps_process_authority_until_the_stop_can_be_saved() {
     );
 }
 
-fn fixture_with_codex_listener() -> (tempfile::TempDir, SharedHost, Submit, std::path::PathBuf) {
+pub(in crate::host) fn fixture_with_codex_listener()
+-> (tempfile::TempDir, SharedHost, Submit, std::path::PathBuf) {
     // Keep the Unix address short even when fixture data lives under a long TMPDIR.
     let socket_root = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -7117,6 +7172,7 @@ fn the_person_answers_what_an_automations_run_asks() {
                     timezone: "UTC".into(),
                 }),
                 builtin: None,
+                bot: Default::default(),
                 visibility: None,
                 session_mode: crate::automations::SessionMode::Fresh,
                 reuse_minutes: None,
@@ -9384,6 +9440,7 @@ fn a_prompt_answering_automations_sessions_list_only_when_everything_is_asked_fo
                 timezone: "UTC".into(),
             }),
             builtin: None,
+            bot: Default::default(),
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: None,
@@ -11426,6 +11483,24 @@ pub(in crate::host) fn eventually(mut condition: impl FnMut() -> bool, reason: &
     }
 }
 
+/// Reconciles the authority of reopened chats, trying again while it is busy, as
+/// another thread can hold an agent's control just then. The app does so after
+/// any error, but another one can leave part of the work done for the next try to
+/// go on from, so it fails at once here.
+#[cfg(target_os = "linux")]
+fn reopened_authority_reconciles(host: &SharedHost) {
+    eventually(
+        || match crate::host::chat::reconcile_reopened_authority(host) {
+            Ok(()) => true,
+            Err(error) => {
+                assert!(error.contains("is busy"), "{error}");
+                false
+            }
+        },
+        "the authority of the reopened chats stayed busy",
+    );
+}
+
 fn deliver(host: &SharedHost, to: String, body: &str) -> crate::agent_execution::mailbox::Handed {
     use crate::agent_execution::mailbox::{Outgoing, To};
     let Reply::Handed(handed) = process(
@@ -12065,10 +12140,9 @@ fn a_message_reaches_an_agent_at_work_in_its_running_turn() {
     let root = path.parent().unwrap();
     let first = agent_taking_messages(&host, request, root);
     let agent = first.agent.id;
-    let courier = mailbox::Courier::start(&host).unwrap();
-    // The turn's start wakes the courier too, which could take the message
-    // before its sender does.
-    courier.wake_and_wait_for_scan();
+    // The sender hands it over by itself: a courier at work could take it
+    // first, on any wake, and the sender would then hear nothing of the turn.
+    mailbox::Courier::paused_for_test(&host).unwrap();
 
     let handed = deliver(&host, agent.to_string(), "Look at the other file");
     assert_eq!(handed.agent, None, "no run of its own: {handed:?}");
@@ -12092,6 +12166,7 @@ fn a_message_reaches_an_agent_at_work_in_its_running_turn() {
     let ended = settled(&host, first.run.id);
     assert_eq!(ended.state, State::Succeeded, "{ended:?}");
     assert_eq!(ended.result.text, "SERVICE_RESULT_1");
+    let courier = mailbox::Courier::start(&host).unwrap();
     courier.wake_and_wait_for_scan();
     assert_eq!(latest_run(&host, agent), first.run.id);
     assert_eq!(steered(root).len(), 2);
@@ -12232,8 +12307,8 @@ fn a_message_the_turn_ended_before_leaves_the_run_its_own_answer() {
         "the run never entered Running",
     );
     handle.command(chat::Command::LoadLater).unwrap();
-    let courier = mailbox::Courier::start(&host).unwrap();
-    courier.wake_and_wait_for_scan();
+    // As above, only the sender hands it over.
+    mailbox::Courier::paused_for_test(&host).unwrap();
     let handed = deliver(&host, agent.to_string(), "After all, stop");
     assert_eq!(handed.agent, None, "{handed:?}");
     assert_eq!(handed.delivery.taken, Some(Taken::NextStep), "{handed:?}");
@@ -12243,6 +12318,7 @@ fn a_message_the_turn_ended_before_leaves_the_run_its_own_answer() {
     assert_eq!(ended.result.text, "SERVICE_RESULT_1");
     eventually(|| prompts(root) == 2, "Claude never went on with it");
     eventually(|| handle.is_idle(), "that turn never ended");
+    let courier = mailbox::Courier::start(&host).unwrap();
     courier.wake_and_wait_for_scan();
     let id = handed.delivery.sent.message.id;
     assert_eq!(message_state(&host, id), Delivery::Delivered);
@@ -12976,9 +13052,14 @@ fn an_account_is_not_removed_while_an_agent_waits_to_start_on_it() {
             assert!(refused.message.contains(said), "{refused:?}");
         }
         assert!(waits_for_slot(&host, waiting.run.id), "it still waits");
-        let second = ask(&format!("{key}-second"), Some(account)).unwrap();
+        let second_name = format!("{key}-second");
+        let second = ask(&second_name, Some(account)).unwrap();
         let refused = archive(account).err().unwrap().message;
         assert!(refused.starts_with("2 agents are waiting"), "{refused}");
+        let close_second = format!("`cagents agent close {}`", second.agent.id);
+        for said in [key, second_name.as_str(), &close, &close_second] {
+            assert!(refused.contains(said), "{refused}");
+        }
         process(
             &host,
             Authority::default(),

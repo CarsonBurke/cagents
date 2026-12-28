@@ -971,6 +971,48 @@ fn find_reaches_a_message_through_the_labels_of_its_pull_request_links() {
     // Without a title the label is the reference alone.
     assert_eq!(scan(Arc::default(), "old sidebar"), 0);
     assert_eq!(scan(Arc::default(), "acme/tools#4 today"), 1);
+
+    // Pull request link renditions still strip Markdown marks from match rows.
+    let markdown_item = Arc::new(chat::Item {
+        id: "markdown-link".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: "Opened https://github.com/acme/tools/pull/4 for the **linker**.".into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        at: None,
+        started_at: None,
+    });
+    let input = RawInput {
+        query: "old sidebar linker".into(),
+        provider: Provider::Claude,
+        labels,
+        directory: std::path::PathBuf::new(),
+        home: None,
+        metadata: metadata_capacity(),
+        groups: vec![(
+            "group".into(),
+            vec![RawItem {
+                item: markdown_item,
+                raw_disclosure: false,
+                tools: Vec::new(),
+                report: None,
+            }],
+        )],
+    };
+    let (groups, ..) = raw_scan(&input, "old sidebar linker", &|| true).unwrap();
+    let passage = groups[0].1[0]
+        .row
+        .passage
+        .as_ref()
+        .expect("row carries a passage");
+    assert!(
+        !passage.text.contains("**"),
+        "labelled pull request row must strip Markdown marks: {}",
+        passage.text
+    );
+    assert!(passage.text.contains("linker"), "{}", passage.text);
 }
 #[test]
 fn find_opens_multiline_notice_detail_without_duplicating_faded_headings() {

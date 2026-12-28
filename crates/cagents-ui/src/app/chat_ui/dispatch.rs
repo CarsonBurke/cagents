@@ -87,11 +87,16 @@ impl Cagents {
             | Action::DraftModel(target, _, _)
             | Action::Model(target, _)
             | Action::Reasoning(target, _, _)
-            | Action::PermissionMode(target, _) => {
+            | Action::PermissionMode(target, ..)
+            | Action::AllowEdits(target) => {
+                // The button is gone once it is pressed.
+                let button = matches!(&action, Action::AllowEdits(_));
                 self.cards.get(&target.card).and_then(|card| match card {
                     CardRuntime::Chat(runtime)
                         if runtime.target == *target
-                            && (runtime.picker_keyboard || runtime.model_picker.is_some()) =>
+                            && (runtime.picker_keyboard
+                                || runtime.model_picker.is_some()
+                                || button) =>
                     {
                         Some(*target)
                     }
@@ -723,7 +728,7 @@ impl Cagents {
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 match action {
                     Action::ChooseAccount(..) => runtime.close_account_picker(),
-                    Action::PermissionMode(..) => {
+                    Action::PermissionMode(..) | Action::AllowEdits(..) => {
                         runtime.permission_picker = false;
                         runtime.composer_actions = false;
                     }
@@ -738,7 +743,7 @@ impl Cagents {
                 || (self.chat_start_pending(target.card)
                     && !self.page_takes_while_connecting(target.card, &action)
                     && !(action.only_writes()
-                        && self.chat_rejoins_quietly(target.card)
+                        && self.start_keeps_draft(target.card)
                         && (!action.writes_draft() || !self.chat_composer_read_only(target.card)))
                     && !(matches!(action, Action::Interrupt(_))
                         && self.quiet_reconnect_takes_stop(target.card)))
@@ -1302,10 +1307,10 @@ impl Cagents {
                             (matches!(attempt.intent, chat::Intent::Start | chat::Intent::Resume)
                                 && !attempt.session.native_continuity.is_retained_actor())
                             .then(|| attempt.session.clone());
+                        let session = attempt.session.clone();
                         self.restore_authenticated_chat_exit_queue(
                             target.card,
-                            source,
-                            attempt.session.launch.provider,
+                            &session,
                             &messages,
                         );
                         archive_source
@@ -2402,10 +2407,17 @@ impl Cagents {
                 return self.follow_into_history(target, sought);
             }
             Action::Command(target, command) => {
-                if matches!(command, Command::Branch { .. })
-                    && self.chat_fork_target(target.card) != Some(target)
-                {
+                let forks = matches!(command, Command::Branch { .. });
+                if forks && self.chat_fork_target(target.card) != Some(target) {
                     return Task::none();
+                }
+                if forks {
+                    // The next copy the conversation tells of would be taken
+                    // for either.
+                    if self.another_copy_under_way(target) {
+                        return Task::none();
+                    }
+                    self.chat_ui.editing.remove(&target.card);
                 }
                 if matches!(
                     command,
@@ -2451,6 +2463,7 @@ impl Cagents {
                     runtime.branch_picker = false;
                     runtime.fork_requested = true;
                     runtime.fork_seen = runtime.snapshot.forked.clone();
+                    runtime.copy_is_asked(false);
                     runtime.going_back = match &command {
                         Command::Branch { id: Some(id) } => runtime.back_to_before(id),
                         _ => None,
@@ -3029,7 +3042,8 @@ impl Cagents {
                 self.note_task_stop(target, &item, at, None);
             }
             // The transcript is drawn again with what was learnt.
-            Action::TaskStopsKnown(_) => {}
+            Action::TaskStopsKnown(_) | Action::EditsKnown(_) => {}
+            Action::AfterStopKnown(target, resumes) => self.after_stop_known(target, resumes),
             Action::StopScheduled(target, stop) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
@@ -3107,12 +3121,13 @@ impl Cagents {
                 return Task::batch([restored, submit]);
             }
             Action::StopCameLate(target, id) => {
-                let pending = self
-                    .chat_runtime_mut(target)
-                    .is_some_and(|runtime| runtime.commands.iter().any(|pending| pending.id == id));
-                if !pending {
+                let Some(repeated) = self.chat_runtime(target).and_then(|runtime| {
+                    let mut pending = runtime.commands.iter();
+                    let stop = pending.find(|pending| pending.id == id)?;
+                    Some(stop.is_repeated())
+                }) else {
                     return Task::none();
-                }
+                };
                 let finished =
                     self.handle_chat_ui_inner(Action::CommandFinished(target, id, Ok(())));
                 if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -3122,7 +3137,10 @@ impl Cagents {
                     if let Some((_, late)) = &mut runtime.stop_named {
                         *late = true;
                     }
-                    runtime.note_stop_came_late();
+                    // An earlier attempt can have stopped the turn.
+                    if !repeated {
+                        runtime.note_stop_came_late();
+                    }
                 }
                 return finished;
             }
@@ -3187,6 +3205,16 @@ impl Cagents {
                 }
             }
             Action::CommandFinished(target, id, result) => {
+                let (result, not_taken) = match result {
+                    Ok(()) => (Ok(()), false),
+                    Err(failure) => match self.put_off(target, id, failure) {
+                        Ok(again) => return again,
+                        Err(failure) => {
+                            let not_taken = failure.fate == chat::client::Fate::NotTaken;
+                            (Err(failure.failure.message), not_taken)
+                        }
+                    },
+                };
                 // It went, so the save it waited for has landed, or the
                 // person is told that it couldn't be saved. Waiting again
                 // would keep the chat from sending while storage is broken.
@@ -3271,8 +3299,12 @@ impl Cagents {
                     // A connection that went took the reply with it.
                     (Some(_), Err(error)) => Some((
                         pending.asked.clone(),
-                        chat::failure::unacknowledged(error)
-                            || !runtime.handle().is_some_and(|handle| handle.is_connected()),
+                        pending.is_doubted()
+                            || !not_taken
+                                && (chat::failure::unacknowledged(error)
+                                    || !runtime
+                                        .handle()
+                                        .is_some_and(|handle| handle.is_connected())),
                     )),
                     _ => None,
                 };
@@ -3534,9 +3566,17 @@ impl Cagents {
                                 runtime.note_attempt(error);
                             }
                         // A page that didn't come leaves a chat as
-                        // unconnected as it was, for the reason it was, and
-                        // one cut short by a new start is superseded by it.
-                        } else if !(unasked || reading && (runtime.disconnected || starting)) {
+                        // unconnected as it was, for the reason it was, which
+                        // may be yet to be told here, and one cut short by a
+                        // new start is superseded by it.
+                        } else if !(unasked
+                            || reading
+                                && (starting
+                                    || runtime.disconnected
+                                    || !runtime
+                                        .handle()
+                                        .is_some_and(|handle| handle.is_connected())))
+                        {
                             runtime.commands.failed_with(&pending, &error);
                             if Runtime::access_failure_kind(provider, &error).is_some() {
                                 runtime.followups_go = None;
@@ -3637,7 +3677,11 @@ impl Cagents {
                 // A conversation still working reports again when it stops,
                 // and its report settles the message then.
                 return Task::batch([
-                    self.next_chat_command(target),
+                    if self.chat_turned_away(target) {
+                        self.go_again(target, None)
+                    } else {
+                        self.next_chat_command(target)
+                    },
                     self.dispatch_queued(target),
                     self.resume_history_navigation(target),
                 ]);
@@ -3861,6 +3905,10 @@ impl Cagents {
                     // back, as Escape would.
                     return Task::batch([find, self.close_pane_inspector_overlay(target.card)]);
                 }
+            }
+            Action::EditInNewChat(target, row) => return self.edit_in_new_chat(target, &row),
+            Action::EditedAnswered(target, outcome) => {
+                return self.edited_answered(target, outcome);
             }
             Action::CopyMessage(target, id, source) => {
                 return self.start_message_copy(target, id, None, source);
@@ -4219,9 +4267,28 @@ impl Cagents {
                         .with_key(NoticeKey::ClipboardWrite),
                 );
             }
+            Action::CopyLeftOutMessages(target) => {
+                let Some(notice) = self
+                    .chat_runtime(target)
+                    .and_then(|runtime| runtime.restored_waiting.as_ref())
+                    .filter(|notice| !notice.others.is_empty())
+                else {
+                    return Task::none();
+                };
+                let text: Vec<_> = (notice.others.iter())
+                    .map(|message| message.text.as_str())
+                    .collect();
+                let text = text.join("\n\n");
+                let said = if notice.others.len() == 1 {
+                    "Copied message"
+                } else {
+                    "Copied messages"
+                };
+                return copy_saying(text, said);
+            }
             Action::DismissRestoredWaiting(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.restored_waiting = None;
+                    runtime.dismiss_restored_waiting();
                 }
             }
             Action::DismissComposerNote(target) => {
@@ -4756,15 +4823,36 @@ impl Cagents {
                 };
                 return Task::batch([sent, refocus]);
             }
-            Action::PermissionMode(target, mode) => {
+            Action::AllowEdits(target) => {
+                if !self.edits_still_offered(target) {
+                    return Task::none();
+                }
+                let command = Command::SetPermissionMode {
+                    mode: EDITING_MODE.into(),
+                };
+                let refused = self.chat_choice_refusal(target, &command).is_some();
+                if let Some(runtime) = self.chat_runtime_mut(target)
+                    && !refused
+                    && !runtime.is_draft()
+                    && runtime.can_send_after_idle_resume()
+                {
+                    runtime.permission_picker = false;
+                    runtime.composer_actions = false;
+                    return self.wake_parked_chat(target, IdleResumeAction::AllowEdits);
+                }
+                return self.handle_chat_ui(Action::PermissionMode(
+                    target,
+                    EDITING_MODE.into(),
+                    false,
+                ));
+            }
+            Action::PermissionMode(target, mode, remember) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
                 // Closed whether or not the choice is taken, so a refusal's
-                // note shows. Only the mode menu chooses where new
-                // conversations start: the `+` menu's plan row enters plan
-                // mode or returns to the mode it replaced, no new choice.
-                let chosen = std::mem::take(&mut runtime.permission_picker);
+                // note shows.
+                runtime.permission_picker = false;
                 runtime.composer_actions = false;
                 if !runtime
                     .snapshot
@@ -4830,7 +4918,7 @@ impl Cagents {
                     runtime.draft_mode_chosen = true;
                     let session = runtime.session.clone();
                     self.replace_chat_conversation(target.card, session);
-                    let remember = if chosen {
+                    let remember = if remember {
                         self.remember_chat_permission_mode(provider, &mode)
                     } else {
                         Task::none()
@@ -4842,15 +4930,12 @@ impl Cagents {
                 if runtime.can_send_after_idle_resume() {
                     return self.wake_parked_chat(
                         target,
-                        IdleResumeAction::PermissionMode {
-                            mode,
-                            remember: chosen,
-                        },
+                        IdleResumeAction::PermissionMode { mode, remember },
                     );
                 }
                 // A running conversation's choice is remembered once it takes
                 // it, as a mode its account refuses is no place to start.
-                runtime.mode_to_remember = chosen.then(|| mode.clone());
+                runtime.mode_to_remember = remember.then(|| mode.clone());
                 return self.chat_send(target, Command::SetPermissionMode { mode }, false);
             }
             Action::Field(target, request, field, value) => {

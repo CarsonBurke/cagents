@@ -1,6 +1,8 @@
 mod acp_queue_custody;
 mod antigravity_bypass_restart;
+mod claude_branch_before;
 mod claude_bypass_restart;
+mod claude_queue_lifecycle;
 #[cfg(target_os = "linux")]
 mod courier_receipts;
 mod login_recovery;
@@ -29,6 +31,18 @@ fn transcript_collection_can_defer_on_a_busy_actor_snapshot() {
         session_id_if_available(&snapshot, |state| &state.session_id),
         Some(Some("saved-session".into()))
     );
+}
+
+/// What an adapter answers a Stop with. Closing a chat waits for its turn to
+/// end, so one that never says so holds up the test for that whole wait.
+fn turn_ended() -> Step {
+    Step {
+        events: vec![Event::Status {
+            busy: false,
+            detail: String::new(),
+        }],
+        ..Step::default()
+    }
 }
 
 #[test]
@@ -900,6 +914,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
                 prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
+                branched: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -929,6 +944,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
                 prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
+                branched: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -3891,6 +3907,98 @@ fn a_stop_marker_says_who_asked_for_the_stop() {
     handle.close().unwrap();
 }
 
+/// A stop can be taken just after its turn ended, with nothing left to say so.
+/// A turn the provider begins by itself later is another, unless the provider
+/// can have begun it before the stop reached it.
+#[test]
+fn a_stop_taken_at_rest_names_only_a_turn_it_can_still_reach() {
+    use crate::chat::protocol::StopReach;
+    use crate::chat::{StopCause, stopped_notice};
+    struct AtRest {
+        reaches_next: bool,
+        stopped: bool,
+    }
+    impl Adapter for AtRest {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            let events = match command {
+                Command::Interrupt => {
+                    self.stopped = true;
+                    Vec::new()
+                }
+                // The provider begins a turn by itself, and it is stopped.
+                Command::Refresh => vec![
+                    Event::TurnStarted,
+                    Event::Item(stopped_notice("next".into())),
+                    Event::Status {
+                        busy: false,
+                        detail: "Ready".into(),
+                    },
+                ],
+                other => panic!("{other:?}"),
+            };
+            Ok(Step {
+                events,
+                ..Step::default()
+            })
+        }
+        fn stop_reach(&self) -> StopReach {
+            if self.reaches_next && self.stopped {
+                StopReach::Reached
+            } else {
+                StopReach::Missed
+            }
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+
+    let lead = StopCause::agent("lead");
+    for reaches_next in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let spec = ProcessSpec {
+            stdout_noise: None,
+            followed: false,
+            execution: None,
+            messages: None,
+            unset_environment: Default::default(),
+            transport: TransportSpec::JsonLines,
+            program: "/bin/cat".into(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: BTreeMap::new(),
+        };
+        let mut adapter = Box::new(AtRest {
+            reaches_next,
+            stopped: false,
+        });
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+        assert!(!until(&handle, |snapshot| snapshot.ready).busy);
+        handle
+            .interrupt_owned(None, false, true, Some(lead.clone()))
+            .unwrap();
+        handle.command(Command::Refresh).unwrap();
+        let said = |snapshot: &Snapshot| {
+            snapshot
+                .items
+                .iter()
+                .find(|item| item.id == "next")
+                .map(|item| crate::chat::stop_cause(&item.content))
+        };
+        let snapshot = until(&handle, |snapshot| said(snapshot).is_some());
+        assert_eq!(said(&snapshot), Some(reaches_next.then(|| lead.clone())));
+        handle.close().unwrap();
+    }
+}
+
 /// A provider can say how a turn ended after the conversation came to rest.
 /// That account alone must still reach clients.
 #[test]
@@ -5781,6 +5889,7 @@ impl Adapter for Echo {
             prompt_queued: false,
             follow_ups: Vec::new(),
             held_prompt: None,
+            branched: None,
             notification_preview: None,
             released_reservation: None,
             compaction: None,
@@ -5803,6 +5912,7 @@ impl Adapter for Echo {
             prompt_queued: false,
             follow_ups: Vec::new(),
             held_prompt: None,
+            branched: None,
             notification_preview: None,
             released_reservation: None,
             compaction: None,
@@ -5822,6 +5932,7 @@ impl Adapter for Echo {
             prompt_queued: false,
             follow_ups: Vec::new(),
             held_prompt: None,
+            branched: None,
             notification_preview: None,
             released_reservation: None,
             compaction: None,
@@ -6255,6 +6366,80 @@ fn notification_names_a_turn_another_agent_or_cagents_began_as_the_transcript_do
 }
 
 #[test]
+fn a_turn_a_usage_limit_ended_is_told_as_out_of_usage() {
+    struct Fails(Vec<&'static str>);
+    impl Adapter for Fails {
+        fn provider(&self) -> Option<crate::agent::Provider> {
+            Some(crate::agent::Provider::Claude)
+        }
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Default::default()
+            })
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            let code = self.0.remove(0);
+            Ok(Step {
+                events: vec![
+                    Event::TurnStarted,
+                    Event::Error {
+                        message: crate::chat::failure::claude_error_report(code, "Slow down"),
+                        fatal: false,
+                    },
+                    Event::TurnFinished {
+                        key: Some(code.into()),
+                        outcome: crate::notifications::Kind::Failed,
+                    },
+                ],
+                ..Default::default()
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: vec![],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut adapter: Box<dyn Adapter> = Box::new(Fails(vec!["rate_limit", "server_error"]));
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let (updates, receiver) = crossbeam_channel::unbounded();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, move |update| {
+        let _ = updates.send(update);
+    })
+    .unwrap();
+    until(&handle, |snapshot| snapshot.ready);
+    for out_of_usage in [true, false] {
+        handle.command(Command::Refresh).unwrap();
+        let told = receiver
+            .try_iter()
+            .filter_map(|update| match update {
+                Update::AttentionContext {
+                    evidence,
+                    content: Some(content),
+                } => Some((evidence.out_of_usage(), content.preview)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(told, [(out_of_usage, "Slow down".to_owned())]);
+    }
+    handle.close().unwrap();
+}
+
+#[test]
 fn notification_preview_uses_live_store_events_without_paging_or_tool_output() {
     struct NotificationFixture(usize);
     impl Adapter for NotificationFixture {
@@ -6536,11 +6721,15 @@ fn what_the_provider_has_yet_to_record_is_known_and_shown_to_nobody() {
             })
         }
         fn command(&mut self, command: Command) -> Result<Step, String> {
-            if let Command::Prompt { text, .. } = command {
-                self.0
-                    .push(crate::chat::QueuedMessage::new("steer".into(), text));
-            }
-            Ok(Step::default())
+            Ok(match command {
+                Command::Prompt { text, .. } => {
+                    self.0
+                        .push(crate::chat::QueuedMessage::new("steer".into(), text));
+                    Step::default()
+                }
+                Command::Interrupt => turn_ended(),
+                _ => Step::default(),
+            })
         }
         fn receive(&mut self, _: Value) -> Result<Step, String> {
             Ok(Step::default())
@@ -6969,6 +7158,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
                 prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
+                branched: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -6991,6 +7181,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
                 prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
+                branched: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -7157,6 +7348,7 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
                 prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
+                branched: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -7184,6 +7376,7 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
                 prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
+                branched: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -7413,6 +7606,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
                 prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
+                branched: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -7436,6 +7630,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
                 prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
+                branched: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -7612,6 +7807,7 @@ impl Adapter for WebSocketFixture {
                 prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
+                branched: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -14331,6 +14527,7 @@ fn each_message_the_provider_answers_later_is_answered_by_itself() {
                     }
                     step
                 }
+                Command::Interrupt => turn_ended(),
                 _ => return Err("unsupported fixture command".into()),
             })
         }
@@ -14448,6 +14645,7 @@ fn stopping_one_command_is_answered_by_itself() {
                     }),
                     ..Step::default()
                 },
+                Command::Interrupt => turn_ended(),
                 _ => return Err("unsupported fixture command".into()),
             })
         }
@@ -14621,6 +14819,7 @@ fn a_message_given_to_a_running_turn_keeps_what_the_provider_said_it_is_doing() 
                     }],
                     ..Step::default()
                 },
+                Command::Interrupt => turn_ended(),
                 _ => Step::default(),
             })
         }
@@ -14880,6 +15079,7 @@ fn a_message_an_idle_provider_queues_does_not_make_the_chat_look_at_work() {
                     }),
                     ..Step::default()
                 },
+                Command::Interrupt => turn_ended(),
                 _ => return Err("unsupported fixture command".into()),
             })
         }
@@ -15244,6 +15444,7 @@ fn queue_idle_close(
         .send(CommandRequest::CloseIfIdle(IdleCloseRequest {
             generation: handle.snapshot(None).unwrap().generation,
             mode,
+            carry_limit_queue: false,
             reply,
             deadline,
             acknowledgement: Arc::new(Mutex::new(())),

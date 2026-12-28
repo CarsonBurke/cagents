@@ -1837,3 +1837,26 @@ fn worktree_removal_blocker_named_handler_matches_removal_across_callers() {
         );
     }
 }
+
+/// The worktree of an aborted operation is still there, so its snapshot is not
+/// one of a removed worktree.
+#[test]
+fn a_snapshot_of_an_aborted_operation_is_no_removed_worktree() {
+    let line = |refname: &str, aborted: &str, worktree: &str| {
+        format!("{refname}\0abc\x001\0WIP on main: abc\0{aborted}\0{worktree}\n")
+    };
+    let output = [
+        line("refs/cagents/snapshots/1-abc", "", "/work/feature"),
+        line("refs/cagents/snapshots/2-abc", "rebase", ""),
+    ]
+    .concat();
+    let listed = parse_snapshots(output.as_bytes(), Path::new("/work/main"), "main");
+    let [snapshot] = listed.as_slice() else {
+        panic!("{listed:?}");
+    };
+    assert_eq!(snapshot.refname, "refs/cagents/snapshots/1-abc");
+    assert_eq!(
+        snapshot.worktree.as_deref(),
+        Some(Path::new("/work/feature"))
+    );
+}

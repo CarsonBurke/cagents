@@ -29,22 +29,23 @@ fn a_device_gets_time_to_hash_a_file_before_its_first_part() {
 #[test]
 fn a_source_frame_is_read_in_its_protocol_and_the_scope_always_ends() {
     use crate::chat::{ChangeKind, FileChange, LineOrigin};
-    use crate::terminal_ipc::{PATCH_LINE_ORIGIN, decoding_before, write_frame};
+    use crate::terminal_ipc::{
+        PATCH_LINE_ORIGIN, decoding_before, decoding_from, read_frame, write_frame,
+    };
     let older = PATCH_LINE_ORIGIN - 1;
     let mut frame = Vec::new();
     write_frame(&mut frame, &("a.rs", ChangeKind::Updated, "+b\n")).unwrap();
-    let read = super::read_frame_from::<FileChange>(older, &mut frame.as_slice())
-        .unwrap()
-        .unwrap();
-    assert_eq!(read.lines, LineOrigin::Excerpt);
+    let read = |mut frame: &[u8]| decoding_from(older, || read_frame::<FileChange>(&mut frame));
+    let whole = read(&frame).unwrap().unwrap();
+    assert_eq!(whole.lines, LineOrigin::Excerpt);
     assert!(!decoding_before(PATCH_LINE_ORIGIN));
     // A frame cut short fails partway through decoding it.
     let cut = &frame[..frame.len() - 1];
-    assert!(super::read_frame_from::<FileChange>(older, &mut &cut[..]).is_err());
+    assert!(read(cut).is_err());
     assert!(!decoding_before(PATCH_LINE_ORIGIN));
     let mut garbage = Vec::new();
     write_frame(&mut garbage, &[0xffu8; 3]).unwrap();
-    assert!(super::read_frame_from::<FileChange>(older, &mut garbage.as_slice()).is_err());
+    assert!(read(&garbage).is_err());
     assert!(!decoding_before(PATCH_LINE_ORIGIN));
 }
 
@@ -53,7 +54,7 @@ fn a_source_frame_is_read_in_its_protocol_and_the_scope_always_ends() {
 #[test]
 fn a_request_is_written_in_the_sources_protocol() {
     use crate::chat::Launch;
-    use crate::terminal_ipc::{DRAFT_MODEL_IN_LAUNCH, PROTOCOL_VERSION, read_frame};
+    use crate::terminal_ipc::{DRAFT_MODEL_IN_LAUNCH, PROTOCOL_VERSION, decoding_from, read_frame};
     let launch = Launch {
         provider: crate::agent::Provider::Codex,
         recipe: crate::model::LaunchRecipe {
@@ -74,7 +75,7 @@ fn a_request_is_written_in_the_sources_protocol() {
     let older = DRAFT_MODEL_IN_LAUNCH - 1;
     let mut frame = Vec::new();
     super::write_frame_for(older, &mut frame, &launch).unwrap();
-    let read: Launch = super::read_frame_from(older, &mut frame.as_slice())
+    let read: Launch = decoding_from(older, || read_frame(&mut frame.as_slice()))
         .unwrap()
         .unwrap();
     assert_eq!(read.draft_model, None);
@@ -95,16 +96,38 @@ fn a_reply_timeout_reads_as_the_budget_it_was_given() {
     // What remained of a five second deadline.
     assert_eq!(
         timeout(Duration::from_nanos(4_999_918_217)).to_string(),
-        "the daemon did not answer within 5 s"
+        "the background service did not answer within 5 s"
     );
     assert_eq!(
         timeout(Duration::from_secs(30)).to_string(),
-        "the daemon did not answer within 30 s"
+        "the background service did not answer within 30 s"
     );
     assert_eq!(
         timeout(Duration::from_millis(250)).to_string(),
-        "the daemon did not answer within 0.2 s"
+        "the background service did not answer within 0.2 s"
     );
+}
+
+/// An older daemon, device or update says it of the daemon, and a notice may
+/// begin with it. A device that was reached gets an explanation of its own.
+#[test]
+fn an_unanswered_request_is_known_by_its_words_whichever_version_said_it() {
+    let now = super::unanswered(std::time::Duration::from_secs(5));
+    for message in [
+        now.as_str(),
+        "The background service did not answer within 5 s.",
+        "the daemon did not answer within 5 s",
+        "Couldn't view agents.\nThe daemon did not answer within 30 s",
+    ] {
+        assert!(super::says_unanswered(message), "{message}");
+    }
+    for message in [
+        "Claude Code did not answer within 30 seconds",
+        "build-host was reached over SSH, but its cagents daemon did not answer within 30 seconds.",
+        "the daemon closed the connection before responding",
+    ] {
+        assert!(!super::says_unanswered(message), "{message}");
+    }
 }
 
 /// Only a request the daemon may have read can have been carried out.
@@ -446,14 +469,13 @@ fn control_socket_retry_connects_and_handshakes_when_the_backlog_drains() {
     let server = thread::spawn(move || {
         thread::sleep(Duration::from_millis(40));
         let accept = || {
-            let mut poll = libc::pollfd {
-                fd: listener.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            assert_eq!(
-                unsafe { libc::poll(&mut poll, 1, 2000) },
-                1,
+            assert!(
+                crate::descriptor::wait_for_activity(
+                    std::os::fd::AsFd::as_fd(&listener),
+                    libc::POLLIN,
+                    Some(Instant::now() + Duration::from_secs(2)),
+                )
+                .unwrap(),
                 "owned fixture connection must arrive"
             );
             crate::descriptor::accept(&listener).unwrap()
@@ -4091,7 +4113,7 @@ fn a_long_reply_deadline_reports_the_actual_budget() {
     assert!(
         error
             .to_string()
-            .contains("the daemon did not answer within 2 s"),
+            .contains("the background service did not answer within 2 s"),
         "{error}"
     );
     server.join().unwrap();

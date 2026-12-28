@@ -134,6 +134,16 @@ pub enum Capability {
     ChatRequestTimes,
     DaemonShutdownWaiting,
     WorktreeRemovalBlocker,
+    ModelCatalog,
+    CommandJson,
+    AgentSlots,
+    ChatBranchBefore,
+    ChatResumesAfterStop,
+    /// Reads bot options, `When::External`, `When::ShellCommand`, and
+    /// `Request::RunNow { external }` over `AutomationJson`. No request of its
+    /// own.
+    BotAutomations,
+    AutomationDiscardFound,
 }
 
 impl Capability {
@@ -238,6 +248,13 @@ impl Capability {
         Self::ChatRequestTimes,
         Self::DaemonShutdownWaiting,
         Self::WorktreeRemovalBlocker,
+        Self::ModelCatalog,
+        Self::CommandJson,
+        Self::AgentSlots,
+        Self::ChatBranchBefore,
+        Self::ChatResumesAfterStop,
+        Self::BotAutomations,
+        Self::AutomationDiscardFound,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -346,6 +363,13 @@ impl Capability {
             Self::ChatRequestTimes => "chat.request_times.v1",
             Self::DaemonShutdownWaiting => "daemon.shutdown_waiting.v1",
             Self::WorktreeRemovalBlocker => "worktree.removal_blocker.v1",
+            Self::ModelCatalog => "models.catalog.v1",
+            Self::CommandJson => "command.json.v1",
+            Self::AgentSlots => "agent.slots.v1",
+            Self::ChatBranchBefore => "chat.branch_before.v1",
+            Self::ChatResumesAfterStop => "chat.resumes_after_stop.v1",
+            Self::BotAutomations => "automation.bots.v1",
+            Self::AutomationDiscardFound => "automation.discard_found.v1",
         }
     }
 
@@ -367,12 +391,9 @@ pub struct Capabilities(u128);
 const _: () = assert!(Capability::ALL.len() <= u128::BITS as usize);
 
 impl Capabilities {
-    /// The control connection does not handle streaming terminal replay, and
-    /// reads no word that answers no request of its own.
+    /// The control connection does not handle streaming terminal replay.
     pub fn for_control_client() -> Self {
-        Self::supported()
-            .without(Capability::AttachCheckedTerminal)
-            .without(Capability::DaemonLeaving)
+        Self::supported().without(Capability::AttachCheckedTerminal)
     }
 
     pub fn supported() -> Self {

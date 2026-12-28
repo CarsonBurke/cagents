@@ -606,7 +606,7 @@ struct BodyState {
     click: Option<mouse::Click>,
     modifiers: keyboard::Modifiers,
     pointer: Option<Point>,
-    next_scroll: Option<std::time::Instant>,
+    edge: EdgeScroll,
     /// The column a run of moves up and down keeps to.
     column: Option<usize>,
     reveal: u8,
@@ -631,7 +631,7 @@ impl Default for BodyState {
             click: None,
             modifiers: keyboard::Modifiers::empty(),
             pointer: None,
-            next_scroll: None,
+            edge: EdgeScroll::default(),
             column: None,
             reveal: 0,
             reveal_whole: false,
@@ -838,6 +838,58 @@ pub fn edge_delta(pointer: Point, viewport: Rectangle) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Paces a drag past an edge, which goes as fast at any frame rate.
+#[derive(Default)]
+pub(super) struct EdgeScroll {
+    next: Option<std::time::Instant>,
+}
+
+impl EdgeScroll {
+    /// How far a drag at `pointer` scrolls in the frame at `now`, while it is
+    /// past `viewport`'s top or bottom: nothing until the next step is due.
+    pub(super) fn step(
+        &mut self,
+        now: std::time::Instant,
+        pointer: Option<Point>,
+        viewport: Rectangle,
+    ) -> Option<f32> {
+        let delta = pointer.map_or(0.0, |pointer| edge_delta(pointer, viewport));
+        if delta == 0.0 {
+            self.next = None;
+            return None;
+        }
+        if self.next.is_some_and(|next| now < next) {
+            return Some(0.0);
+        }
+        let late = self.next.map_or(std::time::Duration::ZERO, |next| {
+            now.saturating_duration_since(next)
+        });
+        self.next = Some(now + SCROLL_FRAME);
+        let frames = (late + SCROLL_FRAME).as_secs_f32().min(0.05) / SCROLL_FRAME.as_secs_f32();
+        Some(delta * frames)
+    }
+}
+
+/// Scrolls the first scrollable in `content` as `by` says, given the part of
+/// what it holds that is on screen. Returns whether that moved it.
+pub(super) fn scroll<Message>(
+    content: &mut Element<'_, Message>,
+    tree: &mut Tree,
+    layout: Layout<'_>,
+    renderer: &Renderer,
+    by: impl FnMut(Rectangle) -> Vector + Send,
+) -> bool {
+    let mut scroll = ScrollBody {
+        by,
+        visited: false,
+        changed: false,
+    };
+    content
+        .as_widget_mut()
+        .operate(tree, layout, renderer, &mut scroll);
+    scroll.changed
 }
 
 impl<'a, Message: 'a> Body<'a, Message> {
@@ -1080,15 +1132,13 @@ impl<'a, Message: 'a> Body<'a, Message> {
         renderer: &Renderer,
         by: impl FnMut(Rectangle) -> Vector + Send,
     ) -> bool {
-        let mut scroll = ScrollBody {
+        scroll(
+            &mut self.content,
+            &mut tree.children[0],
+            layout,
+            renderer,
             by,
-            visited: false,
-            changed: false,
-        };
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, &mut scroll);
-        scroll.changed
+        )
     }
 
     /// Brings the caret into view: its row, then, once that is mounted, its
@@ -1305,20 +1355,11 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Body<'a, Message> {
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             let state = tree.state.downcast_mut::<BodyState>();
             let pointer = state.pointer.filter(|_| state.dragging);
-            let delta = pointer.map_or(0.0, |pointer| edge_delta(pointer, visible));
-            if delta == 0.0 {
-                state.next_scroll = None;
-            } else if state.next_scroll.is_none_or(|next| *now >= next) {
-                let late = state.next_scroll.map_or(std::time::Duration::ZERO, |next| {
-                    now.saturating_duration_since(next)
-                });
-                let frames =
-                    (late + SCROLL_FRAME).as_secs_f32().min(0.05) / SCROLL_FRAME.as_secs_f32();
-                state.next_scroll = Some(*now + SCROLL_FRAME);
-                self.scroll(tree, layout, renderer, |_| Vector::new(0.0, delta * frames));
-                self.drag_to_pointer(tree, layout, renderer, visible);
-                shell.request_redraw();
-            } else {
+            if let Some(by) = state.edge.step(*now, pointer, visible) {
+                if by != 0.0 {
+                    self.scroll(tree, layout, renderer, |_| Vector::new(0.0, by));
+                    self.drag_to_pointer(tree, layout, renderer, visible);
+                }
                 shell.request_redraw();
             }
             let state = tree.state.downcast_mut::<BodyState>();

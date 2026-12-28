@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-pub(super) const CODEX_REQUIREMENTS: &str = "/etc/codex/requirements.toml";
+pub const CODEX_REQUIREMENTS: &str = "/etc/codex/requirements.toml";
 
 pub(super) fn claude_managed_directory() -> &'static Path {
     if cfg!(target_os = "macos") {
@@ -188,10 +188,7 @@ pub(super) fn codex_requirements(path: &Path) -> Option<toml::Table> {
     str::from_utf8(&bytes).ok()?.parse::<toml::Table>().ok()
 }
 
-pub(super) fn codex_allowlist<'a>(
-    requirements: &'a toml::Table,
-    key: &str,
-) -> Option<&'a [toml::Value]> {
+pub fn codex_allowlist<'a>(requirements: &'a toml::Table, key: &str) -> Option<&'a [toml::Value]> {
     requirements
         .get(key)
         .and_then(toml::Value::as_array)

@@ -813,6 +813,11 @@ impl Runtime {
         self.snapshot.schedule.pending(now) || !self.activity.automations.is_empty()
     }
 
+    /// The automations related to this conversation, as reported by the daemon.
+    pub(in crate::app) fn related_automations(&self) -> &[crate::automations::RelatedAutomation] {
+        &self.activity.automations
+    }
+
     /// How many things the Scheduled section lists at `now`, and what they
     /// are: the provider's scheduled runs, then the related automations,
     /// whether or not they will run.

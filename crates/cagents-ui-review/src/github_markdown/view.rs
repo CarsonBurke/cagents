@@ -40,7 +40,7 @@ const SECTION_AIR: f32 = 5.0;
 
 /// Where a section is pressed to fold it: its first line.
 fn section_head() -> f32 {
-    let line = LineHeight::default().to_absolute(design::TEXT_TRANSCRIPT.into());
+    let line = LineHeight::default().to_absolute(design::text_transcript().into());
     line.0 + 2.0 * SECTION_AIR
 }
 
@@ -49,7 +49,10 @@ impl Article {
     pub fn view(&self, width: f32) -> Element<'_, Action> {
         let page = Page {
             article: self,
-            settings: design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT),
+            settings: design::markdown_settings(
+                &cosmic::theme::active(),
+                design::text_transcript(),
+            ),
             headings: if width < WIDE {
                 NARROW_HEADINGS
             } else {

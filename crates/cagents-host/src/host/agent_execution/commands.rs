@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    commands::{AccountReset, RunError, RunOutcome},
+    commands::{AccountReset, RunError, RunOutcome, RunSummary, RunWait},
     host::model::{
         EARLIER_MESSAGES,
         command_runs::{Prepared, SubmissionError},
@@ -12,7 +12,8 @@ use crate::{
 
 /// `launch` is what a new agent starts with, on the account chosen and
 /// reserved for it; `request` keeps what was asked for. `led` is what the
-/// caller settles of it by what starts it.
+/// caller settles of it by what starts it, and `ceiling` what the caller may
+/// let an agent do.
 pub(in crate::host) fn submit_command(
     host: &SharedHost,
     origin: &Origin,
@@ -20,6 +21,7 @@ pub(in crate::host) fn submit_command(
     command: &Prepared<'_>,
     launch: Option<(Spec, account_selection::ReservationGuard)>,
     led: Led,
+    ceiling: Option<&crate::agent_execution::permission::Ceiling>,
 ) -> Result<RunOutcome, RunError> {
     request
         .validate_client()
@@ -76,15 +78,19 @@ pub(in crate::host) fn submit_command(
 
     let (selected, reservation) = launch.unzip();
     let mut attempts = 0;
-    let accepted = loop {
+    let mut accepted = loop {
         if let Some(agent) = agent {
             mailbox::hand_earlier(host, &registry, origin, agent)
                 .map_err(|error| RunError::Unavailable(error.to_string()))?;
         }
-        let result = registry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .submit_command_agent(
+        let result = {
+            let mut store = registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(agent) = agent {
+                refuse_widened(&store, ceiling, agent).map_err(RunError::PermissionDenied)?;
+            }
+            store.submit_command_agent(
                 origin,
                 &request,
                 selected.as_ref(),
@@ -92,7 +98,8 @@ pub(in crate::host) fn submit_command(
                 led,
                 command,
                 now(),
-            );
+            )
+        };
         match result {
             Err(SubmissionError::Execution(crate::agent_execution::AcceptanceError::Invalid(
                 message,
@@ -115,6 +122,20 @@ pub(in crate::host) fn submit_command(
         reservation.bind(run.id);
     }
     if let Some(receipt) = accepted.accepted {
+        // An existing agent may be running a turn that no agent_run started
+        // (such as one the person typed directly in chat). Check before waking
+        // the courier so this run's own dispatch cannot be mistaken for one.
+        if agent.is_some()
+            && let Some(summary) = outcome_summary_mut(&mut accepted.outcome)
+            && summary.state == State::Accepted
+            && summary.waits.is_none()
+            && matches!(
+                provider(host, &registry, &receipt.agent, false),
+                Ok(Some(Provider::Busy(_)))
+            )
+        {
+            summary.waits = Some(RunWait::Agent);
+        }
         // Existing prompts keep their place in the courier queue. A new agent
         // retains the exact directory from admission through its first start.
         announce(host, &registry);
@@ -125,6 +146,16 @@ pub(in crate::host) fn submit_command(
         }
     }
     Ok(accepted.outcome)
+}
+
+fn outcome_summary_mut(outcome: &mut RunOutcome) -> Option<&mut RunSummary> {
+    match outcome {
+        RunOutcome::Started(run)
+        | RunOutcome::AlreadyRunning(run)
+        | RunOutcome::Replayed(run)
+        | RunOutcome::ContinuedInBackground(run) => Some(run),
+        RunOutcome::AwaitingConfirmation(_) => None,
+    }
 }
 
 pub(in crate::host) fn command_recipient_mode(host: &SharedHost, agent: &Agent) -> Option<String> {

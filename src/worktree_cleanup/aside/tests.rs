@@ -387,7 +387,7 @@ fn a_lock_that_something_holds_is_not_released() {
     fixture.interrupted(|_| {});
     let lock = fixture.common.join("worktrees/linked/HEAD.lock");
     let other = File::open(&lock).unwrap();
-    assert!(try_lock(&other).unwrap());
+    let other = try_lock(other).unwrap().unwrap();
     recover_now(&fixture.common);
     assert!(lock.exists() && !fixture.settled());
 
@@ -718,6 +718,28 @@ fn taking_back_a_worktree_can_be_cut_short_too() {
     }
 }
 
+/// A process that another thread is starting has a copy of every open file
+/// until it runs its program.
+#[test]
+fn a_copy_of_its_record_does_not_keep_a_removal_going() {
+    isolated!("a_copy_of_its_record_does_not_keep_a_removal_going");
+    let fixture = Fixture::new();
+    let mut copy = None;
+    let mut reason = String::new();
+    let aside = fixture.interrupted(|removal| {
+        removal.set_aside().unwrap();
+        copy = Some(removal.file.try_clone().unwrap());
+        reason = removal.reason();
+    });
+    assert_eq!(
+        underway(&fixture.repository, &fixture.worktree, &reason),
+        Some(Progress::Unfinished(aside))
+    );
+    recover_now(&fixture.common);
+    fixture.assert_whole();
+    drop(copy);
+}
+
 /// Git goes on when the daemon that started it is killed.
 #[test]
 fn what_a_running_git_still_works_on_is_not_ended() {
@@ -727,11 +749,7 @@ fn what_a_running_git_still_works_on_is_not_ended() {
     let aside = fixture.interrupted(|removal| {
         removal.set_aside().unwrap();
         let command = CommandSpec::new("/bin/sh").args(["-c", "read line"]);
-        let mut command = removal
-            .to_share()
-            .shared_with(command)
-            .unwrap()
-            .to_command();
+        let mut command = removal.share().shared_with(command).unwrap().to_command();
         git = Some(command.stdin(std::process::Stdio::piped()).spawn().unwrap());
     });
     recover(&fixture.common);

@@ -13,9 +13,6 @@ impl Application for Editor {
 
     fn init(mut core: Core, flags: Flags) -> (Self, Task<Message>) {
         core.window.border_padding = Some(0);
-        // Before any system theme is applied, so the desktop's theme takes the
-        // same attention tone and component states as the stock ones.
-        cosmic::theme::adjust_system_themes(cagents_ui_kit::theme::shell_palette);
         // This load creates and validates the private configuration directory
         // that every later preference write assumes exists. It is the only
         // place that happens: doing it again from a navigation-state save went
@@ -43,6 +40,11 @@ impl Application for Editor {
                 (AppSettings::default(), false)
             }
         };
+        // Nothing is drawn yet, so not even the first frame shows another.
+        cosmic::theme::start_from(cagents_ui_kit::theme::resolve_theme(
+            settings.app_theme,
+            core.system_theme(),
+        ));
         let mut saved_session = crate::preferences::load_session(&flags.settings_path)
             .unwrap_or_else(|error| {
                 add_notice(&mut notice, error.to_string());
@@ -1607,15 +1609,19 @@ impl Application for Editor {
                                 )
                             })
                         }
-                        SidebarAction::ConfirmAbortOperation { kind, .. } => {
-                            self.git_command(id, MutationKind::Abort, move |service, root| {
-                                HistoryMutations::new(service).abort_operation(
-                                    root,
-                                    kind,
-                                    &CancellationToken::default(),
-                                )
-                            })
-                        }
+                        SidebarAction::ConfirmAbortOperation { kind, .. } => self
+                            .git_command_reporting(
+                                id,
+                                MutationKind::Abort,
+                                move |service, root| {
+                                    HistoryMutations::new(service).abort_operation(
+                                        root,
+                                        kind,
+                                        &CancellationToken::default(),
+                                    )
+                                },
+                                move |result| Message::Aborted(id, kind, result),
+                            ),
                         SidebarAction::ContinueOperation { kind, .. } => {
                             // A rebase step commits with the commit box's message.
                             let draft = self
@@ -2067,6 +2073,18 @@ impl Application for Editor {
                     });
                     self.reload_changed_files(id, &paths, result)
                 }
+                Message::Aborted(id, kind, result) => {
+                    let (result, snapshot) = match result {
+                        Ok(aborted) => (Ok(aborted.outcome), aborted.snapshot),
+                        Err(error) => (Err(error), None),
+                    };
+                    let notice = [
+                        mutation_notice(result),
+                        snapshot.map(|snapshot| abort_snapshot_text(kind, &snapshot.refname)),
+                    ];
+                    let notice = notice.into_iter().flatten().collect::<Vec<_>>().join("\n");
+                    self.finish_mutation(id, (!notice.is_empty()).then_some(notice))
+                }
                 Message::DiscardUndone(id, undo, result) => {
                     if let Ok(undone) = &result
                         && let Some(tab) = self.tab_mut(id)
@@ -2115,25 +2133,7 @@ impl Application for Editor {
                     self.update(Message::Mutation(id, result))
                 }
                 Message::Mutation(id, result) => {
-                    let notice = match result {
-                        Ok(MutationOutcome::Applied { .. }) => None,
-                        Ok(MutationOutcome::NotApplied { failure }) => {
-                            Some(sidebar::failure_text(&failure))
-                        }
-                        Ok(MutationOutcome::OutcomeUnknown { failure }) => {
-                            let why = sidebar::failure_text(&failure);
-                            Some(format!("Git outcome is uncertain: {why}"))
-                        }
-                        Ok(MutationOutcome::PartiallyApplied { failures, .. }) => Some(format!(
-                            "Some paths were not changed: {}",
-                            failures
-                                .iter()
-                                .map(sidebar::failure_text)
-                                .collect::<Vec<_>>()
-                                .join("; ")
-                        )),
-                        Err(error) => Some(error),
-                    };
+                    let notice = mutation_notice(result);
                     self.finish_mutation(id, notice)
                 }
                 Message::AmendedMessageRead(id, read) => {
@@ -3228,4 +3228,33 @@ impl Application for Editor {
         }
         Some(self.settings_dialog(self.window_size))
     }
+}
+
+/// What to tell of a finished Git action, if anything.
+fn mutation_notice(result: Result<MutationOutcome, String>) -> Option<String> {
+    match result {
+        Ok(MutationOutcome::Applied { .. }) => None,
+        Ok(MutationOutcome::NotApplied { failure }) => Some(sidebar::failure_text(&failure)),
+        Ok(MutationOutcome::OutcomeUnknown { failure }) => {
+            let why = sidebar::failure_text(&failure);
+            Some(format!("Git outcome is uncertain: {why}"))
+        }
+        Ok(MutationOutcome::PartiallyApplied { failures, .. }) => Some(format!(
+            "Some paths were not changed: {}",
+            failures
+                .iter()
+                .map(sidebar::failure_text)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )),
+        Err(error) => Some(error),
+    }
+}
+
+/// Where the files from before an abort are, for whoever wants one back.
+fn abort_snapshot_text(kind: OperationKind, refname: &str) -> String {
+    format!(
+        "Your files as they were before aborting the {} are saved in {refname}. To read one: git show '{refname}:path/to/file'",
+        kind.noun()
+    )
 }

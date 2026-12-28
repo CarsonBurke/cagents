@@ -1010,7 +1010,7 @@ data class QueuedMessage(
     val text: String = "",
     /** The names of files that go with it; [text] names its images itself. */
     val files: List<String> = emptyList(),
-    /** Already sent into the running turn, for the agent to read at its next step: it can't be removed. */
+    /** Already with the agent, which reads it at its next step: it can't be removed. */
     @SerialName("with_agent") val withAgent: Boolean = false,
 )
 
@@ -1324,39 +1324,51 @@ sealed interface ItemBody {
     data class Delivery(
         val delivery: DeliveryKind = DeliveryKind.Unknown,
         val from: String = "",
-        /** Tells two senders of one name apart; never shown. A message's short session ID. */
+        /** Tells two senders of one name apart; never shown. A message's short session ID, or a report's task ID. */
         val sender: String = "",
         val summary: String = "",
         val body: String = "",
         val clipped: Boolean = false,
     ) : ItemBody {
         /**
+         * Whether it says that an agent or a background command failed, by
+         * the headings the computer gives those, which the desktop reads too
+         * (`delivery_outcome` in chat_ui/view/turn_view.rs). The desktop
+         * then says how a listed agent stands now; here the heading stays as
+         * it was sent, and this agrees with it. What another agent says of a
+         * failure in its own words is only a message, and what a monitor
+         * saw is only an event.
+         */
+        val reportsFailure: Boolean
+            get() {
+                if (summary.startsWith("Monitor event: ")) return false
+                val ofAgent = delivery == DeliveryKind.Report || delivery == DeliveryKind.Notice
+                return ofAgent && from.isEmpty() && AGENT_FAILED.matches(summary) ||
+                    delivery == DeliveryKind.Notice && COMMAND_FAILED.matches(summary)
+            }
+
+        /**
          * The heading the desktop gives it (`delivery_heading` in src/chat.rs):
          * a named sender leads, as in `Message from tester: Suite passes`; an
          * unnamed one is described by its own summary, such as
-         * `Agent "Review" finished`, or else by a short identifier.
+         * `Agent "Review" finished`, or else as another agent. A summary that
+         * repeats the body says nothing. [agents] names those the conversation
+         * lists by their IDs, for a sender that gives no name but its address.
          */
-        val heading: String
-            get() {
-                val verb = when (delivery) {
-                    DeliveryKind.Report -> "Report from"
-                    DeliveryKind.Message -> "Message from"
-                    DeliveryKind.Notice, DeliveryKind.Unknown -> ""
-                }
-                return when {
-                    summary.isNotEmpty() && (verb.isEmpty() || from.isEmpty()) -> summary
-                    verb.isEmpty() -> "Background work changed state"
-                    summary.isNotEmpty() -> "$verb $from: $summary"
-                    else -> "$verb ${senderName()}"
-                }
+        fun heading(agents: Map<String, String> = emptyMap()): String {
+            val summary = summary.takeUnless { body.isNotBlank() && it.trim() == body.trim() }.orEmpty()
+            val named = agents[sender]?.takeIf { it.isNotEmpty() && summary.isEmpty() && (from.isEmpty() || from == sender) }
+            val from = named ?: from
+            val verb = when (delivery) {
+                DeliveryKind.Report -> "Report from"
+                DeliveryKind.Message -> "Message from"
+                DeliveryKind.Notice, DeliveryKind.Unknown -> ""
             }
-
-        private fun senderName(): String {
-            val short = sender.take(8)
             return when {
-                from.isNotEmpty() -> from
-                short.isNotEmpty() -> "agent $short"
-                else -> "another agent"
+                summary.isNotEmpty() && (verb.isEmpty() || from.isEmpty()) -> summary
+                verb.isEmpty() -> "Background work changed state"
+                summary.isNotEmpty() -> "$verb $from: $summary"
+                else -> "$verb ${from.ifEmpty { "another agent" }}"
             }
         }
     }
@@ -1364,6 +1376,10 @@ sealed interface ItemBody {
     /** A kind this app doesn't know, from a newer server; shown as a placeholder. */
     data class Unknown(val kind: String) : ItemBody
 }
+
+/** How the computer heads the end of an agent's or a workflow's work, and of a background command, that failed. */
+private val AGENT_FAILED = Regex("""(Agent|Workflow) (.* )?failed""")
+private val COMMAND_FAILED = Regex("""(Background command |.* · )failed( \(exit -?\d+\))?""")
 
 @Serializable(with = ToolStatus.Serializer::class)
 enum class ToolStatus(override val wire: String) : WireEnum {

@@ -131,6 +131,7 @@ pub fn default_at(key: &str, version: u32, target: agent_execution::Target) -> O
                 key: PERMISSION_REVIEWER.into(),
                 version,
             }),
+            bot: Default::default(),
         }),
         (MERGED_WORKTREES, 1) => Some(Definition {
             name: "Merged worktree check".into(),
@@ -158,6 +159,7 @@ pub fn default_at(key: &str, version: u32, target: agent_execution::Target) -> O
                 key: MERGED_WORKTREES.into(),
                 version: 1,
             }),
+            bot: Default::default(),
         }),
         _ => None,
     }

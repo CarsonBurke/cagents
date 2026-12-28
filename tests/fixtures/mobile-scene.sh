@@ -14,7 +14,9 @@
 #   tests/fixtures/mobile-scene.sh stream       # the working chat streams its answer
 #   tests/fixtures/mobile-scene.sh decisions    # optional: more kinds of decision
 #   tests/fixtures/mobile-scene.sh timeline     # optional: longer finished and failed turns
+#   tests/fixtures/mobile-scene.sh math         # optional: answers with formulas
 #   tests/fixtures/mobile-scene.sh history      # optional: conversations nothing has open
+#   tests/fixtures/mobile-scene.sh agents       # optional: agents that message one at work
 #
 # Then pair the phone with scripts/mobile-pair-fixture start ...
 # --evidence-task "$CAGENTS_EVIDENCE_TASK", which runs its bridge in this
@@ -80,7 +82,7 @@ chat() {
     agent=$(awk -F '\t' -v prompt="$3" '$1 == prompt { id = $2 } END { print id }' "$spawned" 2>/dev/null || true)
     if [ -n "$agent" ]; then
         listing=$(evidence cli --json ls --channel "$channel")
-        state=$(jq -r --arg agent "$agent" 'first(.data.sessions[] | select(.agent == $agent) | .state) // empty' <<<"$listing")
+        state=$(jq -r --arg agent "$agent" 'first(.data.sessions[] | select(.agent == $agent) | if .exited then "exited" else .state end) // empty' <<<"$listing")
         if [ -n "$state" ] && [ "$state" != exited ]; then
             printf 'mobile-scene: kept "%s" from an earlier run\n' "$3" >&2
             if [ -n "${4:-}" ] && [ "$state" != "$4" ]; then
@@ -365,6 +367,67 @@ JSON
     rm -f -- "$frames"
 }
 
+# An answer with math: in its lines, on lines of its own, in a list and a
+# table, one formula no typesetter knows, and dollar signs that are none; and
+# one whose formulas are wider than a phone.
+cmd_math() {
+    cat >"$frames" <<'JSON'
+{"type": "assistant", "uuid": "m-math-@TURN@-a", "message": {"id": "m-math-@TURN@-a", "role": "assistant", "content": [{"type": "text", "text": "Warmup matters because Adam's second moment starts from few samples. With $\\beta_2 = 0.999$, the estimate at step $t$ is biased by a factor of $1 - \\beta_2^t$:\n\n$$\n\\hat{v}_t = \\frac{v_t}{1 - \\beta_2^t}, \\qquad\nv_t = (1 - \\beta_2) \\sum_{i=1}^{t} \\beta_2^{t-i} g_i^2\n$$\n\n## What I set\n\n1. Scale the step by \\(\\min(1, t / T_w)\\), so $\\eta_t \\le \\eta_{\\max}$ until step $T_w$.\n2. Keep `$LR_MAX` in the run's config, beside `$HOME/runs`.\n3. The two sweeps cost $5 and $10.\n\nThe loss is the usual one:\n\n\\[\n\\mathcal{L}(\\theta) = -\\frac{1}{N} \\sum_{n=1}^{N} \\log p_\\theta(y_n \\mid x_n) + \\frac{\\lambda}{2} \\lVert \\theta \\rVert_2^2\n\\]\n\n| Warmup | Loss at $t = 10^4$ | Spread $\\sigma$ |\n|---|---:|---:|\n| $T_w = 500$ | 2.31 | 0.04 |\n| $T_w = 2000$ | 2.27 | 0.01 |\n\nOne I can't typeset stays as written: $\\notacommand{x}$.\\\nSo 2,000 steps it is, where $\\frac{\\partial \\mathcal{L}}{\\partial \\theta}$ stays bounded."}]}}
+{"type":"result","uuid":"m-math-@TURN@-r","subtype":"success","is_error":false,"result":"Set a warmup of 2,000 steps."}
+{"_end":true}
+JSON
+    chat glacier-ml "Eval harness" "Work out how long the learning rate should warm up"
+    cat >"$frames" <<'JSON'
+{"type": "assistant", "uuid": "m-wide-@TURN@-a", "message": {"id": "m-wide-@TURN@-a", "role": "assistant", "content": [{"type": "text", "text": "Yes. With the scores left as they are, every row of the weights still sums to one:\n\n$$\n\\operatorname{Attention}(Q, K, V) = \\operatorname{softmax}\\left(\\frac{Q K^\\top}{\\sqrt{d_k}} + M\\right) V, \\qquad \\sum_{j=1}^{n} \\frac{\\exp(q_i^\\top k_j / \\sqrt{d_k})}{\\sum_{l=1}^{n} \\exp(q_i^\\top k_l / \\sqrt{d_k})} = 1\n$$\n\nIn one line, $\\operatorname{Var}(q^\\top k) = \\sum_{i=1}^{d_k} \\operatorname{Var}(q_i k_i) = \\sum_{i=1}^{d_k} \\operatorname{Var}(q_i) \\operatorname{Var}(k_i) = d_k$, so dividing by $\\sqrt{d_k}$ keeps the scores near one."}]}}
+{"type":"result","uuid":"m-wide-@TURN@-r","subtype":"success","is_error":false,"result":"The weights still sum to one."}
+{"_end":true}
+JSON
+    chat glacier-ml "Tokenizer drift" "Do the attention weights still sum to one with the mask added?"
+    rm -f -- "$frames"
+}
+
+# An agent that other agents write to while it works, and which the person
+# then asks for more: the first exchange is behind the person, the second at
+# work with three helpers, so its status has more to say than a phone's bar
+# has room for.
+cmd_agents() {
+    local prompt="Get the 4.12 release ready to tag" agent
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-rel-@TURN@-a","message":{"id":"m-rel-@TURN@-a","role":"assistant","content":[{"type":"text","text":"I'll check what is merged since 4.11 and whether the suites pass."}]}}
+{"type":"assistant","uuid":"m-rel-@TURN@-log","message":{"id":"m-rel-@TURN@-log","role":"assistant","content":[{"type":"tool_use","id":"m-rel-@TURN@-log-t","name":"Bash","input":{"command":"git log --oneline v4.11.0..main","description":"List what is merged since 4.11"}}]}}
+{"type":"user","uuid":"m-rel-@TURN@-log-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-rel-@TURN@-log-t","is_error":false,"content":"a1c9e02 Search covers attachments\n7be4410 Fix the crash on resume\n0d2f3b8 Round invoices once"}]}}
+{"type":"assistant","uuid":"m-rel-@TURN@-read","message":{"id":"m-rel-@TURN@-read","role":"assistant","content":[{"type":"tool_use","id":"m-rel-@TURN@-read-t","name":"Read","input":{"file_path":"RELEASE_NOTES.md"}}]}}
+{"type":"user","uuid":"m-rel-@TURN@-read-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-rel-@TURN@-read-t","is_error":false,"content":"     1\t# 4.12"}]}}
+{"type":"assistant","uuid":"m-rel-@TURN@-b","message":{"id":"m-rel-@TURN@-b","role":"assistant","content":[{"type":"text","text":"Three changes are in. The iOS suite is still running, so I'll write the notes meanwhile."}]}}
+{"type":"user","uuid":"m-rel-@TURN@-m1","message":{"role":"user","content":"Another Claude session sent a message while you were working:\n<cross-session-message from=\"uds:/tmp/fixture-m1.sock\" from-name=\"iOS suite\">\nThe iOS suite **passes**: 412 tests in 9 minutes.\n\n- `ResumeTests` failed once and passed on the second run.\n- The crash on resume no longer happens on iOS 18.\n\nI kept the logs in `build/ios-412`.\n</cross-session-message>"}}
+{"type":"assistant","uuid":"m-rel-@TURN@-edit","message":{"id":"m-rel-@TURN@-edit","role":"assistant","content":[{"type":"tool_use","id":"m-rel-@TURN@-edit-t","name":"Edit","input":{"file_path":"RELEASE_NOTES.md","old_string":"# 4.12","new_string":"# 4.12\n\n- Search covers attachments\n- The app no longer crashes when it resumes"}}]}}
+{"type":"user","uuid":"m-rel-@TURN@-edit-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-rel-@TURN@-edit-t","is_error":false,"content":"The file RELEASE_NOTES.md has been updated successfully."}]}}
+{"type":"assistant","uuid":"m-rel-@TURN@-test","message":{"id":"m-rel-@TURN@-test","role":"assistant","content":[{"type":"tool_use","id":"m-rel-@TURN@-test-t","name":"Bash","input":{"command":"./scripts/check-notes RELEASE_NOTES.md","description":"Check the release notes"}}]}}
+{"type":"user","uuid":"m-rel-@TURN@-test-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-rel-@TURN@-test-t","is_error":false,"content":"All 2 entries link to a merged change."}]}}
+{"type":"user","uuid":"m-rel-@TURN@-m2","message":{"role":"user","content":"Another Claude session sent a message while you were working:\n<cross-session-message from=\"uds:/tmp/fixture-m2.sock\" from-name=\"Android suite\">\nOne of 388 Android tests fails: `SearchTest.findsAttachment`. It waits for the index two seconds, and the emulator took three. I raised the wait and it passes.\n</cross-session-message>"}}
+{"type":"assistant","uuid":"m-rel-@TURN@-c","message":{"id":"m-rel-@TURN@-c","role":"assistant","content":[{"type":"text","text":"4.12 is ready to tag: both suites pass and the notes cover all three changes."}]}}
+{"type":"result","uuid":"m-rel-@TURN@-end","subtype":"success","is_error":false,"result":"4.12 is ready to tag."}
+{"_end":true}
+JSON
+    chat atlas "Release notes" "$prompt"
+    agent=$(awk -F '\t' -v prompt="$prompt" '$1 == prompt { id = $2 } END { print id }' "$spawned")
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-rel-@TURN@-d","message":{"id":"m-rel-@TURN@-d","role":"assistant","content":[{"type":"text","text":"I'll have the three store listings checked side by side while I tag the build."}]}}
+{"type":"assistant","uuid":"m-rel-@TURN@-h1","message":{"id":"m-rel-@TURN@-h1","role":"assistant","content":[{"type":"tool_use","id":"m-rel-@TURN@-h1-t","name":"Agent","input":{"description":"Check the App Store listing","prompt":"Check the App Store listing.","subagent_type":"general-purpose","run_in_background":true}}]}}
+{"type":"system","subtype":"task_started","uuid":"m-rel-@TURN@-h1-s","task_id":"m-rel-@TURN@-h1-task","tool_use_id":"m-rel-@TURN@-h1-t","task_type":"local_agent","description":"Check the App Store listing"}
+{"type":"assistant","uuid":"m-rel-@TURN@-h2","message":{"id":"m-rel-@TURN@-h2","role":"assistant","content":[{"type":"tool_use","id":"m-rel-@TURN@-h2-t","name":"Agent","input":{"description":"Check the Play Store listing","prompt":"Check the Play Store listing.","subagent_type":"general-purpose","run_in_background":true}}]}}
+{"type":"system","subtype":"task_started","uuid":"m-rel-@TURN@-h2-s","task_id":"m-rel-@TURN@-h2-task","tool_use_id":"m-rel-@TURN@-h2-t","task_type":"local_agent","description":"Check the Play Store listing"}
+{"type":"assistant","uuid":"m-rel-@TURN@-h3","message":{"id":"m-rel-@TURN@-h3","role":"assistant","content":[{"type":"tool_use","id":"m-rel-@TURN@-h3-t","name":"Agent","input":{"description":"Check the website","prompt":"Check the website.","subagent_type":"general-purpose","run_in_background":true}}]}}
+{"type":"system","subtype":"task_started","uuid":"m-rel-@TURN@-h3-s","task_id":"m-rel-@TURN@-h3-task","tool_use_id":"m-rel-@TURN@-h3-t","task_type":"local_agent","description":"Check the website"}
+{"type":"user","uuid":"m-rel-@TURN@-m3","message":{"role":"user","content":"Another Claude session sent a message while you were working:\n<cross-session-message from=\"uds:/tmp/fixture-m3.sock\" from-name=\"iOS suite\">\nThe build is uploaded to TestFlight. Apple takes about ten minutes to process it, and I'll say when testers can install it.\n</cross-session-message>"}}
+{"type":"assistant","uuid":"m-rel-@TURN@-tag","message":{"id":"m-rel-@TURN@-tag","role":"assistant","content":[{"type":"tool_use","id":"m-rel-@TURN@-tag-t","name":"Bash","input":{"command":"git tag -s v4.12.0 -m 'Atlas 4.12' && git push origin v4.12.0","description":"Tag 4.12 and push the tag"}}]}}
+{"_sleep":3600}
+JSON
+    evidence cli agent send "$agent" "Tag it, and check the store listings" >/dev/null
+    sleep 4
+    rm -f -- "$frames"
+}
+
 # saved ID AGE DIRECTORY TITLE [PROMPT REPLY]...: a conversation Claude Code
 # keeps of DIRECTORY, last changed AGE ago, which no agent or pane has open.
 saved() {
@@ -413,7 +476,9 @@ case ${1:-} in
     live) cmd_live ;;
     decisions) cmd_decisions ;;
     timeline) cmd_timeline ;;
+    math) cmd_math ;;
     history) cmd_history ;;
+    agents) cmd_agents ;;
     stream) touch "$config/fixture-release.mobile-stream" ;;
-    *) sed -n '2,27p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,30p' "$0" >&2; exit 2 ;;
 esac

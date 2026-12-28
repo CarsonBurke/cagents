@@ -33,13 +33,14 @@ impl Sort {
 }
 
 /// What is known of the saved chats of an account being removed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::app) enum SavedChats {
     #[default]
     Counting,
     Counted(usize),
-    /// They couldn't be read, so none can be offered for copying.
-    Unknown,
+    /// They couldn't be read, so none can be offered for copying; carries the
+    /// reason why counting failed.
+    Unavailable(String),
 }
 
 /// The pane's own interface state.
@@ -728,7 +729,7 @@ fn turned_off<'a>(state: &State) -> Option<Element<'a, Message>> {
             design::caption(provider.label()).into(),
             crate::interaction::tooltip(
                 widget::button::link("Turn on")
-                    .font_size(design::TEXT_CAPTION as u16)
+                    .font_size(design::text_caption() as u16)
                     .padding(0)
                     .name(format!("Turn on {}", provider.label()))
                     .on_press(use_provider(provider, true)),

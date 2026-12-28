@@ -581,10 +581,7 @@ fn unfinished_run(member: &Member) -> bool {
 fn is_quiet(member: Option<&Member>) -> bool {
     member.is_some_and(|member| {
         !unfinished_run(member)
-            && matches!(
-                member.shown(),
-                Some(Shown::Exited | Shown::Reported(ActivityState::Idle))
-            )
+            && (member.exited || member.shown() == Some(Shown::Reported(ActivityState::Idle)))
     })
 }
 

@@ -21,6 +21,153 @@ mod console;
 /// The providers an agent can be spawned with: those with native chat.
 const CHOOSE_PROVIDER: &str = "Choose --provider claude, codex, agy, muse or omp";
 
+/// Resolves `--model` on `agent spawn` against the daemon's cached model
+/// catalog, inferring the provider when unambiguous. Falls back cleanly when
+/// talking to an older daemon that predates `models.catalog.v1`.
+fn resolve_spawn_model(
+    session: &mut Session,
+    raw_model: &str,
+    explicit_provider: Option<cagents::agent::Provider>,
+    caller_provider: Option<cagents::agent::Provider>,
+    account: Option<&cagents::account::AccountId>,
+) -> Result<(Option<cagents::agent::Provider>, Option<String>), AppError> {
+    let (prefix_provider, stripped) = cagents::model_catalog::split_provider_prefix(raw_model);
+    if let (Some(named), Some(expected)) = (prefix_provider, explicit_provider)
+        && named != expected
+    {
+        return Err(super::models::resolution_error(
+            cagents::model_catalog::Resolution::ProviderMismatch {
+                query: raw_model.to_owned(),
+                named,
+                expected,
+            },
+        ));
+    }
+    let scoped_provider = explicit_provider.or(prefix_provider);
+    // What the named account itself lists comes first. A short name only
+    // another account's list explains still becomes its full ID, which the
+    // daemon then warns that this account doesn't list.
+    if let Some(account) = account
+        // The list only advises; whether the account can start is the
+        // launch's to say.
+        && let Ok(Some(own)) = session.model_catalog(scoped_provider, Some(account.clone()))
+        && !matches!(
+            cagents::model_catalog::resolve(raw_model, scoped_provider, caller_provider, &own),
+            cagents::model_catalog::Resolution::NotFound { .. }
+        )
+    {
+        return resolve_spawn_model_in_report(raw_model, explicit_provider, caller_provider, &own);
+    }
+    let report = match session.model_catalog(scoped_provider, None) {
+        // With the provider named, the launch can judge the model.
+        Err(_) if scoped_provider.is_some() => None,
+        report => report?,
+    };
+    let Some(report) = report else {
+        // Older daemon without `models.catalog.v1`: honor an explicit
+        // `<provider>/<id>` prefix and otherwise pass the raw model through.
+        return match scoped_provider {
+            Some(p) => Ok((Some(p), Some(stripped.to_owned()))),
+            None if caller_provider.is_some() => Ok((None, Some(raw_model.to_owned()))),
+            None => Err(AppError::new("agent_request", CHOOSE_PROVIDER)),
+        };
+    };
+    resolve_spawn_model_in_report(raw_model, explicit_provider, caller_provider, &report)
+}
+
+/// The account `reference` names on `agent spawn` without `--provider`: one
+/// of the caller's own provider before any other's.
+fn resolve_spawn_account(
+    reference: cagents::account::reference::AccountRef,
+    caller_provider: Option<cagents::agent::Provider>,
+) -> Result<super::accounts::reference::Resolved, AppError> {
+    use cagents::account::reference::AccountRef;
+    if caller_provider.is_some() && matches!(reference, AccountRef::Name { provider: None, .. }) {
+        match super::accounts::reference::resolve(reference.clone(), caller_provider) {
+            Err(error) if error.kind == "unknown_account" => {}
+            settled => return settled,
+        }
+    }
+    super::accounts::reference::resolve(reference, None)
+}
+
+fn resolve_spawn_model_in_report(
+    raw_model: &str,
+    explicit_provider: Option<cagents::agent::Provider>,
+    caller_provider: Option<cagents::agent::Provider>,
+    report: &cagents::model_catalog::Report,
+) -> Result<(Option<cagents::agent::Provider>, Option<String>), AppError> {
+    use cagents::agent::Provider;
+    use cagents::model_catalog::{Resolution, resolve, split_provider_prefix};
+
+    let (prefix_provider, stripped) = split_provider_prefix(raw_model);
+    let scoped_provider = explicit_provider.or(prefix_provider);
+    // Claude Code takes its aliases and full IDs whether or not it lists them,
+    // so a Claude agent naming one means its own provider, even where another
+    // provider is the only one to list it. An ID a reseller lists with its
+    // vendor, such as `anthropic/claude-fable-5-1`, is the reseller's.
+    // `default` is the provider's choice.
+    if let Some(provider) = scoped_provider.or(caller_provider)
+        && (stripped == "default"
+            || scoped_provider.is_none()
+                && provider == Provider::Claude
+                && !stripped.contains(char::is_whitespace)
+                && cagents::chat::draft_model::claude_takes_unlisted(stripped)
+                && !(stripped.contains('/')
+                    && report
+                        .providers
+                        .iter()
+                        .flat_map(|listed| &listed.models)
+                        .any(|model| model.id.eq_ignore_ascii_case(stripped))))
+    {
+        return Ok((Some(provider), Some(stripped.to_owned())));
+    }
+    match resolve(raw_model, explicit_provider, caller_provider, report) {
+        Resolution::Resolved {
+            provider, model, ..
+        } => Ok((Some(provider), Some(model))),
+        // Oh My Pi picks the vendor itself for an ID several of them sell.
+        Resolution::Ambiguous { ref matches, .. }
+            if scoped_provider.or(caller_provider) == Some(Provider::Omp)
+                && matches.iter().all(|found| {
+                    found
+                        .id
+                        .rsplit_once('/')
+                        .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case(stripped))
+                }) =>
+        {
+            Ok((Some(Provider::Omp), Some(stripped.to_owned())))
+        }
+        err @ (Resolution::Ambiguous { .. } | Resolution::ProviderMismatch { .. }) => {
+            Err(super::models::resolution_error(err))
+        }
+        not_found @ Resolution::NotFound { provider, .. } => {
+            // When the caller explicitly named a provider (via `--provider`,
+            // `--account`, or `<provider>/...`), keep passing unlisted IDs
+            // through so full/unlisted provider IDs (e.g. Claude/Codex) and
+            // uncached catalogs continue working as before. So does an ID in
+            // the naming of the caller's own provider.
+            if let Some(provider) = scoped_provider.or(provider) {
+                return Ok((Some(provider), Some(stripped.to_owned())));
+            }
+            // When `--provider` was omitted from an agent session whose own
+            // provider has no cached catalog yet, preserve passthrough to the
+            // caller's provider. Otherwise surface the self-correcting error.
+            if let Some(cp) = caller_provider {
+                let caller_has_models = report
+                    .providers
+                    .iter()
+                    .find(|pm| pm.provider == cp)
+                    .is_some_and(|pm| !pm.models.is_empty());
+                if !caller_has_models {
+                    return Ok((Some(cp), Some(raw_model.to_owned())));
+                }
+            }
+            Err(super::models::resolution_error(not_found))
+        }
+    }
+}
+
 /// The harness the person set for new chats, for an agent spawned from no
 /// agent's session, and what is said when another stands in for it. The
 /// provider has to be named where they set none, or `snapshot`, the daemon's
@@ -254,6 +401,7 @@ fn summary_row(
     projects: &[ModelProject],
     stopped: &[AgentLost],
     going: &[(AgentId, String)],
+    exits: &[(AgentId, String)],
     taken_over: bool,
     detail: Detail,
 ) -> Value {
@@ -277,7 +425,7 @@ fn summary_row(
         .put("state", word(summary.state))
         .put("taken_over", taken_over)
         .put("run", summary.run)
-        .put("exit", exit_note(summary, stopped))
+        .put("exit", exit_note(summary, stopped, exits))
         .put("stopped", stopped_note(summary, stopped))
         .put("background", going_note(summary, going))
         .put(
@@ -305,6 +453,7 @@ fn list_human(
     projects: &[ModelProject],
     stopped: &[AgentLost],
     going: &[(AgentId, String)],
+    exits: &[(AgentId, String)],
     program: &str,
 ) -> String {
     use super::format;
@@ -344,7 +493,7 @@ fn list_human(
                 handles.name(summary.agent.id),
                 summary.agent.name.clone().unwrap_or_default(),
                 summary.agent.spec.provider.executable().into(),
-                match exit_note(summary, stopped) {
+                match exit_note(summary, stopped, exits) {
                     Some(exit) => {
                         format!("{} ({})", state_label(summary.state), format::plain(exit))
                     }
@@ -484,10 +633,37 @@ fn stopped_note<'a>(summary: &Summary, stopped: &'a [AgentLost]) -> Option<&'a s
 
 /// How the provider of `summary` ended, where that failed its run, as
 /// `agent status` says it.
-fn exit_note<'a>(summary: &Summary, stopped: &'a [AgentLost]) -> Option<&'a str> {
+fn exit_note<'a>(
+    summary: &Summary,
+    stopped: &'a [AgentLost],
+    exits: &'a [(AgentId, String)],
+) -> Option<&'a str> {
+    if summary.state != State::Failed {
+        return None;
+    }
     loss(summary, stopped)
-        .filter(|_| summary.state == State::Failed)
         .and_then(|lost| lost.exit.as_deref())
+        .or_else(|| {
+            exits
+                .iter()
+                .find(|(agent, _)| *agent == summary.agent.id)
+                .map(|(_, exit)| exit.as_str())
+        })
+}
+
+/// How the provider of `status` ended, when it is still the failed `run`
+/// listed for the agent and its diagnostic names a provider exit.
+fn failed_exit(status: &ObservedStatus, run: RunId) -> Option<String> {
+    if status.run.id != run || status.run.state != State::Failed {
+        return None;
+    }
+    status
+        .run
+        .result
+        .diagnostic
+        .as_deref()
+        .and_then(ProviderExit::said_in)
+        .map(|exit| exit.to_string())
 }
 
 fn loss<'a>(summary: &Summary, stopped: &'a [AgentLost]) -> Option<&'a AgentLost> {
@@ -564,6 +740,11 @@ fn taken_over_note(agents: &[String]) -> Option<String> {
         agents.join(", ")
     ))
 }
+
+/// How long an interrupt that was taken may wait for its turn to end, which
+/// is when what the agent left running is known, and how often it looks.
+const INTERRUPTED_TIMEOUT: Duration = Duration::from_secs(2);
+const INTERRUPTED_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Said of a prompt to an agent whose last run was interrupted.
 const WENT_ON: &str = "Its last run was cut off, and some of that work may already be done. This prompt goes on from there.";
@@ -1491,6 +1672,23 @@ impl Session {
         )
     }
 
+    /// The models `provider` or `account` last offered, or `None` from a
+    /// daemon that predates the question.
+    fn model_catalog(
+        &mut self,
+        provider: Option<cagents::agent::Provider>,
+        account: Option<cagents::account::AccountId>,
+    ) -> Result<Option<cagents::model_catalog::Report>, AppError> {
+        let authority = self.context.authority.clone();
+        let report =
+            super::models::fetch_report(self.client()?, authority, provider, account, false);
+        if report.is_err() {
+            // A late reply must not answer this session's next request.
+            self.connection = None;
+        }
+        report
+    }
+
     /// Why agents the caller may read stopped, where the daemon knows, or
     /// `None` if it couldn't say. One that predates the question knows of
     /// none, rather than have every listing say so until it is updated. A run
@@ -1517,6 +1715,20 @@ impl Session {
             self.summaries = Some(summaries);
         }
         Ok(self.summaries.as_deref().unwrap_or_default())
+    }
+
+    /// How many agent slots are currently held across the daemon, and how many
+    /// of those are unacknowledged interrupted runs. `None` on older daemons
+    /// or when the read fails.
+    fn slot_occupancy(&mut self) -> Option<cagents::agent_execution::concurrency::SlotOccupancy> {
+        let authority = self.context.authority.clone();
+        match self.client().ok()?.agent_slots(authority) {
+            Ok(occupancy) => occupancy,
+            Err(_) => {
+                self.connection = None;
+                None
+            }
+        }
     }
 
     /// How to name agents and runs, among the caller's open ones and `also`.
@@ -1714,11 +1926,57 @@ impl Session {
         self.listed()
             .into_iter()
             .filter(|member| {
-                member
-                    .session
-                    .delegation
-                    .as_ref()
-                    .is_some_and(|delegation| agents.contains(&delegation.agent))
+                let id = member.session.delegation.as_ref().map_or_else(
+                    || AgentId::from_uuid(member.session.id.as_uuid()),
+                    |delegation| delegation.agent,
+                );
+                agents.contains(&id)
+            })
+            .collect()
+    }
+
+    /// [`Self::members`] over the connection there is, each read answered by
+    /// `deadline`. A read that fails ends that connection, and without one
+    /// this reads nothing rather than start a service for it.
+    fn members_before(&mut self, agents: &[AgentId], deadline: Option<Instant>) -> Vec<Member> {
+        let authority = self.context.authority.clone();
+        let Some(client) = self.connection.as_mut() else {
+            return Vec::new();
+        };
+        let listed =
+            client.agent_before(authority.clone(), Operation::Sessions(Scope::All), deadline);
+        let mut listing = match listed {
+            Ok(Reply::Sessions(listing)) => listing,
+            Ok(_) => return Vec::new(),
+            Err(error) => {
+                tracing::debug!(%error, "cannot read what each agent is doing");
+                // Its reply may still come, and is no answer to what is asked next.
+                self.connection = None;
+                return Vec::new();
+            }
+        };
+        match client.agent_standings_before(authority, deadline) {
+            Ok(standings) => super::sessions::tell_standings(
+                &mut listing.caller,
+                &mut listing.sessions,
+                &standings,
+            ),
+            Err(error) => {
+                tracing::debug!(%error, "cannot read what each agent is doing");
+                // Its reply may still come, and is no answer to what is asked next.
+                self.connection = None;
+            }
+        }
+        listing
+            .caller
+            .into_iter()
+            .chain(listing.sessions)
+            .filter(|member| {
+                let id = member.session.delegation.as_ref().map_or_else(
+                    || AgentId::from_uuid(member.session.id.as_uuid()),
+                    |delegation| delegation.agent,
+                );
+                agents.contains(&id)
             })
             .collect()
     }
@@ -2184,40 +2442,107 @@ pub(super) fn execute_with_context(
                 || std::env::current_dir().map_err(|e| AppError::new("target", e)),
             )?;
             let caller_view = caller.as_ref().and_then(|caller| caller.view_scope.clone());
+            let caller_provider = caller.as_ref().and_then(|caller| caller.provider);
             // An agent's own mode bounds what it starts, whatever its person
             // set for their new chats.
-            let from_agent = caller
-                .as_ref()
-                .is_some_and(|caller| caller.provider.is_some());
+            let from_agent = caller_provider.is_some();
+
+            // Resolve `--account` early when `--provider` is omitted so an
+            // unambiguous account (such as `--account plan4` or
+            // `--account codex/carsonburke22`) can also infer the provider.
+            let (account_provider, resolved_account) = match (provider, account) {
+                (Some(explicit), reference @ Some(_)) => (
+                    Some(explicit),
+                    super::accounts::reference::resolve_optional(reference, Some(explicit))?,
+                ),
+                (None, Some(reference)) => {
+                    let resolved = resolve_spawn_account(reference, caller_provider)?;
+                    let inferred = cagents::agent::Provider::ALL.into_iter().find(|p| {
+                        resolved
+                            .id
+                            .as_str()
+                            .strip_prefix(p.executable())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                    });
+                    (inferred, Some(resolved.id))
+                }
+                (_, None) => (None, None),
+            };
+            let explicit_provider = provider.or(account_provider);
+
+            // Resolve `--model` against the daemon's cached model catalog
+            // (supporting exact IDs, `<provider>/<id>`, and short family names
+            // like `neon` or `astra`, and inferring `--provider` when
+            // unambiguous).
+            let (model_provider, model) = match model {
+                Some(raw_model) => resolve_spawn_model(
+                    &mut session,
+                    &raw_model,
+                    explicit_provider,
+                    caller_provider,
+                    resolved_account.as_ref(),
+                )?,
+                None => (None, None),
+            };
+
             // The agent runs as a native conversation, so a provider cagents
             // has no native chat for, named or the caller's own, is refused.
-            let (provider, stand_in) = match provider.or(caller.and_then(|caller| caller.provider))
-            {
-                Some(provider) if provider.has_native_chat() => (provider, None),
-                Some(provider) => {
-                    return Err(AppError::new(
-                        "agent_request",
-                        format!("{} {CHOOSE_PROVIDER}", provider.native_chat_refusal()),
-                    ));
+            let portable_permission = permission_mode
+                .as_deref()
+                .and_then(cagents::agent_execution::permission::PortablePermission::parse);
+            let (provider, stand_in) =
+                match explicit_provider.or(model_provider).or(caller_provider) {
+                    Some(provider) if provider.has_native_chat() => (provider, None),
+                    Some(provider) => {
+                        return Err(AppError::new(
+                            "agent_request",
+                            format!("{} {CHOOSE_PROVIDER}", provider.native_chat_refusal()),
+                        ));
+                    }
+                    // An account or a provider's own permission mode without a
+                    // provider asks for no provider in particular; a portable level
+                    // (`read-only`, `ask`, `edit`, `full`) applies to the chosen
+                    // default harness.
+                    None if resolved_account.is_some()
+                        || (permission_mode.is_some() && portable_permission.is_none()) =>
+                    {
+                        return Err(AppError::new("agent_request", CHOOSE_PROVIDER));
+                    }
+                    None => chosen_harness(&session.accounts()?)?,
+                };
+
+            let permission_mode = match (permission_mode, portable_permission) {
+                (Some(_), Some(portable)) => Some(
+                    portable
+                        .resolve(provider)
+                        .map_err(|message| AppError::new("agent_request", message))?
+                        .to_owned(),
+                ),
+                (Some(mode), None) => {
+                    if let Err(message) = provider.check_permission_mode(&mode) {
+                        return Err(AppError::new(
+                            "agent_request",
+                            format!(
+                                "{message}, or a portable level: {}",
+                                cagents::agent_execution::permission::PortablePermission::NAMES
+                                    .join(", ")
+                            ),
+                        ));
+                    }
+                    Some(mode)
                 }
-                // An account, model or permission mode is one provider's, so
-                // naming one without it asks for no provider in particular.
-                None if account.is_some() || model.is_some() || permission_mode.is_some() => {
-                    return Err(AppError::new("agent_request", CHOOSE_PROVIDER));
+                (None, _) => {
+                    // A daemon from before it started agents on the person's
+                    // defaults would start this one in the provider's own mode
+                    // unsaid.
+                    if !from_agent && !session.client()?.supports(Capability::StartAgent) {
+                        fixed_permission_mode(&session.accounts()?, provider)?
+                    } else {
+                        None
+                    }
                 }
-                None => chosen_harness(&session.accounts()?)?,
             };
-            // A daemon from before it started agents on the person's defaults
-            // would start this one in the provider's own mode unsaid.
-            let permission_mode = if permission_mode.is_none()
-                && !from_agent
-                && !session.client()?.supports(Capability::StartAgent)
-            {
-                fixed_permission_mode(&session.accounts()?, provider)?
-            } else {
-                permission_mode
-            };
-            let account = super::accounts::reference::resolve_optional(account, Some(provider))?;
+            let account = resolved_account;
             let request = Submit {
                 name,
                 destination: Destination::New(Spec {
@@ -2405,11 +2730,29 @@ pub(super) fn execute_with_context(
                     Some((agent, super::sessions::left_going(member, now)?))
                 })
                 .collect();
+            // A failed run whose crash was already settled, or happened before
+            // the chat reported work, is absent from `stopped`; its own status
+            // still carries how its provider ended.
+            let exits: Vec<(AgentId, String)> = summaries
+                .iter()
+                .filter(|summary| {
+                    summary.state == State::Failed && exit_note(summary, &stopped, &[]).is_none()
+                })
+                .filter_map(|summary| {
+                    let status = session
+                        .call(Operation::Status(summary.agent.id))
+                        .and_then(status_reply)
+                        .ok()?;
+                    let exit = failed_exit(&status, summary.run)?;
+                    Some((summary.agent.id, exit))
+                })
+                .collect();
             let mut human = list_human(
                 &summaries,
                 &projects,
                 &stopped,
                 &going,
+                &exits,
                 &super::format::program(),
             );
             if unknown {
@@ -2442,7 +2785,9 @@ pub(super) fn execute_with_context(
                 .iter()
                 .map(|summary| {
                     let taken_over = taken_over.contains(&summary.agent.id);
-                    summary_row(summary, &projects, &stopped, &going, taken_over, detail)
+                    summary_row(
+                        summary, &projects, &stopped, &going, &exits, taken_over, detail,
+                    )
                 })
                 .collect();
             let mut data = match detail {
@@ -2511,6 +2856,17 @@ pub(super) fn execute_with_context(
                 data["withdrawn"] = json!(interrupted.withdrawn);
                 data["next"] = json!(interrupted.next);
             }
+            let member = once_interrupted(
+                |deadline| session.members_before(&[agent], Some(deadline)).pop(),
+                INTERRUPTED_INTERVAL,
+                INTERRUPTED_TIMEOUT,
+            );
+            tell_left_running(
+                &mut human,
+                &mut data,
+                member.as_ref(),
+                super::sessions::now_ms(),
+            );
             Ok(CommandOutput {
                 command: "agent.interrupt",
                 data,
@@ -2818,6 +3174,16 @@ fn status(
         now,
     );
     let mut data = status.data();
+    if status.run.state == State::Accepted
+        && status.run.result.diagnostic.as_deref() == Some(cagents::agent_execution::WAITS_FOR_SLOT)
+        && let Some(occupancy) = session.slot_occupancy()
+    {
+        data["slots"] = json!(occupancy);
+        if let Some(note) = slot_wait_note(Some(occupancy)) {
+            human.push('\n');
+            human.push_str(&note);
+        }
+    }
     data["timed_out"] = json!(false);
     standing_json(&mut data, member, now);
     if status.run.state.is_terminal() {
@@ -2947,6 +3313,66 @@ fn interrupted_queue(
     said
 }
 
+/// The interrupted agent as `read` finds it once its turn has ended, or as it
+/// is after `timeout`. One at rest with nothing left running is read twice in
+/// a row: Codex is asked what still runs only as the turn ends. `read` is
+/// given when to answer by. Once it can't, the agent is as it was read last,
+/// or `None` if it never was, which is no failure of the interrupt.
+fn once_interrupted(
+    mut read: impl FnMut(Instant) -> Option<Member>,
+    interval: Duration,
+    timeout: Duration,
+) -> Option<Member> {
+    use cagents::agent::{ActivityState, standing::Standing};
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    let mut rested = false;
+    loop {
+        let Some(member) = read(deadline) else {
+            return last;
+        };
+        let ending = match member.session.state {
+            // Other work that goes on, such as a message that ran next, is
+            // not waited for. Any other standing leaves the turn in doubt:
+            // a saved request is named ahead of a turn told to stop, and a
+            // daemon that predates standings names none.
+            ActivityState::Working => member.standing != Some(Standing::Working),
+            ActivityState::Background => true,
+            _ => false,
+        };
+        let known = !ending && (member.background.is_some() || rested);
+        if known || Instant::now() + interval >= deadline {
+            return Some(member);
+        }
+        rested = !ending;
+        last = Some(member);
+        thread::sleep(interval);
+    }
+}
+
+/// Adds what an interrupted agent left running, or that its turn hasn't ended,
+/// in the words and fields of `agent status`.
+fn tell_left_running(human: &mut String, data: &mut Value, member: Option<&Member>, now: u64) {
+    use cagents::agent_execution::directory::Shown;
+    let Some(member) = member else {
+        return;
+    };
+    if member.shown() == Some(Shown::Stopping)
+        && let Some(line) = provider_line(member)
+    {
+        human.push('\n');
+        human.push_str(line);
+    }
+    if let Some(standing) = member.standing {
+        data["standing"] = json!(standing.name());
+    }
+    if let Some(left) = super::sessions::left_going(member, now) {
+        human.push('\n');
+        human.push_str(&left);
+        data["background"] = json!(left);
+    }
+}
+
 /// Adds to a follow-up's `output` the settings it changed, after the first
 /// line, which readers of the output parse.
 fn add_settings(
@@ -2957,7 +3383,6 @@ fn add_settings(
     output.human = with_second_line(&output.human, &settings_line(name, applied));
     output.data["settings"] = json!(applied);
 }
-
 /// What an agent's settings are now, and when they apply.
 fn settings_line(name: &str, applied: &cagents::agent_execution::AppliedSettings) -> String {
     let mut parts = vec![match &applied.model {
@@ -3318,14 +3743,39 @@ fn limit_message(
     } else {
         text.push_str("\nRetry once a run finishes.");
     }
-    if refusal
+    let named_interrupted = refusal
         .holders
         .iter()
-        .any(|holder| holder.state == State::Interrupted)
-    {
+        .filter(|holder| holder.state == State::Interrupted)
+        .count();
+    let exact_yours = refusal.yours == refusal.holders.len();
+    let all_yours = refusal.running <= refusal.yours;
+    let your_interrupted = if !exact_yours && all_yours {
+        refusal.interrupted
+    } else {
+        named_interrupted
+    };
+    if your_interrupted > 0 {
         text.push_str(&format!(
             " Use `{program} agent close --interrupted` to close your interrupted agents, or go on with one, in the slot it holds, with `{program} agent send AGENT PROMPT`."
         ));
+    }
+    if refusal.interrupted > your_interrupted {
+        let occupancy = cagents::agent_execution::concurrency::SlotOccupancy {
+            running: refusal.running,
+            limit: refusal.limit,
+            interrupted: refusal.interrupted,
+            your_interrupted,
+        };
+        let note = if exact_yours || all_yours {
+            slot_wait_note(Some(occupancy))
+        } else {
+            occupancy.interrupted_note()
+        };
+        if let Some(note) = note {
+            text.push('\n');
+            text.push_str(&note);
+        }
     }
     text
 }
@@ -3423,21 +3873,72 @@ fn waits_for_slot(start: &cagents::agent_execution::Start, run: &Run) -> bool {
         && run.result.diagnostic.as_deref() == Some(WAITS_FOR_SLOT)
 }
 
+/// Explains when interrupted runs hold agent slots (the caller's own, other
+/// sessions', or both). Returns `None` when none are interrupted or occupancy
+/// is unavailable.
+fn slot_wait_note(
+    occupancy: Option<cagents::agent_execution::concurrency::SlotOccupancy>,
+) -> Option<String> {
+    let occupancy = occupancy?;
+    if occupancy.interrupted == 0 {
+        return None;
+    }
+    let yours = occupancy.your_interrupted;
+    let others = occupancy.other_interrupted();
+    let (count, verb, run_noun) = if occupancy.interrupted == 1 {
+        ("1".to_owned(), "is", "an interrupted run")
+    } else {
+        (occupancy.interrupted.to_string(), "are", "interrupted runs")
+    };
+    Some(match (yours, others) {
+        (0, _) => {
+            let where_phrase = if occupancy.interrupted == 1 {
+                "in another session"
+            } else {
+                "in other sessions"
+            };
+            format!(
+                "{count} of {} agent slots {verb} held by {run_noun} {where_phrase}. Interrupted runs keep their slots until their owner acknowledges them or closes those agents.",
+                occupancy.limit
+            )
+        }
+        (_, 0) => format!(
+            "{count} of {} agent slots {verb} held by {run_noun} of yours. Interrupted runs keep their slots until acknowledged or their agents are closed.",
+            occupancy.limit
+        ),
+        (yours, others) => format!(
+            "{count} of {} agent slots {verb} held by {run_noun} ({yours} yours, {others} in other sessions). Interrupted runs keep their slots until acknowledged or their agents are closed.",
+            occupancy.limit
+        ),
+    })
+}
+
 /// What shows and frees the slots a run waits for. An interrupted run whose
 /// process may still be running keeps its slot until its owner says so, so
 /// waiting frees none of those.
-fn slot_steps(program: &str, summaries: &[Summary]) -> Vec<(String, &'static str)> {
+fn slot_steps(
+    program: &str,
+    summaries: &[Summary],
+    occupancy: Option<cagents::agent_execution::concurrency::SlotOccupancy>,
+) -> Vec<(String, &'static str)> {
     let mut steps = vec![(
         format!("{program} agent list"),
         "shows your agents and their runs",
     )];
-    if summaries
-        .iter()
-        .any(|summary| summary.state == State::Interrupted)
-    {
+    let has_own_interrupted = occupancy.is_some_and(|slots| slots.your_interrupted > 0)
+        || summaries
+            .iter()
+            .any(|summary| summary.state == State::Interrupted);
+    if has_own_interrupted {
         steps.push((
             format!("{program} agent close --interrupted"),
             "closes your interrupted agents, which can keep slots until then",
+        ));
+    }
+    if occupancy.is_some_and(|slots| slots.other_interrupted() > 0) {
+        steps.push((
+            format!("{program} ls"),
+            "shows open sessions across cagents",
         ));
     }
     steps
@@ -3575,19 +4076,25 @@ fn acceptance(
             "waits for this prompt, whatever waits behind it",
         ));
     }
-    let waits = super::human_output()
-        && start
-            .as_ref()
-            .is_some_and(|start| waits_for_slot(start, &accepted.run));
+    let waits_slot = start
+        .as_ref()
+        .is_some_and(|start| waits_for_slot(start, &accepted.run));
+    let occupancy = waits_slot.then(|| session.slot_occupancy()).flatten();
+    let waits = super::human_output() && waits_slot;
     if waits {
+        if interrupts {
+            human.push_str(". Nothing was stopped");
+        }
+        if let Some(note) = slot_wait_note(occupancy) {
+            human.push('\n');
+            human.push_str(&note);
+        }
         // Without the list the first step still shows it.
         steps.extend(slot_steps(
             &program,
             session.summaries().unwrap_or_default(),
+            occupancy,
         ));
-        if interrupts {
-            human.push_str(". Nothing was stopped");
-        }
     }
     if !steps.is_empty() {
         human.push('\n');
@@ -3608,6 +4115,9 @@ fn acceptance(
         "retried": retried,
         "idempotency_key": key,
     });
+    if let Some(slots) = occupancy {
+        data["slots"] = json!(slots);
+    }
     if wait.wait {
         let waited = session
             .wait(&[WaitTarget::Run(accepted.run.id)], false, wait.timeout)

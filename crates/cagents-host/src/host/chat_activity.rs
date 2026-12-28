@@ -193,6 +193,11 @@ pub(super) fn waiting_work(
     // Listing them reads the host's own state, so not under this lock.
     let live = agent_execution::live_sessions(host);
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let slot_occupancy = runs
+        .iter()
+        .any(|run| run.waits == crate::chat::waiting_work::For::Slot)
+        .then(|| store.slot_occupancy(&Origin::User).ok())
+        .flatten();
     let mut entries = Vec::with_capacity(runs.len());
     // The courier lets what the person wrote go before any message, which
     // whatever is behind the message then waits for too.
@@ -218,6 +223,7 @@ pub(super) fn waiting_work(
             (person.then_some(Sender::Person), run.prompt)
         };
         text.truncate(text.floor_char_boundary(TEXT_BYTES));
+        let slots = slot_occupancy.filter(|_| run.waits == crate::chat::waiting_work::For::Slot);
         entries.push(Entry {
             id: run.id.as_uuid(),
             from,
@@ -225,6 +231,7 @@ pub(super) fn waiting_work(
             files: run.files,
             waits: run.waits,
             after_person,
+            slots,
         });
     }
     Ok(entries)

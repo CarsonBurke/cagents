@@ -699,6 +699,15 @@ impl Handle {
             Owner::Remote(remote) => remote.accepts_owner_frames(),
         }
     }
+    /// How to word that frame so that the conversation shows it as that.
+    pub fn task_frame(&self) -> crate::agent_execution::mailbox::TaskFrame {
+        use crate::agent_execution::mailbox::TaskFrame;
+        match &self.0 {
+            Owner::Local(_) => TaskFrame::Short,
+            Owner::Remote(remote) if remote.accepts_task_frames() => TaskFrame::Short,
+            Owner::Remote(_) => TaskFrame::Earlier,
+        }
+    }
     /// Whether the conversation shows what cagents itself sends it as a
     /// message from cagents ([`crate::agent_execution::mailbox::Party::cagents`]).
     pub fn accepts_cagents_frames(&self) -> bool {
@@ -763,6 +772,16 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => Ok(local.compaction_outcome(request)),
             Owner::Remote(remote) => remote.compaction_outcome(request),
+        }
+    }
+
+    /// Dispatches [`Command::SendQueuedNow`] only if the actor still holds its
+    /// queue solely for a usage limit, failing with [`Rejection::Refused`] if a
+    /// concurrent reader Stop upgraded the hold before dispatch.
+    pub fn send_limit_held_queue_now(&self) -> Result<(), Rejection> {
+        match &self.0 {
+            Owner::Local(local) => local.send_limit_held_queue_now(),
+            Owner::Remote(remote) => remote.send_limit_held_queue_now(),
         }
     }
 
@@ -871,6 +890,22 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.try_close_if_idle_for_resume(generation, detached),
             Owner::Remote(remote) => remote.try_close_if_idle_for_resume(generation, detached),
+        }
+    }
+    /// As [`Self::try_close_if_idle_for_resume`], signaling that the caller is
+    /// taking custody of any usage-limit-held queue to carry onto a successor.
+    pub fn try_close_if_idle_for_resume_carrying_limit_queue(
+        &self,
+        generation: u64,
+        detached: crate::daemon::owned_children::DetachedWork,
+    ) -> Result<IdleCloseOutcome, String> {
+        match &self.0 {
+            Owner::Local(local) => {
+                local.try_close_if_idle_for_resume_with(generation, detached, true)
+            }
+            Owner::Remote(remote) => {
+                remote.try_close_if_idle_for_resume_carrying_limit_queue(generation, detached)
+            }
         }
     }
     pub fn check_update_readiness(&self) -> Result<UpdateReadiness, String> {
@@ -983,6 +1018,25 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.stop_task(item),
             Owner::Remote(remote) => remote.stop_task(item),
+        }
+    }
+    /// Whether the conversation's owner knows [`Self::branch_before`].
+    pub fn branches_before(&self) -> bool {
+        match &self.0 {
+            Owner::Local(_) => true,
+            Owner::Remote(remote) => remote.state().branches_before,
+        }
+    }
+    /// Starts a conversation called `name` that holds what came before the
+    /// reader's message `item`, and waits for it: the snapshot's `forked`
+    /// then names it. Making it can take a minute.
+    pub fn branch_before(&self, item: String, name: String) -> Result<(), Rejection> {
+        if !self.branches_before() {
+            return Err(Rejection::Refused(crate::chat::BRANCHES_ELSEWHERE.into()));
+        }
+        match &self.0 {
+            Owner::Local(local) => local.branch_before(item, name),
+            Owner::Remote(remote) => remote.branch_before(item, name),
         }
     }
     pub fn update_native_source(
@@ -1448,6 +1502,26 @@ impl Handle {
             Owner::Remote(remote) => remote.exited_recovery_queue(),
         }
     }
+    /// Strictly reads the recovery queue observed at verified exit without
+    /// deleting or mutating any files or in-memory state.
+    pub fn read_carried_limit_queue(&self) -> Result<Vec<chat::QueuedMessage>, String> {
+        match &self.0 {
+            Owner::Local(local) => local.read_carried_limit_queue(),
+            Owner::Remote(remote) => remote.read_exited_recovery_queue_strict(),
+        }
+    }
+    /// Clears the retired actor's recovery queue copy once custody has durably
+    /// moved into `exited_queue_archive`: clears the in-memory copy for local
+    /// actors and clears `.final-queue` / receipt metadata for retained actors.
+    pub fn clear_retired_recovery_queue(&self) -> Result<(), String> {
+        match &self.0 {
+            Owner::Local(local) => {
+                local.clear_exited_recovery_queue();
+                Ok(())
+            }
+            Owner::Remote(remote) => remote.clear_retired_recovery_queue(),
+        }
+    }
     pub fn failure(&self) -> Option<String> {
         match &self.0 {
             Owner::Local(local) => local.failure(),
@@ -1627,6 +1701,26 @@ impl Handle {
             }
         }
     }
+    /// Whether the provider currently holds locally buffered user messages
+    /// solely because of a usage limit.
+    pub fn limit_held_queue(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.limit_held_queue(),
+            Owner::Remote(remote) => remote.state().limit_held_queue,
+        }
+    }
+    /// Whether an account-limit move may proceed: either [`Self::takes_courier`]
+    /// holds, or the conversation is idle and ready with a queue held solely
+    /// for a usage limit.
+    pub fn takes_courier_for_limit_move(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.takes_courier_for_limit_move(),
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                state.idle && (!state.queued_input || state.limit_held_queue)
+            }
+        }
+    }
     /// How the courier may give the conversation messages now: to start a
     /// turn while it [takes the courier](Self::takes_courier), or steered
     /// into a running turn its agent takes messages into, with nothing the
@@ -1737,6 +1831,16 @@ impl Handle {
                 }
                 seen.as_ref().and_then(|(_, mode)| mode.clone())
             }
+        }
+    }
+
+    /// Whether the permission mode is known to say all that the conversation may
+    /// not do; see [`Adapter::mode_tells_all`](crate::chat::protocol::Adapter::mode_tells_all).
+    /// Only Codex can have more to it, which never runs in a helper.
+    pub fn mode_tells_all(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.mode_tells_all(),
+            Owner::Remote(_) => false,
         }
     }
 
@@ -2071,6 +2175,15 @@ impl Handle {
     pub fn fixture_lose_helper(&self) {
         match &self.0 {
             Owner::Remote(remote) => remote.publish_lost("fixture", true),
+            Owner::Local(_) => panic!("only a retained actor has a helper"),
+        }
+    }
+    /// Forget what the closed conversation left here, as if its helper had
+    /// retired without publishing it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_forget_end(&self) {
+        match &self.0 {
+            Owner::Remote(remote) => remote.forget_end_fixture(),
             Owner::Local(_) => panic!("only a retained actor has a helper"),
         }
     }

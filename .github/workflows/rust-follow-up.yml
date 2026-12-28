@@ -6,13 +6,27 @@ name: Rust lane follow-up
 # 2. Reruns failed/unacquired lanes when every failure in the run was caused
 #    by GitHub taking the runner away (shutdown signal / exit 143 or no
 #    machine acquired), bounded to at most two retries (run_attempt < 3) and
-#    skipped when a newer full Rust run on main is already active or green.
+#    skipped when a newer full Rust run on main is already active or green. A
+#    lane whose machine went silent is rerun only once.
+# 3. Unless it reran them, cancels the release run that qualify-main.yml started
+#    for a commit whose tests failed, as it would hold up the next commit's for
+#    nothing. Last, since no workflow hears of the rerun, so none would build the
+#    commit again.
+# 4. Cancels a run whose lane lost its machine once the lane's step is well past its
+#    own limit, which only that machine would have kept. GitHub gives such a lane up
+#    after 50 minutes or so, and it holds one of main's two places meanwhile. It looks
+#    whenever a run of main is asked for or ends. It does 2 and 3 for the run itself, as
+#    GitHub may start no workflow for what a workflow's token did, and one that did
+#    start could not tell it from a run that a person cancelled.
+# A run that a person cancelled is not rerun, unless a machine of it was lost as well:
+# that one never answers, so 4 can find the run still going and rerun its lane once.
 # Runs no checked-out code and holds no secrets.
 on:
   workflow_run:
     workflows:
       - Rust
     types:
+      - requested
       - completed
     branches:
       - main
@@ -23,10 +37,118 @@ permissions:
   issues: write
 
 jobs:
-  follow-up:
-    name: Report retried tests and retry lost runners
+  free:
+    name: Free a place that a lost machine holds
+    # One is cancelled while it waits when a newer one is asked for, which looks too.
     if: >-
       github.event.workflow_run.head_branch == 'main'
+      && github.event.workflow_run.head_repository.id == github.repository_id
+      && !(github.event.action == 'completed' && github.event.workflow_run.conclusion == 'cancelled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # One at a time, so that no two cancel the same run.
+    concurrency:
+      group: rust-free-place
+    outputs:
+      run: ${{ steps.free.outputs.run }}
+      lost: ${{ steps.free.outputs.lost }}
+    steps:
+      - name: Cancel a run of main that only lost machines hold
+        id: free
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          from datetime import datetime, timedelta, timezone
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+
+          repo = os.environ["REPOSITORY"]
+          workflow = ".github/workflows/rust.yml"
+          # Between a step's limit and what counts as a lost machine.
+          grace = timedelta(minutes=3)
+          wait = float(os.environ.get("WAIT_SECONDS", "10"))
+
+          def gh(path, *options):
+              return subprocess.check_output(["gh", "api", *options, path]).decode("utf-8")
+
+          def limits(text):
+              """The minutes each step of the workflow may take, by the name of the steps that say."""
+              found = {}
+              for step in re.split(r"(?m)^      - ", text)[1:]:
+                  name = re.match(r"name: (.+)", step)
+                  limit = re.search(r"(?m)^        timeout-minutes: (\d+)[ ]*$", step)
+                  if name:
+                      found.setdefault(name[1].strip(), []).append(int(limit[1]) if limit else None)
+              return {name: of[0] for name, of in found.items() if len(of) == 1 and of[0]}
+
+          def lost(job, limit_of, now):
+              return any(
+                  step["status"] == "in_progress" and step.get("started_at") and step["name"] in limit_of
+                  and now >= datetime.fromisoformat(step["started_at"].replace("Z", "+00:00"))
+                  + timedelta(minutes=limit_of[step["name"]]) + grace
+                  for step in job.get("steps") or []
+              )
+
+          def ended(run, tries):
+              """The run's record once it has ended, or None."""
+              for _ in range(tries):
+                  time.sleep(wait)
+                  record = json.loads(gh(f"repos/{repo}/actions/runs/{run['id']}"))
+                  if record["status"] == "completed":
+                      return record
+              return None
+
+          runs = json.loads(gh(f"repos/{repo}/actions/workflows/rust.yml/runs?branch=main&event=push&status=in_progress&per_page=20"))
+          for run in sorted(runs["workflow_runs"], key=lambda run: run["id"]):
+              if (run["event"], run["head_branch"], run["status"], run["path"]) != ("push", "main", "in_progress", workflow) \
+                      or str((run.get("head_repository") or {}).get("id")) != os.environ["REPOSITORY_ID"]:
+                  continue
+              jobs = json.loads(gh(f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"))["jobs"]
+              going = [job for job in jobs if job["status"] != "completed"]
+              if not any(step["status"] == "in_progress" for job in going for step in job.get("steps") or []):
+                  continue
+              limit_of = limits(gh(f"repos/{repo}/contents/{workflow}?ref={run['head_sha']}", "-H", "Accept: application/vnd.github.raw"))
+              now = datetime.now(timezone.utc)
+              gone = [job for job in going if lost(job, limit_of, now)]
+              if not gone:
+                  continue
+              names = ", ".join(job["name"] for job in gone)
+              if len(gone) < len(going):
+                  # Cancelling would throw away what the others are about to say.
+                  print(f"Rust run {run['id']} has a lost machine ({names}); waiting for the lanes still at work.")
+                  continue
+              print(f"Cancelling Rust run {run['id']}, which only lost machines hold: {names}.", flush=True)
+              # A machine that is only slow can still end its lane; a lost one never answers.
+              record = None
+              for how, tries in (("cancel", 6), ("force-cancel", 30)):
+                  asked = subprocess.run(["gh", "api", "--method", "POST", f"repos/{repo}/actions/runs/{run['id']}/{how}"])
+                  record = ended(run, tries)
+                  if record:
+                      break
+                  print(f"It goes on after {how}" + (", which GitHub refused." if asked.returncode else "."))
+              if not record:
+                  raise SystemExit(f"Rust run {run['id']} could not be cancelled; the next event tries again.")
+              if record["conclusion"] != "success":
+                  kept = ("id", "run_number", "run_attempt", "html_url", "run_started_at", "conclusion", "event", "display_title", "head_sha")
+                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                      output.write("run=" + json.dumps({name: record[name] for name in kept}) + "\n")
+                      output.write("lost=" + json.dumps([job["id"] for job in gone]) + "\n")
+              # The next event looks after another one.
+              break
+          PY
+
+  follow-up:
+    name: Report retried tests, retry lost runners and stop useless builds
+    if: >-
+      github.event.action == 'completed'
+      && github.event.workflow_run.head_branch == 'main'
       && github.event.workflow_run.head_repository.id == github.repository_id
       && (github.event.workflow_run.event == 'workflow_run' || github.event.workflow_run.event == 'push')
       && (github.event.workflow_run.conclusion == 'success'
@@ -34,18 +156,22 @@ jobs:
       || github.event.workflow_run.conclusion == 'cancelled')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    steps:
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPOSITORY: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
+      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      RUN_URL: ${{ github.event.workflow_run.html_url }}
+      RUN_STARTED_AT: ${{ github.event.workflow_run.run_started_at || github.event.workflow_run.created_at }}
+      RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+      RUN_EVENT: ${{ github.event.workflow_run.event }}
+      DISPLAY_TITLE: ${{ github.event.workflow_run.display_title }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      # The jobs whose machine was lost, of a run cancelled for that.
+      LOST: ""
+    steps: &follow-up
       - name: Report tests that passed only on the second try
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
-          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-          RUN_URL: ${{ github.event.workflow_run.html_url }}
-          RUN_STARTED_AT: ${{ github.event.workflow_run.run_started_at || github.event.workflow_run.created_at }}
-          DISPLAY_TITLE: ${{ github.event.workflow_run.display_title }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           python3 -I - <<'PY'
@@ -150,17 +276,11 @@ jobs:
           PY
 
       - name: Retry lanes lost to runner shutdown
+        id: retry
         if: >-
           always() && !cancelled()
-          && (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled')
-          && github.event.workflow_run.run_attempt < 3
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
-          DISPLAY_TITLE: ${{ github.event.workflow_run.display_title }}
-          REPOSITORY: ${{ github.repository }}
+          && (env.RUN_CONCLUSION == 'failure' || env.RUN_CONCLUSION == 'cancelled')
+          && env.RUN_ATTEMPT < 3
         run: |
           set -euo pipefail
           python3 -I - <<'PY'
@@ -173,6 +293,7 @@ jobs:
           run_id = int(os.environ["RUN_ID"])
           attempt = os.environ["RUN_ATTEMPT"]
           title = os.environ["DISPLAY_TITLE"]
+          lost = json.loads(os.environ["LOST"] or "[]")
 
           if title != "Rust" and not re.fullmatch(r"Rust at [0-9a-f]{40}(?:, where it compiles)?", title):
               print(f"Ignoring Rust run with unexpected title: {title}")
@@ -201,14 +322,22 @@ jobs:
           for job in bad:
               conclusion = job.get("conclusion")
               steps = job.get("steps") or []
-              # Only unacquired cancelled jobs (0 steps) are retried; cancelled jobs with steps
-              # are conservatively treated as manual cancellations.
+              # Only unacquired cancelled jobs (0 steps) are retried, and those this workflow
+              # cancelled itself; others with steps are treated as manual cancellations.
+              silent = job["id"] in lost
               if conclusion == "cancelled" and len(steps) == 0:
                   continue
-              if conclusion != "failure":
+              if conclusion != "failure" and not silent:
                   print(f"Not retrying run {run_id} attempt {attempt} ({job.get('name')} ended in {conclusion}).")
                   raise SystemExit(0)
               failed_steps = [step for step in steps if step.get("conclusion") == "failure"]
+              # GitHub gave up on a machine it no longer heard from: a step never ended,
+              # none failed, and there is no log.
+              if silent or not failed_steps and any(step.get("conclusion") is None for step in steps):
+                  if attempt != "1":
+                      print(f"Not retrying run {run_id} attempt {attempt} ({job.get('name')} lost its machine, and was tried again).")
+                      raise SystemExit(0)
+                  continue
               if len(failed_steps) != 1:
                   print(f"Not retrying run {run_id} attempt {attempt} ({job.get('name')} had {len(failed_steps)} failed steps).")
                   raise SystemExit(0)
@@ -255,4 +384,61 @@ jobs:
                 + ", ".join(job.get("name", "?") for job in bad))
           subprocess.run(["gh", "api", "--method", "POST", f"repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs"],
                          check=True)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write("reran=true\n")
           PY
+
+      - name: Cancel the automatic release run of a commit whose tests failed
+        # When the step before broke off, it may have rerun them. A run cancelled for a
+        # lost machine and not rerun is never going to pass either.
+        if: >-
+          !cancelled()
+          && env.RUN_EVENT == 'push'
+          && (env.RUN_CONCLUSION == 'failure' || env.LOST != '')
+          && steps.retry.outcome != 'failure'
+          && steps.retry.outputs.reran != 'true'
+        run: |
+          set -euo pipefail
+          # Tests that somebody ran again since may pass, and the build is of use then.
+          tests=$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID" --jq '"\(.status) \(.conclusion)"')
+          if [[ $tests != "completed $RUN_CONCLUSION" ]]; then
+            echo "The tests of $HEAD_SHA were run again; leaving its build alone."
+            exit 0
+          fi
+
+          # A run that somebody started is theirs to cancel.
+          builds=$(gh api "repos/$REPOSITORY/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&per_page=30" \
+            --jq '.workflow_runs[] | select(.status != "completed" and .triggering_actor.type == "Bot"
+              and .display_title == "Qualify \(env.HEAD_SHA)") | .id')
+          for build in $builds; do
+            echo "Cancelling release run $build of $HEAD_SHA, whose tests failed."
+            gh run cancel "$build" -R "$REPOSITORY" || echo "It could not be cancelled, or has just ended."
+            # Cancelling a run leaves the Mac run it asked for going.
+            macs=$(BUILD=$build gh api "repos/$REPOSITORY/actions/workflows/release-macos.yml/runs?branch=main&event=workflow_dispatch&per_page=30" \
+              --jq '.workflow_runs[] | select(.status != "completed"
+                and .display_title == "Apple Silicon \(env.HEAD_SHA) for run \(env.BUILD)") | .id')
+            for mac in $macs; do
+              gh run cancel "$mac" -R "$REPOSITORY" || echo "Mac run $mac could not be cancelled, or has just ended."
+            done
+          done
+
+  freed:
+    name: Retry the lost lane of the cancelled run, or stop its build
+    needs: [free]
+    if: needs.free.outputs.run != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPOSITORY: ${{ github.repository }}
+      RUN_ID: ${{ fromJSON(needs.free.outputs.run).id }}
+      RUN_NUMBER: ${{ fromJSON(needs.free.outputs.run).run_number }}
+      RUN_ATTEMPT: ${{ fromJSON(needs.free.outputs.run).run_attempt }}
+      RUN_URL: ${{ fromJSON(needs.free.outputs.run).html_url }}
+      RUN_STARTED_AT: ${{ fromJSON(needs.free.outputs.run).run_started_at }}
+      RUN_CONCLUSION: ${{ fromJSON(needs.free.outputs.run).conclusion }}
+      RUN_EVENT: ${{ fromJSON(needs.free.outputs.run).event }}
+      DISPLAY_TITLE: ${{ fromJSON(needs.free.outputs.run).display_title }}
+      HEAD_SHA: ${{ fromJSON(needs.free.outputs.run).head_sha }}
+      LOST: ${{ needs.free.outputs.lost }}
+    steps: *follow-up

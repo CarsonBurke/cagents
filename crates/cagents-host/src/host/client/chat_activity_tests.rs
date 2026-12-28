@@ -137,6 +137,7 @@ fn the_persons_window_reads_a_conversations_children_and_automations() {
     let (mut client, daemon) = connect(&host, AGENT);
     refused(client.chat_children(Authority::default(), chat, 50));
     refused(client.chat_automations(Authority::default(), chat));
+    refused(client.discard_found(Authority::default(), uuid::Uuid::nil(), "found".into()));
     drop(client);
     daemon.join().unwrap();
 }
@@ -201,6 +202,7 @@ fn an_agent_token_reads_its_own_conversation_and_no_other() {
                     timezone: "UTC".into(),
                 }),
                 builtin: None,
+                bot: Default::default(),
                 session_mode: Default::default(),
                 reuse_minutes: None,
                 account_chosen: false,
@@ -290,6 +292,8 @@ fn an_agent_token_reads_its_own_conversation_and_no_other() {
     refused(client.chat_children(authority.clone(), theirs, 50));
     refused(client.chat_automations(authority.clone(), theirs));
     refused(client.chat_children(authority.clone(), TerminalId::new(), 50));
+    // What a bot's trigger found is the person's to give up.
+    refused(client.discard_found(authority.clone(), here, "found".into()));
     drop(client);
     daemon.join().unwrap();
 

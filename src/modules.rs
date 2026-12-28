@@ -72,6 +72,7 @@ pub mod file_search;
 pub mod file_url;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod file_watch;
+pub mod folder_names;
 #[doc(hidden)]
 pub use cagents_os::filesystem_recovery_context;
 #[cfg(all(
@@ -114,6 +115,7 @@ mod login_script;
 pub mod markdown_syntax;
 pub mod mobile;
 pub mod model;
+pub mod model_catalog;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod moment;
 /// What a new agent starts with, wherever it starts.
@@ -131,6 +133,8 @@ mod damaged_database;
 #[cfg(all(test, feature = "ui"))]
 #[path = "persistence_fixture.rs"]
 mod persistence;
+#[doc(hidden)]
+pub use cagents_os::hosted_peer;
 #[cfg(feature = "host")]
 pub use cagents_os::peer_confinement;
 pub use cagents_os::pinned_process;
@@ -138,13 +142,10 @@ pub use cagents_os::process;
 pub mod project_catalog;
 pub mod project_location;
 pub mod project_sessions;
-pub mod project_trust;
 pub mod prompt_data;
 pub mod proposals;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod pull_request_checkout;
-#[cfg(any(feature = "ui", feature = "host"))]
-pub mod pull_request_signals;
 pub use cagents_os::recovery_authority;
 #[cfg(any(feature = "ui", feature = "host", not(test)))]
 pub mod repository;

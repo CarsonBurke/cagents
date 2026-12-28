@@ -128,6 +128,16 @@ fn parse_release_version(version: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+/// What a release is called where it is news.
+fn called(release: &crate::update::Release) -> String {
+    let kind = if release.nightly {
+        "Nightly"
+    } else {
+        "cagents"
+    };
+    format!("{kind} {}", release.version)
+}
+
 enum ApplyFeedResolution {
     Apply(Box<crate::update::Release>),
     AlreadyCurrent {
@@ -542,7 +552,7 @@ fn session_heading<'a>(
 ) -> Vec<Element<'a, Message>> {
     vec![
         widget::selectable_text(name)
-            .size(design::TEXT_HEADING)
+            .size(design::text_heading())
             .font(design::heading_font())
             .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
             .width(Length::Fill)
@@ -1067,9 +1077,9 @@ impl Cagents {
         let preview = &confirmation.preview;
         let title: Element<'_, Message> =
             widget::selectable_text(format!("Update to {}?", preview.candidate.version))
-                .size(design::TEXT_TITLE)
+                .size(design::text_title())
                 .line_height(iced::widget::text::LineHeight::Absolute(
-                    design::LINE_TITLE.into(),
+                    design::line_title().into(),
                 ))
                 .font(design::title_font())
                 .width(Length::Fill)
@@ -1126,7 +1136,7 @@ impl Cagents {
                 if let Some(attention) = attention_summary(daemon) {
                     body.push(
                         widget::selectable_text(attention)
-                            .size(design::TEXT_BODY)
+                            .size(design::text_body())
                             .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                             .width(Length::Fill)
                             .class(cosmic::theme::Text::Custom(design::warning_text))
@@ -1380,6 +1390,7 @@ impl Cagents {
 
         if self.other_modal_is_open()
             || self.project_ui.deletion_running()
+            || self.candidates_selection_ui.deletions_wait()
             || self.channel_ui.deletion_running()
             || self
                 .sidebar_model
@@ -1721,9 +1732,9 @@ impl Cagents {
                 .size(design::ROW_ICON_SIZE)
                 .into(),
             widget::text(label)
-                .size(design::TEXT_BODY)
+                .size(design::text_body())
                 .line_height(iced::widget::text::LineHeight::Absolute(
-                    design::LINE_BODY.into(),
+                    design::line_body().into(),
                 ))
                 .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
@@ -1780,7 +1791,7 @@ impl Cagents {
                 .map(|(id, title, reason)| -> Element<'_, Message> {
                     let mut header: Vec<Element<'_, Message>> = vec![
                         widget::text(title)
-                            .size(design::TEXT_BODY)
+                            .size(design::text_body())
                             .font(design::heading_font())
                             .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                             .width(Length::Fill)
@@ -2041,13 +2052,13 @@ impl Cagents {
         } else {
             match &state.result {
                 Some(UpdateState::Available { release }) => {
-                    (format!("cagents {} is available", release.version), false)
+                    (format!("{} is available", called(release)), false)
                 }
                 Some(UpdateState::InstallerAvailable { release, .. }) => (
                     format!(
-                        "cagents {} is available. Copy the installer command and run it in \
-                         Terminal; it explains how to stop cagents first.",
-                        release.version
+                        "{} is available. Copy the installer command and run it in Terminal; \
+                         it explains how to stop cagents first.",
+                        called(release)
                     ),
                     false,
                 ),
@@ -2139,13 +2150,7 @@ impl Cagents {
         };
         // A wait that ended, or a review that came up, takes the popover.
         let task = Task::batch([task, self.reconcile_update_popup()]);
-        let label = self.idle_wait().map(|wait| wait.label());
-        if label.as_ref() != self.update_ui.waiting_chip.as_ref().map(|(label, _)| label) {
-            self.update_ui.waiting_chip = label.map(|label| {
-                let width = super::chrome_ui::measure_tab_title(&label);
-                (label, width)
-            });
-        }
+        self.measure_waiting_chip();
         match (asked, self.update_ui.confirmation.is_some()) {
             // Before `task`, which may show the session a review named.
             (true, false) => Task::batch([self.focus_after_dialog(), task]),
@@ -2155,6 +2160,23 @@ impl Cagents {
             ]),
             _ => task,
         }
+    }
+
+    fn measure_waiting_chip(&mut self) {
+        let label = self.idle_wait().map(|wait| wait.label());
+        if label.as_ref() != self.update_ui.waiting_chip.as_ref().map(|(label, _)| label) {
+            self.update_ui.waiting_chip = label.map(|label| {
+                let width = super::chrome_ui::measure_tab_title(&label);
+                (label, width)
+            });
+        }
+    }
+
+    /// Measures the header's update chips again, in a font that has changed.
+    pub(super) fn measure_update_chips_again(&mut self) {
+        self.update_ui.face.measure_again();
+        self.update_ui.waiting_chip = None;
+        self.measure_waiting_chip();
     }
 
     pub(super) fn resume_deferred_update_review(&mut self, task: Task<Message>) -> Task<Message> {
@@ -2287,11 +2309,16 @@ impl Cagents {
                         )
                     });
                 }
-                if self.service_updates() {
-                    self.ask_service_to_check()
-                } else {
-                    self.start_update_check(CheckOrigin::About)
+                if !self.service_updates() {
+                    return self.start_update_check(CheckOrigin::About);
                 }
+                let asked = self.ask_service_to_check();
+                if self.settings.check_for_updates {
+                    return asked;
+                }
+                // The service says only what it gets ready. With automatic checks
+                // off, About says what this window finds.
+                Task::batch([asked, self.start_update_check(CheckOrigin::About)])
             }
             Action::OpenReleaseNotes(url) => match Url::parse(&url) {
                 Ok(url) => self.open_external_url(url),

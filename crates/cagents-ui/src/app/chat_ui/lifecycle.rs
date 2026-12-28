@@ -1176,7 +1176,28 @@ impl Cagents {
         reopening: Option<resume_ui::Reopening>,
         read_history: bool,
     ) -> (CardId, Task<Message>) {
-        self.insert_chat_card_as(
+        self.insert_resumed_chat_card_with_origin(
+            session,
+            beside,
+            user_title,
+            draft_from,
+            reopening,
+            read_history,
+            false,
+        )
+    }
+
+    pub(in crate::app) fn insert_resumed_chat_card_with_origin(
+        &mut self,
+        session: chat::Session,
+        beside: Option<CardId>,
+        user_title: Option<String>,
+        draft_from: Option<CardId>,
+        reopening: Option<resume_ui::Reopening>,
+        read_history: bool,
+        from_terminal: bool,
+    ) -> (CardId, Task<Message>) {
+        self.insert_chat_card_inner(
             session,
             beside,
             false,
@@ -1184,6 +1205,7 @@ impl Cagents {
             user_title,
             reopening,
             read_history,
+            from_terminal,
         )
     }
 
@@ -1196,6 +1218,29 @@ impl Cagents {
         user_title: Option<String>,
         reopening: Option<resume_ui::Reopening>,
         read_history: bool,
+    ) -> (CardId, Task<Message>) {
+        self.insert_chat_card_inner(
+            session,
+            beside,
+            ephemeral,
+            draft_from,
+            user_title,
+            reopening,
+            read_history,
+            false,
+        )
+    }
+
+    fn insert_chat_card_inner(
+        &mut self,
+        session: chat::Session,
+        beside: Option<CardId>,
+        ephemeral: bool,
+        draft_from: Option<CardId>,
+        user_title: Option<String>,
+        reopening: Option<resume_ui::Reopening>,
+        read_history: bool,
+        from_terminal: bool,
     ) -> (CardId, Task<Message>) {
         let beside = beside.and_then(|source| {
             let index = self.workspace.order().position(|id| id == source)?;
@@ -1230,6 +1275,9 @@ impl Cagents {
             if let Some(name) = self.chrome_ui.agent_names.get(&terminal).cloned() {
                 self.chrome_ui.agent_names.insert(card_id, name);
             }
+        }
+        if !read_history && (from_terminal || continued.is_some()) {
+            self.chat_ui.terminal_origin_cards.insert(card_id);
         }
         let save_title = user_title.is_some();
         let card = CardState {
@@ -1966,7 +2014,7 @@ impl Cagents {
             }
             *draft = attachments;
         }
-        let previous = self.chat_ui.restored_draft_queues.get(&card).copied();
+        let previous = self.chat_ui.restored_draft_queues.remove(&card);
         self.chat_ui
             .restored_draft_queues
             .insert(card, notice.including(previous));
@@ -2101,6 +2149,18 @@ impl Cagents {
 
     pub(in crate::app) fn shared_chat_has_local_work(&self, card: CardId) -> bool {
         self.chat_local_work(card).is_some()
+    }
+
+    /// Whether something its reader wrote or attached in chat `card` is unsent.
+    pub(in crate::app) fn chat_has_unsent_message(&self, card: CardId) -> bool {
+        let runtime = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime.as_ref()),
+            _ => self.chat_ui.parked.get(&card).map(Box::as_ref),
+        };
+        runtime.is_some_and(Runtime::has_unsent_words_or_attachments)
+            || (self.chat_ui.drafts.get(&card)).is_some_and(|draft| !draft.trim().is_empty())
+            || (self.chat_ui.draft_attachments.get(&card)).is_some_and(|images| !images.is_empty())
+            || self.chat_ui.unsent_attachments.contains_key(&card)
     }
 
     /// What chat `card` has here that another window's change must not
@@ -2525,8 +2585,10 @@ impl Cagents {
             if let Some(receipt) = &runtime.restored_queue {
                 self.chat_ui.restored_queues.insert(card, receipt.clone());
             }
-            if let Some(notice) = runtime.restored_waiting {
-                self.chat_ui.restored_draft_queues.insert(card, notice);
+            if let Some(notice) = &runtime.restored_waiting {
+                self.chat_ui
+                    .restored_draft_queues
+                    .insert(card, notice.clone());
             } else {
                 self.chat_ui.restored_draft_queues.remove(&card);
             }
@@ -3006,6 +3068,16 @@ impl Cagents {
             .then_some(runtime.target)
     }
 
+    /// The chat of `card` while a message of it can be edited in a new one.
+    pub(super) fn chat_edit_target(&self, card: CardId) -> Option<Target> {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        let waiting_for_workspace = self.workspace_holds_chat_start(card);
+        (!self.chat_start_pending(card) && runtime.is_settled(false, waiting_for_workspace))
+            .then_some(runtime.target)
+    }
+
     pub(in crate::app) fn chat_changes_target(&self, card: CardId) -> Option<Target> {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return None;
@@ -3288,7 +3360,10 @@ impl Cagents {
         } else {
             self.select_worktree(session.launch.recipe.working_directory.clone(), false)
         };
-        let insert = self.insert_chat_card(session, Some(target.card), None);
+        let insert = match self.chat_ui.editing.remove(&target.card) {
+            Some(prompt) => self.insert_chat_with_draft(session, target.card, prompt),
+            None => self.insert_chat_card(session, Some(target.card), None),
+        };
         Task::batch([scope, insert])
     }
 
@@ -4347,6 +4422,7 @@ impl Cagents {
         );
         let sender = self.chat_ui.sender.clone();
         let endpoint = self.card_endpoint(card);
+        let withhold_window_environment = self.chat_ui.terminal_origin_cards.contains(&card);
         cosmic::task::future(async move {
             let retired = Arc::new(Mutex::new(None));
             let collected = Arc::clone(&retired);
@@ -4380,7 +4456,7 @@ impl Cagents {
                                 let _ = sender.try_send((target, wake));
                             }
                         };
-                        Self::connect_chat_actor(
+                        Self::connect_chat_actor_with_environment(
                             admission,
                             endpoint,
                             session,
@@ -4391,6 +4467,7 @@ impl Cagents {
                             pane_start,
                             resume_origin,
                             attach_history_resume,
+                            withhold_window_environment,
                             wake,
                         )
                         .map(|handle| {

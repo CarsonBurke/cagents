@@ -1,12 +1,11 @@
 #!/usr/bin/python3
 """Plan, run and report the Rust lanes GitHub CI covers, on hosted runners.
 
-  scripts/rust-ci plan LANE --event workflow_run
+  scripts/rust-ci plan LANE --event push
   scripts/rust-ci plan LANE --event workflow_dispatch --lanes LANE,... --sha SHA
         print `true` when LANE has to run, else `false`. A commit of main needs
-        every lane, and one that `Rust compile` found not to compile there is
-        refused with its verdict. A dispatch needs the lanes it names, and is
-        refused unless it runs on a branch at exactly SHA
+        every lane. A dispatch needs the lanes it names, and is refused unless
+        it runs on a branch at exactly SHA
   scripts/rust-ci request NUMBER|BRANCH [--lanes LANE,...]
         start that dispatch, for the `ui` and `host` lanes unless --lanes says
         otherwise, and print the run's address. It tests the head the pull request or
@@ -14,20 +13,27 @@
         command's version of the workflow. A lane that already ran at that head,
         or is going to, is named and not started again. Requests for the
         branch's older heads that have not started are cancelled if this one
-        has all their lanes. Branches take turns on 12 of the account's 20
+        has all their lanes. Branches take turns on 10 of the account's 20
         machines, so that main finds one; a lane that has to wait for that is
         named with the number of jobs before it.
-        Nothing that lands a pull request looks at a run, so read its verdict
+        scripts/land-pr names what failed for a pull request's change, and neither
+        waits for a run nor refuses for one
   scripts/rust-ci hide-scripts LANE
         take the files under scripts/ that LANE is not known to use out of this
         checkout, which must be a throwaway one. scripts/land-pr and the main
         sentinel say a change to those cannot affect the lane, so it must not
         come to need one unseen
-  scripts/rust-ci warm [--compile] LANE
+  scripts/rust-ci macos
+        compile what a release for a Mac ships of `cli`, `host` and `ui` for Apple
+        Silicon, one after another, and end with the verdict described below, whose
+        lane is `macos`. It is `failed` only for an error with a place in the code,
+        never for a warning. .github/workflows/rust-macos.yml runs it, and
+        scripts/land-pr starts that on a pull request and refuses one that failed
+  scripts/rust-ci warm [--compile] LANE|macos
         start from the build output main's last run of LANE left, if there is any;
         see scripts/warm_target.py. A run of main starts from nothing once a day.
         With --compile, from what main's last `check` and `shipped` of it left
-  scripts/rust-ci keep LANE DIRECTORY
+  scripts/rust-ci keep LANE|macos DIRECTORY
         pack this run's build output into DIRECTORY for later ones
   scripts/rust-ci build LANE
   scripts/rust-ci test LANE
@@ -66,9 +72,8 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
                  to fail: run it again, and blame no change unless `stopped`
                  names the same test twice
   step           the step that decided it: null, `setup`, `build`, `tests`,
-                 `check`, `lint` when only warnings failed the lane, `shipped`
-                 when only the check of the executable as it ships did, or
-                 `compile` when the lane was not tested as `Rust compile` failed it
+                 `check`, `lint` when only warnings failed the lane, or
+                 `shipped` when only the check of the executable as it ships did
   diagnostics    [{level, message, path, line}] from the compiler
   failed_tests   [{target, test}]; `target` is Cargo's selection of the
                  harness, or null when that was stopped before its end
@@ -97,11 +102,9 @@ import shlex
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from urllib.parse import quote, urlencode
-import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = str(Path(__file__).resolve().parent)
@@ -124,6 +127,10 @@ FEATURES = {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture",
 # >6 GiB into swap when root `cagents` and `cagents-ui` build together; two
 # cut swap by >60% and finish ~3.5 min faster on 16 GiB GitHub runners.
 JOBS = {"ui": 2, "host": 3}
+# The threads each of those compilers may add to its first, as Cargo would let them
+# have none while they all run. On GitHub's four cores two took a quarter off the
+# time `ui` builds in, one a little less, and a third gained nothing.
+COMPILER_TOKENS = 2
 # What the build gate compiles through: the frontend of the workspace's crates on
 # several threads, and on one again after a crash.
 COMPILER = "scripts/cargo-incremental-retry.py"
@@ -133,7 +140,13 @@ WAITING = ("queued", "pending", "requested", "waiting")
 # Branches' jobs run in this many concurrency groups, one at a time in each. GitHub
 # runs 20 jobs of the account at once and gives a free machine to any that waits, so
 # without them the lanes of main would wait among all of those.
-PLACES = tuple(f"place-{number}" for number in range(1, 13))
+PLACES = tuple(f"place-{number}" for number in range(1, 11))
+# Those of rust-macos.yml's runs, which take minutes and would else wait behind tests.
+MACOS_PLACES = ("mac-1", "mac-2")
+# What those runs compile, as a release for a Mac selects it, and what they are called in its place.
+MACOS_LANES, MACOS = ("cli", "host", "ui"), "macos"
+# What the compiler says of a dependency's output that doesn't fit, whatever the code is.
+STALE = re.compile(r"^error\[E0(?:460|463|514|786)\]", re.MULTILINE)
 # The step that decides whether a lane has to run, and refuses a bad request.
 PLAN_STEP = "Decide whether the lane has to run"
 # The longest, in seconds, that GitHub gets to answer, and to list a run it has started.
@@ -161,11 +174,17 @@ OTHER_PART = "rust-ci: runs in the other part of this lane"
 # runs them. One moves a process between cgroups, which its user may do only
 # below a cgroup it holds.
 USER_SCOPE = ("systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no")
+# The build of `ui` runs in one too, so that at this limit only the build swaps and waits.
+# While it could take all of the machine's memory, GitHub kept losing contact with its
+# own agent there, which fails the lane without a log 50 minutes later. No other lane
+# was lost, and `host`, which has less swap, needs the memory that this keeps from it.
+BUILD_SCOPES = {"ui": (*USER_SCOPE, "--property=MemoryMax=87%")}
 # At most this many failed tests in a lane are tried once more on the same machine.
 RETRY_LIMIT = 5
 # `rust-ci build` samples /proc/meminfo, logging each new low-memory watermark under
 # 1 GiB (stepped so slow pressure does not flood the log) and a summary line at the end.
 MEMINFO = Path("/proc/meminfo")
+VMSTAT = Path("/proc/vmstat")
 MEMORY_POLL_SECONDS = 0.5
 LOW_MEMORY_KIB = 1024 * 1024
 LOW_MEMORY_STEP_KIB = 64 * 1024
@@ -200,34 +219,9 @@ def dispatched_lanes(names, sha, environment):
     return lanes
 
 
-def uncompiled(lane, run):
-    """The verdict on LANE where main's `Rust compile` RUN found that it does not compile, else None.
-    The tests run beside warnings, so those are no reason, and a lane it left no answer for is built to see."""
-    if run["conclusion"] != "failure":
-        return None
-    github = warm_target.GitHub(REPOSITORY)
-    try:
-        [kept] = github.read(f"actions/runs/{run['id']}/artifacts?name=rust-compile-{lane}-{run['run_attempt']}")["artifacts"]
-        with tempfile.TemporaryDirectory() as scratch:
-            github.download(kept, packed := Path(scratch, "kept.zip"))
-            with zipfile.ZipFile(packed) as files:
-                found = json.loads(files.read("verdict.json"))
-        if (found["result"], found["step"]) != ("failed", "check"):
-            return None
-        return found | {"result": "none", "step": "compile", "diagnostics": []}
-    except (warm_target.Cold, zipfile.BadZipFile, subprocess.SubprocessError, OSError, ValueError, KeyError) as error:
-        print(f"rust-ci: building the lane to see whether it compiles: {error}", file=sys.stderr)
-        return None
-
-
 def needed(lane, event, names, sha, environment):
     """Whether the event calls for LANE."""
-    if event == "workflow_run":
-        run = json.loads(Path(environment["GITHUB_EVENT_PATH"]).read_text())["workflow_run"]
-        if found := uncompiled(lane, run):
-            # The job's log then ends with its verdict, as any other's does.
-            print(json.dumps(found), file=sys.stderr)
-            raise Refused(f"the {lane} lane does not compile at {run['head_sha']}, as {run['html_url']} says")
+    if event == "push":
         return True
     if event == "workflow_dispatch":
         return lane in dispatched_lanes(names, sha, environment)
@@ -254,23 +248,36 @@ class Unread(Refused):
     """GitHub did not answer a read."""
 
 
+def verdict_of(job):
+    """What GitHub's JOB says of its lane: `passed`, `failed`, `running`, or None if it was not judged."""
+    if job["status"] != "completed":
+        return "running"
+    ended = {step["name"]: step["conclusion"] for step in job.get("steps") or [] if step["name"] in RUST_STEPS}
+    if job["conclusion"] == "success":
+        return "passed" if ended == dict.fromkeys(RUST_STEPS, "success") else None
+    return "failed" if job["conclusion"] == "failure" and "failure" in ended.values() else None
+
+
 class Requests:
     """What GitHub says of the Rust workflow's runs, for `request`."""
 
-    def __init__(self, root):
-        self.root = root
+    WORKFLOW = warm_target.WORKFLOW
+    timeout = GITHUB_TIMEOUT
+
+    def __init__(self, root, repository=REPOSITORY):
+        self.root, self.repository, self.workflow = root, repository, Path(self.WORKFLOW).name
 
     def github(self, *arguments):
         try:
-            result = subprocess.run(["gh", *arguments], cwd=self.root, capture_output=True, text=True, timeout=GITHUB_TIMEOUT)
+            result = subprocess.run(["gh", *arguments], cwd=self.root, capture_output=True, text=True, timeout=self.timeout)
         except subprocess.TimeoutExpired as error:
-            raise Unread(f"gh {arguments[0]} did not answer in {GITHUB_TIMEOUT} seconds") from error
+            raise Unread(f"gh {arguments[0]} did not answer in {self.timeout:.0f} seconds") from error
         if result.returncode:
             raise Unread(result.stderr.strip() or f"gh {arguments[0]} exited {result.returncode}")
         return result.stdout
 
     def read(self, path):
-        return json.loads(self.github("api", f"repos/{REPOSITORY}/{path}"))
+        return json.loads(self.github("api", f"repos/{self.repository}/{path}"))
 
     def head(self, target):
         """The branch TARGET names, itself or by its pull request, and the commit it has."""
@@ -282,8 +289,8 @@ class Requests:
             branch = pull["head"]["ref"]
         return branch, self.read(f"git/ref/heads/{quote(branch)}")["object"]["sha"]
 
-    def runs(self, **query):
-        return self.read(f"actions/workflows/rust.yml/runs?per_page=100&{urlencode(query)}")["workflow_runs"]
+    def runs(self, per_page=100, **query):
+        return self.read(f"actions/workflows/{self.workflow}/runs?per_page={per_page}&{urlencode(query)}")["workflow_runs"]
 
     def jobs(self, run):
         """RUN's latest jobs, by lane."""
@@ -296,13 +303,23 @@ class Requests:
         found = {}
         for run in self.runs(head_sha=sha):
             if run["event"] == "workflow_run":
-                continue  # Listed at main's newest commit, whichever it tests.
+                continue  # From when `Rust compile` started them: listed at main's newest commit, whichever it tests.
             for lane, job in self.jobs(run).items():
                 passed = {step["name"] for step in job.get("steps") or [] if step["conclusion"] == "success"}
                 ran = passed >= RUST_STEPS if job["conclusion"] == "success" else PLAN_STEP in passed
                 if job["status"] != "completed" or job["conclusion"] not in ("cancelled", "skipped") and ran:
                     found.setdefault(lane, (run, job))
         return found
+
+    def verdicts(self, branch):
+        """(run, lane, job, `passed`, `failed` or `running`) for each lane asked for at BRANCH's commits,
+        newest first, with every attempt at it: a rerun doesn't undo what the one before it said. A job
+        that judged nothing is left out. Each run is read as it is reached."""
+        for run in self.runs(event="workflow_dispatch", branch=branch):
+            jobs = self.read(f"actions/runs/{run['id']}/jobs?per_page=100&filter=all")["jobs"]
+            for job in sorted(jobs, key=lambda job: -job.get("run_attempt", 1)):
+                if verdict := verdict_of(job):
+                    yield run, job["name"].removeprefix("Rust "), job, verdict
 
     def wait_until_listed(self, sha, address):
         """Until GitHub lists the run at ADDRESS among SHA's, which takes it some
@@ -334,6 +351,45 @@ class Requests:
                 if place in ahead and (lane not in jobs or jobs[lane]["status"] != "completed"):
                     ahead[place] += 1
         return ahead
+
+
+class MacosRequests(Requests):
+    """The same of rust-macos.yml's, which have one job and no lanes to choose."""
+
+    WORKFLOW = warm_target.MACOS_WORKFLOW
+
+    def job(self, run):
+        """The job of RUN's newest attempt."""
+        return self.read(f"actions/runs/{run['id']}/jobs?per_page=100")["jobs"][0]
+
+    def start(self, branch):
+        """Has BRANCH's head compiled, in the place where the fewest others run or wait. GitHub
+        cancels what still runs at an older one."""
+        titles = [run["display_title"] for run in self.runs(event="workflow_dispatch") if run["status"] != "completed"]
+        place = min(random.sample(MACOS_PLACES, len(MACOS_PLACES)),
+                    key=lambda place: sum(title.endswith(f" {place}") for title in titles))
+        self.github("workflow", "run", self.workflow, "-R", self.repository, "--ref", branch, "-f", f"place={place}")
+
+
+class ScriptRequests(Requests):
+    """The same of the script suites' runs of main, one for each landing or a few."""
+
+    WORKFLOW = ".github/workflows/script-contracts.yml"
+
+
+class NamedScriptRequests(Requests):
+    """The same of the runs of every script suite, or of those a branch's run names."""
+
+    WORKFLOW = ".github/workflows/script-contracts-daily.yml"
+    TITLE = "Script suites: "
+
+    def of(self, branch, head, suites):
+        """The newest run of all SUITES at BRANCH's HEAD that wasn't cancelled, or None."""
+        for run in self.runs(per_page=20, event="workflow_dispatch", branch=branch, head_sha=head):
+            title = run["display_title"]
+            ran = [name.strip() for name in title.removeprefix(self.TITLE).split(",")] if title.startswith(self.TITLE) else suites
+            if set(suites) <= set(ran) and run["conclusion"] not in ("cancelled", "skipped"):
+                return run
 
 
 def request(root, target, names):
@@ -427,6 +483,45 @@ def shipped_command(root, lane):
             "--package", package, *selected, "--bin", executable]
 
 
+def macos_command(root, lane):
+    """What `mise run check:macos:LANE` runs for what ships, with the machine's own Cargo and
+    without Clippy. Tests' code and lints stop no release, and main's sentinel reports them."""
+    return [str(root / "scripts/check-macos"), "--gate", "cargo",
+            *lane_manifest.load_lanes(root)[lane].raw_args, "--lib", "--bins"]
+
+
+def check_macos(root, out):
+    """Compiles each of the MACOS_LANES for Apple Silicon, whatever became of the one before,
+    and prints the verdict. Returns the exit status."""
+    statuses, logs = [], []
+    for lane in MACOS_LANES:
+        log = out / f"{MACOS}-{lane}.log"
+        environment = {**lane_environment(lane), "CARGO_BUILD_JOBS": str(os.cpu_count())}
+        del environment["RUSTC_WORKSPACE_WRAPPER"]  # Clippy, whose errors no release has.
+        # One target directory serves all three, so they go in turn, on every core.
+        statuses.append(run(macos_command(root, lane), log, environment))
+        logs.append(read(log))
+    found = macos_verdict(git(root, "rev-parse", "HEAD").strip(), statuses, logs)
+    print(json.dumps(found), flush=True)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as page:
+            page.write(summary(found))
+    return int(found["result"] != "passed")
+
+
+def macos_verdict(sha, statuses, logs):
+    """The verdict of `macos`, in the shape of the tests': `failed` only for an error with a place
+    in the code. A tool that failed, such as Zig or a killed compiler, judges nothing."""
+    errors = [entry for status, log in zip(statuses, logs) if rejected(status, log) and not STALE.search(log)
+              for entry in diagnostics(log) if entry["level"] == "error"]
+    result = "failed" if errors else "none" if any(statuses) else "passed"
+    # A crate the lanes share fails in each.
+    errors = [entry for index, entry in enumerate(errors) if entry not in errors[:index]]
+    return {"sha": sha, "lane": MACOS, "result": result, "step": None if result == "passed" else "check", "diagnostics": errors,
+            "failed_tests": [], "failed_targets": [], "retried_tests": [], "skipped_tests": [], "stopped": [],
+            "hidden_scripts": []}
+
+
 def members(root):
     """The directories of the workspace's packages."""
     listed = subprocess.run(["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1"], cwd=root, check=True,
@@ -447,7 +542,8 @@ def lane_environment(lane):
     driver = Path(sysroot, "bin/clippy-driver")
     if not os.access(driver, os.X_OK):
         raise Refused(f"{driver} is missing, so nothing would be linted")
-    return {**os.environ, "RUSTC_WORKSPACE_WRAPPER": str(driver), "RUSTC_WRAPPER": str(ROOT / COMPILER),
+    threads = {"CAGENTS_COMPILER_TOKENS": str(COMPILER_TOKENS)} if lane in JOBS else {}
+    return {**os.environ, **threads, "RUSTC_WORKSPACE_WRAPPER": str(driver), "RUSTC_WRAPPER": str(ROOT / COMPILER),
             "CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS": json.dumps(members(ROOT)), "CARGO_INCREMENTAL": "0", "CARGO_NET_OFFLINE": "true",
             "CARGO_BUILD_JOBS": str(min(len(os.sched_getaffinity(0)), JOBS.get(lane, os.cpu_count()))),
             "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0",
@@ -467,7 +563,8 @@ def _write_stdout(data):
 
 
 def read_meminfo(path=None):
-    """Returns (available_kib, swap_used_kib) from Linux /proc/meminfo, or None if unreadable."""
+    """Returns (available_kib, swap_used_kib, zswapped_kib, zswap_kib) from Linux /proc/meminfo, or None if
+    unreadable. The third is how much of the swap zswap holds in memory, the fourth what that takes there."""
     try:
         text = Path(MEMINFO if path is None else path).read_text(errors="replace")
     except OSError:
@@ -491,7 +588,21 @@ def read_meminfo(path=None):
     else:
         return None
     swap_used = max(0, fields["SwapTotal"] - fields["SwapFree"]) if "SwapTotal" in fields and "SwapFree" in fields else 0
-    return max(0, available), swap_used
+    return max(0, available), swap_used, fields.get("Zswapped", 0), fields.get("Zswap", 0)
+
+
+def memory_kills(path=None):
+    """How many processes the kernel has killed for memory since the machine started, at a limit or without one."""
+    try:
+        counts = dict(line.split() for line in Path(VMSTAT if path is None else path).read_text().splitlines())
+        return int(counts["oom_kill"])
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def in_zswap(zswapped, zswap, most=""):
+    """What a line on swap adds when zswap held some of it."""
+    return f", {most}{zswapped // 1024} MiB held by zswap in {zswap // 1024} MiB" if zswapped else ""
 
 
 class MemoryWatch:
@@ -509,6 +620,8 @@ class MemoryWatch:
         self._write = write or _write_stdout
         self.min_available_kib = None
         self.max_swap_used_kib = 0
+        # The most that zswap held, and what that took then.
+        self.max_zswap_kib = (0, 0)
         self._reported_low_kib = None
         self._summary_printed = False
         self._stop = threading.Event()
@@ -519,20 +632,22 @@ class MemoryWatch:
         reading = read_meminfo(self.path)
         if reading is None:
             return
-        available, swap_used = reading
+        available, swap_used, *zswap = reading
         line = None
         with self._lock:
             if self.min_available_kib is None or available < self.min_available_kib:
                 self.min_available_kib = available
             if swap_used > self.max_swap_used_kib:
                 self.max_swap_used_kib = swap_used
+            self.max_zswap_kib = max(self.max_zswap_kib, tuple(zswap))
             if available < self.low_kib:
                 step = self.critical_step_kib if available < self.critical_kib else self.step_kib
                 crossed_zero = (self._reported_low_kib is not None
                                 and available // 1024 == 0 and self._reported_low_kib // 1024 > 0)
                 if self._reported_low_kib is None or available <= self._reported_low_kib - step or crossed_zero:
                     self._reported_low_kib = available
-                    line = f"rust-ci: memory low: {available // 1024} MiB available, {swap_used // 1024} MiB swap used\n"
+                    line = (f"rust-ci: memory low: {available // 1024} MiB available, "
+                            f"{swap_used // 1024} MiB swap used{in_zswap(*zswap)}\n")
         if line is not None:
             self._write(line.encode())
 
@@ -541,7 +656,7 @@ class MemoryWatch:
         if min_available is None:
             return None
         return (f"rust-ci: memory: least available {min_available // 1024} MiB, "
-                f"most swap used {self.max_swap_used_kib // 1024} MiB\n")
+                f"most swap used {self.max_swap_used_kib // 1024} MiB{in_zswap(*self.max_zswap_kib, most='at most ')}\n")
 
     def emit_summary(self):
         with self._lock:
@@ -999,7 +1114,7 @@ def main(arguments=None):
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("plan", "hide-scripts", "warm", "keep", "build", "test", "check", "shipped", "verdict"):
         command = commands.add_parser(name)
-        command.add_argument("lane", choices=LANES)
+        command.add_argument("lane", choices=(*LANES, MACOS) if name in ("warm", "keep") else LANES)
         if name == "plan":
             command.add_argument("--event", required=True)
             command.add_argument("--lanes", default="")
@@ -1008,6 +1123,7 @@ def main(arguments=None):
             command.add_argument("--compile", action="store_true")
         if name == "keep":
             command.add_argument("directory", type=Path)
+    commands.add_parser("macos")
     command = commands.add_parser("request")
     command.add_argument("target")
     command.add_argument("--lanes", default=",".join(REQUESTED_LANES))
@@ -1039,18 +1155,23 @@ def main(arguments=None):
             print(f"took {len(hidden)} scripts this lane is not known to use out of the checkout")
             return 0
         if options.command == "warm":
+            workflow = (warm_target.MACOS_WORKFLOW if options.lane == MACOS else
+                        warm_target.COMPILE_WORKFLOW if options.compile else warm_target.WORKFLOW)
             print(warm_target.start(ROOT, ROOT / "target", out / "warm.json", options.lane,
-                                    warm_target.GitHub(REPOSITORY, *([warm_target.COMPILE_WORKFLOW] if options.compile else [])),
+                                    warm_target.GitHub(REPOSITORY, workflow),
                                     renews=os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch"))
             return 0
         if options.command == "keep":
             print(warm_target.keep(ROOT / "target", out / "warm.json", options.directory, git(ROOT, "rev-parse", "HEAD").strip()))
             return 0
+        if options.command == "macos":
+            return check_macos(ROOT, out)
         if options.command == "build":
             # Warnings show here and fail the test step, so the tests still run.
-            command = [*lane_command(ROOT, options.lane, "--allow-warnings"), "--no-run"]
+            command = [*BUILD_SCOPES.get(options.lane, ()), *lane_command(ROOT, options.lane, "--allow-warnings"), "--no-run"]
             environment = lane_environment(options.lane)
             open_files()
+            kills = memory_kills()
             with MemoryWatch() as watch:
                 previous = signal.getsignal(signal.SIGTERM)
 
@@ -1076,6 +1197,8 @@ def main(arguments=None):
                     signal.signal(signal.SIGTERM, on_sigterm)
                 try:
                     status = run(command, out / "build.log", environment)
+                    if status and kills is not None and (killed := (memory_kills() or 0) - kills) > 0:
+                        _write_stdout(f"rust-ci: the kernel killed {killed} processes for memory during the build\n".encode())
                     if status or options.lane != "host":
                         return status
                     helper = [sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"),

@@ -25,6 +25,7 @@ pub(super) struct SessionControls<'a> {
     pub(super) account: Option<Element<'a, Message>>,
     pub(super) model: Option<Element<'a, Message>>,
     pub(super) permissions: Option<Element<'a, Message>>,
+    pub(super) allow_edits: Option<Element<'a, Message>>,
 }
 
 impl Runtime {
@@ -304,7 +305,7 @@ impl Runtime {
                 widget::text(format!(
                     "Press {again} again to stop the turn and its {at_stake} background {subagents}"
                 ))
-                .size(design::TEXT_CAPTION)
+                .size(design::text_caption())
                 .live(Live::Polite)
                 .class(cosmic::theme::Text::Custom(design::destructive_text)),
             )
@@ -358,9 +359,8 @@ impl Runtime {
     pub(in crate::app::chat_ui) fn inline_chips(
         &self,
         target: Target,
-        transitioning: bool,
+        fixed: bool,
     ) -> Vec<crate::ui_controls::field::InlineChip<'_, Message>> {
-        let fixed = self.composer_read_only(transitioning);
         let (undo, redo) = if fixed {
             (None, None)
         } else {
@@ -411,10 +411,10 @@ impl Runtime {
                 )
                 .inline()
                 .marked(marked)
-                .on_open((!transitioning).then(|| action(Action::OpenAttachment(target, index))))
+                .on_open((!fixed).then(|| action(Action::OpenAttachment(target, index))))
                 .on_history(undo.clone(), redo.clone());
                 // Only a chip that opens its image says so.
-                let element = if transitioning {
+                let element = if fixed {
                     tile.into()
                 } else {
                     crate::interaction::tooltip_above(tile, "Preview")
@@ -437,14 +437,14 @@ impl Runtime {
     pub(super) fn attachment_tray(
         &self,
         target: Target,
-        transitioning: bool,
+        fixed: bool,
     ) -> Option<Element<'_, Message>> {
         let tiles: Vec<_> = self
             .composer
             .quotes()
             .iter()
             .enumerate()
-            .map(|(index, quote)| self.quote_tile(target, index, quote, transitioning))
+            .map(|(index, quote)| self.quote_tile(target, index, quote, fixed))
             .chain(
                 self.attachments
                     .iter()
@@ -454,7 +454,7 @@ impl Runtime {
                             && !(self.pictures_above && is_image_attachment(attachment))
                     })
                     .map(|(index, attachment)| {
-                        self.attachment_tile(target, index, attachment, transitioning)
+                        self.attachment_tile(target, index, attachment, fixed)
                     }),
             )
             .collect();
@@ -497,7 +497,7 @@ impl Runtime {
         } else {
             0.0
         };
-        (height - BOX_CONTROLS - pictures).max(COMPOSER_LINE_HEIGHT + 2.0 * COMPOSER_INSET_Y)
+        (height - BOX_CONTROLS - pictures).max(composer_line_height() + 2.0 * composer_inset_y())
     }
 
     fn shows_pictures(&self) -> bool {
@@ -593,13 +593,12 @@ impl Runtime {
     pub(super) fn pictures_above(
         &self,
         target: Target,
-        transitioning: bool,
+        fixed: bool,
         height: f32,
     ) -> Option<Element<'_, Message>> {
         if !self.shows_pictures() {
             return None;
         }
-        let fixed = self.composer_read_only(transitioning);
         let history = |redo| {
             (!fixed)
                 .then(|| self.composer_history(target, redo))
@@ -629,7 +628,7 @@ impl Runtime {
                     removal(Removal::Key),
                 )
                 .close_shown()
-                .on_open((!transitioning).then(|| action(Action::OpenAttachment(target, index))))
+                .on_open((!fixed).then(|| action(Action::OpenAttachment(target, index))))
                 .on_history(history(false), history(true))
                 .into()
             });
@@ -666,9 +665,8 @@ impl Runtime {
         target: Target,
         index: usize,
         quote: &'a quotes::Quote,
-        transitioning: bool,
+        fixed: bool,
     ) -> Element<'a, Message> {
-        let fixed = self.composer_read_only(transitioning);
         let history = |redo| {
             (!fixed)
                 .then(|| self.composer_history(target, redo))
@@ -702,21 +700,6 @@ impl Runtime {
         crate::interaction::tooltip_above(tile, quote_tip(open))
     }
 
-    /// Whether the draft is fixed: while the provider starts or changes
-    /// session, and in a saved conversation the update refused, which takes
-    /// no message in this pane until it reopens (#2905), so the box would
-    /// take typing with nowhere to send it. What it holds stays readable and
-    /// copyable. A pane that can start a new conversation in its place,
-    /// which takes the message along, and a refused first message stay
-    /// editable.
-    pub(in crate::app::chat_ui) fn composer_read_only(&self, transitioning: bool) -> bool {
-        transitioning
-            || (self
-                .start_blocked
-                .is_some_and(|reopen| !reopen.offers_fresh())
-                && !self.is_draft())
-    }
-
     /// The message's undo, or redo with `redo`, when its history has a step
     /// that way; a chord with none is left to the workspace.
     pub(super) fn composer_history(&self, target: Target, redo: bool) -> Option<Message> {
@@ -733,12 +716,11 @@ impl Runtime {
         target: Target,
         index: usize,
         attachment: &'a Attachment,
-        transitioning: bool,
+        fixed: bool,
     ) -> Element<'a, Message> {
         let label = attachment_title(attachment);
         // While the draft is fixed, so are its attachments, for the keyboard
         // as for the ×, and the message's history.
-        let fixed = self.composer_read_only(transitioning);
         let (undo, redo) = if fixed {
             (None, None)
         } else {
@@ -795,7 +777,7 @@ impl Runtime {
             name,
             remove,
         )
-        .on_open((!transitioning).then(|| action(Action::OpenAttachment(target, index))))
+        .on_open((!fixed).then(|| action(Action::OpenAttachment(target, index))))
         .on_history(undo, redo)
         .marked(marked);
         match full {
@@ -1224,16 +1206,21 @@ impl Runtime {
                     })
                 })
                 .map(|mode| chat::permission_mode::label(provider, mode));
-            let label: Cow<'a, str> = match mode {
-                Some(mode) => mode.to_owned().into(),
-                None if must_choose => "Choose permissions".into(),
-                None if chosen.is_none() => chat::permission_mode::own(provider).into(),
-                None => "Permissions".into(),
+            let known: Option<Cow<'a, str>> = match mode {
+                Some(mode) => Some(mode.to_owned().into()),
+                None if !must_choose && self.keeps_own_permissions() => {
+                    Some(chat::permission_mode::own(provider).into())
+                }
+                None => None,
             };
             let waits = self.permission_mode_from_next_turn().is_some();
             let (label, name) = if must_choose {
-                (label, "Choose permissions".to_owned())
+                (
+                    known.unwrap_or(Cow::Borrowed("Choose permissions")),
+                    "Choose permissions".to_owned(),
+                )
             } else if waits {
+                let label = known.unwrap_or(Cow::Borrowed("Permissions"));
                 let now = snapshot.permission_mode.as_deref().map_or_else(
                     || chat::permission_mode::own(provider).into(),
                     |now| Cow::Borrowed(chat::permission_mode::label(provider, now)),
@@ -1242,7 +1229,11 @@ impl Runtime {
                 // What a narrow footer cuts off is the name's end.
                 (format!("Next turn: {label}").into(), name)
             } else {
-                let name = format!("Choose permissions, now {label}");
+                let name = known.as_ref().map_or_else(
+                    || "Choose permissions".to_owned(),
+                    |mode| format!("Choose permissions, now {mode}"),
+                );
+                let label = known.unwrap_or(Cow::Borrowed("Permissions"));
                 (label, name)
             };
             controls.permissions = Some(if transitioning {
@@ -1281,10 +1272,54 @@ impl Runtime {
                     let now = snapshot.permission_mode.as_deref();
                     tooltip = tooltip.note(chat::permission_mode::this_turn_keeps(provider, now));
                 }
+                // A narrower pane has no room for it, and the menu offers the
+                // same. Codex takes no change during a turn, so the button
+                // goes until it ends, and its room stays for the others to
+                // keep their places.
+                if fit == FooterFit::Wide && self.offers_edits() {
+                    let button = self.allow_edits();
+                    controls.allow_edits = Some(if self.turn_under_way() {
+                        crate::ui_controls::reserving(
+                            widget::Space::new(),
+                            [button],
+                            iced::alignment::Vertical::Center,
+                        )
+                    } else {
+                        button
+                    });
+                }
                 crate::interaction::menu_tooltip_above(anchor, tooltip, open)
             });
         }
         controls
+    }
+
+    /// Lets this read-only Codex chat edit files in one press. Unlike a choice
+    /// in the permissions menu, that says nothing of the next chats. It says why
+    /// when the chat can't change now.
+    pub(super) fn allow_edits(&self) -> Element<'_, Message> {
+        let refusal = if !self.composer_available(false) {
+            Some(permissions::UNAVAILABLE.to_owned())
+        } else {
+            self.permission_mode_refusal(EDITING_MODE)
+        };
+        let enabled = refusal.is_none();
+        let tip = refusal.unwrap_or_else(|| {
+            format!(
+                "Switch this chat to {}: allow changes inside its folder",
+                chat::permission_mode::label(Provider::Codex, EDITING_MODE)
+            )
+        });
+        let button = widget::button::custom(
+            design::caption("Allow edits").wrapping(iced::widget::text::Wrapping::None),
+        )
+        .name("Allow edits")
+        .description(tip.clone())
+        .id(card_control_id(self.target.card, ALLOW_EDITS_CONTROL))
+        .class(crate::ui_controls::control_style(false, None))
+        .padding(CONTROL_PADDING)
+        .on_press_maybe(enabled.then(|| action(Action::AllowEdits(self.target))));
+        crate::interaction::tooltip_above(button, tip)
     }
 
     /// A draft can explicitly pin its account. Started conversations display
@@ -1522,11 +1557,13 @@ impl Runtime {
                         );
                     }
                     if let Some(resets_in) = choice.resets_in {
-                        captions.push(
-                            design::caption(resets_in)
-                                .class(cosmic::theme::Text::Custom(design::muted_text))
-                                .into(),
-                        );
+                        // Whichever limit leads, the week or not, the tip
+                        // names it.
+                        captions.push(crate::interaction::tooltip_above(
+                            design::caption(resets_in.text.as_str())
+                                .class(cosmic::theme::Text::Custom(design::muted_text)),
+                            resets_in.tip.as_str(),
+                        ));
                     }
                     if let Some(shorter) = choice.shorter {
                         captions.push(

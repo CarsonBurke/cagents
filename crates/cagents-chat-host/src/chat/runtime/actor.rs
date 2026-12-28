@@ -8,6 +8,7 @@ fn held_prompt_write(writes: &[serde_json::Value], request: u64) -> Result<usize
         .iter()
         .position(|frame| {
             (frame["method"] == "session/prompt" && frame["id"] == request)
+                || frame["type"] == "user"
                 || (frame["type"] == "prompt"
                     && frame["id"]
                         .as_str()
@@ -494,7 +495,7 @@ impl Actor {
                 } else {
                     self.poke_scope();
                 }
-                self.provider_step(step)?;
+                self.provider_step_inner(step, false)?;
                 startup_progress = Some(Instant::now());
             }
             // Move any unread suffix once per poll. `scanned` is already
@@ -504,6 +505,12 @@ impl Actor {
             }
             if self.output.len() > READ_LIMIT {
                 return Err("Provider stdout frame exceeds 128 MiB".into());
+            }
+            if !frames_ready
+                && (stdin_closed.is_none() || self.stop.load(Ordering::Acquire))
+                && self.adapter.queued_turn_pending()
+            {
+                self.stage_queued_turn()?;
             }
             // A complete reply already in the buffer can still settle its
             // outcome, even if it takes another pass to reach it.
@@ -552,6 +559,14 @@ impl Actor {
                 }
                 #[cfg(test)]
                 (self.notify)(Update::LoginVerificationFinished { recovered });
+            }
+            if closing.is_none()
+                && let Some(made) = self
+                    .branching
+                    .as_mut()
+                    .and_then(branching::Branching::completed)
+            {
+                self.branch_settled(made);
             }
             // A command or provider frame from the same poll can start a
             // turn or carry the very record a metadata check would find.
@@ -983,6 +998,17 @@ impl Actor {
         }
     }
 
+    /// The conversation asked for with [`ActorCommand::BranchBefore`] was
+    /// made, under this ID, or wasn't, for this reason.
+    fn branch_settled(&mut self, made: Result<String, String>) {
+        let answer = made.map_err(Rejection::Refused).map(|id| {
+            self.apply(Event::Forked(id));
+        });
+        if let Some(asked) = self.branch_asked.take() {
+            let _ = asked.send(answer);
+        }
+    }
+
     pub(super) fn task_stop_deadline(&self) -> Option<Instant> {
         self.task_stops.iter().map(|(_, until, _)| *until).min()
     }
@@ -1246,7 +1272,9 @@ impl Actor {
                 continue;
             }
             if match &command {
-                ActorCommand::CourierPrompt { .. } => self.adapter.compaction_pending(),
+                ActorCommand::CourierPrompt { .. } | ActorCommand::SendLimitHeldQueueNow => {
+                    self.adapter.compaction_pending()
+                }
                 ActorCommand::IdleCompact(_) => {
                     self.adapter.first_model_pending()
                         || self.adapter.compaction_admission_pending()
@@ -1566,6 +1594,18 @@ impl Actor {
                     }
                     (None, Command::Compact)
                 }
+                ActorCommand::SendLimitHeldQueueNow => {
+                    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let accepts = accepts_prompt(&state)
+                        && !self.adapter.stop_unconfirmed()
+                        && self.adapter.limit_held_queue();
+                    drop(state);
+                    if !accepts {
+                        let _ = refuse(LIMIT_HELD_QUEUE_GONE.into());
+                        continue;
+                    }
+                    (None, Command::SendQueuedNow)
+                }
                 ActorCommand::UpdateSource(update) => {
                     let SourceUpdate {
                         source,
@@ -1600,6 +1640,33 @@ impl Actor {
                             }
                             self.step(step)?;
                         }
+                        Err(error) => {
+                            let _ = refuse(error);
+                        }
+                    }
+                    continue;
+                }
+                ActorCommand::BranchBefore { item, name } => {
+                    if self.branch_asked.is_some() {
+                        let _ = refuse(crate::chat::BRANCH_UNDER_WAY.into());
+                        continue;
+                    }
+                    let asked = self.adapter.branch_before(&item, &name).and_then(|step| {
+                        if let Some(branch) = self.adapter.take_branch() {
+                            self.branching
+                                .as_mut()
+                                .ok_or_else(|| crate::chat::protocol::BRANCH_FAILED.to_owned())?
+                                .start(branch)?;
+                        }
+                        Ok(step)
+                    });
+                    match asked {
+                        Ok(step) => {
+                            self.branch_asked = Some(reply);
+                            self.step(step)?;
+                        }
+                        // Its asker's to be told, and no failure of this
+                        // conversation.
                         Err(error) => {
                             let _ = refuse(error);
                         }
@@ -1972,6 +2039,9 @@ impl Actor {
                         let _ = reply.send(result.clone().map_err(Rejection::Unacknowledged));
                     }
                     result?;
+                    if self.output.is_empty() && self.adapter.queued_turn_pending() {
+                        self.stage_queued_turn()?;
+                    }
                     if started {
                         self.publish_activity();
                     }
@@ -2106,6 +2176,9 @@ impl Actor {
         }
         if let Some(detached) = request.mode.detached_work() {
             self.detached_work.decide(detached);
+        }
+        if request.carry_limit_queue && self.adapter.limit_held_queue() {
+            self.carried_limit_queue = true;
         }
         if matches!(request.mode, IdleClose::AccountSwitch(_))
             && matches!(
@@ -2330,7 +2403,15 @@ impl Actor {
         self.output_read = ended && applied;
     }
 
-    pub(super) fn provider_step(&mut self, mut step: Step) -> Result<(), String> {
+    pub(super) fn provider_step(&mut self, step: Step) -> Result<(), String> {
+        self.provider_step_inner(step, true)
+    }
+
+    pub(super) fn provider_step_inner(
+        &mut self,
+        mut step: Step,
+        stage_queued: bool,
+    ) -> Result<(), String> {
         // An account report is not output of this conversation, so it does
         // not mark an offscreen pane as having something new to read.
         let observed = step.events.iter().any(|event| {
@@ -2342,6 +2423,19 @@ impl Actor {
                     | Event::SideAnswer(_)
             )
         });
+        let login_recovered = !self.stop.load(Ordering::Acquire)
+            && self.login_recovery.as_ref().is_some_and(|pending| {
+                step.events.iter().any(|event| {
+                    matches!(event, Event::LoginRecovered { failure } if failure == pending)
+                })
+            })
+            && self
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .error
+                .as_ref()
+                == self.login_recovery.as_ref();
         let identity = step.events.iter().rev().find_map(|event| match event {
             Event::Session { id, .. } => Some(Some(id.clone())),
             Event::Reset { .. } => Some(None),
@@ -2410,9 +2504,26 @@ impl Actor {
             let writes = std::mem::take(&mut step.writes);
             self.apply_step(step, identity)?;
             self.stage_writes(writes)?;
-            self.stage_queued_turn()?;
+            if stage_queued {
+                self.stage_queued_turn()?;
+            }
         } else {
             self.apply_step(step, identity)?;
+            if login_recovered
+                && !self.stop.load(Ordering::Acquire)
+                && self.login_recovery.is_none()
+                && self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .error
+                    .is_none()
+            {
+                self.adapter.login_recovered();
+                if stage_queued && self.adapter.queued_turn_pending() {
+                    self.stage_queued_turn()?;
+                }
+            }
         }
         if observed {
             self.observe_update();
@@ -2493,6 +2604,7 @@ impl Actor {
             execution_capture: None,
             prompt_acknowledgement: None,
             prompt_queued: false,
+            branched: None,
             // Its messages begin the turn it starts, as follow-ups would.
             follow_ups: _,
             held_prompt: Some(HeldPrompt::Turn(request)),
@@ -2595,6 +2707,13 @@ impl Actor {
         };
         *recovery.lock().unwrap_or_else(|p| p.into_inner()) = queue;
         drop(store);
+        if self.carried_limit_queue {
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .queued_messages
+                .clear();
+        }
         if ended {
             (self.notify)(Update::QueueEnded);
         }
@@ -2701,8 +2820,10 @@ impl Actor {
     /// window, stays no one's.
     pub(super) fn attribute_stops(&mut self, events: &mut [Event]) {
         let adapter = &mut self.adapter;
-        self.stops
-            .attribute_events(events, |marker, cause| adapter.remember_stop(marker, cause));
+        let reach = adapter.stop_reach();
+        self.stops.attribute_events(events, reach, |marker, cause| {
+            adapter.remember_stop(marker, cause)
+        });
     }
 
     pub(super) fn settle_execution(
@@ -2824,6 +2945,7 @@ impl Actor {
         let mut execution_events = Vec::new();
         let mut interrupted_executions = HashSet::new();
         let mut addresses = Vec::new();
+        let mut cleared_stopping_detail: Option<String> = None;
         let mut frame_contents = if !suppress_current_notification
             && step
                 .events
@@ -2834,7 +2956,11 @@ impl Actor {
                 let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 super::super::notification::FrameContext::capture(&state)
             };
-            frame_context.project(&step.events, &self.receipt_retries.pending)
+            frame_context.project_outcomes(
+                self.adapter.provider(),
+                &step.events,
+                &self.receipt_retries.pending,
+            )
         } else {
             Default::default()
         };
@@ -3048,6 +3174,11 @@ impl Actor {
                                 | Event::TurnFinished { .. }
                         )
                     {
+                        if let Event::Status { busy: true, detail } = event
+                            && detail != crate::chat::TURN_STOPPING
+                        {
+                            cleared_stopping_detail = Some(detail);
+                        }
                         continue;
                     }
                     if let Event::Status {
@@ -3121,6 +3252,15 @@ impl Actor {
             if let Event::Status { detail, .. } = idle {
                 deferred_idle = Some(detail);
             }
+        } else if let Some(detail) = cleared_stopping_detail
+            && self.adapter.held_stop() == HeldStop::Dropped
+            && self
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .stopping()
+        {
+            self.apply(Event::Status { busy: true, detail });
         }
         if !addresses.is_empty() && self.agent_addresses.learn(addresses) {
             (self.notify)(Update::AgentAddresses(self.agent_addresses.list()));
@@ -3203,6 +3343,10 @@ impl Actor {
                     .clone()
                     .map_or(Ok(()), |error| Err(Rejection::Unacknowledged(error))),
             );
+        }
+        // After the events, which tell what is known of that conversation.
+        if let Some(made) = step.branched {
+            self.branch_settled(made);
         }
         match frame_error {
             Some(error) => Err(error),
@@ -3295,7 +3439,7 @@ impl Actor {
     pub(super) fn apply_with_attention(
         &mut self,
         event: Event,
-        content: Option<crate::notifications::Content>,
+        outcome: Option<super::super::notification::FrameOutcome>,
         preview_observed: bool,
         starting_busy: bool,
         flushed_idle: Option<String>,
@@ -3383,13 +3527,23 @@ impl Actor {
                         self.dirty = true;
                     }
                 }
-                if let Some(evidence) = evidence {
+                if let Some(mut evidence) = evidence {
+                    let content = outcome.map(|outcome| {
+                        if outcome.out_of_usage {
+                            evidence.mark_out_of_usage();
+                        }
+                        outcome.content
+                    });
                     (self.notify)(Update::AttentionContext { evidence, content });
                 }
                 return;
             }
             if let Some(evidence) = self.attention.apply(&event) {
-                (self.notify)(Update::AttentionContext { evidence, content });
+                // Only a finished turn has an outcome to tell about.
+                (self.notify)(Update::AttentionContext {
+                    evidence,
+                    content: None,
+                });
             }
         }
         if reset {
@@ -3658,6 +3812,9 @@ impl Actor {
             state.generation = state.generation.saturating_add(1);
             self.dirty = true;
         }
+        // Before the state is let go of, which says that the chat is at rest.
+        self.mode_tells_all
+            .store(self.adapter.mode_tells_all(), Ordering::Release);
         // No reader is shown these, so they publish nothing.
         state.unread_prompts = if state.exited {
             crate::chat::UnreadPrompts::Known(Vec::new())
@@ -3677,6 +3834,16 @@ impl Actor {
                 }),
         )
         .flatten();
+        let limit_held_queue = !state.exited && self.adapter.limit_held_queue();
+        let limit_held_changed = self
+            .limit_held_queue
+            .swap(limit_held_queue, Ordering::AcqRel)
+            != limit_held_queue;
+        if limit_held_changed {
+            state.generation += 1;
+            self.dirty = true;
+            self.resident_dirty |= self.retained_observer.is_some();
+        }
         let generation = state.generation;
         let waiting_fingerprint = if activity.waits_on_user() {
             super::super::notification::waiting_fingerprint(&state.requests, |shown| {
@@ -3697,6 +3864,7 @@ impl Actor {
             && !self.stop.load(Ordering::Acquire);
         let became_available = prompt_available && !self.prompt_available;
         self.prompt_available = prompt_available;
+        let limit_move_released = limit_held_changed && limit_held_queue && prompt_available;
         // The person's queue can empty while the conversation stays idle,
         // which changes neither activity nor prompt availability.
         let courier_available = prompt_available && state.queued_messages.is_empty();
@@ -3790,7 +3958,7 @@ impl Actor {
             // retained actor, one process per Claude conversation.
             self.reclaim_idle_frame_buffer();
         }
-        if became_available || courier_released || steer_released {
+        if became_available || courier_released || steer_released || limit_move_released {
             (self.notify)(Update::PromptAvailable);
         }
         if let Some(previous) = &mut self.followed_generation

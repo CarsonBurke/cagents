@@ -37,6 +37,17 @@ pub struct Feed {
     pub keys: Vec<TrustedKey>,
 }
 
+/// What is said about the nightlies.
+#[derive(Deserialize)]
+pub(crate) struct Nightly {
+    /// The one that is offered.
+    pub(crate) version: String,
+    /// The last one not to be offered any more, nor any before it but
+    /// `version`.
+    #[serde(default)]
+    pub(crate) withheld: Option<String>,
+}
+
 /// A release's list of files for this platform, signed.
 #[derive(Debug)]
 pub struct Release {
@@ -153,11 +164,7 @@ impl Feed {
     /// release, nobody signs which one it is, only the release itself. A name
     /// that is not there, as while it is replaced, or cannot be read now is none,
     /// and keeps nobody from what everybody is offered.
-    pub(crate) fn nightly(&self, patience: &mut Patience) -> Option<String> {
-        #[derive(Deserialize)]
-        struct Named {
-            version: String,
-        }
+    pub(crate) fn nightly(&self, patience: &mut Patience) -> Option<Nightly> {
         let bytes = match patience.persist(|| self.fetch.small(NIGHTLY, NIGHTLY_LIMIT)) {
             Ok(bytes) => bytes,
             Err(Error::Fetch(FetchError::Missing(_))) => return None,
@@ -167,7 +174,12 @@ impl Feed {
             }
         };
         match serde_json::from_slice(&bytes) {
-            Ok(Named { version }) if crate::is_version(&version) => Some(version),
+            Ok(Nightly { version, withheld })
+                if crate::is_version(&version)
+                    && withheld.as_deref().is_none_or(crate::is_version) =>
+            {
+                Some(Nightly { version, withheld })
+            }
             _ => {
                 tracing::warn!("ignored a name of the newest nightly that is no version");
                 None

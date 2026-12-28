@@ -36,11 +36,9 @@ class BuildThroughput(unittest.TestCase):
                  "warm_route": True, "phases": {"probe_fresh": True, "share_wait_ms": 0,
                                                "unit_store": {"hit": 2, "ms": 20}}},
                 {"time": 103, "kind": "check:1", "own": False, "held": 32,
-                 "phases": {"build_ms": 18000, "share_wait_ms": 12000, "conditional_shares": 1,
-                            "conditional_blockers": ["slice_memory", "pressure", "slice_memory"]}},
+                 "phases": {"build_ms": 18000, "share_wait_ms": 12000}},
                 {"time": 104, "kind": "check:1", "own": False, "held": 10,
-                 "phases": {"conditional_shares": 0, "conditional_blockers": ["slice_memory"],
-                            "unit_store": {"hit": 4, "miss": 2, "kept": 1, "refused": 1, "ms": 30}}},
+                 "phases": {"unit_store": {"hit": 4, "miss": 2, "kept": 1, "refused": 1, "ms": 30}}},
                 # One of a hold's builds being fresh doesn't make the hold so.
                 {"time": 105, "kind": "hold:test-lib", "own": False, "held": 10,
                  "warm_route": True, "phases": {"probe_fresh": True}},
@@ -66,10 +64,6 @@ class BuildThroughput(unittest.TestCase):
             self.assertEqual(report["slot_wait"]["moved"], {"count": 1, "median_s": 12, "p90_s": 12})
             moved = report["completed_by_kind"]["check:1"]["moved"]
             self.assertEqual(moved["build"], {"count": 1, "median_s": 18, "p90_s": 18})
-            self.assertEqual(moved["conditional_admission"], {
-                "observed_leases": 2, "extra_share_leases": 1,
-                "blockers": {"slice_memory": 2, "pressure": 1},
-            })
             self.assertEqual(moved["exact_foreign_routes_confirmed_fresh_by_probe"], 1)
             held = report["completed_by_kind"]["hold:test-lib"]["moved"]
             self.assertEqual((held["exact_foreign_routes"], held["exact_foreign_routes_confirmed_fresh_by_probe"]), (1, 0))
@@ -138,31 +132,12 @@ class LeaseTiming(unittest.TestCase):
         self.assertFalse(self.journal.exists())
         self.assertTrue(unrelated.is_file())
 
-    def test_conditional_admissions_accumulate_and_only_report_known_blockers(self):
-        timing.record(self.journal, "conditional_shares", 0)
-        timing.record(self.journal, "conditional_blocker", "slice_memory")
-        timing.record(self.journal, "conditional_blocker", "slice_memory")
-        timing.record(self.journal, "conditional_blocker", "pressure")
-        timing.record(self.journal, "conditional_blocker", ["reservation"])
-        timing.record(self.journal, "conditional_blocker", "/private/location")
-        timing.record(self.journal, "conditional_shares", 1)
-        timing.record(self.journal, "conditional_shares", 2)
-        timing.record(self.journal, "conditional_shares", 2048)
-        timing.record(self.journal, "conditional_shares", True)
-        self.assertEqual(timing.summarize(self.journal), {
-            "version": 1, "conditional_shares": 3, "conditional_blockers": ["pressure", "slice_memory"],
-        })
-
-    def test_a_lease_reports_its_largest_forecast_and_peak(self):
-        for event, value in (("forecast_bytes", 5 << 30), ("peak_bytes", 3 << 30),
-                             ("forecast_bytes", 4 << 30), ("peak_bytes", 6 << 30),
-                             ("peak_bytes", 0), ("peak_bytes", 2**51), ("peak_bytes", 1.5),
-                             ("conditional_blocker", "settling")):
-            timing.record(self.journal, event, value)
-        self.assertEqual(timing.summarize(self.journal), {
-            "version": 1, "forecast_bytes": 5 << 30, "peak_bytes": 6 << 30,
-            "conditional_blockers": ["settling"],
-        })
+    def test_a_lease_reports_its_largest_peak(self):
+        for value in (3 << 30, 6 << 30, 2 << 30, 0, 2**51, 1.5):
+            timing.record(self.journal, "peak_bytes", value)
+        # What a build host from before the extra shares went still reports.
+        timing.record(self.journal, "conditional_blocker", "settling")
+        self.assertEqual(timing.summarize(self.journal), {"version": 1, "peak_bytes": 6 << 30})
 
     def test_completed_and_partial_phases_keep_exact_and_sampled_times_separate(self):
         timing.record(None, "status", 0)

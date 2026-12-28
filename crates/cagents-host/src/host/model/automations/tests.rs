@@ -7,14 +7,14 @@ use crate::{
     workspace_model::ModelEdit,
 };
 
-fn test_identity() -> crate::automations::DirectoryIdentity {
+pub(super) fn test_identity() -> crate::automations::DirectoryIdentity {
     crate::automations::DirectoryIdentity {
         device: 1,
         inode: 1,
     }
 }
 
-fn fixture() -> (Registry, tempfile::TempDir, Definition) {
+pub(super) fn fixture() -> (Registry, tempfile::TempDir, Definition) {
     let parent = std::env::temp_dir().canonicalize().unwrap();
     let directory = tempfile::tempdir_in(parent).unwrap();
     let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
@@ -47,6 +47,7 @@ fn fixture() -> (Registry, tempfile::TempDir, Definition) {
             timezone: "America/Vancouver".into(),
         }),
         builtin: None,
+        bot: Default::default(),
         visibility: Some(crate::automations::Visibility::Headfull),
         session_mode: SessionMode::Reuse,
         reuse_minutes: None,
@@ -2051,6 +2052,133 @@ fn a_saved_workspace_transcript_survives_firing_release() {
 }
 
 #[test]
+fn save_latest_automation_transcript_updates_latest_firing_and_handles_pruned_or_failed_writes() {
+    use crate::agent_execution::HostedSession;
+
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.session_mode = SessionMode::Reuse;
+    definition.visibility = Some(Visibility::Headless);
+    let (automation, first_firing, agent) = completed_run(&mut registry, definition);
+    let first_run = first_firing.run.unwrap();
+    let HostedSession::Chat(source) = agent.session.clone().unwrap() else {
+        panic!("expected a hosted chat");
+    };
+    registry
+        .finish_automation_release(first_firing.id, &agent, 210)
+        .unwrap();
+
+    // Start and complete a second firing reusing the same agent.
+    let second_claim = registry
+        .claim_automation(
+            automation.id,
+            automation.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            220,
+        )
+        .unwrap()
+        .accepted
+        .unwrap();
+    assert_eq!(second_claim.agent.id, agent.id);
+    let second_firing = finish_run(&mut registry, &second_claim.run, 225);
+    let second_run = second_firing.run.unwrap();
+
+    assert!(registry.has_automation_firing_for_agent(agent.id).unwrap());
+
+    let first_transcript = crate::upgrade::floor::StoppedSnapshot {
+        source: source.clone(),
+        snapshot: crate::chat::Snapshot {
+            title: Some("First firing transcript".into()),
+            exited: true,
+            ..Default::default()
+        },
+        limitation: None,
+    };
+    registry
+        .save_automation_transcript(first_run, agent.id, &first_transcript)
+        .unwrap();
+
+    let latest_transcript = crate::upgrade::floor::StoppedSnapshot {
+        source: source.clone(),
+        snapshot: crate::chat::Snapshot {
+            title: Some("Latest firing transcript".into()),
+            exited: true,
+            ..Default::default()
+        },
+        limitation: None,
+    };
+    assert!(
+        registry
+            .save_latest_automation_transcript(agent.id, &latest_transcript)
+            .unwrap()
+    );
+    assert_eq!(
+        registry.automation_transcript(&source).unwrap(),
+        Some(latest_transcript.clone())
+    );
+
+    // SQLite write failure must fail closed with Err.
+    registry
+        .db
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_transcript_update
+             BEFORE UPDATE ON main.automation_firings
+             BEGIN
+                 SELECT RAISE(ABORT, 'fixture transcript write failure');
+             END;",
+        )
+        .unwrap();
+    let latest_err = registry
+        .save_latest_automation_transcript(agent.id, &latest_transcript)
+        .unwrap_err();
+    assert!(
+        latest_err.contains("fixture transcript write failure"),
+        "{latest_err}"
+    );
+    let exact_err = registry
+        .save_automation_transcript(second_run, agent.id, &latest_transcript)
+        .unwrap_err();
+    assert!(
+        exact_err.contains("fixture transcript write failure"),
+        "{exact_err}"
+    );
+    registry
+        .db
+        .execute_batch("DROP TRIGGER temp.refuse_transcript_update;")
+        .unwrap();
+
+    // Once history retention has pruned all firing rows for the agent,
+    // has_automation_firing_for_agent and save_latest_automation_transcript
+    // both return Ok(false) without wedging close.
+    registry
+        .finish_automation_release(second_firing.id, &agent, 230)
+        .unwrap();
+    registry
+        .db
+        .execute(
+            "DELETE FROM automation_firings WHERE json_extract(record, '$.agent')=?1",
+            [agent.id.to_string()],
+        )
+        .unwrap();
+    assert!(!registry.has_automation_firing_for_agent(agent.id).unwrap());
+    assert!(
+        !registry
+            .save_latest_automation_transcript(agent.id, &latest_transcript)
+            .unwrap()
+    );
+    assert!(
+        registry
+            .save_automation_transcript(second_run, agent.id, &latest_transcript)
+            .is_err()
+    );
+}
+
+#[test]
 fn a_fresh_automation_replaces_its_previous_pane_every_run() {
     use crate::{
         agent_execution::HostedSession,
@@ -2470,21 +2598,49 @@ fn a_waiting_run_the_person_ended_or_opened_stays_that_way() {
     }
 }
 
+/// Claims the next run of `automation`, which a person asks for.
+fn next_run(
+    registry: &mut Registry,
+    automation: &Automation,
+    now: u64,
+) -> crate::agent_execution::Accepted {
+    let automation = registry.automation(automation.id).unwrap();
+    registry
+        .claim_automation(
+            automation.id,
+            automation.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            now,
+        )
+        .unwrap()
+        .accepted
+        .unwrap()
+}
+
+/// Opening the chat an automation goes on in keeps it in the workspace, and
+/// with the automation. A run's own chat becomes the person's.
 #[test]
-fn explicitly_opening_a_reused_automation_chat_detaches_it() {
+fn opening_an_automations_chat_takes_only_that_of_a_fresh_run() {
     use crate::{agent_execution::Origin, model::CardId};
-    for visibility in [Visibility::Headfull, Visibility::Headless] {
+    for (visibility, session_mode) in [
+        (Visibility::Headfull, SessionMode::Reuse),
+        (Visibility::Headless, SessionMode::Reuse),
+        (Visibility::Headfull, SessionMode::Fresh),
+    ] {
+        let reuse = session_mode == SessionMode::Reuse;
         let (mut registry, directory, mut definition) = fixture();
         definition.visibility = Some(visibility);
+        definition.session_mode = session_mode;
         let (automation, firing, agent) = completed_run(&mut registry, definition);
         registry
             .publish_automation_dispatch(agent.id, firing.run.unwrap())
             .unwrap();
-        assert!(
-            registry
-                .automation_chat_boot_resumable(automation.id, agent.id)
-                .unwrap()
-        );
         let source = agent.session.as_ref().unwrap();
         let card = CardId::from_uuid(agent.id.as_uuid());
         let opened = registry.open_automation_pane(agent.id, source).unwrap();
@@ -2493,42 +2649,230 @@ fn explicitly_opening_a_reused_automation_chat_detaches_it() {
             opened
         );
         assert!(!registry.agent_is_interactive(agent.id).unwrap());
+        if !reuse {
+            registry.stop_agent_process(source, 225).unwrap();
+        }
         registry
             .finish_automation_release(firing.id, &agent, 230)
             .unwrap();
         drop(registry);
 
         let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
-        let next = registry
-            .claim_automation(
-                automation.id,
-                automation.execution_revision,
-                None,
-                crate::automations::Trigger::Manual {
-                    request: Uuid::new_v4(),
-                },
-                None,
-                true,
-                None,
-                300,
-            )
-            .unwrap()
-            .accepted
-            .unwrap();
-        assert_ne!(next.agent.id, agent.id);
+        let next = next_run(&mut registry, &automation, 300);
+        assert_eq!(next.agent.id == agent.id, reuse);
         assert_eq!(registry.pane_view(card).unwrap().unwrap().panes, [opened]);
-        assert_eq!(
-            registry
-                .model()
-                .unwrap()
-                .agents
-                .iter()
-                .find(|item| item.id == agent.id)
-                .unwrap()
-                .origin,
-            Origin::User,
-        );
+        assert_eq!(registry.automation_chat_detached(agent.id), Ok(!reuse));
+        let model = registry.model().unwrap();
+        let shown = model.agents.iter().find(|item| item.id == agent.id);
+        assert_eq!(shown.unwrap().origin == Origin::User, !reuse);
     }
+}
+
+/// What a chat ran with before a person set anything in it.
+fn before_use() -> RanWith {
+    RanWith {
+        permission_mode: Some("manual".into()),
+        model: Some("resolved-model".into()),
+        reasoning_effort: Some("high".into()),
+        fast: Some(false),
+        account: None,
+    }
+}
+
+/// A run in a chat a person wrote in may be sent only once the chat was opened
+/// again for it, with what the automation is defined to run with.
+#[test]
+fn an_automation_goes_on_in_the_chat_a_person_wrote_in() {
+    let (mut registry, directory, mut definition) = fixture();
+    definition.agent.permission_mode = Some("plan".into());
+    let (automation, firing, agent) = completed_run(&mut registry, definition);
+    registry
+        .finish_automation_release(firing.id, &agent, 230)
+        .unwrap();
+
+    registry
+        .claim_chat_interaction(&agent, &before_use(), 240)
+        .unwrap();
+    // What they set since isn't what it ran with before.
+    let widened = RanWith {
+        permission_mode: Some("bypassPermissions".into()),
+        model: Some("another-model".into()),
+        ..before_use()
+    };
+    registry
+        .claim_chat_interaction(&agent, &widened, 250)
+        .unwrap();
+    assert!(registry.automation_keeps_chat(&agent).unwrap());
+    assert!(registry.person_uses_kept_chat(&agent).unwrap());
+    assert!(!registry.automation_chat_detached(agent.id).unwrap());
+    drop(registry);
+
+    let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+    let next = next_run(&mut registry, &automation, 300);
+    assert_eq!(next.agent.id, agent.id);
+    let with = RanWith {
+        permission_mode: Some("plan".into()),
+        ..before_use()
+    };
+    assert_eq!(
+        registry.run_puts_chat_back(&next.agent, next.run.id),
+        Ok(Some(PutBack::To(with.clone())))
+    );
+    let authorized = |registry: &Registry| {
+        registry
+            .agent_dispatch_is_authorized(agent.id, next.run.id)
+            .unwrap()
+    };
+    assert!(!authorized(&registry), "the chat has what the person set");
+
+    registry
+        .open_chat_as_defined(agent.id, next.run.id, &with)
+        .unwrap();
+    assert!(authorized(&registry));
+    assert_eq!(
+        registry.agent_chosen_mode(agent.id).unwrap().as_deref(),
+        Some("plan")
+    );
+    // They write once more before it was sent.
+    registry
+        .claim_chat_interaction(&agent, &widened, 310)
+        .unwrap();
+    assert!(!authorized(&registry));
+    registry.chat_goes_on_as_defined(next.run.id).unwrap();
+    assert!(registry.person_uses_kept_chat(&agent).unwrap());
+
+    registry
+        .open_chat_as_defined(agent.id, next.run.id, &with)
+        .unwrap();
+    registry.chat_goes_on_as_defined(next.run.id).unwrap();
+    assert!(!registry.person_uses_kept_chat(&agent).unwrap());
+    assert!(!registry.agent_is_interactive(agent.id).unwrap());
+    assert!(authorized(&registry));
+}
+
+/// What a person allows as they answer a run must not hold for the next one,
+/// though they took nothing over.
+#[test]
+fn an_answer_alone_has_the_chat_opened_again_for_the_next_run() {
+    let (mut registry, _directory, definition) = fixture();
+    let (automation, firing, agent) = completed_run(&mut registry, definition);
+    registry
+        .note_person_use(agent.id, &before_use(), 215)
+        .unwrap();
+    assert!(!registry.agent_is_interactive(agent.id).unwrap());
+    registry
+        .finish_automation_release(firing.id, &agent, 230)
+        .unwrap();
+    let next = next_run(&mut registry, &automation, 300);
+    assert_eq!(next.agent.id, agent.id);
+    assert!(
+        !registry
+            .agent_dispatch_is_authorized(agent.id, next.run.id)
+            .unwrap()
+    );
+}
+
+/// Where the chat can't be put back, the person who wrote in it keeps it and
+/// the next run starts one.
+#[test]
+fn a_chat_that_cannot_be_put_back_becomes_the_persons() {
+    // Its permission mode is neither defined nor known, so nothing says what a
+    // run may do there.
+    let (mut registry, _directory, definition) = fixture();
+    let (automation, firing, agent) = completed_run(&mut registry, definition);
+    registry
+        .finish_automation_release(firing.id, &agent, 230)
+        .unwrap();
+    assert!(
+        registry
+            .claim_chat_interaction(&agent, &RanWith::default(), 240)
+            .unwrap()
+    );
+    assert!(registry.automation_chat_detached(agent.id).unwrap());
+    let next = next_run(&mut registry, &automation, 300);
+    assert_ne!(next.agent.id, agent.id);
+
+    // They moved it to another account. Opening it again has its agent name the
+    // one it was on, which is no move.
+    let (mut registry, directory, definition) = fixture();
+    let (automation, firing, agent) = completed_run(&mut registry, definition);
+    registry
+        .finish_automation_release(firing.id, &agent, 230)
+        .unwrap();
+    registry
+        .claim_chat_interaction(&agent, &before_use(), 240)
+        .unwrap();
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    let moved = crate::account::Account::linked(
+        Provider::Claude,
+        Uuid::new_v4(),
+        directory.path().join("another-account"),
+    );
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE agents SET record=json_set(record,'$.spec.account',json(?2)) WHERE id=?1",
+            rusqlite::params![
+                agent.id.to_string(),
+                serde_json::to_string(&moved.id()).unwrap()
+            ],
+        )
+        .unwrap();
+    let mut registry = Registry::at(&path).unwrap();
+    let next = next_run(&mut registry, &automation, 300);
+    assert_ne!(next.agent.id, agent.id);
+    assert!(registry.automation_chat_detached(agent.id).unwrap());
+    assert!(!registry.agent(agent.id).unwrap().closed);
+}
+
+/// Going to a chat whose automation is paused over a problem settles that, and
+/// the next run starts anew.
+#[test]
+fn writing_in_the_chat_of_a_blocked_automation_takes_it() {
+    let (mut registry, _directory, definition) = fixture();
+    let (_, firing, agent) = completed_run(&mut registry, definition);
+    registry
+        .block_automation_release(firing.id, "It crashed twice".into(), 225)
+        .unwrap();
+    assert!(
+        registry
+            .claim_chat_interaction(&agent, &before_use(), 240)
+            .unwrap()
+    );
+    assert!(registry.automation_chat_detached(agent.id).unwrap());
+}
+
+/// A chat taken over under a version that gave it to the person stays theirs.
+#[test]
+fn a_chat_taken_before_stays_the_persons() {
+    let (mut registry, directory, definition) = fixture();
+    let (automation, firing, agent) = completed_run(&mut registry, definition);
+    registry
+        .finish_automation_release(firing.id, &agent, 230)
+        .unwrap();
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "INSERT INTO automation_detached_agents(agent) VALUES(?1)",
+        [agent.id.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE automations SET record=json_set(record,'$.reuse_agent',NULL) WHERE id=?1",
+        [automation.id.to_string()],
+    )
+    .unwrap();
+    drop(db);
+    let mut registry = Registry::at(&path).unwrap();
+    registry
+        .claim_chat_interaction(&agent, &before_use(), 240)
+        .unwrap();
+    assert!(!registry.automation_keeps_chat(&agent).unwrap());
+    assert!(!registry.person_uses_kept_chat(&agent).unwrap());
+    let next = next_run(&mut registry, &automation, 300);
+    assert_ne!(next.agent.id, agent.id);
 }
 
 /// Saves the read-only attachment a window opened under a later daemon, while
@@ -2796,7 +3140,11 @@ fn taking_control_before_a_fresh_run_finishes_preserves_the_next_deadline() {
         .publish_automation_dispatch(agent.id, accepted.run.id)
         .unwrap();
     registry.discard_execution_delta().unwrap();
-    assert!(registry.claim_chat_interaction(&agent).unwrap());
+    assert!(
+        registry
+            .claim_chat_interaction(&agent, &RanWith::default(), 203)
+            .unwrap()
+    );
     let detail = registry.automation_detail_for_run(accepted.run.id).unwrap();
     assert!(detail.firing.state.is_active());
     assert!(detail.chat_detached);
@@ -3425,33 +3773,24 @@ fn moving_a_reused_agent_keeps_the_automations_channel_for_future_agents() {
             },
         })
         .unwrap();
-    // Moving the run's chat takes it over (#7600): it is the person's
-    // now, and the scheduler can no longer reuse or close it. A move may
-    // race the scheduler's idle proof; release still settles the firing.
-    assert!(registry.automation_chat_detached(agent.id).unwrap());
-    assert_eq!(
-        registry.automation(automation.id).unwrap().reuse_agent,
-        None
-    );
+    // Where the person has it is theirs to choose, and the next run goes on
+    // there. The automation keeps its own channel for a chat it starts later.
+    assert!(!registry.automation_chat_detached(agent.id).unwrap());
     registry
         .finish_automation_release(firing.id, &agent, 230)
         .unwrap();
-    let next = registry
-        .claim_automation(
-            automation.id,
-            automation.execution_revision,
-            None,
-            crate::automations::Trigger::Manual {
-                request: Uuid::new_v4(),
-            },
-            None,
-            true,
-            None,
-            300,
-        )
-        .unwrap()
-        .accepted
+    let next = next_run(&mut registry, &automation, 300);
+    assert_eq!(next.agent.id, agent.id);
+    assert_eq!(next.agent.placement, destination);
+    let kept = registry.automation(automation.id).unwrap();
+    assert_eq!(kept.channel, Some(owned_channel));
+
+    let firing = finish_run(&mut registry, &next.run, 305);
+    let closed = registry.close_agent(&agent.origin, agent.id).unwrap();
+    registry
+        .finish_automation_release(firing.id, &closed, 330)
         .unwrap();
+    let next = next_run(&mut registry, &automation, 400);
     assert_ne!(next.agent.id, agent.id);
     assert_eq!(next.agent.channel(), Some(owned_channel));
     let automation = registry.automation(automation.id).unwrap();
@@ -3459,19 +3798,16 @@ fn moving_a_reused_agent_keeps_the_automations_channel_for_future_agents() {
     assert_eq!(automation.reuse_agent, Some(next.agent.id));
     let model = registry.model().unwrap();
     assert_eq!(model.channel(owned_channel).unwrap().title, "Review daily");
-    let moved = model
-        .agents
-        .iter()
-        .find(|moved| moved.id == agent.id)
-        .unwrap();
-    assert_eq!(moved.placement, destination);
-    assert_eq!(moved.origin, crate::agent_execution::Origin::User);
 }
 
 #[test]
 fn interactive_takeover_between_idle_receipt_and_release_keeps_the_firing_owned() {
-    let (mut registry, _directory, definition) = fixture();
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.session_mode = SessionMode::Fresh;
     let (automation, firing, agent) = completed_run(&mut registry, definition);
+    registry
+        .stop_agent_process(agent.session.as_ref().unwrap(), 225)
+        .unwrap();
     registry.claim_agent_interaction(agent.id, None).unwrap();
     assert!(
         registry
@@ -5880,4 +6216,485 @@ fn an_answer_is_not_given_to_another_question() {
         .unwrap();
     assert_eq!(answered.definition.prompt, "Delete old");
     assert!(!answered.enabled);
+}
+
+/// Project-agnostic bots survive closing projects (including the last open
+/// project), toggling `pinned` does not pause or bump `execution_revision`,
+/// external triggers carry input and source metadata, and shell command
+/// triggers are discoverable by the scheduler.
+#[test]
+fn project_agnostic_bot_survives_closing_projects_and_supports_arbitrary_triggers() {
+    let (mut registry, directory, mut definition) = fixture();
+    let project_repo = directory.path().to_owned();
+    let bot_dir = directory.path().join("bot-workspace");
+    std::fs::create_dir_all(&bot_dir).unwrap();
+    definition.name = "WhatsApp Bot".into();
+    definition.agent.target = Target {
+        repository: bot_dir.clone(),
+        directory: bot_dir.clone(),
+        placement: None,
+    };
+    definition.when = crate::automations::When::External {
+        label: Some("wacli-ai".into()),
+    };
+    definition.bot = crate::automations::BotOptions {
+        pinned: true,
+        project_agnostic: true,
+        extra_triggers: vec![crate::automations::When::ShellCommand {
+            command: "wacli-ai poll".into(),
+            interval_seconds: 30,
+            timeout_seconds: 15,
+        }],
+    };
+    let created = registry
+        .create_automation(definition.clone(), 100, test_identity())
+        .unwrap();
+    let enabled = registry
+        .set_event_automation_enabled(created.id, created.revision, true, true, 150)
+        .unwrap();
+    assert!(enabled.enabled);
+
+    // Closing the only open project must NOT pause or strand a project-agnostic bot.
+    registry
+        .apply(&ModelEdit::CloseProject {
+            repository: project_repo,
+        })
+        .unwrap();
+    let after_close = registry.automation(enabled.id).unwrap();
+    assert!(
+        after_close.enabled,
+        "project-agnostic bot must stay enabled when all projects close"
+    );
+
+    // Toggling pinned is presentation-only: stays enabled and keeps execution_revision.
+    let mut unpinned_def = after_close.definition.clone();
+    unpinned_def.bot.pinned = false;
+    let unpinned = registry
+        .edit_automation(
+            after_close.id,
+            after_close.revision,
+            unpinned_def,
+            200,
+            test_identity(),
+        )
+        .unwrap();
+    assert!(unpinned.enabled);
+    assert_eq!(unpinned.execution_revision, after_close.execution_revision);
+    assert!(!unpinned.definition.bot.pinned);
+
+    // Shell command trigger discovery includes extra_triggers on enabled bots.
+    let cmd_bots = registry.enabled_command_trigger_automations().unwrap();
+    assert_eq!(cmd_bots.len(), 1);
+    assert_eq!(cmd_bots[0].0.id, unpinned.id);
+
+    // Triggering with external payload carries input & trigger_source into the firing.
+    let claim = registry
+        .claim_automation_triggered(
+            unpinned.id,
+            unpinned.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            Some("[Trigger: wacli-ai]\nHello from WhatsApp"),
+            Some("wacli-ai"),
+            true,
+            &AccountRoute::Saved,
+            300,
+        )
+        .unwrap();
+    assert!(claim.accepted.is_some());
+    assert_eq!(claim.firing.trigger_source.as_deref(), Some("wacli-ai"));
+    let detail = registry.automation_run_detail(claim.firing.id).unwrap();
+    assert!(
+        detail
+            .prompt
+            .as_deref()
+            .is_some_and(|p| p.contains("Hello from WhatsApp")),
+        "{:?}",
+        detail.prompt
+    );
+}
+
+#[test]
+fn project_agnostic_reuse_bot_second_run_and_unsent_rehome_succeed_without_project_row() {
+    let (mut registry, directory, mut definition) = fixture();
+    let project_repo = directory.path().to_owned();
+    let bot_dir = directory.path().join("reuse-bot");
+    std::fs::create_dir_all(&bot_dir).unwrap();
+    definition.name = "Reusable Bot".into();
+    definition.session_mode = SessionMode::Reuse;
+    definition.agent.target = Target {
+        repository: bot_dir.clone(),
+        directory: bot_dir,
+        placement: None,
+    };
+    definition.when = crate::automations::When::External {
+        label: Some("webhook".into()),
+    };
+    definition.bot = crate::automations::BotOptions {
+        pinned: true,
+        project_agnostic: true,
+        extra_triggers: Vec::new(),
+    };
+
+    // Close the only open project so the projects table has no matching row.
+    registry
+        .apply(&ModelEdit::CloseProject {
+            repository: project_repo,
+        })
+        .unwrap();
+
+    let created = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let enabled = registry
+        .set_event_automation_enabled(created.id, created.revision, true, true, 120)
+        .unwrap();
+
+    // First run creates an agent placed in Placement::Worktree without a project row.
+    let first = registry
+        .claim_automation_triggered(
+            enabled.id,
+            enabled.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            Some("First trigger"),
+            Some("webhook"),
+            true,
+            &AccountRoute::Saved,
+            200,
+        )
+        .unwrap();
+    let first_accepted = first.accepted.unwrap();
+    let bound_agent = bind_fixture_agent(&mut registry, &first_accepted.agent);
+    let done = finish_run(&mut registry, &first_accepted.run, 205);
+    registry
+        .finish_automation_release(done.id, &bound_agent, 230)
+        .unwrap();
+    let after_first = registry.automation(enabled.id).unwrap();
+    assert_eq!(after_first.reuse_agent, Some(bound_agent.id));
+    assert_eq!(after_first.channel, None);
+
+    // Second run must reuse the agent without attempting to insert a channel
+    // row (which would fail SQLite FK constraints on projects).
+    let second = registry
+        .claim_automation_triggered(
+            after_first.id,
+            after_first.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            Some("Second trigger"),
+            Some("webhook"),
+            true,
+            &AccountRoute::Saved,
+            300,
+        )
+        .unwrap();
+    let second_accepted = second.accepted.unwrap();
+    assert_eq!(second_accepted.agent.id, bound_agent.id);
+
+    // Unsent retry rehome must also be a clean no-op without SQLite FK error.
+    assert_eq!(
+        registry
+            .rehome_automation_run(second_accepted.run.id)
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn require_enabled_rejects_paused_bot_atomically() {
+    let (mut registry, directory, mut definition) = fixture();
+    let bot_dir = directory.path().join("paused-bot");
+    std::fs::create_dir_all(&bot_dir).unwrap();
+    definition.agent.target = Target {
+        repository: bot_dir.clone(),
+        directory: bot_dir,
+        placement: None,
+    };
+    definition.when = crate::automations::When::External {
+        label: Some("hook".into()),
+    };
+    definition.bot.project_agnostic = true;
+    let created = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    assert!(!created.enabled);
+
+    let err = registry
+        .claim_automation_triggered(
+            created.id,
+            created.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            Some("payload"),
+            Some("hook"),
+            true,
+            &AccountRoute::Saved,
+            200,
+        )
+        .err()
+        .expect("paused bot must be refused when require_enabled is true");
+    assert!(err.contains("paused"), "{err}");
+
+    let enabled = registry
+        .set_event_automation_enabled(created.id, created.revision, true, true, 210)
+        .unwrap();
+    let claim = registry
+        .claim_automation_triggered(
+            enabled.id,
+            enabled.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            Some("payload"),
+            Some("hook"),
+            true,
+            &AccountRoute::Saved,
+            220,
+        )
+        .unwrap();
+    assert!(claim.accepted.is_some());
+}
+
+#[test]
+fn toggling_project_agnostic_on_same_directory_clears_reuse_agent_and_channel() {
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.session_mode = SessionMode::Reuse;
+    let (automation, firing, agent) = completed_run(&mut registry, definition);
+    registry
+        .finish_automation_release(firing.id, &agent, 230)
+        .unwrap();
+    let saved = registry.automation(automation.id).unwrap();
+    assert_eq!(saved.reuse_agent, Some(agent.id));
+    assert!(saved.channel.is_some());
+
+    // Switching scope while the reuse agent is still open must be refused.
+    let mut toggled = saved.definition.clone();
+    toggled.bot.project_agnostic = true;
+    assert!(
+        registry
+            .edit_automation(
+                saved.id,
+                saved.revision,
+                toggled.clone(),
+                250,
+                test_identity()
+            )
+            .is_err(),
+        "toggling project_agnostic must require closing the existing reuse agent"
+    );
+
+    // Once the reuse agent is closed, toggling to project-agnostic on the same
+    // directory clears both reuse_agent and channel.
+    registry.close_agent(&agent.origin, agent.id).unwrap();
+    let edited = registry
+        .edit_automation(saved.id, saved.revision, toggled, 260, test_identity())
+        .unwrap();
+    assert!(edited.definition.is_project_agnostic());
+    assert_eq!(edited.reuse_agent, None);
+    assert_eq!(edited.channel, None);
+}
+
+#[test]
+fn stopped_automation_history_accepts_project_agnostic_bot_without_pane() {
+    use crate::agent_execution::HostedSession;
+
+    let (mut registry, directory, mut definition) = fixture();
+    let bot_dir = directory.path().join("history-bot");
+    std::fs::create_dir_all(&bot_dir).unwrap();
+    definition.agent.target = Target {
+        repository: bot_dir.clone(),
+        directory: bot_dir,
+        placement: None,
+    };
+    definition.when = crate::automations::When::External {
+        label: Some("hook".into()),
+    };
+    definition.bot.project_agnostic = true;
+    let created = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let claim = registry
+        .claim_automation(
+            created.id,
+            created.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            200,
+        )
+        .unwrap();
+    let accepted = claim.accepted.unwrap();
+    let mut session = crate::chat::fresh_session(
+        Provider::Claude,
+        crate::model::TerminalId::new(),
+        accepted.agent.spec.target.directory.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    session.launch.session_id = Some("bot-history-session".into());
+    session.proof = Some(crate::model::HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("bot-history-fixture"),
+        boot_id: crate::model::BootId::new("boot"),
+        host_incarnation: crate::model::HostIncarnation::new("host"),
+    });
+    let bound = HostedSession::Chat(session.clone());
+    registry
+        .bind_agent(accepted.agent.id, None, bound.clone())
+        .unwrap();
+    let _ = finish_run(&mut registry, &accepted.run, 210);
+    registry.stop_agent_process(&bound, 220).unwrap();
+
+    assert!(registry.stopped_automation_history(&session).unwrap());
+}
+
+#[test]
+fn oversized_trigger_input_fails_firing_without_pausing_bot() {
+    let (mut registry, directory, mut definition) = fixture();
+    let bot_dir = directory.path().join("oversized-bot");
+    std::fs::create_dir_all(&bot_dir).unwrap();
+    definition.agent.target = Target {
+        repository: bot_dir.clone(),
+        directory: bot_dir,
+        placement: None,
+    };
+    definition.when = crate::automations::When::External {
+        label: Some("hook".into()),
+    };
+    definition.bot.project_agnostic = true;
+    let created = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let enabled = registry
+        .set_event_automation_enabled(created.id, created.revision, true, true, 120)
+        .unwrap();
+
+    let huge = "a".repeat(crate::agent_execution::MAX_PROMPT_BYTES + 1);
+    let claim = registry
+        .claim_automation_triggered(
+            enabled.id,
+            enabled.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            Some(&huge),
+            Some("hook"),
+            true,
+            &AccountRoute::Saved,
+            200,
+        )
+        .unwrap();
+    assert!(claim.accepted.is_none());
+    assert_eq!(claim.firing.state, FiringState::Failed);
+    assert_eq!(claim.firing.stopped_by, None);
+    let after = registry.automation(enabled.id).unwrap();
+    assert!(
+        after.enabled,
+        "a transient oversized trigger payload must not permanently pause the bot"
+    );
+}
+
+#[test]
+fn an_automation_whose_project_closed_can_still_change_its_looks() {
+    let (mut registry, _directory, definition) = fixture();
+    let created = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    registry
+        .apply(&ModelEdit::CloseProject {
+            repository: created.definition.agent.target.repository.clone(),
+        })
+        .unwrap();
+    let closed = registry.automation(created.id).unwrap();
+    let mut pinned = closed.definition.clone();
+    pinned.bot.pinned = true;
+    let edited = registry
+        .edit_automation(created.id, closed.revision, pinned, 300, test_identity())
+        .unwrap();
+    assert!(edited.definition.bot.pinned);
+    assert_eq!(edited.execution_revision, closed.execution_revision);
+
+    // Neither what it does nor confirming its folder is only looks.
+    let mut reworded = edited.definition.clone();
+    reworded.prompt = "Something else".into();
+    for definition in [reworded, edited.definition] {
+        let error = registry
+            .edit_automation(
+                created.id,
+                edited.revision,
+                definition,
+                400,
+                test_identity(),
+            )
+            .unwrap_err();
+        assert!(error.contains("no longer open"), "{error}");
+    }
+}
+
+#[test]
+fn the_list_says_why_the_last_run_failed() {
+    let (mut registry, _directory, definition) = fixture();
+    let created = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let because = |registry: &Registry| {
+        let listed = registry.automations(None, 10).unwrap();
+        (listed[0].last_state, listed[0].failed_because.clone())
+    };
+    assert_eq!(because(&registry), (None, None));
+    let run = |registry: &mut Registry, now| {
+        registry
+            .claim_automation(
+                created.id,
+                created.execution_revision,
+                None,
+                crate::automations::Trigger::Manual {
+                    request: Uuid::new_v4(),
+                },
+                None,
+                true,
+                None,
+                now,
+            )
+            .unwrap()
+            .firing
+    };
+    let failing = run(&mut registry, 200);
+    registry
+        .fail_automation_start(failing.id, "No such folder".into(), 300, None)
+        .unwrap();
+    assert_eq!(
+        because(&registry),
+        (Some(FiringState::Failed), Some("No such folder".into()))
+    );
+    // The next one under way is what the list tells of, from its start.
+    let next = run(&mut registry, 400);
+    assert!(next.state.is_active());
+    assert_eq!(because(&registry), (Some(next.state), None));
 }

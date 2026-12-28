@@ -51,7 +51,11 @@ enum ViewTransition<'a> {
         send: Option<PendingSend>,
     },
     /// Attaching to the conversation again.
-    Connecting,
+    Connecting {
+        /// The reader writes on in the message box meanwhile, where no message
+        /// waits for it. See [`Cagents::start_keeps_draft`].
+        writes: bool,
+    },
     /// The conversation's agent is connecting while its page is there to read
     /// and its message box to write in. See [`Cagents::chat_opens_to_page`].
     ConnectingToPage {
@@ -98,6 +102,12 @@ impl ViewTransition<'_> {
             Self::Idle | Self::ConnectingToPage { sends: false, .. }
         )
     }
+
+    /// Whether it keeps the draft as it is too. What the draft holds stays
+    /// readable and copyable then.
+    fn holds_draft(&self) -> bool {
+        self.holds_pane() && !matches!(self, Self::Connecting { writes: true })
+    }
 }
 
 impl From<Option<&Phase>> for ViewTransition<'_> {
@@ -131,7 +141,7 @@ impl From<Option<&Phase>> for ViewTransition<'_> {
             {
                 Self::FirstStart
             }
-            Some(Phase::Starting(_)) => Self::Connecting,
+            Some(Phase::Starting(_)) => Self::Connecting { writes: false },
             Some(Phase::Returning { .. }) => Self::Returning,
             Some(Phase::Closing { .. }) => Self::Closing,
         }
@@ -179,7 +189,7 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
                 ""
             },
         ),
-        ViewTransition::Connecting => "Connecting to this chat…".into(),
+        ViewTransition::Connecting { .. } => "Connecting to this chat…".into(),
         ViewTransition::ConnectingToPage {
             provider,
             sends,
@@ -277,15 +287,16 @@ pub(super) fn copied_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a,
 
 fn body_text<'a>(text: impl Into<Cow<'a, str>> + 'a) -> widget::SelectableText<'a> {
     widget::selectable_text(text)
-        .size(design::TEXT_BODY)
+        .font(design::interface_font())
+        .size(design::text_body())
         .width(Length::Fill)
 }
 
 fn transcript_body(text: impl Into<String>, target: Target) -> Element<'static, Message> {
     widget::container(selectable_prose::plain(
         text,
-        design::TEXT_TRANSCRIPT,
-        iced::Font::default(),
+        design::text_transcript(),
+        design::chat_font(),
         target,
     ))
     .width(Length::Fill)
@@ -298,9 +309,14 @@ const PREVIEW_TURNS: usize = 8;
 /// The composer's own line height and inner padding.
 ///
 /// Named because the composer's height is computed from the draft rather than
-/// fixed, so the two constants have to agree with what the editor draws.
+/// fixed, so the two have to agree with what the editor draws.
 /// iced's default line height, 1.4 em, at the editor's prose size.
-const COMPOSER_LINE_HEIGHT: f32 = design::TEXT_PROSE * 1.4;
+fn composer_line_height() -> f32 {
+    composer_line_height_at(design::text_transcript())
+}
+fn composer_line_height_at(size: f32) -> f32 {
+    size * 1.4
+}
 /// Where the composer's glyphs and captions start: the `+` glyph, and the
 /// suggestion hint and footer aligned beneath it.
 const COMPOSER_PADDING: f32 =
@@ -308,16 +324,40 @@ const COMPOSER_PADDING: f32 =
 /// The controls' inset from the composer's sides, the same as from its foot,
 /// so the hover square of `+` or send sits evenly in the composer's corner,
 /// concentric with it.
-const COMPOSER_TOOLBAR_PADDING: f32 = COMPOSER_CONTROL_INSET;
+const COMPOSER_TOOLBAR_PADDING: f32 = space::XS;
 /// The editor's vertical inset in the composer row.
 ///
 /// A single line of text is then as tall as a control with a small margin on
 /// either side, so the row is no taller than its buttons need.
-const COMPOSER_INSET_Y: f32 =
-    (design::PRIMARY_CONTROL_SIZE + 2.0 * space::XS - COMPOSER_LINE_HEIGHT) / 2.0;
+/// Text taller than its controls keeps the small margin.
+fn composer_inset_y() -> f32 {
+    composer_inset_y_at(design::text_transcript())
+}
+fn composer_inset_y_at(size: f32) -> f32 {
+    let line = composer_line_height_at(size);
+    ((design::PRIMARY_CONTROL_SIZE + 2.0 * space::XS - line) / 2.0).max(space::XS)
+}
+/// The most lines of a draft shown at once.
+const COMPOSER_LINES: f32 = 12.0;
+/// The share of its pane a draft in larger text may take, so that a long one
+/// leaves the transcript the rest.
+const COMPOSER_SHARE: f32 = 0.4;
+/// How tall [`COMPOSER_LINES`] of a draft are at `size`.
+fn composer_lines_ceiling(size: f32) -> f32 {
+    COMPOSER_LINES * composer_line_height_at(size) + 2.0 * composer_inset_y_at(size)
+}
+/// The tallest a draft at `size` grows in a pane `pane_height` tall. Larger
+/// text gets more room than the default size does only up to its share of the
+/// pane.
+fn composer_ceiling(size: f32, pane_height: f32) -> f32 {
+    let default = composer_lines_ceiling(design::TEXT_TRANSCRIPT);
+    composer_lines_ceiling(size).min((pane_height * COMPOSER_SHARE).max(default))
+}
 /// How far a scrolled draft runs on into the editor's vertical inset (#2824):
 /// up to the composer's border, never over it.
-const COMPOSER_TEXT_REACH: f32 = COMPOSER_INSET_Y - design::BORDER_WIDTH;
+fn composer_text_reach() -> f32 {
+    composer_inset_y() - design::BORDER_WIDTH
+}
 /// The height of an attachment's chip, an image's or a file's.
 const ATTACHMENT_CHIP: f32 = 40.0;
 /// How tall a picture above the message is, and the widest and narrowest it
@@ -506,7 +546,7 @@ fn quoted_lines(
         design::added_text(&theme).color,
         design::removed_text(&theme).color,
     );
-    let size = iced::Pixels(design::TEXT_BODY);
+    let size = iced::Pixels(design::text_body());
     let font = syntax_fences::CodeBlock::FONT;
     let code = match sent {
         Some((identity, find)) => prose::code_text(
@@ -523,7 +563,7 @@ fn quoted_lines(
         None => selectable_prose::text(highlight.all(quote.code()), size, font, target, None),
     };
     // The chip shortens it, and the message says it in full.
-    let heading = design::caption(quote.heading().to_owned())
+    let heading = design::caption(quote.heading())
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
         .into();
     let mut lines = vec![heading, code];
@@ -892,12 +932,13 @@ fn attachment_close<'a>(remove: Option<Message>) -> Element<'a, Message> {
 /// The composer editor's padding: its vertical inset, and its sides with the
 /// rail for the vertical scrollbar.
 fn composer_editor_padding() -> iced::Padding {
-    design::with_vertical_rail(iced::Padding::from([COMPOSER_INSET_Y, space::XS]))
+    design::with_vertical_rail(iced::Padding::from([composer_inset_y(), space::XS]))
 }
 /// How far a composer control sits above the row's foot: centered on a single
 /// line of text, and beside the last line of a longer one.
-const COMPOSER_CONTROL_INSET: f32 =
-    COMPOSER_INSET_Y + (COMPOSER_LINE_HEIGHT - design::PRIMARY_CONTROL_SIZE) / 2.0;
+fn composer_control_inset() -> f32 {
+    composer_inset_y() + (composer_line_height() - design::PRIMARY_CONTROL_SIZE) / 2.0
+}
 
 /// The widest a user's message is drawn.
 ///
@@ -934,7 +975,9 @@ const MESSAGE_ACTION_FOOTER: f32 = 0.0;
 /// What one row of the timeline draws: its line box and the padding above
 /// and below it. Rows are [`step::GAP_XS`] apart, so this plus that gap is
 /// the timeline's pitch.
-pub(super) const TIMELINE_ROW: f32 = design::LINE_TRANSCRIPT + 2.0 * step::GAP_XS;
+pub(super) fn timeline_row() -> f32 {
+    design::line_transcript() + 2.0 * step::GAP_XS
+}
 
 /// How tall a row is taken to be until it is first measured, so a long
 /// transcript scrolls without the rows below a mounted one jumping: one
@@ -942,13 +985,14 @@ pub(super) const TIMELINE_ROW: f32 = design::LINE_TRANSCRIPT + 2.0 * step::GAP_X
 /// many lines as its length would fill at `width`, set as answers are.
 /// Either way with the room its actions reserve beneath it.
 fn row_estimate(item: &chat::Item, rhythm: Rhythm, footer: f32, width: f32) -> f32 {
+    let transcript_size = design::text_transcript();
     let drawn = match (rhythm, CachedItem::prose(&item.content)) {
-        (Rhythm::Line, _) | (_, None) => TIMELINE_ROW,
+        (Rhythm::Line, _) | (_, None) => timeline_row(),
         (_, Some(body)) => {
             // About half an em a character, on average, at the prose size.
-            let per_line = (width / (design::TEXT_TRANSCRIPT / 2.0)).max(20.0);
+            let per_line = (width / (transcript_size / 2.0)).max(20.0);
             let line = iced::widget::text::LineHeight::default()
-                .to_absolute(design::TEXT_TRANSCRIPT.into())
+                .to_absolute(transcript_size.into())
                 .0;
             (body.len() as f32 / per_line).ceil().max(1.0) * line
         }
@@ -1039,7 +1083,7 @@ impl<'a> VirtualRows<'a> {
     /// A single-line row on the timeline rhythm (e.g. a turn-state row).
     fn push_line(&mut self, row: Element<'a, Message>) -> usize {
         self.append(
-            virtualized::Row::once(0, 0, TIMELINE_ROW, None, move || row),
+            virtualized::Row::once(0, 0, timeline_row(), None, move || row),
             Some(Rhythm::Line),
             0.0,
         )
@@ -1572,14 +1616,27 @@ const PREFETCH_SCREENS: f32 = 2.0;
 /// together, the way a reader sees it. Letting the editor paint its own filled
 /// bordered box inside that surface is what produced a box inside a box, which
 /// is most of what made the old composer look like stacked slabs.
+///
+/// Only a high-contrast theme, which marks every focus, rings the draft while
+/// it holds keyboard focus, as it rings any text field.
 fn composer_editor_style(
     theme: &cosmic::Theme,
-    _status: iced::widget::text_editor::Status,
+    status: iced::widget::text_editor::Status,
 ) -> iced::widget::text_editor::Style {
     let cosmic = theme.cosmic();
+    let focused = matches!(status, iced::widget::text_editor::Status::Focused { .. });
+    let border = if focused && cosmic.is_high_contrast {
+        iced::Border {
+            radius: design::RADIUS_S.into(),
+            width: design::BORDER_WIDTH,
+            color: design::focused_edge(theme, design::hairline(theme)),
+        }
+    } else {
+        iced::Border::default()
+    };
     iced::widget::text_editor::Style {
         background: iced::Background::Color(iced::Color::TRANSPARENT),
-        border: iced::Border::default(),
+        border,
         placeholder: design::field_placeholder_color(theme),
         value: design::field_text_color(theme),
         selection: cosmic.accent.base.into(),
@@ -2608,7 +2665,7 @@ fn notice_entry(message: &str, target: Target, identity: u64) -> Element<'static
                         .color(design::warning_color(&cosmic::theme::active())),
                 ]
                 .into(),
-                design::TEXT_CAPTION.into(),
+                design::text_caption().into(),
                 iced::Font::default(),
                 target,
                 None,
@@ -2641,22 +2698,6 @@ enum CompletionKey {
     /// Enter does.
     Confirm,
     Dismiss,
-}
-
-/// What the composer says of the skills a draft names that `reach` leaves
-/// unloaded, or `None` when it loads them all.
-fn unloaded_hint(unloaded: &[&str], reach: chat::SkillReach) -> Option<String> {
-    let rule = match reach {
-        _ if unloaded.is_empty() => return None,
-        chat::SkillReach::Leading => "only a skill that starts the message is loaded with it",
-        chat::SkillReach::First => "only the first skill a message names is loaded with it",
-        chat::SkillReach::Anywhere => return None,
-    };
-    let verb = if unloaded.len() == 1 { "goes" } else { "go" };
-    Some(format!(
-        "{} {verb} as plain text: {rule}",
-        unloaded.join(", ")
-    ))
 }
 
 /// The completion list as the keyboard sees it: the highlighted choice,
@@ -3931,9 +3972,16 @@ impl Cagents {
             ViewTransition::Idle
         } else if self.waits_for_chat_return(card) {
             // One thing to read, whether or not an attempt is out right now.
-            ViewTransition::Connecting
+            ViewTransition::Connecting { writes: false }
         } else {
-            self.chat_view_transition(card)
+            match self.chat_view_transition(card) {
+                ViewTransition::FirstStart | ViewTransition::Connecting { .. }
+                    if self.start_keeps_draft(card) =>
+                {
+                    ViewTransition::Connecting { writes: true }
+                }
+                transition => transition,
+            }
         }
     }
 
@@ -3949,11 +3997,8 @@ impl Cagents {
 
     /// Whether `card`'s composer is drawn read-only now.
     pub(in crate::app) fn chat_composer_read_only(&self, card: CardId) -> bool {
-        let transitioning = self.chat_pane_transition(card).holds_pane();
-        matches!(
-            self.cards.get(&card),
-            Some(CardRuntime::Chat(runtime)) if runtime.composer_read_only(transitioning)
-        )
+        matches!(self.cards.get(&card), Some(CardRuntime::Chat(_)))
+            && self.chat_pane_transition(card).holds_draft()
     }
 
     /// What Enter and Send say while `card`'s pane is in the middle of a
@@ -3972,7 +4017,7 @@ impl Cagents {
             ViewTransition::WaitingForWorkspace => SendRefusal::WaitingForWorkspace,
             ViewTransition::FirstStart
             | ViewTransition::Resuming
-            | ViewTransition::Connecting
+            | ViewTransition::Connecting { .. }
             | ViewTransition::ConnectingToPage { .. } => SendRefusal::Starting,
             ViewTransition::Closing => SendRefusal::PaneClosing,
             _ => SendRefusal::ConversationTransition,
@@ -4028,7 +4073,7 @@ impl Cagents {
                 "This chat is moving to {}. Try sending once it has moved; your message is kept.",
                 account.unwrap_or("another account")
             ),
-            ViewTransition::Connecting => {
+            ViewTransition::Connecting { .. } => {
                 "Connecting to this chat. Try sending in a moment; your message is kept."
                     .into()
             }
@@ -4228,6 +4273,9 @@ impl Cagents {
                 runtime
                     .continuing
                     .set(self.chat_ui.continuing_on.contains_key(&card));
+                runtime
+                    .read_only_is_default
+                    .set(self.read_only_is_default(runtime));
                 let in_use = self.card_holds_keyboard(card);
                 runtime.has_keyboard.set(in_use);
                 runtime.called.replace(
@@ -4870,7 +4918,7 @@ fn pause_row<'a>(id: &str, millis: u64) -> virtualized::Row<'a, Message> {
     virtualized::Row::once(
         selection::logical_identity(id, &[9]),
         millis,
-        step::GAP_XS + TIMELINE_ROW,
+        step::GAP_XS + timeline_row(),
         None,
         move || pause_line(millis),
     )
@@ -5098,7 +5146,7 @@ fn field_view<'a>(
             .id(question_text_id(target, request, index))
             .name(name)
             .secure(field.secret)
-            .size(design::TEXT_BODY)
+            .size(design::text_body())
             .on_input_maybe(available.then_some(move |value| {
                 action(Action::Field(
                     target,

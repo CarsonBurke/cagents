@@ -1,7 +1,10 @@
 use super::super::sessions::tests::{entry, live};
 use super::*;
 use cagents::{
-    agent::Provider,
+    agent::{
+        Provider,
+        standing::{Failure, Standing},
+    },
     agent_execution::{
         Lineage, State,
         directory::{Context, Delegation},
@@ -508,6 +511,22 @@ fn an_idle_or_empty_channel_closes_without_a_question() {
     result.unwrap();
     assert_eq!(daemon.stopped, [idle]);
     assert_eq!(daemon.edits, deleted(&daemon));
+}
+
+/// A chat that already ended has nothing to cut short, however it ended.
+#[test]
+fn a_channel_whose_chat_failed_closes_without_a_question() {
+    for standing in [Standing::Limited, Standing::Failed(Failure::Failed)] {
+        let mut daemon = Daemon::new();
+        let ended = daemon.chat("Ended", ActivityState::Working, Relation::Peer);
+        let member = daemon.members.last_mut().unwrap();
+        member.exited = true;
+        member.standing = Some(standing);
+        let (result, daemon) = close(daemon, Authority::default(), false);
+        result.unwrap();
+        assert_eq!(daemon.stopped, [ended], "{standing:?}");
+        assert_eq!(daemon.edits, deleted(&daemon));
+    }
 }
 
 #[test]

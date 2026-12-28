@@ -952,13 +952,13 @@ fn commit_semantic_entry(
     {
         acknowledge_retained_turn(host, target, Some(sequence), deadline)?;
         let kind = evidence.kind;
-        let mut event = crate::notifications::Event::session(
+        let event = crate::notifications::Event::session(
             target.source.id,
             target.source.launch.provider,
             target.source.launch.recipe.working_directory.clone(),
             evidence,
-        );
-        event.content = content;
+        )
+        .with_content(content);
         if let Some(receipt) = queue_attention(host, target, event, sequence)? {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
@@ -4088,7 +4088,7 @@ fn close_with_target_inner(
     if !unadopted_pending {
         ending.end(host, &source)?;
     }
-    if ending == Ending::Closed
+    if matches!(ending, Ending::Closed | Ending::Stopped)
         && !unadopted_pending
         && !registry
             .lock()
@@ -4537,7 +4537,18 @@ pub(in crate::host) fn finish_close(
     handle: &Handle,
     requested: &Session,
 ) -> Result<(), String> {
-    finish_close_inner(host, handle, requested, false)
+    finish_close_inner(host, handle, requested, false, None)
+}
+
+/// As [`finish_close`], committing the stopped workspace transcript against the
+/// exact automation `run` strictly before helper retirement.
+pub(super) fn finish_close_for_automation(
+    host: &SharedHost,
+    handle: &Handle,
+    requested: &Session,
+    run: crate::model::RunId,
+) -> Result<(), String> {
+    finish_close_inner(host, handle, requested, false, Some(run))
 }
 
 /// Ordinary shutdown may stop an already authenticated provider before the
@@ -4591,7 +4602,7 @@ pub(super) fn finish_failed_upgrade_restart(
     handle: &Handle,
     source: &Session,
 ) -> Result<(), String> {
-    finish_close_inner(host, handle, source, true)
+    finish_close_inner(host, handle, source, true, None)
 }
 
 fn finish_close_inner(
@@ -4599,6 +4610,7 @@ fn finish_close_inner(
     handle: &Handle,
     requested: &Session,
     failed_upgrade_restart: bool,
+    expected_run: Option<crate::model::RunId>,
 ) -> Result<(), String> {
     let Some(identity) = handle.actor_identity() else {
         return Ok(());
@@ -4607,6 +4619,17 @@ fn finish_close_inner(
     let notifications = host.services().notifications();
     match inspect_or_retire_dead_discovery(&identity.record, &proof)? {
         RetirementInspection::Verified(verified) => {
+            // The helper retired before this run was settled, so what the
+            // handle kept of the conversation's end is all there is to save.
+            if expected_run.is_some() {
+                persist_automation_transcript(
+                    &super::super::agent_execution::registry(host)?,
+                    handle,
+                    requested,
+                    expected_run,
+                    HelperState::Retired,
+                )?;
+            }
             return publish_verified_retirement(host, handle, requested, verified);
         }
         RetirementInspection::ExitedUnproved => {
@@ -4791,13 +4814,13 @@ fn finish_close_inner(
             {
                 acknowledge_retained_turn(host, &target, Some(entry.sequence), deadline)?;
                 let kind = evidence.kind;
-                let mut notification = crate::notifications::Event::session(
+                let notification = crate::notifications::Event::session(
                     source.id,
                     source.launch.provider,
                     source.launch.recipe.working_directory.clone(),
                     evidence,
-                );
-                notification.content = content;
+                )
+                .with_content(content);
                 if let Some(receipt) = queue_attention(host, &target, notification, entry.sequence)?
                 {
                     receipt
@@ -4830,7 +4853,202 @@ fn finish_close_inner(
     // A confirmed turn can be interrupted without ever adding an attention
     // outcome. Its marker must survive retirement even with an empty outbox.
     acknowledge_retained_turn(host, &target, None, deadline)?;
-    publish_retirement(host, handle, &source)
+    if !failed_upgrade_restart {
+        persist_automation_transcript(
+            &registry,
+            handle,
+            &source,
+            expected_run,
+            HelperState::Retained,
+        )?;
+    }
+    #[cfg(test)]
+    if let Some(action) = BEFORE_RETIREMENT.with(|slot| slot.borrow_mut().take()) {
+        action(&source)?;
+    }
+    #[cfg(test)]
+    {
+        publish_retirement(host, handle, &source)?;
+        if let Some(action) = AFTER_RETIREMENT.with(|slot| slot.borrow_mut().take()) {
+            action(&source)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(test))]
+    {
+        publish_retirement(host, handle, &source)
+    }
+}
+
+/// Whether the helper that holds the conversation can still be asked for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HelperState {
+    Retained,
+    Retired,
+}
+
+/// Persist the bounded stopped transcript for an automation whose provider does
+/// not keep reopenable history by session ID. Runs strictly after
+/// `persist_confirmed_identity` (so `saved.source.launch` matches the
+/// registry's bound session) and strictly before `publish_retirement` (so a
+/// crash or compaction after helper retirement never loses the transcript).
+///
+/// A missing snapshot keeps a retained helper for another try. Nothing can
+/// bring it back from a retired one, whose run then settles without it.
+fn persist_automation_transcript(
+    registry: &super::super::agent_execution::SharedRegistry,
+    handle: &Handle,
+    source: &Session,
+    expected_run: Option<crate::model::RunId>,
+    helper: HelperState,
+) -> Result<(), String> {
+    use crate::agent_execution::{HostedSession, Origin, Surface, same_chat_process};
+
+    if source.launch.provider.keeps_history_by_session_id() {
+        return Ok(());
+    }
+    let target = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        match registry.agent_for_session(source.id)? {
+            None => {
+                if expected_run.is_some() {
+                    return Err(
+                        "The automation agent is unavailable before its transcript was saved"
+                            .into(),
+                    );
+                }
+                None
+            }
+            Some(agent)
+                if !matches!(agent.origin, Origin::Automation { .. })
+                    || agent.spec.surface != Surface::Chat =>
+            {
+                None
+            }
+            Some(agent) => match agent.session {
+                Some(HostedSession::Chat(bound)) if same_chat_process(&bound, source) => {
+                    if expected_run.is_none()
+                        && !registry.has_automation_firing_for_agent(agent.id)?
+                    {
+                        None
+                    } else {
+                        Some((agent.id, bound))
+                    }
+                }
+                _ => {
+                    if expected_run.is_some() {
+                        return Err("The automation changed before its transcript was saved".into());
+                    }
+                    None
+                }
+            },
+        }
+    };
+    let Some((agent_id, bound)) = target else {
+        return Ok(());
+    };
+    let snapshot = match super::ended_page(handle) {
+        Some(snapshot) => snapshot,
+        None if helper == HelperState::Retired => {
+            tracing::warn!(chat = %source.id, "an automation's helper retired without leaving its transcript");
+            return Ok(());
+        }
+        None => return Err("The automation's stopped transcript is unavailable".into()),
+    };
+    let saved = super::floor_history::bounded_automation_transcript(&bound, snapshot)?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let current = registry.agent_for_session(source.id)?;
+    match current.and_then(|agent| {
+        if agent.id == agent_id
+            && matches!(agent.origin, Origin::Automation { .. })
+            && agent.spec.surface == Surface::Chat
+        {
+            agent.session
+        } else {
+            None
+        }
+    }) {
+        Some(HostedSession::Chat(current_bound)) if current_bound == bound => {}
+        Some(HostedSession::Chat(current_bound)) if same_chat_process(&current_bound, source) => {
+            return Err("The automation changed before its transcript was saved".into());
+        }
+        _ => {
+            return if expected_run.is_some() {
+                Err("The automation changed before its transcript was saved".into())
+            } else {
+                Ok(())
+            };
+        }
+    }
+    if let Some(run) = expected_run {
+        registry.save_automation_transcript(run, agent_id, &saved)?;
+    } else {
+        registry.save_latest_automation_transcript(agent_id, &saved)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+type RetirementHookAction = Box<dyn FnOnce(&Session) -> Result<(), String>>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_RETIREMENT: std::cell::RefCell<Option<RetirementHookAction>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_RETIREMENT: std::cell::RefCell<Option<RetirementHookAction>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(in crate::host) struct BeforeRetirementHook(std::marker::PhantomData<std::rc::Rc<()>>);
+
+#[cfg(test)]
+impl Drop for BeforeRetirementHook {
+    fn drop(&mut self) {
+        BEFORE_RETIREMENT.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+#[cfg(test)]
+pub(in crate::host) fn before_retirement_for_test(
+    action: impl FnOnce(&Session) -> Result<(), String> + 'static,
+) -> BeforeRetirementHook {
+    BEFORE_RETIREMENT.with(|slot| {
+        assert!(
+            slot.borrow().is_none(),
+            "before-retirement hook already owned"
+        );
+        *slot.borrow_mut() = Some(Box::new(action));
+    });
+    BeforeRetirementHook(std::marker::PhantomData)
+}
+
+#[cfg(test)]
+pub(in crate::host) struct AfterRetirementHook(std::marker::PhantomData<std::rc::Rc<()>>);
+
+#[cfg(test)]
+impl Drop for AfterRetirementHook {
+    fn drop(&mut self) {
+        AFTER_RETIREMENT.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+#[cfg(test)]
+pub(in crate::host) fn after_retirement_for_test(
+    action: impl FnOnce(&Session) -> Result<(), String> + 'static,
+) -> AfterRetirementHook {
+    AFTER_RETIREMENT.with(|slot| {
+        assert!(
+            slot.borrow().is_none(),
+            "after-retirement hook already owned"
+        );
+        *slot.borrow_mut() = Some(Box::new(action));
+    });
+    AfterRetirementHook(std::marker::PhantomData)
 }
 
 /// Inspect a retained retirement receipt, retiring a provably dead helper's
@@ -4983,56 +5201,70 @@ pub(super) fn publish_reopened_authority(
         .actor_identity()
         .ok_or("Retained adoption lost its authenticated helper")?;
     let scope = handle.launch_account_scope();
-    let (registered, mut retained) = {
-        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let registered = registry
-            .native_actor_ownership(identity.instance)?
-            .filter(|registered| {
-                !registered.is_pending()
-                    && registered.owner().same_holder(&identity.record)
-                    && registered.scope() == scope
-            })
-            .ok_or("The installed workspace ownership changed during reopen")?;
-        if registry
-            .native_actor_retirement(identity.instance)?
-            .is_some()
-        {
-            return Err("The helper retired before the workspace reopened".into());
-        }
-        (registered, registry.retained_agent_sources(source.id)?)
-    };
-    retained.push(HostedSession::Chat(registered.source().clone()));
-    let issued = retained
-        .iter()
-        .map(|retained| match retained {
-            HostedSession::Chat(chat) => Ok(chat.clone()),
-            _ => Err("The retained agent changed its execution surface"),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     let until = Instant::now() + Duration::from_secs(2);
-    // A managed agent contributes both its issuing authority and its saved
-    // binding in addition to the actor census. The helper accepts at most
-    // two exact sources per request.
-    for sources in issued.chunks(2) {
-        handle.recognize_retained_sources_until(sources, until)?;
+    loop {
+        let (registered, mut retained) = {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let registered = registry
+                .native_actor_ownership(identity.instance)?
+                .filter(|registered| {
+                    !registered.is_pending()
+                        && registered.owner().same_holder(&identity.record)
+                        && registered.scope() == scope
+                })
+                .ok_or("The installed workspace ownership changed during reopen")?;
+            if registry
+                .native_actor_retirement(identity.instance)?
+                .is_some()
+            {
+                return Err("The helper retired before the workspace reopened".into());
+            }
+            (registered, registry.retained_agent_sources(source.id)?)
+        };
+        // `persist_identity` may have published this attachment already, with
+        // the conversation its helper confirmed. Keep that conversation.
+        let confirmed = confirmed_projection(handle, source)
+            .filter(|confirmed| registered.source() == confirmed);
+        let source = confirmed.as_ref().unwrap_or(source);
+        retained.push(HostedSession::Chat(registered.source().clone()));
+        let issued = retained
+            .iter()
+            .map(|retained| match retained {
+                HostedSession::Chat(chat) => Ok(chat.clone()),
+                _ => Err("The retained agent changed its execution surface"),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // A managed agent contributes both its issuing authority and its saved
+        // binding in addition to the actor census. The helper accepts at most
+        // two exact sources per request.
+        for sources in issued.chunks(2) {
+            handle.recognize_retained_sources_until(sources, until)?;
+        }
+        if handle.is_completed() || !handle.owns_work() {
+            return Err("The helper stopped before the workspace reopened".into());
+        }
+        let prepared = super::super::model::PreparedNativeActorOwnership::prepare_installed(
+            identity.instance,
+            &identity.record,
+            source,
+            scope,
+        )?;
+        let mut registry = lock_for_owner_check(registry);
+        if registry.native_actor_ownership(identity.instance)?.as_ref() != Some(&registered) {
+            // Whatever replaced the row is authenticated from the start, as
+            // the conversation can be confirmed at any time.
+            if Instant::now() < until {
+                continue;
+            }
+            return Err("The installed workspace ownership changed before publication".into());
+        }
+        // Update the census under its original physical account before moving
+        // the agent binding. Any disagreement preserves the old issuing
+        // authority.
+        registry.register_prepared_native_actor_ownership(&prepared)?;
+        return registry
+            .adopt_authenticated_agent_session(&retained, &HostedSession::Chat(source.clone()));
     }
-    if handle.is_completed() || !handle.owns_work() {
-        return Err("The helper stopped before the workspace reopened".into());
-    }
-    let prepared = super::super::model::PreparedNativeActorOwnership::prepare_installed(
-        identity.instance,
-        &identity.record,
-        source,
-        scope,
-    )?;
-    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    if registry.native_actor_ownership(identity.instance)?.as_ref() != Some(&registered) {
-        return Err("The installed workspace ownership changed before publication".into());
-    }
-    // Update the census under its original physical account before moving the
-    // agent binding. Any disagreement preserves the old issuing authority.
-    registry.register_prepared_native_actor_ownership(&prepared)?;
-    registry.adopt_authenticated_agent_session(&retained, &HostedSession::Chat(source.clone()))
 }
 
 #[cfg(test)]

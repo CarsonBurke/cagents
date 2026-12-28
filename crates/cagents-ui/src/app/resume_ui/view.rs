@@ -9,7 +9,8 @@
 //!
 //! The preview reads as the conversation does: what was first asked and
 //! the last exchange, the reader's messages in the chat pane's bubbles and
-//! the reply set as Markdown, with its facts in a short heading above.
+//! the reply set as Markdown, with its facts in a short heading above. The
+//! task another session started it with comes first, under that one's name.
 
 use super::super::palette_ui::matching::{highlighted_ranges, written_ranges};
 use super::*;
@@ -52,13 +53,15 @@ const DETAIL_MIN_HEIGHT: f32 = 360.0;
 const EMPTY_HEIGHT: f32 = 3.0 * 52.0;
 /// The header above the list: the title and the search, then the places to
 /// look when there is a choice of them. Each line an agent adds, saying why
-/// it listed nothing, adds one [`NOTICE_HEIGHT`].
+/// it listed nothing, adds one [`notice_height`].
 const HEADER_HEIGHT: f32 = 115.0;
 const PLACES_HEIGHT: f32 = 36.0;
 /// How tall the list is taken to be until it first reports its view: as in a
 /// window with room for the whole panel.
 pub(super) const FIRST_VIEW: f32 = PANEL_MAX_HEIGHT - HEADER_HEIGHT;
-const NOTICE_HEIGHT: f32 = design::LINE_CAPTION + space::S;
+fn notice_height() -> f32 {
+    design::line_caption() + space::S
+}
 
 /// How tall the header is laid out, with or without the places to look.
 pub(super) fn header_height(places: bool) -> f32 {
@@ -72,7 +75,9 @@ pub(super) fn header_height(places: bool) -> f32 {
 /// lines: who answered, where and when; whether it is open or may not resume
 /// as expected; and its last exchange. Kept whatever the chosen row holds, so
 /// the panel's edge stays put while the selection moves.
-const DETAILS_HEIGHT: f32 = 4.0 * design::LINE_CAPTION + 4.0 * space::XXS + space::S;
+fn details_height() -> f32 {
+    4.0 * design::line_caption() + 4.0 * space::XXS + space::S
+}
 /// Above what the search found a conversation by, beneath its first message.
 const FURTHER_ON: &str = "Further on";
 /// Lines of a prompt the preview shows in its bubble, and characters that fit
@@ -136,7 +141,7 @@ impl Geometry {
         } else if detail {
             ROWS.content(rows).max(DETAIL_MIN_HEIGHT)
         } else {
-            ROWS.content(rows) + DETAILS_HEIGHT
+            ROWS.content(rows) + details_height()
         };
         let natural = header + body + workspace_switcher::FOOTER_HEIGHT;
         Self {
@@ -194,7 +199,7 @@ impl Cagents {
             state.visible.len(),
             header_height(state.scope.is_some())
                 + (self.resume_unlisted().len() + usize::from(state.withdrawn.is_some())) as f32
-                    * NOTICE_HEIGHT,
+                    * notice_height(),
         )
     }
 
@@ -300,7 +305,7 @@ impl Cagents {
                         transcript.display()
                     ))
                     .focus_stop(true)
-                    .size(design::TEXT_CAPTION)
+                    .size(design::text_caption())
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                     .width(Length::Fill)
                     .class(cosmic::theme::Text::Custom(design::warning_text)),
@@ -370,7 +375,7 @@ impl Cagents {
                     design::list::icon_x(),
                 ])
                 .width(Length::Fill)
-                .height(Length::Fixed(DETAILS_HEIGHT - design::BORDER_WIDTH))
+                .height(Length::Fixed(details_height() - design::BORDER_WIDTH))
                 .into(),
         ])
         .height(Length::Fill)
@@ -869,7 +874,11 @@ impl Cagents {
         let ends = unsent.ends(now).map(|day| format!("Kept until {day}"));
         // The row says that it was not sent. This tells it from the
         // conversation below it.
-        let wrote = (!row.never_started()).then(|| "You wrote".to_owned());
+        let wrote = if unsent.cut {
+            Some("Only part was saved".to_owned())
+        } else {
+            (!row.never_started()).then(|| "You wrote".to_owned())
+        };
         let about: Vec<_> = wrote.into_iter().chain(ends).collect();
         let mut parts: Vec<Element<'a, Message>> = Vec::new();
         if !about.is_empty() {
@@ -889,9 +898,9 @@ impl Cagents {
             .into()
     }
 
-    /// How the conversation went, as its pane shows it: the reader's first
-    /// message, how many came between, and the last exchange, its reply set
-    /// as Markdown.
+    /// How the conversation went, as its pane shows it: the task another
+    /// session started it with, the reader's first message, how many came
+    /// between, and the last exchange, its reply set as Markdown.
     pub(super) fn resume_conversation<'a>(&'a self, row: &'a Row) -> Element<'a, Message> {
         let state = &self.resume_ui;
         let notice = |text: String| -> Element<'a, Message> {
@@ -918,6 +927,10 @@ impl Cagents {
         let last = summary.last_prompt.as_deref();
         let mut shown = 0;
         let mut parts: Vec<Element<'a, Message>> = Vec::new();
+        if let Some(task) = &summary.task {
+            parts.push(task_line(task));
+            shown += 1;
+        }
         if let Some(first) = first.filter(|first| Some(*first) != last) {
             parts.push(prompt_bubble(first));
             shown += 1;
@@ -963,7 +976,7 @@ impl Cagents {
         }
         if let Some(reply) = reply {
             let theme = cosmic::theme::active();
-            let settings = design::markdown_settings(&theme, design::TEXT_BODY);
+            let settings = design::markdown_settings(&theme, design::text_body());
             parts.push(
                 match state
                     .preview
@@ -1233,10 +1246,10 @@ fn marked<'a>(passage: &str, query: &str) -> Element<'a, Message> {
     }
     spans.push(Span::new(passage[end..].to_owned()));
     iced::widget::rich_text(spans)
-        .size(design::TEXT_BODY)
+        .size(design::text_body())
         .font(cosmic::font::default())
         .line_height(iced::widget::text::LineHeight::Absolute(
-            design::LINE_BODY.into(),
+            design::line_body().into(),
         ))
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
         .into()
@@ -1246,6 +1259,25 @@ fn marked<'a>(passage: &str, query: &str) -> Element<'a, Message> {
 fn aside<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a, Message> {
     widget::container(design::caption(text))
         .center_x(Length::Fill)
+        .into()
+}
+
+/// Who gave a conversation its task, as the chat pane heads their message.
+fn task_heading(task: &scan::Task) -> String {
+    chat::delivery_heading(chat::DeliveryKind::Message, &task.from, "", "")
+}
+
+/// The task another session gave the conversation. The reader didn't write it,
+/// so it has no bubble and says who did.
+fn task_line(task: &scan::Task) -> Element<'_, Message> {
+    let heading = task_heading(task);
+    let (text, limit) = scan::shown_excerpt(&task.text);
+    let shown = format!("{heading} · {text}");
+    let limit = limit + shown.chars().count() - text.chars().count();
+    crate::ui_controls::fade_text(shown)
+        .class(cosmic::theme::Text::Custom(design::muted_text))
+        .lines(PROMPT_LINES)
+        .limit(limit)
         .into()
 }
 
@@ -1387,6 +1419,7 @@ fn resume_facts(row: &Row, now: i64) -> Vec<String> {
 }
 
 /// The last exchange, in a line each, for a picker too narrow for a preview.
+/// One the reader wrote nothing in shows the task it was given instead.
 fn resume_exchange(row: &Row) -> impl Iterator<Item = Element<'_, Message>> {
     let summary = row.summary.as_deref();
     let line = |label: &str, text: &str| -> Element<'static, Message> {
@@ -1395,9 +1428,11 @@ fn resume_exchange(row: &Row) -> impl Iterator<Item = Element<'_, Message>> {
             .into()
     };
     [
-        summary
-            .and_then(|summary| summary.last_prompt.as_deref())
-            .map(|text| line("Asked", text)),
+        summary.and_then(|summary| match (&summary.last_prompt, &summary.task) {
+            (Some(text), _) => Some(line("Asked", text)),
+            (None, Some(task)) => Some(line(&task_heading(task), &task.text)),
+            (None, None) => None,
+        }),
         summary
             .and_then(|summary| summary.last_reply.as_deref())
             .map(|text| line("Replied", text)),
@@ -1501,8 +1536,8 @@ mod tests {
         assert_eq!(none.top, many.top);
         // An agent's notice takes its own line from the list.
         assert_eq!(
-            Geometry::new(window, 2, HEADER_HEIGHT + NOTICE_HEIGHT).height,
-            few.height + NOTICE_HEIGHT
+            Geometry::new(window, 2, HEADER_HEIGHT + notice_height()).height,
+            few.height + notice_height()
         );
     }
 
@@ -1513,13 +1548,13 @@ mod tests {
         assert_eq!(narrow.width, 640.0 - 2.0 * space::XL);
         assert_eq!(
             narrow.height,
-            HEADER_HEIGHT + ROWS.content(3) + DETAILS_HEIGHT + workspace_switcher::FOOTER_HEIGHT
+            HEADER_HEIGHT + ROWS.content(3) + details_height() + workspace_switcher::FOOTER_HEIGHT
         );
         for (width, height) in [(1_100.0, 600.0), (880.0, 480.0), (400.0, 300.0)] {
             let geometry = Geometry::new(
                 iced::Size::new(width, height),
                 600,
-                HEADER_HEIGHT + 2.0 * NOTICE_HEIGHT,
+                HEADER_HEIGHT + 2.0 * notice_height(),
             );
             assert!(
                 geometry.top + geometry.height + space::L <= height,

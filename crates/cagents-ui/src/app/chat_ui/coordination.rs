@@ -4083,7 +4083,7 @@ impl Runtime {
         coordinated: Option<&Coordinated>,
     ) -> f32 {
         let Some(coordinated) = coordinated else {
-            return view::TIMELINE_ROW;
+            return view::timeline_row();
         };
         coordinated
             .steps()
@@ -4094,7 +4094,7 @@ impl Runtime {
                     && self
                         .replied(item, step, step_succeeded(item, step))
                         .is_some();
-                view::TIMELINE_ROW + if replied { design::LINE_CAPTION } else { 0.0 }
+                view::timeline_row() + if replied { design::line_caption() } else { 0.0 }
             })
             .sum()
     }

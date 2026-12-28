@@ -877,6 +877,20 @@ mod tests {
     fn local_clipboard_refusals_report_direct_and_confirmed_pastes_without_losing_focus_or_runtime()
     {
         use iced::futures::StreamExt;
+
+        struct Held(bool);
+        impl iced::advanced::widget::operation::Focusable for Held {
+            fn is_focused(&self) -> bool {
+                self.0
+            }
+            fn focus(&mut self) {
+                self.0 = true;
+            }
+            fn unfocus(&mut self) {
+                self.0 = false;
+            }
+        }
+
         for full in [false, true] {
             for confirmed in [false, true] {
                 let mut app = super::super::tests::context_inspector_test_app(true);
@@ -930,7 +944,11 @@ mod tests {
                     task
                 };
                 let mut notices = 0;
+                // Exactly one operation gives the pane the keyboard. The only
+                // other brings the panes into view, after it, and leaves
+                // the keyboard there.
                 let mut focus_operations = 0;
+                let mut scrolls = 0;
                 iced::futures::executor::block_on(async {
                     let mut stream = iced::runtime::task::into_stream(task)
                         .expect("refused paste keeps its notice task");
@@ -953,7 +971,23 @@ mod tests {
                                     error,
                                 }));
                             }
-                            iced::runtime::Action::Widget(operation) => {
+                            iced::runtime::Action::Widget(mut operation) => {
+                                if let Some(offset) = super::super::tests::scrolls_across(
+                                    operation.as_mut(),
+                                    &app.workspace_scroll_id,
+                                ) {
+                                    assert_eq!(offset, app.workspace.camera().offset());
+                                    assert_eq!(focus_operations, 1, "the keyboard comes first");
+                                    let mut keyboard = Held(true);
+                                    operation.focusable(
+                                        Some(&workspace_widget::card_focus_id(card)),
+                                        iced::Rectangle::default(),
+                                        &mut keyboard,
+                                    );
+                                    assert!(keyboard.0, "the scroll leaves the keyboard");
+                                    scrolls += 1;
+                                    continue;
+                                }
                                 focus_operations += 1;
                                 let target =
                                     crate::ui_controls::field::text("Paste focus target", "")
@@ -977,6 +1011,7 @@ mod tests {
                 });
                 assert_eq!(notices, 1, "no silent Full/PasteTooLarge");
                 assert_eq!(focus_operations, usize::from(confirmed));
+                assert_eq!(scrolls, usize::from(confirmed));
                 assert!(app.terminal_ui.paste.is_none());
                 assert!(
                     matches!(app.cards.get(&card), Some(CardRuntime::Terminal(current))

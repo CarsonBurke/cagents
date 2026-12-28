@@ -2091,11 +2091,13 @@ impl Store {
                     }
                     Event::TurnStarted
                     | Event::Status { .. }
+                    | Event::Capabilities(_)
+                    | Event::PromptSuggestionCleared
                     | Event::Composer { .. }
                     | Event::ComposerCleared => {
                         projected.push(event);
                     }
-                    _ => return Err("Unexpected event while projecting an ACP queued turn".into()),
+                    _ => return Err("Unexpected event while projecting a queued turn".into()),
                 }
             }
             Ok((writes, projected))

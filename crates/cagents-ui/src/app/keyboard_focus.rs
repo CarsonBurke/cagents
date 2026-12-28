@@ -295,6 +295,25 @@ impl State {
     }
 }
 
+/// Whether `command` opens a pane beside the focused one, or the palette,
+/// from which one can be opened. Its shortcut chooses the focused pane, even
+/// one that only the pointer focused.
+fn opens_beside_focused(command: workspace_widget::GlobalShortcut) -> bool {
+    use workspace_widget::GlobalShortcut;
+    matches!(
+        command,
+        GlobalShortcut::NewThread
+            | GlobalShortcut::NewTerminal
+            | GlobalShortcut::NewEditor
+            | GlobalShortcut::ReopenPane
+            | GlobalShortcut::OpenSettings
+            | GlobalShortcut::OpenWorktrees
+            | GlobalShortcut::OpenCandidates
+            | GlobalShortcut::CommandPalette
+            | GlobalShortcut::RunSavedCommand
+    )
+}
+
 impl Cagents {
     /// What Tab does in the file editors, and the chord that switches it.
     pub(super) fn tab_focus(&self) -> repository_widget::TabFocus<'_> {
@@ -1022,7 +1041,11 @@ impl Cagents {
                 Some(CardRuntime::Work) => {
                     !(self.candidates_enabled() && self.work_ui.shows_candidates())
                 }
-                Some(CardRuntime::PullRequests(_)) => true,
+                // One of the candidates waits for its comment box.
+                // A branch of theirs is stepped from and scrolled.
+                Some(CardRuntime::PullRequests(pane)) => {
+                    pane.from_candidates.is_none() && pane.branch.is_none()
+                }
                 Some(CardRuntime::Automations) => !self.automation_pane_needs_open(card),
                 Some(CardRuntime::Accounts) => true,
                 _ => false,
@@ -1382,9 +1405,9 @@ impl Cagents {
     }
 
     /// Typing in the pane the pointer focused chooses it: from then on it is
-    /// where a new pane opens, and its update is read. A shortcut, or a
-    /// modifier pressed on its way to one, chooses nothing. Returns whether
-    /// this key chose the pane.
+    /// where a new pane opens, and its update is read. A modifier alone
+    /// chooses nothing, and a shortcut only as [`opens_beside_focused`]
+    /// says, once it runs. Returns whether this key chose the pane.
     pub(super) fn note_typing(&mut self, event: &keyboard::Event) -> bool {
         let keyboard::Event::KeyPressed { key, .. } = event else {
             return false;
@@ -1488,8 +1511,9 @@ impl Cagents {
     }
 
     /// The pane a new pane opens after when nothing more specific opened it:
-    /// the pane last clicked, typed in or focused by a command, never one
-    /// the pointer only passed over.
+    /// the pane last clicked, typed in, focused by a command or in front when
+    /// a shortcut that opens panes was pressed, never one the pointer only
+    /// passed over.
     pub(super) fn placement_anchor(&self) -> Option<CardId> {
         let focused = self.workspace.focused();
         match self.input_focus.hover_focus {
@@ -1978,6 +2002,9 @@ impl Cagents {
         {
             return (self.update_candidates_ui(action), Projection::Full);
         }
+        if !captured && let Some(task) = self.candidate_key(&event) {
+            return (task, Projection::Full);
+        }
         if is_save_press(&event)
             && let Some(card) = self.workspace.focused()
             && !self.pane_content_inputs_blocked(card)
@@ -2030,9 +2057,18 @@ impl Cagents {
         }
         let focused = self.pressed_pane(&event);
         let keyboard = self.input_focus.input_trace.keyboard(&event);
-        match self.offered_global_shortcut(&event).filter(|_| {
+        let shortcut = self.offered_global_shortcut(&event).filter(|_| {
             !workspace_widget::deferred_shortcut_taken(&event, captured, focused, keyboard)
-        }) {
+        });
+        // Pressed over a pane the pointer focused, it is aimed at that pane:
+        // unlike a click on the sidebar or a menu, no pointer had to cross
+        // the pane to get here.
+        let chosen = shortcut
+            .filter(|command| opens_beside_focused(*command))
+            .and(self.workspace.focused())
+            .filter(|card| self.hover_focused(*card))
+            .map(|card| self.note_chosen(card));
+        let (task, projection) = match shortcut {
             // Find looks in what has the keyboard, not the pane behind it.
             Some(workspace_widget::GlobalShortcut::FindInPane)
                 if keyboard.in_field() && !self.workspace_inputs_blocked() =>
@@ -2100,6 +2136,10 @@ impl Cagents {
                 // Typing comes this way at input rate.
                 None => (Task::none(), Projection::Unchanged),
             },
+        };
+        match chosen {
+            Some(read) => (Task::batch([read, task]), Projection::Full),
+            None => (task, projection),
         }
     }
 
@@ -2157,7 +2197,16 @@ impl Cagents {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return None;
         };
-        let answer = pane.review.answer_id()?.clone();
+        if pane.branch.is_some() {
+            return None;
+        }
+        // Going through the candidates, the box takes text from the start.
+        let answer = if pane.from_candidates.is_some() {
+            pane.review.triage_id()
+        } else {
+            pane.review.answer_id()
+        };
+        let answer = answer?.clone();
         // One typed right after a word, before the box has the keyboard, is
         // part of it.
         if text.trim().is_empty() && pane.review.answer_is_empty() {
@@ -2235,6 +2284,9 @@ impl Cagents {
                     .diff_focus_target(card)
                     .unwrap_or_else(|| self.card_header_widget_id(card)),
             },
+            Some(CardRuntime::PullRequests(pane)) if pane.branch.is_some() => {
+                self.card_header_widget_id(card)
+            }
             Some(CardRuntime::PullRequests(pane))
                 if pane.review.selected().is_some() && pane.runtime.find_is_shown() =>
             {
@@ -2243,6 +2295,13 @@ impl Cagents {
             Some(CardRuntime::PullRequests(pane)) if pane.review.selected().is_some() => pane
                 .runtime
                 .diff_focus_target(card)
+                .unwrap_or_else(|| self.card_header_widget_id(card)),
+            // One of the candidates is answered, or passed over, from the box
+            // beneath its description.
+            Some(CardRuntime::PullRequests(pane)) if pane.from_candidates.is_some() => pane
+                .review
+                .triage_id()
+                .cloned()
                 .unwrap_or_else(|| self.card_header_widget_id(card)),
             // A page that waits on a dialog takes no typing, and its dialog
             // the keys that answer it. A PDF shown in its place scrolls.

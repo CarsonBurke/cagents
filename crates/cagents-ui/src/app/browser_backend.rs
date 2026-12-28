@@ -1364,36 +1364,54 @@ mod action_tests {
     }
 
     #[test]
-    fn a_page_another_window_keeps_from_showing_stays_saved_and_opens_outside() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+    fn a_page_says_why_no_browser_served_it_and_stays_saved() {
         let (mut app, card, _) = app();
         let viewport = app.workspace.resize_viewport(900.0);
         drop(app.apply_viewport(viewport, false, DurableChange::None));
-        let opened = recording(&mut app);
         let saved = app.card_state(card).unwrap().kind.clone();
         app.browser_backend.phase = Phase::Available;
         app.status = None;
+        let reason = "The browser couldn't start: a chat's window has it. Close it, then retry.";
 
-        drop(app.handle_browser_event(card, crate::browser::BrowserEvent::InUse));
+        drop(app.handle_browser_event(
+            card,
+            crate::browser::BrowserEvent::Unreached {
+                reason: reason.into(),
+            },
+        ));
         let Some(CardRuntime::Failed(failure)) = app.cards.get(&card) else {
             panic!("the pane has no failure to say");
         };
-        assert!(failure.message().starts_with("Another cagents window"));
+        assert_eq!(app.browser_failure_reason(failure).as_deref(), Some(reason));
+        // Nothing the person had running stopped.
         assert!(app.status.is_none());
         assert_eq!(app.card_state(card).unwrap().kind, saved);
         let buttons = buttons(&app);
-        for wanted in [
-            "Open this page in your system browser",
-            "Retry the integrated browser",
-        ] {
+        for wanted in ["Open in system browser", "Retry Browser"] {
             assert!(buttons.iter().any(|label| label == wanted), "{buttons:?}");
         }
-        let task = app.open_browser_in_system(card);
-        runtime.block_on(settle(&mut app, task));
-        assert_eq!(opened.lock().unwrap().len(), 1);
+    }
+
+    /// Unlike a browser that never served it, one that hangs takes a page with
+    /// it, which a tab that isn't shown can't say.
+    #[test]
+    fn a_hung_browser_is_said_in_its_pane_and_in_a_notice() {
+        let (mut app, card, _) = app();
+        app.browser_backend.phase = Phase::Available;
+        app.status = None;
+        let reason = cagents_browser::protocol::HUNG;
+        drop(app.handle_browser_event(
+            card,
+            crate::browser::BrowserEvent::Hung {
+                reason: reason.into(),
+            },
+        ));
+        let Some(CardRuntime::Failed(failure)) = app.cards.get(&card) else {
+            panic!("the pane has no failure to say");
+        };
+        assert_eq!(app.browser_failure_reason(failure).as_deref(), Some(reason));
+        let key = app.status.as_ref().and_then(|notice| notice.key.as_ref());
+        assert_eq!(key, Some(&NoticeKey::PaneFailure(card)));
     }
 
     #[test]

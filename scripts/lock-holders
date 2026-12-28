@@ -2,6 +2,7 @@
 """Show who holds a shared lock and whether it is doing anything. Read-only."""
 import glob
 import os
+import re
 import sys
 import time
 
@@ -209,7 +210,12 @@ def main(arguments):
             print(f"  holder {hidden}, recorded by /proc/locks for this inode; its descriptors aren't readable here")
         family = set().union(*(subtree(pid, parents) for pid in held)) if held else set()
         idle = not any(after.get(p, 0) > before.get(p, 0) for p in family)
-        behind = sorted(other for other, pids in waiters.items() if other != path and pids & family)
+        # A build that started ahead of the head of its line keeps a place there it no
+        # longer needs. Only the process that took the share does so: a command it
+        # started that waits in that line is waiting for a share, as this one is held.
+        own_queue = re.sub(r"\.[0-9]+$", "", path) + ".queue"
+        behind = sorted(other for other, pids in waiters.items()
+                        if other != path and (pids - took_it if other == own_queue else pids) & family)
         # The head of a gate's queue waits for a slot by design.
         if behind and not lock.endswith(".queue"):
             print(f"  note: this holder is waiting for {' and '.join(behind)}, keeping this lock meanwhile.")

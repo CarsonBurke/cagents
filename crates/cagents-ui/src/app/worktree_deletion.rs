@@ -12,6 +12,7 @@ use crate::{
     worktree_content::{Blocker, Verdict},
     worktree_deletion::{Confirmed, Content, Reply, Request, Review, SessionKind},
 };
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Reviews and deletions this window has running at once. Each review reads a
 /// whole worktree, and the daemon refuses more removals than it can reserve,
@@ -23,6 +24,54 @@ static DELETIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 #[cfg(test)]
 pub(super) async fn every_review_turn() -> tokio::sync::SemaphorePermit<'static> {
     REVIEWS.acquire_many(4).await.unwrap()
+}
+
+/// The same for deletions, so that none is begun.
+#[cfg(test)]
+pub(super) async fn every_deletion_turn() -> tokio::sync::SemaphorePermit<'static> {
+    DELETIONS.acquire_many(4).await.unwrap()
+}
+
+/// How far a confirmed deletion is, shared with the task that waits to run it:
+/// the [ways](LeavingBy::mark) of leaving the person chose although it may not
+/// happen then, and [`Self::BEGUN`] once the daemon is asked for it.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Start(Arc<AtomicU8>);
+
+impl Start {
+    const BEGUN: u8 = 1 << 7;
+
+    pub(super) fn given_up(&self, leaving: LeavingBy) -> bool {
+        self.0.load(Ordering::Relaxed) & leaving.mark() != 0
+    }
+
+    /// Why it is not to begin any more, if the person gave it up.
+    pub(super) fn refusal(&self) -> Option<&'static str> {
+        project_ui::given_up_reason(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Notes that the daemon is asked for it now, unless it was given up.
+    pub(super) fn begin(&self) -> Result<(), &'static str> {
+        self.0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                (project_ui::given_up_reason(state).is_none()).then_some(state | Self::BEGUN)
+            })
+            .map(drop)
+            .map_err(|state| project_ui::given_up_reason(state).unwrap_or_default())
+    }
+
+    pub(super) fn give_up(&self, leaving: LeavingBy) {
+        self.0.fetch_or(leaving.mark(), Ordering::Relaxed);
+    }
+
+    /// The window stays after all. One that hadn't begun was given up for good:
+    /// the person was told that it won't happen.
+    pub(super) fn keep(&self, leaving: LeavingBy) {
+        // Nothing changes when it is refused.
+        let _ = (self.0).fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+            (state & Self::BEGUN != 0).then_some(state & !leaving.mark())
+        });
+    }
 }
 
 /// Runs blocking `work` once one of `turns` is free.
@@ -80,8 +129,10 @@ pub(super) async fn reviewed(
     .unwrap_or_else(|error| (Answer::unknown(&error.to_string()), None))
 }
 
-/// [`delete`], in its turn, with `after` on what it deleted.
+/// [`delete`], in its turn, with `after` on what it deleted. One given up by
+/// then is not asked for.
 pub(super) async fn deleted(
+    start: Start,
     subject: Subject,
     consent: Consent,
     cause: Cause,
@@ -95,6 +146,7 @@ pub(super) async fn deleted(
             &cause,
             crate::device_service::request_open_candidates,
         )?;
+        start.begin().map_err(Failure::reconfirm)?;
         let done = delete(&subject, &consent)?;
         after(&subject, &done);
         Ok(Box::new(done))
@@ -240,6 +292,8 @@ struct Check {
     answer: Option<Answer>,
     /// What the person should know of the open candidates filed from it.
     candidates: Option<String>,
+    /// Whether the answer says something would be lost for good.
+    loses: bool,
 }
 
 /// The answers the open confirmations wait for or show, by worktree.
@@ -257,6 +311,7 @@ impl Checks {
             number: self.next,
             answer: None,
             candidates: None,
+            loses: false,
         };
         self.checks.insert(worktree, check);
         self.next
@@ -272,6 +327,9 @@ impl Checks {
     ) -> bool {
         match self.checks.get_mut(&worktree) {
             Some(check) if check.number == number => {
+                check.loses = answer
+                    .review()
+                    .is_some_and(|review| !consequences(review, Telling::Listed).lost.is_empty());
                 check.answer = Some(answer);
                 check.candidates = candidates;
                 true
@@ -286,6 +344,12 @@ impl Checks {
 
     pub(super) fn candidates(&self, worktree: WorktreeId) -> Option<&str> {
         self.checks.get(&worktree)?.candidates.as_deref()
+    }
+
+    /// Whether the answer about `worktree` says something would be lost for
+    /// good.
+    pub(super) fn loses(&self, worktree: WorktreeId) -> bool {
+        self.checks.get(&worktree).is_some_and(|check| check.loses)
     }
 
     /// The number of the question about `worktree` that waits for its answer.
@@ -793,6 +857,53 @@ pub(super) fn deletes_branch_by_default(review: &Review) -> bool {
     review.merged_pull_request.is_some() && landed_branch(review).is_some()
 }
 
+/// Why a worktree is left out where many are deleted at once, and nobody reads
+/// closely what each would lose: it has work that is nowhere else, or that
+/// can't be known.
+pub(super) fn keeps_from_many(answer: &Answer) -> Option<String> {
+    let review = match answer {
+        Answer::Reviewed(review) => review,
+        Answer::Kept(reason) | Answer::Refused(reason) => return Some(reason.clone()),
+        Answer::DeviceRemovable(_) => {
+            return Some(
+                "That computer's cagents is too old to say whether its commits are pushed.".into(),
+            );
+        }
+    };
+    let Some(inspection) = review.inspection() else {
+        return Some("Its folder isn't there, so nobody can tell what was in it.".into());
+    };
+    if review.working() > 0 {
+        return Some("An agent is still working in it.".into());
+    }
+    let has = |what: &str| Some(format!("It has {what}."));
+    match &inspection.verdict {
+        Verdict::Blocked(_) => review.refusal(),
+        Verdict::Unsaved {
+            beyond_snapshot: true,
+            ..
+        } => Some(NEEDS_ITS_OWN_CONFIRMATION.into()),
+        Verdict::Unsaved {
+            uncommitted: true,
+            unreachable: true,
+            ..
+        } => has("changes nobody committed, and commits that are on no branch"),
+        Verdict::Unsaved {
+            unreachable: true, ..
+        } => has("commits that are on no branch"),
+        Verdict::Unsaved { .. } => has("changes nobody committed"),
+        Verdict::Landed => None,
+        Verdict::CommitsKept if review.merged_pull_request.is_some() => None,
+        Verdict::CommitsKept => match review.unpushed {
+            Some(0) => None,
+            Some(1) => has("1 commit that isn't pushed"),
+            Some(commits) => has(&format!("{commits} commits that aren't pushed")),
+            // The repository has no remote to push them to.
+            None => has("commits that are only on this computer"),
+        },
+    }
+}
+
 /// Where a worktree's consequences are told.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Telling {
@@ -950,6 +1061,19 @@ fn notable_ignored(inspection: &crate::worktree_content::Inspection) -> Option<S
     }
     (!notable.is_empty())
         .then(|| format!("Ignored files will be lost: {}.", named(&notable, unlisted)))
+}
+
+/// Said once in a question where [`takes_disposable`] is so of any worktree.
+pub(super) const TAKES_DISPOSABLE: &str = "Ignored build and dependency folders are deleted too.";
+
+/// Whether ignored folders go that tools fill again, going by their names, so
+/// that [`notable_ignored`] says nothing of them.
+pub(super) fn takes_disposable(review: &Review) -> bool {
+    let disposable = crate::repository::default_disposable_ignored_directories();
+    review.inspection().is_some_and(|inspection| {
+        (inspection.ignored.iter())
+            .any(|entry| crate::repository::is_disposable(&disposable, entry))
+    })
 }
 
 /// The names of all ignored files, those a person may have made first, since

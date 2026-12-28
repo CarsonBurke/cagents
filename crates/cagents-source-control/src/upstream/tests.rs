@@ -878,7 +878,11 @@ fn a_commit_with_very_many_files_can_be_looked_through() {
     // And the one of the branch that the commit has taken out.
     assert_eq!(written.len(), files + 1);
     let kind = OperationKind::Merge;
-    let written = replaced_folders::put_back_by_abort(&service, work, kind, &cancel).unwrap();
+    let begun_at = replaced_folders::begun_at(&service, work, kind, &cancel)
+        .unwrap()
+        .unwrap();
+    let written =
+        replaced_folders::put_back_by_abort(&service, work, kind, &begun_at, &cancel).unwrap();
     assert_eq!(written.len(), files);
 }
 

@@ -2,7 +2,7 @@
 //! it stopped or never started, what it was asked, the work its chat did, and
 //! what its agent said.
 
-use super::rows::event_label;
+use super::rows::started_by;
 use super::*;
 use crate::automations::{FiringState, Trigger};
 
@@ -278,6 +278,6 @@ fn run_origin(firing: &Firing, calendar: &Calendar) -> String {
         Trigger::Scheduled { occurrence } => {
             format!("Scheduled for {}", moment(calendar, occurrence.due_ms))
         }
-        trigger => event_label(trigger),
+        _ => started_by(firing),
     }
 }

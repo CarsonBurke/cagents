@@ -61,8 +61,10 @@ impl Adapter for EchoPrompt {
     }
 
     fn command(&mut self, command: Command) -> Result<Step, String> {
-        let Command::Prompt { text, .. } = command else {
-            return Err("expected one fixture prompt".into());
+        let text = match command {
+            Command::Prompt { text, .. } => text,
+            Command::Interrupt => return Ok(turn_ended()),
+            _ => return Err("expected one fixture prompt".into()),
         };
         Ok(Step {
             writes: vec![json!({ "text": text })],

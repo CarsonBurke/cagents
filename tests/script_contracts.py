@@ -206,13 +206,13 @@ class RepositoryManifest(unittest.TestCase):
     def test_the_workflow_tests_the_revision_it_was_defined_in(self):
         text = (ROOT / contracts.WORKFLOW).read_text()
         self.assertFalse(re.search(r"^\s*ref:", text, re.MULTILINE), "every job must check out the event's own revision")
-        self.assertIn("on:\n  push:\n    branches:\n      - main\n  workflow_call:\n\n", text, "only main runs it")
+        self.assertIn("on:\n  push:\n    branches:\n      - main\n  workflow_call:\n    inputs:\n      suites:\n", text, "only main runs it")
 
     def test_the_workflow_runs_every_planned_job(self):
         first, more = self.workflow()
         self.assertIn("    name: Script contracts 1\n", first[0])
         self.assertIn("    outputs:\n      more: ${{ steps.plan.outputs.more }}\n", first[0])
-        self.assertIn('scripts/script-contracts plan --outputs ${SINCE:+"$SINCE"} >> "$GITHUB_OUTPUT"\n', first[1]["Plan the suites"])
+        self.assertIn('scripts/script-contracts plan --outputs ${SINCE:+"$SINCE"} ${SUITES:+--suites "$SUITES"} >> "$GITHUB_OUTPUT"\n', first[1]["Plan the suites"])
         self.assertIn("    name: Script contracts ${{ matrix.job }}\n    needs: contracts\n", more[0])
         self.assertIn("        include: ${{ fromJSON(needs.contracts.outputs.more) }}\n", more[0])
         for (_, steps), units in ((first, "steps.plan.outputs.units"), (more, "matrix.units")):
@@ -228,8 +228,19 @@ class RepositoryManifest(unittest.TestCase):
         self.assertIn("GH_TOKEN: ${{ github.token }}\n", first["Plan the suites"])
         daily = (ROOT / ".github/workflows/script-contracts-daily.yml").read_text()
         self.assertIn(f"    uses: ./{contracts.WORKFLOW}\n", daily)
+        # A branch's run can name suites. One on main can't, as its pass would read as main's daily one.
+        self.assertIn("          SUITES: ${{ inputs.suites }}\n", first["Plan the suites"])
+        self.assertIn("    if: github.ref != 'refs/heads/main' || !inputs.suites\n", daily)
+        self.assertIn("    with:\n      suites: ${{ inputs.suites || '' }}\n", daily)
         for text in ((ROOT / contracts.WORKFLOW).read_text(), daily):
             self.assertRegex(text, r"(?m)^permissions:\n  contents: read\n(?:  #.*\n)?  actions: read\n$")
+
+    def test_no_workflow_has_a_colon_that_ends_its_value_early(self):
+        # GitHub refuses the whole file for one, and says so only in a run of it.
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for line in re.findall(r"^ *(?:- )?(?:run-name|name|if|description|group): .*$", path.read_text(), re.MULTILINE):
+                value = line.partition(": ")[2]
+                self.assertFalse(": " in value and value[0] not in "\"'|>", f"{path.name}: quote {line.strip()}")
 
     def conditions(self, steps):
         found = {name: re.search(r"^        if: (.*)$", step, re.MULTILINE) for name, step in steps.items()}
@@ -255,7 +266,7 @@ class RepositoryManifest(unittest.TestCase):
         text = {"provider credential guard", "lane reads", "scripts Rust uses"}
         self.assertEqual(fixture, {*text, "fixture workspace generator", "cli-only library tests"})
         self.assertIn("cli-only library tests", self.selected("src/modules.rs"))
-        self.assertEqual(self.selected("crates/cagents-ui/src/app.rs"), text)
+        self.assertEqual(self.selected("crates/cagents-ui/src/app.rs"), {*text, "update proof controls"})
         self.assertEqual(self.selected("docs/installation.md"), {"macOS installer publication", "docs links"})
         self.assertEqual(self.selected("docs/development.md"), {"docs links"})
         self.assertEqual(self.selected("README.md", "website/index.html"), set())
@@ -367,7 +378,7 @@ class Verification(Tree):
         self.write("tests/example.py", fixture)
         problems = self.verify((Job("job", (Suite("example", "tests/example.py", sources=sources, **options),)),))
         found = [re.fullmatch(r"example: (\S+) loads (\S+), which the suite doesn't declare; add it to the "
-                              r"suite's `sources`", problem) for problem in problems]
+                              r"suite's `sources`", problem) for problem in problems if "Python can't read it" not in problem]
         self.assertTrue(all(found), problems)
         self.assertEqual(self.calls(), [])
         return {match[2]: match[1] for match in found}
@@ -519,6 +530,56 @@ if __name__ == "__main__":
                     contracts.recorded_durations(path)
         path.write_text('{"a": 3, "b": 0.5, "c": [80, 70.5]}')
         self.assertEqual(contracts.recorded_durations(path), {"a": 3, "b": 0.5, "c": [80, 70.5]})
+
+
+class Names(Tree):
+    def test_a_name_that_nothing_defines_is_found_where_it_is_used(self):
+        for source, expected in (
+            ("import os\ndef go():\n    return io.StringIO()\n", [("io", "go")]),
+            ("print(missing)\n", [("missing", "")]),
+            ("class A:\n    x = 1\n    def f(self):\n        return x\n", [("x", "A.f")]),
+            # Another function's own name is not this one's, nor is a marked use of it this one's excuse.
+            ("def f():\n    io = 1\n    return io\ndef g():\n    return io\n", [("io", "g")]),
+            ("def f():\n    return io  # noqa: F821\ndef g():\n    return io\n", [("io", "g")]),
+            # := defines a name of the module only where the module itself runs it.
+            ("def f():\n    return [io for x in () if (io := x)]\ndef g():\n    return io\n", [("io", "g")]),
+            ("[0 for x in () if (y := x)]\nprint(y, z)\n", [("z", "")]),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(contracts.undefined_names(source), expected)
+
+    def test_names_that_python_or_the_file_defines_are_not(self):
+        for source in (
+            "print(__file__, __name__, len([]))\n",
+            "def f():\n    return later\nlater = 1\n",
+            "def f():\n    global made\n    made = 1\ndef g():\n    return made\n",
+            "def f(a, *b, c=1, **d):\n    return [a + e for e in b if (g := e)], c, d, g\n",
+            "def f():\n    import io as text\n    return lambda: text\n",
+            "class A:\n    def f(self):\n        return super().f(), __class__\n",
+            "try:\n    import tomllib\nexcept ImportError as error:\n    print(error)\nprint(tomllib)\n",
+            "for a, (b, *c) in ():\n    print(a, b, c)\nwith open('x') as d:\n    print(d)\n",
+            "match []:\n    case [first, *rest]:\n        print(first, rest)\n",
+            "[0 for x in (1,) if (y := x)]\nprint(y)\ndef f():\n    return y\n",
+            "if {x: 0 for x in (1,) if [y := x]} and {0 for x in (1,) if (z := x)}:\n    print(y, z)\n",
+            "def f():\n    global y\n    return [0 for x in (1,) if (y := x)]\ndef g():\n    return y\n",
+            "from os.path import *\nprint(join('a'))\n",
+            "exec('made = 1')\nprint(made)  # noqa: F821\n",
+            "exec('made = 1')\nprint(made)  # Above. # noqa: E501, F821\n",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(contracts.undefined_names(source), [])
+
+    def test_verify_reads_every_python_script_and_nothing_else(self):
+        self.write("scripts/tool", "#!/usr/bin/python3\nprint(missing)\n")
+        self.write("scripts/run", "#!/bin/sh\nmissing\n")
+        self.write("tests/fixtures/peer.py", "print(missing)\n")
+        self.write("packaging/broken.py", "def\n")
+        self.write("src/tool.py", "print(missing)\n")
+        named = "uses `missing`, which nothing defines or imports; if code run by exec does, mark the line `# noqa: F821`"
+        problems = self.verify(())
+        self.assertEqual(problems[:2], [f"scripts/tool: {named}", f"tests/fixtures/peer.py: {named}"])
+        self.assertRegex(problems[2], r"^packaging/broken\.py: Python can't read it: ")
+        self.assertEqual(len(problems), 3)
 
 
 class Running(Tree):
@@ -1306,6 +1367,85 @@ def run(): return WORKERS
                 self.assertEqual(json.loads(units[2]), whole[0]["units"])
             self.assertEqual([(job["job"], json.loads(job["units"])) for job in json.loads(more[2])],
                              [(number, job["units"]) for number, job in enumerate(jobs[1:], 2)])
+
+    def test_the_plan_names_the_suites_another_commit_affects(self):
+        repository = self.diverged()
+        plan = [sys.executable, "-I", "-B", str(SCRIPT), "--root", str(repository), "plan", "--base", "main"]
+        # Main is checked out, and has nothing of its own to test.
+        result = subprocess.run([*plan, "--head", "topic", "--names"], capture_output=True, text=True, check=True)
+        named = json.loads(result.stdout)
+        self.assertIn("provider credential guard", named["suites"])
+        self.assertNotIn("doctor", named["suites"])
+        durations = contracts.recorded_durations()
+        self.assertEqual(named["seconds"], round(sum(contracts.total_seconds(suite, durations) for job in contracts.JOBS
+                                                     for suite in job.suites if suite.name in named["suites"])))
+
+    def test_the_plan_names_the_suites_with_tests_that_no_agents_session_can_run(self):
+        repository = self.repository("persons")
+        self.change(repository, "root", {"tests/one.py": "", "tests/two.py": "", "scripts/a": ""})
+        self.git(repository, "checkout", "-q", "-b", "topic")
+        self.change(repository, "skip", {
+            "tests/one.py": f"self.assertIn('{contracts.PERSONS_SHELL}', refusal)\n",
+            "tests/two.py": f"self.skipTest('needs a {contracts.PERSONS_SHELL}')\n"})
+        self.git(repository, "checkout", "-q", "main")
+        suites = [Suite("one", "tests/one.py"), Suite("two", "tests/two.py")]
+        self.assertEqual(contracts.persons_suites(repository, suites, "topic"), ["two"])
+        self.assertEqual(contracts.persons_suites(repository, suites, "main"), [])
+        self.assertEqual(contracts.persons_suites(repository, [], "topic"), [])
+        result = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "plan", "--suites", "update rehearsal,doctor", "--outputs"],
+                                capture_output=True, text=True, check=True)
+        units = json.loads(result.stdout.splitlines()[0].removeprefix("units="))
+        self.assertEqual({name for name, _ in units}, {"update rehearsal", "doctor"})
+        with self.assertRaisesRegex(contracts.ContractError, "No suite is named 'nobody'"):
+            contracts.named(["doctor", "nobody"])
+
+    def test_a_skip_for_an_agents_authority_has_to_say_so(self):
+        marked = f'@unittest.skipIf(any(n in os.environ for n in AUTHORITY), "needs a {contracts.PERSONS_SHELL}")\ndef test(): pass\n'
+        for text, lines in ((marked, []), (marked.replace(contracts.PERSONS_SHELL, "terminal"), [1]),
+                            ('\nself.skipTest("no CAGENTS_AGENT_AUTHORITY here")\n', [2]),
+                            ('AUTHORITY = 1\nself.skipTest("no compiler")\n', []),
+                            ('raise unittest.SkipTest("CAGENTS_AGENT_AUTHORITY")\n', [1])):
+            with self.subTest(text=text):
+                self.assertEqual(contracts.unmarked_skips(text), lines)
+
+    def test_tests_kept_out_of_an_agents_session_do_not_look_passed(self):
+        repository = self.repository("kept-out")
+        skip = "    @unittest.skip({!r})\n    def test_{}(self): pass\n"
+        self.change(repository, "root", {
+            "tests/some.py": "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n"
+                             + skip.format(f"in a {contracts.PERSONS_SHELL}", "b") + skip.format("no compiler", "c") + "unittest.main()\n",
+            "tests/all.py": "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n" + skip.format("no compiler", "c")
+                            + "unittest.main()\n"})
+        jobs = (Job("group", (Suite("some", "tests/some.py"), Suite("all", "tests/all.py"))),)
+        for call in (lambda: contracts.run(repository, "group", jobs=jobs, verbose=False),
+                     lambda: contracts.run_all(repository, jobs, (), verbose=False)):
+            printed, errors = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(errors):
+                self.assertEqual(call(), 0)
+            self.assertRegex(printed.getvalue(), r"some \.\.\. NOT ALL RUN \(3 tests, 2 skipped, .*\)\nall \.\.\. ok \(2 tests, 1 skipped, ")
+            self.assertEqual(errors.getvalue().count("Not run, so not passed: 1 of some. "), 1)
+
+    def test_a_branchs_run_has_the_suites_it_affects_and_the_source_checks_that_load_its_change(self):
+        repository = self.repository("branch")
+        passing = "import unittest\nimport {}\nunittest.main()\n"
+        files = {f"tests/{name}.py": passing.format(loads) for name, loads in
+                 (("one", "os"), ("two", "os"), ("guard", "checked"), ("other", "os"))}
+        self.change(repository, "root", {**files, "scripts/a": "", "scripts/b": "", "scripts/checked.py": ""})
+        self.git(repository, "checkout", "-q", "-b", "topic")
+        jobs = (Job("group", (Suite("one", "tests/one.py", sources=("scripts/a", "scripts/checked.py")),
+                              Suite("two", "tests/two.py", sources=("scripts/b",)))),)
+        with unittest.mock.patch.multiple(contracts, JOBS=jobs, SOURCE_FIXTURES=("tests/guard.py", "tests/other.py")), \
+                unittest.mock.patch.object(contracts, "run", return_value=0) as run:
+            for change, expected in (({"scripts/b": "changed"}, ["two"]),
+                                     ({"scripts/checked.py": "x = 1\n"}, ["one", "two", "guard"])):
+                with self.subTest(change=change), quiet():
+                    run.reset_mock()
+                    self.change(repository, "change", change)
+                    self.assertEqual(contracts.run_since(repository, "main"), 0)
+                    self.assertEqual([suite.name for call in run.call_args_list for job in call.kwargs["jobs"]
+                                      for suite in job.suites], expected)
+            with self.assertRaises(contracts.ContractError):
+                contracts.run_since(repository, "no-such-revision")
 
     def test_a_push_runs_what_changed_since_the_commit_that_last_passed(self):
         origin = self.repository("origin")

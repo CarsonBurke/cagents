@@ -32,6 +32,8 @@ impl Cagents {
         let (chat, chat_picture) = self.unsent_quick_chat();
         crate::model::UnsentText {
             feedback: self.candidates_ui.unsent_feedback(),
+            comments: self.candidates_ui.unsent_comments(),
+            comment_chats: self.comment_chats.keys(),
             runs: self.palette.unsent_runs(),
             commits: self.sidebar_state.unsent_commits(),
             device_commits: self.device_ui.unsent_commits(),
@@ -49,6 +51,9 @@ impl Cagents {
     pub(super) fn restore_unsent_text(&mut self, mut unsent: crate::model::UnsentText) {
         self.restore_quick_chat(&mut unsent);
         self.candidates_ui = crate::candidates_ui::State::with_unsent_feedback(unsent.feedback);
+        self.comment_chats =
+            candidate_comments::Chats::restore(unsent.comment_chats, &unsent.comments);
+        self.candidates_ui.restore_comments(unsent.comments);
         self.palette.restore_unsent_runs(unsent.runs);
         self.sidebar_state.restore_unsent_commits(unsent.commits);
         self.device_ui.restore_unsent_commits(unsent.device_commits);
@@ -311,6 +316,18 @@ impl Cagents {
         if self.replica_capture.pending.is_some() {
             let _ = self.capture_prepared_workspace(false);
         }
+    }
+
+    /// Hands the writer what a deferred save still holds. A write of one
+    /// card's conversation made next then finds the window as it is, with a
+    /// pane open that was closed until a moment ago, say.
+    pub(super) fn save_deferred(&mut self) {
+        match self.navigation_save {
+            Some(DeferredSave::Views) => self.persist(),
+            Some(DeferredSave::Snapshot) => self.save_snapshot(),
+            None => {}
+        }
+        self.materialize_replica_snapshot();
     }
 
     pub(super) fn arm_replica_capture(&mut self) -> Task<Message> {
