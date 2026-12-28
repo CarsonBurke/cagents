@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Automation, Registry, SessionMode, automation_chat_detached, decode, encode,
-    forget_automatic_pane, read_automation, write_automation,
+    forget_automatic_pane, read_automation, standing, write_automation,
 };
 use crate::{
     account::AccountId,
@@ -242,6 +242,20 @@ pub(super) fn put_back(
     ))
 }
 
+/// Whether no run of `automation` can go on in the chat of `agent`: a person
+/// left it with something that can't be undone, or it was started with other
+/// instructions than the automation has now. The chat is then the person's.
+pub(super) fn is_left(
+    db: &Connection,
+    automation: &Automation,
+    agent: &Agent,
+) -> Result<bool, String> {
+    Ok(
+        put_back(db, automation, agent)? == Some(PutBack::Impossible)
+            || standing::contradicts(db, automation, agent)?,
+    )
+}
+
 /// Makes the chat of `agent` the person's own. A running firing keeps its
 /// history slot until its own result, but can no longer close or reuse this
 /// conversation. Whether it wasn't theirs before.
@@ -279,6 +293,16 @@ impl Registry {
     /// Whether the automation of `agent` goes on in its chat, whoever used it.
     pub(in crate::host) fn automation_keeps_chat(&self, agent: &Agent) -> Result<bool, String> {
         is_kept(&self.db, agent)
+    }
+
+    /// Whether the next run of `automation` leaves the chat of `agent`, which
+    /// it kept, and starts one: see [`is_left`].
+    pub(in crate::host) fn run_leaves_chat(
+        &self,
+        automation: &Automation,
+        agent: &Agent,
+    ) -> Result<bool, String> {
+        is_left(&self.db, automation, agent)
     }
 
     /// Whether a person used the chat of `agent`, which its automation keeps,

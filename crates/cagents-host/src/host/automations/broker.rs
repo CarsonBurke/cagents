@@ -1136,7 +1136,7 @@ impl Handle {
             .automation_for_start(id);
         automation
             .and_then(|(mut automation, identity)| {
-                let definition = &mut automation.definition;
+                let definition = &automation.definition;
                 if let Err((why, problem)) = service::target_to_start(host, definition, &identity)
                     .and_then(|_| {
                         agent_execution::selected_account(&definition.agent)
@@ -1154,8 +1154,11 @@ impl Handle {
                 if let Some(kept) = kept {
                     let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
                     let agent = registry.agent(kept)?;
+                    // A new one needs an account that can take the work.
+                    let leaves = registry.run_leaves_chat(&automation, &agent)?;
                     drop(registry);
                     if !agent.closed
+                        && !leaves
                         && let Some(account) = agent.spec.account
                     {
                         let provider = agent.spec.provider;
@@ -1168,6 +1171,7 @@ impl Handle {
                         return Ok(Routed::to(AccountRoute::Kept(account, billed)));
                     }
                 }
+                let definition = &mut automation.definition;
                 if let Some(project) = project {
                     definition.agent.target.repository = project.to_owned();
                 }
