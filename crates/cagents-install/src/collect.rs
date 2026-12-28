@@ -158,8 +158,12 @@ fn in_use(parents: &[&Path]) -> io::Result<BTreeSet<PathBuf>> {
         let program = process
             .executable()
             .map(|path| named |= named_in(path.as_os_str().as_encoded_bytes(), parents, &mut used));
-        let Err(error) = command.and(program) else {
-            continue;
+        let error = match command.and(program) {
+            Ok(()) => continue,
+            // A process that ends lets go of its program before it is gone,
+            // milliseconds before if it had much memory.
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => error,
         };
         let ours = || {
             process.command_name().map_or(true, |name| {
@@ -233,6 +237,7 @@ mod tests {
     };
     use std::{
         cell::Cell,
+        io::Read as _,
         process::{Child, Command, Stdio},
     };
 
@@ -327,6 +332,56 @@ mod tests {
         command.stdin(Stdio::piped()).spawn().unwrap()
     }
 
+    /// Starts a process named like one of ours whose first thread has ended,
+    /// so it has no program and has not exited, as one that is just ending.
+    #[cfg(target_os = "linux")]
+    fn ending(input: &std::io::PipeReader) -> libc::pid_t {
+        use std::os::fd::AsRawFd;
+
+        extern "C" fn wait(input: *mut libc::c_void) -> *mut libc::c_void {
+            let mut byte = 0_u8;
+            // SAFETY: the byte is writable, and the descriptor is open.
+            unsafe { libc::read(input as libc::c_int, (&raw mut byte).cast(), 1) };
+            // SAFETY: ends the process without running what its parent registered.
+            unsafe { libc::_exit(0) }
+        }
+        let input = input.as_raw_fd();
+        // SAFETY: the child only names itself, starts a thread that reads and
+        // exits, and ends its own first thread.
+        match unsafe { libc::fork() } {
+            0 => unsafe {
+                libc::prctl(libc::PR_SET_NAME, c"cagents".as_ptr());
+                let mut thread = std::mem::zeroed();
+                let input = input as *mut libc::c_void;
+                libc::pthread_create(&raw mut thread, std::ptr::null(), wait, input);
+                libc::syscall(libc::SYS_exit, 0);
+                libc::_exit(1)
+            },
+            child => child,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_is_ending_hinders_nobody() {
+        let (fixture, _) = Fixture::new(&["31"]);
+        let (input, _held) = std::io::pipe().unwrap();
+        let child = ending(&input);
+        assert!(child > 0);
+        let program = format!("/proc/{child}/exe");
+        while fs::read_link(&program).is_ok() {
+            std::thread::yield_now();
+        }
+        let used = in_use(&[&fixture.install.prefix().join(VERSIONS)]);
+        // The child has the other end open too, so it is ended, not let go.
+        // SAFETY: the child is this process's and has not been waited for.
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        used.unwrap();
+    }
+
     fn in_use_with(fixture: &Fixture, mut child: Child) -> BTreeSet<PathBuf> {
         let versions = fixture.install.prefix().join(VERSIONS);
         let used = in_use(&[&versions, &fixture.install.trash()]);
@@ -340,11 +395,15 @@ mod tests {
         let (fixture, trees) = Fixture::new(&["11", "12", "13"]);
         let has = |used: &BTreeSet<PathBuf>, tree: &Tree| used.contains(tree.root());
         // This shell is not ours, but its command line names a file of one.
-        let child = wait(
+        let mut child = wait(
             Command::new("sh")
-                .args(["-c", "read -r wait"])
-                .arg(trees[1].program("cagents")),
+                .args(["-c", "echo; read -r wait"])
+                .arg(trees[1].program("cagents"))
+                .stdout(Stdio::piped()),
         );
+        // It has no command line yet when `spawn` returns, only once it runs.
+        let mut runs = [0];
+        child.stdout.take().unwrap().read_exact(&mut runs).unwrap();
         let used = in_use_with(&fixture, child);
         assert!(has(&used, &trees[1]));
         assert!(!has(&used, &trees[0]) && !has(&used, &trees[2]));
