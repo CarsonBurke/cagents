@@ -670,6 +670,15 @@ impl Hub {
         self.next += 1;
         let id = self.next;
         let mut relay = Relay::new(link);
+        // The browser's DevTools connection outlives a daemon's, and it lists
+        // the targets it has only as discovery turns on: left on by the daemon
+        // before this one, it would list none.
+        relay.call_value(
+            Call::Ignored,
+            "Target.setDiscoverTargets",
+            json!({ "discover": false }),
+            None,
+        );
         relay.call_value(
             Call::Discover,
             "Target.setDiscoverTargets",

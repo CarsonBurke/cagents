@@ -64,6 +64,39 @@ impl Daemon {
         }
     }
 
+    /// The targets the browser lists as this daemon starts to discover them,
+    /// as the daemon does for each socket it gets.
+    fn discover(&mut self) -> Vec<String> {
+        self.call(json!({
+            "method": "Target.setDiscoverTargets",
+            "params": { "discover": false },
+        }));
+        let request = json!({
+            "id": 8,
+            "method": "Target.setDiscoverTargets",
+            "params": { "discover": true },
+        });
+        devtools::write_frame(&mut self.0, Kind::Cdp, request.to_string().as_bytes()).unwrap();
+        let mut body = Vec::new();
+        let mut targets = Vec::new();
+        loop {
+            match devtools::read_frame(&mut self.0, &mut body).unwrap() {
+                Some(Kind::Cdp) => {
+                    let message: Value = serde_json::from_slice(&body).unwrap();
+                    if message["id"] == 8 {
+                        return targets;
+                    }
+                    if message["method"] == "Target.targetCreated" {
+                        let target = &message["params"]["targetInfo"]["targetId"];
+                        targets.push(target.as_str().unwrap().to_owned());
+                    }
+                }
+                Some(_) => {}
+                None => panic!("the host closed the daemon's socket"),
+            }
+        }
+    }
+
     /// What the page `target` works out `expression` to be.
     fn evaluate(&mut self, target: &str, expression: &str) -> Value {
         let attached = self.call(json!({
@@ -107,6 +140,7 @@ fn an_agents_page_is_driven_through_each_daemon_that_connects() {
         panic!("the host didn't say which page opened");
     };
     assert_eq!(browser, page);
+    assert!(daemon.discover().contains(&target));
     assert_eq!(daemon.evaluate(&target, "6 * 7"), json!(42));
     daemon.report(vec![page]);
     assert!(connected(&host));
@@ -122,6 +156,7 @@ fn an_agents_page_is_driven_through_each_daemon_that_connects() {
             target: target.clone(),
         }
     );
+    assert!(daemon.discover().contains(&target), "it is listed again");
     assert_eq!(daemon.evaluate(&target, "6 * 7"), json!(42));
 
     host.send(Request::Close { pane: PANE });
