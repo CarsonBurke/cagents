@@ -78,7 +78,9 @@ const LEAST_HALT_WIDTH: f32 = 48.0;
 /// Room for the agent on a row's work, whether or not there is one.
 const AGENT_WIDTH: f32 = 22.0;
 /// The most a figure or a sign takes at the caption size.
-const FIGURE_WIDTH: f32 = 7.0;
+fn figure_width() -> f32 {
+    7.0 * design::text_caption() / design::TEXT_CAPTION
+}
 
 /// How much room `lines` take, one after another.
 pub(super) fn height_of(lines: &[Line]) -> f32 {
@@ -1038,7 +1040,7 @@ impl<'a> View<'a> {
                     .class(cosmic::theme::Text::Custom(class))
                     .wrapping(iced::widget::text::Wrapping::None),
                 )
-                .width((f32::from(figures) + 1.0) * FIGURE_WIDTH)
+                .width((f32::from(figures) + 1.0) * figure_width())
                 .align_x(iced::alignment::Horizontal::Right)
                 .into()
             })
@@ -1065,7 +1067,7 @@ impl<'a> View<'a> {
                 .width(
                     f32::from(design::COMPACT_ICON_SIZE)
                         + space::XS
-                        + f32::from(figures.files) * FIGURE_WIDTH,
+                        + f32::from(figures.files) * figure_width(),
                 )
                 .into()
         });
