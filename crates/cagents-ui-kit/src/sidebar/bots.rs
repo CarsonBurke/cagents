@@ -615,6 +615,7 @@ fn export_shown(
             .map(|bot| bot.id)
             .collect();
         let label = match shown.len() {
+            0 => "Export the bots shown…".to_owned(),
             1 => "Export the bot shown…".to_owned(),
             count => format!("Export the {count} bots shown…"),
         };

@@ -226,14 +226,14 @@ fn read_file(bytes: &[u8]) -> Result<Vec<Shared>, String> {
     }
     if bytes.len() > MAX_FILE_BYTES {
         return Err(format!(
-            "A file of automations is at most {} MiB",
+            "The file is larger than {} MiB",
             MAX_FILE_BYTES / 1024 / 1024
         ));
     }
     let header = serde_json::from_slice::<Header>(bytes)
         .ok()
         .filter(|header| header.format == FORMAT)
-        .ok_or("This isn't a file of exported automations")?;
+        .ok_or("cagents didn't export this file")?;
     if header.version != VERSION {
         return Err(if header.version > VERSION {
             "A newer cagents wrote this file. Update cagents to import it.".into()
@@ -252,18 +252,18 @@ fn read_file(bytes: &[u8]) -> Result<Vec<Shared>, String> {
         }
     })?;
     if file.automations.is_empty() {
-        return Err("The file has no automations".into());
+        return Err("The file has nothing to import".into());
     }
     if file.automations.len() > MAX_AUTOMATIONS {
         return Err(format!(
-            "A file has at most {MAX_AUTOMATIONS} automations, and this one {}",
+            "A file holds up to {MAX_AUTOMATIONS}, and this one has {}",
             file.automations.len()
         ));
     }
     for (at, shared) in file.automations.iter().enumerate() {
         shared
             .check()
-            .map_err(|why| format!("Automation {}, “{}”: {why}", at + 1, shared.name))?;
+            .map_err(|why| format!("Number {} in the file, “{}”: {why}", at + 1, shared.name))?;
     }
     Ok(file.automations)
 }

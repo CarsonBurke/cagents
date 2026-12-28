@@ -27,6 +27,11 @@ use cosmic::{Element, iced::Length, widget};
 use std::borrow::Cow;
 use uuid::Uuid;
 
+/// The first control of the page, for the keyboard to begin at.
+pub fn focus_id() -> widget::Id {
+    widget::Id::new("automations.import.first")
+}
+
 /// An open project a bot can be put in.
 #[derive(Debug, Clone)]
 pub struct Place {
@@ -301,6 +306,7 @@ impl ImportReview {
             let chosen = choosable.iter().filter(|at| self.bots[**at].chosen).count();
             content = content.push(
                 ui_controls::field::checkbox(CheckState::of(chosen, choosable.len()))
+                    .id(focus_id())
                     .label("All")
                     .on_toggle_maybe((!self.importing()).then_some(Message::ChooseAll)),
             );
@@ -351,24 +357,21 @@ impl ImportReview {
         } else {
             "Cancel"
         };
+        let mut leave =
+            button::secondary(leave).on_press_maybe((!self.importing()).then_some(Message::Close));
+        if self.choosable().is_empty() {
+            leave = leave.id(focus_id());
+        }
         let title = widget::column::with_children(vec![
             design::display(format!("{} in this file", bots(self.bots.len()))).into(),
             design::description("Each is added paused.").into(),
         ])
         .spacing(design::rhythm::TITLE_TO_DESCRIPTION);
-        ui_controls::labeled_controls(
-            title,
-            [
-                button::secondary(leave)
-                    .on_press_maybe((!self.importing()).then_some(Message::Close))
-                    .into(),
-                import.into(),
-            ],
-        )
-        .min_label(page::NAME_MIN_WIDTH)
-        .label_gap(space::M)
-        .spacing(space::S)
-        .into()
+        ui_controls::labeled_controls(title, [leave.into(), import.into()])
+            .min_label(page::NAME_MIN_WIDTH)
+            .label_gap(space::M)
+            .spacing(space::S)
+            .into()
     }
 
     fn card<'a>(&'a self, index: usize, bot: &'a Bot, calendar: &Calendar) -> Element<'a, Message> {
@@ -383,13 +386,16 @@ impl ImportReview {
         } else {
             ""
         };
-        let choose = ui_controls::field::checkbox(bot.chosen)
+        let mut choose = ui_controls::field::checkbox(bot.chosen)
             .label(revealed_line(&bot.shared.name))
             .break_words()
             .width(Length::Fill)
             .on_toggle_maybe(
                 (free && !homeless).then_some(move |chosen| Message::Choose(index, chosen)),
             );
+        if self.choosable() == [index] {
+            choose = choose.id(focus_id());
+        }
         let mut rows: Vec<Setting<'a, Message>> = vec![
             field("", detail, choose.into())
                 .label_in_control()
@@ -418,6 +424,7 @@ impl ImportReview {
             let open = bot.instructions_open;
             let mut instructions = widget::column::with_capacity(2).spacing(space::XS).push(
                 button::disclosure("Show instructions", "Hide instructions", open)
+                    .outdent()
                     .on_press(Message::Instructions(index)),
             );
             if open {

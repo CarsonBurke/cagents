@@ -2215,7 +2215,7 @@ impl State {
 
     /// The bot whose page, form or run the pane shows, by name.
     pub fn shown_bot(&self) -> Option<&str> {
-        if self.shows_commands() {
+        if self.shows_commands() || self.reviews_import() {
             return None;
         }
         let name = match (&self.selected, self.opening()) {
@@ -2234,6 +2234,8 @@ impl State {
     pub fn title(&self) -> &str {
         if self.shows_commands() {
             "Commands"
+        } else if self.reviews_import() {
+            "Import bots"
         } else if let Some(bot) = self.shown_bot() {
             bot
         } else if self.draft.is_some() {
@@ -2488,6 +2490,11 @@ impl State {
         if !self.importing() {
             self.import = None;
         }
+    }
+
+    /// Whether the page of a file's bots shows, over whatever else is open.
+    pub fn reviews_import(&self) -> bool {
+        self.import.is_some()
     }
 
     /// Whether bots of a file are being added.

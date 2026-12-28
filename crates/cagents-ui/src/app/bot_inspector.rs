@@ -416,6 +416,7 @@ impl Cagents {
         if self
             .card_state(focused)
             .is_some_and(|card| card.kind == CardKind::Automations)
+            && !self.automation_ui.reviews_import()
         {
             return self.automation_ui.selected_automation().map(|a| a.id);
         }

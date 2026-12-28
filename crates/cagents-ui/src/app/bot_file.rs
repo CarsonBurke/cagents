@@ -8,7 +8,9 @@ use super::request_failure::{Activity, message};
 use super::*;
 use crate::{
     agent_execution::Target,
-    automation_ui::import_review::{Found, Message as Review, Place, SavedCommand, Step, Unsaved},
+    automation_ui::import_review::{
+        self, Found, Message as Review, Place, SavedCommand, Step, Unsaved,
+    },
     automations::{
         MAX_HISTORY_PAGE, Request, Response,
         share::{self, OpenProject, Shared},
@@ -24,16 +26,55 @@ const UNEXPECTED: &str = "The background service sent an unexpected reply.";
 
 /// What came of an export.
 #[derive(Debug, Clone)]
-pub(super) struct Exported {
+pub struct Exported {
     file: PathBuf,
     count: usize,
     /// The name of each bot a file can't hold, and why.
     left_out: Vec<(String, String)>,
 }
 
+impl Exported {
+    /// One line, with the rest of what there is to know under Details.
+    fn notice(&self) -> TransientNotice {
+        let file = self.file.file_name().unwrap_or(self.file.as_os_str());
+        let said = format!(
+            "Exported {} to {}.",
+            bots(self.count),
+            shown_line(&file.to_string_lossy())
+        );
+        let details = format!("{}\n{}", display_path(&self.file), share::HOLDS_AS_WRITTEN);
+        if self.left_out.is_empty() {
+            TransientNotice::success(
+                Raised::Asked,
+                format!(
+                    "{said} It has instructions and commands as written: read it before you share it."
+                ),
+            )
+            .with_details(details)
+        } else {
+            let left_out = bots(self.left_out.len());
+            TransientNotice::warning(
+                Raised::Asked,
+                format!("{said} {left_out} couldn't be exported."),
+            )
+            .with_details(format!("{}\n{details}", reasons(&self.left_out)))
+        }
+    }
+}
+
+/// That something wasn't done, and why. The reason is what the person needs,
+/// unless it is about the connection, or longer than a line.
+fn refusal(what: &str, why: String) -> TransientNotice {
+    if crate::daemon_health::is_transport_failure(&why) || why.contains('\n') {
+        return TransientNotice::failure(Raised::Asked, what, why);
+    }
+    let end = if why.ends_with('.') { "" } else { "." };
+    TransientNotice::error(Raised::Asked, format!("{what} {why}{end}"))
+}
+
 /// What a file holds, and where that can go.
 #[derive(Debug, Clone)]
-pub(super) struct Read {
+pub struct Read {
     found: Vec<Found>,
     places: Vec<Place>,
 }
@@ -383,29 +424,19 @@ impl Cagents {
         &mut self,
         result: Result<Option<Exported>, String>,
     ) -> Task<Message> {
-        self.status = Some(match result {
+        let notice = match result {
             Ok(None) => return Task::none(),
-            Ok(Some(exported)) => {
-                let said = format!(
-                    "Exported {} to {}. {}",
-                    bots(exported.count),
-                    display_path(&exported.file),
-                    share::HOLDS_AS_WRITTEN
-                );
-                if exported.left_out.is_empty() {
-                    TransientNotice::success(Raised::Asked, said)
-                } else {
-                    let left_out = bots(exported.left_out.len());
-                    TransientNotice::warning(
-                        Raised::Asked,
-                        format!("{said} {left_out} couldn't be exported."),
-                    )
-                    .with_details(reasons(&exported.left_out))
-                }
-            }
-            Err(why) => TransientNotice::failure(Raised::Asked, "Couldn't export.", why),
-        });
+            Ok(Some(exported)) => exported.notice(),
+            Err(why) => refusal("Couldn't export.", why),
+        };
+        self.say_of_bot_file(notice);
         Task::none()
+    }
+
+    /// Says `notice` instead of what was last said of a file of bots.
+    fn say_of_bot_file(&mut self, notice: TransientNotice) {
+        self.resolve_notice(NoticeKey::BotFile);
+        self.status = Some(notice.with_key(NoticeKey::BotFile));
     }
 
     /// Reads a file the person picks, to be reviewed.
@@ -424,14 +455,17 @@ impl Cagents {
             Ok(Some(read)) => {
                 let open = self.open_automations();
                 self.automation_ui.review_import(read.found, read.places);
-                open
+                self.resolve_notice(NoticeKey::BotFile);
+                if self.modal_is_open() {
+                    return open;
+                }
+                // Return in the sidebar would open a bot there instead.
+                let focus = iced::widget::operation::focus(import_review::focus_id())
+                    .map(cosmic::Action::App);
+                Task::batch([open, focus])
             }
             Err(why) => {
-                self.status = Some(TransientNotice::failure(
-                    Raised::Asked,
-                    "Couldn't import that file.",
-                    why,
-                ));
+                self.say_of_bot_file(refusal("Couldn't import that file.", why));
                 Task::none()
             }
         }
@@ -459,7 +493,7 @@ impl Cagents {
             }
             Some(Step::Done { first, count }) => {
                 self.automation_ui.close_import();
-                self.status = Some(TransientNotice::success(
+                self.say_of_bot_file(TransientNotice::success(
                     Raised::Asked,
                     format!("Imported {}, paused", bots(count)),
                 ));
@@ -495,9 +529,49 @@ mod tests {
             .unwrap()
             .set_len(1 << 40)
             .unwrap();
-        assert!(read_file(&path).unwrap_err().contains("at most 4 MiB"));
+        assert!(read_file(&path).unwrap_err().contains("larger than 4 MiB"));
         std::fs::write(&path, "{}").unwrap();
         assert!(read_file(&path).is_err());
+    }
+
+    #[test]
+    fn what_was_said_of_one_file_goes_once_the_next_is_read() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.bots_read(Err("cagents didn't export this file".into())));
+        let said = app.status.as_ref().expect("a refusal says why");
+        assert_eq!(
+            said.message,
+            "Couldn't import that file. cagents didn't export this file."
+        );
+        let read = Read {
+            found: Vec::new(),
+            places: Vec::new(),
+        };
+        drop(app.bots_read(Ok(Some(read))));
+        assert!(app.status.is_none());
+        assert_eq!(app.automation_ui.title(), "Import bots");
+    }
+
+    #[test]
+    fn an_export_says_what_the_file_holds_and_what_it_leaves_out() {
+        let mut exported = Exported {
+            file: "/a/bots.json".into(),
+            count: 5,
+            left_out: Vec::new(),
+        };
+        let notice = exported.notice();
+        assert!(
+            notice
+                .message
+                .starts_with("Exported 5 bots to bots.json. It has instructions")
+        );
+        assert!(notice.details.unwrap().contains("Git remotes"));
+        exported.left_out = vec![("Old".into(), "It has no name".into())];
+        let notice = exported.notice();
+        assert!(notice.message.ends_with("1 bot couldn't be exported."));
+        let details = notice.details.unwrap();
+        assert!(details.contains("“Old”: It has no name"), "{details}");
+        assert!(details.contains("Git remotes"), "{details}");
     }
 
     #[test]

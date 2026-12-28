@@ -78,6 +78,9 @@ pub(super) enum NoticeKey {
     /// Editing a bot, which waits for the draft that is open. That being saved
     /// or discarded withdraws this.
     AutomationDraft,
+    /// Exporting bots to a file or importing them from one. The next that goes
+    /// well withdraws this.
+    BotFile,
     /// Saving the account that one sign-in produced.
     SignIn(uuid::Uuid),
     /// This account is listed, but needs signing in again before it can be
