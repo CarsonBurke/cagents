@@ -192,6 +192,16 @@ class QualifyMainWorkflowTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertFalse(any(c[:2] == ["workflow", "run"] for c in calls))
 
+    def test_leaves_the_macs_to_a_commit_somebody_chose(self):
+        run = {"id": 16, "display_title": f"Qualify {OTHER_COMMIT}", "conclusion": None}
+        for actor, status, dispatched in (("User", "in_progress", False), ("User", "queued", False),
+                                          ("User", "completed", True), ("Bot", "in_progress", True)):
+            with self.subTest(actor=actor, status=status):
+                res, calls = self._run_step(compares={f"{COMMIT}...{OTHER_COMMIT}": "behind"},
+                                            runs=[run | {"status": status, "triggering_actor": {"type": actor}}])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(any(c[:2] == ["workflow", "run"] for c in calls), dispatched)
+
     def test_a_run_that_kept_no_bundle_is_no_qualification(self):
         for commit in (COMMIT, OTHER_COMMIT):
             run = {"id": 15, "display_title": f"Qualify {commit}", "status": "completed", "conclusion": "success"}
@@ -199,7 +209,7 @@ class QualifyMainWorkflowTests(unittest.TestCase):
                                            (["expired qualified-release-1"], 0, True),
                                            (["qualified-release-2"], 0, False), ("fails", 1, False)):
                 with self.subTest(commit=commit, kept=kept):
-                    res, calls = self._run_step(f"Rust at {COMMIT}", runs=[run], kept={"15": kept})
+                    res, calls = self._run_step(runs=[run], kept={"15": kept})
                     self.assertEqual(res.returncode, code, res.stderr)
                     self.assertEqual(any(c[:2] == ["workflow", "run"] for c in calls), dispatched)
 

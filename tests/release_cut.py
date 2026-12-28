@@ -3232,6 +3232,14 @@ exec /usr/bin/git "$@"
         self.assertEqual(self.git("tag", "--list", "v0.2.4"), "")
         self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
 
+    def test_ship_finds_a_commit_behind_newer_bundles_whose_tests_failed(self):
+        broken = [self.fix, *(self.commit(f"fix(terminal): try {n}") for n in range(4))]
+        self.git("push", "-q", "origin", "main")
+        self.qualified({self.feature: True, **dict.fromkeys(broken, False)})
+        result = self.release("ship", "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"v0.2.4 would be {self.feature} ", result.stdout)
+
     def test_ship_makes_a_nightly_of_a_commit_of_main_and_offers_it_to_nobody(self):
         sha, digest = self.shippable()
         self.canaries(digest, 501)

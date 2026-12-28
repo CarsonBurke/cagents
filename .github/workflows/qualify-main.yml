@@ -76,6 +76,15 @@ jobs:
 
           runs_json=$(gh api "repos/$REPOSITORY/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&per_page=30")
 
+          # GitHub has only so many Macs to give, and somebody waits for the commit they
+          # chose. The next commit that compiles once that run ends starts one again.
+          chosen=$(jq -r '[.workflow_runs[] | select(.status != "completed" and .triggering_actor.type == "User") | .id]
+              | first // empty' <<< "$runs_json")
+          if [[ -n $chosen ]]; then
+            echo "Qualification run $chosen of a commit somebody chose is going; skipping dispatch."
+            exit 0
+          fi
+
           # A run that GitHub gave no Mac succeeds without a bundle to release.
           kept_bundle() {
             local kept
