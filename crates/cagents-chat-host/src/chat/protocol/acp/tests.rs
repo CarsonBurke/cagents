@@ -11647,9 +11647,17 @@ fn a_bypassed_conversation_with_rules_outside_its_settings_is_not_put_away() {
         r#"{"gate":{"PreToolUse":[]}}"#,
     )
     .unwrap();
-    let arguments = ["--add-dir".into(), added.path().to_str().unwrap().into()];
-    acp.pin_bypass_settings(&launch, &arguments, kept.bypass);
-    assert!(!acp.can_reopen_after_idle_retirement());
+    let home = added.path().parent().unwrap().to_str().unwrap();
+    let name = added.path().file_name().unwrap().to_str().unwrap();
+    launch.recipe.environment.insert("HOME".into(), home.into());
+    for directory in [format!("{home}/{name}"), format!("~/{name}")] {
+        acp.pin_bypass_settings(
+            &launch,
+            &["--add-dir".into(), directory.clone()],
+            kept.bypass.clone(),
+        );
+        assert!(!acp.can_reopen_after_idle_retirement(), "{directory}");
+    }
 }
 
 /// A mode that needs a new process and doesn't get one is reported as one of
