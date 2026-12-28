@@ -530,6 +530,9 @@ class Names(Tree):
             # Another function's own name is not this one's, nor is a marked use of it this one's excuse.
             ("def f():\n    io = 1\n    return io\ndef g():\n    return io\n", [("io", "g")]),
             ("def f():\n    return io  # noqa: F821\ndef g():\n    return io\n", [("io", "g")]),
+            # := defines a name of the module only where the module itself runs it.
+            ("def f():\n    return [io for x in () if (io := x)]\ndef g():\n    return io\n", [("io", "g")]),
+            ("[0 for x in () if (y := x)]\nprint(y, z)\n", [("z", "")]),
         ):
             with self.subTest(source=source):
                 self.assertEqual(contracts.undefined_names(source), expected)
@@ -545,6 +548,9 @@ class Names(Tree):
             "try:\n    import tomllib\nexcept ImportError as error:\n    print(error)\nprint(tomllib)\n",
             "for a, (b, *c) in ():\n    print(a, b, c)\nwith open('x') as d:\n    print(d)\n",
             "match []:\n    case [first, *rest]:\n        print(first, rest)\n",
+            "[0 for x in (1,) if (y := x)]\nprint(y)\ndef f():\n    return y\n",
+            "if {x: 0 for x in (1,) if [y := x]} and {0 for x in (1,) if (z := x)}:\n    print(y, z)\n",
+            "def f():\n    global y\n    return [0 for x in (1,) if (y := x)]\ndef g():\n    return y\n",
             "from os.path import *\nprint(join('a'))\n",
             "exec('made = 1')\nprint(made)  # noqa: F821\n",
             "exec('made = 1')\nprint(made)  # Above. # noqa: E501, F821\n",
@@ -558,7 +564,7 @@ class Names(Tree):
         self.write("tests/fixtures/peer.py", "print(missing)\n")
         self.write("packaging/broken.py", "def\n")
         self.write("src/tool.py", "print(missing)\n")
-        named = "uses `missing`, which nothing defines or imports"
+        named = "uses `missing`, which nothing defines or imports; if code run by exec does, mark the line `# noqa: F821`"
         problems = self.verify(())
         self.assertEqual(problems[:2], [f"scripts/tool: {named}", f"tests/fixtures/peer.py: {named}"])
         self.assertRegex(problems[2], r"^packaging/broken\.py: Python can't read it: ")
