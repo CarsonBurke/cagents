@@ -1641,16 +1641,20 @@ pub fn paint_ranges(
     });
 }
 
-/// How a find match is painted: the ground under it, and the outline that,
-/// with a stronger ground, tells the `current` one from the others and from a
-/// selection.
+/// How a find match is painted: the ground under it, stronger for the
+/// `current` one than for the others or a selection. Only a high-contrast
+/// theme also draws an edge around the current one, in ink.
 pub fn find_mark(theme: &Theme, current: bool) -> (iced::Color, iced::Border) {
     if current {
         (
             crate::design::find_current_wash(theme),
             iced::Border {
-                color: crate::design::accent_color(theme),
-                width: 1.0,
+                color: crate::design::focused_edge(theme, iced::Color::TRANSPARENT),
+                width: if theme.cosmic().is_high_contrast {
+                    1.0
+                } else {
+                    0.0
+                },
                 radius: 2.0.into(),
             },
         )
@@ -1874,8 +1878,8 @@ fn paint_marks(
     });
 }
 
-/// Paints the current find match stronger than the others and outlined, so it
-/// reads apart from both them and a selection.
+/// Paints the current find match as [`find_mark`] says, so it reads apart from
+/// both the others and a selection.
 fn paint_current_mark(
     renderer: &mut Renderer,
     theme: &Theme,
@@ -1887,7 +1891,7 @@ fn paint_current_mark(
     let Some(current) = marks.current.and_then(|index| marks.ranges.get(index)) else {
         return;
     };
-    let (fill, outline) = find_mark(theme, true);
+    let (fill, border) = find_mark(theme, true);
     visit_ranges(
         paragraph,
         std::slice::from_ref(current),
@@ -1896,7 +1900,7 @@ fn paint_current_mark(
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: run + translation,
-                    border: outline,
+                    border,
                     ..Default::default()
                 },
                 fill,

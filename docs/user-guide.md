@@ -1737,22 +1737,35 @@ one. An automation you open from a chat while another is being saved or changed
 opens once that is done.
 
 **Account** is where you choose the agent, and which of its accounts runs use. With
-**any account**, cagents picks each run's account by the usage each has left. Your default account, if you set one, comes first until it is out
+**any account**, cagents picks each run's account by the usage each has left. Your
+default account, if you set one, comes first until it is out
 of usage or signed out. If an account is set for the project, every new chat
 uses that one. When runs [keep one chat](#keep-one-chat-across-runs), that chat
 keeps the account it is on. Choose an account to keep every run on it. A line
 under the account says so where runs may still move, as they can for automations
 saved by an older cagents; choose the account again there to keep every run on it.
 
-**Enable…** and **Run now…** show what the automation will do, with the settings
-it was saved with, before confirmation. Saving a change to one that is on leaves
-it on, and one that is paused stays paused unless you choose **Save and enable**.
-When it is saved but can't be turned on, its page says why. If another folder is
-now where it works, the form says so before it saves anything. **Remove…** is in the **⋯** menu beside them.
+A new automation starts with **Save and enable**, or stays paused with **Save**.
+Saving a change to one that is on leaves it on, and one that is paused stays paused
+unless you choose **Save and enable**. When it is saved but can't be turned on, its
+page says why. If another folder is now where it works, the form says so before it
+saves anything.
+
+A paused automation's page shows what it will do and with which settings, and
+**Enable** or **Run now** there starts it at once. **Duplicate** and **Remove…** are in
+the **⋯** menu beside them. **Duplicate** opens the new bot form filled in from this
+one, under a name of its own, and makes nothing until you save.
+
+Right-click an automation in the list for the same actions. **Enable** and
+**Run now** there, and **Paused** at the end of its row, start it at once if you
+enabled it before and it hasn't been changed since. Otherwise its page opens, for you to
+read and press **Enable** there; one that follows a saved command always opens.
+**Filter automations** finds a name, a folder or a state: try `paused`, `failed`
+or `waiting`.
 
 When cagents pauses an automation itself, it says why and what to do next: on
 the automation's page, in its row, in a notification that opens it, and in
-`cagents automation list` and `show`. Once that is seen to, **Enable…** carries on.
+`cagents automation list` and `show`. Once that is seen to, **Enable** carries on.
 
 ### Where an automation's runs appear
 
@@ -1843,7 +1856,7 @@ An automation runs only in the folder it was saved with. If a different folder i
 that path, or a restart leaves cagents unable to tell that it is the same one, the
 automation pauses and its page says which. If the folder there is the right one,
 press **Use this folder and resume**. If it was paused for another reason, such as
-by you, press **Enable…**: the button there is **Use this folder**, which leaves it
+by you, press **Enable**: the button there is **Use this folder**, which leaves it
 paused. An automation that answers permission prompts stays on, but its runs fail
 until you press **Use this folder**. Agents can't confirm a folder.
 
@@ -1851,7 +1864,7 @@ A run moves to another account only where the automation uses **any account**, o
 was saved by an older cagents on your default account, and its project has no account
 of its own. Any other waits for the account you chose. To
 use another for a run yet to start, press **Cancel run**, choose **any account**, then press
-**Run now…**. A run's page says which account it went to and why. A run that was
+**Run now**. A run's page says which account it went to and why. A run that was
 stopped continues in the same chat with a short prompt saying what happened; its own
 prompt is never sent twice.
 
@@ -1860,7 +1873,7 @@ also one that was to go on by itself later. It ends at once and says why, and
 resuming the automation doesn't bring it back. A run that is working goes on, but if
 something stops it before it is done, it ends there instead of waiting, even if you
 have resumed the automation by then. A run you start with
-**Run now…** while the automation is paused still goes on after its wait,
+**Run now** while the automation is paused still goes on after its wait,
 also when you enable the automation meanwhile.
 
 If the waiting run was cut off in the middle of its work, such as by a restart, it
@@ -2656,6 +2669,8 @@ cagents --device desktop resume --all
 `--list` lists a given scope instead of resuming it, as in
 `cagents resume --list --project cagents`. Inside an agent's terminal,
 `--channel` names that terminal's channel, or `--channel CHANNEL` another.
+An agent resumes the chats it started, or any chat on its own computer if it has
+Full permission.
 
 Each reopens with its own account and folder, and waits for your next message;
 nothing is sent again. One that is already running is left alone. Messages that

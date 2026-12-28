@@ -2100,6 +2100,7 @@ impl Actor {
                 Err(Rejection::Refused(reason))
             }
         };
+        let now = crate::chat::now_ms().unwrap_or_default();
         let readiness = self.update_readiness(&state);
         let result = if closing || self.stop.load(Ordering::Acquire) {
             Err(Rejection::Refused("Chat is closing".into()))
@@ -2122,9 +2123,7 @@ impl Actor {
         {
             decline("The provider reports background tasks that closing would end".into())
         } else if (retirement || matches!(request.mode, IdleClose::Capacity(_)))
-            && state
-                .schedule
-                .pending(crate::chat::now_ms().unwrap_or_default())
+            && (state.schedule.pending(now) || self.adapter.timer_pending())
         {
             decline("The provider has scheduled work that closing would cancel".into())
         } else if (retirement || matches!(request.mode, IdleClose::Capacity(_)))

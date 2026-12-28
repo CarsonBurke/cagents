@@ -24,10 +24,6 @@ pub enum Consequence {
     /// is. The committing action is one Tab, Shift+Tab or arrow away, and the
     /// question is always asked.
     Unexpected,
-    /// Lets an agent act with the permissions shown: the person reads what
-    /// they agree to before agreeing, so the dismissal takes focus, and the
-    /// question is always asked.
-    Authorization,
     /// Nothing to answer: the dialog reports an outcome, and its one way out
     /// takes focus.
     Report,
@@ -38,7 +34,7 @@ impl Consequence {
     pub fn initial_focus(self, dismiss: widget::Id, confirm: widget::Id) -> widget::Id {
         match self {
             Self::Routine(_) | Self::Requested => confirm,
-            Self::Unexpected | Self::Authorization | Self::Report => dismiss,
+            Self::Unexpected | Self::Report => dismiss,
         }
     }
 }
@@ -124,12 +120,6 @@ questions! {
     PasteMultipleLines,
     /// Removing an automation, asked in its pane.
     RemoveAutomation,
-    /// Enabling an automation's schedule, which then launches an agent with
-    /// the permissions shown, asked in its pane.
-    EnableAutomation,
-    /// Running an automation now with the permissions shown, asked in its
-    /// pane.
-    RunAutomationNow,
     /// Forgetting a linked account home, asked in the account's menu.
     ForgetHome,
     /// A chat Close the daemon refused, on the pane it was about, offering
@@ -201,15 +191,12 @@ impl Question {
             | Self::EndCloseHolders
             | Self::InstallUpdate
             | Self::UseExistingCheckout => Consequence::Unexpected,
-            Self::EnableAutomation | Self::RunAutomationNow => Consequence::Authorization,
         }
     }
 
     pub const fn placement(self) -> Placement {
         match self {
             Self::RemoveAutomation
-            | Self::EnableAutomation
-            | Self::RunAutomationNow
             | Self::ForgetHome
             | Self::EndCloseHolders
             | Self::DiscardPendingReview
@@ -246,10 +233,7 @@ impl Question {
     pub const fn skippable(self) -> Option<settings::Confirmation> {
         match self.consequence() {
             Consequence::Routine(confirmation) => Some(confirmation),
-            Consequence::Requested
-            | Consequence::Unexpected
-            | Consequence::Authorization
-            | Consequence::Report => None,
+            Consequence::Requested | Consequence::Unexpected | Consequence::Report => None,
         }
     }
 

@@ -60,6 +60,26 @@ pub fn search<'a, Message: Clone + 'static>(
         ))
 }
 
+/// As tall as a [`compact_search`] field.
+pub const COMPACT_HEIGHT: f32 = 24.0;
+
+/// A [`search`] field drawn smaller, for a list that is mostly read rather than
+/// searched, on the same columns.
+pub fn compact_search<'a, Message: Clone + 'static>(
+    placeholder: impl Into<Cow<'a, str>>,
+    value: impl Into<Cow<'a, str>>,
+) -> TextInput<'a, Message> {
+    // As tall as the control that empties it, so neither makes it grow.
+    let line = design::line_description().max(LINE_HEIGHT);
+    search(placeholder, value)
+        .size(design::text_description())
+        .line_height(iced::widget::text::LineHeight::Absolute(line.into()))
+        .padding([
+            ((COMPACT_HEIGHT - line) / 2.0).max(2.0),
+            design::list::INSET,
+        ])
+}
+
 /// The trailing control that empties a field, for `.trailing_icon(..)`.
 ///
 /// COSMIC's own `on_clear` button is taller than a dense row and a field
@@ -300,6 +320,27 @@ pub fn editor_card<'a, Message: Clone + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What empties a search doesn't make its field grow as it appears.
+    #[test]
+    fn a_compact_search_keeps_its_height_once_something_is_typed() {
+        use iced::advanced::{layout::Limits, widget::Tree};
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let height = |field: Element<'static, ()>| {
+            let mut field = field;
+            let mut tree = Tree::new(field.as_widget());
+            let limits = Limits::new(iced::Size::ZERO, iced::Size::new(240.0, 100.0));
+            let node = field.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            node.size().height
+        };
+        let empty = height(compact_search("Filter", "").on_input(|_| ()).into());
+        let typed = compact_search("Filter", "paused")
+            .on_input(|_| ())
+            .trailing_icon(clear(()));
+        assert_eq!(height(typed.into()), empty);
+        assert_eq!(empty, COMPACT_HEIGHT);
+        assert!(empty < height(search("Filter", "").on_input(|_| ()).into()));
+    }
 
     /// A multiline form field is drawn in the field's shape and insets, and
     /// fades scrolled text into its own background unless a caller says

@@ -6,6 +6,7 @@ use super::automation_ui::transport;
 use super::context_sections;
 use super::*;
 use crate::agent_execution::Origin;
+use crate::automation_ui::BotAction;
 use crate::automations::{
     Automation, MAX_COMMAND_TRIGGER_INTERVAL_SECONDS, MIN_COMMAND_TRIGGER_INTERVAL_SECONDS,
     Request, Response, Schedule, SchedulePattern, When,
@@ -536,7 +537,7 @@ impl Cagents {
                 if !currently_enabled {
                     // What it runs with is reviewed where every bot is turned on.
                     let open = self.open_automation(id);
-                    self.automation_ui.ask_to_enable(id);
+                    self.automation_ui.do_once_read(id, BotAction::Enable);
                     return open;
                 }
                 self.bot_inspector.mutating.insert(id);
@@ -582,7 +583,7 @@ impl Cagents {
                 }
                 // What it runs with is reviewed where every run by hand is.
                 let open = self.open_automation(id);
-                self.automation_ui.ask_to_run(id);
+                self.automation_ui.do_once_read(id, BotAction::Run);
                 open
             }
             Action::OpenEditor { id } => {
@@ -943,10 +944,8 @@ impl Cagents {
         // crowd the section heading and badge.
         let mut actions: Vec<Element<'_, Message>> = Vec::with_capacity(3);
         if can_run_now {
-            // One that answers prompts only looks for them now, unasked.
-            let asks = cached.is_none_or(|a| !a.definition.when.answers_prompts());
             actions.push(
-                crate::ui_controls::button::secondary(if asks { "Run now…" } else { "Run now" })
+                crate::ui_controls::button::secondary("Run now")
                     .compact()
                     .icon(Icon::Send)
                     .on_press_maybe(
@@ -1695,57 +1694,70 @@ mod tests {
         );
     }
 
-    /// Run now opens the review of the folder, account and permissions rather
-    /// than starting a run.
+    /// Resume and Run now open the bot's own page, which starts it at once only
+    /// if the person agreed to exactly this before.
     #[test]
-    fn running_a_bot_from_its_inspector_asks_first() {
-        let mut app = crate::app::tests::context_inspector_test_app(true);
-        let bot = crate::automation_ui::test_support::automation();
-        app.bot_inspector.cache.insert(bot.id, bot.clone());
-        drop(app.handle_bot_inspector(Action::RunNow { id: bot.id }));
-        assert!(app.bot_inspector.mutating.is_empty(), "nothing is started");
-        assert!(app.automation_ui.showing_for_test());
-
-        (1..100)
-            .find(|sequence| {
-                drop(app.update(Message::AutomationReceived {
-                    sequence: *sequence,
-                    result: Arc::new(Ok(Response::Automation(Box::new(bot.clone())))),
-                    receipt_source: None,
-                    open_from: None,
+    fn starting_a_bot_from_its_inspector_goes_by_what_was_agreed_to() {
+        use crate::automations::{LifecycleActor, LifecycleCause, LifecycleEvent, LifecyclePage};
+        for resumes in [true, false] {
+            for agreed in [true, false] {
+                let mut app = crate::app::tests::context_inspector_test_app(true);
+                let mut bot = crate::automation_ui::test_support::automation();
+                bot.enabled = false;
+                app.bot_inspector.cache.insert(bot.id, bot.clone());
+                drop(app.handle_bot_inspector(if resumes {
+                    Action::ToggleEnabled { id: bot.id }
+                } else {
+                    Action::RunNow { id: bot.id }
                 }));
-                app.automation_ui.question().is_some()
-            })
-            .expect("the review opens once the bot is read");
-        let (_, question) = app.automation_ui.question().unwrap();
-        assert_eq!(question, crate::question::Question::RunAutomationNow);
-    }
+                assert!(app.bot_inspector.mutating.is_empty(), "nothing is sent yet");
+                assert!(app.automation_ui.showing_for_test());
 
-    /// Resume opens the review that turning a bot on takes, rather than a page
-    /// on which nothing seems to have happened.
-    #[test]
-    fn resuming_a_bot_from_its_inspector_asks_first() {
-        let mut app = crate::app::tests::context_inspector_test_app(true);
-        let mut bot = crate::automation_ui::test_support::automation();
-        bot.enabled = false;
-        app.bot_inspector.cache.insert(bot.id, bot.clone());
-        drop(app.handle_bot_inspector(Action::ToggleEnabled { id: bot.id }));
-        assert!(app.bot_inspector.mutating.is_empty(), "nothing is changed");
-        assert!(app.automation_ui.showing_for_test());
-
-        (1..100)
-            .find(|sequence| {
-                drop(app.update(Message::AutomationReceived {
-                    sequence: *sequence,
-                    result: Arc::new(Ok(Response::Automation(Box::new(bot.clone())))),
-                    receipt_source: None,
-                    open_from: None,
-                }));
-                app.automation_ui.question().is_some()
-            })
-            .expect("the review opens once the bot is read");
-        let (_, question) = app.automation_ui.question().unwrap();
-        assert_eq!(question, crate::question::Question::EnableAutomation);
+                let event = LifecycleEvent {
+                    sequence: 1,
+                    automation: bot.id,
+                    revision: bot.revision,
+                    occurred_ms: 1,
+                    cause: if agreed {
+                        LifecycleCause::Enabled
+                    } else {
+                        LifecycleCause::Edited
+                    },
+                    actor: LifecycleActor::UserManagement,
+                    enabled: agreed,
+                    blocked: false,
+                    firing: None,
+                };
+                let sequence = app.automation_ui.in_flight_for_test().expect("it is read");
+                let receive = |app: &mut Cagents, sequence, response| {
+                    drop(app.update(Message::AutomationReceived {
+                        sequence,
+                        result: Arc::new(Ok(response)),
+                        receipt_source: None,
+                        open_from: None,
+                    }));
+                };
+                receive(
+                    &mut app,
+                    sequence,
+                    Response::Automation(Box::new(bot.clone())),
+                );
+                let record = app
+                    .automation_ui
+                    .in_flight_for_test()
+                    .expect("and its record");
+                assert_ne!(record, sequence);
+                assert!(!app.automation_ui.starting_for_test());
+                let page = LifecyclePage {
+                    events: vec![event],
+                    next: None,
+                    earlier_events_unavailable: false,
+                };
+                receive(&mut app, record, Response::Audit(page));
+                assert_eq!(app.automation_ui.starting_for_test(), agreed);
+                assert!(app.automation_ui.question().is_none());
+            }
+        }
     }
 
     /// That another bot's draft is in the way is said until it isn't.

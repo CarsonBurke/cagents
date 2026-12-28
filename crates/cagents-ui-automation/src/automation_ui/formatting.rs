@@ -60,26 +60,13 @@ pub(super) fn standing(
     facts.join(" · ")
 }
 
-/// Where an automation's settings are read, which decides how much is said of
-/// what starts it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SettingsIn {
-    /// Before it is turned on: all of it.
-    Enabling,
-    /// Before a run by hand, where it goes without saying.
-    Running,
-    /// On its page: only what the line at its top leaves out.
-    Page,
-}
-
-/// `automation`'s settings, as `shown_in` has them.
+/// `automation`'s settings: what the line at the top of its page leaves out.
 /// `checkout` is the main checkout of the project `automation` runs in.
 pub(super) fn launch_description<'a>(
     automation: &'a Automation,
     checkout: &std::path::Path,
     mut accounts: impl Iterator<Item = &'a AccountChoice>,
     calendar: &Calendar,
-    shown_in: SettingsIn,
 ) -> Element<'a, Action> {
     let definition = &automation.definition;
     let account = match &definition.agent.account {
@@ -98,41 +85,18 @@ pub(super) fn launch_description<'a>(
         format!("{directory}, a worktree of {}", folder_name(checkout)).into()
     };
     let mut facts: Vec<(&'static str, String)> = Vec::new();
-    let starts = match shown_in {
-        SettingsIn::Enabling => true,
-        SettingsIn::Running => false,
-        SettingsIn::Page => {
-            definition.when.is_shell_command() || definition.when.labeled_external().is_some()
-        }
-    };
-    if starts {
-        facts.push((
-            "Trigger",
-            match &definition.when {
-                When::Schedule(_) | When::External { .. } | When::ShellCommand { .. } => {
-                    trigger_in_full(&definition.when, calendar)
-                }
-                When::PermissionPrompt { scope }
-                | When::PullRequestMerged { scope }
-                | When::StewardQueue { scope, .. } => format!(
-                    "{}, {}",
-                    definition.when.event_summary().unwrap_or_default(),
-                    scope.label().to_lowercase()
-                ),
-            },
-        ));
+    if definition.when.is_shell_command() || definition.when.labeled_external().is_some() {
+        facts.push(("Trigger", trigger_in_full(&definition.when, calendar)));
     }
-    if shown_in != SettingsIn::Running {
-        // Each has a place of its own, so that no line of a command can pass
-        // for another trigger.
-        facts.extend(
-            definition
-                .bot
-                .extra_triggers
-                .iter()
-                .map(|when| ("Also", trigger_in_full(when, calendar))),
-        );
-    }
+    // Each has a place of its own, so that no line of a command can pass for
+    // another trigger.
+    facts.extend(
+        definition
+            .bot
+            .extra_triggers
+            .iter()
+            .map(|when| ("Also", trigger_in_full(when, calendar))),
+    );
     facts.extend([
         (
             "Runs in",
@@ -227,10 +191,9 @@ pub(super) fn launch_description<'a>(
             .precheck
             .as_ref()
             .is_some_and(|precheck| hides(&precheck.command))
-        || shown_in != SettingsIn::Running
-            && definition
-                .all_triggers()
-                .any(|when| matches!(when, When::ShellCommand { command, .. } if hides(command)))
+        || definition
+            .all_triggers()
+            .any(|when| matches!(when, When::ShellCommand { command, .. } if hides(command)))
     {
         facts.push(("Note", crate::hidden_text::NOTE.to_owned()));
     }
@@ -284,23 +247,34 @@ pub(super) fn trigger_in_full(when: &When, calendar: &Calendar) -> String {
     }
 }
 
-/// What turning on `definition` is asked as.
-pub(super) fn enabling_question(definition: &Definition) -> &'static str {
-    if definition.when.answers_prompts() {
-        "Let this automation answer permission prompts?"
-    } else if definition.when.stewards() {
-        "Let this automation work through the steward queue?"
-    } else if definition.has_shell_command() {
-        "Let this automation run a shell command to see when to start?"
-    } else if matches!(definition.when, When::PullRequestMerged { .. }) {
-        "Run this automation when pull requests merge?"
-    } else if definition.has_external() && definition.has_schedule() {
-        "Enable this automation?"
-    } else if definition.has_external() {
-        "Let `cagents bot trigger` start this automation?"
+/// What to know of `definition` before it is turned on, if anything.
+pub(super) fn enabling_note(definition: &Definition) -> Option<String> {
+    use crate::candidates::steward::Mode::Merge;
+    let when = &definition.when;
+    let event = when.event_summary().unwrap_or_default();
+    let note = if when.answers_prompts() {
+        "Its agent reads each waiting prompt and the chat's recent messages, then approves, denies or answers it as you would, or leaves it for you. It runs read-only. You can answer any prompt first, and turn it off for any chat from its prompt.".into()
+    } else if when.stewards() {
+        format!(
+            "{event}, it takes them in order, up to {} at once besides runs that wait for you, those already waiting first. Each run works on your prompt as written, with its placeholders filled in. Where your prompt holds {{mode}}, an item you marked “{}” reads “{}” there, and the agent may then merge it.",
+            when.at_once(),
+            Merge.label(),
+            Merge.word(),
+        )
     } else {
-        "Run this automation on its schedule?"
-    }
+        let merges = matches!(when, When::PullRequestMerged { .. }).then(|| {
+            format!(
+                "{event}, it runs once for that merge, told which pull request and worktree. Only a worktree still at the commit that merged counts, and only merges from now on. With no window open, a run can start up to about ten minutes after the merge."
+            )
+        });
+        merges
+            .into_iter()
+            .chain([enabling_effect(definition)])
+            .filter(|said| !said.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    (!note.is_empty()).then_some(note)
 }
 
 /// What to know of each kind of trigger `definition` has before turning it on,
@@ -419,7 +393,9 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
         // one ever be shown.
         Pending::RefreshList | Pending::RefreshLoadedList(_) => "Refreshing automations…",
         Pending::RefreshAutomation => "Refreshing automation…",
-        Pending::PauseCause { .. } | Pending::RefreshLifecycle { .. } => "Loading lifecycle…",
+        Pending::PauseCause { .. } | Pending::RefreshLifecycle { .. } | Pending::Agreed { .. } => {
+            "Loading lifecycle…"
+        }
         Pending::RefreshHistory { .. } | Pending::RefreshOlderHistory { .. } => {
             "Refreshing run history…"
         }
@@ -585,14 +561,18 @@ pub fn draft_dialog_focus_id() -> widget::Id {
     crate::question::Question::DiscardAutomationDraft
         .initial_focus(draft_dialog_keep_id(), draft_dialog_discard_id())
 }
-/// The control that asks `question`, where the keyboard returns when it is
-/// dismissed.
-pub fn question_opener_id(question: Question) -> widget::Id {
-    widget::Id::new(match question {
-        Question::EnableAutomation => "automation.enable",
-        Question::RunAutomationNow => "automation.run-now",
-        _ => "automation.remove",
-    })
+/// The control that asks whether to remove an automation, where the keyboard
+/// returns when that is dismissed.
+pub fn remove_opener_id() -> widget::Id {
+    widget::Id::new("automation.remove")
+}
+/// What turns the open automation on or off.
+pub fn enable_button_id() -> widget::Id {
+    widget::Id::new("automation.enable")
+}
+/// What runs the open automation by hand.
+pub fn run_button_id() -> widget::Id {
+    widget::Id::new("automation.run-now")
 }
 pub fn confirmation_cancel_id() -> widget::Id {
     widget::Id::new("automation.confirmation.cancel")

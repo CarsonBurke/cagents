@@ -2331,7 +2331,7 @@ fn start_publishing_inner(
                                 login_limit.as_ref(),
                                 antigravity_policy
                                     .as_ref()
-                                    .is_none_or(|policy| policy.preserves_tool_rules()),
+                                    .is_none_or(|policy| policy.allows_prompt_again()),
                             )?
                     {
                         return Ok((true, Some(accepted)));
@@ -2361,7 +2361,7 @@ fn start_publishing_inner(
                 && (process_launch.provider != Provider::Antigravity
                     || antigravity_policy
                         .as_ref()
-                        .is_some_and(|policy| policy.preserves_tool_rules()))
+                        .is_some_and(|policy| policy.allows_prompt_again()))
             {
                 state.unnamed_chat_resumes.insert(id, execution_instance);
             } else {
