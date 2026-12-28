@@ -80,6 +80,14 @@ jobs:
 
           runs_json=$(gh api "repos/$REPOSITORY/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&per_page=30")
 
+          # A run that GitHub gave no Mac succeeds without a bundle to release.
+          kept_bundle() {
+            local kept
+            kept=$(gh api "repos/$REPOSITORY/actions/runs/$1/artifacts?per_page=100" \
+              --jq 'any(.artifacts[]; .expired == false and (.name | test("^qualified-release-[0-9]+$")))') || exit 1
+            [[ $kept == true ]]
+          }
+
           # Mirror scripts/release-actions: a manual workflow_dispatch without commit
           # gets display_title "Release" and qualifies its own head_sha on main.
           # Never read the trigger's github.event.workflow_run.head_sha.
@@ -92,12 +100,15 @@ jobs:
                 end;
               [.workflow_runs[]
                 | select((.status != "completed" or .conclusion == "success") and ((sha_of // "") == $commit))]
-              | .[0] | if . then "\(.id)\t\(.status)\t\(.conclusion // "-")" else empty end
+              | .[] | [.id, .status, .conclusion // "-"] | @tsv
             ' <<< "$runs_json")
-          if [[ -n $existing ]]; then
-            echo "Qualification for $commit already exists ($existing); skipping dispatch."
-            exit 0
-          fi
+          while IFS=$'\t' read -r run_id run_status run_conclusion; do
+            [[ -n $run_id ]] || continue
+            if [[ $run_status != completed ]] || kept_bundle "$run_id"; then
+              echo "Qualification for $commit already exists ($run_id, $run_status/$run_conclusion); skipping dispatch."
+              exit 0
+            fi
+          done <<< "$existing"
 
           # Leave alone any waiting, running, or recently succeeded qualification of a
           # newer commit so an older Rust run never replaces a waiting newer one.
@@ -136,7 +147,7 @@ jobs:
               cat "$api_err" >&2
               exit 1
             fi
-            if [[ $rel == ahead ]]; then
+            if [[ $rel == ahead ]] && { [[ $run_status != completed ]] || kept_bundle "$run_id"; }; then
               echo "Newer commit $other_commit already has qualification run $run_id ($run_status/$run_conclusion); skipping dispatch."
               exit 0
             fi

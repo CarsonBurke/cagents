@@ -1093,7 +1093,7 @@ because the workflow only admits commits in main's history.
    active, or succeeded qualification of a newer commit alone). You can also
    dispatch it by hand; without `commit` it qualifies the tip. The run refuses
    a commit that is not on `main`, that is older than the newest release tag's
-   own, or whose `release.yml` differs from the one running.
+   own, or whose `release.yml` or `release-macos.yml` differs from `main`'s.
 
    `mise run release -- cut --actions` picks the newest `main` commit with both
    a passing six-lane GitHub `Rust` verdict and a complete Actions bundle,
@@ -1109,9 +1109,9 @@ because the workflow only admits commits in main's history.
    workflow's admission will, which refuses a commit without a complete bundle:
    a tag's own run builds nothing. The message says what the commit lacks, with
    the page that shows it, and the command that starts a qualification run.
-   That run refuses the commit if `release.yml` on `main` has changed since; cut
-   a newer one then, or sign one whose tag is pushed with a key of your own
-   (`cut --commit SHA --key KEY`). Bundles are kept for three days. If eligible, it
+   That run refuses the commit if `release.yml` or `release-macos.yml` on `main`
+   has changed since; cut a newer one then, or sign one whose tag is pushed with a
+   key of your own (`cut --commit SHA --key KEY`). Bundles are kept for three days. If eligible, it
    requires the tagged commit's passing six-lane GitHub `Rust` run and records
    the `cagents/fw16-tests` commit status before pushing the tag. The
    publishing account needs write access to commit statuses. The push starts
@@ -1189,19 +1189,25 @@ a qualification runs the other jobs:
 - **build-linux-shard** and **build** have no signing secrets. They build the
   commit's binaries in three parts, then package and smoke-test them with
   `scripts/build-release-linux`.
-- **build-macos-…** have no signing secrets. They build the Apple Silicon binaries
-  in two parts, then package them, smoke-test the archive and verify the mounted
-  disk image: its code signature, version, launcher, bundled archive and
-  installer. When GitHub has no Mac to give, it ends a job after about 15 minutes,
-  so each is asked of both `macos-15` and `macos-26`, and once more if neither
-  comes; the first Mac to start does the work. Without any, the run ends as failed
-  and its commit has no complete bundle; rerun the failed jobs later. The app
-  bundle uses macOS ad hoc code signing.
+- **ask-macs** starts `release-macos.yml`, a run of its own named "Apple Silicon
+  SHA for run ID", which has no signing secrets. It builds the Apple Silicon
+  binaries in two parts, `ui` and `core`. The Mac that finishes the last part
+  packages both, smoke-tests the archive and verifies the mounted disk image: its
+  code signature, version, launcher, bundled archive and installer. When GitHub has
+  no Mac to give, it ends a job after about 15 minutes, so each part is asked of
+  both `macos-15` and `macos-26`, and once more if neither comes; the first Mac to
+  start does the work. GitHub marks a run failed if it had no machine for one of its
+  jobs, even when the other Mac built the part, so a red run of this workflow may
+  have its package. The app bundle uses macOS ad hoc code signing.
 - **files** has no signing secrets. It makes and checks the [file lists and
   pieces](#file-lists-and-pieces) of both platforms, then joins them and both
   platforms' files into the complete bundle a tag signs and publishes, and keeps it
-  for three days. When the run has no Apple Silicon files, it checks those of the
-  Linux archive alone, and keeps nothing.
+  for three days. It waits for the Apple Silicon run, and fails if a job there that
+  had a Mac failed. To go on, rerun that run's failed jobs, then those of the
+  qualification. If there was no Mac to give, it warns, checks the files of the Linux
+  archive alone, and keeps nothing: the run succeeds without a complete bundle, and
+  the commit needs another. If you cancel a qualification, cancel its Apple Silicon
+  run too, or that goes on holding Macs.
 - **sign** signs the metadata of the complete bundle, after checking that it
   lists all of a release's files; **publish** compares the files with it. The `release` environment exposes
   `RELEASE_SIGNING_KEY` to this job's signing step on `v*` tags. The step uses

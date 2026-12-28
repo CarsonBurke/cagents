@@ -1,9 +1,12 @@
 name: Assemble and verify Apple Silicon bundle
-description: Assemble and smoke-test the DMG from prebuilt ui and core shards.
+description: Assemble and smoke-test the DMG from prebuilt ui and core shards, and keep the release's Apple Silicon files.
 
 inputs:
   commit:
     description: Exact commit SHA being packaged
+    required: true
+  runner:
+    description: This macOS runner image
     required: true
   ui_artifact_id:
     description: Winning ui shard artifact ID
@@ -11,18 +14,6 @@ inputs:
   core_artifact_id:
     description: Winning core shard artifact ID
     required: true
-  check_primary_upload:
-    description: Whether to check if macos-15 already uploaded the qualified bundle ('true' or 'false')
-    required: false
-    default: 'false'
-  github_token:
-    description: GitHub token for checking sibling upload status
-    required: true
-
-outputs:
-  skip_upload:
-    description: "'true' when the primary runner already uploaded the qualified bundle"
-    value: ${{ steps.pre-upload.outputs.skip }}
 
 runs:
   using: composite
@@ -53,10 +44,12 @@ runs:
         VERSION: ${{ steps.package.outputs.version }}
       run: .github/release-macos-steps verify-dmg
 
-    - name: Avoid overwriting macos-15 bundle if both runners raced
-      id: pre-upload
-      if: inputs.check_primary_upload == 'true'
-      shell: bash
-      env:
-        GH_TOKEN: ${{ inputs.github_token }}
-      run: python3 -I -B scripts/release-macos-claim pre-upload
+    # Under this job's own name: a part built twice may be packaged twice.
+    - name: Keep the verified Apple Silicon assets
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: qualified-macos-${{ github.job }}-${{ inputs.runner }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/macos-dist
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: ${{ github.ref == 'refs/heads/main' && 3 || 1 }}

@@ -152,27 +152,28 @@ print_shipped_notes() {
 # still declares VERSION, now that TAG owns VERSION. Never touches runs whose
 # commit declares another version or cannot be read locally.
 cancel_tagged_qualifications() {
-    local runs_json id title head_sha sha run_version
-    runs_json=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs" \
-        -f branch=main -f event=workflow_dispatch -F per_page=20 2>/dev/null) || return 0
-    while IFS=$'\t' read -r id title head_sha; do
-        [[ $id =~ ^[0-9]+$ ]] || continue
-        sha=''
-        if [[ $title =~ ^Qualify\ ([0-9a-f]{40})$ ]]; then
-            sha=${BASH_REMATCH[1]}
-        elif [[ $title == Release && $head_sha =~ ^[0-9a-f]{40}$ ]]; then
-            sha=$head_sha
-        fi
-        [[ -n $sha ]] || continue
-        run_version=$(version_at "$sha" 2>/dev/null) || run_version=''
-        if [[ -n $run_version && $run_version == "$VERSION" ]]; then
-            gh run cancel "$id" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || :
-        fi
-    done < <(jq -r '
-        (.workflow_runs // [])[]
-        | select(.status != "completed")
-        | [(.id | tostring), (.display_title // ""), (.head_sha // "")] | @tsv
-    ' <<< "$runs_json" 2>/dev/null || :)
+    local workflow runs id title head_sha sha run_version
+    # Each has its Macs in a run of their own, which would go on without it.
+    for workflow in release.yml release-macos.yml; do
+        runs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
+            -f branch=main -f event=workflow_dispatch -F per_page=20 2>/dev/null \
+            | jq -r '(.workflow_runs // [])[] | select(.status != "completed")
+                | [(.id | tostring), (.display_title // ""), (.head_sha // "")] | @tsv' 2>/dev/null) || continue
+        while IFS=$'\t' read -r id title head_sha; do
+            [[ $id =~ ^[0-9]+$ ]] || continue
+            sha=''
+            if [[ $title =~ ^(Qualify|Apple\ Silicon)\ ([0-9a-f]{40})(\ for\ run\ [0-9]+)?$ ]]; then
+                sha=${BASH_REMATCH[2]}
+            elif [[ $title == Release && $head_sha =~ ^[0-9a-f]{40}$ ]]; then
+                sha=$head_sha
+            fi
+            [[ -n $sha ]] || continue
+            run_version=$(version_at "$sha" 2>/dev/null) || run_version=''
+            if [[ -n $run_version && $run_version == "$VERSION" ]]; then
+                gh run cancel "$id" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || :
+            fi
+        done <<< "$runs"
+    done
 }
 
 # Tags the chosen commit and pushes the tag, which starts the workflow that
