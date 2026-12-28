@@ -3941,13 +3941,14 @@ impl Cagents {
                 .collect();
             let returned = self.returned_chat_queue(card, key)
                 || self.settle_queue_under_other_ids(card, &receipt.source, key);
-            if !returned {
+            let unreturned = self.take_unreturned_messages(&receipt.source, receipt.messages);
+            if !returned && !unreturned.is_empty() {
                 if RecoveredDelivery::for_provider_exit(receipt.source.launch.provider)
                     == RecoveredDelivery::Uncertain
                 {
                     delivery = RecoveredDelivery::Uncertain;
                 }
-                messages.extend(receipt.messages);
+                messages.extend(unreturned);
             }
             let conversation = kept_draft::QueueConversation::of(&receipt.source);
             self.checkpoint_returned_chat_queue(card, key, card, conversation);

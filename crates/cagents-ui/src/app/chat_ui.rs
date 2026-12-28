@@ -1292,6 +1292,9 @@ pub(super) struct State {
     /// in, where this window knows it. The saved checkpoint doesn't name it, so
     /// after a restart it is known only while the pane still has that chat.
     returned_queue_conversations: HashMap<(CardId, ExitedQueueKey), kept_draft::QueueConversation>,
+    /// The messages of those receipts by ID, since this window opened. Another
+    /// receipt of the conversation can hold some of them among others.
+    returned_queue_messages: HashMap<kept_draft::QueueConversation, HashSet<String>>,
     /// An authenticated exit can be delivered before its start installs the runtime.
     completed_queues: HashMap<CardId, PendingCompletedChatQueues>,
     /// The chats whose docked queue the reader folded, so that each action
@@ -1448,6 +1451,7 @@ impl Default for State {
             restored_queues: HashMap::new(),
             pending_queue_checkpoints: HashSet::new(),
             returned_queue_conversations: HashMap::new(),
+            returned_queue_messages: HashMap::new(),
             completed_queues: HashMap::new(),
             folded_queues: HashSet::new(),
             confirmed_losses: HashMap::new(),
@@ -1629,6 +1633,7 @@ impl State {
             held_ready: _,
             pending_queue_checkpoints: _,
             returned_queue_conversations: _,
+            returned_queue_messages: _,
             update_recovery: _,
             reattach: _,
             held_workspace_transitions: _,
