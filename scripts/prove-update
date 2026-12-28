@@ -814,16 +814,16 @@ def chat_trouble(seen, over):
 # Plain words, which a picture reads the same in every window.
 DRAFT = "Harbour lanterns before midnight"
 # What an empty composer says, idle and while a turn runs.
-COMPOSER = re.compile(r"\b(?:message|steer this turn)\b", re.IGNORECASE)
+COMPOSER = re.compile(r"\b(?:message|steer this turn|send (?:while it works|when it.s done|once it has stopped))\b",
+                      re.IGNORECASE)
 SIDEBAR_WIDTH = 260
 
 
 def composer_ref(runs):
-    """The empty composer among the texts of a window: the lowest, as a conversation above may use the same words."""
+    """The empty composer among the texts of a window, if it shows one: the lowest, as a conversation above may use
+    the same words."""
     found = [run for run in runs if run.get("x", 0) > SIDEBAR_WIDTH and COMPOSER.search(run["text"])]
-    if not found:
-        raise RuntimeError(f"the window shows no empty composer: {[run['text'] for run in runs]}")
-    return max(found, key=lambda run: run.get("y", 0))["ref"]
+    return max(found, key=lambda run: run.get("y", 0))["ref"] if found else None
 
 
 def shows_draft(texts):
@@ -895,12 +895,13 @@ def _update_button_match(seen, version, *, include_updating=False):
         for reference, text in seen.items():
             if target in text:
                 return reference, target
+    # The icon in front of the short label, and what stands beside it, are read as a letter or two each.
     exact = ["Update"]
     if include_updating:
         exact.extend(("Updating…", "Updating..."))
     for label in exact:
         for reference, text in seen.items():
-            if text.strip() == label:
+            if re.fullmatch(rf"(?:\S{{1,2}}\s+){{0,3}}{re.escape(label)}", text.strip()):
                 return reference, label
     return None, None
 
@@ -1950,9 +1951,17 @@ class InstalledProof(Proof):
 
     def leave_draft(self):
         """Type into the chat's composer and send nothing."""
+        runs = []
+
+        def composer():
+            runs[:] = self.look()
+            return composer_ref(runs)
+        # A turn that begins or ends changes what it says, and one picture may be read wrongly.
+        if not (reference := comes_true(composer, 20.0)):
+            self.picture("no-composer", None)
+            raise RuntimeError(f"the window shows no empty composer: {[run['text'] for run in runs]}")
         with self.at_desktop:
-            runs = json.loads(self.rehearse("drive", "--json", "observe"))["runs"]
-            self.rehearse("drive", "click", "--stale-ok", composer_ref(runs))
+            self.rehearse("drive", "click", "--stale-ok", reference)
             self.rehearse("drive", "type", DRAFT)
         if not comes_true(lambda: shows_draft(self.seen().values()), 20.0):
             raise RuntimeError("the draft typed into the chat isn't shown")
@@ -1989,11 +1998,14 @@ class InstalledProof(Proof):
                 if not left:
                     raise
 
-    def seen(self):
-        """The texts on the private desktop, each by the reference a click takes."""
+    def look(self):
+        """The texts on the private desktop, with where they are."""
         with self.at_desktop:
-            return {text["ref"]: text["text"]
-                    for text in json.loads(self.rehearse("drive", "--json", "observe"))["runs"]}
+            return json.loads(self.rehearse("drive", "--json", "observe"))["runs"]
+
+    def seen(self):
+        """The same, each by the reference a click takes."""
+        return {run["ref"]: run["text"] for run in self.look()}
 
     def before_chats(self):
         """Open a window, so that it is there when agents are started from the command line."""
