@@ -373,37 +373,45 @@ fi
 exit 0
 """
 
-# The commit's rehearsal harness: records how it is run, and reports the
-# fixture's outcome and update status.
-REHEARSE = r"""#!/bin/bash
-root=$2 command=$3
-echo "$0 $command ${*:4}" >> "$FIXTURE/rehearse.log"
-echo "$root" >> "$FIXTURE/rehearse-roots.log"
-case $command in
-    cleanup) rm -rf "$root" ;;
-    run)
-        git -C "$(dirname "$0")" rev-parse HEAD >> "$FIXTURE/rehearse-heads.log" || exit 99
-        feed=
-        while (($#)); do
-            [[ $1 == --feed ]] && feed=$2
-            [[ $1 != --new-dir ]] || cat "$2"/cagents-*.tar.gz > "$FIXTURE/rehearsed-archive"
-            shift
-        done
-        [[ -z $feed ]] || ls "$feed/download" | sed "s|^|feed $feed offers |" >> "$FIXTURE/rehearse-feed.log"
-        [[ -z $feed ]] || ls "$feed/latest/download" | sed "s|^|feed $feed latest |" >> "$FIXTURE/rehearse-feed.log"
-        mkdir -p "$root/home/.local/share/cagents-install/.update"
-        outcome=$(cat "$FIXTURE/rehearse-outcome" 2>/dev/null || echo PASS)
-        printf 'Total duration: 61.2s\nNative desktop admission: 1.2s\nDuration excluding native desktop admission: 60.0s\nOutcome: %s\n' "$outcome" > "$root/report.txt"
-        [[ $outcome == PASS ]] || printf 'Regressions / evidence gaps:\nthe shell terminal is gone\n\nSteps\n' >> "$root/report.txt"
-        cat "$FIXTURE/rehearse-status" 2>/dev/null > "$root/home/.local/share/cagents-install/.update/status.json" \
-            || echo '{"phase": "Complete"}' > "$root/home/.local/share/cagents-install/.update/status.json"
-        [[ ! -e $FIXTURE/rehearse-plants ]] || mkdir -p "$(cat "$FIXTURE/rehearse-plants")"
-        if [[ -e $FIXTURE/rehearse-hangs ]]; then
-            trap 'echo stopped >> "$FIXTURE/rehearse-stopped"; exit 143' TERM
-            echo running > "$FIXTURE/rehearse-running"
-            sleep 60 & wait
-        fi
-        [[ $outcome == PASS ]] ;;
+# The commit's scripts/prove-update: records how it is run, and reports the
+# fixture's outcome.
+PROVE = r"""#!/bin/bash
+# Knows "--restart".
+echo "$0 $*" >> "$FIXTURE/prove.log"
+git -C "$(dirname "$0")" rev-parse HEAD >> "$FIXTURE/prove-heads.log" || exit 99
+while (($#)); do
+    case $1 in --feed) feed=$2 ;; --report) report=$2 ;; esac
+    shift
+done
+ls "$feed/download" | sed "s|^|feed $feed offers |" >> "$FIXTURE/prove-feed.log"
+ls "$feed/latest/download" | sed "s|^|feed $feed latest |" >> "$FIXTURE/prove-feed.log"
+cat "$feed"/download/*/cagents-*.tar.gz > "$FIXTURE/proved-archive"
+echo "prove-update: at work"
+if [[ -e $FIXTURE/prove-hangs ]]; then
+    trap 'echo stopped >> "$FIXTURE/prove-stopped"; exit 143' TERM
+    echo running > "$FIXTURE/prove-running"
+    sleep 60 & wait
+fi
+if [[ -e $FIXTURE/prove-report ]]; then
+    cp "$FIXTURE/prove-report" "$report"
+else
+    echo '{"failures": [], "route": ["0.2.3", "0.2.4"], "draft_left": true, "restarted_ms": 1200, "github_bytes": 9, "legs": [{"way": "by itself"}]}' > "$report"
+fi
+exit "$(cat "$FIXTURE/prove-status" 2>/dev/null || echo 0)"
+"""
+
+# scripts/rehearsal-key, without real keys or releases.
+REHEARSE_UPDATE = r"""#!/bin/bash
+echo "$*" >> "$FIXTURE/rehearse-update.log"
+[[ ! -e $FIXTURE/cleanup-fails ]] || exit 1
+rm -r -- "$2"
+"""
+
+REHEARSAL_KEY = r"""#!/bin/bash
+echo "rehearsal-key $*" >> "$FIXTURE/calls.log"
+case $1 in
+    trust) mkdir -p "$7" ;;
+    sign) echo 'rehearsal signature' > "$5/release-metadata.json.sig" ;;
 esac
 """
 
@@ -513,7 +521,9 @@ class ReleaseCut(unittest.TestCase):
         shutil.copy2(ROOT / "scripts/release-actions", self.repo / "scripts/real-release-actions")
         self.tool(self.repo / "scripts/publish-release", PUBLISH)
         self.tool(self.repo / "scripts/land-pr", LAND)
-        self.tool(self.repo / "scripts/rehearse-update", REHEARSE)
+        self.tool(self.repo / "scripts/prove-update", PROVE)
+        self.tool(self.repo / "scripts/rehearsal-key", REHEARSAL_KEY)
+        self.tool(self.repo / "scripts/rehearse-update", REHEARSE_UPDATE)
         self.tool(self.repo / "scripts/release-actions", ADMIT)
         # As the repository's own, which ignores what Python caches beside the scripts.
         (self.repo / ".gitignore").write_text(".worktrees/\n__pycache__/\n")
@@ -557,8 +567,7 @@ class ReleaseCut(unittest.TestCase):
         self.env = {key: value for key, value in os.environ.items() if not key.startswith(("CAGENTS_", "GIT_", "GITHUB_"))} | {
             "HOME": str(self.home), "FIXTURE": str(self.root), "PATH": f"{self.bin}:/usr/bin:/bin",
             "CAGENTS_RELEASE_BUNDLES": str(self.root / "bundles"), "XDG_STATE_HOME": str(self.home / ".state"),
-            "CAGENTS_RELEASE_POLL_SECONDS": "0",
-            "CAGENTS_RELEASE_REHEARSAL_ROOT": str(self.root / "cr")}
+            "CAGENTS_RELEASE_POLL_SECONDS": "0"}
 
     def tool(self, path, text):
         path.write_text(text)
@@ -676,13 +685,12 @@ class ReleaseCut(unittest.TestCase):
         path = self.root / name
         return path.read_text().splitlines() if path.exists() else []
 
-    def assert_rehearsal_report_kept(self, result, root):
-        kept = root
-        if root.is_relative_to("/dev/shm"):
-            self.assertFalse(root.exists())
-            kept = self.host / ".cache/cagents-release-rehearsal/failed-0.2.4"
-        self.assertIn(f"in {kept}", result.stderr)
-        self.assertTrue((kept / "report.txt").is_file())
+    def prove_fails(self, *details):
+        """Has the next proof report these failures."""
+        (self.root / "prove-report").write_text(json.dumps({
+            "failures": [{"kind": "terminal_lost", "area": "terminal", "detail": detail} for detail in details],
+            "route": ["0.2.3", "0.2.4"], "draft_left": True, "restarted_ms": 1200}))
+        (self.root / "prove-status").write_text("1")
 
     def test_cut_releases_the_newest_bundle_of_main_whose_tests_passed(self):
         self.bundle(self.feature)
@@ -1094,40 +1102,29 @@ class ReleaseCut(unittest.TestCase):
 
     def test_rehearse_updates_the_published_release_to_the_cut_with_the_cut_commits_harness(self):
         self.cut_signed()
-        (self.repo / "scripts/release-rehearsal-capabilities.txt").write_text("ended-provider\n")
-        self.commit("test: declare a capability in the operator checkout")
+        self.commit("test: move the operator's checkout on")
         self.git("push", "-q", "origin", "main")
         result = self.release("rehearse", "0.2.4")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Rehearsing the in-app update from 0.2.3 to 0.2.4", result.stdout)
-        self.assertIn("Outcome: PASS", result.stdout)
-        self.assertIn("Native desktop admission: 1.2s", result.stdout)
-        self.assertIn("Duration excluding native desktop admission: 60.0s", result.stdout)
-        self.assertIn("Update status: Complete", result.stdout)
+        self.assertIn("Rehearsing the update from 0.2.3 to 0.2.4 on ", result.stdout)
+        self.assertNotIn("isn't signed", result.stdout)
+        self.assertIn("prove-update: at work", result.stdout)
         self.assertRegex(result.stdout, r"Rehearsed 0\.2\.3 to 0\.2\.4 in \d+ min \d+ s")
         harness = self.host / "repo/.worktrees/.rehearse-release"
-        upgrade, = [line for line in self.log("rehearse.log") if " run " in line]
-        old = self.host / ".cache/cagents-release-rehearsal/0.2.3"
-        new = self.host / ".cache/cagents-release-rehearsal/cut-0.2.4"
-        feed = self.host / ".cache/cagents-release-rehearsal/feed-0.2.4"
-        command = (f"{harness}/scripts/rehearse-update run --old-dir {old} --old-version 0.2.3 "
-                   f"--old-installer {old}/install.sh --new-dir {new} --new-version 0.2.4 "
-                   f"--new-installer {new}/install.sh --answer yes")
-        self.assertEqual(upgrade, f"{command} --feed {feed} --empty-window --restart-after-update")
-        self.assertEqual(self.log("rehearse-heads.log"), [self.fix])
-        # The feed the published build read offered the signed cut; it goes once the rehearsal passes.
-        self.assertIn(f"feed {feed} offers v0.2.4", self.log("rehearse-feed.log"))
-        self.assertFalse(feed.exists())
-        # The cut's own bytes, not the host's store; its copy and the
-        # incoming copy go once it passes, and the report stays as evidence.
-        self.assertEqual((self.root / "rehearsed-archive").read_bytes(),
-                         (self.root / f"bundles/0.2.4/cagents-0.2.4-{TARGET}.tar.gz").read_bytes())
-        self.assertFalse(new.exists())
         cache = self.host / ".cache/cagents-release-rehearsal"
+        feed = cache / "feed-0.2.4"
+        self.assertEqual(self.log("prove.log"), [
+            f"{harness}/scripts/prove-update --install {cache}/0.2.3 --feed {feed} --windows --restart "
+            f"--providers codex --keep --report {cache}/failed-0.2.4/report.json"])
+        self.assertEqual(self.log("prove-heads.log"), [self.fix])
+        # The feed the published build read offered the signed cut, with its own bytes, not the host's store.
+        self.assertIn(f"feed {feed} offers v0.2.4", self.log("prove-feed.log"))
+        self.assertEqual((self.root / "proved-archive").read_bytes(),
+                         (self.root / f"bundles/0.2.4/cagents-0.2.4-{TARGET}.tar.gz").read_bytes())
+        self.assertFalse(any(line.startswith("rehearsal-key") for line in self.log("calls.log")))
+        # Only the published release and the report stay.
         self.assertEqual(sorted(path.name for path in cache.iterdir()), ["0.2.3", "lock", "passed-0.2.4.txt"])
-        report = (cache / "passed-0.2.4.txt").read_text()
-        self.assertEqual(report.count("Outcome: PASS"), 1)
-        self.assertFalse((self.root / "cr").exists())
+        self.assertIn('"failures": []', (cache / "passed-0.2.4.txt").read_text())
         self.assertFalse(harness.exists())
         # The published release is fetched once and kept.
         self.assertEqual(sum(line.startswith("release download") for line in self.log("gh.log")), 1)
@@ -1144,195 +1141,89 @@ class ReleaseCut(unittest.TestCase):
         theirs = self.missing_worktree(host)
         result = self.release("rehearse", "0.2.4")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.log("rehearse-heads.log"), [self.fix])
+        self.assertEqual(self.log("prove-heads.log"), [self.fix])
         self.assertTrue(theirs.exists())
 
-    def test_rehearsal_reads_what_the_published_source_tag_supports(self):
-        candidate = self.bundle(self.fix, where=self.root / "candidate", version="0.2.6")
-        bundle = self.root / "bundles/0.2.6"
-        shutil.copytree(candidate, bundle)
-        (bundle / "release-metadata.json.sig").write_text("fixture signature\n")
-        self.git("tag", "v0.2.4", self.fix)
-        self.git("tag", "v0.2.5", self.fix)  # A stale local copy has no capability.
-        self.git("push", "-q", "origin", "refs/tags/v0.2.4")
-        publisher = self.root / "publisher"
-        self.git("clone", "-q", "--branch", "main", str(self.origin), str(publisher))
-        self.git("config", "user.name", "fixture", cwd=publisher)
-        self.git("config", "user.email", "fixture@example.invalid", cwd=publisher)
-        marker = publisher / "scripts/release-rehearsal-capabilities.txt"
-        marker.write_text("ended-provider\n")
-        self.git("add", str(marker.relative_to(publisher)), cwd=publisher)
-        self.git("commit", "-qm", "test: publish the ended-provider capability", cwd=publisher)
-        # It also has the Permission reviewer's own command, from before it
-        # was a built-in automation.
-        reviewer = publisher / "crates/cagents-cli/src/control/permission_review.rs"
-        reviewer.parent.mkdir(parents=True, exist_ok=True)
-        reviewer.write_text("// the Permission reviewer's own command\n")
-        self.git("add", str(reviewer.relative_to(publisher)), cwd=publisher)
-        self.git("commit", "-qm", "test: publish the Permission reviewer's own command", cwd=publisher)
-        self.git("tag", "-a", "v0.2.5", "-m", "published fixture", cwd=publisher)
-        self.git("push", "-q", "origin", "refs/tags/v0.2.5", cwd=publisher)
-        self.git("push", "-q", "origin", f"{self.fix}:refs/tags/v0.2.2")
-        self.git("fetch", "-q", "--no-tags", "origin", "main")
-        fetch_head = (self.repo / ".git/FETCH_HEAD").read_bytes()
-        refs = self.git("for-each-ref", "refs/tags", "refs/remotes")
-        self.tool(self.bin / "git", r"""#!/bin/bash
-# Only the published tag's reads fail; release first reads main to compare its tooling.
-if [[ ${3:-} == "${FIXTURE_GIT_FAIL:-never}" && ( $3 != cat-file || ${4:-} == blob )
-      && ( $3 != ls-remote || " $* " == *" refs/tags/"* ) && ${!#} == *"${FIXTURE_GIT_FAIL_PATH:-}" ]]; then
-    echo 'fixture Git failure' >&2
-    exit 1
-fi
-exec /usr/bin/git "$@"
-""")
-        (self.root / "published").write_text("v0.2.5\n")
-        passed = self.host / ".cache/cagents-release-rehearsal/passed-0.2.6.txt"
-        for operation, path, error in (("ls-remote", "", "read"),
-                                       ("fetch", "", "fetch"),
-                                       ("ls-tree", "permission_review.rs", "inspect the Permission reviewer in"),
-                                       ("ls-tree", "release-rehearsal-capabilities.txt",
-                                        "inspect rehearsal capabilities in"),
-                                       ("cat-file", "", "read rehearsal capabilities in")):
-            with self.subTest(git_failure=operation, path=path):
-                self.env["FIXTURE_GIT_FAIL"] = operation
-                self.env["FIXTURE_GIT_FAIL_PATH"] = path
-                result = self.release("rehearse", "0.2.6")
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn(f"cannot {error} published source tag v0.2.5", result.stderr)
-                self.assertFalse(passed.exists())
-                self.assertEqual(self.log("rehearse.log"), [])
-        self.env.pop("FIXTURE_GIT_FAIL")
-        self.env.pop("FIXTURE_GIT_FAIL_PATH")
-        for version, supported in (("0.2.2", False), ("0.2.4", False), ("0.2.5", True)):
-            with self.subTest(version=version):
-                (self.root / "published").write_text(f"v{version}\n")
-                result = self.release("rehearse", "0.2.6")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                run = [line for line in self.log("rehearse.log") if " run " in line][-1]
-                self.assertIn(f"--old-version {version}", run)
-                self.assertEqual("--ended-provider" in run, supported)
-                self.assertEqual("--permission-reviewer" in run.split(), supported)
-                self.assertEqual("has its own Permission reviewer" in result.stdout, supported)
-                self.assertNotIn("--expect-refusal", run)
-        self.assertEqual(len(self.log("rehearse-heads.log")), 3)
-        self.assertEqual(self.git("for-each-ref", "refs/tags", "refs/remotes"), refs)
-        self.assertEqual((self.repo / ".git/FETCH_HEAD").read_bytes(), fetch_head)
-        # A supported source must still pass the entire matrix and finish Complete.
-        (self.root / "rehearse-status").write_text('{"phase":"Failed","refusal":{"title":"codex-ended"}}')
-        result = self.release("rehearse", "0.2.6")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("the update ended Failed refused, not Complete", result.stderr)
-        self.assertFalse((self.host / ".cache/cagents-release-rehearsal/passed-0.2.6.txt").exists())
-
-    def test_release_rehearsal_launches_the_editor_when_the_cut_bundles_it(self):
-        (self.repo / "crates/ceditor/build.rs").touch()
-        bundled = self.commit("ship the bundled editor")
-        self.git("push", "-q", "origin", "main")
-        self.bundle(bundled)
-        cut = self.release("cut", "--key", str(self.root / "key"))
-        self.assertEqual(cut.returncode, 0, cut.stderr)
-        for mode in ((), ("--staged",)):
-            with self.subTest(mode=mode):
-                result = self.release("rehearse", "0.2.4", *mode)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                run = [line for line in self.log("rehearse.log") if " run " in line][-1]
-                self.assertIn("--bundled-ceditor", run.split())
-
-    def test_the_default_root_and_a_harness_at_another_commit(self):
+    def test_a_stray_directory_where_the_harness_goes_is_replaced(self):
         self.cut_signed()
-        self.env.pop("CAGENTS_RELEASE_REHEARSAL_ROOT")
-        # Never the real /var/tmp/cr, which a rehearsal on this host may hold.
-        parent = self.root / "parents/cr"
-        self.env["CAGENTS_RELEASE_REHEARSAL_PARENTS"] = str(parent)
-        # A stray directory where the harness goes, which Git must not walk out of.
+        # Git must not walk out of it.
         stray = self.host / "repo/.worktrees/.rehearse-release"
         stray.mkdir(parents=True)
         (stray / "leftover").touch()
-        (self.root / "rehearse-outcome").write_text("FAIL\n")
-        result = self.release("rehearse", "0.2.4")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.log("rehearse-roots.log")[0], str(parent / "release-0.2.4"))
-        self.assert_rehearsal_report_kept(result, parent / "release-0.2.4")
+        self.prove_fails("gone")
+        self.assertNotEqual(self.release("rehearse", "0.2.4").returncode, 0)
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=stray), self.fix)
         self.assertFalse((stray / "leftover").exists())
 
-    def test_an_earlier_failed_rehearsal_is_replaced(self):
+    def test_an_earlier_failed_rehearsal_is_replaced_with_the_private_user_it_kept(self):
         self.cut_signed()
-        earlier = self.root / "cr"
-        earlier.mkdir()
-        (earlier / ".rehearse-update").write_text(f"{earlier}\n")
-        (earlier / "report.txt").write_text("Outcome: FAIL\n")
+        failed = self.host / ".cache/cagents-release-rehearsal/failed-0.2.4"
+        failed.mkdir(parents=True)
+        private = Path(tempfile.mkdtemp(prefix="ti", dir="/var/tmp"))
+        self.addCleanup(shutil.rmtree, private, True)
+        other = self.root / "not-a-private-user"
+        other.mkdir()
+        for root in (private, other):
+            failed.mkdir(exist_ok=True)
+            (failed / "report.json").write_text(json.dumps({"root": str(root)}))
+            result = self.release("rehearse", "0.2.4")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(failed.exists())
+        self.assertFalse(private.exists())
+        self.assertTrue(other.exists())
+
+    def test_what_a_killed_rehearsal_left_running_is_ended_and_removed(self):
+        self.cut_signed()
+        failed = self.host / ".cache/cagents-release-rehearsal/failed-0.2.4"
+        failed.mkdir(parents=True)
+        private = Path(tempfile.mkdtemp(prefix="ti", dir="/var/tmp"))
+        self.addCleanup(shutil.rmtree, private, True)
+        (private / ".rehearse-update").write_text(f"{private}\n")
+        (failed / "output.txt").write_text(f"prove-update: root={private}\n")
+        (self.root / "cleanup-fails").touch()
+        refused = self.release("rehearse", "0.2.4")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(f"whose private user is in {private}", refused.stderr)
+        self.assertTrue(failed.exists())
+        self.assertEqual(self.log("prove.log"), [])
+        (self.root / "cleanup-fails").unlink()
         result = self.release("rehearse", "0.2.4")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Replacing the earlier rehearsal", result.stdout)
-        commands = [line.split()[1] for line in self.log("rehearse.log")]
-        self.assertEqual(commands, ["cleanup", "run", "cleanup"])
+        self.assertEqual(self.log("rehearse-update.log"), [f"--root {private} cleanup"] * 2)
+        self.assertFalse(private.exists())
 
-    def test_a_rehearsal_whose_update_failed_or_was_refused_does_not_pass_either_way(self):
-        # Reopened windows would show "Update failed" or "Update not
-        # installed", whoever's worker wrote it: in the app, the published
-        # build's (#3877).
+    def test_a_harness_from_before_the_checks_says_how_to_use_another(self):
+        self.tool(self.repo / "scripts/prove-update", PROVE.replace("--restart", "--windows"))
+        self.fix = self.commit("test: an older harness")
+        self.git("push", "-q", "origin", "main")
         self.cut_signed()
-        for mode in ((), ("--staged",)):
-            for status, shown in (('{"phase": "Failed"}', "Failed"),
-                                  ('{"phase": "Failed", "refusal": {"kind": "busy"}}', "Failed refused"),
-                                  ("", "absent")):
-                (self.root / "rehearse-status").write_text(status)
-                result = self.release("rehearse", "0.2.4", *mode)
-                self.assertNotEqual(result.returncode, 0, mode)
-                self.assertIn(f"Update status: {shown}\n", result.stdout)
-                self.assertIn(f"the update ended {shown}, not Complete", result.stderr)
-                self.assert_rehearsal_report_kept(result, self.root / "cr")
+        refused = self.release("rehearse", "0.2.4")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("scripts/release rehearse 0.2.4 --from-draft --harness SHA", refused.stderr)
+        self.assertEqual(self.log("prove.log"), [])
 
-    def test_the_root_avoids_a_parent_under_a_stray_git_and_a_failure_in_memory_keeps_only_its_evidence(self):
+    def test_a_proof_that_does_not_say_it_went_all_the_way_is_no_pass(self):
         self.cut_signed()
-        self.env.pop("CAGENTS_RELEASE_REHEARSAL_ROOT")
-        marked, clean = self.root / "marked", self.root / "clean"
-        (marked / ".git").mkdir(parents=True)
-        self.env["CAGENTS_RELEASE_REHEARSAL_PARENTS"] = f"{marked}/cr:{clean}/cr"
-        result = self.release("rehearse", "0.2.4")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.log("rehearse-roots.log")[0], f"{clean}/cr/release-0.2.4")
-        self.assertFalse((marked / "cr").exists())
-        self.assertFalse((clean / "cr/release-0.2.4").exists())
-        # A failure in memory keeps its report and screenshots on disk, and
-        # frees the rest.
-        memory = Path(tempfile.mkdtemp(prefix="cr-test-", dir="/dev/shm"))
-        self.addCleanup(shutil.rmtree, memory, True)
-        self.env["CAGENTS_RELEASE_REHEARSAL_PARENTS"] = f"{marked}/cr:{memory}/cr"
-        (self.root / "rehearse-outcome").write_text("FAIL\n")
-        result = self.release("rehearse", "0.2.4")
-        self.assertNotEqual(result.returncode, 0)
-        kept = self.host / ".cache/cagents-release-rehearsal/failed-0.2.4"
-        self.assertIn(f"report and screenshots are in {kept}", result.stderr)
-        self.assertIn("Outcome: FAIL", (kept / "report.txt").read_text())
-        self.assertFalse((memory / "cr/release-0.2.4").exists())
-        (self.root / "rehearse-outcome").unlink()
-        # A .git that appears above the root while it runs taints a failure.
-        tainted = self.root / "tainted"
-        self.env["CAGENTS_RELEASE_REHEARSAL_PARENTS"] = f"{tainted}/cr"
-        (self.root / "rehearse-outcome").write_text("FAIL\n")
-        (self.root / "rehearse-plants").write_text(str(tainted / ".git"))
-        result = self.release("rehearse", "0.2.4")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"{tainted}/.git appeared above {tainted}/cr/release-0.2.4 during the rehearsal", result.stderr)
-        (self.root / "rehearse-outcome").unlink()
-        (self.root / "rehearse-plants").unlink()
-        # Every parent marked: it says so rather than guess.
-        self.env["CAGENTS_RELEASE_REHEARSAL_PARENTS"] = f"{marked}/cr"
-        result = self.release("rehearse", "0.2.4")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("has a .git above it; set CAGENTS_RELEASE_REHEARSAL_ROOT", result.stderr)
+        passing = {"failures": [], "route": ["0.2.3", "0.2.4"], "draft_left": True, "restarted_ms": 1200,
+                   "github_bytes": 9, "legs": [{"way": "by itself"}]}
+        for change in ({"failures": [{"kind": "lost", "area": "chat", "detail": "gone"}]}, {"route": ["0.2.3", "0.2.3"]},
+                       {"draft_left": False}, {"restarted_ms": None}, {"github_bytes": 0}, None):
+            with self.subTest(change=change):
+                (self.root / "prove-report").write_text("" if change is None else json.dumps(passing | change))
+                result = self.release("rehearse", "0.2.4")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("did not pass", result.stderr)
+                self.assertFalse((self.host / ".cache/cagents-release-rehearsal/passed-0.2.4.txt").exists())
 
     def test_an_interrupt_stops_the_hosts_run_and_frees_its_lock(self):
         self.cut_signed()
-        (self.root / "rehearse-hangs").touch()
+        (self.root / "prove-hangs").touch()
         release = subprocess.Popen([str(self.repo / "scripts/release"), "rehearse", "0.2.4"], cwd=self.repo,
                                    env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True, start_new_session=True)
         self.addCleanup(release.kill)
         deadline = time.monotonic() + HANG_GUARD
-        while not (self.root / "rehearse-running").exists():
+        while not (self.root / "prove-running").exists():
             self.assertIsNone(release.poll(), release.stderr.read() if release.poll() is not None else "")
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.1)
@@ -1342,51 +1233,49 @@ exec /usr/bin/git "$@"
         self.assertEqual(release.returncode, 130, stderr)
         self.assertIn("Stopping the rehearsal", stderr)
         deadline = time.monotonic() + 30
-        while not (self.root / "rehearse-stopped").exists():
+        while not (self.root / "prove-stopped").exists():
             self.assertLess(time.monotonic(), deadline, "the host's harness was never stopped")
             time.sleep(0.1)
         cache = self.host / ".cache/cagents-release-rehearsal"
         while any(path.name.startswith("incoming-") for path in cache.iterdir()):
             self.assertLess(time.monotonic(), deadline, "the host kept the interrupted run's files")
             time.sleep(0.1)
-        (self.root / "rehearse-hangs").unlink()
+        (self.root / "prove-hangs").unlink()
         self.assertEqual(self.release("rehearse", "0.2.4").returncode, 0)
 
-    def test_a_root_the_hosts_shell_would_reparse_is_refused(self):
-        self.cut_signed()
-        self.env["CAGENTS_RELEASE_REHEARSAL_ROOT"] = str(self.root / "my rehearsal")
-        result = self.release("rehearse", "0.2.4")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("may hold only letters", result.stderr)
-        self.assertFalse((self.root / "rehearse.log").exists())
-
-    def test_a_staged_rehearsal_needs_no_signature_and_runs_the_cuts_upgrade(self):
+    def test_an_unsigned_cut_is_taken_with_the_hosts_own_key(self):
         self.bundle(self.fix)
         self.assertEqual(self.release("cut").returncode, 0)
-        refused = self.release("rehearse", "0.2.4")
-        self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("sign", refused.stderr)
-        result = self.release("rehearse", "0.2.4", "--staged")
+        result = self.release("rehearse", "0.2.4")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Rehearsing the staged update", result.stdout)
-        run, = [line for line in self.log("rehearse.log") if " run " in line]
-        self.assertTrue(run.endswith("--answer yes"), run)
-        self.assertIn("--staged and --from-draft are for rehearse", self.release("publish", "0.2.4", "--staged").stderr)
+        self.assertIn("0.2.4 isn't signed", result.stdout)
+        cache = self.host / ".cache/cagents-release-rehearsal"
+        self.assertEqual([line for line in self.log("calls.log") if line.startswith("rehearsal-key")], [
+            f"rehearsal-key trust --key {cache}/key/rehearsal --release {cache}/0.2.3 --output {cache}/trusting-0.2.3",
+            f"rehearsal-key sign --key {cache}/key/rehearsal --dir {cache}/cut-0.2.4"])
+        run, = self.log("prove.log")
+        self.assertIn(f"--install {cache}/trusting-0.2.3 ", run)
+        # The signature is the host's copy's alone.
+        self.assertFalse((self.root / "bundles/0.2.4/release-metadata.json.sig").exists())
+        self.assertIn("--from-draft is for rehearse", self.release("publish", "0.2.4", "--from-draft").stderr)
 
-    def test_a_failed_rehearsal_reports_what_regressed(self):
+    def test_a_failed_rehearsal_reports_what_regressed_and_keeps_the_evidence(self):
         self.cut_signed()
-        (self.root / "rehearse-outcome").write_text("FAIL\n")
+        self.prove_fails("the shell terminal is gone")
         result = self.release("rehearse", "0.2.4")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("the shell terminal is gone", result.stdout)
+        self.assertIn("terminal_lost: the shell terminal is gone", result.stdout)
         self.assertIn("did not pass", result.stderr)
+        failed = self.host / ".cache/cagents-release-rehearsal/failed-0.2.4"
+        self.assertIn(f"in {failed}", result.stderr)
+        self.assertEqual(sorted(path.name for path in failed.iterdir()), ["output.txt", "report.json"])
 
     def test_a_damaged_copy_or_download_is_refused(self):
         self.cut_signed()
         (self.root / f"bundles/0.2.4/cagents-0.2.4-{TARGET}.tar.gz").write_bytes(b"something else")
         result = self.release("rehearse", "0.2.4")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.log("rehearse.log"), [])
+        self.assertEqual(self.log("prove.log"), [])
 
     def test_a_damaged_cached_release_is_fetched_again(self):
         self.cut_signed()
@@ -2669,15 +2558,13 @@ exec /usr/bin/git "$@"
         self.assertIn("no rehearsal of v0.2.5's draft has passed", result.stderr)
         self.assertTrue(any(line.startswith("run list") for line in self.log("gh.log")))
 
-    def drafted(self, *, bundled_editor=False):
+    def drafted(self):
         """Tags a commit of trust generation 2 for Actions, pushes the tag as
         publish --actions does, and leaves the release the workflow would
         have signed as its draft, every file under its published name."""
         feed = self.repo / "src/update/feed.rs"
         feed.parent.mkdir(parents=True, exist_ok=True)
         feed.write_text("const GENERATION: usize = 2;\n")
-        if bundled_editor:
-            (self.repo / "crates/ceditor/build.rs").touch()
         sha = self.commit("feat(update): trust generations")
         self.git("push", "-q", "origin", "main")
         dist = self.bundle(sha)
@@ -2697,18 +2584,16 @@ exec /usr/bin/git "$@"
         return draft
 
     def test_a_draft_is_rehearsed_as_github_serves_it_and_its_pass_names_its_metadata(self):
-        draft = self.drafted(bundled_editor=True)
+        draft = self.drafted()
         result = self.release("rehearse", "0.2.4", "--from-draft")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Rehearsing the in-app update from 0.2.3 to 0.2.4 as drafted on GitHub", result.stdout)
-        run, = [line for line in self.log("rehearse.log") if " run " in line]
-        self.assertIn("--bundled-ceditor", run.split())
+        self.assertIn("Rehearsing the update from 0.2.3 to 0.2.4 as drafted on GitHub", result.stdout)
         # The host fetched what the updater reads of the draft; nothing went from here.
         self.assertIn("release download v0.2.4 -R CarsonBurke/cagents", "\n".join(self.log("gh.log")))
-        self.assertEqual((self.root / "rehearsed-archive").read_bytes(),
+        self.assertEqual((self.root / "proved-archive").read_bytes(),
                          (draft / f"cagents-0.2.4-{TARGET}.tar.gz").read_bytes())
         feed = self.host / ".cache/cagents-release-rehearsal/feed-0.2.4"
-        served = self.log("rehearse-feed.log")
+        served = self.log("prove-feed.log")
         self.assertIn(f"feed {feed} offers v0.2.4", served)
         self.assertEqual([line for line in served if " latest " in line],
                          [f"feed {feed} latest {name}" for name in ("release-metadata-2.json", "release-metadata-2.json.sig",
@@ -2719,16 +2604,15 @@ exec /usr/bin/git "$@"
         tagged = self.git("rev-parse", "v0.2.4^{commit}")
         self.assertEqual(passed[:3], [f"Rehearsed metadata: sha256 {digest}", "Rehearsed from: 0.2.3",
                                       f"Rehearsed harness: {tagged}"])
-        self.assertIn("Outcome: PASS", passed)
+        self.assertIn('"failures": []', "\n".join(passed))
         self.assertIn(f"run list -R CarsonBurke/cagents --workflow release.yml --branch v0.2.4 --event push --limit 1 "
                       f"--json databaseId,status,conclusion,url", self.log("gh.log"))
 
     def test_draft_can_use_a_descendant_harness_with_the_tagged_bundle(self):
         draft = self.drafted()
         tagged = self.git("rev-parse", "v0.2.4^{commit}")
-        # Both the trust generation and the editor capability change after the cut.
+        # The trust generation changes after the cut.
         (self.repo / "src/update/feed.rs").write_text("const GENERATION: usize = 3;\n")
-        (self.repo / "crates/ceditor/build.rs").touch()
         harness = self.commit("fix(rehearsal): support newer bundles")
         self.git("push", "-q", "origin", "main")
         metadata = draft / "release-metadata-2.json"
@@ -2740,18 +2624,16 @@ exec /usr/bin/git "$@"
         refused = self.release(*command)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn(f"release-metadata-2.json is not 0.2.4's from {tagged}", refused.stderr)
-        self.assertEqual(self.log("rehearse-heads.log"), [])
+        self.assertEqual(self.log("prove-heads.log"), [])
         metadata.write_bytes(signed_bytes)
 
         result = self.release(*command)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"Using harness {harness} for release commit {tagged}", result.stdout)
-        self.assertEqual(self.log("rehearse-heads.log"), [harness])
-        run, = [line for line in self.log("rehearse.log") if " run " in line]
-        self.assertNotIn("--bundled-ceditor", run.split())
+        self.assertEqual(self.log("prove-heads.log"), [harness])
         self.assertEqual(metadata.read_bytes(), signed_bytes)
         self.assertEqual(json.loads(signed_bytes)["source_commit"], tagged)
-        self.assertEqual((self.root / "rehearsed-archive").read_bytes(),
+        self.assertEqual((self.root / "proved-archive").read_bytes(),
                          (draft / f"cagents-0.2.4-{TARGET}.tar.gz").read_bytes())
         passed = (self.host / ".cache/cagents-release-rehearsal/passed-0.2.4.txt").read_text().splitlines()
         self.assertEqual(passed[:3], [f"Rehearsed metadata: sha256 {digest}", "Rehearsed from: 0.2.3",
@@ -2766,7 +2648,7 @@ exec /usr/bin/git "$@"
         result = self.release("rehearse", "0.2.4", "--from-draft", "--harness-commit", self.fix)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f"--harness {self.fix} must descend from v0.2.4", result.stderr)
-        self.assertEqual(self.log("rehearse.log"), [])
+        self.assertEqual(self.log("prove.log"), [])
 
     def test_harness_override_requires_a_full_descendant_commit_and_a_draft(self):
         self.drafted()
@@ -2778,14 +2660,14 @@ exec /usr/bin/git "$@"
             (("--from-draft", "--harness", "f" * 40), "does not name a local commit"),
             (("--from-draft", "--harness", self.fix), "must descend from v0.2.4"),
             (("--from-draft", "--harness", unmerged), "must be on origin/main"),
-            (("--staged", "--harness", self.fix), "requires rehearse --from-draft"),
+            (("--harness", self.fix), "requires rehearse --from-draft"),
         ):
             with self.subTest(options=options):
                 result = self.release("rehearse", "0.2.4", *options)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(error, result.stderr)
                 self.assertEqual(self.log("ssh.log"), ssh_calls)
-        self.assertEqual(self.log("rehearse.log"), [])
+        self.assertEqual(self.log("prove.log"), [])
 
     def test_a_draft_is_rehearsed_only_once_the_workflow_has_finished_it(self):
         self.drafted()
@@ -2804,7 +2686,7 @@ exec /usr/bin/git "$@"
                 result = self.release(*command)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(said, result.stderr)
-        self.assertEqual(self.log("rehearse.log"), [])
+        self.assertEqual(self.log("prove.log"), [])
         self.assertFalse(any(line.startswith("publish-release") for line in self.log("calls.log")))
 
     def test_draft_metadata_of_another_version_or_commit_is_not_rehearsed(self):
@@ -2817,7 +2699,7 @@ exec /usr/bin/git "$@"
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(f"release-metadata-2.json is not 0.2.4's from {self.git('rev-parse', 'v0.2.4^{commit}')}",
                           result.stderr)
-        self.assertEqual(self.log("rehearse.log"), [])
+        self.assertEqual(self.log("prove.log"), [])
 
     def test_the_state_of_the_release_is_read_not_guessed(self):
         self.drafted()
@@ -2865,7 +2747,7 @@ exec /usr/bin/git "$@"
     def test_a_failed_rehearsal_withdraws_an_earlier_pass(self):
         self.drafted()
         self.assertEqual(self.release("rehearse", "0.2.4", "--from-draft").returncode, 0)
-        (self.root / "rehearse-outcome").write_text("FAIL\n")
+        self.prove_fails("gone")
         self.assertNotEqual(self.release("rehearse", "0.2.4", "--from-draft").returncode, 0)
         self.assertIn("no rehearsal", self.release("publish", "0.2.4", "--actions", "--yes").stderr)
         self.assertFalse(any(line.startswith("publish-release") for line in self.log("calls.log")))
@@ -2875,7 +2757,6 @@ exec /usr/bin/git "$@"
         self.assertEqual(self.release("rehearse", "0.2.4", "--from-draft").returncode, 0)
         receipt = self.host / ".cache/cagents-release-rehearsal/passed-0.2.4.txt"
         lines = receipt.read_text().splitlines()
-        self.assertIn("Outcome: PASS", lines)
         (self.repo / "unmerged-harness").write_text("not on main\n")
         unmerged = self.commit("fix(rehearsal): unmerged harness")
         for harness, error in (
@@ -2891,13 +2772,12 @@ exec /usr/bin/git "$@"
                 self.assertIn(error, result.stderr)
                 self.assertFalse(any(line.startswith("publish-release") for line in self.log("calls.log")))
 
-    def test_rehearsing_a_draft_needs_the_draft_and_the_in_app_update(self):
+    def test_rehearsing_a_draft_needs_the_draft(self):
         self.bundle(self.fix)
         self.assertEqual(self.release("cut", "--actions").returncode, 0)
         refused = self.release("rehearse", "0.2.4", "--from-draft")
         self.assertIn("v0.2.4 has no draft release to rehearse", refused.stderr)
-        self.assertIn("drop --staged", self.release("rehearse", "0.2.4", "--from-draft", "--staged").stderr)
-        self.assertEqual(self.log("rehearse.log"), [])
+        self.assertEqual(self.log("prove.log"), [])
 
     def test_publish_in_actions_pushes_nothing_the_workflow_would_not_sign(self):
         self.bundle(self.fix)
@@ -3251,7 +3131,7 @@ exec /usr/bin/git "$@"
         self.assertRegex(result.stdout, r"v0\.2\.4 is out as a nightly, \d+ s after ship began\.\n")
         self.assertTrue(result.stdout.endswith("  scripts/release offer 0.2.4\n"), result.stdout)
         # The draft was not rehearsed, and nothing asks for that or talks to fw16.
-        self.assertFalse((self.root / "rehearse.log").exists())
+        self.assertFalse((self.root / "prove.log").exists())
         self.assertNotIn("rehearse", result.stdout)
         self.assertEqual(self.log("ssh.log"), [])
 

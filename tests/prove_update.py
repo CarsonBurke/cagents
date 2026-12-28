@@ -1049,6 +1049,8 @@ class Installed(unittest.TestCase):
         long = "chat-6 · Initial check for chat-6 [torture-prompt: init steps=2… — cagents"
         self.assertTrue(proof.same_title(long, "chat-6 · Initial check for chat-6… — cagents"))
         self.assertTrue(proof.same_title("a", "a"))
+        self.assertTrue(proof.same_title("chat-2 · Initial check steps=2… — cagents", "chat-2 · Initial check steps=2 — cagents"))
+        self.assertFalse(proof.same_title("chat-2 · Initial check steps=2 — cagents", "chat-2 · Initial check — cagents"))
         for other in ("chat-6 — cagents", "chat-5 · Initial check for chat-5… — cagents", "… — cagents", "cagents"):
             self.assertFalse(proof.same_title(long, other))
         windows = self.windows()

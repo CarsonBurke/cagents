@@ -651,69 +651,39 @@ fetches main's by itself, and pushing a tag any other way skips these checks.
    metadata. The temporary bundle is removed afterward.
 
 2. `mise run release -- rehearse VERSION` rehearses installed cagents updating
-   from the latest release to the signed cut, on the build host,
-   the way a person updates in the app. It uses the released commit's
-   `scripts/rehearse-update`
-   ([Rehearsing an update](development.md#rehearsing-an-update)):
+   from the latest release to the cut, on the build host, the way a person
+   updates in the app. It uses the released commit's `scripts/prove-update`
+   ([Proving updates](development.md#proving-updates)):
    - a private user with its own headless desktop installs the published
-     release;
-   - it opens three windows, one holding nothing, and seeds chats, agents, a
-     channel and terminals with a long-lived child;
-   - it also seeds a chat whose provider has already stopped when the
-     **published source tag** lists `ended-provider` in
-     `scripts/release-rehearsal-capabilities.txt`. That capability requires
-     both the stopped-provider lifecycle fix (#4832) and the checkpoint
-     verification fix (#3860). Before declaring the capability, verify
-     that the source reports the chat as exited or omits it from its live
-     inventory before the update begins, including when the provider
-     outlives the worker. Published 0.2.3 and 0.2.4 run the standard matrix
-     without that seed;
-   - when the published source tag still has the Permission reviewer's own
-     command (`crates/cagents-cli/src/control/permission_review.rs`, 0.2.9
-     through 0.2.12), it turns the reviewer on and has it decide a request
-     with `--permission-reviewer`. After the update, the built-in automation
-     must have carried the reviewer over and closed its agents. A source
-     without that command skips this seed;
-   - the published build's own updater finds the cut in a file feed made
-     from the cut bundle, checks its signature against the release keys, and
-     updates;
-   - it requires every pane, chat, agent and terminal to survive, NEW to
-     serve, the windows to reopen on NEW, and no reopened window to show
-     "Update failed" or "Update not installed";
-   - then, as after a reboot, it closes the windows, deliberately stops
-     NEW's daemon and reopens the windows. The update must still read
-     `Complete` with NEW serving. A note that saved panes could not
-     reconnect is expected for the seeded terminal and console panes after
-     this stop. The harness verifies that they survived the update before
-     it stops their daemon.
+     release, opens a window with a chat and a draft, and seeds chats of two
+     providers, a bot, channels and terminals;
+   - the published build's own updater finds the cut in a file feed, checks
+     its signature and updates while chats are in the middle of a turn, prompts
+     wait in their queues and commands go on;
+   - every prompt must run exactly once, every chat, bot, terminal, approval
+     and the draft must be there afterwards, and the window must follow to the
+     new version;
+   - then, as after a reboot, it closes the window, stops the service and
+     starts both again. Nothing may be lost, and the window must not show the
+     update as failed.
 
-   It takes about 12 minutes, plus the published release's download the
-   first time. Interrupting it stops the run on the host too. The options
-   it passes come from this checkout and the harness defaults to the cut
-   commit. A draft can select a later harness when testing a harness fix.
+   It takes about 5 minutes, plus the published release's download the
+   first time. Interrupting it stops the run on the host too. The harness
+   defaults to the cut commit. A draft can select a later harness when testing
+   a harness fix.
 
-   Either way the update must end `Complete` with no refusal. A reopened
-   window reports anything else as "Update failed" or "Update not installed",
-   even when the work survived. In the app it is the published build's worker
-   that writes that status, so a worker that refuses the cut's protocol after
-   a good install fails the rehearsal (#3877). With `--staged` it instead runs
-   the cut's own staged `cagents daemon upgrade`, which needs no signature.
+   A cut that isn't signed yet is rehearsed as well: `scripts/rehearsal-key`
+   signs the host's copy of its metadata with a key made there, and changes the
+   trusted key in a private copy of the published release. Nothing else differs,
+   and publishing still takes a release key's signature.
 
-   The rehearsal's private user goes in `/var/tmp/cr/release-VERSION` on the
-   host. If `/var/tmp` has a `.git` above it, such as the empty mountpoints
-   a sandbox masking `.git` leaves behind, it goes in `/dev/shm/cr` instead.
-   It takes about 700 MB and is removed once the rehearsal passes; the
-   report in `~/.cache/cagents-release-rehearsal/passed-VERSION.txt` records
-   the harness commit. An in-app pass also records the SHA-256 of the
-   metadata the update read and the release it updated from.
-   A later rehearsal of the version removes it as soon as it starts on the
-   host, so only the latest outcome stands. If a
-   `.git` appears above the root while the rehearsal runs, a failure says
-   so instead of reporting it as a regression, and you rehearse again. A
-   rehearsal that fails in `/var/tmp` keeps its report, records and
-   screenshots there until the next rehearsal of that version replaces them.
-   One that fails in `/dev/shm`, which is memory, keeps only its report and
-   screenshots, in `~/.cache/cagents-release-rehearsal/failed-VERSION`.
+   The report in `~/.cache/cagents-release-rehearsal/passed-VERSION.txt` on the
+   host begins with the SHA-256 of the metadata the update read, the release it
+   updated from and the harness commit. A later rehearsal of the version removes
+   it as soon as it starts, so only the latest outcome stands. One that fails
+   keeps its report and output in `failed-VERSION` beside it, and the private
+   user's files in the `root` its report names, until the version is rehearsed
+   again.
 3. `mise run release -- publish VERSION` asks you to type the version, then
    runs `scripts/publish-release --push-tag`. It checks the signature against
    the keys the tag lists, the metadata against every asset, the checksums,
@@ -949,10 +919,8 @@ next version instead.
 
 ### Rehearsing
 
-When the target release bundles Ceditor, `release rehearse` opens the installed
-editor after the upgrade. It checks that the window comes from the selected
-release and that the matching daemon stays running. This includes rehearsals of
-an Actions draft.
+`release rehearse` also opens the editor the new release bundles, after the update.
+Its window must come from that release, and the matching service must stay running.
 
 `mise run release -- feed 0.2.0 --feed DIR` adds the signed bundle to a file
 feed with GitHub's layout: `DIR/download/v0.2.0/` holds every asset and,
