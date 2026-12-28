@@ -2403,8 +2403,7 @@ async fn deleting_a_worktree_gives_up_a_chat_that_has_yet_to_start_in_it() {
             target: target.clone(),
             consent: Answer::clean().consent(false).unwrap(),
             cause: Cause::Chosen,
-            given_up: 0,
-            begun: false,
+            start: Default::default(),
             failure: None,
         },
     );
@@ -2448,8 +2447,7 @@ fn worktree_deletion_transport_failure_stays_visible_and_retryable() {
             started_at: Instant::now(),
             consent: Answer::clean().consent(false).unwrap(),
             cause: Cause::Chosen,
-            given_up: 0,
-            begun: false,
+            start: Default::default(),
             failure: None,
         },
     );
@@ -2485,8 +2483,7 @@ fn a_worktree_delete_waiting_on_sessions_releases_only_its_original_attempt() {
                 target: target.clone(),
                 consent: Answer::clean().consent(false).unwrap(),
                 cause: Cause::Chosen,
-                given_up: 0,
-                begun: false,
+                start: Default::default(),
                 failure: None,
             },
         );
@@ -2537,8 +2534,7 @@ fn a_held_worktree_delete_refused_for_a_changed_workspace_asks_again() {
             target: target.clone(),
             consent: Answer::clean().consent(false).unwrap(),
             cause: Cause::Chosen,
-            given_up: 0,
-            begun: false,
+            start: Default::default(),
             failure: None,
         },
     );
@@ -3333,7 +3329,9 @@ fn leaving_asks_about_worktrees_whose_candidates_are_still_being_dismissed() {
     assert!(!worktrees.iter().any(|it| app.project_ui.is_deleting(it.id)));
     let said = notices(&app);
     assert!(
-        said.contains("Kept 2 worktrees. You chose to close the window first."),
+        said.contains(
+            "Dismissed 2 candidates. Kept 2 worktrees. You chose to close the window first."
+        ),
         "{said}"
     );
 
@@ -3415,6 +3413,73 @@ fn a_deletion_given_up_while_a_session_starts_never_begins() {
         said.contains("was kept. You chose to switch devices first."),
         "{said}"
     );
+}
+
+/// Only a few deletions run at once. One that still waits for its turn hasn't
+/// begun, whatever the window did for it already.
+#[tokio::test]
+async fn a_deletion_given_up_while_it_waits_for_its_turn_never_begins() {
+    use cosmic::iced::futures::StreamExt;
+    let turns = worktree_deletion::every_deletion_turn().await;
+    for stays_before_its_turn in [false, true] {
+        let (mut app, _directory, project, [first, _]) = two_worktrees();
+        let target = app.project_target(project, Some(first.id)).unwrap();
+        let consent = Answer::clean().consent(false).unwrap();
+        let capture = app
+            .register_worktree_deletion(&target, consent, Cause::Chosen)
+            .unwrap();
+        let mut deletion = running(app.run_worktree_deletion(target, capture));
+        let waits = tokio::time::timeout(Duration::from_millis(100), deletion.next()).await;
+        assert!(waits.is_err(), "it has no turn");
+
+        app.give_up_unsent_changes(LeavingBy::Close);
+        if stays_before_its_turn {
+            app.keep_unsent_changes(LeavingBy::Close);
+        }
+        let start = app.project_ui.deletions[&first.id].start.clone();
+        assert_eq!(
+            start.begin(),
+            Err("You chose to close the window first."),
+            "stays before its turn: {stays_before_its_turn}"
+        );
+    }
+
+    // With its turn it ends, and the window says that the worktree stays.
+    let (mut app, _directory, project, [first, _]) = two_worktrees();
+    let target = app.project_target(project, Some(first.id)).unwrap();
+    let consent = Answer::clean().consent(false).unwrap();
+    let capture = app
+        .register_worktree_deletion(&target, consent, Cause::Chosen)
+        .unwrap();
+    let mut deletion = running(app.run_worktree_deletion(target, capture));
+    app.give_up_unsent_changes(LeavingBy::Close);
+    app.keep_unsent_changes(LeavingBy::Close);
+    drop(turns);
+    let answer = loop {
+        let step = deletion.next().await.expect("the deletion answers");
+        if let iced::runtime::Action::Output(cosmic::Action::App(message)) = step {
+            break message;
+        }
+    };
+    drop(app.update(answer));
+    assert!(!app.project_ui.is_deleting(first.id));
+    let said = notices(&app);
+    assert!(
+        said.contains("was kept. You chose to close the window first."),
+        "{said}"
+    );
+}
+
+/// One that the daemon was asked for goes on, so leaving asks about it again.
+#[test]
+fn a_begun_deletion_is_given_up_only_for_the_leaving_it_was_asked_for() {
+    let start = worktree_deletion::Start::default();
+    assert_eq!(start.begin(), Ok(()));
+    start.give_up(LeavingBy::Close);
+    assert!(start.given_up(LeavingBy::Close));
+    assert!(!start.given_up(LeavingBy::SwitchDevice));
+    start.keep(LeavingBy::Close);
+    assert!(!start.given_up(LeavingBy::Close));
 }
 
 /// Everything the app has said, the newest first.
@@ -4070,8 +4135,7 @@ fn stalled_worktree_deletion_becomes_retryable() {
             started_at: Instant::now() - Duration::from_secs(46),
             consent: Answer::clean().consent(false).unwrap(),
             cause: Cause::Chosen,
-            given_up: 0,
-            begun: false,
+            start: Default::default(),
             failure: None,
         },
     );
@@ -6473,7 +6537,13 @@ fn a_worktree_another_open_candidate_uses_stays_when_its_group_goes() {
     let confirmed = &app.candidates_selection_ui.confirmed;
     assert!(!confirmed.contains_key(&ids[0]) && confirmed.contains_key(&ids[1]));
 
-    drop(app.delete_dismissed_worktrees(ids.into(), "Dismissed 2 candidates".into(), None, false));
+    drop(app.delete_dismissed_worktrees(
+        ids.into(),
+        "Dismissed 2 candidates".into(),
+        None,
+        None,
+        false,
+    ));
     assert!(!app.project_ui.is_deleting(shared.id) && app.project_ui.is_deleting(own.id));
     let said = &app.status.as_ref().unwrap().message;
     assert!(

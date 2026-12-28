@@ -3869,6 +3869,10 @@ pub(super) mod tests {
                 .to_owned()
         };
         assert_eq!(text(&app), ">Dont!");
+        drop(app.update(Message::ChatUi(Action::ComposerUndo(drawn, false))));
+        assert_eq!(text(&app), "Dont!");
+        drop(app.update(Message::ChatUi(Action::ComposerUndo(drawn, true))));
+        assert_eq!(text(&app), ">Dont!");
         drop(app.update(Message::ChatUi(Action::Submit(
             drawn,
             chat::PromptMode::Send,

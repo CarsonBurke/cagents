@@ -12,6 +12,7 @@ use crate::{
     worktree_content::{Blocker, Verdict},
     worktree_deletion::{Confirmed, Content, Reply, Request, Review, SessionKind},
 };
+use std::sync::atomic::AtomicU8;
 
 /// Reviews and deletions this window has running at once. Each review reads a
 /// whole worktree, and the daemon refuses more removals than it can reserve,
@@ -23,6 +24,54 @@ static DELETIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 #[cfg(test)]
 pub(super) async fn every_review_turn() -> tokio::sync::SemaphorePermit<'static> {
     REVIEWS.acquire_many(4).await.unwrap()
+}
+
+/// The same for deletions, so that none is begun.
+#[cfg(test)]
+pub(super) async fn every_deletion_turn() -> tokio::sync::SemaphorePermit<'static> {
+    DELETIONS.acquire_many(4).await.unwrap()
+}
+
+/// How far a confirmed deletion is, shared with the task that waits to run it:
+/// the [ways](LeavingBy::mark) of leaving the person chose although it may not
+/// happen then, and [`Self::BEGUN`] once the daemon is asked for it.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Start(Arc<AtomicU8>);
+
+impl Start {
+    const BEGUN: u8 = 1 << 7;
+
+    pub(super) fn given_up(&self, leaving: LeavingBy) -> bool {
+        self.0.load(Ordering::Relaxed) & leaving.mark() != 0
+    }
+
+    /// Why it is not to begin any more, if the person gave it up.
+    pub(super) fn refusal(&self) -> Option<&'static str> {
+        project_ui::given_up_reason(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Notes that the daemon is asked for it now, unless it was given up.
+    pub(super) fn begin(&self) -> Result<(), &'static str> {
+        self.0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                (project_ui::given_up_reason(state).is_none()).then_some(state | Self::BEGUN)
+            })
+            .map(drop)
+            .map_err(|state| project_ui::given_up_reason(state).unwrap_or_default())
+    }
+
+    pub(super) fn give_up(&self, leaving: LeavingBy) {
+        self.0.fetch_or(leaving.mark(), Ordering::Relaxed);
+    }
+
+    /// The window stays after all. One that hadn't begun was given up for good:
+    /// the person was told that it won't happen.
+    pub(super) fn keep(&self, leaving: LeavingBy) {
+        // Nothing changes when it is refused.
+        let _ = (self.0).fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+            (state & Self::BEGUN != 0).then_some(state & !leaving.mark())
+        });
+    }
 }
 
 /// Runs blocking `work` once one of `turns` is free.
@@ -80,8 +129,10 @@ pub(super) async fn reviewed(
     .unwrap_or_else(|error| (Answer::unknown(&error.to_string()), None))
 }
 
-/// [`delete`], in its turn, with `after` on what it deleted.
+/// [`delete`], in its turn, with `after` on what it deleted. One given up by
+/// then is not asked for.
 pub(super) async fn deleted(
+    start: Start,
     subject: Subject,
     consent: Consent,
     cause: Cause,
@@ -95,6 +146,7 @@ pub(super) async fn deleted(
             &cause,
             crate::device_service::request_open_candidates,
         )?;
+        start.begin().map_err(Failure::reconfirm)?;
         let done = delete(&subject, &consent)?;
         after(&subject, &done);
         Ok(Box::new(done))

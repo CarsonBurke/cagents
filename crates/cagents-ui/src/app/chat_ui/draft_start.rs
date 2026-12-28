@@ -4156,21 +4156,23 @@ impl Cagents {
 
     /// `action` for the chat as it is now, where it was typed just as its chat
     /// came back. Dropped, the next Enter would send the message without it.
-    /// A caret move goes along, so that what follows it lands where it was
-    /// typed. A Send doesn't: it was for the connection it was pressed under.
-    fn follow_typing(&self, action: Action) -> Action {
-        match action {
-            Action::Composer(target, edit) => {
-                let target = match self.cards.get(&target.card) {
-                    Some(CardRuntime::Chat(runtime)) if runtime.typed_as == Some(target) => {
-                        runtime.target
-                    }
-                    _ => target,
-                };
-                Action::Composer(target, edit)
-            }
-            action => action,
+    /// What moves the caret or steps through the message goes along, so that
+    /// what follows lands where it was typed. A Send doesn't: it was for the
+    /// connection it was pressed under.
+    fn follow_typing(&self, mut action: Action) -> Action {
+        if let Action::Composer(target, _)
+        | Action::ComposerUp(target)
+        | Action::ComposerCursor(target, _)
+        | Action::ComposerUndo(target, _)
+        | Action::HistoryOlder(target)
+        | Action::HistoryNewer(target)
+        | Action::AcceptSuggestion(target, _) = &mut action
+            && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card)
+            && runtime.typed_as == Some(*target)
+        {
+            *target = runtime.target;
         }
+        action
     }
 
     pub(in crate::app) fn handle_chat_ui(&mut self, action: Action) -> Task<Message> {

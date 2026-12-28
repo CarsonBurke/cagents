@@ -539,9 +539,10 @@ impl Cagents {
             Effect::DeleteWorktrees {
                 dismissed,
                 text,
+                refused,
                 details,
                 warning,
-            } => self.delete_dismissed_worktrees(dismissed, text, details, warning),
+            } => self.delete_dismissed_worktrees(dismissed, text, refused, details, warning),
             Effect::Notice {
                 text,
                 details,

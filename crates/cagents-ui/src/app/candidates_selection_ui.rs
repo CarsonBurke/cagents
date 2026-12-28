@@ -345,13 +345,14 @@ impl Cagents {
 
     /// Deletes the worktrees the confirmation named for the candidates just
     /// dismissed, each once and through the checked deletion the sidebar
-    /// uses, then says how the dismissal went: `text`, and any worktree kept
-    /// because another open candidate uses it or the window no longer lists
-    /// it as it did.
+    /// uses, then says how the dismissal went: `text`, what the daemon
+    /// `refused`, and any worktree kept, as when another open candidate uses
+    /// it or the window no longer lists it as it did.
     pub(super) fn delete_dismissed_worktrees(
         &mut self,
         dismissed: Vec<CandidateId>,
-        text: String,
+        mut text: String,
+        refused: Option<String>,
         details: Option<String>,
         warning: bool,
     ) -> Task<Message> {
@@ -389,6 +390,12 @@ impl Cagents {
             }
         }
         // The dismissal's summary leads, with any worktree kept after it.
+        if !tasks.is_empty() {
+            text.push_str(", deleting their worktrees");
+        }
+        if let Some(refused) = refused {
+            text = format!("{text}. {refused}");
+        }
         let notice = match kept.first() {
             None if warning => TransientNotice::warning(Raised::Asked, text),
             None => TransientNotice::success(Raised::Asked, text),
