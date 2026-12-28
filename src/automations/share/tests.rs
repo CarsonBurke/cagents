@@ -127,6 +127,113 @@ fn every_kind_of_trigger_comes_back_as_it_was() {
     assert_eq!(there_and_back(&reviewer), expected);
 }
 
+/// People keep these files: what one says may not come to be read otherwise,
+/// whatever becomes of the names things are stored under.
+#[test]
+fn the_format_stays_as_it_is() {
+    let mut definition = definition();
+    definition.bot.extra_triggers = vec![
+        When::Schedule(Schedule {
+            pattern: SchedulePattern::Hourly { minute: 5 },
+            timezone: "UTC".into(),
+        }),
+        When::Schedule(Schedule {
+            pattern: SchedulePattern::Weekdays { hour: 3, minute: 4 },
+            timezone: "UTC".into(),
+        }),
+        When::Schedule(Schedule {
+            pattern: SchedulePattern::Weekly {
+                weekday: 7,
+                hour: 5,
+                minute: 6,
+            },
+            timezone: "UTC".into(),
+        }),
+        When::Schedule(Schedule {
+            pattern: SchedulePattern::Cron {
+                expression: "0 9 * * 1-5".into(),
+            },
+            timezone: "UTC".into(),
+        }),
+        When::PermissionPrompt {
+            scope: PromptScope::Project,
+        },
+        When::PullRequestMerged {
+            scope: PromptScope::Everywhere,
+        },
+        When::StewardQueue {
+            scope: PromptScope::Project,
+            at_once: 2,
+        },
+        When::External {
+            label: Some("CI".into()),
+        },
+        When::ShellCommand {
+            command: "true".into(),
+            interval_seconds: 90,
+            timeout_seconds: 7,
+        },
+    ];
+    definition.precheck = Some(crate::automations::Precheck {
+        command: "git fetch".into(),
+        timeout_seconds: 30,
+    });
+    definition.session_mode = SessionMode::Reuse;
+    definition.reuse_minutes = Some(45);
+    definition.agent.surface = Surface::Terminal;
+    definition.command = Some(CommandChoice {
+        id: Uuid::nil(),
+        name: "Look into".into(),
+        revision: None,
+        input: Some("flaky tests".into()),
+        question: Some("Which?".into()),
+    });
+    let file = json!({
+        "name": "Daily review",
+        "project": { "name": "web", "remote": "github.com/acme/web" },
+        "triggers": [
+            { "schedule": {
+                "pattern": { "daily": { "hour": 9, "minute": 0 } },
+                "timezone": "America/Vancouver",
+            } },
+            { "schedule": { "pattern": { "hourly": { "minute": 5 } }, "timezone": "UTC" } },
+            { "schedule": {
+                "pattern": { "weekdays": { "hour": 3, "minute": 4 } },
+                "timezone": "UTC",
+            } },
+            { "schedule": {
+                "pattern": { "weekly": { "weekday": 7, "hour": 5, "minute": 6 } },
+                "timezone": "UTC",
+            } },
+            { "schedule": {
+                "pattern": { "cron": { "expression": "0 9 * * 1-5" } },
+                "timezone": "UTC",
+            } },
+            { "permission_prompt": { "scope": "project" } },
+            { "pull_request_merged": { "scope": "everywhere" } },
+            { "steward_queue": { "scope": "project", "at_once": 2 } },
+            { "external": { "label": "CI" } },
+            { "shell_command": {
+                "command": "true",
+                "interval_seconds": 90,
+                "timeout_seconds": 7,
+            } },
+        ],
+        "instructions": "Review the changes.",
+        "command": { "name": "Look into", "input": "flaky tests", "question": "Which?" },
+        "precheck": { "command": "git fetch", "timeout_seconds": 30 },
+        "provider": "claude",
+        "model": "haiku",
+        "effort": "low",
+        "permission_mode": "plan",
+        "terminal": true,
+        "reuse_chat": { "idle_minutes": 45 },
+    });
+    let shared = Shared::new(&definition, Some(web()));
+    assert_eq!(serde_json::to_value(&shared).unwrap(), file);
+    assert_eq!(serde_json::from_value::<Shared>(file).unwrap(), shared);
+}
+
 #[test]
 fn a_file_holds_nothing_of_the_computer_it_was_made_on() {
     let mut definition = definition();

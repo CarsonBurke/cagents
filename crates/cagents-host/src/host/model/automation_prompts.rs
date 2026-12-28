@@ -90,6 +90,25 @@ pub(super) const DROP: &str = "DROP TABLE automation_prompt_decisions;
      DROP TABLE automation_prompt_opt_outs;
      DROP TABLE automation_builtins_added;";
 
+/// The automation of a linked computer that decided a prompt here, named as it
+/// was then.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct LinkedDecider {
+    pub(crate) peer: Uuid,
+    pub(crate) computer: String,
+    pub(crate) automation: Uuid,
+    pub(crate) name: String,
+}
+
+/// How a linked computer's decision is stored: as a [`Decision`], which is how
+/// the history reads it, that also says whose it was.
+#[derive(Serialize)]
+struct LinkedDecision<'a> {
+    #[serde(flatten)]
+    decision: &'a Decision,
+    linked: &'a LinkedDecider,
+}
+
 /// An automation that answers prompts now: enabled, started by
 /// [`When::PermissionPrompt`], and not held by an interrupted run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -449,6 +468,25 @@ impl Registry {
         record_decision(&self.db, decision)
     }
 
+    /// Records what an automation of the linked computer `by` decided about a
+    /// prompt here. The decision names no automation, since `by`'s may have the
+    /// ID of one here, as the built-in ones do.
+    pub(crate) fn record_linked_decision(
+        &self,
+        decision: Decision,
+        by: &LinkedDecider,
+    ) -> Result<(), String> {
+        let decision = Decision {
+            automation: None,
+            ..decision
+        };
+        let record = encode(&LinkedDecision {
+            decision: &decision,
+            linked: by,
+        })?;
+        insert_decision(&self.db, &decision, record)
+    }
+
     /// Records `decision` and, when `forget_settled` is given, removes that
     /// answered prompt from `automation_prompt_settled` in the same
     /// transaction so a crash or error never drops the settled fence before
@@ -474,8 +512,8 @@ impl Registry {
         tx.commit().map_err(|error| error.to_string())
     }
 
-    /// Decisions recorded within `retention_ms` of `now_ms`, newest first,
-    /// and whether every matching row could be read: false when one kept
+    /// What automations here decided within `retention_ms` of `now_ms`, newest
+    /// first, without what a linked computer's did, and whether every matching row could be read: false when one kept
     /// can't be parsed.
     pub(crate) fn recent_prompt_decisions(
         &self,
@@ -488,6 +526,7 @@ impl Registry {
             .prepare_cached(
                 "SELECT record FROM automation_prompt_decisions
                  WHERE at_ms > ?1
+                     AND NOT (json_valid(record) AND json_type(record, '$.linked') IS NOT NULL)
                  ORDER BY at_ms DESC, id DESC",
             )
             .and_then(|mut statement| {
@@ -1102,6 +1141,14 @@ fn ends_alike(message: &chat::asked::Message, prompt: &str) -> bool {
 }
 
 fn record_decision(db: &rusqlite::Connection, decision: &Decision) -> Result<(), String> {
+    insert_decision(db, decision, encode(decision)?)
+}
+
+fn insert_decision(
+    db: &rusqlite::Connection,
+    decision: &Decision,
+    record: String,
+) -> Result<(), String> {
     db.execute(
         "INSERT OR REPLACE INTO automation_prompt_decisions(id, automation, session, at_ms, record)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1110,7 +1157,7 @@ fn record_decision(db: &rusqlite::Connection, decision: &Decision) -> Result<(),
             decision.automation.map(|id| id.to_string()),
             decision.session.to_string(),
             decision.at_ms as i64,
-            encode(decision)?
+            record
         ],
     )
     .map_err(|error| error.to_string())?;

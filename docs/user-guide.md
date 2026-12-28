@@ -2025,9 +2025,10 @@ Without an ID, `export` writes all of them, up to 100 in a file. The file is JSO
 you can read. It says what each automation does: its name, project, triggers,
 instructions, first command, agent, model, effort and permissions. It leaves out
 accounts, history and the folders of your computer. The names and Git remotes of
-your projects are in it, and so are your instructions and commands as you wrote
-them, so read it before you give it to someone. If one can't be exported, the
-others are, and `export` says which it was and exits 4.
+your projects are in it, with the path of one on a server of your own, and so are
+your instructions and commands as you wrote them, so read it before you give it to
+someone. If one can't be exported, the others are, and `export` says which it was
+and exits 4.
 
 `import` adds every automation in the file, paused, and shows all that each would
 run. Read that before you enable one, above all if someone else wrote the file.
@@ -2040,8 +2041,9 @@ otherwise it keeps the instructions in the file.
 
 If some can't be saved, the others are kept, and `import` exits 4, says which
 failed and prints the command that tries them again. That adds nothing twice, and
-leaves alone what you changed or removed since. Importing a file anew adds
-its automations a second time. An agent can export the automations it can list,
+leaves alone what you changed or removed since. It is for the same file and
+folder: with another, its `--request-id` is refused. Importing a file anew adds its
+automations a second time. An agent can export the automations it can list,
 but it can't import or duplicate any.
 
 An agent can't create or change an automation. It can ask you to:

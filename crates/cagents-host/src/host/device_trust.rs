@@ -1061,19 +1061,30 @@ pub(in crate::host) fn computer_at(path: &Path, peer: uuid::Uuid) -> String {
         .unwrap_or_else(|| ANOTHER_COMPUTER.to_owned())
 }
 
+/// The automations of the linked computer `peer` that the record here lets
+/// answer prompts; `None` when it isn't linked.
+pub(in crate::host) fn prompt_deciders(
+    peer: uuid::Uuid,
+) -> Result<Option<Vec<Decider>>, ProtocolError> {
+    let store = read()?;
+    Ok(store
+        .peer(peer)
+        .map(|stored| stored.prompt_deciders.clone()))
+}
+
 /// The automation `automation` of the linked computer `peer`, while the record
 /// here lets it answer prompts.
 pub(in crate::host) fn prompt_decider(
     peer: uuid::Uuid,
     automation: uuid::Uuid,
 ) -> Result<Option<Decider>, ProtocolError> {
-    let store = read()?;
-    Ok(store.peer(peer).and_then(|stored| {
-        let mut deciders = stored.prompt_deciders.iter();
-        deciders
-            .find(|decider| decider.automation == automation)
-            .cloned()
-    }))
+    let mut deciders = prompt_deciders(peer)?.unwrap_or_default().into_iter();
+    Ok(deciders.find(|decider| decider.automation == automation))
+}
+
+/// The refusal of what only a linked computer can be given.
+pub(in crate::host) fn not_linked() -> ProtocolError {
+    denied("This computer is not linked to this device; link it again with `cagents device link`")
 }
 
 /// Whether the record here lets any linked computer answer prompts.
@@ -1099,9 +1110,7 @@ pub(in crate::host) fn set_prompt_deciders(
         return if deciders.is_empty() {
             Ok(())
         } else {
-            Err(denied(
-                "This computer is not linked to this device; link it again with `cagents device link`",
-            ))
+            Err(not_linked())
         };
     };
     if stored.prompt_deciders == deciders {
