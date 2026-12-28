@@ -3111,6 +3111,11 @@ exec /usr/bin/git "$@"
         self.assertIn("It still needs:\n  its files, which GitHub is not building yet\n\n", lacking.stdout)
         lacking = self.release("ship", "--dry-run", "--commit", self.feature)
         self.assertIn("  its tests, which GitHub has not started\n  its files, which GitHub is not building yet\n", lacking.stdout)
+        # What an earlier release left without a bundle has nothing to do with this one.
+        released = self.git("rev-parse", "v0.2.3^{commit}")
+        self.assertIn("Not taken: ", self.release("ship", "--dry-run").stdout)
+        self.qualified({released: True}, platforms=("linux",))
+        self.assertNotIn("Not taken: ", self.release("ship", "--dry-run").stdout)
         self.qualified({self.feature: None})
         self.building(self.fix)
         refused = self.release("ship", "--dry-run")

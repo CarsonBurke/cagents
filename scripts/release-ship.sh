@@ -69,19 +69,18 @@ prepare_ship() {
 # Why the newest candidates that main got after CHOSEN, or at all when that is
 # empty, are not taken. Those of a tagged version count only by name.
 print_passed_over() {
-    local rows=$1 verdicts=$2 chosen=$3 sha state reason shown=0
+    local rows=$1 verdicts=$2 chosen=$3 sha state reason version shown=0
     while IFS=$'\t' read -r sha state reason; do
         [[ $sha =~ ^[0-9a-f]{40}$ ]] || continue
         repository_git merge-base --is-ancestor "$sha" "$MAIN" 2>/dev/null || continue
         if [[ -n $chosen ]] && repository_git merge-base --is-ancestor "$sha" "$chosen"; then continue; fi
+        version=$(version_at "$sha" 2>/dev/null) || continue
+        if [[ -z $COMMIT ]] && grep -q "[[:space:]]refs/tags/v$version\$" <<< "$RELEASE_TAGS"; then continue; fi
         case $state in
             false) ;;
             *)
                 case $(jq -r --arg sha "$sha" '.verdicts[$sha]' <<< "$verdicts") in
-                    true)
-                        [[ -n $COMMIT ]] || continue
-                        reason="its version, $(version_at "$sha"), is tagged already"
-                        ;;
+                    true) reason="its version, $version, is tagged already" ;;
                     false) reason='its tests failed' ;;
                     *)
                         reason='its tests have not finished'
