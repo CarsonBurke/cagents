@@ -2721,6 +2721,66 @@ fn a_reused_agent_idle_past_its_reuse_time_stops_and_the_next_run_starts_anew() 
     assert_eq!(reused(), Some(second.agent));
 }
 
+/// The chat of an automation that answers prompts is started with its rules.
+/// Its first message only points to them.
+#[test]
+fn a_chat_that_answers_prompts_is_launched_with_its_rules() {
+    if isolated("a_chat_that_answers_prompts_is_launched_with_its_rules").is_some() {
+        return;
+    }
+    use crate::automations::{PromptScope, Trigger, When, prompts};
+    let (host, mut request, _) = fixture();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.permission_mode = prompts::read_only_mode(spec.provider).map(str::to_owned);
+    let mut definition = automation_fixture(&host, &request).definition;
+    definition.when = When::PermissionPrompt {
+        scope: PromptScope::Project,
+    };
+    let automation = crate::host::automations::service::create(&host, definition).unwrap();
+    let accepted = {
+        let registry = registry(&host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        let automation = registry
+            .set_event_automation_enabled(automation.id, automation.revision, true, true, now())
+            .unwrap();
+        registry
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                None,
+                Trigger::PermissionPrompts {
+                    request: uuid::Uuid::new_v4(),
+                    prompts: 1,
+                },
+                None,
+                false,
+                Some("## Session"),
+                now(),
+            )
+            .unwrap()
+            .accepted
+            .unwrap()
+    };
+    dispatch_accepted(&host, accepted.clone()).unwrap();
+    let run = settled(&host, accepted.run.id);
+    assert_eq!(run.state, State::Succeeded, "{run:?}");
+    let registry = registry(&host).unwrap();
+    let registry = registry.lock().unwrap();
+    let Some(HostedSession::Chat(session)) = registry.agent(run.agent).unwrap().session else {
+        panic!("it has a chat");
+    };
+    assert_eq!(
+        chat::instructions::of(&session.launch).as_deref(),
+        Some(prompts::standing(&request.prompt).as_str())
+    );
+    assert_eq!(
+        registry.agent_request(run.id).unwrap().prompt,
+        format!("{}\n\n## Session", prompts::REMINDER)
+    );
+}
+
 fn release_fixture(host: &SharedHost, run: &Run) {
     assert_eq!(reconcile_settled(host, run, false), Reconciliation::Idle);
     let registry = registry(host).unwrap();

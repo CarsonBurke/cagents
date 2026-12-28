@@ -52,6 +52,9 @@ thread_local! {
     /// Runs once an agent's mode was read and before it is saved.
     pub(super) static BEFORE_AGENT_MODE_IS_SAVED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Runs once the mode a process shows was read, before that counts.
+    pub(super) static BEFORE_A_SHOWN_MODE_COUNTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     /// Runs once the record of a conversation was read and names a narrower mode,
     /// before that counts.
     pub(super) static BEFORE_A_NARROWER_MODE_COUNTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -12957,13 +12960,10 @@ fn an_owed_mode_never_undoes_a_newer_narrower_one() {
     assert_eq!(handle.permission_mode().as_deref(), Some("manual"));
     let conversation = place(&chat.host, successor).unwrap().name;
     let modes = chat.host.services().owed_modes();
-    // It allows more, so the chat may go on there without it. The look after that
-    // notes which mode it has, so that another one counts as chosen there.
-    eventually("the chat going on without it", || {
-        chat.scan();
-        owed_mode(&chat.host, successor, &handle).is_none()
+    eventually("the provider refusing the older mode", || {
+        chat.root.join("setting-refused").exists()
     });
-    assert_eq!(owed_mode(&chat.host, successor, &handle), None);
+    // It allows more, so the chat may go on there without it.
     assert_eq!(modes.kept(&conversation).as_deref(), Some("acceptEdits"));
     {
         // Nothing gives it the older one meanwhile.
@@ -12986,6 +12986,43 @@ fn an_owed_mode_never_undoes_a_newer_narrower_one() {
     assert_eq!(handle.permission_mode().as_deref(), Some("plan"));
     assert_eq!(modes.kept(&conversation).as_deref(), Some("plan"));
     assert_eq!(chat.modes_given(), ["acceptEdits", "plan"]);
+}
+
+/// Two can look at a chat at once. The one that read its mode before another was
+/// chosen can be the last to note what it read.
+#[test]
+fn a_mode_read_before_another_was_chosen_never_takes_its_place() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_read_before_another_was_chosen_never_takes_its_place").is_some() {
+        return;
+    }
+    let chat = Limited::worked();
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    let conversation = place(&chat.host, id).unwrap().name;
+    let modes = chat.host.services().owed_modes();
+    owed_modes::owe(&chat.host, &conversation, Some("acceptEdits")).unwrap();
+    chat.choose_mode(id, "acceptEdits");
+    assert_eq!(owed_mode(&chat.host, id, &handle), None);
+    let (host, name, process) = (Arc::clone(&chat.host), conversation.clone(), handle.clone());
+    BEFORE_A_SHOWN_MODE_COUNTS.set(Some(Box::new(move || {
+        let held = host.services().owed_modes().hold(&name, CONFIRM).unwrap();
+        process
+            .try_command(Command::SetPermissionMode {
+                mode: "plan".into(),
+            })
+            .map_err(String::from)
+            .unwrap();
+        eventually("the mode changing", || {
+            process.permission_mode().as_deref() == Some("plan")
+        });
+        drop(held);
+        assert_eq!(owed_mode(&host, id, &process), None);
+        let modes = host.services().owed_modes();
+        assert_eq!(modes.kept(&name).as_deref(), Some("plan"));
+    })));
+    assert_eq!(owed_mode(&chat.host, id, &handle), None);
+    assert!(BEFORE_A_SHOWN_MODE_COUNTS.take().is_none());
+    assert_eq!(modes.kept(&conversation).as_deref(), Some("plan"));
 }
 
 /// The choice counts for the next account too, though only the daemon before

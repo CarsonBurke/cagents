@@ -2,34 +2,19 @@
 //! its form is, and what only suits the original stays with it.
 
 use super::*;
-use crate::automations::MAX_NAME_BYTES;
 
 impl State {
     pub(super) fn duplicate_of(&self, original: &Definition) -> Draft {
-        let name = copy_name(&original.name, |name| {
-            self.rows.iter().any(|row| row.name == name)
-        });
-        Draft::duplicate(&self.targets, &self.accounts, original, name)
+        let copy = original.duplicate(|name| self.rows.iter().any(|row| row.name == name));
+        Draft::duplicate(&self.targets, &self.accounts, &copy)
     }
 }
 
 impl Draft {
-    /// A new automation called `name` that does what `original` does. One that
-    /// began as a built-in is copied as an ordinary one, and neither the
-    /// channel its runs show in nor its place in the sidebar is taken along.
-    fn duplicate(
-        targets: &[TargetChoice],
-        accounts: &[AccountChoice],
-        original: &Definition,
-        name: String,
-    ) -> Self {
-        let mut copied = original.clone();
-        copied.name = name;
-        copied.builtin = None;
-        copied.bot.pinned = false;
-        copied.agent.target.placement = None;
+    /// A form for `copy`, which [`Definition::duplicate`] made.
+    fn duplicate(targets: &[TargetChoice], accounts: &[AccountChoice], copy: &Definition) -> Self {
         let mut draft = Self::new(targets, accounts, None);
-        draft.fill(&copied);
+        draft.fill(copy);
         // Only a saved automation keeps a folder or an account that is no
         // longer offered: here the person chooses another.
         if draft.targets.len() > targets.len() {
@@ -39,39 +24,12 @@ impl Draft {
             draft.gone_checkout = None;
         }
         if draft.account == DraftAccount::Gone {
-            draft.unlisted_account = copied.agent.account;
+            draft.unlisted_account = copy.agent.account.clone();
         }
         draft.refresh_timezone_matches();
         draft.baseline = Some(draft.values());
         draft
     }
-}
-
-/// `name` as the first copy of it that isn't `taken` is called: "Review copy",
-/// then "Review copy 2". A copy is copied under the name it was copied from.
-fn copy_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
-    let base = match name.rsplit_once(" copy") {
-        Some((base, "")) => base,
-        Some((base, number))
-            if number
-                .strip_prefix(' ')
-                .is_some_and(|number| number.parse::<u32>().is_ok()) =>
-        {
-            base
-        }
-        _ => name,
-    };
-    (1_u32..)
-        .map(|number| {
-            let suffix = match number {
-                1 => " copy".to_owned(),
-                _ => format!(" copy {number}"),
-            };
-            let room = base.floor_char_boundary(MAX_NAME_BYTES - suffix.len());
-            format!("{}{suffix}", base[..room].trim_end())
-        })
-        .find(|name| !taken(name))
-        .expect("fewer automations than numbers")
 }
 
 #[cfg(test)]
@@ -113,20 +71,6 @@ mod tests {
         state
     }
 
-    #[test]
-    fn a_copy_is_named_after_its_original_until_the_name_is_free() {
-        let named = |name: &str, taken: &[&str]| copy_name(name, |name| taken.contains(&name));
-        assert_eq!(named("Review", &[]), "Review copy");
-        assert_eq!(named("Review", &["Review copy"]), "Review copy 2");
-        assert_eq!(named("Review copy", &["Review copy"]), "Review copy 2");
-        let taken = ["Review copy", "Review copy 2"];
-        assert_eq!(named("Review copy 2", &taken), "Review copy 3");
-        assert_eq!(named("Edit copy text", &[]), "Edit copy text copy");
-        let long = "é".repeat(MAX_NAME_BYTES);
-        let copied = named(&long, &[]);
-        assert!(copied.len() <= MAX_NAME_BYTES && copied.ends_with("é copy"));
-    }
-
     /// A copy says what the original does and leaves what only suits that:
     /// its place, its pin, the built-in it began as, its history and its ID.
     /// Nothing is made until it is saved, and then it is paused.
@@ -134,6 +78,7 @@ mod tests {
     fn duplicating_fills_a_new_automation_and_saves_nothing() {
         let mut original = automation();
         original.enabled = true;
+        original.definition.account_chosen = true;
         original.definition.bot.pinned = true;
         original.definition.bot.extra_triggers = vec![When::External { label: None }];
         original.definition.precheck = Some(crate::automations::Precheck {
@@ -166,8 +111,9 @@ mod tests {
 
     #[test]
     fn a_folder_or_account_that_is_gone_is_left_to_choose() {
-        let original = automation();
-        let mut state = opened(original.clone(), false);
+        let mut original = automation();
+        original.definition.account_chosen = true;
+        let mut state = opened(original, false);
         state.update(Action::Duplicate);
         let draft = state.draft.as_ref().unwrap();
         assert!(draft.target.is_none() && draft.targets.is_empty());

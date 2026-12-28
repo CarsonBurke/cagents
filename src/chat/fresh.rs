@@ -4,7 +4,14 @@ use super::{Provider, Session};
 
 pub const CODEX_REASONING_EFFORT_KEY: &str = "model_reasoning_effort";
 
-/// The only Codex config override with an equivalent native fresh-thread field.
+/// Whether a Codex config override is one a native thread is given as a field
+/// of its own: the reasoning effort or its standing instructions. Neither
+/// changes what the thread may do.
+pub fn codex_config_carries(value: &str) -> bool {
+    codex_config_effort(value).is_some() || super::instructions::codex_config(value).is_some()
+}
+
+/// The reasoning effort a Codex config override sets, if it sets that.
 pub fn codex_config_effort(value: &str) -> Option<&str> {
     value
         .strip_prefix(CODEX_REASONING_EFFORT_KEY)
@@ -211,8 +218,11 @@ impl Session {
                         if provider == Provider::Codex && inline.is_some() && flag != "--remote" {
                             return None;
                         }
-                        if provider == Provider::Codex && matches!(flag, "--config" | "-c") {
-                            codex_config_effort(value)?;
+                        if provider == Provider::Codex
+                            && matches!(flag, "--config" | "-c")
+                            && !codex_config_carries(value)
+                        {
+                            return None;
                         }
                         if owned_address.as_ref().is_some_and(|address| {
                             flag == "--sock" || (flag == "--remote" && value != address)

@@ -64,6 +64,10 @@ pub(super) use resume_settings::{recorded_mode, unrecorded_since};
 /// configuration override.
 pub const REASONING_EFFORT_KEY: &str = crate::chat::fresh::CODEX_REASONING_EFFORT_KEY;
 
+/// The field that gives a thread its standing instructions as it is started or
+/// resumed; see [`crate::chat::instructions`].
+const INSTRUCTIONS: &str = "developerInstructions";
+
 /// The shortest directory suffix that distinguishes one same-name skill from
 /// its peers. A skill can declare a name different from its directory name.
 fn skill_source<'a>(path: &str, others: impl Iterator<Item = &'a str>) -> String {
@@ -643,10 +647,22 @@ fn create_inner(
                     start[key] = json!(value);
                 }
             }
-            "--config" | "-c" if launch.session_id.is_none() => {
+            "--config" | "-c" => {
                 let value = args.next().ok_or_else(|| {
                     super::SetupError::Invalid(format!("Missing value for Codex {arg}"))
                 })?;
+                // Codex keeps these with the thread it runs, not with the
+                // saved one, so they are said at every start of it. One that
+                // is already running keeps its own.
+                if let Some(text) = crate::chat::instructions::codex_config(value) {
+                    start[INSTRUCTIONS] = json!(text);
+                    continue;
+                }
+                // The exact thread is already configured, as with the options
+                // below.
+                if launch.session_id.is_some() {
+                    continue;
+                }
                 // Only an override with a typed `thread/start` equivalent is
                 // translated; any other key would silently change meaning.
                 let effort = crate::chat::fresh::codex_config_effort(value)
@@ -657,7 +673,7 @@ fn create_inner(
                     })?;
                 start["config"][REASONING_EFFORT_KEY] = json!(effort);
             }
-            "--profile" | "-p" | "--config" | "-c" | "--add-dir" | "--remote-auth-token-env"
+            "--profile" | "-p" | "--add-dir" | "--remote-auth-token-env"
                 if launch.session_id.is_some() =>
             {
                 // The exact thread is already configured on the shared
@@ -3988,6 +4004,51 @@ mod fresh_recipe_constructor_tests {
                 );
                 assert_eq!(saved, original);
             }
+        }
+    }
+
+    /// Codex has the instructions a launch gives in its own field for them, at
+    /// the start of a thread as at each resume of it, and never as a message.
+    #[test]
+    fn a_thread_is_started_and_resumed_with_the_instructions_of_its_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let text = "Refuse \"pushes\".\n--yolo";
+        let mut arguments: Vec<String> =
+            ["-a", "never", "-s", "read-only"].map(str::to_owned).into();
+        arguments.extend(
+            crate::chat::instructions::launch_arguments(crate::agent::Provider::Codex, text)
+                .unwrap(),
+        );
+        let saved = source(root.path(), arguments);
+        let fresh = saved.fresh_start().unwrap();
+        assert_eq!(fresh.launch.recipe.arguments, saved.launch.recipe.arguments);
+        for (launch, method) in [
+            (&fresh.launch, "thread/start"),
+            (&saved.launch, "thread/resume"),
+        ] {
+            let (_, mut adapter) =
+                create_with_listener_for_start(launch, root.path().join("own.sock")).unwrap();
+            let initialize = adapter.initialize_for_start().unwrap();
+            let opened = adapter.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":root.path().join("home/.codex")}})).unwrap();
+            let opened = answer_until_resume(
+                adapter.as_mut(),
+                opened,
+                &json!({"result":{"config":{},"origins":{}}}),
+            )
+            .unwrap();
+            let thread = opened
+                .writes
+                .iter()
+                .find(|frame| frame["method"] == method)
+                .unwrap_or_else(|| panic!("{method}: {:?}", opened.writes));
+            assert_eq!(thread["params"]["developerInstructions"], text);
+            assert_eq!(
+                serde_json::to_string(&opened.writes)
+                    .unwrap()
+                    .matches("Refuse")
+                    .count(),
+                1
+            );
         }
     }
 }

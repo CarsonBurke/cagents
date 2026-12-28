@@ -622,7 +622,7 @@ fn an_empty_list_says_what_it_lacks_and_where_there_is_work() {
     assert!(says(&state, "No agent is at work"));
     assert!(says(&state, "Show 3 candidates without an agent"));
     state.update(with());
-    assert!(says(&state, "No agent is on a pull request"));
+    assert!(says(&state, "No agent is at work"));
     assert!(says(&state, "Show 3 branches without an agent"));
     state.update(Action::ShowElsewhere);
     assert_eq!(shown(&state).len(), 6);
@@ -693,9 +693,16 @@ fn rows_hold_their_places_until_the_person_comes_back() {
 
 /// What a screen reader finds in the list as `state` draws it.
 fn accessible_nodes(state: &State) -> Vec<iced_accessibility::A11yNode> {
-    let work = work_ui::State::default();
+    accessible_nodes_with(state, &work_ui::State::default())
+}
+
+/// The same where the watch of the work has told `work`.
+fn accessible_nodes_with(
+    state: &State,
+    work: &work_ui::State,
+) -> Vec<iced_accessibility::A11yNode> {
     let health = crate::daemon_health::State::Responsive;
-    nodes_of(state.view(&work, false, &health))
+    nodes_of(state.view(work, false, &health))
 }
 
 fn nodes_of<Message>(mut element: Element<'_, Message>) -> Vec<iced_accessibility::A11yNode> {
@@ -773,11 +780,11 @@ fn the_rows_are_options_the_keyboard_moves_through_and_keep_their_node() {
     }));
 }
 
-/// Beneath its title a row says what holds its work up before what it is
-/// about, and only while GitHub's word on it is recent. A screen reader
+/// Beneath its title a row says what its work is about, and beside that what
+/// holds it up, only while GitHub's word on it is recent. A screen reader
 /// hears the row as it is drawn.
 #[test]
-fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
+fn a_row_says_what_holds_its_work_up_beside_what_it_is_about() {
     let name = |item: &Item| {
         let state = viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
         accessible_nodes(&state)
@@ -825,7 +832,10 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     });
     let failing = name(&item);
     assert!(
-        failing.contains("#48, 2 checks fail, Checks: 2 failing, 3 passed, 3 files"),
+        failing.contains(
+            "#48, Labels stay upright while the map turns., 2 checks fail, \
+             Checks: 2 failing, 3 passed, 3 files"
+        ),
         "{failing}"
     );
     // GitHub was asked whether it conflicts, and doesn't know yet.
@@ -835,7 +845,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     let checking = name(&item);
     assert!(
         checking.contains(
-            "#48, 2 checks fail, Checks: 2 failing, 3 passed, Checking for merge conflicts, "
+            ", 2 checks fail, Checks: 2 failing, 3 passed, Checking for merge conflicts, "
         ),
         "{checking}"
     );
@@ -844,7 +854,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     });
     let conflicting = name(&item);
     assert!(
-        conflicting.contains("#48, Has merge conflicts, Checks: 2 failing, 3 passed, 3 files"),
+        conflicting.contains("turns., Has merge conflicts, Checks: 2 failing, 3 passed, 3 files"),
         "{conflicting}"
     );
     set(&mut item, |pull_request| {
@@ -853,7 +863,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     });
     let reviewed = name(&item);
     assert!(
-        reviewed.contains("#48, Changes requested, Checks: 2 failing, 3 passed, 3 files"),
+        reviewed.contains("turns., Changes requested, Checks: 2 failing, 3 passed, 3 files"),
         "{reviewed}"
     );
     set(&mut item, |pull_request| {
@@ -870,7 +880,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     }];
     let asking = name(&item);
     assert!(
-        asking.contains("#48, Waiting for your answer, Has merge conflicts, Checks: "),
+        asking.contains("turns., Waiting for your answer, Has merge conflicts, Checks: "),
         "{asking}"
     );
 
@@ -914,7 +924,10 @@ fn a_row_says_first_that_a_comment_has_not_arrived() {
     );
     state.comment_answered(comment, Ok(()));
     let name = row_name(&state);
-    assert!(name.contains("#48, Has merge conflicts, "), "{name}");
+    assert!(
+        name.contains("#48, Your comment was sent, Has merge conflicts, "),
+        "{name}"
+    );
 }
 
 /// A chat nobody asked to stop, as the daemon says it.
@@ -943,7 +956,11 @@ fn halted_rows(state: &State) -> Vec<String> {
 }
 
 fn row_name(state: &State) -> String {
-    accessible_nodes(state)
+    row_name_with(state, &work_ui::State::default())
+}
+
+fn row_name_with(state: &State, work: &work_ui::State) -> String {
+    accessible_nodes_with(state, work)
         .iter()
         .find(|node| node.node().role() == Role::ListBoxOption)
         .and_then(|node| node.node().label().map(str::to_owned))
@@ -3934,8 +3951,8 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
         "Worktrees",
         "Candidates",
         "Only what an agent is on, 1 candidate",
-        "Only here, no pull request yet, 3 candidates",
-        "Pull requests, 1 candidate",
+        "Only branches without a pull request, 3 candidates",
+        "Open pull requests and agents at work, 1 candidate",
     ] {
         assert!(header.iter().any(|name| name == expected), "{header:?}");
     }
@@ -3944,7 +3961,302 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
         1_200.0,
         &widths,
     );
-    assert_eq!(selection, ["Select all 4", "Dismiss…", "Clear selection",]);
+    assert_eq!(selection, ["Clear selection", "Select all 4", "Dismiss…"]);
+
+    // With all there is to offer, each says how many it is about.
+    state.set_steward(Some(Arc::default()));
+    state.update(Action::SelectAll);
+    let view = list::View {
+        state: &state,
+        work: &work,
+        modal_open: false,
+        daemon_health: &crate::daemon_health::State::Responsive,
+    };
+    let selection = assert_controls_whole(
+        || view.selection_bar().expect("rows are selected"),
+        1_200.0,
+        &widths,
+    );
+    assert_eq!(
+        selection,
+        [
+            "Clear selection",
+            "Dismiss 1 filed for review…",
+            "Steward",
+            "Steward and merge",
+            "Delete 2 worktrees…",
+        ]
+    );
+}
+
+/// The pull requests of others are no work of the person's, but those that
+/// wait for their review are a press or two away, whatever project they are in.
+#[test]
+fn the_list_leads_to_the_pull_requests_that_wait_for_a_review() {
+    let mut state = viewing(two_projects(), Vec::new());
+    let review = |name: &str, number| Review {
+        project: format!("/{name}/.git").into(),
+        number,
+        title: format!("{name} {number}"),
+        url: format!("https://github.com/fixture/{name}/pull/{number}"),
+    };
+    state.facts.reviews = vec![review("atlas", 1), review("comet", 2), review("comet", 3)];
+    let all = "3 pull requests wait for your review";
+    assert!(says(&state, all));
+
+    state.update(Action::ReviewsMenu(true));
+    assert_eq!(state.menu, Some(REVIEWS_CONTROL_ID));
+    let work = work_ui::State::default();
+    let view = list::View {
+        state: &state,
+        work: &work,
+        modal_open: false,
+        daemon_health: &crate::daemon_health::State::Responsive,
+    };
+    let choices = nodes_of(view.review_choices(state.reviews().collect()));
+    let names: Vec<_> = choices
+        .iter()
+        .filter(|node| node.node().role() == Role::Button)
+        .filter_map(|node| node.node().label().map(str::to_owned))
+        .collect();
+    assert_eq!(names, ["atlas 1", "comet 2", "comet 3"]);
+    let opened = state.update(Action::OpenReview(review("comet", 3)));
+    assert!(
+        matches!(
+            &opened[..],
+            [Effect::Board(work_ui::Effect::OpenPullRequest {
+                number: 3,
+                ..
+            })]
+        ),
+        "{opened:?}"
+    );
+    assert_eq!(state.menu, None);
+
+    state.update(Action::Project(Some("/atlas/.git".into())));
+    assert!(says(&state, "1 pull request waits for your review"));
+    assert!(!says(&state, all));
+
+    // Above a list still being read it would move what comes.
+    let mut unread = State::default();
+    unread.facts.reviews = vec![review("atlas", 1)];
+    assert!(!says(&unread, "1 pull request waits for your review"));
+}
+
+/// An agent on what is no work yet is listed for as long as it is at work or
+/// needs the person, by what the window knows of it rather than what its
+/// provider last reported.
+#[test]
+fn what_an_agent_needs_is_told_by_its_standing() {
+    use crate::agent::standing::{Failure, Standing as Doing};
+    for (reported, standing, says) in [
+        (ActivityState::Working, None, Some("an agent is working")),
+        (
+            ActivityState::Question,
+            None,
+            Some("Waiting for your answer"),
+        ),
+        (
+            ActivityState::Idle,
+            Some(Doing::Approval),
+            Some("Waiting for your permission"),
+        ),
+        (
+            ActivityState::Idle,
+            Some(Doing::Failed(Failure::Crashed)),
+            Some(Failure::Failed.label()),
+        ),
+        (
+            ActivityState::Idle,
+            Some(Doing::Limited),
+            Some("Out of usage"),
+        ),
+        (ActivityState::Idle, None, None),
+    ] {
+        let mut item = branch("atlas", "idea", "idea", 1);
+        item.comparison.as_mut().unwrap().ahead = 0;
+        item.sessions = vec![work::Session {
+            id: session(7),
+            provider: Some(Provider::Claude),
+            title: None,
+            state: reported,
+            background: None,
+            standing,
+        }];
+        let mut state = viewing(board(&["atlas"], vec![item]), Vec::new());
+        state.update(Action::PullRequests(PullRequestFilter::With));
+        assert_eq!(state.counts.open, shown(&state).len(), "{standing:?}");
+        let Some(words) = says else {
+            assert!(shown(&state).is_empty(), "{standing:?}");
+            continue;
+        };
+        assert_eq!(shown(&state).len(), 1, "{standing:?}");
+        let name = row_name(&state);
+        assert!(name.contains(words), "{standing:?}: {name}");
+        state.update(Action::Step(ListStep::Next));
+        let opens = state.update(Action::OpenCurrent);
+        assert!(
+            matches!(opens[..], [Effect::OpenChat(chat)] if chat == session(7)),
+            "{standing:?}: {opens:?}"
+        );
+    }
+}
+
+/// An agent that waits for the person is listed wherever it is, with its chat
+/// a key away, and one at work in a new worktree before it changes anything.
+/// What it is in is no work, and can't be deleted from under it.
+#[test]
+fn an_agent_is_listed_where_there_is_no_work_yet() {
+    let doing = |name: &str, state| {
+        let mut item = branch("atlas", name, name, 1);
+        item.comparison.as_mut().unwrap().ahead = 0;
+        item.sessions = vec![work::Session {
+            id: session(7),
+            provider: Some(Provider::Claude),
+            title: None,
+            state,
+            background: None,
+            standing: None,
+        }];
+        item
+    };
+    let on_main = |state| {
+        let mut item = doing("main", state);
+        item.worktree.as_mut().unwrap().primary = true;
+        item
+    };
+    let dismissed = |state| {
+        let mut item = doing("again", state);
+        item.comparison.as_mut().unwrap().ahead = 2;
+        item
+    };
+    let filed = Candidate {
+        project: "/atlas/.git".into(),
+        branch: "again".into(),
+        state: CandidateState::Discarded,
+        ..candidate(1, "Dismissed", NOW)
+    };
+    let list = |item| viewing(board(&["atlas"], vec![item]), vec![filed.clone()]);
+    for (item, waits) in [
+        (on_main(ActivityState::Approval), true),
+        (doing("idea", ActivityState::Approval), true),
+        (dismissed(ActivityState::Approval), true),
+        (doing("idea", ActivityState::Working), false),
+    ] {
+        let mut state = list(item);
+        assert_eq!(shown(&state).len(), 1);
+        assert!(!state.rows[0].is_finished());
+        let name = row_name(&state);
+        assert_eq!(
+            name.contains("Waiting for your permission"),
+            waits,
+            "{name}"
+        );
+        assert!(state.items().is_empty(), "it is no work to have looked at");
+
+        state.update(Action::Step(ListStep::Next));
+        let opens = state.key(&pressing("c", Modifiers::empty()));
+        assert_eq!(
+            matches!(opens, Some(Action::OpenChat(chat)) if chat == session(7)),
+            waits
+        );
+        let opens = state.update(Action::OpenCurrent);
+        assert!(matches!(opens[..], [Effect::OpenChat(chat)] if chat == session(7)));
+        let card = state.rows[0].card.clone();
+        let opens = state.update(Action::OnRow(card, RowCommand::OpenChat));
+        assert!(matches!(
+            opens[..],
+            [Effect::Board(work_ui::Effect::FocusSession(chat))] if chat == session(7)
+        ));
+        state.set_steward(Some(Arc::default()));
+        state.update(Action::SelectAll);
+        assert_eq!(picked(&state).len(), 1);
+        assert_eq!(state.clearable().count(), 0);
+        assert_eq!(state.stewardable().count(), 0);
+        assert!(says(&state, "An agent is still there"));
+    }
+    assert!(shown(&list(on_main(ActivityState::Working))).is_empty());
+    assert!(shown(&list(dismissed(ActivityState::Working))).is_empty());
+}
+
+/// A row says what became of the problems sent back to its agent, in the words
+/// of `cagents work`, unless it says as much another way.
+#[test]
+fn a_row_says_what_became_of_the_problems_sent_back_to_its_agent() {
+    use crate::{
+        steward_ui::test_support::entry,
+        work::holders::{SendBack, SentBack},
+    };
+    use steward::{Queue, State as Stage};
+
+    let mut item = branch("atlas", "feat/labels", "wip", 2);
+    item.summary = Some("Labels stay upright.".to_owned());
+    item.pull_request = Some(pull_request(48, "Labels"));
+    let told = |became: SendBack| {
+        let mut work = work_ui::State::default();
+        work.update(work_ui::Action::Watched(
+            work.watch_generation(),
+            work_ui::Watch::SentBack(vec![SentBack {
+                project: "/atlas/.git".into(),
+                number: 48,
+                state: became,
+            }]),
+        ));
+        work
+    };
+    let fails = SendBack::Fails {
+        check: "test".into(),
+        tries: 2,
+    };
+    let needs_you = "Needs you: `test` still fails after two tries";
+    let row = |item: &Item| viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+    let sent = row_name_with(&row(&item), &told(SendBack::Sent));
+    assert!(
+        sent.contains(", Labels stay upright., Sent back to its agent, "),
+        "{sent}"
+    );
+    let stuck = row_name_with(&row(&item), &told(fails.clone()));
+    assert!(stuck.contains(&format!(", {needs_you}, ")), "{stuck}");
+
+    // What is being stewarded, or will be, doesn't need the person yet.
+    let stewarded = |stage| {
+        let mut state = row(&item);
+        state.set_steward(Some(Arc::new(Queue {
+            entries: vec![entry(ItemRef::of(&item), stage)],
+        })));
+        state
+    };
+    for stage in [Stage::Queued, Stage::Running, Stage::NeedsMe] {
+        let taken = row_name_with(&stewarded(stage), &told(fails.clone()));
+        assert!(!taken.contains("Needs you:"), "{taken}");
+    }
+    let runs = row_name_with(&stewarded(Stage::Running), &told(SendBack::Sent));
+    assert!(!runs.contains("Sent back"), "{runs}");
+    let failed = row_name_with(&stewarded(Stage::Failed), &told(fails.clone()));
+    assert!(failed.contains(needs_you), "{failed}");
+
+    // Its agent says it, there and stopped or waiting.
+    let mut at_work = item.clone();
+    let agent = |state| work::Session {
+        id: session(2),
+        provider: Some(Provider::Claude),
+        title: None,
+        state,
+        background: None,
+        standing: None,
+    };
+    at_work.sessions = vec![agent(ActivityState::Idle)];
+    let mut stopped = row(&at_work);
+    stopped.set_halts(HashMap::from([(session(2), cut_off(None))]));
+    let name = row_name_with(&stopped, &told(SendBack::AgentCutOff));
+    assert!(name.contains(", Cut off. "), "{name}");
+    assert!(!name.contains("Needs you"), "{name}");
+    let name = row_name_with(&stopped, &told(fails.clone()));
+    assert!(name.contains(needs_you), "{name}");
+    at_work.sessions = vec![agent(ActivityState::Approval)];
+    let asks = row_name_with(&row(&at_work), &told(fails));
+    assert!(asks.contains("Waiting for your permission"), "{asks}");
+    assert!(!asks.contains("Needs you"), "{asks}");
 }
 
 #[test]

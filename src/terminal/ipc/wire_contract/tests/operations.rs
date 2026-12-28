@@ -68,6 +68,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         CheckoutChannel,
         CommandJson,
         DaemonShutdownWaiting,
+        DevicePrompts,
         EndCodexForChat,
         HostedChat,
         InterruptAgent,

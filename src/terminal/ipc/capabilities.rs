@@ -144,6 +144,7 @@ pub enum Capability {
     /// own.
     BotAutomations,
     AutomationDiscardFound,
+    DevicePrompts,
 }
 
 impl Capability {
@@ -255,6 +256,7 @@ impl Capability {
         Self::ChatResumesAfterStop,
         Self::BotAutomations,
         Self::AutomationDiscardFound,
+        Self::DevicePrompts,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -370,6 +372,7 @@ impl Capability {
             Self::ChatResumesAfterStop => "chat.resumes_after_stop.v1",
             Self::BotAutomations => "automation.bots.v1",
             Self::AutomationDiscardFound => "automation.discard_found.v1",
+            Self::DevicePrompts => "device.prompts.v1",
         }
     }
 
