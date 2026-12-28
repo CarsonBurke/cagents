@@ -21,6 +21,8 @@ agents has:
   and one with nothing but uncommitted changes;
 - pull requests that pass, fail, wait for review, are approved, need changes
   or are drafts, some whose branch is only on GitHub;
+- two of a teammate's pull requests that wait for the user's review;
+- a worktree with nothing in it yet, for an agent that has only started;
 - branches nobody has touched for weeks, `--leftovers` in each project (40);
 - more filed branches, `--more` in each project (none), for a list at the
   scale of someone who files all their agents' work;
@@ -238,6 +240,7 @@ UNFILED = {
     ],
     "comet": [
         ("spike/synonyms", [], 3 * HOUR, 2),
+        ("idea/ranking-notes", [], 1 * HOUR, 0),
         ("feat/saved-searches",
          ["Let people save a search\n\nSaved searches sit above the box and run again with one press."],
          30 * HOUR, 0),
@@ -250,7 +253,8 @@ UNFILED = {
 # only GitHub has. `lines` are those it adds and removes, and `files` how many
 # it changes; a promoted candidate's are its branch's own. `body` is its
 # description, by default what the promoted candidate says, and `opened` how
-# long before its update it was opened.
+# long before its update it was opened. `author` is another's login, and
+# `asked` how many times they asked the user to review it.
 PULL_REQUESTS = {
     "atlas": [
         (52, "Drop the unused projection shim", None, 5 * HOUR, {"review": "APPROVED"}),
@@ -273,6 +277,12 @@ PULL_REQUESTS = {
                   "numbers back."}),
         (39, "Cache geocoder misses for a minute", "fix/geocoder-misses", 4 * DAY,
          {"state": "MERGED", "body": "An address nobody can find is looked up once a minute at most."}),
+        (51, "Draw contour lines from the elevation grid", "contour-lines", 9 * HOUR,
+         {"here": False, "author": "teammate", "asked": 1, "review": "REVIEW_REQUIRED",
+          "lines": (268, 40), "files": 6, "body": "Contours are drawn every 20 m, and labelled every 100 m."}),
+        (47, "Sign tile addresses that expire", "signed-tiles", 30 * HOUR,
+         {"here": False, "author": "teammate", "asked": 1, "review": "REVIEW_REQUIRED",
+          "lines": (91, 7), "files": 3, "body": "An address stops working an hour after it was given out."}),
     ],
     "beacon": [
         (61, "Expire idempotency keys after a day", None, 2 * DAY, {"state": "MERGED"}),
@@ -518,7 +528,8 @@ def seed(project, number, title, head, age, how):
         "headRefOid": git(project, "rev-parse", head) if here else
                       hashlib.sha1(head.encode()).hexdigest(),
         "baseRefName": "main", "headRepositoryOwner": {"login": OWNER},
-        "headRepository": {"name": project.name}, "author": {"login": "fixture"},
+        "headRepository": {"name": project.name}, "author": {"login": how.get("author", "fixture")},
+        "fixtureReviewRequests": how.get("asked", 0),
         "createdAt": when(age + how.get("opened", 3 * HOUR)), "updatedAt": updated,
         "url": f"{remote}/pull/{number}", "labels": [], "mergeable": mergeable,
         "mergeStateStatus": "CLEAN" if mergeable == "MERGEABLE" else "DIRTY",

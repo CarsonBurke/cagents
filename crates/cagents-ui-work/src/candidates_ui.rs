@@ -52,7 +52,7 @@ use crate::{
     design,
     interaction::{Ends, ListStep, latin_key},
     live_read::{LiveRead, Ticket},
-    model::{ChannelId, TerminalId},
+    model::{ChannelId, ProjectId, TerminalId},
     settings::PullRequestFilter,
     sidebar::{AttentionState, RowDeletion, SidebarProject},
     steward_ui,
@@ -158,6 +158,18 @@ pub struct Facts {
     pub worktrees: HashSet<PathBuf>,
     /// The picture of each project that has one, by its key.
     pub avatars: HashMap<PathBuf, iced::advanced::image::Handle>,
+    /// The projects with pull requests that wait for the person's review, in
+    /// the sidebar's order.
+    pub reviews: Vec<Reviews>,
+}
+
+/// The pull requests of a project that wait for the person's review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reviews {
+    pub project: ProjectId,
+    /// The project's key.
+    pub repository: PathBuf,
+    pub count: usize,
 }
 
 impl Facts {
@@ -172,6 +184,14 @@ impl Facts {
                 facts
                     .avatars
                     .insert(project.repository.clone(), avatar.clone());
+            }
+            let count = project.reviews_requested();
+            if count > 0 {
+                facts.reviews.push(Reviews {
+                    project: project.id,
+                    repository: project.repository.clone(),
+                    count,
+                });
             }
             for worktree in &project.worktrees {
                 facts.worktrees.insert(worktree.path.clone());
@@ -333,6 +353,9 @@ pub enum Action {
     /// Shows the work that the choices in the header leave out: see
     /// [`State::elsewhere`].
     ShowElsewhere,
+    /// Opens a project's pull requests, some of which wait for the person's
+    /// review.
+    Reviews(ProjectId),
     /// Lists the rows one line at the end is for, or folds them away.
     Fold(Fold, bool),
     /// Escape closed an open menu: focus goes back to what opened it.
@@ -461,6 +484,7 @@ impl Action {
 /// What a row's menu offers besides stewarding: the places its work is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowCommand {
+    OpenChat,
     OpenWorktree,
     OpenOnGitHub,
     OpenLinearIssue,
@@ -468,7 +492,8 @@ pub enum RowCommand {
 }
 
 impl RowCommand {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
+        Self::OpenChat,
         Self::OpenWorktree,
         Self::OpenOnGitHub,
         Self::OpenLinearIssue,
@@ -479,6 +504,9 @@ impl RowCommand {
     fn effect(self, item: &crate::work::Item) -> Option<work_ui::Effect> {
         use work_ui::Effect;
         match self {
+            Self::OpenChat => (work_ui::urgent_sessions(item).into_iter())
+                .find(|session| session.is_agent())
+                .map(|session| Effect::FocusSession(session.id)),
             Self::OpenWorktree => Some(Effect::OpenWorktree {
                 project: item.project.clone(),
                 path: item.worktree.as_ref()?.path.clone(),
@@ -512,6 +540,8 @@ pub enum Effect {
     Work(Box<work_ui::Action>),
     /// Do with work of the board what the board does with it.
     Board(work_ui::Effect),
+    /// Open this project's pull requests.
+    Reviews(ProjectId),
     /// Remember the pull request filter.
     SavePullRequestFilter(PullRequestFilter),
     /// Read the daemon's revision of the candidates and, unless it is the
@@ -967,7 +997,7 @@ impl State {
     pub fn items(&self) -> Vec<ItemRef> {
         self.rows
             .iter()
-            .filter(|row| !row.is_finished())
+            .filter(|row| row.is_work())
             .filter_map(|row| Some(look_name(row, self.item(row)?)))
             .collect()
     }
@@ -977,7 +1007,7 @@ impl State {
     fn find_unread(&mut self) {
         let mut unread = HashSet::new();
         let mut unasked = false;
-        for row in self.rows.iter().filter(|row| !row.is_finished()) {
+        for row in self.rows.iter().filter(|row| row.is_work()) {
             let item = self.item(row).map(|item| (item, look_name(row, item)));
             if let (Some(looks), Some((_, item))) = (&self.looks, &item) {
                 unasked |= !looks.contains_key(item);
@@ -1295,8 +1325,12 @@ impl State {
     }
 
     /// The branch or pull request a row is, where the steward queue can take
-    /// it: one that isn't work any more has it refuse all it is marked with.
+    /// it: one that isn't work any more has it refuse all it is marked with,
+    /// and one the person dismissed is only listed for the agent there.
     fn item_to_steward(&self, row: &Row) -> Option<&crate::work::Item> {
+        if !row.is_work() {
+            return None;
+        }
         let projects = &self.board.as_ref()?.projects;
         self.item(row).filter(|item| {
             projects
@@ -1502,13 +1536,11 @@ impl State {
     /// The agent on `row` that needs the person: one that waits for them, or
     /// that stopped.
     fn chat_to_help(&self, row: &Row) -> Option<TerminalId> {
-        let waits = |session: &&crate::work::Session| {
-            session.is_agent()
-                && AttentionState::of_activity(session.state)
-                    .is_some_and(AttentionState::waits_on_user)
-        };
         self.item(row)
-            .and_then(|item| work_ui::urgent_sessions(item).into_iter().find(waits))
+            .and_then(|item| {
+                (work_ui::urgent_sessions(item).into_iter())
+                    .find(|session| rows::waits_for_person(session))
+            })
             .map(|session| session.id)
             .or_else(|| self.halt(row).map(|(chat, _)| chat))
     }
@@ -1724,6 +1756,7 @@ impl State {
                 }
                 effects
             }
+            Action::Reviews(project) => vec![Effect::Reviews(project)],
             Action::Fold(fold, open) => {
                 self.unfolded.insert(fold, open);
                 self.set_lines();
@@ -2781,12 +2814,13 @@ impl State {
     }
 
     /// The selected branches whose worktrees can be asked about. A pull
-    /// request's is still needed until that is merged or closed, and that of
-    /// work filed for review until it is dismissed, which offers to delete it.
+    /// request's is still needed until that is merged or closed, that of work
+    /// filed for review until it is dismissed, which offers to delete it, and
+    /// one listed for its agent while that is there.
     fn clearable(&self) -> impl Iterator<Item = Clearable> + '_ {
         self.selected_rows()
             .into_iter()
-            .filter(|row| !row.pull_request && !self.deletes_worktree(row))
+            .filter(|row| !row.pull_request && !row.only_agent && !self.deletes_worktree(row))
             .filter(|row| self.filed_page(row).is_none())
             .filter_map(|row| Some((row, self.item(row)?)))
             .filter(|(_, item)| rows::has_linked_worktree(item))

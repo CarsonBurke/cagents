@@ -14,7 +14,11 @@ use std::{
 use crate::{
     candidates::{Candidate, State as CandidateState},
     settings::PullRequestFilter,
-    work::{Board, Column, DAY_MS, Forge, Item, ItemKey, PullRequestState, Size},
+    sidebar::AttentionState,
+    work::{
+        Board, Column, DAY_MS, Forge, Item, ItemKey, PullRequestState, Session, Size,
+        WorkSession as _,
+    },
     work_ui::CardRef,
 };
 
@@ -35,6 +39,9 @@ pub struct Row {
     pub namesake: bool,
     /// Whether it has an open pull request, rather than being only here.
     pub pull_request: bool,
+    /// Whether there is nothing in it to go through, and it is listed only
+    /// for the agent there.
+    pub only_agent: bool,
     /// Why the list folds it away, if it does.
     pub fold: Option<Fold>,
     /// An agent is at work on it, or waits there for the person.
@@ -64,6 +71,11 @@ impl Fold {
 impl Row {
     pub fn is_finished(&self) -> bool {
         self.fold == Some(Fold::Finished)
+    }
+
+    /// Whether it is work to go through.
+    pub fn is_work(&self) -> bool {
+        !self.only_agent && !self.is_finished()
     }
 
     /// The row's identity among the list's widgets.
@@ -98,8 +110,25 @@ pub fn is_open(state: &CandidateState) -> bool {
     matches!(state, CandidateState::Open | CandidateState::Queued { .. })
 }
 
+/// Whether `session` is an agent that waits for the person.
+pub fn waits_for_person(session: &Session) -> bool {
+    session.is_agent()
+        && AttentionState::of_activity(session.state).is_some_and(AttentionState::waits_on_user)
+}
+
+/// Whether `item`, which isn't work to go through, is listed for the agent
+/// there: one that waits for the person, who may see that nowhere else, or
+/// one at work in a worktree of its own, whose first change is yet to come.
+/// An agent at work in the project's own checkout may never change it, and
+/// what the person `dismissed` stays out while nothing is asked of them.
+fn listed_for_agent(item: &Item, dismissed: bool) -> bool {
+    item.sessions.iter().any(waits_for_person)
+        || (!dismissed && has_linked_worktree(item) && item.has_live_agent())
+}
+
 /// Every piece of work to go through: the board's candidates, with what was
-/// filed about them, and the filed ones the board has no card for.
+/// filed about them, and the filed ones the board has no card for. What is no
+/// work is there for the agent in it, or to be cleared away.
 ///
 /// `summaries` holds the first sentence of each filed candidate's
 /// description, by its position in `candidates`.
@@ -125,8 +154,11 @@ pub fn rows(board: &Board, candidates: &[Candidate], summaries: &[Option<String>
         let is_candidate = projects
             .get(item.project.as_path())
             .is_some_and(|project| item.is_candidate(project));
-        let finished = !listed(item, is_candidate, filed.map(|filed| &candidates[filed]));
-        if finished && !can_be_cleared(item) {
+        let filed_work = filed.map(|filed| &candidates[filed]);
+        let no_work = !listed(item, is_candidate, filed_work);
+        let dismissed = filed_work.is_some_and(|filed| filed.state == CandidateState::Discarded);
+        let only_agent = no_work && listed_for_agent(item, dismissed);
+        if no_work && !only_agent && !can_be_cleared(item) {
             continue;
         }
         let summary = filed.and_then(|filed| summaries.get(filed)?.as_deref());
@@ -136,8 +168,9 @@ pub fn rows(board: &Board, candidates: &[Candidate], summaries: &[Option<String>
             filed.map(|index| (index, &candidates[index])),
             summary,
         );
-        if finished {
-            row.fold = Some(Fold::Finished);
+        if no_work {
+            row.only_agent = only_agent;
+            row.fold = (!only_agent).then_some(Fold::Finished);
             row.size = Size::default();
         }
         rows.push(row);
@@ -303,6 +336,7 @@ fn of_item(
         title,
         namesake: false,
         pull_request,
+        only_agent: false,
         fold: (item.column == Column::Stale).then_some(Fold::Old),
         worked_on: item.has_live_agent(),
         touched_ms: item.touched_at_unix_ms().unwrap_or_default(),
@@ -326,6 +360,7 @@ fn of_candidate(
         title: candidate.title.clone(),
         namesake: false,
         pull_request: false,
+        only_agent: false,
         fold: (candidate.updated_ms < old_before).then_some(Fold::Old),
         worked_on: false,
         touched_ms: candidate.updated_ms,
@@ -347,6 +382,12 @@ fn search_text(title: &str, summary: Option<&str>, item: &Item, open: bool) -> S
     let mut facts = vec![title.to_owned(), item.project_name.clone()];
     facts.extend(summary.map(str::to_owned));
     facts.extend(item.branch.clone());
+    // Its folder, where that isn't named for the branch.
+    facts.extend(
+        (item.worktree.as_ref())
+            .and_then(|worktree| worktree.path.file_name())
+            .map(|folder| folder.to_string_lossy().into_owned()),
+    );
     match &item.pull_request {
         Some(pull_request) => facts.push(format!(
             "#{} {}",
@@ -465,6 +506,14 @@ impl Filter {
             .is_none_or(|project| *project == row.card.project)
     }
 
+    /// Whether a row is of the kind to list. Among the pull requests is also
+    /// what an agent is on without one, which would else go on, or wait for
+    /// the person, where nothing says so.
+    fn has_kind(&self, row: &Row) -> bool {
+        self.pull_requests.admits(row.pull_request)
+            || (row.worked_on && self.pull_requests == PullRequestFilter::With)
+    }
+
     /// The rows that match, one answer per row: every word of the query is
     /// in one of a row's facts.
     fn matches(&self, rows: &[Row]) -> Vec<bool> {
@@ -473,7 +522,7 @@ impl Filter {
         rows.iter()
             .map(|row| {
                 self.has_project(row)
-                    && self.pull_requests.admits(row.pull_request)
+                    && self.has_kind(row)
                     && (row.worked_on || !self.worked_on)
                     && words.iter().all(|word| row.search.contains(word))
             })
@@ -837,14 +886,21 @@ mod tests {
             .iter()
             .map(|row| finished_because(&board.items[row.item.unwrap()]))
             .collect();
-        assert_eq!(titles(&rows), ["Done", "idea"]);
+        assert_eq!(titles(&rows), ["Done", "agent/busy", "idea"]);
         assert_eq!(
             because,
             [
                 Some("Merged as #4".to_owned()),
+                Some("No changes of its own".to_owned()),
                 Some("No changes of its own".to_owned())
             ]
         );
+        // An agent at work there is listed for itself, with nothing to clear.
+        assert_eq!(
+            rows.iter().map(Row::is_finished).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        assert!(rows.iter().all(|row| !row.is_work()));
 
         let under = |pull_requests| Filter {
             pull_requests,
@@ -852,19 +908,25 @@ mod tests {
         };
         let branches = under(PullRequestFilter::Without);
         let listing = Listing::of(&rows, &board, &branches, None);
-        assert_eq!(listing.folded(Fold::Finished), [1, 0]);
+        assert_eq!(listing.folded(Fold::Finished), [2, 0]);
         assert_eq!(
             lines(&listing, |_| false),
-            [Line::Fold(Fold::Finished)],
+            [Line::Row(1), Line::Fold(Fold::Finished)],
             "folded away until asked for"
         );
-        assert_eq!(branches.finds(&rows), 0);
-        assert_eq!(Counts::of(&rows, &branches), Counts::default());
-        let pull_requests = under(PullRequestFilter::With);
+        assert_eq!(branches.finds(&rows), 1);
         assert_eq!(
-            Listing::of(&rows, &board, &pull_requests, None),
-            Listing::default()
+            Counts::of(&rows, &branches),
+            Counts {
+                all: 1,
+                worked_on: 1,
+                local: 1,
+                pull_requests: 0,
+            }
         );
+        let pull_requests = under(PullRequestFilter::With);
+        let listing = Listing::of(&rows, &board, &pull_requests, None);
+        assert_eq!(lines(&listing, |_| true), [Line::Row(1)]);
     }
 
     #[test]
@@ -1177,6 +1239,16 @@ mod tests {
         };
         assert_eq!(found(&working), ["Close the seam"]);
         assert!(working.narrows());
+        let kind = |pull_requests| Filter {
+            pull_requests,
+            ..Filter::default()
+        };
+        assert_eq!(
+            found(&kind(PullRequestFilter::With)),
+            ["Close the seam", "Keep labels upright"],
+            "what an agent is on is listed with the pull requests"
+        );
+        assert_eq!(found(&kind(PullRequestFilter::Without)), ["Close the seam"]);
         let local = Filter {
             pull_requests: PullRequestFilter::Without,
             query: "labels".to_owned(),

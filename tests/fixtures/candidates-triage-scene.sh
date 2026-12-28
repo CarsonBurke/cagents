@@ -17,7 +17,8 @@
 # projects, then starts synthetic Claude agents
 # (tests/fixtures/chat-composer-claude.sh): one working on atlas's
 # fix/seam-rounding, which nobody filed, one asking for permission on atlas's
-# pull request #48, and one working on a candidate filed in comet. A stopped
+# pull request #48, one working on a candidate filed in comet, and one asking a
+# question in comet's idea/ranking-notes, where there is no work yet. A stopped
 # session keeps no running agent, so it runs in every session.
 #
 # `open` opens the list with its shortcut and waits for its rows.
@@ -44,6 +45,7 @@ cmd_live() {
     agent working "$fixture/triage/atlas/.worktrees/fix-seam-rounding"
     agent permission "$fixture/triage/atlas/.worktrees/feat-vector-tiles"
     agent working "$fixture/triage/comet/.worktrees/cache-facet-counts-per-query"
+    agent question "$fixture/triage/comet/.worktrees/idea-ranking-notes"
     rm -f -- "$frames"
 }
 

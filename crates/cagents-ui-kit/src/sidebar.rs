@@ -629,6 +629,7 @@ impl SidebarModel {
             known_pull_request: false,
             unborn: false,
             steward: self.steward_queue,
+            pull_requests: None,
         }
     }
 
@@ -1038,7 +1039,8 @@ impl SidebarProject {
             awaiting,
             reloading,
             chrome,
-            // Listed by the pull request views, never by a row here.
+            // Listed by the pull request views. All that is drawn of them
+            // here is how many wait for a review, compared below.
             pull_requests: _,
             github_status: _,
             cached_display: _,
@@ -1063,6 +1065,7 @@ impl SidebarProject {
             && *channels == other.channels
             && *panes == other.panes
             && *chrome == other.chrome
+            && self.reviews_requested() == other.reviews_requested()
             && worktrees.len() == other.worktrees.len()
             && worktrees
                 .iter()

@@ -288,6 +288,7 @@ enum EntryIdentity {
     CopyPath(CardId),
     CloseOtherPanes(CardId),
     ForkChat(CardId),
+    PullRequests(ProjectId),
     MovePane(CardId, crate::model::ChannelId),
     SlotPane(slots::Pick, CardId),
     PickSlotPane(slots::Pick),
@@ -330,6 +331,9 @@ impl EntryIdentity {
             Message::ChromeUi(chrome_ui::Action::CloseOthers(card)) => Self::CloseOtherPanes(*card),
             Message::ChatUi(chat_ui::Action::BranchPicker(target, true)) => {
                 Self::ForkChat(target.card)
+            }
+            Message::Sidebar(SidebarAction::BrowsePullRequests { project_id }) => {
+                Self::PullRequests(*project_id)
             }
             Message::MovePaneToChannel { card, channel } => Self::MovePane(*card, *channel),
             Message::Slots(slots::Action::Choose { pick, card }) => Self::SlotPane(*pick, *card),
@@ -384,6 +388,10 @@ impl EntryIdentity {
                 Self::ForkChat(expected),
                 Message::ChatUi(chat_ui::Action::BranchPicker(target, true)),
             ) => *expected == target.card,
+            (
+                Self::PullRequests(expected),
+                Message::Sidebar(SidebarAction::BrowsePullRequests { project_id }),
+            ) => expected == project_id,
             (Self::ResumeConversation, Message::ResumeConversation(resume_ui::Action::Open)) => {
                 true
             }
@@ -2797,6 +2805,21 @@ impl Cagents {
                     open(Current::Project(project)),
                 ));
             }
+            if project.lists_pull_requests() {
+                let reviews = project.reviews_requested();
+                entries.push((
+                    format!("Pull requests in {}", project.name),
+                    if reviews == 0 {
+                        String::new()
+                    } else {
+                        format!("{reviews} to review")
+                    }
+                    .into(),
+                    Message::Sidebar(SidebarAction::BrowsePullRequests {
+                        project_id: project.id,
+                    }),
+                ));
+            }
             for channel in &project.channels {
                 entries.push((
                     format!("Open channel: {} · {}", channel.title, project.name),
@@ -3509,6 +3532,7 @@ impl Cagents {
             Message::ChromeUi(chrome_ui::Action::CopyPath(_)) => Icon::CopyPath,
             Message::ChromeUi(chrome_ui::Action::CloseOthers(_)) => Icon::Close,
             Message::ChatUi(chat_ui::Action::BranchPicker(..)) => Icon::Branch,
+            Message::Sidebar(SidebarAction::BrowsePullRequests { .. }) => Icon::PullRequest,
             Message::Repository(_) => Icon::Warning,
             Message::RunCommand(command) => command_icon(*command),
             Message::ContextSection(context_sections::Action::Commit(_)) => Icon::Changes,
