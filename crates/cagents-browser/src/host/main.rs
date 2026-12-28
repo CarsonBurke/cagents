@@ -3,15 +3,16 @@
 //! The same executable is every Chromium subprocess: CEF starts it again with
 //! `--type=renderer`, `--type=gpu-process` and so on, and those runs only call
 //! `execute_process`. The browser process runs CEF's message loop on its main
-//! thread. One thread reads the UI's requests and posts each to that loop; one
-//! writes events back in order. Everything that touches CEF or the panes runs
-//! on the loop's thread.
+//! thread. For each window it serves, one thread reads the requests and posts
+//! each to that loop, and one writes events back in order. Everything that
+//! touches CEF or the panes runs on the loop's thread.
 
 mod client;
 mod devtools;
 mod downloads;
 mod host;
 mod import;
+mod links;
 mod pdf_fetch;
 mod profiles;
 mod render;
@@ -22,10 +23,10 @@ mod vk;
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
 };
 
 use cagents_browser::{
+    clients::ClientId,
     keyring::{self, PasswordStore},
     profile_state::ProfileState,
     protocol::{self as wire, Request},
@@ -92,7 +93,7 @@ fn main() -> ExitCode {
         return u8::try_from(code.max(0)).unwrap_or(1).into();
     }
     let channel = match take_channel() {
-        Ok(channel) => Arc::new(channel),
+        Ok(channel) => channel,
         Err(message) => {
             eprintln!("cagents-browser: {message}");
             return ExitCode::FAILURE;
@@ -100,8 +101,14 @@ fn main() -> ExitCode {
     };
     // Before CEF starts: its command line asks for the pipe.
     devtools::take_pipe();
-    match run(&args, &mut app, &channel) {
-        Ok(()) => ExitCode::SUCCESS,
+    match start(&args, &mut app) {
+        Ok(()) => match serve(channel) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("cagents-browser: could not serve the UI: {error}");
+                ExitCode::FAILURE
+            }
+        },
         Err(why) => {
             // Before Ready, the UI shows this as why the browser didn't start.
             let event = match why {
@@ -136,7 +143,8 @@ impl From<String> for NotStarted {
     }
 }
 
-fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), NotStarted> {
+/// Starts CEF with the profile the UI named.
+fn start(args: &Args, app: &mut App) -> Result<(), NotStarted> {
     let runtime = runtime_directory();
     let profile = std::env::var_os("CAGENTS_BROWSER_PROFILE")
         .map(PathBuf::from)
@@ -224,27 +232,24 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), NotStar
         // Those of an earlier run that ended without clearing them.
         host::clear_exceptions();
     }
-    let writer = host::start(channel.clone());
-    let requests = channel.clone();
-    let reader = std::thread::Builder::new()
-        .name("cagents-browser-requests".into())
-        .spawn(move || {
-            if snapshots {
-                read_snapshot_requests(&requests);
-            } else {
-                read_requests(&requests);
-            }
-        })
-        .map_err(|error| error.to_string())?;
-    run_message_loop();
-    host::stop();
-    shutdown();
-    host::finish(writer);
-    // The loop also ends on the host's own account, as when the UI speaks
-    // another protocol; closing the socket ends the reader and tells the UI.
-    let _ = channel.shutdown();
-    let _ = reader.join();
     Ok(())
+}
+
+/// Serves the UI at the other end of `channel` until it closes its end, then
+/// ends CEF.
+fn serve(channel: Channel) -> std::io::Result<()> {
+    let joined = if snapshot::role() {
+        links::join(channel, read_snapshot_requests)
+    } else {
+        links::join(channel, read_requests)
+    };
+    if joined.is_ok() {
+        run_message_loop();
+        host::stop();
+    }
+    shutdown();
+    links::finish();
+    joined.map(drop)
 }
 
 /// The store the person's profile keeps its cookie key in this launch, as
@@ -356,12 +361,12 @@ fn runtime_directory() -> PathBuf {
 
 /// The request with the text it carries in a memfd, if it does, or with
 /// the cookies it carries set aside.
-fn with_attachment(received: Received<Request>) -> Option<Request> {
+fn with_attachment(client: ClientId, received: Received<Request>) -> Option<Request> {
     let Received { mut message, fds } = received;
     // An import's cookies are read here, off the message loop, and kept
     // apart from the request, which never holds a value.
     if let Request::ImportCookies { job } = message {
-        import::receive(job, fds.first());
+        import::receive(client, job, fds.first());
         return Some(message);
     }
     let Some(fd) = fds.first() else {
@@ -404,14 +409,14 @@ fn with_attachment(received: Received<Request>) -> Option<Request> {
     Some(message)
 }
 
-/// Hands each request to the message loop, and the end of the stream as a
-/// request to close everything.
-fn read_requests(channel: &Channel) {
+/// Hands each of `client`'s requests to the message loop, and the end of the
+/// stream as its leaving.
+fn read_requests(client: ClientId, channel: &Channel) {
     loop {
         match channel.recv::<Request>() {
             Ok(Some(received)) => {
-                if let Some(request) = with_attachment(received) {
-                    host::post(Some(request));
+                if let Some(request) = with_attachment(client, received) {
+                    host::post(client, Some(request));
                 }
             }
             Ok(None) => break,
@@ -424,12 +429,12 @@ fn read_requests(channel: &Channel) {
             }
         }
     }
-    host::post(None);
+    host::post(client, None);
 }
 
 /// Hands each request to the snapshot host's loop, with the page a
 /// snapshot carries.
-fn read_snapshot_requests(channel: &Channel) {
+fn read_snapshot_requests(_client: ClientId, channel: &Channel) {
     loop {
         match channel.recv::<Request>() {
             Ok(Some(Received { message, fds })) => {

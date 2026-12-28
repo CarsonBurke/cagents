@@ -21,6 +21,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
+    os::fd::OwnedFd,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -33,6 +34,8 @@ use cagents_browser::{
     snapshot as policy, transport,
 };
 use cef::*;
+
+use crate::links;
 
 /// Whether this process is the snapshot host, or one of its subprocesses,
 /// which inherit [`wire::ROLE_ENV`].
@@ -156,6 +159,13 @@ struct Snapshots {
 
 thread_local! {
     static SNAPSHOTS: RefCell<Snapshots> = RefCell::new(Snapshots::default());
+}
+
+/// Sends the one window this host serves an event with what it carries.
+fn tell(event: Event, fds: Vec<OwnedFd>) {
+    if let Some(client) = links::first() {
+        links::tell(client, event, fds);
+    }
 }
 
 fn with<R>(f: impl FnOnce(&mut Snapshots) -> R) -> R {
@@ -526,7 +536,7 @@ fn answered(serial: u64, id: i32, success: bool, result: &[u8]) {
             match transport::sealed_bytes("cagents-page-snapshot", &image) {
                 Ok(fd) => {
                     let size = Size::new(width, height);
-                    crate::host::send(
+                    tell(
                         Event::Snapshot {
                             job,
                             outcome: SnapshotOutcome::Drawn { size },

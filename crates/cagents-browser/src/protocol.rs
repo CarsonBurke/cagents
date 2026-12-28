@@ -139,6 +139,11 @@ impl PaneId {
     pub const fn opened(number: u64) -> Self {
         Self(1 << 63 | number)
     }
+
+    /// Whether the host gave this number: see [`Self::opened`].
+    pub const fn is_opened(self) -> bool {
+        self.0 >> 63 == 1
+    }
 }
 
 /// A pane the host opened for a page: see [`Event::Popup`].
@@ -1460,6 +1465,101 @@ impl Request {
         }
         self
     }
+
+    /// The pane this request names, if any, to rename it.
+    #[cfg(any(feature = "engine", test))]
+    pub(crate) fn pane_mut(&mut self) -> Option<&mut PaneId> {
+        match self {
+            Self::Open { pane, .. }
+            | Self::Navigate { pane, .. }
+            | Self::Back { pane, .. }
+            | Self::Forward { pane, .. }
+            | Self::Reload { pane, .. }
+            | Self::Stop { pane, .. }
+            | Self::Find { pane, .. }
+            | Self::StopFinding { pane, .. }
+            | Self::Zoom { pane, .. }
+            | Self::Resize { pane, .. }
+            | Self::SetHidden { pane, .. }
+            | Self::SetFocus { pane, .. }
+            | Self::Released { pane, .. }
+            | Self::Close { pane, .. }
+            | Self::Retire { pane, .. }
+            | Self::Pointer { pane, .. }
+            | Self::Touch { pane, .. }
+            | Self::DragFiles { pane, .. }
+            | Self::DropFiles { pane, .. }
+            | Self::Wheel { pane, .. }
+            | Self::Key { pane, .. }
+            | Self::Ime { pane, .. }
+            | Self::SetDriven { pane, .. }
+            | Self::SetConnected { pane, .. }
+            | Self::Paste { pane, .. }
+            | Self::ContextMenu { pane, .. }
+            | Self::AnswerDialog { pane, .. }
+            | Self::SignIn { pane, .. }
+            | Self::DownloadDecision { pane, .. }
+            | Self::StartDownload { pane, .. }
+            | Self::FetchPdf { pane, .. }
+            | Self::CancelPdfFetch { pane, .. } => Some(pane),
+            Self::Hello { .. }
+            | Self::FrameChecked { .. }
+            | Self::ReleaseProfile { .. }
+            | Self::Ping { .. }
+            | Self::Snapshot { .. }
+            | Self::ImportCookies { .. }
+            | Self::CancelImport { .. }
+            | Self::ImportOffered => None,
+        }
+    }
+}
+
+/// The pane an [`Event`] concerns, if any, borrowed as `$event` is.
+macro_rules! event_pane {
+    ($event:expr, $as:ident) => {
+        match $event {
+            Event::Buffer { pane, .. }
+            | Event::PoolRetired { pane, .. }
+            | Event::Frame { pane, .. }
+            | Event::Address { pane, .. }
+            | Event::Title { pane, .. }
+            | Event::Found { pane, .. }
+            | Event::Zoomed { pane, .. }
+            | Event::Loading { pane, .. }
+            | Event::Document { pane, .. }
+            | Event::CutOff { pane, .. }
+            | Event::History { pane, .. }
+            | Event::Scrolled { pane, .. }
+            | Event::Popup { pane, .. }
+            | Event::ContextMenu { pane, .. }
+            | Event::ContextMenuGone { pane, .. }
+            | Event::Refused { pane, .. }
+            | Event::Pdf { pane, .. }
+            | Event::Cursor { pane, .. }
+            | Event::TextInput { pane, .. }
+            | Event::ClipboardWrite { pane, .. }
+            | Event::ClipboardRead { pane, .. }
+            | Event::ClipboardPermission { pane, .. }
+            | Event::Dialog { pane, .. }
+            | Event::Target { pane, .. }
+            | Event::Terminated { pane, .. }
+            | Event::SoftwareNeeded { pane, .. }
+            | Event::Download { pane, .. }
+            | Event::DownloadRetry { pane, .. }
+            | Event::PdfFetch { pane, .. }
+            | Event::Closed { pane } => Some(pane),
+            Event::Failed { pane, .. } => pane.$as(),
+            Event::Ready { .. }
+            | Event::FrameMode { .. }
+            | Event::FrameCheck { .. }
+            | Event::Pong { .. }
+            | Event::ProfileInUse
+            | Event::Snapshot { .. }
+            | Event::CookiesImported { .. }
+            | Event::OfferImport { .. }
+            | Event::CookiesWithoutKeyring => None,
+        }
+    };
 }
 
 impl Event {
@@ -1561,48 +1661,13 @@ impl Event {
 
     /// The pane this event concerns, if any.
     pub fn pane(&self) -> Option<PaneId> {
-        match self {
-            Self::Buffer { pane, .. }
-            | Self::PoolRetired { pane, .. }
-            | Self::Frame { pane, .. }
-            | Self::Address { pane, .. }
-            | Self::Title { pane, .. }
-            | Self::Found { pane, .. }
-            | Self::Zoomed { pane, .. }
-            | Self::Loading { pane, .. }
-            | Self::Document { pane, .. }
-            | Self::CutOff { pane, .. }
-            | Self::History { pane, .. }
-            | Self::Scrolled { pane, .. }
-            | Self::Popup { pane, .. }
-            | Self::ContextMenu { pane, .. }
-            | Self::ContextMenuGone { pane, .. }
-            | Self::Refused { pane, .. }
-            | Self::Pdf { pane, .. }
-            | Self::Cursor { pane, .. }
-            | Self::TextInput { pane, .. }
-            | Self::ClipboardWrite { pane, .. }
-            | Self::ClipboardRead { pane, .. }
-            | Self::ClipboardPermission { pane, .. }
-            | Self::Dialog { pane, .. }
-            | Self::Target { pane, .. }
-            | Self::Terminated { pane, .. }
-            | Self::SoftwareNeeded { pane, .. }
-            | Self::Download { pane, .. }
-            | Self::DownloadRetry { pane, .. }
-            | Self::PdfFetch { pane, .. }
-            | Self::Closed { pane } => Some(*pane),
-            Self::Failed { pane, .. } => *pane,
-            Self::Ready { .. }
-            | Self::FrameMode { .. }
-            | Self::FrameCheck { .. }
-            | Self::Pong { .. }
-            | Self::ProfileInUse
-            | Self::Snapshot { .. }
-            | Self::CookiesImported { .. }
-            | Self::OfferImport { .. }
-            | Self::CookiesWithoutKeyring => None,
-        }
+        event_pane!(self, as_ref).copied()
+    }
+
+    /// As [`Self::pane`], to rename it.
+    #[cfg(any(feature = "engine", test))]
+    pub(crate) fn pane_mut(&mut self) -> Option<&mut PaneId> {
+        event_pane!(self, as_mut)
     }
 }
 
