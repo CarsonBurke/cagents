@@ -81,7 +81,7 @@ internal fun Prose(text: String, whole: Boolean, style: TextStyle, color: Color,
             parts.forEach { part ->
                 when (part) {
                     is ProsePart.Words -> WithFormulas(part.runs, style, color, room)
-                    is ProsePart.Display -> DisplayFormula(part.math, part.formula, style, color, room)
+                    is ProsePart.Display -> DisplayFormula(part.math, part.formula, part.closing, style, color, room)
                 }
             }
         }
@@ -120,7 +120,8 @@ private fun typeset(runs: List<InlineRun>, display: Boolean): List<SetRun> {
 
 private sealed interface ProsePart {
     class Words(val runs: List<SetRun>) : ProsePart
-    class Display(val math: MathSource, val formula: Formula) : ProsePart
+    /** A formula on a line of its own, with the punctuation that closes it. */
+    class Display(val math: MathSource, val formula: Formula, val closing: String = "") : ProsePart
 }
 
 /** [runs] with display math, and what is [tooWide] for a line, between the words before and after it. */
@@ -137,13 +138,29 @@ private fun partsOf(runs: List<SetRun>, tooWide: (Formula) -> Boolean): List<Pro
         if (math != null && set.formula != null && set.run.link == null && (math.display || tooWide(set.formula))) {
             endWords()
             parts += ProsePart.Display(math, set.formula)
-        } else {
-            words += set
+            continue
         }
+        val display = parts.lastOrNull() as? ProsePart.Display
+        if (display == null || words.isNotEmpty() || math != null || set.run.code || set.run.link != null) {
+            words += set
+            continue
+        }
+        // What closes the formula stays with it rather than start the next line.
+        val closing = closingPunctuation(set.run.text)
+        if (closing.isNotEmpty()) parts[parts.lastIndex] = ProsePart.Display(display.math, display.formula, display.closing + closing)
+        if (closing.length < set.run.text.length) words += SetRun(set.run.copy(text = set.run.text.substring(closing.length)))
     }
     endWords()
     return parts
 }
+
+/** The punctuation [text] starts with that closes what stands before it; none where it is part of a word, as in "'s". */
+internal fun closingPunctuation(text: String): String {
+    val closing = text.takeWhile { it in CLOSING }
+    return if (text.getOrNull(closing.length)?.isLetterOrDigit() == true) closing.trimEnd('\'', '’') else closing
+}
+
+private const val CLOSING = ".,;:!?…)]}'\"’”»、。，；：！？）］｝」』】》"
 
 /** [runs] without the white space around them; none when that is all they are. */
 private fun trimmed(runs: List<SetRun>): List<SetRun> {
@@ -154,7 +171,7 @@ private fun trimmed(runs: List<SetRun>): List<SetRun> {
     return shown
 }
 
-/** Words with formulas in their lines, each on the words' baseline and no wider than [room]. */
+/** Words with formulas in their lines, each on the words' baseline and, with what closes it, no wider than [room]. */
 @Composable
 private fun WithFormulas(
     runs: List<SetRun>,
@@ -166,11 +183,16 @@ private fun WithFormulas(
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
     val middle = middleOf(style)
+    val widthOf = widthOfWords(style)
     val content = HashMap<String, InlineTextContent>()
     runs.forEachIndexed { index, set ->
         val formula = set.formula ?: return@forEachIndexed
         val em = with(LocalDensity.current) { (style.fontSize * MATH_SCALE).toPx() }
-        val fit = minOf(1f, with(LocalDensity.current) { room.toPx() } / (formula.width * em))
+        val closing = runs.getOrNull(index + 1)?.run?.takeIf { it.math == null && !it.code }?.let { closingPunctuation(it.text) }.orEmpty()
+        val width = with(LocalDensity.current) { room.toPx() }
+        // A run of marks as long as a line, such as dot leaders, wraps instead.
+        val after = widthOf(closing).takeIf { it < width / 4 } ?: 0
+        val fit = minOf(1f, (width - after) / (formula.width * em))
         val ink = if (set.run.link?.let(::isWebAddress) == true) linkColor else color
         content[idOf(index)] = inlineFormula(formula, em * fit, middle, ink)
     }
@@ -186,14 +208,15 @@ private fun WithFormulas(
     )
 }
 
-/** Display math: centered, shrunk a little where that makes it fit, and else scrolling sideways. */
+/** Display math, [closing] after it: centered, shrunk a little where that makes it fit, and else scrolling sideways. */
 @Composable
-private fun DisplayFormula(math: MathSource, formula: Formula, style: TextStyle, color: Color, room: Dp) {
+private fun DisplayFormula(math: MathSource, formula: Formula, closing: String, style: TextStyle, color: Color, room: Dp) {
     val scroll = rememberScrollState()
     val density = LocalDensity.current
     val em = with(density) { (style.fontSize * MATH_SCALE).toPx() }
-    val fit = with(density) { (room.toPx() / (formula.width * em)).coerceIn(SMALLEST, 1f) }
-    val scrolls = formula.width * em * fit > with(density) { room.toPx() } + 1
+    val free = with(density) { room.toPx() } - widthOfWords(style)(closing)
+    val fit = (free / (formula.width * em)).coerceIn(SMALLEST, 1f)
+    val scrolls = formula.width * em * fit > free + 1
     val background = MaterialTheme.colorScheme.background
     val thumb = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
     Box(
@@ -204,12 +227,15 @@ private fun DisplayFormula(math: MathSource, formula: Formula, style: TextStyle,
     ) {
         // Text, so that it is selected and copied with the words around it, as it was written.
         Text(
-            buildAnnotatedString { appendInlineContent(idOf(0), math.onOneLine) },
+            buildAnnotatedString {
+                appendInlineContent(idOf(0), math.onOneLine)
+                append(closing)
+            },
             style = style.copy(lineHeight = TextUnit.Unspecified),
             color = color,
             softWrap = false,
             inlineContent = mapOf(idOf(0) to inlineFormula(formula, em * fit, middleOf(style), color)),
-            modifier = Modifier.semantics { contentDescription = spokenMath(math.tex) },
+            modifier = Modifier.semantics { contentDescription = spokenMath(math.tex) + closing },
         )
     }
 }
@@ -229,6 +255,16 @@ private fun inlineFormula(formula: Formula, em: Float, middle: Float, color: Col
     }
     return InlineTextContent(placeholder) {
         Box(Modifier.fillMaxSize().drawBehind { drawIntoCanvas { formula.draw(it.nativeCanvas, 0f, half + middle, em, color.toArgb()) } })
+    }
+}
+
+/** How wide a few words are on one line in [style], in pixels. */
+@Composable
+private fun widthOfWords(style: TextStyle): (String) -> Int {
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    return remember(style, density, measurer) {
+        { words -> if (words.isEmpty()) 0 else measurer.measure(words, style, softWrap = false, density = density).size.width }
     }
 }
 
