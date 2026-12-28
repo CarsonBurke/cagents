@@ -928,9 +928,9 @@ read-only, locks the existing files read-only instead: flock needs no write
 access, so it still excludes every other build. It cannot create a missing
 one, and says which; any build run outside the sandbox creates it.
 
-Builds rarely reach their peaks together: on a busy fw16, with four or five
-running, their anonymous memory was 19 GiB of the 35 set aside in the median and
-24 at the 95th percentile. When peaks do coincide, the build slice's
+Builds seldom reach their peaks together: on a busy fw16, with four or five
+running, their anonymous memory was 21 GiB of the 35 set aside in the median and
+30 at the 95th percentile. When peaks do coincide, the build slice's
 `MemoryHigh`, below, throttles them. There is no room for more shares all the
 same: with the page cache of their outputs, builds nearly fill the slice.
 

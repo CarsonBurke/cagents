@@ -1,7 +1,8 @@
 #!/usr/bin/python3 -I
 """Runs builds on the build host.
 
-Each build waits for its share of the memory set aside for builds, then runs in a systemd scope in background-cagents.slice. That slice sits in the user
+Each build waits for its share of the memory set aside for builds, then runs
+in a systemd scope in background-cagents.slice. That slice sits in the user
 manager's background.slice, whose CPU weight is below interactive work and
 tests, and its memory is capped as a whole, so the kernel throttles builds
 before they push everything else into swap. Every build draws from one pool of
@@ -921,7 +922,8 @@ class Interrupted(Exception):
 def run_scope_command(descriptor, peak_file, command):
     """Runs `command` in this scope and, once it succeeds, reports its peak
     through `descriptor`: the most memory reclaim could not free, swap
-    included, in any sample; the kernel's `memory.peak` of all charged memory, page cache included, only
+    included, in any sample; the kernel's `memory.peak` of all charged memory,
+    page cache included, only
     where no sample could be read."""
     descriptor = int(descriptor)
     scope = Path(peak_file).parent
