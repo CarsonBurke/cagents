@@ -457,7 +457,8 @@ impl Card {
     }
 
     /// Whether the pane is on screen with something of the window's own over the
-    /// page, such as a PDF.
+    /// page, such as a PDF. A pane out of view presents nothing either, but its
+    /// residency ends too.
     fn covered(&self) -> bool {
         self.residency && !self.presentation
     }
@@ -4475,6 +4476,41 @@ mod tests {
         assert!(client.cards[1].pane.is_none());
         // The fixture has no presenter, so opening one would have failed it.
         assert!(!client.cards[1].closed, "it tried to open a browser");
+    }
+
+    /// A PDF in the page's place leaves the pane on screen, and the host is told
+    /// once the pane leaves it, though the page was hidden already.
+    #[test]
+    fn the_host_hears_whether_a_hidden_page_is_only_covered() {
+        let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
+        let (host, peer) = host::Host::fixture();
+        client.host = Some(host);
+        client.cards[0].presentation = true;
+        for (residency, presented, said) in [
+            (true, false, (true, true)),
+            (false, false, (true, false)),
+            (true, false, (true, true)),
+            (true, true, (false, false)),
+        ] {
+            client.cards[0]
+                .mailbox
+                .update_coalesced(|state| {
+                    state.residency = Some(residency);
+                    state.presented = Some(presented);
+                })
+                .unwrap();
+            client.serve_cards();
+            client.flush();
+            let hears: Vec<_> = std::iter::from_fn(|| peer.try_recv::<Request>().ok().flatten())
+                .filter_map(|received| match received.message {
+                    Request::SetHidden {
+                        hidden, covered, ..
+                    } => Some((hidden, covered)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(hears, [said], "on screen {residency}, bare {presented}");
+        }
     }
 
     #[test]

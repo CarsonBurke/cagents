@@ -138,7 +138,8 @@ fn drop_apart(pane: PaneId) {
     send(Event::Closed { pane }, Vec::new());
 }
 
-/// Moves the agent's page `id` to a window that shows it if its own doesn't.
+/// Moves the agent's page `id` to a window that has it on screen if its own
+/// doesn't.
 pub(super) fn settle(id: BrowserId) {
     let Some(page) = with_host(|host| {
         page(host, id)
@@ -153,7 +154,7 @@ pub(super) fn settle(id: BrowserId) {
     }
 }
 
-/// The pane to have the agent's page `id` next: one that is shown, if any is.
+/// The pane to have the agent's page `id` next: one on screen, if any is.
 fn next(host: &Host, id: BrowserId) -> Option<PaneId> {
     let page = page(host, id).map(|(_, state)| state);
     host.apart

@@ -295,21 +295,26 @@ fn an_agents_page_goes_to_the_window_that_shows_it() {
 #[test]
 fn an_agents_page_stays_behind_what_its_window_shows_in_its_place() {
     let (one, two, _) = agents_page("shared-host-covered", [true, true]);
-    let sets = |covered| {
-        one.send(Request::SetHidden {
+    let sets = |window: &Host, hidden, covered| {
+        window.send(Request::SetHidden {
             pane: PANE,
-            hidden: true,
+            hidden,
             covered,
         });
     };
-    sets(true);
-    let moved = two.within(A_WHILE, |event| {
-        matches!(event, Event::Elsewhere { .. }).then_some(())
-    });
-    assert_eq!(moved, None, "the person has it on screen there");
-    sets(false);
+    let moves = |window: &Host| {
+        window.within(A_WHILE, |event| {
+            matches!(event, Event::Elsewhere { .. }).then_some(())
+        })
+    };
+    sets(&one, true, true);
+    assert_eq!(moves(&two), None, "the person has it on screen there");
+    sets(&one, true, false);
     assert!(!is_elsewhere(&two));
     assert!(is_elsewhere(&one));
+    sets(&one, false, false);
+    sets(&two, true, true);
+    assert_eq!(moves(&one), None, "it is on screen in the other now");
 }
 
 #[test]
