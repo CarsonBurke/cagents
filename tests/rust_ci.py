@@ -31,6 +31,7 @@ import warm_target as warm  # noqa: E402
 ci = script_loader.load_repo_script(ROOT, "scripts/rust-ci", name="rust_ci", register=False)
 WORKFLOW = (ROOT / ".github/workflows/rust.yml").read_text()
 COMPILE_WORKFLOW = (ROOT / ".github/workflows/rust-compile.yml").read_text()
+MACOS_WORKFLOW = (ROOT / ".github/workflows/rust-macos.yml").read_text()
 SHA = "a" * 40
 
 
@@ -114,7 +115,7 @@ class Requests(unittest.TestCase):
     OLD = "b" * 40
 
     def setUp(self):
-        self.runs, self.repository = [], "CarsonBurke/cagents"
+        self.runs, self.repository, self.workflow = [], "CarsonBurke/cagents", "rust.yml"
         self.sent, self.asked, self.now = [], [], 1_800_000_000
         self.head, self.refuse = SHA, lambda path: None
 
@@ -155,7 +156,7 @@ class Requests(unittest.TestCase):
         elif path.endswith("/jobs"):
             answer = {"jobs": next(run["jobs"] for run in self.runs if str(run["id"]) == path.split("/")[-2])}
         else:
-            self.assertEqual(path, "actions/workflows/rust.yml/runs")
+            self.assertEqual(path, f"actions/workflows/{self.workflow}/runs")
             asked.pop("per_page")
             asked["head_branch"] = asked.pop("branch", None)
             answer = {"workflow_runs": [run for run in self.runs if all(
@@ -320,6 +321,19 @@ class Requests(unittest.TestCase):
             self.assertIn('places={"ui": "place-3"}', self.sent[0])
             self.assertEqual(self.cancelled(), [replaced["id"]])
 
+    def test_a_check_for_a_mac_takes_its_turn_where_the_fewest_others_do(self):
+        self.workflow = "rust-macos.yml"
+        ask = ci.MacosRequests(ROOT)
+        for busy, place in ([], "mac-1"), (["mac-1"], "mac-2"), (["mac-1", "mac-2", "mac-2"], "mac-1"):
+            with self.subTest(busy=busy):
+                self.runs.clear(), self.sent.clear()
+                self.add(["cli"], "completed", "success", title="Rust for a Mac in mac-1")
+                for taken in busy:
+                    self.add(["cli"], title=f"Rust for a Mac in {taken}")
+                ask.start("fix/it")
+                self.assertEqual(self.sent, [["workflow", "run", "rust-macos.yml", "-R", ci.REPOSITORY, "--ref", "fix/it",
+                                              "-f", f"place={place}"]])
+
     def test_a_lane_is_judged_by_its_build_and_test_steps(self):
         def job(conclusion, *ended, status="completed"):
             return {"status": status, "conclusion": conclusion, "steps": [
@@ -397,6 +411,66 @@ class Running(unittest.TestCase):
                 tests = ci.lane_command(ROOT, lane)
                 self.assertEqual(command, ["check" if word == "test" else word for word in tests if word != "--no-fail-fast"])
                 self.assertNotIn("--allow-warnings", command)
+
+    def macos(self, *endings):
+        """What `macos` ends with and prints when the lanes end as ENDINGS say: (status, log)."""
+        endings, commands = iter(endings), []
+
+        def run(command, log, environment):
+            commands.append((command, environment))
+            status, text = next(endings)
+            log.write_text(text)
+            return status
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, \
+                mock.patch.dict(os.environ, {"RUST_CI_OUT": out, "GITHUB_STEP_SUMMARY": f"{out}/summary"}), \
+                mock.patch.object(ci, "lane_environment", lambda lane: {
+                    "LANE": lane, "CARGO_BUILD_JOBS": "2", "RUSTC_WORKSPACE_WRAPPER": "clippy-driver"}), \
+                mock.patch.object(ci, "run", run), contextlib.redirect_stdout(io.StringIO()) as shown:
+            status = ci.main(["macos"])
+            self.assertIn("### macos: ", Path(out, "summary").read_text())
+        # As scripts/land-pr reads it from the job's log.
+        return status, ci.landing().sentinel.github_runs.rust_verdict(shown.getvalue()), commands
+
+    ERROR = "error[E0433]: cannot find `Ordering`\n  --> src/lib.rs:3:9\n"
+
+    def test_what_ships_for_a_mac_compiles_as_its_mise_task_compiles_it(self):
+        status, found, commands = self.macos((0, ""), (0, "warning: unused\n --> src/lib.rs:1:1\n"), (0, ""))
+        self.assertEqual((status, found["result"], found["diagnostics"]), (0, "passed", []))
+        tasks = tomllib.loads((ROOT / "mise.toml").read_text())
+        for (command, environment), lane in zip(commands, ("cli", "host", "ui"), strict=True):
+            self.assertEqual(tasks["tasks"][f"check:macos:{lane}"]["run"].partition("exec ")[2],
+                             f'scripts/check-macos {{{{vars.{lane}}}}} "$@"')
+            self.assertEqual(command, [str(ROOT / "scripts/check-macos"), "--gate", "cargo",
+                                       *tasks["vars"][lane].split(), "--lib", "--bins"])
+            self.assertEqual(environment, {"LANE": lane, "CARGO_BUILD_JOBS": str(os.cpu_count())})
+
+    def test_only_an_error_in_the_code_fails_the_check_for_a_mac(self):
+        status, found, commands = self.macos((101, "warning: unused\n --> src/a.rs:1:1\n" + self.ERROR), (101, self.ERROR), (0, ""))
+        self.assertEqual((status, found["result"], len(commands)), (1, "failed", 3))
+        self.assertEqual(found["diagnostics"], [{"level": "error", "message": "cannot find `Ordering`", "path": "src/lib.rs", "line": 3}])
+        for case, ending in {
+                "a build script's tool failed": (101, "error: failed to run custom build command for `ghostty-vt-sys`\n"),
+                "a killed compiler": (101, self.ERROR + "process didn't exit successfully: `rustc` (signal: 9, SIGKILL: kill)\n"),
+                "a dependency's output that doesn't fit": (101, "error[E0514]: found crate `os` compiled by another\n --> src/lib.rs:1:1\n"),
+                "Cargo never ran": (2, self.ERROR)}.items():
+            with self.subTest(case):
+                status, found, _ = self.macos((0, ""), ending, (0, ""))
+                self.assertEqual((status, found["result"], found["diagnostics"]), (1, "none", []))
+
+    def test_the_check_for_a_mac_can_run_without_the_build_gate(self):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as folder:
+            scripts = Path(folder, "scripts")
+            scripts.mkdir()
+            shutil.copy(ROOT / "scripts/check-macos", scripts)
+            (scripts / "cargo-lane").write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            (scripts / "cargo-lane").chmod(0o755)
+
+            def lane(*arguments):
+                return subprocess.run([str(scripts / "check-macos"), *arguments], capture_output=True, text=True, check=True).stdout.split("\n")
+            self.assertEqual(lane("--locked")[:3], ["clippy", "--target", "aarch64-apple-darwin"])
+            gated = lane("--gate", "my cargo", "--locked", "--lib")
+            self.assertEqual(gated[:4], ["--allow-warnings", "--gate", "my cargo", "check"])
+            self.assertEqual(gated[-3:], ["--locked", "--lib", ""])
 
     def test_the_build_leaves_warnings_to_the_test_step_which_fails_on_them(self):
         commands = []
@@ -1592,6 +1666,60 @@ class CompileWorkflow(unittest.TestCase):
             with self.subTest(workflow=workflow), mock.patch.object(github, "read", read):
                 self.assertEqual(github.newest("ui", "main")["id"], 1)
                 self.assertTrue(asked[0].endswith(f"name={warm.artifact_name('ui', workflow)}"), asked)
+
+
+class MacosWorkflow(unittest.TestCase):
+    """What says before a landing whether a change compiles for a Mac."""
+
+    def test_it_runs_for_main_and_on_request(self):
+        triggers = MACOS_WORKFLOW[MACOS_WORKFLOW.index("\non:"):MACOS_WORKFLOW.index("\npermissions:")]
+        self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["push", "workflow_dispatch"])
+        self.assertEqual(re.search(r"^  push:\n(?:    .*\n)+", MACOS_WORKFLOW, re.MULTILINE)[0],
+                         re.search(r"^  push:\n(?:    .*\n)+", WORKFLOW, re.MULTILINE)[0])
+        self.assertIn("run-name: ${{ inputs.place && format('Rust for a Mac in {0}', inputs.place) || 'Rust for a Mac' }}\n", MACOS_WORKFLOW)
+        # A branch's newer head replaces its older one, and a started run of main ends.
+        self.assertIn("  group: rust-macos-${{ github.ref }}\n  cancel-in-progress: ${{ github.event_name != 'push' }}\n", MACOS_WORKFLOW)
+        self.assertIn("      group: rust-macos-${{ inputs.place || github.run_id }}\n      queue: max\n", MACOS_WORKFLOW)
+        # Together branches hold as many machines as before there was this one.
+        self.assertEqual(len({*ci.PLACES, *ci.MACOS_PLACES}), 12)
+
+    def test_a_branch_leaves_nothing_and_there_is_nothing_to_steal(self):
+        self.assertEqual(re.findall(r"permissions:\n((?:  +.+\n)+)", MACOS_WORKFLOW), re.findall(
+            r"permissions:\n((?:  +.+\n)+)", COMPILE_WORKFLOW))
+        self.assertNotIn("secrets.", MACOS_WORKFLOW)
+        self.assertNotIn("actions/cache", MACOS_WORKFLOW)
+        self.assertEqual(MACOS_WORKFLOW.count("uses: actions/checkout@"), MACOS_WORKFLOW.count("persist-credentials: false"))
+        for action in re.findall(r"uses: (\S+)", MACOS_WORKFLOW):
+            self.assertIn(action, re.findall(r"uses: (\S+)", WORKFLOW))
+        found = steps(MACOS_WORKFLOW)
+        self.assertNotIn("${{", "".join(step.partition("        run: ")[2] for step in found.values()))
+        self.assertIn("github.event_name == 'push'", found[KEEPING[0]])
+        self.assertIn("if: steps.keep.outcome == 'success' && !cancelled()\n", found[KEEPING[1]])
+        self.assertIn(f"          name: {warm.artifact_name(ci.MACOS, warm.MACOS_WORKFLOW)}\n", found[KEEPING[1]])
+        self.assertIn("scripts/rust-ci warm macos\n", found["Start from main's build output"])
+        self.assertIn('scripts/rust-ci keep macos "$RUNNER_TEMP/warm"\n', found[KEEPING[0]])
+
+    def test_it_builds_with_what_the_other_checks_build_with(self):
+        def script(workflow, name):
+            return steps(workflow)[name].split("        run: ")[1].split("\n      #")[0].strip()
+
+        for name in ("Download crates", "Download Ghostty's release", "Install the pinned Zig", "Verify the source remains unchanged"):
+            self.assertEqual(script(MACOS_WORKFLOW, name), script(COMPILE_WORKFLOW, name))
+        self.assertEqual(script(MACOS_WORKFLOW, "Install the pinned toolchain").replace(" --target aarch64-apple-darwin", ""),
+                         script(COMPILE_WORKFLOW, "Install the pinned toolchain"))
+        environment = r"^env:\n(?:  .+\n)+"
+        self.assertEqual(re.search(environment, MACOS_WORKFLOW, re.MULTILINE)[0], re.search(environment, WORKFLOW, re.MULTILINE)[0])
+        self.assertEqual([name for name, text in steps(MACOS_WORKFLOW).items() if "continue-on-error: true" in text],
+                         ["Start from main's build output", *KEEPING])
+
+    def test_it_starts_from_mains_output_for_a_mac_and_no_other(self):
+        for lane, options, workflow in ("macos", [], warm.MACOS_WORKFLOW), ("ui", ["--compile"], warm.COMPILE_WORKFLOW), ("ui", [], warm.WORKFLOW):
+            with self.subTest(lane=lane, options=options), tempfile.TemporaryDirectory(prefix="rust-ci-") as out, \
+                    mock.patch.dict(os.environ, {"RUST_CI_OUT": out, "GITHUB_EVENT_NAME": "push"}), \
+                    mock.patch.object(ci.warm_target, "start", return_value="") as start, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ci.main(["warm", *options, lane]), 0)
+                self.assertEqual((start.call_args.args[3], start.call_args.args[4].workflow), (lane, workflow))
+        self.assertEqual(warm.artifact_name("macos", warm.MACOS_WORKFLOW), "rust-warm-macos")
 
 
 class WarmStart(unittest.TestCase):

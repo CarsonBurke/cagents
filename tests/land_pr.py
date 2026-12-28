@@ -62,16 +62,31 @@ elif args[:3] == ["api", "-X", "PATCH"]:
         sys.exit(1)
     fields = json.load(sys.stdin)
     (root / "pr.json").write_text(json.dumps({**pr, **fields}))
+elif args[:2] == ["workflow", "run"]:
+    # What GitHub makes of the next run for a Mac: its conclusion, or null while it goes on.
+    ended = json.loads((root / "macos-next.json").read_text())
+    runs = root / "macos-runs.json"
+    number = 900 + len(known := json.loads(runs.read_text()))
+    runs.write_text(json.dumps([{"id": number, "event": "workflow_dispatch", "head_branch": branch, "head_sha": head,
+                                 "display_title": "", "html_url": f"https://runs/{number}", "jobs": [],
+                                 "status": "completed" if ended else "in_progress", "conclusion": ended}, *known]))
 elif "/actions/" in args[-1]:
+    macos = json.loads((root / "macos-runs.json").read_text()) if (root / "macos-runs.json").exists() else []
+    if "/rust-macos.yml/" in args[-1] and macos != "refused":
+        event = "push" if "event=push" in args[-1] else "workflow_dispatch"
+        print(json.dumps({"workflow_runs": [run for run in macos if run["event"] == event]}))
+        sys.exit()
     runs = json.loads((root / "runs.json").read_text()) if (root / "runs.json").exists() else []
-    if runs == "refused":
+    if "refused" in (runs, macos):
         print("gh: Server Error (HTTP 502)", file=sys.stderr)
         sys.exit(1)
     if args[-1].endswith("/logs"):
-        job = next(job for run in runs for job in run["jobs"] if f"/jobs/{job['id']}/" in args[-1])
+        job = next(job for run in runs + macos for job in run["jobs"] if f"/jobs/{job['id']}/" in args[-1])
         print("HTTP/2.0 200 OK\n\n" + job["log"])
+    elif args[1].split("/")[-2] == "runs":
+        print(json.dumps(next(run for run in macos if args[1].endswith(f"/{run['id']}"))))
     elif args[1].partition("?")[0].endswith("/jobs"):
-        print(json.dumps({"jobs": next(run["jobs"] for run in runs if f"/runs/{run['id']}/" in args[1])}))
+        print(json.dumps({"jobs": next(run["jobs"] for run in runs + macos if f"/runs/{run['id']}/" in args[1])}))
     else:
         print(json.dumps({"workflow_runs": runs}))
 elif "/issues/" in args[1]:
@@ -1626,6 +1641,184 @@ unittest.main()
         (self.root / "runs.json").write_text('"refused"')
         self.assertEqual(self.run_land(), 0, self.output)
         self.assertIn("could not be read: gh: Server Error (HTTP 502)", self.output)
+
+    def mac_feature(self):
+        """A PR that changes what the host lane builds, on a main that has the check for a Mac."""
+        self.sentinel(red=())
+        self.git(self.repo, "switch", "-q", "main")
+        workflow = self.repo / land.rust_ci.MacosRequests.WORKFLOW
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text("on: workflow_dispatch\n")
+        base = self.commit("ci: check for a Mac")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "feature")
+        self.git(self.repo, "merge", "-q", "--no-edit", "main")
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.mac_runs()
+        return base, self.remote_head()
+
+    def mac_runs(self, *runs, then="success"):
+        """GitHub's runs for a Mac, newest first: (event, commit, conclusion, the error it found if any),
+        and how the next one asked for ends."""
+        def log(commit, error):
+            if error is None:
+                # What scripts/rust-ci says when a tool failed and not the code.
+                return json.dumps({"sha": commit, "lane": "macos", "result": "none", "step": "check", "diagnostics": [],
+                                   "failed_tests": [], "failed_targets": [], "skipped_tests": []})
+            if error == "lost":
+                return "##[group]Run scripts/rust-ci\n##[error]The hosted runner lost its network"
+            return json.dumps({"sha": commit, "lane": "macos", "result": "failed", "step": "check", "diagnostics": [
+                {"level": "error", "message": error, "path": "src/lib.rs", "line": 3}], "failed_tests": [], "failed_targets": [],
+                "skipped_tests": []})
+        (self.root / "macos-runs.json").write_text(json.dumps([
+            {"id": number, "event": event, "head_sha": commit, "html_url": f"https://runs/{number}", "display_title": "",
+             "status": "completed" if ended else "in_progress", "conclusion": ended,
+             "jobs": [{"id": number + 100, "log": log(commit, error)}]}
+            for number, (event, commit, ended, error) in enumerate(runs, 500)]))
+        (self.root / "macos-next.json").write_text(json.dumps(then))
+
+    def mac_starts(self):
+        path = self.root / "gh-calls"
+        calls = [json.loads(line) for line in path.read_text().splitlines()]
+        path.write_text("")
+        return [call for call in calls if call[0] == "workflow"]
+
+    ASKED = "workflow_dispatch"
+
+    def test_a_dry_run_has_the_change_compiled_for_a_mac_and_waits_for_nothing(self):
+        _, head = self.mac_feature()
+        self.mac_runs(then=None)
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        [start] = self.mac_starts()
+        self.assertEqual(start[:7], ["workflow", "run", "rust-macos.yml", "-R", "o/r", "--ref", "feature"])
+        self.assertIn(start[-1], ("place=mac-1", "place=mac-2"))
+        self.assertIn("having GitHub see whether #7 compiles for a Mac", self.output)
+        # Asked once for a head, unless somebody cancelled that.
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("still seeing whether #7 compiles for a Mac: https://runs/900", self.output)
+        self.mac_runs((self.ASKED, head, "success", None))
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertNotIn("a Mac", self.output)
+        self.assertEqual((self.mac_starts(), self.sleeps), ([], []))
+        self.mac_runs((self.ASKED, head, "cancelled", None))
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertEqual(len(self.mac_starts()), 1)
+
+    def test_a_change_that_does_not_compile_for_a_mac_is_refused(self):
+        base, head = self.mac_feature()
+        failed = (self.ASKED, head, "failure", "no `Ordering` in the root")
+        # Main passed, never ran, failed for something else since, judged nothing, or runs again after a verdict.
+        for main in ([("push", base, "success", None)], [], [("push", "e" * 40, "failure", "later")], [("push", base, "failure", None)],
+                     [("push", base, None, None), ("push", base, "success", None)]):
+            with self.subTest(main=main):
+                self.mac_runs(failed, *main)
+                for options in ["--dry-run"], []:
+                    self.assertEqual(self.run_land(*options), land.REFUSED, self.output)
+                    self.assertIn("#7 does not compile for a Mac, https://runs/500:\n"
+                                  "  src/lib.rs:3: error: no `Ordering` in the root\n", self.output)
+                    self.assertIn("If this isn't yours, merge main.", self.output)
+        self.assertIsNone(self.merged())
+        self.assertEqual((self.mac_starts(), self.sleeps), ([], []))
+        self.assertEqual(self.run_land("--allow-red-main"), 0, self.output)
+
+    def test_a_change_is_not_refused_for_what_main_fails_with_on_a_mac(self):
+        base, head = self.mac_feature()
+        before = self.git(self.repo, "rev-parse", "origin/main~1")
+        self.git(self.repo, "switch", "-q", "main")
+        self.git(self.repo, "pull", "-q", "origin", "main")
+        since = self.commit("chore: land beside it")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "feature")
+        mains, others = "main's own", "another"
+        # Main broke between the last run before the branch left it and the first one after.
+        passed = ("push", before, "success", None)
+        for case, main, says in (
+                ("failed where the branch left it", [("push", base, "cancelled", None), ("push", base, "failure", others)], "as main fails too"),
+                ("the same failure since", [("push", since, "failure", mains), passed], "as main fails too"),
+                ("the same, mended by now", [("push", "e" * 40, "success", None), ("push", since, "failure", mains), passed], "as main fails too"),
+                ("the first run since goes on", [("push", since, None, None), passed], "as nothing says yet whether main fails too"),
+                ("one of a commit that landed just now", [("push", "e" * 40, None, None), passed], "as nothing says yet whether main fails too"),
+                ("another failure since", [("push", since, "failure", others), passed], None),
+                ("a pass since, and a newer run", [("push", since, None, None), ("push", since, "success", None), passed], None)):
+            with self.subTest(case):
+                self.mac_runs((self.ASKED, head, "failure", mains), *main)
+                self.assertEqual(self.run_land("--dry-run"), 0 if says else land.REFUSED, self.output)
+                self.assertIn(f"This stops no landing, {says}" if says else "If this isn't yours, merge main.", self.output)
+
+    def test_a_landing_waits_a_minute_at_most_for_a_mac_and_only_if_it_is_on_its_way(self):
+        _, head = self.mac_feature()
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertEqual((self.mac_starts(), self.sleeps), ([], []))
+        self.assertIn("no dry run had GitHub check this head, so nothing says whether #7 compiles for a Mac", self.output)
+        going, slow = (self.ASKED, head, None, None), [0]
+        with patch.object(land, "clock", lambda: sum(self.sleeps) + slow[0]):
+            self.mac_runs(going)
+            self.assertEqual(self.run_land(), 0, self.output)
+            self.assertEqual(self.sleeps, [20, 20, 20])
+            self.assertIn("GitHub is not done yet, so nothing says whether #7 compiles for a Mac: https://runs/500", self.output)
+            # GitHub's own slowness counts, and shortens how long it may take.
+            read, limits = land.rust_ci.MacosRequests.read, []
+
+            def slowly(ask, path):
+                if path == "actions/runs/500":
+                    limits.append(ask.timeout)
+                    slow[0] += 35
+                return read(ask, path)
+            self.sleeps.clear()
+            with patch.object(land.rust_ci.MacosRequests, "read", slowly):
+                self.assertEqual(self.run_land(), 0, self.output)
+            self.assertEqual((self.sleeps, limits), ([20, 5], [40, 1]))
+            # It ends while the landing looks.
+            self.sleeps.clear()
+            with patch.object(land, "sleep", lambda seconds: (self.sleeps.append(seconds), self.mac_runs(
+                    (self.ASKED, head, "failure", "broken")))):
+                self.assertEqual(self.run_land(), land.REFUSED, self.output)
+            self.assertEqual(self.sleeps, [20])
+        self.assertEqual(self.mac_starts(), [])
+
+    def test_a_refusal_that_takes_seconds_comes_before_the_wait_for_a_mac(self):
+        _, head = self.mac_feature()
+        self.mac_runs((self.ASKED, head, None, None))
+        with patch.object(land, "check_merged_tree", side_effect=land.Stop(land.REFUSED, "defined twice")):
+            self.assertEqual(self.run_land(), land.REFUSED, self.output)
+            self.assertEqual(self.sleeps, [])
+            self.assertEqual(self.run_land("--dry-run"), land.REFUSED, self.output)
+        self.assertIn("still seeing whether #7 compiles for a Mac", self.output)
+
+    def test_a_run_for_a_mac_that_judged_nothing_stops_no_landing(self):
+        _, head = self.mac_feature()
+        for why in None, "lost":
+            self.mac_runs((self.ASKED, head, "failure", why))
+            self.assertEqual(self.run_land(), 0, self.output)
+            self.assertIn("ended without a verdict, so nothing says whether #7 compiles for a Mac", self.output)
+        (self.root / "macos-runs.json").write_text('"refused"')
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("GitHub could not be asked, so nothing says", self.output)
+
+    def test_a_pass_for_a_mac_outlasts_a_merge_of_main_and_a_failure_does_not(self):
+        _, tested = self.mac_feature()
+        self.advance_main("unrelated.txt", "x\n")
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        for ended, error, asked in ("success", None, 0), ("failure", "perhaps main's, mended since", 1), ("cancelled", None, 1):
+            with self.subTest(ended):
+                self.mac_runs((self.ASKED, tested, ended, error))
+                self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+                self.assertEqual(len(self.mac_starts()), asked, self.output)
+        (self.repo / "crates/host/src/lib.rs").write_text("more\n")
+        self.commit("feat: more")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.mac_runs((self.ASKED, tested, "success", None))
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertEqual(len(self.mac_starts()), 1)
+
+    def test_a_branch_from_before_the_check_for_a_mac_is_told_so(self):
+        self.sentinel(red=())
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("nothing says whether it compiles for a Mac; merge main into it", self.output)
+        self.assertEqual(self.mac_starts(), [])
 
     def github_run(self, red=("host",), **report):
         """What gh-test-sentinel says of GitHub's own Rust run of main."""

@@ -19,9 +19,14 @@ repository, which all its worktrees share:
 Its name is what stands before the first colon. --during-hold ui-build lands a
 PR the reason lets through; a later hold needs its own name.
 
-No CI runs on pull requests, and nothing here waits for any: main is what CI
-builds and tests, several landings at once when they come quickly. What this
-checks takes seconds and is what a later test of main would not undo.
+Main is what CI builds and tests, several landings at once when they come
+quickly, and nothing here waits for tests. One check runs on the branch first:
+whether what a release ships of it still compiles for a Mac, which nobody sees on
+Linux and which stops a release for as long as it takes to mend. --dry-run starts
+it on GitHub, after each push, for a change to what the cli, host or ui lane
+builds. A landing refuses an error main doesn't have, and waits up to a minute for
+an answer on its way; without one it says so and lands. Everything else this checks takes
+seconds and is what a later test of main would not undo.
 
 The merge is pinned to the head it read, or --expect-head's, and the merge with
 the current main must also pass scripts/check-older-clients and, when it changes
@@ -47,7 +52,8 @@ reports a lane failing, on fw16 or in GitHub's own runs, a PR that changes what
 that lane builds is refused unless it says it repairs that issue ("Repairs #N"),
 reverts a commit the issue names as Likely ("This reverts commit SHA" or
 "Reverts OWNER/REPO#N"), or
---allow-red-main says it cannot make that lane worse. It says
+--allow-red-main says it cannot make that lane worse, which lets an error for a
+Mac through too. It says
 what failed when scripts/rust-ci last ran a lane on this change, and gives the
 command that has a large change tested if no run has. Neither stops a landing. Only the sentinel's own
 pass closes a main sentinel's issue: "Fixes #N" for one becomes "Repairs #N" in
@@ -217,6 +223,10 @@ def say(message):
 
 def sleep(seconds):
     time.sleep(seconds)
+
+
+def clock():
+    return time.monotonic()
 
 
 def git_environment():
@@ -712,6 +722,9 @@ SENTINEL_MAX_AGE = 24 * 60 * 60
 # A change to a lane of at least this many lines is worth a run of it before it lands. None of 12
 # that broke main's tests in December 2026 was smaller, as almost half of all landings were.
 LARGE_CHANGE = 200
+# How often a landing looks for an answer on its way whether its change compiles for a Mac, and for
+# how long, in seconds. Most have one by then: the median PR lands 13 minutes after its last push.
+MACOS_LOOK, MACOS_WAIT = 20, 60
 # Of a failed run's tests or errors, how many are named.
 FAILURES_SHOWN = 8
 DEPENDENCY_KINDS = ("dependencies", "dev-dependencies", "build-dependencies")
@@ -1141,34 +1154,141 @@ def what_failed(repository, job):
     return None if lines and lines[0].startswith("not judged") else lines
 
 
-def tell_lane_runs(root, repository, number, branch, head, main):
+class Change:
+    """What a pull request's HEAD changes of the lanes since it left MAIN."""
+
+    def __init__(self, root, head, main):
+        self.root, self.head, self.main = root, head, main
+        self.base = git(root, "merge-base", main, head, check=False).stdout.strip()
+        self.lanes = lane_paths(root, self.base, head) if self.base else {}
+        self.seen = {}  # What a commit changes, once a run of it matters.
+
+    def same(self, commit, lane):
+        """Whether COMMIT, which a run tested, changes LANE as the head does."""
+        if commit == self.head:
+            return True
+        for each in (self.head, commit):
+            if each not in self.seen:
+                try:
+                    if git(self.root, "cat-file", "-e", f"{each}^{{commit}}", check=False).returncode:
+                        # The branch was rebased elsewhere since.
+                        git(self.root, "fetch", "--quiet", "--no-write-fetch-head", "origin", each, timeout=MAIN_SECONDS)
+                    self.seen[each] = lane_changes(self.root, self.main, each)
+                except (Stop, subprocess.TimeoutExpired):
+                    self.seen[each] = {}
+        return lane in self.seen[commit] and self.seen[commit][lane] == self.seen[self.head].get(lane)
+
+
+def errors_for_a_mac(ask, run):
+    """What RUN of rust-macos.yml says of the errors it found in the code, and each one's file and
+    message, or None when it judged nothing."""
+    _, lines, verdict = sentinel.github_runs.job_log(ask.repository, ask.job(run), {})
+    if not verdict or verdict["result"] != "failed":
+        return None
+    return lines, {(error["path"], error["message"]) for error in verdict["diagnostics"]}
+
+
+def main_for_a_mac(root, ask, base, errors):
+    """Whether ERRORS are main's own: `failed` if so, `passed` if not, and `unknown` while no run has
+    judged a main with BASE, where the branch left it, but one is going to. Commits that land
+    together share a run, so BASE itself seldom has one."""
+    def reaches(older, newer):
+        return git(root, "merge-base", "--is-ancestor", older, newer, check=False).returncode
+
+    unfinished = covered = False
+    for run in ask.runs(event="push", branch=BASE):
+        commit = run["head_sha"]
+        has_base = reaches(base, commit) != 1  # A commit that isn't here yet landed since, so it has.
+        if run["status"] != "completed":
+            unfinished |= has_base
+            continue
+        found = errors_for_a_mac(ask, run) if run["conclusion"] == "failure" else None
+        if not found and run["conclusion"] != "success":
+            continue
+        # What main had before the branch left it broke the branch too, whatever that shows of it.
+        before = reaches(commit, base) == 0
+        if found and (before or errors <= found[1]):
+            return "failed"
+        covered |= has_base
+        if before:
+            break
+    return "unknown" if unfinished and not covered else "passed"
+
+
+def check_macos(root, repository, number, branch, change, dry_run):
+    """Refuse a change that no longer compiles for a Mac though main does. A dry run has GitHub
+    find out. A landing uses the answer that is there, and waits a moment for one on its way."""
+    touched = set(change.lanes) & set(rust_ci.MACOS_LANES)
+    if not touched:
+        return
+    workflow = rust_ci.MacosRequests.WORKFLOW
+    if git(root, "cat-file", "-e", f"{change.head}:{workflow}", check=False).returncode:
+        say(f"#{number}'s branch is from before {workflow}, so nothing says whether it compiles for a Mac; merge {BASE} into it")
+        return
+    ask = rust_ci.MacosRequests(root, repository)
+
+    def answers(run):
+        """Whether what RUN says holds for the head. An error it found in another commit may have
+        been main's there, and gone since."""
+        if run["conclusion"] in ("cancelled", "skipped") or run["conclusion"] not in (None, "success") and run["head_sha"] != change.head:
+            return False
+        return all(change.same(run["head_sha"], lane) for lane in touched)
+
+    without = f"so nothing says whether #{number} compiles for a Mac"
+    try:
+        run = next(filter(answers, ask.runs(event="workflow_dispatch", branch=branch)), None)
+        if not run and dry_run:
+            ask.start(branch)
+            say(f"having GitHub see whether #{number} compiles for a Mac; run this again in one to five minutes for the answer")
+            return
+        if not run:
+            say(f"no dry run had GitHub check this head, {without}")
+            return
+        if dry_run and run["status"] != "completed":
+            say(f"GitHub is still seeing whether #{number} compiles for a Mac: {run['html_url']}")
+            return
+        deadline = clock() + MACOS_WAIT
+        while run["status"] != "completed":
+            if (left := deadline - clock()) <= 0:
+                say(f"GitHub is not done yet, {without}: {run['html_url']}")
+                return
+            sleep(min(MACOS_LOOK, left))
+            # One that is slow to answer doesn't make the landing wait longer.
+            ask.timeout = max(1, min(rust_ci.GITHUB_TIMEOUT, deadline - clock()))
+            run = ask.read(f"actions/runs/{run['id']}")
+        ask.timeout = rust_ci.GITHUB_TIMEOUT
+        if run["conclusion"] == "success":
+            return
+        if not (failed := errors_for_a_mac(ask, run)):
+            say(f"{run['html_url']} ended without a verdict, {without}. To repeat it: gh run rerun {run['id']} -R {repository}")
+            return
+        lines, errors = failed
+        main = main_for_a_mac(root, ask, change.base, errors)
+    except (rust_ci.Refused, sentinel.github_runs.Refused, OSError, ValueError, KeyError, IndexError) as error:
+        say(f"GitHub could not be asked, {without}: {error}")
+        return
+    more = [f"and {len(lines) - FAILURES_SHOWN} more"] if len(lines) > FAILURES_SHOWN else []
+    found = f"#{number} does not compile for a Mac, {run['html_url']}:" + "".join(f"\n  {line}" for line in [*lines[:FAILURES_SHOWN], *more])
+    if main == "failed":
+        say(f"{found}\nThis stops no landing, as {BASE} fails too")
+    elif main == "unknown":
+        say(f"{found}\nThis stops no landing, as nothing says yet whether {BASE} fails too")
+    else:
+        raise Stop(REFUSED, f"{found}\nNo release could be made with it. Mend it and push; `mise run check:macos:LANE` finds the "
+                   f"same. If this isn't yours, merge {BASE}. --allow-red-main lands it anyway")
+
+
+def tell_lane_runs(root, repository, number, branch, change):
     """Say what GitHub's runs of the BRANCH's lanes found of this change, and which lanes of a
     large one no run has tested. Nothing is refused for it: of 19 landings a failure that main
     didn't have would have stopped, at least 14 weren't seen on main afterwards."""
-    base = git(root, "merge-base", main, head, check=False).stdout.strip()
-    if not base or not (lanes := lane_paths(root, base, head)):
+    base, head, lanes = change.base, change.head, change.lanes
+    if not lanes:
         return
-    # What a commit changes, once a run of it matters.
-    changes = {}
-
-    def same(commit, lane):
-        if commit == head:
-            return True
-        for each in (head, commit):
-            if each not in changes:
-                try:
-                    if git(root, "cat-file", "-e", f"{each}^{{commit}}", check=False).returncode:
-                        # The branch was rebased elsewhere since.
-                        git(root, "fetch", "--quiet", "--no-write-fetch-head", "origin", each, timeout=MAIN_SECONDS)
-                    changes[each] = lane_changes(root, main, each)
-                except (Stop, subprocess.TimeoutExpired):
-                    changes[each] = {}
-        return lane in changes[commit] and changes[commit][lane] == changes[head].get(lane)
-
     waiting, running = set(lanes), {}  # Lanes without a verdict, and the runs still at one.
     try:
         for run, lane, job, verdict in rust_ci.Requests(root, repository).verdicts(branch):
-            if lane not in waiting or not same(run["head_sha"], lane):
+            if lane not in waiting or not change.same(run["head_sha"], lane):
                 continue
             if verdict == "running":
                 running.setdefault(lane, run["html_url"])
@@ -1762,6 +1882,7 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
         refusals.stop()
     superseded = set()
     fixes = []
+    asked_macos = False
     with landing_lock(root, repository, number), refusals.told():
         for attempt in range(SYNC_ROUNDS):
             pr = settled(repository, number)
@@ -1783,7 +1904,8 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
                 with refusals.gather():
                     fixes = check_test_sentinel(root, repository, number, pr.get("body"), head, main)
             if attempt == 0:
-                tell_lane_runs(root, repository, number, branch, head, main)
+                change = Change(root, head, main)
+                tell_lane_runs(root, repository, number, branch, change)
                 if dry_run:
                     tell_script_suites(root, number, head, main)
             if attempt == 0:
@@ -1819,6 +1941,13 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
             with refusals.gather():
                 if check_merged_tree(root, number, target, allow_same_name) == "conflict":
                     continue
+            if not dry_run:
+                refusals.stop()
+            if not allow_red_main and not asked_macos:
+                asked_macos = True
+                # Last, as a landing may wait for it.
+                with refusals.gather():
+                    check_macos(root, repository, number, branch, change, dry_run)
             refusals.stop()
             if dry_run:
                 say(f"dry run: would merge {target[:12]} as:")
@@ -1858,7 +1987,7 @@ def main(argv=None, root=ROOT):
     parser.add_argument("--allow-restore", action="store_true",
                         help="land even though it puts back content main replaced or deletes what main added")
     parser.add_argument("--allow-red-main", action="store_true",
-                        help="land even though main's tests fail in a lane this PR changes")
+                        help="land even though main's tests fail in a lane this PR changes, or it does not compile for a Mac")
     parser.add_argument("--allow-same-name", action="store_true",
                         help="land even though it seems to define a Rust item twice, which scripts/rust_items.py can misjudge")
     parser.add_argument("--during-hold", metavar="NAME",

@@ -1,0 +1,138 @@
+name: Rust for a Mac
+# scripts/rust-ci reads the place a branch's run took from here.
+run-name: ${{ inputs.place && format('Rust for a Mac in {0}', inputs.place) || 'Rust for a Mac' }}
+
+# Says whether what a release ships compiles for Apple Silicon, on one Linux
+# machine. It links and runs nothing. `scripts/land-pr` asks for it on a pull
+# request that changes what those lanes build, and refuses one that breaks them.
+# The build host's sentinel checks main itself, with its warnings and its tests' code.
+on:
+  # Only to leave its build output, from which a branch's run starts.
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "docs/**.md"
+      - "website/**"
+      - "mobile/**"
+  workflow_dispatch:
+    inputs:
+      place:
+        description: The place the run waits its turn in, as scripts/rust-ci chose it
+        type: string
+
+permissions:
+  contents: read
+  # To start from what an earlier run of main left.
+  actions: read
+
+concurrency:
+  # A branch's newer head replaces its older one. A started run of main finishes,
+  # and GitHub replaces one that is only queued with the newest.
+  group: rust-macos-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+env:
+  RUSTUP_TOOLCHAIN: 1.93.0
+  RUSTUP_AUTO_INSTALL: "0"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  check:
+    name: Compile for a Mac
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    concurrency:
+      # Branches take turns here as they do in rust.yml, so that main finds a machine.
+      group: rust-macos-${{ inputs.place || github.run_id }}
+      queue: max
+    steps:
+      - name: Check out the tested revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Choose where the logs go
+        run: |
+          printf 'RUST_CI_OUT=%s\n' "$RUNNER_TEMP/rust-ci" >> "$GITHUB_ENV"
+          sudo install -d -m 755 -o "$USER" /var/tmp/ct
+          install -d -m 700 /var/tmp/ct/t
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --target aarch64-apple-darwin --no-self-update
+
+      - name: Download crates
+        run: cargo fetch --locked
+
+      # The build runs offline, and the terminal library's build script compiles
+      # Ghostty's release from these.
+      - name: Download Ghostty's release
+        run: |
+          archives=$RUNNER_TEMP/ghostty-vt
+          mkdir "$archives"
+          grep -E ' libghostty-vt-[0-9.]+(-deps)?\.tar\.gz$' crates/ghostty-vt-sys/upstream/SHA256SUMS > "$archives/SHA256SUMS"
+          cd "$archives"
+          while read -r _ name; do
+            version=${name#libghostty-vt-} version=${version%.tar.gz} version=${version%-deps}
+            curl --proto '=https' -fsSL --retry 3 "https://release.files.ghostty.org/libghostty-vt/$version/$name" -o "$name"
+          done < SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          printf '%s\n' "GHOSTTY_VT_ARCHIVE_DIR=$archives" >> "$GITHUB_ENV"
+
+      # Cargo then compiles only what changed since. Without any output, or with
+      # some that is over a day old on main, it builds everything.
+      - name: Start from main's build output
+        timeout-minutes: 7
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B scripts/rust-ci warm macos
+
+      # ziglang.org can take two minutes to send it, so it stays with the build
+      # output, and the checksum decides whether that is the one to use.
+      - name: Install the pinned Zig
+        run: |
+          archive=target/zig.tar.xz
+          verified() { echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $archive" | sha256sum --check --strict; }
+          if ! [ -f "$archive" ] || ! verified; then
+            mkdir -p target
+            curl --proto '=https' -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$archive"
+            verified
+          fi
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+
+      # Its last line is the verdict that scripts/land-pr reads.
+      - name: Compile what ships
+        id: check
+        timeout-minutes: 25
+        run: python3 -I -B scripts/rust-ci macos
+
+      - name: Verify the source remains unchanged
+        id: source
+        if: ${{ !cancelled() }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code
+          git diff --cached --exit-code
+
+      # Only main's, so that no branch can put anything into another's build. Losing
+      # it costs the next run only time.
+      - name: Pack the build output for later runs
+        id: keep
+        if: steps.check.outcome != 'skipped' && steps.source.outcome == 'success' && github.event_name == 'push' && !cancelled()
+        timeout-minutes: 2
+        continue-on-error: true
+        run: python3 -I -B scripts/rust-ci keep macos "$RUNNER_TEMP/warm"
+
+      - name: Keep the build output
+        if: steps.keep.outcome == 'success' && !cancelled()
+        timeout-minutes: 4
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-warm-macos
+          path: ${{ runner.temp }}/warm/
+          compression-level: 0
+          overwrite: true
+          retention-days: 1

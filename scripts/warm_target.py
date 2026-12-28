@@ -33,8 +33,9 @@ import zipfile
 CLEAN_HOURS = 24
 FORMAT = 1
 ARCHIVE, RECORD = "target.tar.zst", "warm.json"
-# The runs whose output is kept: test lanes, compile checks, and release candidates.
+# The runs whose output is kept: test lanes, compile checks, the Mac's, and release candidates.
 WORKFLOW, COMPILE_WORKFLOW = ".github/workflows/rust.yml", ".github/workflows/rust-compile.yml"
+MACOS_WORKFLOW = ".github/workflows/rust-macos.yml"
 RELEASE_WORKFLOW, RELEASE_MACOS_WORKFLOW = ".github/workflows/release.yml", ".github/workflows/release-macos.yml"
 RELEASE_WORKFLOWS = (RELEASE_WORKFLOW, RELEASE_MACOS_WORKFLOW)
 # What no later build reads: tests' scratch space.
