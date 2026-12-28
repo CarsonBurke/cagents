@@ -1197,8 +1197,9 @@ What can be done with the selected rows is in a bar under the list. Once it is
 done, those rows are no longer selected. One it couldn't be done to stays
 selected, so you can try again. Rows you select stay selected when a filter
 hides them, but are left alone until they are listed again. Rows keep
-their places while you go through them, and are put in order when you come back
-to the view.
+their places while the pointer is over the list, while rows are selected and while
+you read a pull request you opened from it. Otherwise they are put in order as
+things change.
 
 The filter finds rows that have every word you type in their title, description,
 project, branch, worktree folder, pull request number, Linear ticket or the agents

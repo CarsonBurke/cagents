@@ -281,7 +281,9 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
                 && !action.is_reply()
                 && !matches!(
                     action,
-                    crate::candidates_ui::Action::Refresh | crate::candidates_ui::Action::Tick
+                    crate::candidates_ui::Action::Refresh
+                        | crate::candidates_ui::Action::Tick
+                        | crate::candidates_ui::Action::Pointed(_)
                 )
         }
         Message::BranchPage(_, action) => !action.is_reply(),

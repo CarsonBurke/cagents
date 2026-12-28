@@ -74,12 +74,8 @@ pub const MAX_LISTED: usize = 1_000;
 /// the daemon looks at the candidates' branches and sessions while someone
 /// asks.
 pub const LIST_POLL: Duration = Duration::from_secs(10);
-/// How long the rows hold their places after the person last did something
-/// here. Work that changes meanwhile changes where it stands; only when they
-/// have been away a while is it sorted again.
-const SETTLED: Duration = Duration::from_secs(10 * 60);
-/// How long they do so while a pull request opened from here is read, whose
-/// place the next one goes on from.
+/// How long the rows hold their places while a pull request opened from here
+/// is read, whose place the next one goes on from.
 const READING: Duration = Duration::from_secs(60 * 60);
 
 /// A live agent session as the daemon's directory reports it, for naming a
@@ -188,7 +184,7 @@ impl Facts {
             }
             facts
                 .reviews
-                .extend(project.last_reviews_requested().map(|pr| Review {
+                .extend(project.reviews_to_give().map(|pr| Review {
                     project: project.repository.clone(),
                     number: pr.number,
                     title: pr.title.clone(),
@@ -368,6 +364,8 @@ pub enum Action {
     /// Reads what was filed and the open page when each is due: their
     /// schedule.
     Tick,
+    /// The pointer came over the list, or left it.
+    Pointed(bool),
     /// The answer to a read of what was filed: `None` when the revision it
     /// checked first was the one last read.
     Listed(Ticket, Result<Option<Listed>, String>),
@@ -707,13 +705,14 @@ pub struct State {
     /// Which rows folded away are listed, where the person chose. Until then
     /// they are only where the filter leaves nothing else.
     unfolded: HashMap<Fold, bool>,
-    /// When the person last did something here, which holds the rows still.
-    touched: Option<Instant>,
+    /// Whether the pointer is over the list, which holds the rows still.
+    pointed: bool,
+    /// Whether the rows have been listed with all a first look needs, after
+    /// which their kind is the person's to change.
+    listed: bool,
     /// When the pull request being read was opened from here.
     reading: Option<Instant>,
-    /// Whether they scrolled the list since this was last looked at, and
-    /// how far down it is and how tall its view, which the list notes.
-    scrolled: Cell<bool>,
+    /// How far down the list is and how tall its view, which it notes.
     scroll: Cell<(f32, f32)>,
     /// The open menu: its opener's identity.
     menu: Option<&'static str>,
@@ -1585,7 +1584,6 @@ impl State {
         if self.board.as_ref().map(Arc::as_ptr) == board.map(Arc::as_ptr) {
             return;
         }
-        self.note_scroll();
         let held = self.holds(Instant::now());
         // The daemon sends the board again whenever it has read the projects,
         // mostly to say when that was, which no row shows.
@@ -1605,7 +1603,8 @@ impl State {
     /// what they opened from one.
     pub fn shown_again(&mut self) -> Vec<Effect> {
         self.now_ms = now_ms();
-        self.touched = Some(Instant::now());
+        // One that is there says so once it moves.
+        self.pointed = false;
         if self.selection.is_empty() && !self.reads_on(Instant::now()) {
             self.filter.pull_requests = self.kind_to_list();
             self.arrange(None);
@@ -1687,9 +1686,9 @@ impl State {
 
     pub fn update(&mut self, action: Action) -> Vec<Effect> {
         self.now_ms = now_ms();
-        self.note_scroll();
-        if !action.is_reply() && !matches!(action, Action::Refresh | Action::Tick) {
-            self.touched = Some(Instant::now());
+        if !action.is_reply()
+            && !matches!(action, Action::Refresh | Action::Tick | Action::Pointed(_))
+        {
             // Anything else the person does settles the rows being swept.
             if !matches!(
                 action,
@@ -1799,6 +1798,10 @@ impl State {
                 } else {
                     Vec::new()
                 }
+            }
+            Action::Pointed(pointed) => {
+                self.pointed = pointed;
+                Vec::new()
             }
             Action::Refresh => {
                 // A read in flight may predate what this is to show.
@@ -2324,6 +2327,7 @@ impl State {
         let mut effects = page.set_theme(self.theme);
         effects.extend(page.refresh());
         self.page = Some(page);
+        self.pointed = false;
         self.visit = self.visit.wrapping_add(1);
         effects.into_iter().map(Effect::Page).collect()
     }
@@ -2364,22 +2368,12 @@ impl State {
         self.board.is_some() && (self.list.loaded() || self.list.error().is_some())
     }
 
-    /// Scrolling the list is doing something here, though it sends nothing.
-    fn note_scroll(&mut self) {
-        if self.scrolled.take() {
-            self.touched = Some(Instant::now());
-        }
-    }
-
-    /// Whether the rows hold their places as the work changes: while some
-    /// are selected, and for a while after the person did anything here.
+    /// Whether the rows hold their places as the work changes: while one could
+    /// move from under the pointer, some are selected, or one opened from here
+    /// is read. Else what an agent is at now would stand last. The keyboard is
+    /// on a row, and moves with it.
     fn holds(&self, now: Instant) -> bool {
-        self.ready()
-            && (!self.selection.is_empty()
-                || self
-                    .touched
-                    .is_some_and(|at| now.saturating_duration_since(at) < SETTLED)
-                || self.reads_on(now))
+        self.ready() && (self.pointed || !self.selection.is_empty() || self.reads_on(now))
     }
 
     /// Whether a pull request opened from here is still being read.
@@ -2402,10 +2396,11 @@ impl State {
             self.selection
                 .retain(&self.rows.iter().map(|row| &row.card).collect());
         }
-        // Another kind would move every row there is to press.
-        if !held || self.lines.is_empty() {
+        // Another kind would take away every row there is to press.
+        if !self.listed || self.lines.is_empty() {
             self.filter.pull_requests = self.kind_to_list();
         }
+        self.listed = self.ready();
         self.arrange(standing);
         self.find_stewarded();
         self.find_unread();
@@ -2442,7 +2437,7 @@ impl State {
             .as_ref()
             .map(|board| Listing::of(&self.rows, board, &self.filter, standing.as_ref()))
             .unwrap_or_default();
-        self.counts = Counts::of(&self.rows, &self.filter);
+        self.counts = Counts::of(&self.rows, &self.filter, &self.listing);
         self.figures = Figures::of(&self.rows, &self.listing);
         self.several_projects = self.listing.several_projects(&self.rows);
         self.set_lines();
@@ -2633,10 +2628,10 @@ impl State {
         self.selection.anchor_at(&card);
         self.cursor = Some(Cursor::Card(card.clone()));
         let agent = (self.rows.iter())
-            .find(|row| row.card == card && !row.is_work())
-            .and_then(|row| self.item(row))
-            .filter(|item| item.pull_request.is_none())
-            .and_then(rows::agent_to_open);
+            .find(|row| row.card == card)
+            .and_then(|row| Some((row, self.item(row)?)))
+            .filter(|(row, item)| row.only_agent || rows::has_nothing_to_read(item))
+            .and_then(|(_, item)| rows::agent_to_open(item));
         if let Some(agent) = agent {
             return vec![Effect::OpenChat(agent.id)];
         }

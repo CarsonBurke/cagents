@@ -214,17 +214,8 @@ impl Cagents {
     }
 
     /// [`Self::new_native_thread_at`] with `text` written for the person to
-    /// change and send.
-    pub(in crate::app) fn draft_native_thread_at(
-        &mut self,
-        directory: PathBuf,
-        text: &str,
-    ) -> Task<Message> {
-        self.draft_new_chat_at(directory, text).1
-    }
-
-    /// [`Self::draft_native_thread_at`], saying which card has the text,
-    /// unless a new chat is refused.
+    /// change and send. Says which card has the text, unless a new chat is
+    /// refused.
     pub(super) fn draft_new_chat_at(
         &mut self,
         directory: PathBuf,

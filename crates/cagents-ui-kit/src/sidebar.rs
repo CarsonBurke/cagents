@@ -2059,21 +2059,14 @@ impl SidebarProject {
     /// How many of the pull requests it lists wait for the user's review;
     /// none when it lists none, since nothing would lead the user to them.
     pub fn reviews_requested(&self) -> usize {
-        if !self.lists_pull_requests() {
-            return 0;
-        }
-        self.display_pull_requests()
-            .iter()
-            .filter(|pr| pr.review_requested())
-            .count()
+        self.reviews_to_give().count()
     }
 
-    /// The pull requests GitHub last said wait for the user's review, however
-    /// long ago that was; none when it lists none.
-    pub fn last_reviews_requested(&self) -> impl Iterator<Item = &SidebarPullRequest> {
+    /// The pull requests [`Self::reviews_requested`] counts.
+    pub fn reviews_to_give(&self) -> impl Iterator<Item = &SidebarPullRequest> {
         self.display_pull_requests()
             .iter()
-            .filter(|pr| self.lists_pull_requests() && pr.needs_review && !pr.is_terminal())
+            .filter(|pr| self.lists_pull_requests() && pr.review_requested())
     }
 
     pub fn display_pull_requests(&self) -> &[SidebarPullRequest] {

@@ -651,6 +651,7 @@ fn a_board_with_the_same_work_leaves_the_rows_alone() {
 #[test]
 fn rows_hold_their_places_until_the_person_comes_back() {
     let mut state = viewing(two_projects(), Vec::new());
+    state.update(Action::Pointed(true));
     state.update(Action::Step(ListStep::Next));
     state.update(Action::Step(ListStep::Next));
     assert_eq!(current(&state).as_deref(), Some("Second"));
@@ -3761,20 +3762,88 @@ fn keys_wait_for_the_list() {
     assert_eq!(press(&mut state, "Down", Modifiers::empty()).len(), 1);
 }
 
-/// Reading down the list with the wheel keeps the rows where they are, as
-/// anything else done there does.
+/// Rows stay under the pointer while it is over the list. Without it, what
+/// an agent is at now goes first at once, whatever the person did here before,
+/// and the keyboard stays on its row.
 #[test]
-fn scrolling_holds_the_rows() {
+fn rows_hold_their_places_under_the_pointer_only() {
+    let listing = |first: u64, second: u64| {
+        let items = vec![
+            branch("atlas", "a", "First", first),
+            branch("atlas", "b", "Second", second),
+        ];
+        Arc::new(board(&["atlas"], items))
+    };
+    let mut state = viewing(Board::clone(&listing(1, 2)), Vec::new());
+    state.update(Action::Step(ListStep::Next));
+    assert_eq!(current(&state).as_deref(), Some("First"));
+    state.update(Action::Pointed(true));
+    state.show_board(Some(&listing(2, 1)));
+    assert_eq!(shown(&state), ["First", "Second"]);
+
+    // A board that brings nothing new is the moment to sort them.
+    state.update(Action::Pointed(false));
+    state.show_board(Some(&listing(2, 1)));
+    assert_eq!(shown(&state), ["Second", "First"]);
+    assert_eq!(current(&state).as_deref(), Some("First"));
+    state.show_board(Some(&listing(1, 2)));
+    assert_eq!(shown(&state), ["First", "Second"]);
+
+    // A pointer that was there when the list went away may be anywhere.
+    state.update(Action::Pointed(true));
+    state.shown_again();
+    state.show_board(Some(&listing(2, 1)));
+    assert_eq!(shown(&state), ["Second", "First"]);
+}
+
+/// A list of branches stays one when the first of them gets a pull request,
+/// which would else take every other row away while it is read.
+#[test]
+fn a_first_pull_request_leaves_the_branches_listed() {
     let mut state = viewing(two_projects(), Vec::new());
-    let long_ago = Instant::now().checked_sub(SETTLED * 2);
-    state.touched = long_ago;
-    assert!(!state.holds(Instant::now()));
-    state.update(Action::Tick);
-    assert!(!state.holds(Instant::now()), "nobody did anything");
-    state.scrolled.set(true);
-    state.update(Action::Tick);
-    assert!(state.holds(Instant::now()));
-    assert!(!state.scrolled.get());
+    state.set_pull_request_filter(PullRequestFilter::With);
+    assert_eq!(
+        state.filter.pull_requests,
+        PullRequestFilter::Without,
+        "there is no pull request"
+    );
+    let mut changed = two_projects();
+    changed.items[0].pull_request = Some(pull_request(48, "Keep labels upright"));
+    state.show_board(Some(&Arc::new(changed)));
+    assert_eq!(state.filter.pull_requests, PullRequestFilter::Without);
+    state.shown_again();
+    assert_eq!(state.filter.pull_requests, PullRequestFilter::With);
+}
+
+/// A dismissed branch still has its changes to read, though its agent is
+/// there; one that has none opens the agent's chat.
+#[test]
+fn a_finished_branch_opens_what_there_is_of_it() {
+    for (ahead, chat) in [(2, false), (0, true)] {
+        let mut item = branch("atlas", "idea", "idea", 1);
+        item.comparison.as_mut().unwrap().ahead = ahead;
+        item.dirty = Some(work::Dirty::default());
+        item.sessions = vec![work::Session {
+            id: session(7),
+            provider: Some(Provider::Claude),
+            title: None,
+            state: ActivityState::Idle,
+            background: None,
+            standing: None,
+        }];
+        let mut dismissed = candidate(1, "Idea", NOW);
+        dismissed.project = "/atlas/.git".into();
+        dismissed.branch = "idea".into();
+        dismissed.state = CandidateState::Discarded;
+        let mut state = viewing(board(&["atlas"], vec![item.clone()]), vec![dismissed]);
+        assert!(!state.rows[0].is_work());
+        let opens = state.update(Action::Click(CardRef::of(&item)));
+        assert_eq!(
+            matches!(opens.last(), Some(Effect::OpenChat(_))),
+            chat,
+            "{ahead} ahead: {opens:?}"
+        );
+    }
 }
 
 /// A comment makes its pull request the latest touched. The list keeps its
@@ -3791,7 +3860,6 @@ fn reading_what_was_opened_holds_the_rows() {
     };
     let mut state = viewing(Board::clone(&listing(1, 2)), Vec::new());
     state.go_on_from(state.shown[1].clone());
-    state.touched = None;
     state.show_board(Some(&listing(2, 1)));
     assert_eq!(shown(&state), ["First", "Second"]);
     state.shown_again();

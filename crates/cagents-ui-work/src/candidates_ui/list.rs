@@ -125,7 +125,13 @@ impl<'a> View<'a> {
             // A button takes only Enter by itself; here Space would reach
             // the list and select the row behind it.
             crate::interaction::space_presses(self.header()),
-            self.body(),
+            // A row that moved from under the pointer would have another
+            // pressed. It is there with nothing listed too, so that the
+            // pointer is never thought over rows that are gone.
+            widget::mouse_area(self.body())
+                .on_enter(Action::Pointed(true))
+                .on_exit(Action::Pointed(false))
+                .into(),
         ];
         parts.extend(self.selection_bar());
         widget::column::with_children(parts)
@@ -427,6 +433,7 @@ impl<'a> View<'a> {
                 format!("{project} #{}", review.number),
                 Action::OpenReview(review.clone()),
             )
+            .description(format!("{project} #{}", review.number))
             .into()
         });
         widget::scrollable(pointer_moves_focus(
@@ -563,7 +570,7 @@ impl<'a> View<'a> {
         let list = mark_sweep(list, &sweep).on_end(Action::CheckEnd);
         // A row the keyboard moves to scrolls into view as it takes focus.
         crate::interaction::reveal_focus(crate::interaction::overflow_fade_y(
-            crate::interaction::track_scroll_y_changes_with_user_scroll(
+            crate::interaction::track_scroll_y_changes(
                 ui_controls::keep_in_place(
                     widget::scrollable(widget::container(list).padding(
                         design::with_vertical_rail(Padding::from([0.0, space::S]).bottom(space::L)),
@@ -576,7 +583,6 @@ impl<'a> View<'a> {
                     .height(Length::Fill),
                 ),
                 &state.scroll,
-                &state.scrolled,
             ),
             design::base,
         ))
@@ -628,8 +634,7 @@ impl<'a> View<'a> {
                 "Look in all projects".to_owned()
             } else {
                 let what = match (place.pull_requests, found) {
-                    (PullRequestFilter::With, 1) => "pull request",
-                    (PullRequestFilter::With, _) => "pull requests",
+                    (PullRequestFilter::With, _) => "open",
                     (PullRequestFilter::Without, 1) => "branch",
                     (PullRequestFilter::Without, _) => "branches",
                     (PullRequestFilter::Any, 1) => "candidate",
@@ -1053,7 +1058,15 @@ impl<'a> View<'a> {
                 let trouble = entry.trouble().into_iter().next()?;
                 Some((trouble.into(), design::destructive_text as _))
             })
-            .or_else(|| needs.map(|(_, stopped)| (stopped.into(), design::warning_text as _)))
+            .or_else(|| {
+                let (needs, stopped) = needs?;
+                let class: TextClass = match needs {
+                    // It goes on without the person once there is usage again.
+                    AttentionState::Limited => design::muted_text,
+                    _ => design::warning_text,
+                };
+                Some((stopped.into(), class))
+            })
             // Its status mark says so beside any of the others.
             .or_else(|| {
                 (entry.unpushed()).then(|| (UNPUSHED.into(), design::warning_text as TextClass))

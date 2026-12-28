@@ -421,7 +421,6 @@ pub fn track_scroll_y<'a, Message: 'a>(
         content: scrollable.into(),
         seen,
         user_scrolled: None,
-        redraws_scroll: false,
         track_initial: true,
     })
 }
@@ -438,30 +437,14 @@ pub fn track_scroll_y_changes<'a, Message: 'a>(
         content: scrollable.into(),
         seen,
         user_scrolled: None,
-        redraws_scroll: false,
         track_initial: false,
     })
 }
 
 /// Like [`track_scroll_y_changes`], and also sets `user_scrolled` to `true`
-/// when a mouse, keyboard, or touch event changes the scroll offset (as
-/// opposed to a programmatic `scroll_to` operation).
-pub fn track_scroll_y_changes_with_user_scroll<'a, Message: 'a>(
-    scrollable: impl Into<Element<'a, Message>>,
-    seen: &'a (impl ScrollYCell + 'a),
-    user_scrolled: &'a Cell<bool>,
-) -> Element<'a, Message> {
-    Element::new(TrackScroll {
-        content: scrollable.into(),
-        seen,
-        user_scrolled: Some(user_scrolled),
-        redraws_scroll: false,
-        track_initial: false,
-    })
-}
-
-/// Like [`track_scroll_y_changes_with_user_scroll`], for content that scrolls
-/// on a redraw only because the person drags a selection past its edge. Around
+/// when the person changes the scroll offset, as opposed to a programmatic
+/// `scroll_to` operation. The content scrolls on a redraw only because they
+/// drag a selection past its edge. Around
 /// [`keep_in_place`](crate::ui_controls::keep_in_place), which scrolls by
 /// itself on a redraw, it would take that for the person's.
 pub fn track_scroll_y_changes_with_drag_scroll<'a, Message: 'a>(
@@ -473,7 +456,6 @@ pub fn track_scroll_y_changes_with_drag_scroll<'a, Message: 'a>(
         content: scrollable.into(),
         seen,
         user_scrolled: Some(user_scrolled),
-        redraws_scroll: true,
         track_initial: false,
     })
 }
@@ -1492,8 +1474,6 @@ struct TrackScroll<'a, Message> {
     content: Element<'a, Message>,
     seen: &'a dyn ScrollYCell,
     user_scrolled: Option<&'a Cell<bool>>,
-    /// Whether a redraw that scrolls counts as the person scrolling.
-    redraws_scroll: bool,
     track_initial: bool,
 }
 
@@ -1622,11 +1602,13 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         }
         if let Some(user_scrolled) = self.user_scrolled
             && before_offset.is_some_and(|before| before != offset)
-            && match event {
-                iced::Event::Mouse(_) | iced::Event::Keyboard(_) | iced::Event::Touch(_) => true,
-                iced::Event::Window(iced::window::Event::RedrawRequested(_)) => self.redraws_scroll,
-                _ => false,
-            }
+            && matches!(
+                event,
+                iced::Event::Mouse(_)
+                    | iced::Event::Keyboard(_)
+                    | iced::Event::Touch(_)
+                    | iced::Event::Window(iced::window::Event::RedrawRequested(_))
+            )
         {
             user_scrolled.set(true);
         }

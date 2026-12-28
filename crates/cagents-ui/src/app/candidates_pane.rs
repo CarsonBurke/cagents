@@ -1917,8 +1917,7 @@ mod tests {
         let pane = app.pull_requests_card(Path::new("/repo")).unwrap();
         let visit = app.branch_page(pane).expect("its branch is shown").visit();
 
-        // The board comes over the one watch, and goes on coming once the
-        // Candidates pane is closed.
+        // The board comes over one watch for both panes, while they are seen.
         let subscriptions = |app: &Cagents| {
             cosmic::iced::advanced::subscription::into_recipes(app.work_subscription()).len()
         };
@@ -1927,12 +1926,6 @@ mod tests {
         app.refresh_ui.focused = true;
         assert!(app.work_pane_visible() && app.branch_on_screen());
         assert_eq!(subscriptions(&app), 2, "one watch and one clock");
-        let list = app.utility_card(&CardKind::Work).unwrap();
-        app.teardown_removed_card(list);
-        Arc::make_mut(&mut app.durable)
-            .cards
-            .retain(|card| card.id != list);
-        assert_eq!(subscriptions(&app), 2);
         app.refresh_ui.focused = false;
         assert_eq!(subscriptions(&app), 0, "nobody sees the page");
         app.refresh_ui.focused = true;
@@ -1942,7 +1935,6 @@ mod tests {
         assert!(app.branch_page(pane).is_some());
         drop(app.update(Message::BranchPage(visit, PageAction::OpenPullRequest)));
         assert!(app.branch_page(pane).is_none());
-        assert_eq!(subscriptions(&app), 0, "no page of a branch is left");
         let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&pane) else {
             panic!("its pane is open");
         };

@@ -23841,8 +23841,9 @@ fn candidates_beneath_a_dialog_only_keep_time_and_close_what_is_open() {
     }
     for action in [
         Action::Tick,
+        Action::Pointed(false),
         Action::ProjectMenu(false),
-        Action::MarkedRead(Ok(())),
+        Action::MarkedRead(Vec::new(), Ok(Vec::new())),
         details(crate::work_ui::Action::Problems(false)),
         details(crate::work_ui::Action::Dismiss(widget::Id::new("opener"))),
     ] {
@@ -25587,7 +25588,7 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
     assert_eq!(chat_glyph(&app), None);
     let work_card = work_names(&app)
         .into_iter()
-        .find(|label| label.starts_with("Open ") && label.contains("#20"))
+        .find(|label| label.contains("#20"))
         .expect("its row in Candidates");
     assert!(work_card.contains(", open as of "), "{work_card}");
     let lapsed_browser = browser_name(&app);

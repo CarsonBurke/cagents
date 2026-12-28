@@ -297,14 +297,9 @@ pub fn finished_because(item: &Item) -> Option<String> {
             PullRequestState::Open => None,
         };
     }
-    let changeless = item
-        .comparison
-        .as_ref()
-        .is_some_and(|comparison| comparison.ahead == 0)
-        && item.dirty.as_ref().is_some_and(|dirty| dirty.paths == 0);
     // An agent that is still there may yet begin.
     let agent = item.sessions.iter().any(|session| session.is_agent());
-    changeless.then(|| {
+    has_nothing_to_read(item).then(|| {
         if agent {
             "No changes yet"
         } else {
@@ -312,6 +307,13 @@ pub fn finished_because(item: &Item) -> Option<String> {
         }
         .to_owned()
     })
+}
+
+/// Whether `item` is a branch that differs in nothing from the one it left.
+pub fn has_nothing_to_read(item: &Item) -> bool {
+    item.pull_request.is_none()
+        && (item.comparison.as_ref()).is_some_and(|comparison| comparison.ahead == 0)
+        && item.dirty.as_ref().is_some_and(|dirty| dirty.paths == 0)
 }
 
 /// What GitHub says became of the pull request of a branch that is still work
@@ -757,7 +759,8 @@ pub fn lines(listing: &Listing, unfolds: impl Fn(Fold) -> bool) -> Vec<Line> {
 }
 
 /// How many rows each of the header's choices would show, within the project
-/// chosen, before the others narrow them.
+/// chosen, before the others narrow them. A row that only holds its place, as
+/// one whose agent just ended its turn, counts to the choices made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
     pub all: usize,
@@ -768,15 +771,18 @@ pub struct Counts {
 }
 
 impl Counts {
-    pub fn of(rows: &[Row], filter: &Filter) -> Self {
+    pub fn of(rows: &[Row], filter: &Filter, listing: &Listing) -> Self {
         let mut counts = Self::default();
-        for row in rows
-            .iter()
-            .filter(|row| row.fold.is_none() && filter.has_project(row))
-        {
+        let listed: HashSet<usize> = listing.recent().collect();
+        for (index, row) in rows.iter().enumerate() {
+            let held = listed.contains(&index);
+            if !filter.has_project(row) || !(row.fold.is_none() || held) {
+                continue;
+            }
             counts.all += 1;
-            counts.worked_on += usize::from(row.worked_on);
-            let of_kind = |kind| usize::from(is_of_kind(row, kind));
+            counts.worked_on += usize::from(row.worked_on || (held && filter.worked_on));
+            let of_kind =
+                |kind| usize::from(is_of_kind(row, kind) || (held && filter.pull_requests == kind));
             counts.local += of_kind(PullRequestFilter::Without);
             counts.open += of_kind(PullRequestFilter::With);
         }
@@ -975,7 +981,7 @@ mod tests {
         );
         assert_eq!(branches.finds(&rows), 1);
         assert_eq!(
-            Counts::of(&rows, &branches),
+            Counts::of(&rows, &branches, &listing),
             Counts {
                 all: 1,
                 worked_on: 1,
@@ -1266,6 +1272,17 @@ mod tests {
         let now = rows(&ended, &[], &[]);
         let held = Listing::of(&now, &ended, &filter, Some(&standing));
         assert_eq!(listed(&now, &held).0, before);
+        assert_eq!(Counts::of(&now, &filter, &held).all, 3);
+        // It counts to the choices it stands under, and no others.
+        let open = Filter {
+            pull_requests: PullRequestFilter::With,
+            worked_on: true,
+            ..Filter::default()
+        };
+        let stood = Listing::of(&was, &at_work, &open, None).standing(&was);
+        let under_open = Listing::of(&now, &ended, &open, Some(&stood));
+        let counts = Counts::of(&now, &open, &under_open);
+        assert_eq!((counts.worked_on, counts.open), (1, 1));
         assert!(held.finished.is_empty());
         // And through the turns after it.
         let again = Listing::of(&now, &ended, &filter, Some(&held.standing(&now)));
@@ -1357,7 +1374,7 @@ mod tests {
         assert_eq!(local.finds(&rows), 0);
         assert_eq!(query("labels").finds(&rows), 1);
         assert_eq!(
-            Counts::of(&rows, &local),
+            Counts::of(&rows, &local, &Listing::of(&rows, &board, &local, None)),
             Counts {
                 all: 2,
                 worked_on: 1,

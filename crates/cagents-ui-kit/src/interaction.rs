@@ -47,7 +47,7 @@ mod list_navigation;
 pub use list_navigation::{
     ListScroll, ScrollYCell, UniformRows, report_scroll_when, reveal_list_selection,
     selection_offset, track_child_y_bounds, track_scroll_y, track_scroll_y_changes,
-    track_scroll_y_changes_with_drag_scroll, track_scroll_y_changes_with_user_scroll,
+    track_scroll_y_changes_with_drag_scroll,
 };
 mod window_places;
 pub use window_places::{OwedPlaces, Places, Scrolled, watch_places_input, window_places};
