@@ -5180,7 +5180,8 @@ impl Carried {
     /// Gives `chat`, which runs in `handle`, the settings, as far as its
     /// provider takes them within `patience`. Mail and messages wait there
     /// until then. A mode it doesn't take stays owed, and the window says
-    /// which setting to look at. One chosen there meanwhile stands.
+    /// which setting to look at. One chosen there meanwhile stands where it
+    /// allows no more.
     pub(in crate::host) fn give(
         &self,
         host: &SharedHost,
@@ -5204,12 +5205,22 @@ impl Carried {
                 continue;
             }
             let given = kept.give(handle, left(READY), left(CONFIRM), |shown| {
+                let opened = opened_in(host, chat, shown);
+                let allows_less = |owed: &str| {
+                    let place = place(host, chat);
+                    place
+                        .zip(shown.permission_mode.as_deref())
+                        .is_some_and(|(place, mode)| allows_no_more(place.provider, owed, mode))
+                };
                 // What was chosen there while it was given the model is newer
-                // than the mode, and counts from the next look on.
-                Ok(opened_in(host, chat, shown) || kept.permission_mode.is_none())
+                // than the mode, and counts from the next look on. A process can
+                // go to one that allows more by itself, as where the account or
+                // the model doesn't have the one it opened in.
+                Ok(opened || !kept.permission_mode.as_deref().is_some_and(allows_less))
             });
             match given {
-                Ok(false) => {}
+                // Nothing else tells of the mail that waited for it.
+                Ok(false) => mailbox::wake(host),
                 Ok(true) => {
                     if let Some(mode) = &kept.permission_mode {
                         self.given(host, chat, mode);
