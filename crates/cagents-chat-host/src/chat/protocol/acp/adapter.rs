@@ -577,7 +577,7 @@ impl Adapter for Acp {
     }
 
     fn timer_pending(&self) -> bool {
-        self.timers.pending()
+        self.timers.pending(std::time::Instant::now())
     }
 
     fn queued_turn_pending(&self) -> bool {

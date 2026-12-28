@@ -8,6 +8,8 @@
 //! - It is `completed`, without any output, once the timer has run or the job
 //!   is over, also where `manage_task` or a condition ended it. A job that only
 //!   starts a turn reports nothing.
+//!   A timer that ends before it was due may only be set by then, for all that
+//!   can be told, and is waited for.
 //! - It is `failed` at once, with the reason, where nothing was set.
 //! - Stopping the turn has it `failed` without a reason, though a timer can go
 //!   on, and is `completed` when that has run.
@@ -21,10 +23,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// An end within this time of the start isn't believed, unless the timer was
-/// as short. An Antigravity that ended the call as soon as its timer is set
-/// would report the same. A refusal is believed only within it: a later one
-/// may be of the turn, whose timer goes on.
+/// An end within this time of the start isn't believed, as an Antigravity that
+/// ended the call as soon as its timer is set would report the same. A refusal
+/// is believed only within it: a later one may be of the turn, whose timer
+/// goes on.
 const TOO_SOON: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
@@ -35,10 +37,43 @@ pub(super) struct Timers {
     told: bool,
 }
 
-enum Timer {
-    /// Since when, where the call said that it is under way.
-    Pending(Option<Instant>),
+struct Timer {
+    seen: Instant,
+    /// Since when, where the call was reported before its end.
+    started: Option<Instant>,
+    runs: Option<Runs>,
+    state: State,
+}
+
+enum Runs {
+    Once(Duration),
+    Repeatedly,
+}
+
+enum State {
+    Pending,
+    /// It said that it is over before it was due, which it is by then.
+    Until(Instant),
     Over,
+}
+
+impl Runs {
+    fn of(update: &Value) -> Option<Self> {
+        let given = |name| {
+            [&update["rawInput"], &update["args"]]
+                .into_iter()
+                .map(|input| &input[name])
+                .find(|value| !value.is_null())
+        };
+        match (given("DurationSeconds"), given("CronExpression")) {
+            (Some(seconds), None) => {
+                let length = Duration::try_from_secs_f64(seconds.as_f64()?).ok()?;
+                Some(Self::Once(length))
+            }
+            (None, Some(_)) => Some(Self::Repeatedly),
+            _ => None,
+        }
+    }
 }
 
 impl Timers {
@@ -48,44 +83,32 @@ impl Timers {
         if !self.set.contains_key(call) && !schedules(update) {
             return;
         }
-        let timer = self
-            .set
-            .entry(call.to_owned())
-            .or_insert(Timer::Pending(None));
-        let output = has_output(update);
-        let unclear = match (update["status"].as_str(), &*timer) {
+        let timer = self.set.entry(call.to_owned()).or_insert(Timer {
+            seen: now,
+            started: None,
+            runs: None,
+            state: State::Pending,
+        });
+        if let Some(runs) = Runs::of(update) {
+            timer.runs = Some(runs);
+        }
+        let status = &update["status"];
+        let begins = status.is_null() && update["sessionUpdate"] == "tool_call";
+        let unclear = match status.as_str() {
             _ if call.is_empty() => Some("it has no ID"),
-            (Some("pending" | "in_progress"), Timer::Pending(Some(_))) | (None, _) => None,
-            (Some("pending" | "in_progress"), _) => {
-                *timer = Timer::Pending(Some(now));
+            Some("completed" | "failed") if matches!(timer.state, State::Over) => None,
+            Some("pending" | "in_progress") => {
+                timer.begin(now);
                 None
             }
-            (Some("completed" | "failed"), Timer::Over) => None,
-            (Some("failed"), Timer::Pending(since)) if output => {
-                if since.is_some_and(|since| now.saturating_duration_since(since) >= TOO_SOON) {
-                    Some("it failed long after it had started")
-                } else {
-                    *timer = Timer::Over;
-                    None
-                }
+            None if begins => {
+                timer.begin(now);
+                None
             }
-            // The turn was stopped. The timer may go on.
-            (Some("failed"), _) => None,
-            (Some("completed"), _) if output => Some("it ended with an output"),
-            (Some("completed"), Timer::Pending(None)) => Some("it ended without a start"),
-            (Some("completed"), Timer::Pending(Some(since))) => {
-                let ran = now.saturating_duration_since(*since);
-                let whole = update["rawInput"]["DurationSeconds"]
-                    .as_u64()
-                    .is_some_and(|seconds| ran >= Duration::from_secs(seconds));
-                if whole || ran >= TOO_SOON {
-                    *timer = Timer::Over;
-                    None
-                } else {
-                    Some("it ended as soon as it had started")
-                }
-            }
-            (Some(_), _) => Some("its status is unknown"),
+            None => None,
+            Some("failed") => timer.fail(has_output(update), now),
+            Some("completed") => timer.complete(has_output(update), now),
+            Some(_) => Some("its status is unknown"),
         };
         if let Some(why) = unclear
             && !std::mem::replace(&mut self.told, true)
@@ -98,10 +121,58 @@ impl Timers {
     }
 
     /// Whether any may still start a turn.
-    pub fn pending(&self) -> bool {
-        self.set
-            .values()
-            .any(|timer| matches!(timer, Timer::Pending(_)))
+    pub fn pending(&self, now: Instant) -> bool {
+        self.set.values().any(|timer| match timer.state {
+            State::Pending => true,
+            State::Until(due) => now < due,
+            State::Over => false,
+        })
+    }
+}
+
+/// Each says why the end isn't understood, if so.
+impl Timer {
+    fn begin(&mut self, now: Instant) {
+        if self.started.is_none() || !matches!(self.state, State::Pending) {
+            self.started = Some(now);
+            self.state = State::Pending;
+        }
+    }
+
+    fn fail(&mut self, output: bool, now: Instant) -> Option<&'static str> {
+        if !output {
+            // The turn was stopped. The timer may go on.
+            return None;
+        }
+        if now.saturating_duration_since(self.seen) >= TOO_SOON {
+            return Some("it failed long after it had started");
+        }
+        self.state = State::Over;
+        None
+    }
+
+    fn complete(&mut self, output: bool, now: Instant) -> Option<&'static str> {
+        if output {
+            return Some("it ended with an output");
+        }
+        let Some(started) = self.started else {
+            return Some("it ended without a start");
+        };
+        let ran = now.saturating_duration_since(started);
+        match self.runs {
+            None => Some("how long it runs isn't given"),
+            // Its frames come a little after what they report.
+            Some(Runs::Once(length)) if ran < length.mul_f64(0.9) => {
+                // Stopped, or only set by now.
+                self.state = now.checked_add(length).map_or(State::Pending, State::Until);
+                Some("it ended before it was due")
+            }
+            Some(Runs::Repeatedly) if ran < TOO_SOON => Some("it ended as soon as it had started"),
+            Some(_) => {
+                self.state = State::Over;
+                None
+            }
+        }
     }
 }
 
@@ -154,13 +225,28 @@ mod tests {
     }
 
     /// Frames, each with how long after the first it comes.
-    fn after(frames: impl IntoIterator<Item = (Duration, Value)>) -> Timers {
-        let start = Instant::now();
+    fn after(frames: impl IntoIterator<Item = (Duration, Value)>) -> Seen {
+        let mut now = Instant::now();
+        let start = now;
         let mut timers = Timers::default();
         for (at, frame) in frames {
-            timers.observe(&frame, start + at);
+            now = start + at;
+            timers.observe(&frame, now);
         }
-        timers
+        let told = timers.told;
+        Seen { timers, now, told }
+    }
+
+    struct Seen {
+        timers: Timers,
+        now: Instant,
+        told: bool,
+    }
+
+    impl Seen {
+        fn pending(&self) -> bool {
+            self.timers.pending(self.now)
+        }
     }
 
     #[test]
@@ -169,7 +255,7 @@ mod tests {
             let begun = (Duration::ZERO, frame("tool_call", "in_progress", &input));
             let over = frame("tool_call_update", "completed", &input);
             assert!(after([begun.clone()]).pending());
-            let ended = after([begun, (MINUTE, over.clone()), (MINUTE, over)]);
+            let ended = after([begun, (MINUTE * 5, over.clone()), (MINUTE * 5, over)]);
             assert!(!ended.pending() && !ended.told, "{input}");
         }
         let short = json!({"DurationSeconds": 2, "Prompt": "Look"});
@@ -229,6 +315,19 @@ mod tests {
         }
     }
 
+    /// It was stopped, or an Antigravity ends the call once the timer is set.
+    #[test]
+    fn a_timer_that_ends_early_is_waited_for() {
+        let begun = (Duration::ZERO, frame("tool_call", "in_progress", &timer()));
+        for early in [Duration::ZERO, Duration::from_secs(5), MINUTE * 4] {
+            let over = frame("tool_call_update", "completed", &timer());
+            let seen = after([begun.clone(), (early, over)]);
+            assert!(seen.pending() && seen.told, "{early:?}");
+            assert!(seen.timers.pending(seen.now + MINUTE * 5 - TOO_SOON));
+            assert!(!seen.timers.pending(seen.now + MINUTE * 5));
+        }
+    }
+
     /// Nothing that differs from what was recorded ends a timer.
     #[test]
     fn a_call_that_is_not_understood_keeps_the_process() {
@@ -261,13 +360,30 @@ mod tests {
                 let timers = after([(Duration::ZERO, begun.clone()), (at, ending.clone())]);
                 assert!(timers.pending() && timers.told, "{ending}");
             }
+            // One without a status is a start, so a late failure isn't a
+            // refusal.
+            let mut failed = change(over.clone(), "status", json!("failed"));
+            failed["rawOutput"] = json!("The turn was stopped.");
+            let silent = change(begun.clone(), "status", Value::Null);
+            assert!(after([(Duration::ZERO, silent), (MINUTE, failed)]).pending());
+            // How long it runs can't be read.
+            let unread = [begun.clone(), over.clone()].map(|frame| {
+                change(
+                    change(frame, "rawInput", json!("CronExpression")),
+                    "args",
+                    Value::Null,
+                )
+            });
+            let [start, end] = unread;
+            let timers = after([(Duration::ZERO, start), (MINUTE * 9, end)]);
+            assert!(timers.pending() && timers.told, "{input}");
             // A later end that is understood is one.
             let unclear = change(over.clone(), "rawOutput", json!("Set."));
             assert!(
                 !after([
                     (Duration::ZERO, begun.clone()),
                     (MINUTE, unclear),
-                    (MINUTE * 2, over.clone()),
+                    (MINUTE * 5, over.clone()),
                 ])
                 .pending()
             );
