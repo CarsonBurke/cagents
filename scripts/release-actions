@@ -721,7 +721,7 @@ QUALIFIED_COMMIT='def qualified_commit:
 # How many qualification runs are read, newest first, and how many complete
 # commits qualified-commits lists.
 QUALIFICATIONS_READ=25
-QUALIFIED_READY_LIMIT=3
+QUALIFIED_READY_LIMIT=10
 
 # The job whose last steps keep the complete bundle.
 FILES_JOB='Compress the files updates fetch'
@@ -752,6 +752,7 @@ qualification_runs() {
             [.workflow_runs[]
                 | select(.path == ".github/workflows/release.yml" and .head_branch == "main"
                     and .event == "workflow_dispatch" and .status != "pending"
+                    and ($only != "" or .conclusion != "cancelled")
                     and .repository.id == $repo and .head_repository.id == $repo
                     and ((.head_sha // "") | test("^[0-9a-f]{40}$"))
                     and qualified_commit != null and ($only == "" or qualified_commit == $only))]

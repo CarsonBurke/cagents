@@ -199,6 +199,10 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertRegex(workflow(), r"(?m)^      verify_macos:\n        description: .+\n"
                                      r"        type: boolean\n        default: false$")
         self.assertIn("  cancel-in-progress: false\n", workflow())
+        # Automatic runs wait for one another; a chosen commit and a tag wait for nobody else's.
+        self.assertRegex(workflow(), r"(?m)^      automatic:\n        description: .+\n        type: boolean\n        default: false$")
+        self.assertIn("  group: release-${{ inputs.automatic && 'automatic' || inputs.commit"
+                      " || github.ref }}\n", workflow())
 
     def test_each_build_runs_where_and_after_what_it_should(self):
         release_jobs = jobs()
@@ -1647,21 +1651,23 @@ class ReleaseActions(unittest.TestCase):
 
     def test_the_commits_listed_are_the_newest_and_their_reading_is_bounded(self):
         waiting = [self.qualification("4" * 40, 200 + n, status="pending") for n in range(30)]
-        cancelled = [self.qualification("5" * 40, 150 + n, conclusion="cancelled") for n in range(12)]
+        cancelled = [self.qualification("5" * 40, 150 + n, conclusion="cancelled") for n in range(20)]
         partial = self.landed()
         self.files_job(partial, 110)
         runs = [*waiting, *cancelled, self.qualification(partial, 110, made=(("qualified-linux-1", 1),))]
-        good = [self.landed() for _ in range(4)]
+        good = [self.landed() for _ in range(11)]
         for n, sha in enumerate(good):
             runs.append(self.whole(sha, 100 - n, first=10 * (n + 1)))
         self.write_runs(*reversed(runs))
         (self.root / "gh.log").unlink(missing_ok=True)
         lines = self.list_commits()
-        # Three complete ones are as many as a cut looks among; the rest are not read.
+        # Ten complete ones are as many as a cut looks among; the rest are not read. The
+        # newest may all have failed their tests, which run beside this.
         self.assertEqual([line.split("\t")[:2] for line in lines],
-                         [[partial, "false"], *([sha, "true"] for sha in good[:3])])
-        self.assertNotIn("/actions/runs/97/", self.log_gh())
-        self.assertNotRegex(self.log_gh(), r"/actions/runs/2\d\d/")
+                         [[partial, "false"], *([sha, "true"] for sha in good[:10])])
+        self.assertNotIn("/actions/runs/90/", self.log_gh())
+        # Nor are those that wait or were cancelled.
+        self.assertNotRegex(self.log_gh(), r"/actions/runs/(2\d\d|15\d|16\d)/")
         # Also with GITHUB_REPOSITORY_ID unset, as in a cut on somebody's computer.
         self.assertEqual(self.list_commits(repository_id=""), lines)
 

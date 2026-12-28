@@ -1,9 +1,9 @@
 name: Release
 
-# Run on main (by qualify-main.yml after a passing test pass, or by hand), it
-# qualifies one commit: it builds and smoke-tests the tip, or the one named by
-# `commit`, makes its file lists and pieces, and joins all of it into the
-# complete bundle that a release of the commit is.
+# Run on main (by qualify-main.yml once a commit compiles, or by hand for one
+# somebody chose), it qualifies one commit: it builds and smoke-tests the tip, or
+# the one named by `commit`, makes its file lists and pieces, and joins all of it
+# into the complete bundle that a release of the commit is.
 # A pushed release tag on a main commit is signed here, once the release before
 # it trusts the Actions signing key; until then (the 0.2.4 release), and for any
 # change of trusted keys, admission says so and a release is signed locally. A
@@ -34,17 +34,22 @@ on:
         description: The full SHA of the main commit to build, when not the tip
         type: string
         default: ""
+      automatic:
+        description: For qualify-main.yml, whose runs wait for one another
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 # A tag runs once at a time and is never cancelled by another tag. Releases are
 # not serialized with one another: a shared group would cancel a waiting run
-# when a third arrives. Qualification runs on main share one group: a started
-# run finishes, since its bundles stay useful when main moves on, and GitHub
-# replaces one that is only queued with the newest.
+# when a third arrives. The runs qualify-main.yml starts share one group: a
+# started run finishes, since its bundles stay useful when main moves on, and
+# GitHub replaces one that is only queued with the newest. A commit somebody chose
+# has a group of its own: it waits for no other, and none replaces it.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.automatic && 'automatic' || inputs.commit || github.ref }}
   cancel-in-progress: false
 
 jobs:

@@ -1084,14 +1084,18 @@ it. The security key stays listed in `release-keys.pub` as the
 recovery key. Local signing is required for maintenance-branch releases
 because the workflow only admits commits in main's history.
 
-1. `.github/workflows/qualify-main.yml` automatically dispatches
-   `gh workflow run release.yml --ref main -f commit=SHA -f verify_macos=true`
-   whenever `main`'s six-lane GitHub `Rust` workflow passes, so GitHub Actions
-   qualifies Linux and Apple Silicon ahead of time and keeps the bundles for
-   three days. A qualification run that has started finishes; one still queued
-   is replaced only by a newer commit (an older `Rust` run leaves any waiting,
-   active, or succeeded qualification of a newer commit alone). You can also
-   dispatch it by hand; without `commit` it qualifies the tip. The run refuses
+1. `.github/workflows/qualify-main.yml` starts a qualification run of `release.yml`
+   whenever a commit of `main` compiles, beside its tests, so that GitHub Actions
+   has Linux and Apple Silicon bundles ahead of time. It keeps them for three
+   days. These runs wait for one another: one that has started finishes, and one
+   still queued is replaced only by a newer commit's. A commit you choose waits
+   for none of them:
+   `gh workflow run release.yml --ref main -f commit=SHA -f verify_macos=true`.
+   Without `commit` it qualifies the tip. While one that somebody started is
+   going, no automatic run starts, as they would compete for the same Macs; when
+   it ends, one starts for the newest commit that compiles. Look first whether an
+   automatic run has your commit already, and if yours is urgent, cancel that of
+   another commit together with its Apple Silicon run. The run refuses
    a commit that is not on `main`, that is older than the newest release tag's
    own, or whose `release.yml` or `release-macos.yml` differs from `main`'s.
 
