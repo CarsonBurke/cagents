@@ -16,7 +16,8 @@
         has all their lanes. Branches take turns on 12 of the account's 20
         machines, so that main finds one; a lane that has to wait for that is
         named with the number of jobs before it.
-        Nothing that lands a pull request looks at a run, so read its verdict
+        scripts/land-pr names what failed for a pull request's change, and neither
+        waits for a run nor refuses for one
   scripts/rust-ci hide-scripts LANE
         take the files under scripts/ that LANE is not known to use out of this
         checkout, which must be a throwaway one. scripts/land-pr and the main
@@ -231,11 +232,21 @@ class Unread(Refused):
     """GitHub did not answer a read."""
 
 
+def verdict_of(job):
+    """What GitHub's JOB says of its lane: `passed`, `failed`, `running`, or None if it was not judged."""
+    if job["status"] != "completed":
+        return "running"
+    ended = {step["name"]: step["conclusion"] for step in job.get("steps") or [] if step["name"] in RUST_STEPS}
+    if job["conclusion"] == "success":
+        return "passed" if ended == dict.fromkeys(RUST_STEPS, "success") else None
+    return "failed" if job["conclusion"] == "failure" and "failure" in ended.values() else None
+
+
 class Requests:
     """What GitHub says of the Rust workflow's runs, for `request`."""
 
-    def __init__(self, root):
-        self.root = root
+    def __init__(self, root, repository=REPOSITORY):
+        self.root, self.repository = root, repository
 
     def github(self, *arguments):
         try:
@@ -247,7 +258,7 @@ class Requests:
         return result.stdout
 
     def read(self, path):
-        return json.loads(self.github("api", f"repos/{REPOSITORY}/{path}"))
+        return json.loads(self.github("api", f"repos/{self.repository}/{path}"))
 
     def head(self, target):
         """The branch TARGET names, itself or by its pull request, and the commit it has."""
@@ -280,6 +291,16 @@ class Requests:
                 if job["status"] != "completed" or job["conclusion"] not in ("cancelled", "skipped") and ran:
                     found.setdefault(lane, (run, job))
         return found
+
+    def verdicts(self, branch):
+        """(run, lane, job, `passed`, `failed` or `running`) for each lane asked for at BRANCH's commits,
+        newest first, with every attempt at it: a rerun doesn't undo what the one before it said. A job
+        that judged nothing is left out. Each run is read as it is reached."""
+        for run in self.runs(event="workflow_dispatch", branch=branch):
+            jobs = self.read(f"actions/runs/{run['id']}/jobs?per_page=100&filter=all")["jobs"]
+            for job in sorted(jobs, key=lambda job: -job.get("run_attempt", 1)):
+                if verdict := verdict_of(job):
+                    yield run, job["name"].removeprefix("Rust "), job, verdict
 
     def wait_until_listed(self, sha, address):
         """Until GitHub lists the run at ADDRESS among SHA's, which takes it some

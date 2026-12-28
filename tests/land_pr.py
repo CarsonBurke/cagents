@@ -2,6 +2,7 @@
 """Land pull requests against disposable Git history with fake GitHub reads; no network or Rust."""
 import contextlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -61,6 +62,18 @@ elif args[:3] == ["api", "-X", "PATCH"]:
         sys.exit(1)
     fields = json.load(sys.stdin)
     (root / "pr.json").write_text(json.dumps({**pr, **fields}))
+elif "/actions/" in args[-1]:
+    runs = json.loads((root / "runs.json").read_text()) if (root / "runs.json").exists() else []
+    if runs == "refused":
+        print("gh: Server Error (HTTP 502)", file=sys.stderr)
+        sys.exit(1)
+    if args[-1].endswith("/logs"):
+        job = next(job for run in runs for job in run["jobs"] if f"/jobs/{job['id']}/" in args[-1])
+        print("HTTP/2.0 200 OK\n\n" + job["log"])
+    elif args[1].partition("?")[0].endswith("/jobs"):
+        print(json.dumps({"jobs": next(run["jobs"] for run in runs if f"/runs/{run['id']}/" in args[1])}))
+    else:
+        print(json.dumps({"workflow_runs": runs}))
 elif "/issues/" in args[1]:
     issues = json.loads((root / "issues.json").read_text()) if (root / "issues.json").exists() else {}
     issue = issues.get(args[1].rsplit("/", 1)[1])
@@ -1443,6 +1456,121 @@ unittest.main()
         self.assertIn("--allow-red-main", self.output)
         self.assertIsNone(self.merged())
         self.assertEqual(self.sentinel_reads(), [["-R", "o/r"]])
+
+    FAILED_LOG = json.dumps({"sha": "", "lane": "host", "result": "failed", "step": "tests", "diagnostics": [], "failed_tests": [
+        {"target": "-p cagents-host --lib", "test": "app::keeps_it"}], "failed_targets": [], "skipped_tests": []})
+    SHUT_DOWN = f"##[error]{land.sentinel.github_runs.RUNNER_SHUTDOWN}"
+
+    def runs(self, *runs):
+        """GitHub's runs for the PR's branch, newest first: (commit, {lane: how its Test step ended at each
+        attempt, newest first, or None for going on})."""
+        def job(number, lane, ended, attempt):
+            log = self.SHUT_DOWN if ended == "shutdown" else self.FAILED_LOG
+            ended = "failure" if ended == "shutdown" else ended
+            return {"id": number, "name": f"Rust {lane}", "status": "completed" if ended else "in_progress", "log": log,
+                    "steps": [{"name": "Build and lint", "conclusion": "success"}, {"name": "Test", "conclusion": ended}],
+                    "conclusion": "failure" if ended == "cancelled" else ended, "run_attempt": attempt}
+        numbers = itertools.count(100)
+        (self.root / "runs.json").write_text(json.dumps([
+            {"id": number, "head_sha": commit, "html_url": f"https://runs/{number}",
+             # GitHub lists attempts in no order it promises.
+             "jobs": [job(next(numbers), lane, ended, attempt) for lane, tries in lanes.items()
+                      for attempt, ended in enumerate(reversed(tries if isinstance(tries, tuple) else (tries,)), 1)]}
+            for number, (commit, lanes) in enumerate(runs, 1)]))
+
+    def large_feature(self):
+        """A PR with enough changed lines in the host lane to be worth a run."""
+        self.sentinel(red=())
+        self.cargo_feature("crates/host/src/lib.rs")
+        (self.repo / "crates/host/src/lib.rs").write_text("line\n" * land.LARGE_CHANGE)
+        self.commit("feat: grow")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        return self.remote_head()
+
+    FAILED = ("#7's change failed the host lane on GitHub, https://runs/1:\n"
+              "  test app::keeps_it in -p cagents-host --lib\n")
+
+    def test_what_failed_for_the_change_is_named_and_stops_nothing(self):
+        head = self.large_feature()
+        failed, passed, going = "failure", "success", None
+        for case, tries, told in (
+                ("failed", failed, True), ("a rerun going on", (going, failed), True),
+                ("a rerun that was cancelled", ("cancelled", failed), True),
+                ("a rerun that passed", (passed, failed), False), ("a newer failure", (failed, passed), True),
+                ("a rerun whose machine was shut down", ("shutdown", failed), True), ("passed", passed, False)):
+            with self.subTest(case):
+                self.runs((head, {"host": tries, "cli": failed}))  # The PR doesn't touch `cli`.
+                self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+                self.assertEqual(self.FAILED in self.output, told, self.output)
+                self.assertNotIn("cli lane", self.output)
+                self.assertNotIn("rust-ci request", self.output)
+                self.assertEqual("still testing #7 in the host lane" in self.output, case == "a rerun going on")
+        self.runs((head, {"host": passed}), (head, {"host": failed}))
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertNotIn("failed", self.output)
+        self.runs((head, {"host": failed}))
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIsNotNone(self.merged())
+
+    def test_a_large_change_without_a_run_is_told_the_command_and_lands(self):
+        head = self.large_feature()
+        for runs in ([], [(head, {"host": "cancelled"})], [(head, {"host": "shutdown"})]):  # Lost machines.
+            with self.subTest(runs=runs):
+                self.runs(*runs)
+                self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+                self.assertIn("\n  scripts/rust-ci request 7 --lanes host\n", self.output)
+        self.runs((head, {"host": None}))
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertNotIn("rust-ci request", self.output)
+        self.runs()
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_a_small_change_is_not_told_to_run_anything(self):
+        self.sentinel(red=())
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertNotIn("rust-ci", self.output)
+
+    def test_a_change_to_no_lane_asks_nothing_of_githubs_runs(self):
+        self.cargo_feature("docs/guide.md", "scripts/unused.py")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertEqual(self.gh_calls("/actions/"), [])
+
+    def test_a_run_counts_for_as_long_as_the_change_to_its_lane_stays_the_same(self):
+        tested = self.large_feature()
+        self.runs((tested, {"host": "failure"}))
+        # Neither main's other work, even in the lane, nor the PR's own outside it changes what was tested.
+        self.git(self.repo, "switch", "-q", "main")
+        (self.repo / "crates/os/src").mkdir(parents=True)
+        (self.repo / "crates/os/src/lib.rs").write_text("main\n")
+        self.commit("fix: change the host")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "feature")
+        self.git(self.repo, "merge", "-q", "--no-edit", "main")
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs/guide.md").write_text("guide\n")
+        self.commit("docs: explain")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn(self.FAILED, self.output)
+        # A rebase keeps it too, though the tested commit is in no branch now.
+        self.git(self.repo, "reset", "-q", "--soft", "main")
+        self.commit("feat: grow, in one commit")
+        self.git(self.repo, "push", "-q", "--force", "origin", "feature")
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn(self.FAILED, self.output)
+        (self.repo / "crates/host/src/lib.rs").write_text("mended\n" * land.LARGE_CHANGE)
+        self.commit("fix: mend it")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertNotIn("failed", self.output)
+        self.assertIn("scripts/rust-ci request 7 --lanes host", self.output)
+
+    def test_runs_that_cannot_be_read_stop_no_landing(self):
+        self.large_feature()
+        (self.root / "runs.json").write_text('"refused"')
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("could not be read: gh: Server Error (HTTP 502)", self.output)
 
     def github_run(self, red=("host",), **report):
         """What gh-test-sentinel says of GitHub's own Rust run of main."""

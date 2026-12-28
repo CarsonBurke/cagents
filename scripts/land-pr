@@ -47,7 +47,9 @@ reports a lane failing, on fw16 or in GitHub's own runs, a PR that changes what
 that lane builds is refused unless it says it repairs that issue ("Repairs #N"),
 reverts a commit the issue names as Likely ("This reverts commit SHA" or
 "Reverts OWNER/REPO#N"), or
---allow-red-main says it cannot make that lane worse. Only the sentinel's own
+--allow-red-main says it cannot make that lane worse. It says
+what failed when scripts/rust-ci last ran a lane on this change, and gives the
+command that has a large change tested if no run has. Neither stops a landing. Only the sentinel's own
 pass closes a main sentinel's issue: "Fixes #N" for one becomes "Repairs #N" in
 the squash message and the PR's description. A PR that closes an issue with a
 list of two or more items is refused until its description has a heading naming
@@ -129,6 +131,7 @@ def script_module(name, file):
     return script_loader.load_sibling(__file__, name, file, register=False)
 
 
+rust_ci = script_module("rust_ci", "rust-ci")
 older_clients = script_module("check_older_clients", "check-older-clients")
 docs_links = script_module("check_docs_links", "check-docs-links")
 protocol_contract = script_module("check_protocol_contract", "check-protocol-contract")
@@ -697,6 +700,11 @@ OUTSIDE_CARGO = {"docs", "website", "mobile", ".github", "scripts"}
 EXTRA_READS = {}
 # A sentinel report older than this says too little about main to refuse on.
 SENTINEL_MAX_AGE = 24 * 60 * 60
+# A change to a lane of at least this many lines is worth a run of it before it lands. None of 12
+# that broke main's tests in December 2026 was smaller, as almost half of all landings were.
+LARGE_CHANGE = 200
+# Of a failed run's tests or errors, how many are named.
+FAILURES_SHOWN = 8
 DEPENDENCY_KINDS = ("dependencies", "dev-dependencies", "build-dependencies")
 # The build host's target, for `[target.'cfg(...)'.dependencies]`.
 TARGET_CFG = {"unix": True, "windows": False, "target_os": "linux", "target_family": "unix",
@@ -923,23 +931,31 @@ def affected(packages, path, script_readers):
     return found | {owners[owner]}
 
 
-def touched_lanes(root, base, head):
-    """The sentinel's test lanes that build something changed between BASE
-    and HEAD, judged locally from the tree at HEAD without GitHub."""
+def lane_paths(root, base, head):
+    """{lane: the paths changed between BASE and HEAD that it builds}, for the
+    sentinel's test lanes, judged locally from the tree at HEAD without GitHub."""
     changed = [path for path in git(root, "diff", "--no-renames", "--name-only", "-z", base, head)
                .stdout.split("\0") if path]
     packages, lock = workspace(root, head)
     if not packages:
-        return set()
-    if any(EVERY_LANE.fullmatch(path) for path in changed):
-        return set(TEST_LANES)
+        return {}
     scripts = any(path.startswith("scripts/") for path in changed)
     readers = script_reads.readers(root, head) if scripts else {}
-    edited = set().union(*(affected(packages, path, readers) for path in changed))
-    if not edited:
-        return set()
-    return {lane for lane, selection in SENTINEL_LANES.items()
-            if lane_reach(packages, lock, selection) & edited}
+    edited = {path: affected(packages, path, readers) for path in changed}
+    everywhere = {path for path in changed if EVERY_LANE.fullmatch(path)}
+    if not everywhere and not any(edited.values()):
+        return {}
+    found = {}
+    for lane, selection in SENTINEL_LANES.items():
+        reached = lane_reach(packages, lock, selection)
+        if paths := [path for path in changed if path in everywhere or edited[path] & reached]:
+            found[lane] = paths
+    return found
+
+
+def touched_lanes(root, base, head):
+    """The sentinel's test lanes that build something changed between BASE and HEAD."""
+    return set(lane_paths(root, base, head))
 
 
 def read_sentinel(repository):
@@ -1091,6 +1107,87 @@ def check_red_lanes(root, repository, number, main, messages, description, lanes
                        for commit, group in sorted(held.items(), key=lambda entry: sorted(entry[1]))] or [""])
     return (issue, f"{fails} {where} (#{issue})", sorted(red), sorted(linked),
             list(dict.fromkeys(suspect for commit in held for suspect, _ in suspects[commit])))
+
+
+def lane_changes(root, main, commit):
+    """{lane: what COMMIT changes of it since it left MAIN}, the same after a merge or rebase
+    that alters neither the change nor the lines around it."""
+    base = git(root, "merge-base", main, commit).stdout.strip()
+    shown = {}
+    for paths in (lanes := lane_paths(root, base, commit)).values():
+        if tuple(paths) not in shown:
+            patch = git(root, "--literal-pathspecs", "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color",
+                        "--binary", base, commit, "--", *paths, text=False).stdout
+            shown[tuple(paths)] = [line for line in patch.split(b"\n") if not line.startswith((b"@@ ", b"index "))]
+    return {lane: shown[tuple(paths)] for lane, paths in lanes.items()}
+
+
+def what_failed(repository, job):
+    """What failed in a lane's JOB by its log, or None when that says the lane was not judged, as
+    when GitHub shut its machine down."""
+    try:
+        _, lines, _ = sentinel.github_runs.job_log(repository, job, {})
+    except sentinel.github_runs.Refused as error:
+        lines = [f"its log could not be read: {error}"]
+    return None if lines and lines[0].startswith("not judged") else lines
+
+
+def tell_lane_runs(root, repository, number, branch, head, main):
+    """Say what GitHub's runs of the BRANCH's lanes found of this change, and which lanes of a
+    large one no run has tested. Nothing is refused for it: of 19 landings a failure that main
+    didn't have would have stopped, at least 14 weren't seen on main afterwards."""
+    base = git(root, "merge-base", main, head, check=False).stdout.strip()
+    if not base or not (lanes := lane_paths(root, base, head)):
+        return
+    # What a commit changes, once a run of it matters.
+    changes = {}
+
+    def same(commit, lane):
+        if commit == head:
+            return True
+        for each in (head, commit):
+            if each not in changes:
+                try:
+                    if git(root, "cat-file", "-e", f"{each}^{{commit}}", check=False).returncode:
+                        # The branch was rebased elsewhere since.
+                        git(root, "fetch", "--quiet", "--no-write-fetch-head", "origin", each, timeout=MAIN_SECONDS)
+                    changes[each] = lane_changes(root, main, each)
+                except (Stop, subprocess.TimeoutExpired):
+                    changes[each] = {}
+        return lane in changes[commit] and changes[commit][lane] == changes[head].get(lane)
+
+    waiting, running = set(lanes), {}  # Lanes without a verdict, and the runs still at one.
+    try:
+        for run, lane, job, verdict in rust_ci.Requests(root, repository).verdicts(branch):
+            if lane not in waiting or not same(run["head_sha"], lane):
+                continue
+            if verdict == "running":
+                running.setdefault(lane, run["html_url"])
+                continue
+            # The newest verdict decides.
+            if verdict == "failed":
+                if (failed := what_failed(repository, job)) is None:
+                    continue
+                more = [f"and {len(failed) - FAILURES_SHOWN} more"] if len(failed) > FAILURES_SHOWN else []
+                say(f"#{number}'s change failed the {lane} lane on GitHub, {run['html_url']}:"
+                    + "".join(f"\n  {line}" for line in [*failed[:FAILURES_SHOWN], *more])
+                    + f"\nThis stops no landing, as {BASE} may fail the same or it came by chance. Mend what is this change's own")
+            waiting.discard(lane)
+            if not waiting:
+                break
+    except (rust_ci.Refused, OSError, ValueError, KeyError) as error:
+        say(f"the runs of this branch's lanes could not be read: {error}")
+        return
+    if running:
+        say(f"GitHub is still testing #{number} in the {lanes_named(running)}: {', '.join(dict.fromkeys(running.values()))}")
+    if missing := sorted(waiting - set(running)):
+        paths = sorted(set().union(*(lanes[lane] for lane in missing)))
+        counts = git(root, "--literal-pathspecs", "diff", "--no-renames", "--numstat", base, head, "--", *paths).stdout
+        lines = sum(int(count) for line in counts.splitlines() for count in line.split("\t")[:2] if count != "-")
+        if lines >= LARGE_CHANGE:
+            say(f"no run has tested #{number}, a change of {lines} lines, in the {lanes_named(missing)}. Changes this "
+                "large are what breaks main's tests. This doesn't stop the landing, but have them run beside the review:\n"
+                f"  scripts/rust-ci request {number} --lanes {','.join(missing)}")
 
 
 # ---- Issues the PR closes ----------------------------------------------------
@@ -1643,6 +1740,8 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
             if attempt == 0 and not allow_red_main:
                 with refusals.gather():
                     fixes = check_test_sentinel(root, repository, number, pr.get("body"), head, main)
+            if attempt == 0:
+                tell_lane_runs(root, repository, number, branch, head, main)
             if attempt == 0:
                 closing = closing_issues(root, repository, pr, head, main)
                 kept = sentinel_issues(closing)

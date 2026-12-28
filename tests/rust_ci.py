@@ -320,6 +320,21 @@ class Requests(unittest.TestCase):
             self.assertIn('places={"ui": "place-3"}', self.sent[0])
             self.assertEqual(self.cancelled(), [replaced["id"]])
 
+    def test_a_lane_is_judged_by_its_build_and_test_steps(self):
+        def job(conclusion, *ended, status="completed"):
+            return {"status": status, "conclusion": conclusion, "steps": [
+                {"name": name, "conclusion": end} for name, end in zip(("Set up job", "Build and lint", "Test"), ended)]}
+        for verdict, *said in (("passed", "success", "success", "success", "success"),
+                               ("failed", "failure", "success", "failure", "skipped"),
+                               ("failed", "failure", "success", "success", "failure"),
+                               (None, "success", "success", "skipped", "skipped"),    # nothing to do
+                               (None, "failure", "failure"),
+                               (None, "failure", "success", None, None),              # its machine was lost
+                               (None, "cancelled", "success", "cancelled", "skipped")):
+            with self.subTest(said=said):
+                self.assertEqual(ci.verdict_of(job(*said)), verdict)
+        self.assertEqual(ci.verdict_of(job(None, "success", status="in_progress")), "running")
+
     def test_the_steps_a_request_judges_a_job_by_are_the_workflows(self):
         for step in (ci.PLAN_STEP, *ci.RUST_STEPS):
             self.assertIn(f"- name: {step}\n", WORKFLOW)
