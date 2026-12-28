@@ -983,11 +983,18 @@ impl Registry {
                 Some(run) => self.agent_run(run)?.started_ms.is_some(),
                 None => false,
             };
+        // Without a run, its own first command was cut off.
+        let cut_off = firing.state == FiringState::Interrupted
+            && match firing.run {
+                Some(run) => super::execution::surely_unsent(&self.db, run)?,
+                None => true,
+            };
         let current = find_automation(&self.db, id)?
             .is_some_and(|automation| automation.execution_revision == firing.revision);
         Ok(RequestedFiring::Found {
             firing: Box::new(firing),
             sent,
+            cut_off,
             current,
         })
     }
@@ -5224,6 +5231,8 @@ pub(crate) enum RequestedFiring {
         firing: Box<Firing>,
         /// Whether its agent was sent anything.
         sent: bool,
+        /// Whether it was interrupted before anything can have been sent.
+        cut_off: bool,
         /// Whether its automation still is what the run was claimed for.
         current: bool,
     },

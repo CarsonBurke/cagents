@@ -2,8 +2,8 @@
 //! due, and what it found that no run has taken up yet.
 //!
 //! A file of the daemon's own beside its database, whole at every write. One
-//! that can't be read is set aside, for a person to look at, and every command
-//! is checked at once.
+//! that makes no sense is set aside, for a person to look at, and every command
+//! is checked at once. One that can't be read just now stays, and is read later.
 
 use std::{
     io::{self, Read},
@@ -19,6 +19,26 @@ use super::{
 };
 
 pub(super) const NAME: &str = "automation-triggers.json";
+
+/// Where the triggers are kept.
+pub(super) struct TriggerFile {
+    pub(super) path: PathBuf,
+    /// What the last daemon kept there couldn't be read yet, so it must not be
+    /// written over.
+    pub(super) unread: bool,
+}
+
+impl TriggerFile {
+    pub(super) fn open(path: PathBuf, now: Instant, now_ms: u64) -> (Self, CommandTriggers) {
+        let read = read_or_set_aside(&path, now, now_ms);
+        let unread = read.is_err();
+        let triggers = read.unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot read when bots' trigger commands last ran");
+            CommandTriggers::new()
+        });
+        (Self { path, unread }, triggers)
+    }
+}
 
 /// More than any set of bots holds: what one trigger does is a few hundred KiB
 /// at most.
@@ -87,24 +107,49 @@ pub(super) fn encode(triggers: &CommandTriggers, now: Instant, now_ms: u64) -> i
     .map_err(Into::into)
 }
 
-/// What `path` has. A file with anything that can't be read is set aside whole
-/// first, since the next write leaves that out.
-pub(super) fn read_or_set_aside(path: &Path, now: Instant, now_ms: u64) -> CommandTriggers {
-    let (triggers, whole) = read(path, now, now_ms).unwrap_or_else(|error| {
-        tracing::warn!(%error, "cannot read when bots' trigger commands last ran");
-        (CommandTriggers::new(), false)
-    });
-    if !whole && let Err(error) = std::fs::rename(path, set_aside(path)) {
-        tracing::warn!(%error, "cannot set aside what bots' trigger commands found");
+/// What `path` has. A file with anything that makes no sense is set aside
+/// whole first, since the next write leaves that out. Fails, with the file as
+/// it was, when it can't be read now.
+pub(super) fn read_or_set_aside(
+    path: &Path,
+    now: Instant,
+    now_ms: u64,
+) -> io::Result<CommandTriggers> {
+    let (triggers, whole) = read(path, now, now_ms)?;
+    if !whole {
+        std::fs::rename(path, set_aside(path, now_ms))?;
     }
-    triggers
+    Ok(triggers)
 }
 
-pub(super) fn set_aside(path: &Path) -> PathBuf {
-    path.with_extension("unreadable.json")
+/// A name of its own for each, so that none replaces another.
+pub(super) fn set_aside(path: &Path, now_ms: u64) -> PathBuf {
+    path.with_extension(format!("unreadable-{now_ms}.json"))
 }
 
-/// The triggers of `path` that can be read, and whether that is all of them.
+/// Adds what was `read` late to `triggers`, where that isn't known better by
+/// now.
+pub(super) fn join(triggers: &mut CommandTriggers, read: CommandTriggers) {
+    for (key, late) in read {
+        let Some(there) = triggers.get_mut(&key) else {
+            triggers.insert(key, late);
+            continue;
+        };
+        if late.held.is_none() {
+            continue;
+        }
+        if there.held.is_none() && !there.checking {
+            there.held = late.held;
+            there.note = late.note;
+        } else {
+            // It waits its turn, as output of an earlier revision does.
+            let (bot, _, index) = key;
+            triggers.insert((bot, 0, index), late);
+        }
+    }
+}
+
+/// The triggers of `path` that make sense, and whether that is all of them.
 pub(super) fn read(path: &Path, now: Instant, now_ms: u64) -> io::Result<(CommandTriggers, bool)> {
     let file = match crate::secure_file::open_existing_private_file(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -115,9 +160,16 @@ pub(super) fn read(path: &Path, now: Instant, now_ms: u64) -> io::Result<(Comman
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "too large"));
+        tracing::warn!("what bots' trigger commands found is too large to read");
+        return Ok((CommandTriggers::new(), false));
     }
-    let saved: Saved<serde_json::Value> = serde_json::from_slice(&bytes)?;
+    let saved: Saved<serde_json::Value> = match serde_json::from_slice(&bytes) {
+        Ok(saved) => saved,
+        Err(error) => {
+            tracing::warn!(%error, "cannot understand what bots' trigger commands found");
+            return Ok((CommandTriggers::new(), false));
+        }
+    };
     // A clock that was turned back only makes a command wait its time again.
     let passed = now_ms.saturating_sub(saved.saved_ms);
     let mut whole = true;

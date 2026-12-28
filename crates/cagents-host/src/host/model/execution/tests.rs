@@ -12441,6 +12441,7 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
             State::Interrupted,
             "{session_mode}"
         );
+        assert!(super::surely_unsent(&registry.db, accepted.run.id).unwrap());
         assert!(
             registry
                 .run_interrupted_before_send(accepted.run.id)
@@ -13352,6 +13353,10 @@ fn sending_retained_recovery_and_downgrade_safety() {
         State::Interrupted
     );
     assert_eq!(raw_claim_json(&registry, lost.run.id), None);
+    assert!(
+        !super::surely_unsent(&registry.db, lost.run.id).unwrap(),
+        "the helper may have had the prompt"
+    );
 }
 
 #[test]

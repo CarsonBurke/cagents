@@ -115,7 +115,7 @@ struct Inner {
     command_triggers: Mutex<CommandTriggers>,
     // Where those are kept for the next daemon. Held while it is written, and
     // never taken under `command_triggers`.
-    trigger_file: Mutex<Option<PathBuf>>,
+    trigger_file: Mutex<Option<TriggerFile>>,
     // Currently executing shell command triggers (bounded by
     // MAX_CONCURRENT_PRECHECKS) with per-trigger cancel flags and thread handles.
     command_in_flight: Mutex<CommandTriggersInFlight>,
@@ -142,6 +142,7 @@ const RESTS: &str =
     "It started several runs in a row, so its next check is 5 minutes after the last run ended.";
 /// What the bot says while output has no run, with why.
 const WAITS: &str = "What it found waits for a run to start.";
+const MAY_BE_LOST: &str = "The run that was given what it found was cut off, and may not have used it. Open that run to see what it was.";
 const WAITS_FOR_RUN: &str = "What it found waits for the run under way to end.";
 const WAITS_FOR_DAEMON: &str = "What it found waits until cagents has finished updating.";
 const WAITS_FOR_BOT: &str = "It holds what its command found before it was paused, and starts a run with it when turned on.";
@@ -237,6 +238,8 @@ enum Asked {
     /// An agent has the output, or a person gave it up. None is a run that has
     /// left the history.
     TakenUp(Option<Uuid>),
+    /// It was cut off, and nobody can tell whether an agent has the output.
+    Unsure(Uuid),
     /// It ended with nothing sent.
     Unsent { why: String, failed: bool },
 }
@@ -326,7 +329,7 @@ impl CommandTrigger {
         skipped: bool,
         now: Instant,
     ) -> bool {
-        self.note = None;
+        let lost = self.note.take().filter(|note| note == MAY_BE_LOST);
         if skipped {
             // It was no run, so nothing waits or rests on its account.
             self.started = None;
@@ -344,10 +347,14 @@ impl CommandTrigger {
             }
             Err(failure) => {
                 self.note = failure.fault();
-                // It says that there is nothing to do, so the same output is
-                // news again. A check that couldn't be made doesn't tell.
-                if self.note.is_none() && matches!(failure, TriggerFailure::Exited(_)) {
-                    self.started = None;
+                if self.note.is_none() {
+                    // That is said until another run starts.
+                    self.note = lost;
+                    // It says that there is nothing to do, so the same output
+                    // is news again. A check that couldn't be made doesn't tell.
+                    if matches!(failure, TriggerFailure::Exited(_)) {
+                        self.started = None;
+                    }
                 }
                 false
             }
@@ -365,6 +372,10 @@ impl CommandTrigger {
                 self.note = None;
             }
             Asked::TakenUp(Some(run)) => self.taken_up(run),
+            Asked::Unsure(run) => {
+                self.taken_up(run);
+                self.note = Some(MAY_BE_LOST.into());
+            }
             Asked::TakenUp(None) => {
                 self.held = None;
                 self.note = None;
@@ -658,7 +669,7 @@ impl Broker {
             warn_history_maintenance(&error);
         }
         let trigger_file = root.with_file_name(trigger_file::NAME);
-        let command_triggers = trigger_file::read_or_set_aside(&trigger_file, Instant::now(), now);
+        let (trigger_file, command_triggers) = TriggerFile::open(trigger_file, Instant::now(), now);
         let handle = Handle(Arc::new(Inner {
             host: Arc::downgrade(host),
             registry,
@@ -1283,6 +1294,7 @@ impl Handle {
                 return None;
             }
         };
+        self.read_triggers_again();
         let mut told = self.settle_held();
         self.carry_held();
         let now = Instant::now();
@@ -1486,14 +1498,15 @@ impl Handle {
     fn asked_for(&self, bot: Uuid, request: Uuid) -> Option<Asked> {
         use crate::host::model::RequestedFiring;
         let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
-        let (firing, sent, current) = match registry.requested_firing(bot, request) {
+        let (firing, sent, cut_off, current) = match registry.requested_firing(bot, request) {
             Ok(RequestedFiring::None) => return None,
             Ok(RequestedFiring::Expired) => return Some(Asked::TakenUp(None)),
             Ok(RequestedFiring::Found {
                 firing,
                 sent,
+                cut_off,
                 current,
-            }) => (firing, sent, current),
+            }) => (firing, sent, cut_off, current),
             Err(error) => {
                 tracing::warn!(%bot, %error, "cannot read the run a trigger command started");
                 return None;
@@ -1504,6 +1517,9 @@ impl Handle {
             _ if sent => Asked::TakenUp(Some(firing.id)),
             state if state.is_active() => Asked::UnderWay(firing.id),
             FiringState::Failed => Asked::Unsent { why, failed: true },
+            FiringState::Interrupted if cut_off => Asked::Unsent { why, failed: true },
+            // Its prompt may have arrived, so it isn't sent again.
+            FiringState::Interrupted => Asked::Unsure(firing.id),
             // Pausing or changing its bot cancels a run that hasn't begun, and
             // makes the bot another revision. Otherwise a person cancelled it.
             FiringState::Cancelled if !current => Asked::Unsent { why, failed: false },
@@ -1826,21 +1842,47 @@ impl Handle {
         }
     }
 
+    /// Reads what the last daemon kept, if that couldn't be read before.
+    fn read_triggers_again(&self) {
+        let unread = self
+            .0
+            .trigger_file
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|file| file.unread);
+        if unread {
+            self.save_triggers();
+        }
+    }
+
     /// Keeps the triggers for the next daemon.
     fn save_triggers(&self) {
-        let file = self
+        let mut file = self
             .0
             .trigger_file
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let Some(path) = file.as_deref() else {
+        let Some(file) = file.as_mut() else {
             return;
         };
-        let save = || {
+        let mut save = || {
+            let path = &file.path;
             // During an update the daemon of the other version writes it too.
             let lock = crate::secure_file::open_private_append_file(&path.with_extension("lock"))?;
             let _lock = crate::instance::owned_file_lock(lock, libc::LOCK_EX)?;
             let now = service::now().map_err(std::io::Error::other)?;
+            // What it has is taken up before it is written over.
+            if file.unread {
+                let read = trigger_file::read_or_set_aside(path, Instant::now(), now)?;
+                let mut timers = self
+                    .0
+                    .command_triggers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                trigger_file::join(&mut timers, read);
+                file.unread = false;
+            }
             let bytes = {
                 let timers = self
                     .0
@@ -3908,6 +3950,7 @@ fn run_shell_trigger(
 }
 
 mod trigger_file;
+use trigger_file::TriggerFile;
 
 #[cfg(test)]
 mod account_tests;

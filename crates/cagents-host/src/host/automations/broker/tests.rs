@@ -5363,6 +5363,19 @@ fn a_run_claimed_before_its_bot_was_paused_settles_what_the_trigger_holds() {
             )
             .unwrap();
         assert_eq!(changed, 1);
+        if state == FiringState::Interrupted {
+            database
+                .execute(
+                    "UPDATE agent_runs SET state='interrupted', request=json_set(request, ?2,
+                       json('true'), '$.prompt_unsent', json('true'))
+                     WHERE id=(SELECT run_id FROM automation_firings WHERE id=?1)",
+                    [
+                        claim.firing.id.to_string(),
+                        format!("$.prompt_{}", text.replace(' ', "_")),
+                    ],
+                )
+                .unwrap();
+        }
         if paused {
             switch(false);
             switch(true);
@@ -5387,6 +5400,22 @@ fn a_run_claimed_before_its_bot_was_paused_settles_what_the_trigger_holds() {
     // So is one after a run that gave up starting its agent.
     let spent = claimed("three", FiringState::Failed, None, false);
     assert!(request().is_some_and(|request| request != spent));
+    handle.0.command_triggers.lock().unwrap().clear();
+
+    // Or after one that was cut off before anything was sent.
+    let spent = claimed("unsent", FiringState::Interrupted, None, false);
+    assert!(request().is_some_and(|request| request != spent));
+    handle.0.command_triggers.lock().unwrap().clear();
+
+    // One that may have been sent isn't sent twice, and the bot says so, also
+    // once its command has found nothing more.
+    claimed("may be sent", FiringState::Interrupted, None, false);
+    assert_eq!(request(), None);
+    let key = (bot.id, revision(), 0);
+    let nothing = Err(TriggerFailure::Exited(1));
+    handle.take_up_check(&host, key, Duration::ZERO, command_of(&bot), nothing);
+    let note = handle.trigger_notes(bot.id, true).pop().unwrap();
+    assert_eq!(note.said, MAY_BE_LOST);
     handle.0.command_triggers.lock().unwrap().clear();
 
     // A person who cancelled it wanted no run.
@@ -5457,7 +5486,10 @@ fn a_daemon_that_restarts_goes_on_from_the_last_check_of_each_trigger() {
     );
     let from = || command_of(&bot);
     let path = directory.path().join(trigger_file::NAME);
-    *handle.0.trigger_file.lock().unwrap() = Some(path.clone());
+    *handle.0.trigger_file.lock().unwrap() = Some(TriggerFile {
+        path: path.clone(),
+        unread: false,
+    });
     let restart = |later: u64| {
         let now = service::now().unwrap() + later;
         *handle.0.command_triggers.lock().unwrap() =
@@ -5531,16 +5563,62 @@ fn a_daemon_that_restarts_goes_on_from_the_last_check_of_each_trigger() {
     saved["triggers"].as_array_mut().unwrap().insert(0, other);
     let broken = serde_json::to_vec(&saved).unwrap();
     std::fs::write(&path, &broken).unwrap();
-    let read = trigger_file::read_or_set_aside(&path, Instant::now(), 0);
+    let read = trigger_file::read_or_set_aside(&path, Instant::now(), 1).unwrap();
     assert!(read.len() == 1 && read[&key].held.is_some());
-    let aside = trigger_file::set_aside(&path);
-    assert_eq!(std::fs::read(&aside).unwrap(), broken);
+    let aside = |at| std::fs::read(trigger_file::set_aside(&path, at)).unwrap();
+    assert_eq!(aside(1), broken);
 
-    std::fs::copy(&aside, &path).unwrap();
-    std::fs::write(&path, "{").unwrap();
-    assert!(trigger_file::read_or_set_aside(&path, Instant::now(), 0).is_empty());
-    assert_eq!(std::fs::read(&aside).unwrap(), b"{");
-    assert!(!path.exists());
+    // Another one leaves the first.
+    crate::secure_file::replace_private_file(&path, b"{").unwrap();
+    let read = trigger_file::read_or_set_aside(&path, Instant::now(), 2).unwrap();
+    assert!(read.is_empty() && !path.exists());
+    assert_eq!((aside(1), aside(2)), (broken, b"{".to_vec()));
+}
+
+#[test]
+fn a_trigger_file_that_cannot_be_read_yet_is_not_written_over() {
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let (bot, _) = command_bot(directory.path(), &handle, automation.definition, "exit 1");
+    let key = (bot.id, bot.execution_revision, 0);
+    let path = directory.path().join(trigger_file::NAME);
+    let hour = Duration::from_secs(60 * 60);
+    let hold = |text: &str| {
+        let output = TriggerOutput {
+            text: text.into(),
+            digest: blake3::hash(text.as_bytes()),
+        };
+        handle.take_up_check(&host, key, hour, command_of(&bot), Ok(output));
+    };
+    *handle.0.trigger_file.lock().unwrap() = Some(TriggerFile {
+        path: path.clone(),
+        unread: false,
+    });
+    hold("kept");
+    let kept = std::fs::read(&path).unwrap();
+
+    // Something else is in its place, so reading it fails.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let (file, read) = TriggerFile::open(path.clone(), Instant::now(), 0);
+    assert!(file.unread && read.is_empty());
+    *handle.0.trigger_file.lock().unwrap() = Some(file);
+    *handle.0.command_triggers.lock().unwrap() = read;
+    hold("new");
+    assert!(path.is_dir(), "it was left as it is");
+
+    std::fs::remove_dir(&path).unwrap();
+    crate::secure_file::replace_private_file(&path, &kept).unwrap();
+    handle.read_triggers_again();
+    let texts = |triggers: &CommandTriggers| -> BTreeSet<String> {
+        triggers
+            .values()
+            .filter_map(|trigger| Some(trigger.held.as_ref()?.output.text.clone()))
+            .collect()
+    };
+    let both = BTreeSet::from(["kept".to_owned(), "new".to_owned()]);
+    assert_eq!(texts(&handle.0.command_triggers.lock().unwrap()), both);
+    let read = trigger_file::read(&path, Instant::now(), 0).unwrap().0;
+    assert_eq!(texts(&read), both);
 }
 
 #[test]
