@@ -39,11 +39,20 @@ impl Cagents {
         }
         // Drain replica-only debt while the current start phase still
         // supplies the snapshot's admission projection. Recovery below
-        // can commit identity authority without a complete snapshot.
-        if matches!(self.chat_ui.phases.get(&target.card),
-            Some(Phase::Starting(attempt)) if attempt.target == target)
+        // can commit identity authority without a complete snapshot, for a
+        // card that storage may hold as closed until the deferred save of its
+        // reopening.
+        if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.get(&target.card)
+            && attempt.target == target
         {
-            self.materialize_replica_snapshot();
+            // A move to another account starts as the replacement already.
+            if attempt.recovery.is_some()
+                || matches!(&result, Ok(handle) if handle.session() != attempt.session)
+            {
+                self.save_deferred();
+            } else {
+                self.materialize_replica_snapshot();
+            }
         }
         let Some(Phase::Starting(mut attempt)) = self
             .chat_ui
