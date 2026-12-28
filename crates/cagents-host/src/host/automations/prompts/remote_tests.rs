@@ -238,6 +238,28 @@ impl Device {
         }
     }
 
+    /// What the history here says linked computers did, oldest first.
+    fn history(&self, session: TerminalId) -> Vec<(Outcome, String, String)> {
+        let registry = self.registry();
+        let registry = registry.lock().unwrap();
+        let mut rows = registry
+            .fixture_connection()
+            .prepare(
+                "SELECT json_extract(record, '$.outcome'),
+                     json_extract(record, '$.linked.name'),
+                     json_extract(record, '$.linked.computer')
+                 FROM automation_prompt_decisions
+                 WHERE session = ?1 AND automation IS NULL ORDER BY rowid",
+            )
+            .unwrap();
+        let read = rows.query_map([session.to_string()], |row| {
+            let outcome: String = row.get(0)?;
+            let outcome = serde_json::from_value(outcome.into()).unwrap();
+            Ok((outcome, row.get(1)?, row.get(2)?))
+        });
+        read.unwrap().collect::<Result<_, _>>().unwrap()
+    }
+
     fn decisions(&self) -> String {
         std::fs::read_to_string(self.root.join("decisions")).unwrap_or_default()
     }
@@ -358,11 +380,61 @@ fn a_linked_computers_automation_answers_a_prompt_here_once() {
     assert_eq!(device.answer(&approval), answered);
     let late = Answer {
         id: Uuid::new_v4(),
-        ..approval
+        ..approval.clone()
     };
     assert_eq!(device.answer(&late).outcome, Outcome::Superseded);
     assert_eq!(device.decisions(), "allow\n");
     assert_eq!(device.offered().len(), 1);
+
+    // Recorded here once, as the laptop's rather than one of its own.
+    let [(outcome, name, computer)] = &device.history(session)[..] else {
+        panic!("not recorded once");
+    };
+    assert_eq!(*outcome, Outcome::Approved);
+    assert_eq!(
+        (name.as_str(), computer.as_str()),
+        (reviewer().name.as_str(), "laptop")
+    );
+    let registry = device.registry();
+    let registry = registry.lock().unwrap();
+    let shown = registry.prompt_decisions(None, Some(session), 10).unwrap();
+    assert_eq!(shown.len(), 1);
+    assert_ne!(shown[0].id, approval.id, "the laptop named the record");
+    let own = Some(reviewer().automation);
+    assert!(registry.prompt_decisions(own, None, 10).unwrap().is_empty());
+    let now = super::super::now().unwrap();
+    let seeds = registry.recent_prompt_decisions(now, RESTORED_RETENTION_MS);
+    assert_eq!(seeds.unwrap(), (Vec::new(), true));
+}
+
+/// Chats wake a watch many times a second.
+#[test]
+fn a_watch_reads_what_waits_at_most_once_a_second() {
+    if isolated(&format!(
+        "{MODULE}::a_watch_reads_what_waits_at_most_once_a_second"
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let (device, _) = Device::asking();
+    let seen = device.watch(None).seen;
+    let offers = device.host.services().prompt_offers();
+    let before = offers.reads.load(Ordering::Relaxed);
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        let next = scope.spawn(|| device.watch(Some(&seen)));
+        while started.elapsed() < Duration::from_millis(1500) {
+            offers.changed();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reads = offers.reads.load(Ordering::Relaxed) - before;
+        let most = 1 + started.elapsed().as_secs() as usize;
+        assert!((1..=most).contains(&reads), "{reads} reads");
+        // And a prompt among them is still told.
+        device.ask("ASK_PERMISSION again");
+        assert_eq!(next.join().unwrap().prompts.len(), 2);
+    });
 }
 
 #[test]
@@ -599,6 +671,15 @@ fn an_automation_here_comes_first() {
     cover(true);
     assert!(device.offered().is_empty());
     assert_eq!(device.answer(&approval).outcome, Outcome::Withdrawn);
+    // Recorded once, however often it is answered.
+    let again = Answer {
+        id: Uuid::new_v4(),
+        ..approval.clone()
+    };
+    assert_eq!(device.answer(&again).outcome, Outcome::Withdrawn);
+    let withdrawn = device.history(session);
+    assert_eq!(withdrawn.len(), 1);
+    assert_eq!(withdrawn[0].0, Outcome::Withdrawn);
     cover(false);
     assert_eq!(device.offered(), [session]);
     assert_eq!(device.decisions(), "");
@@ -660,7 +741,11 @@ fn a_linked_computer_is_given_nothing_until_a_person_allows_it() {
 
     // Only a linked computer can be allowed; any other already may not.
     let stranger = |deciders| set_allowed(&device.host, PERSON, Uuid::new_v4(), deciders);
+    // Refusing one takes nothing from who is.
+    device.allow();
+    let session = device.ask("ASK_PERMISSION third");
     denied_to(stranger(itself()).unwrap_err());
+    assert_eq!(device.offered(), [session]);
     assert_eq!(stranger(Vec::new()).unwrap(), Reply::Set);
     let many = vec![reviewer(); MAX_DECIDERS + 1];
     let error = set_allowed(&device.host, PERSON, device.laptop, many).unwrap_err();
@@ -792,6 +877,69 @@ fn what_waits_stays_the_persons_as_another_computer_is_allowed() {
     assert_eq!(first.answer(&decided).outcome, Outcome::Approved);
     let notes = first.notes(last);
     assert!(notes[0].starts_with("Approved by Renamed"), "{notes:?}");
+}
+
+/// What was left for the person a day ago is about to be forgotten, and
+/// whatever a computer or the person does first must not forget it.
+#[test]
+fn what_was_left_for_the_person_is_never_offered_for_its_age() {
+    if isolated(&format!(
+        "{MODULE}::what_was_left_for_the_person_is_never_offered_for_its_age"
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let (device, left) = Device::asking();
+    let leave = |session| {
+        let leave = Request::Leave {
+            by: reviewer().automation,
+            prompt: device.prompt(session),
+            why: None,
+        };
+        assert_eq!(device.serve(leave), Reply::Left);
+    };
+    leave(left);
+    let registry = device.registry();
+    let age = || {
+        let past: i64 = 49 * 30 * 60 * 1000;
+        let aged = registry
+            .lock()
+            .unwrap()
+            .fixture_connection()
+            .execute(
+                "UPDATE automation_prompt_settled SET at_ms = at_ms - ?1",
+                [past],
+            )
+            .unwrap();
+        assert!(aged > 0);
+    };
+
+    // The device slept, and the first it hears is an answer from before.
+    let next = device.ask("ASK_PERMISSION next");
+    let before = device.decide(next, yes());
+    age();
+    assert_eq!(device.answer(&before).outcome, Outcome::Approved);
+    assert!(device.offered().is_empty());
+
+    // As before, but a computer is allowed while another prompt waits.
+    device.set(Vec::new());
+    let waiting = device.ask("ASK_PERMISSION waiting");
+    age();
+    device.allow();
+    assert!(device.offered().is_empty());
+
+    // And something here settles a prompt before anything looks.
+    age();
+    let (key, request) = waiting_prompts(&device.host)
+        .into_iter()
+        .find(|(session, _, _)| *session == waiting)
+        .map(|(session, _, requests)| ((session, requests[0].id.clone()), requests[0].clone()))
+        .unwrap();
+    let now = super::super::now().unwrap();
+    keep_settled(&registry, &[(key, request)], now).unwrap();
+    assert!(device.offered().is_empty());
+    assert_eq!(device.sessions(), BTreeSet::from([left, waiting]));
 }
 
 /// A daemon that was away kept nothing fresh, and forgets what is old as it
