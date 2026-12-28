@@ -11,7 +11,8 @@ asks for the newest finished runs, at most once an INTERVAL, and keeps in
   lanes            the Rust lanes whose code that run, or one before it, found
                    failing and that have not passed since
   failed_at        the commit each of those lanes last failed at
-  unbuilt          those whose tests did not compile there
+  unbuilt          those whose tests did not compile there, unless they failed
+                   before that: such a lane still has those to repair
   warned           the lanes that failed only for warnings and have not passed since
   found            each thing that failed, by what makes it the same in another
                    run, with what `remark` says of it
@@ -505,16 +506,19 @@ def failure(checkout, repository, run, jobs, before, logs):
     lane_passed = before.get("lane_passed") or {}
     bring(checkout, sha)
     named = {finding.same: {"says": finding.says, "search": [*finding.search], "passed": lane_passed.get(lane, passed),
-                            "lane": lane, "sha": sha, "run": f"{link_to(run)} at `{sha}`"} for lane, finding in found}
+                            "lane": lane, "sha": sha, "run": f"{link_to(run)} at `{sha}`"}
+                           | ({"unbuilt": True} if lanes.get(lane) == "unbuilt" else {}) for lane, finding in found}
     untested = [lane for lane, how in lanes.items() if how == "untested"]
-    stay = {same: entry for same, entry in (before.get("found") or {}).items() if entry.get("lane") in untested}
+    stands = lanes_after(before, now, green.union(now["warned"]))
+    unjudged = {*untested, *(lane for lane in now["unbuilt"] if lane not in stands["unbuilt"])}
+    stay = {same: entry for same, entry in (before.get("found") or {}).items()
+            if entry.get("lane") in unjudged and not entry.get("unbuilt")}
     if stay:
         said_of += ["", "Failed before in a lane not tested since:", *(f"  {line}" for line in listed([*stay.values()]))]
     likely = suspects(checkout, sha, [(lane_passed.get(lane, passed), finding.search) for lane, finding in found])
     # What failed can be long, and an issue keeps only the start.
     detail = [f"Run {run['run_number']}, attempt {run['run_attempt']}, at {sha}" + (", not finished" if going else ""), "",
               *likely, *([""] if likely else []), *commits_since(checkout, passed, sha), "", *said_of]
-    stands = lanes_after(before, now, green.union(now["warned"]))
     entry = {"sha": sha, "detail": "\n".join(detail), **stands, "found": stay | named, "lane_passed": lane_passed | dict.fromkeys(sorted(green), sha),
              "opening": f"GitHub's {link_to(run)} of main failed at `{sha}`.{' It has not finished, so more may fail.' if going else ''}"
                         f"{compare} This closes once a later run passes."}
@@ -639,11 +643,15 @@ def last_failures(said):
 
 
 def lanes_after(before, now, cleared=()):
-    """The lanes failing by what NOW says, and by what BEFORE said except of those CLEARED since."""
-    failed_at = {lane: at for lane, at in last_failures(before).items() if lane not in cleared} | last_failures(now)
+    """The lanes failing by what NOW says, and by what BEFORE said except of those CLEARED since.
+    One whose tests failed before, and now don't compile, still has those to repair."""
+    stood = {lane: at for lane, at in last_failures(before).items() if lane not in cleared}
+    untold = {lane for lane in now.get("unbuilt", []) if lane in stood and lane not in before.get("unbuilt", [])}
+    failed_at = stood | {lane: at for lane, at in last_failures(now).items() if lane not in untold}
     warned = [lane for lane in before.get("warned", []) if lane not in cleared] + now.get("warned", [])
     return {"lanes": list(failed_at), "failed_at": failed_at,
-            "unbuilt": [lane for lane in failed_at if lane in (now if lane in now["lanes"] else before).get("unbuilt", [])],
+            "unbuilt": [lane for lane in failed_at if lane not in untold
+                        and lane in (now if lane in now["lanes"] else before).get("unbuilt", [])],
             "warned": [lane for lane in dict.fromkeys(warned) if lane not in failed_at]}
 
 
