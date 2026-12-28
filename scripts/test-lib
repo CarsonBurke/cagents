@@ -5,8 +5,9 @@ Cargo starts the harness through this script, as its runner, wherever the gate
 runs the tests: on the build host, in the slot that built them, or here after a
 local build. There it lists the harness, resolves the selection to exact names
 and replaces itself with the harness, so tests find the checkout that Cargo's
-CARGO_MANIFEST_DIR names. With --clippy, the lane's check follows the tests,
-in the same build host slot when there is one.
+CARGO_MANIFEST_DIR names. With --clippy, two checks follow the tests, in the
+same build host slot when there is one: of the library with its tests, and of
+the lane as it ships. A warning in either fails the command.
 
 A name or prefix that selects no test is an error. One the source shows to be
 empty is refused before the build. Any other is found empty once the harness is
@@ -19,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import stat
 import subprocess
@@ -278,8 +280,8 @@ def parser_for(runner):
     else:
         parser.add_argument("--profile", help="Cargo profile (default: Cargo's test profile)")
         parser.add_argument("--clippy", action="store_true",
-                            help="once the tests pass, lint the lane's libraries and "
-                                 "executables as they ship")
+                            help="once the tests pass, lint the library with its tests, then "
+                                 "the lane's libraries and executables as they ship")
     parser.add_argument("--test-threads", type=int, metavar="N")
     return parser
 
@@ -330,7 +332,14 @@ def main():
         sys.exit(status)
     lane = lane_manifest.lane_arguments(ROOT, [CHECKED_AS[args.lane]])[CHECKED_AS[args.lane]]
     sys.stdout.flush()
-    os.execv(ROOT / "scripts/cargo-lane", [str(ROOT / "scripts/cargo-lane"), "clippy", *lane, "--lib", "--bins"])
+    # In the `test` profile Cargo checks a library with its tests. A separate
+    # check costs less than building the tests through Clippy's driver would:
+    # Cargo keeps those builds apart, so it would generate the code of every
+    # crate edited since the last run without --clippy again.
+    os.execv(ROOT / "scripts/cargo-lane", [
+        str(ROOT / "scripts/cargo-lane"), "--gate", str(ROOT / "scripts/cargo-gate"),
+        "--then", shlex.join(["clippy", *lane, "--lib", "--bins"]),
+        "clippy", "--locked", "--no-default-features", "--package", package, "--lib", "--profile", "test", *features])
 
 
 def terminal():

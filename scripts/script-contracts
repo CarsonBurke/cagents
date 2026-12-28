@@ -219,7 +219,7 @@ JOBS = (
         Suite("workload time limit", "tests/bounded.py", sources=("scripts/bounded", "scripts/script_loader.py")),
         Suite("focused lib tests", "tests/test_lib.py",
               sources=("scripts/test-lib", "scripts/rust_modules.py", "scripts/cargo_build_layout.py",
-                       "scripts/lane_manifest.py", "mise.toml", "scripts/build-disk-guard", "scripts/build-host",
+                       "scripts/lane_manifest.py", "scripts/script_loader.py", "mise.toml", "scripts/build-disk-guard", "scripts/build-host",
                        "scripts/cargo-gate", "scripts/cargo-gate-command.py", "scripts/seed-build-dir")),
         Suite("lane isolation", "tests/check_lane_isolation.py",
               sources=("scripts/check-lane-isolation", "scripts/lane_manifest.py", "scripts/script_loader.py",
