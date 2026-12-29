@@ -1,7 +1,7 @@
 //! Bounded synchronous process execution shared by UI services and daemon workers.
 
 pub mod clock;
-#[cfg(any(all(target_os = "macos", feature = "host"), test))]
+#[cfg(any(target_os = "macos", test))]
 pub mod ending;
 pub mod identity;
 mod image;
@@ -106,19 +106,19 @@ pub struct AccountProgram {
 
 /// Observe a census candidate, reading arguments if the executable could
 /// match or its path is unreadable. Both reads refer to the same pinned PID.
-/// A candidate that can't be read because it is exiting is waited for until
-/// `deadline`, and is none once it has ended.
+/// A candidate that can't be read because it is exiting is waited for while
+/// there is `patience`, and is none once it has ended.
 ///
 /// # Errors
 ///
 /// Returns the underlying error if the candidate might still run and cannot
 /// be pinned or its needed arguments cannot be read, and `TimedOut` if it was
-/// still exiting at the deadline.
+/// still exiting when `patience` ran out.
 #[cfg(all(target_os = "macos", feature = "host"))]
 pub fn inspect_account_program(
     pid: u32,
     uid: u32,
-    deadline: Instant,
+    patience: &ending::Patience,
     candidate_image: impl FnOnce(&Path) -> bool,
 ) -> io::Result<Option<AccountProgram>> {
     use crate::pinned_process::PinnedProcess;
@@ -128,7 +128,7 @@ pub fn inspect_account_program(
     // `None` if the process that could not be read has ended. A pid names
     // nothing else until its process is reaped, so an end seen here is that
     // process's, or that of one which took its pid after it.
-    let unread = |error| match table::stage_by(number, deadline) {
+    let unread = |error| match table::stage(number, patience) {
         Ok(Stage::Ended) => Ok(None),
         Ok(Stage::Exiting) => Err(io::Error::new(
             io::ErrorKind::TimedOut,

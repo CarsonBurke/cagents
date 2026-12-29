@@ -2,7 +2,10 @@ use super::{
     LineageBirth, ScanError, SurvivingProcess, SurvivorEvidence, SurvivorLink, TerminalSession,
     UnreadableProcess, left_running::live_record, process_error, settle,
 };
-use crate::process::{inspect, table};
+use crate::process::{
+    ending::{PATIENCE, Patience},
+    inspect, table,
+};
 use std::{collections::BTreeMap, ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
 pub(super) fn scan(
@@ -32,13 +35,14 @@ fn scan_pids(
 ) -> Result<Option<SurvivingProcess>, ScanError> {
     let boot = crate::daemon::read_boot_id()
         .map_err(|error| ScanError::Incomplete(process_error(error)))?;
+    let patience = Patience::new(PATIENCE);
     let mut incomplete = None;
     let mut records = BTreeMap::new();
     for pid in pids {
         if pid == std::process::id() {
             continue;
         }
-        match live_record(pid, uid) {
+        match live_record(pid, uid, &patience) {
             Ok(Some(record)) => {
                 records.insert(pid, record);
             }
@@ -51,10 +55,10 @@ fn scan_pids(
 
     let mut unreadable = Vec::new();
     for (&pid, before) in &records {
-        if owned_by_current_daemon(before, owner, uid, &records) {
+        if owned_by_current_daemon(before, owner, uid, &records, &patience) {
             continue;
         }
-        let (after, invocation) = match settle(|| observe(pid, uid, before, &evidence)) {
+        let (after, invocation) = match settle(|| observe(pid, uid, before, &evidence, &patience)) {
             Ok(Some((after, invocation))) => (after, Some(invocation)),
             Ok(None) => continue,
             Err(ObservationError::Incomplete(error)) => {
@@ -176,13 +180,15 @@ fn observe(
     uid: u32,
     captured: &table::Record,
     evidence: &SurvivorEvidence<'_>,
+    patience: &Patience,
 ) -> Result<Option<(table::Record, Invocation)>, ObservationError> {
     let identity_changed = || {
         ObservationError::Incomplete(format!(
             "cannot confirm process identity during recovery ({pid})"
         ))
     };
-    let Some(before) = live_record(pid, uid).map_err(ObservationError::Incomplete)? else {
+    let Some(before) = live_record(pid, uid, patience).map_err(ObservationError::Incomplete)?
+    else {
         return Ok(None);
     };
     if !same_lifetime(captured, &before) {
@@ -194,7 +200,7 @@ fn observe(
             read_invocation(&record, evidence)
                 .ok_or_else(|| format!("cannot inspect process invocation ({pid})"))
         });
-    let Some(after) = live_record(pid, uid).map_err(ObservationError::Incomplete)? else {
+    let Some(after) = live_record(pid, uid, patience).map_err(ObservationError::Incomplete)? else {
         return Ok(None);
     };
     if !same_lifetime(&before, &after)
@@ -222,13 +228,14 @@ fn owned_by_current_daemon<'a>(
     owner: u32,
     uid: u32,
     records: &'a BTreeMap<u32, table::Record>,
+    patience: &Patience,
 ) -> bool {
     if owner != std::process::id() && !records.contains_key(&owner) {
         return false;
     }
     let leaf = member;
     let still_current = |before: &table::Record| {
-        live_record(before.bsd.pbsi_pid, uid).is_ok_and(|after| {
+        live_record(before.bsd.pbsi_pid, uid, patience).is_ok_and(|after| {
             after.is_some_and(|after| {
                 same_lifetime(before, &after) && before.bsd.pbsi_ppid == after.bsd.pbsi_ppid
             })
@@ -482,10 +489,14 @@ mod tests {
         }
         let child = Child::start(&mut command);
         assert_eq!(
-            live_record(child.pid(), crate::daemon::current_uid())
-                .unwrap()
-                .unwrap()
-                .session,
+            live_record(
+                child.pid(),
+                crate::daemon::current_uid(),
+                &Patience::new(PATIENCE)
+            )
+            .unwrap()
+            .unwrap()
+            .session,
             Some(child.pid() as libc::pid_t)
         );
         let survivor =

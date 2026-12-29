@@ -7,6 +7,8 @@ mod current;
 pub(super) use current::Client as InspectionClient;
 
 use crate::install_guard::SourceInspectionRequest as Request;
+#[cfg(target_os = "macos")]
+use crate::process::ending::{PATIENCE, Patience};
 use crate::update::source_inspection::{
     ConsoleCapability, InspectedPane, SavedOutcome, SourceInspection, StoppedKind, StoppedWindow,
 };
@@ -672,6 +674,10 @@ struct ExecutionEvidence {
     /// How long a Codex proof that found a process still starting looks
     /// again before it reports that.
     starting_patience: Duration,
+    /// What is left of the time this evidence may wait for processes that are
+    /// exiting, shared by every pane it judges.
+    #[cfg(target_os = "macos")]
+    exit_patience: Patience,
     deadline: Option<Instant>,
 }
 
@@ -847,6 +853,10 @@ impl ExecutionEvidence {
             // pane still starting is reported unchecked at once rather than
             // spending that deadline on it.
             starting_patience: Duration::ZERO,
+            // An ordinary exit takes a moment and must not leave a pane
+            // unchecked, but all panes wait for exits only this long together.
+            #[cfg(target_os = "macos")]
+            exit_patience: Patience::new(PATIENCE).until(deadline),
             deadline: Some(deadline),
         }
     }
@@ -864,6 +874,8 @@ impl ExecutionEvidence {
             processes: "/proc".into(),
             exec_settle: EXEC_SETTLE,
             starting_patience: starting_patience(),
+            #[cfg(target_os = "macos")]
+            exit_patience: Patience::new(starting_patience()),
             deadline: None,
         }
     }
@@ -1240,18 +1252,34 @@ impl ExecutionEvidence {
             .iter()
             .map(|socket| socket.as_path())
             .collect::<Vec<_>>();
-        let scan = codex_listener_survives(
-            &self.processes,
-            source.id,
-            source.launch.session_id.as_deref(),
-            &sockets,
-            self.exec_settle,
-            // A process that has not published its arguments yet is usually
-            // one in `execve`, which a loaded host can stretch past one
-            // process's settle.
-            self.starting_patience,
-            self.deadline,
-        );
+        let table_scan = || {
+            codex_listener_survives(
+                &self.processes,
+                source.id,
+                source.launch.session_id.as_deref(),
+                &sockets,
+                self.exec_settle,
+                // A process that has not published its arguments yet is usually
+                // one in `execve`, which a loaded host can stretch past one
+                // process's settle.
+                self.starting_patience,
+                self.deadline,
+            )
+        };
+        #[cfg(not(target_os = "macos"))]
+        let scan = table_scan();
+        #[cfg(target_os = "macos")]
+        let scan = if self.processes == Path::new("/proc") {
+            darwin_codex_execution(
+                source.id,
+                source.launch.session_id.as_deref(),
+                &sockets,
+                self.deadline,
+                &self.exit_patience,
+            )
+        } else {
+            table_scan()
+        };
         #[cfg(target_os = "linux")]
         let _ = inspection;
         #[cfg(target_os = "macos")]
@@ -1469,10 +1497,6 @@ fn codex_listener_survives(
     patience: Duration,
     inspection_deadline: Option<Instant>,
 ) -> Result<CodexExecution, String> {
-    #[cfg(target_os = "macos")]
-    if processes == Path::new("/proc") {
-        return darwin_codex_execution(pane, conversation, sockets, inspection_deadline);
-    }
     let patience = Instant::now() + patience;
     let marker = format!("cagents-codex-{pane}");
     let process = CodexProcessJudge {
@@ -1586,9 +1610,11 @@ fn darwin_codex_execution(
     conversation: Option<&str>,
     sockets: &[&Path],
     deadline: Option<Instant>,
+    patience: &Patience,
 ) -> Result<CodexExecution, String> {
     let marker = format!("cagents-codex-{pane}");
-    let (writer, uncertainty) = darwin_codex_writer(deadline, marker.as_bytes(), conversation)?;
+    let (writer, uncertainty) =
+        darwin_codex_writer(deadline, patience, marker.as_bytes(), conversation)?;
     if let Some(writer) = writer {
         return Ok(CodexExecution::Running {
             pid: Some(writer.pid as u32),
@@ -1613,6 +1639,7 @@ fn darwin_codex_execution(
 #[cfg(target_os = "macos")]
 fn darwin_codex_writer(
     deadline: Option<Instant>,
+    patience: &Patience,
     marker: &[u8],
     conversation: Option<&str>,
 ) -> Result<
@@ -1626,9 +1653,6 @@ fn darwin_codex_writer(
     let pids = crate::process::table::list(uid)
         .map_err(|error| format!("Cannot enumerate processes: {error}"))?;
     let mut uncertainty = None;
-    // One bound for the whole census, however many processes are exiting.
-    let patience = Instant::now() + starting_patience();
-    let patience = deadline.map_or(patience, |deadline| deadline.min(patience));
     for pid in pids
         .into_iter()
         .filter(|&pid| pid > 1 && pid != std::process::id())

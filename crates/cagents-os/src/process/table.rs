@@ -236,7 +236,7 @@ pub(super) fn short_bsd_info(pid: libc::pid_t) -> io::Result<libc::proc_bsdshort
 }
 
 /// Where the process holding `pid` is in its life, once one that is exiting has
-/// ended or `deadline` has passed.
+/// ended or `patience` has run out.
 ///
 /// XNU sets `P_LEXIT` as a process starts to exit. Only then does it hide the
 /// process from lookups and tear down its task, either of which makes
@@ -247,10 +247,9 @@ pub(super) fn short_bsd_info(pid: libc::pid_t) -> io::Result<libc::proc_bsdshort
 /// # Errors
 ///
 /// Returns the underlying error when the process table can't be read.
-#[cfg(feature = "host")]
-pub fn stage_by(
+pub fn stage(
     pid: libc::pid_t,
-    deadline: std::time::Instant,
+    patience: &super::ending::Patience,
 ) -> io::Result<super::ending::Stage> {
     use super::ending::{Stage, settle};
 
@@ -264,7 +263,7 @@ pub fn stage_by(
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(Stage::Ended),
             Err(error) => Err(error),
         },
-        deadline,
+        patience,
     )
 }
 
@@ -384,12 +383,16 @@ mod tests {
     #[cfg(feature = "host")]
     #[test]
     fn a_process_that_ends_while_it_is_inspected_is_never_unreadable() {
-        use super::super::{ending::Stage, inspect, inspect_account_program};
+        use super::super::{
+            ending::{Patience, Stage},
+            inspect, inspect_account_program,
+        };
         use std::time::{Duration, Instant};
 
         // SAFETY: geteuid has no preconditions and no failure state.
         let uid = unsafe { libc::geteuid() };
         let limit = Instant::now() + Duration::from_secs(30);
+        let patience = Patience::new(Duration::from_secs(30));
         for _ in 0..20 {
             let mut child = std::process::Command::new("/bin/sleep")
                 .arg("60")
@@ -397,16 +400,16 @@ mod tests {
                 .unwrap();
             let pid = child.id();
             let number = pid as libc::pid_t;
-            assert_eq!(super::stage_by(number, limit).unwrap(), Stage::Running);
+            assert_eq!(super::stage(number, &patience).unwrap(), Stage::Running);
             child.kill().unwrap();
             // Unreaped, it stays a zombie, which this ends on.
-            while inspect_account_program(pid, uid, limit, |_| true)
+            while inspect_account_program(pid, uid, &patience, |_| true)
                 .unwrap_or_else(|error| panic!("an ending process was unreadable: {error}"))
                 .is_some()
             {
                 assert!(Instant::now() < limit, "the killed process never ended");
             }
-            assert_eq!(super::stage_by(number, limit).unwrap(), Stage::Ended);
+            assert_eq!(super::stage(number, &patience).unwrap(), Stage::Ended);
             assert_eq!(
                 inspect::argument_record(pid).unwrap_err().raw_os_error(),
                 Some(libc::EINVAL)

@@ -1,14 +1,6 @@
 use super::{PinnedProcess, Process, Provider, Survivor, command_for_display};
 use crate::process::table::{self, Record};
-use std::{
-    io,
-    os::unix::ffi::OsStrExt,
-    path::Path,
-    time::{Duration, Instant},
-};
-
-/// How long one look at every process waits for those that are exiting.
-const EXIT_PATIENCE: Duration = Duration::from_millis(1500);
+use std::{io, os::unix::ffi::OsStrExt, path::Path};
 
 /// A reused leader PID excludes its new group or session. An absent leader
 /// leaves the numeric boundary visible, but only the original leader can
@@ -134,10 +126,13 @@ pub fn listener_providers(
 /// see the Linux scan. The kernel shows an environment it hides as an empty
 /// one, which it does only for the system's own programs.
 pub fn provider_given(provider: Provider, authority: &str) -> Result<bool, String> {
-    use crate::process::{ending::Stage, inspect};
+    use crate::process::{
+        ending::{PATIENCE, Patience, Stage},
+        inspect,
+    };
 
     let uid = crate::daemon::current_uid();
-    let patience = Instant::now() + EXIT_PATIENCE;
+    let patience = Patience::new(PATIENCE);
     let providers = scan(|record| {
         let pid = record.bsd.pbsi_pid;
         if record.bsd.pbsi_status == libc::SZOMB
@@ -150,7 +145,7 @@ pub fn provider_given(provider: Provider, authority: &str) -> Result<bool, Strin
         let arguments = match inspect::argument_record(pid) {
             Ok(arguments) => arguments,
             Err(error) => {
-                let stage = table::stage_by(pid as i32, patience)
+                let stage = table::stage(pid as i32, &patience)
                     .map_err(|error| read_error(pid as i32, error))?;
                 return if stage == Stage::Ended {
                     Ok(None)
