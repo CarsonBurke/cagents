@@ -1504,6 +1504,55 @@ fn a_bare_number_the_conversation_named_in_another_repository_reads_there() {
     );
 }
 
+#[test]
+fn an_agents_pull_request_elsewhere_leaves_the_chats_own_number_alone() {
+    let mut list = fixture_list();
+    let mut agents = row(
+        "octo",
+        "stats",
+        20,
+        Some(("Drop the author filter", PullRequestState::Merged, false)),
+    );
+    agents.relation = crate::work::Relation::Created;
+    agents.by_subagent = true;
+    list.pull_requests.push(agents);
+    for relation in [
+        crate::work::Relation::Mentioned,
+        crate::work::Relation::Created,
+    ] {
+        list.pull_requests[0].relation = relation;
+        assert_eq!(
+            shown("As #20 says.", fixture::of(&list)),
+            format!("As {OWN_20} says.")
+        );
+    }
+    // Of two agents' pull requests, it could be either.
+    list.pull_requests[0].by_subagent = true;
+    assert_eq!(shown("As #20 says.", fixture::of(&list)), "As #20 says.");
+    // An issue of the chat's own keeps its number too.
+    list.pull_requests.remove(0);
+    list.issues = vec![issue(20, "Handshakes stall", IssueState::Open)];
+    assert_eq!(
+        shown("As #20 says.", fixture::of(&list)),
+        format!("As {OWN_20} says.")
+    );
+    // A number the chat gave nothing of its own is its agent's.
+    list.issues.clear();
+    assert_eq!(shown("As #20 says.", fixture::of(&list)), THERE_20);
+    // Nor does one in the chat's own repository take a number the chat gave
+    // its work elsewhere. If it only mentioned one there, it could be either.
+    let mut agents = row("acme", "widgets", 20, None);
+    agents.relation = crate::work::Relation::Created;
+    agents.by_subagent = true;
+    (list.pull_requests.iter_mut()).for_each(|row| row.by_subagent = false);
+    list.pull_requests.push(agents);
+    assert_eq!(shown("As #20 says.", fixture::of(&list)), THERE_20);
+    (list.pull_requests.iter_mut())
+        .filter(|row| !row.by_subagent)
+        .for_each(|row| row.relation = crate::work::Relation::Mentioned);
+    assert_eq!(shown("As #20 says.", fixture::of(&list)), "As #20 says.");
+}
+
 /// The fixture's labels, with a project of the window listing
 /// `octo/stats#20` and `acme/tools#20`, which the conversation never named.
 fn on_the_board() -> Labels {

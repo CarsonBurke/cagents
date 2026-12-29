@@ -232,38 +232,51 @@ pub(crate) struct Numbered(HashMap<u64, Box<[Repository]>>);
 impl Numbered {
     fn of_conversation(list: &ConversationPullRequests) -> Self {
         let own = list.repository.as_ref().map(Repository::of);
-        let mut numbered = HashMap::<u64, Vec<Repository>>::new();
-        for row in &list.pull_requests {
-            let repository = Repository::of(&row.repository);
-            // The daemon lists a bare `#N` in prose as the chat's own where
-            // nothing points elsewhere, so one only mentioned there is what
-            // `#N` means by default and says nothing more about it.
-            if own.as_ref() == Some(&repository) && !row.relation.worked_on() {
-                continue;
+        let in_own = |repository: &GitHubRepoKey| own.as_ref() == Some(&Repository::of(repository));
+        let (agents, chats): (Vec<_>, Vec<_>) = (list.pull_requests.iter())
+            .partition(|row| row.by_subagent && row.relation.worked_on());
+        let mut numbered = Self::default();
+        // The numbers listed as the chat's own, and those of its work in
+        // another repository.
+        let mut used = HashSet::new();
+        let mut elsewhere = HashSet::new();
+        for row in chats {
+            let here = in_own(&row.repository);
+            used.insert(row.number);
+            if row.relation.worked_on() && !here {
+                elsewhere.insert(row.number);
             }
-            let repositories = numbered.entry(row.number).or_default();
-            if !repositories.contains(&repository) {
-                repositories.push(repository);
+            // The daemon lists a bare `#N` in prose as the chat's own where
+            // nothing the chat wrote points elsewhere, so one only mentioned
+            // there is what `#N` means by default and says nothing more about
+            // it.
+            if row.relation.worked_on() || !here {
+                numbered.name(Repository::of(&row.repository), row.number);
             }
         }
         // An issue is only ever mentioned, so only one in another repository
         // says more of what `#N` means.
         for issue in &list.issues {
-            let repository = Repository::of(&issue.repository);
-            if own.as_ref() == Some(&repository) {
-                continue;
-            }
-            let repositories = numbered.entry(issue.number).or_default();
-            if !repositories.contains(&repository) {
-                repositories.push(repository);
+            used.insert(issue.number);
+            if !in_own(&issue.repository) {
+                numbered.name(Repository::of(&issue.repository), issue.number);
             }
         }
-        Self(
-            numbered
-                .into_iter()
-                .map(|(number, repositories)| (number, repositories.into()))
-                .collect(),
-        )
+        // The chat need never have named its agents' pull requests, so one
+        // elsewhere takes no number the chat uses itself. One in the chat's
+        // own repository is what `#N` means by default, so it gives way only
+        // to the chat's work elsewhere, not to a mention.
+        for row in agents {
+            let taken = if in_own(&row.repository) {
+                &elsewhere
+            } else {
+                &used
+            };
+            if !taken.contains(&row.number) {
+                numbered.name(Repository::of(&row.repository), row.number);
+            }
+        }
+        numbered
     }
 
     fn get(&self, number: u64) -> &[Repository] {
