@@ -1098,7 +1098,7 @@ impl Runtime {
             )
         }));
         let hidden = automations.len() - listed;
-        if hidden > 0 {
+        if let Some(next) = automations.get(listed) {
             children.push((
                 key(b"more"),
                 crate::ui_controls::list_row(None, format!("Show {hidden} more"))
@@ -1109,7 +1109,10 @@ impl Runtime {
                     .name(format!("Show {hidden} more {}", automations_noun(hidden)))
                     .id(card_control_id(self.target.card, AUTOMATIONS_MORE_CONTROL))
                     .dense()
-                    .on_press(action(Action::AutomationsMore(self.target)))
+                    .on_press(action(Action::AutomationsMore(
+                        self.target,
+                        card_control_id(self.target.card, &automation_row_control(next.id)),
+                    )))
                     .into(),
             ));
         } else if self.activity.automations_truncated {
@@ -2394,6 +2397,40 @@ mod tests {
             ("paused: Its last run was cut off".into(), false)
         );
     }
+
+    /// "Show more" pressed with a key is gone after that, and leaves the
+    /// keyboard on the first bot it listed.
+    #[test]
+    fn show_more_hands_the_keyboard_to_the_first_bot_it_lists() {
+        use crate::app::{chat_ui::test_support::mounted_chat, tests::Keyboard};
+        use crate::automations::Relation;
+        let (mut app, target, _handle) = mounted_chat(&[]);
+        let automations: Vec<_> = (0..AUTOMATIONS_LISTED + 2)
+            .map(|index| {
+                automation(
+                    &format!("Check {index}"),
+                    Relation::Channel,
+                    true,
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        let first = automation_row_control(automations[AUTOMATIONS_LISTED].id);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.set_activity(Arc::new(crate::app::chat_activity::Listing {
+            automations,
+            ..Default::default()
+        }));
+        // Wide enough for the inspector to be beside the pane.
+        drop(app.workspace.resize_viewport(1600.0));
+        app.open_pane_inspector_now(target.card);
+        let mut window = Keyboard::new(&mut app);
+        window.focus(&card_control_id(target.card, AUTOMATIONS_MORE_CONTROL));
+        window.press(keyboard::key::Named::Enter);
+        assert_eq!(window.focused(), Some(card_control_id(target.card, &first)));
+    }
+
     /// A channel's many automations wait behind one row, past the first
     /// few, and those the daemon left out are found under Bots; a
     /// paused one says so before why it could not run.

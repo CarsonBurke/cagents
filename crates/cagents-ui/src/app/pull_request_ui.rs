@@ -563,13 +563,7 @@ impl Cagents {
                 } else if let Some(state) = inspector.conversations.get(&card) {
                     state.list_more_merged(&mut inspector.choices);
                 }
-                // `next` takes the place of the row pressed, so a keyboard
-                // on that row goes to it.
-                if crate::interaction::pointer_pressed_last() {
-                    Task::none()
-                } else {
-                    iced::widget::operation::focus(next).map(cosmic::Action::App)
-                }
+                crate::interaction::hand_keyboard_to(next).map(cosmic::Action::App)
             }
             Action::SearchWork(card) => {
                 // An open search is focused again; one left empty closed as

@@ -497,6 +497,23 @@ impl<'a> Entry<'a> {
         }
     }
 
+    /// The control ID of its row.
+    fn control(self) -> String {
+        match self {
+            Self::Subagent(child) => row_control(&child.id),
+            Self::Agent(child) => started_control(child),
+        }
+    }
+
+    /// Whether its row can be pressed, which one of a closed agent can if it
+    /// `reopens`.
+    fn opens(self, reopens: &dyn Fn(crate::model::AgentId) -> bool) -> bool {
+        match self {
+            Self::Subagent(_) => true,
+            Self::Agent(child) => !child.closed || reopens(child.agent),
+        }
+    }
+
     /// Whether it is still going.
     fn is_live(self) -> bool {
         match self {
@@ -1168,7 +1185,7 @@ impl Runtime {
             ),
             Entry::Agent(child) => (
                 key(b"started\0", child.agent.as_uuid().as_bytes()),
-                self.started_agent_row(child, !child.closed || reopens(child.agent)),
+                self.started_agent_row(child, entry.opens(reopens)),
             ),
         }
     }
@@ -1294,8 +1311,16 @@ impl Runtime {
         let limit = self.agents_limit;
         // The rows past the limit wait behind one row that lists the next
         // page of them.
-        let more = |folded: bool, hidden: usize| -> ([u8; 32], Element<'_, Message>) {
+        let more = |folded: bool, side: &[Entry<'_>]| -> ([u8; 32], Element<'_, Message>) {
+            let hidden = side.len() - limit;
             let next = hidden.min(PAGE);
+            let page = &side[limit..limit + next];
+            let control = card_control_id(target.card, more_control(folded));
+            // The first of them that can have the keyboard takes it from here.
+            let first = page.iter().find(|entry| entry.opens(reopens)).map_or_else(
+                || control.clone(),
+                |entry| card_control_id(target.card, &entry.control()),
+            );
             (
                 key(b"more\0", if folded { "finished" } else { "" }),
                 crate::ui_controls::list_row(None, format!("Show {next} more"))
@@ -1304,9 +1329,9 @@ impl Runtime {
                         "Show {next} more {}, of {hidden} not listed",
                         self.agents_noun(next),
                     ))
-                    .id(card_control_id(target.card, more_control(folded)))
+                    .id(control)
                     .dense()
-                    .on_press(action(Action::AgentsMore(target)))
+                    .on_press(action(Action::AgentsMore(target, first)))
                     .into(),
             )
         };
@@ -1318,7 +1343,7 @@ impl Runtime {
                 .map(|entry| self.entry_row(*entry, available, reopens)),
         );
         if rows.top.len() > limit {
-            children.push(more(false, rows.top.len() - limit));
+            children.push(more(false, &rows.top));
         }
         if !rows.folded.is_empty() {
             let count = rows.folded.len();
@@ -1348,7 +1373,7 @@ impl Runtime {
                         .map(|entry| self.entry_row(*entry, available, reopens)),
                 );
                 if rows.folded.len() > limit {
-                    children.push(more(true, rows.folded.len() - limit));
+                    children.push(more(true, &rows.folded));
                 }
             }
         }

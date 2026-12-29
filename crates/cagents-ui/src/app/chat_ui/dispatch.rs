@@ -3861,10 +3861,11 @@ impl Cagents {
                     runtime.finished_agents_shown = shown;
                 }
             }
-            Action::AgentsMore(target) => {
+            Action::AgentsMore(target, next) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.agents_limit = runtime.agents_limit.saturating_add(agents::PAGE);
                 }
+                return crate::interaction::hand_keyboard_to(next).map(cosmic::Action::App);
             }
             Action::OpenStartedAgent(target, agent) => {
                 let never_ran = self.chat_runtime(target).is_some_and(|runtime| {
@@ -3881,10 +3882,11 @@ impl Cagents {
                 };
             }
             Action::OpenAutomation(_, id) => return self.open_automation(id),
-            Action::AutomationsMore(target) => {
+            Action::AutomationsMore(target, next) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.automations_unfolded = true;
                 }
+                return crate::interaction::hand_keyboard_to(next).map(cosmic::Action::App);
             }
             Action::OpenAutomations(_) => return self.open_automations(),
             Action::ShowInInspector(target, section) => {

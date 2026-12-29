@@ -795,6 +795,44 @@ fn a_thousand_subagents_mount_a_bounded_page() {
     assert_eq!(rows(&runtime).len(), 1000);
 }
 
+/// "Show more" pressed with a key is gone once it has listed the last of its
+/// side, and leaves the keyboard on the first row it listed that can be
+/// pressed.
+#[test]
+fn show_more_hands_the_keyboard_to_an_agent_it_lists() {
+    use crate::agent_execution::State;
+    let (mut app, target, _handle) = mounted_chat(&[]);
+    let control = |control: &str| card_control_id(target.card, control);
+    // Newest first, and the first one past the page is closed for good.
+    let finished: Vec<_> = (0..PAGE + 2)
+        .map(|index| {
+            let at = 10_000 - index as u64;
+            let name = format!("done-{index}");
+            started(&name, State::Succeeded, index == PAGE, at, Some(at))
+        })
+        .collect();
+    // The provider lists the oldest first, and the section the newest.
+    let live = row_control("child-0");
+    let done = started_control(&finished[PAGE + 1]);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).subagents = (0..=PAGE)
+        .map(|index| named(&format!("child-{index}"), "Explore", Running, false))
+        .collect();
+    runtime.child_ordinals.observe(&runtime.snapshot.subagents);
+    with_started(runtime, finished);
+    runtime.finished_agents_shown = true;
+    // Wide enough for the inspector to be beside the pane.
+    drop(app.workspace.resize_viewport(1600.0));
+    app.open_pane_inspector_now(target.card);
+    for (folded, first) in [(false, live), (true, done)] {
+        app.chat_runtime_mut(target).unwrap().agents_limit = PAGE;
+        let mut window = crate::app::tests::Keyboard::new(&mut app);
+        window.focus(&control(more_control(folded)));
+        window.press(keyboard::key::Named::Enter);
+        assert_eq!(window.focused(), Some(control(&first)));
+    }
+}
+
 // Opening a transcript and coming back.
 
 /// A row opens its subagent's transcript under a header that names it and

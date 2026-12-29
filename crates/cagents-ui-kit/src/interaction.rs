@@ -2009,6 +2009,17 @@ pub fn leave_keyboard_on<T: Send + 'static>(control: Id) -> cosmic::iced::Task<T
     }
 }
 
+/// Moves the keyboard to `next`, which took the place of the control just
+/// pressed, as the first row of a list's next page does, and scrolls to it if
+/// it isn't in view. A click leaves the keyboard where it was.
+pub fn hand_keyboard_to<T: Send + 'static>(next: Id) -> cosmic::iced::Task<T> {
+    if pointer_pressed_last() {
+        cosmic::iced::Task::none()
+    } else {
+        cosmic::iced::widget::operation::focus(next).chain(reveal_focused())
+    }
+}
+
 /// Counts the stops Tab visits, as [`operation::focusable::focus_next`]
 /// does, and how many come before `start`.
 struct TabStart {
