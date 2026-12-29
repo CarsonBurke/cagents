@@ -358,14 +358,10 @@ impl State {
     fn standing<'a>(&'a self, selected: &'a Automation, busy: bool) -> Option<Element<'a, Action>> {
         let mut said: Vec<Element<'_, Action>> = Vec::with_capacity(5);
         let builtin = selected.definition.builtin.as_ref();
-        // It can have been given other triggers in place of its own.
-        let purpose = builtin
-            .filter(|it| {
-                let mut triggers = selected.definition.all_triggers();
-                triggers.any(|when| builtin::describes(&it.key, when))
-            })
-            .and_then(|it| builtin::description(&it.key));
-        said.extend(purpose.map(|purpose| crate::design::body(purpose).into()));
+        said.extend(
+            triggers::purpose(&selected.definition)
+                .map(|purpose| crate::design::body(purpose).into()),
+        );
         said.extend(
             (!selected.enabled)
                 .then(|| consent(&selected.definition))

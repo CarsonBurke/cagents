@@ -187,6 +187,16 @@ fn row<'a, Message: Clone + 'static>(
 /// The narrowest a trigger's name becomes beside what sets it apart.
 const NAME_MIN_WIDTH: f32 = 200.0;
 
+/// What the built-in `definition` began as is for, unless it was given other
+/// triggers in place of its own.
+pub fn purpose(definition: &Definition) -> Option<&'static str> {
+    let builtin = definition.builtin.as_ref()?;
+    let mut triggers = definition.all_triggers();
+    triggers
+        .any(|when| builtin::describes(&builtin.key, when))
+        .then(|| builtin::description(&builtin.key))?
+}
+
 /// What a person agrees to by turning `definition` on that its rows don't show:
 /// what it reads, decides or runs for them.
 pub fn consent(definition: &Definition) -> Option<String> {

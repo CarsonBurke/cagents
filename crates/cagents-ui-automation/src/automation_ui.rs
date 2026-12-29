@@ -45,7 +45,7 @@ mod run_work;
 mod shown;
 mod triggers;
 mod unsent;
-pub use bot_action::{AGREEMENT_EVENTS, Seen, enables_unread, run_by_hand};
+pub use bot_action::{AGREEMENT_EVENTS, Seen, enables_as_shown, enables_unread, run_by_hand};
 use bot_action::{Agreement, Asked, OnPage};
 pub use bot_page::{Fact, facts_card};
 pub use cagents_ui_kit::bot::BotAction;
@@ -61,7 +61,7 @@ pub use formatting::{
 use rows::{Derived, Tracked};
 pub use run_work::{NamedIssue, RunWork, WorkItem};
 pub use shown::{Returning, Shown};
-pub use triggers::{BY_A_COMMAND, BY_A_SCRIPT, ON_A_SCHEDULE, TriggerRow, consent, triggers_card};
+pub use triggers::{BY_A_COMMAND, BY_A_SCRIPT, ON_A_SCHEDULE, TriggerRow, consent, purpose, triggers_card};
 use triggers::{KINDS, trigger_rows};
 
 const PAGE: usize = 50;

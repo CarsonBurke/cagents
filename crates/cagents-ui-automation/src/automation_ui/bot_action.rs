@@ -106,20 +106,26 @@ pub fn run_by_hand(
 /// How many of the newest lifecycle events say whether something was agreed to.
 pub const AGREEMENT_EVENTS: usize = PAUSE_CAUSE_EVENTS;
 
-/// Whether `automation` can be turned on without its page: it is what the
-/// person `saw`, and by its newest `events` they agreed to just that before.
-pub fn enables_unread(
-    automation: &Automation,
-    saw: u64,
-    events: &[crate::automations::LifecycleEvent],
-) -> bool {
+/// Whether pressing Enable is enough to turn `automation` on, where the person
+/// `saw` what it runs: it is still that, and it says all of it.
+pub fn enables_as_shown(automation: &Automation, saw: u64) -> bool {
     let asked = Asked {
         action: BotAction::Enable,
         seen: Some(saw),
     };
     BotAction::Enable.on_page(automation).is_some()
         && asked.agreement(automation) == Agreement::OnRecord
-        && agreed_before(automation, events)
+}
+
+/// Whether `automation` can be turned on where little of it is shown: it is
+/// what the person `saw`, and by its newest `events` they agreed to just that
+/// before.
+pub fn enables_unread(
+    automation: &Automation,
+    saw: u64,
+    events: &[crate::automations::LifecycleEvent],
+) -> bool {
+    enables_as_shown(automation, saw) && agreed_before(automation, events)
 }
 
 /// Whether pressing for it away from the automation's page is enough to do it.
