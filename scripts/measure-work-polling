@@ -18,7 +18,11 @@
 # daemon starts, the CPU it and its exited children use, and the daemon's
 # per-thread `/proc/PID/task/*/io` deltas over SECONDS (default 300). Git's
 # own trace2 records every command, so even the shortest are counted; the
-# CLI's own commands are reported apart. The fixture's
+# CLI's own commands are reported apart. Last, someone comes to look at the
+# board, as a window coming into view does: it counts what the daemon reads
+# again for that, and how long a commit made meanwhile in an Active worktree
+# takes to reach them. Status is read again for that once it is 2 minutes old,
+# so let SECONDS be more than 120. The fixture's
 # processes, setup commits included, read no Git configuration outside it.
 set -euo pipefail
 
@@ -27,7 +31,7 @@ if [ "${CAGENTS_AGENT_AUTHORITY+x}" ]; then
     exit 77
 fi
 if [ $# -lt 1 ] || [ $# -gt 5 ]; then
-    sed -n '2,19p' "$0" >&2
+    sed -n '2,25p' "$0" >&2
     exit 2
 fi
 bin=$(realpath "$1")
@@ -133,10 +137,17 @@ done | head -n 1)
 [ -n "$daemon" ] || { printf '%s\n' 'The fixture daemon is not running' >&2; exit 1; }
 printf 'worktrees=%s active=%s content_directories=%s\n' \
     "$worktrees" "$active" "$directories"
-/usr/bin/python3 -I - "$daemon" "$seconds" "$((worktrees + 1))" "$root/trace" <<'EOF'
-import collections, glob, os, sys, time
+# Who looks at the board below: a phone this daemon was told to let follow it.
+ssh-keygen -q -t ed25519 -N '' -C fixture -f "$root/phone"
+phone=$(ssh-keygen -lf "$root/phone.pub" | cut -d' ' -f2)
+"${fixture_command[@]}" "$bin/cagents" mobile allow "$phone" --follow-only >/dev/null
+"${fixture_command[@]}" /usr/bin/python3 -I - "$daemon" "$seconds" "$((worktrees + 1))" \
+    "$root/trace" "$bin/cagents" "$phone" \
+    "$([ "$active" = 0 ] || echo "$project/.worktrees/w1")" <<'EOF'
+import collections, glob, json, os, queue, subprocess, sys, threading, time
 
 daemon, seconds, checkouts, trace = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+cagents, phone, edited = sys.argv[5:8]
 ticks = os.sysconf("SC_CLK_TCK")
 # Watch planning's own commands: a worktree's Git paths and its index.
 PLAN = {"rev-parse", "ls-files"}
@@ -350,4 +361,84 @@ if cgroup_before is not None and cgroup_after is not None:
 else:
     print("cgroup block io: unavailable (no user scope)")
 report_io(io_before, io_after, seconds)
+
+
+class Watcher:
+    """Someone looking at the board: a phone, whose lines are JSON, watches it
+    as a window does."""
+
+    def __init__(self):
+        self.bridge = subprocess.Popen(
+            [cagents, "daemon", "bridge", "--mobile", "--phone", phone], text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.lines = queue.Queue()
+        threading.Thread(target=self.read, daemon=True).start()
+        self.send(type="hello", api_min=1, api_max=1,
+                  client={"name": "measure-work-polling", "version": "1"})
+        self.until(lambda line: line["type"] == "welcome")
+
+    def read(self):
+        for line in self.bridge.stdout:
+            self.lines.put(json.loads(line))
+        self.lines.put(None)
+
+    def send(self, **line):
+        self.bridge.stdin.write(json.dumps(line) + "\n")
+        self.bridge.stdin.flush()
+
+    def until(self, wanted, timeout=300):
+        """The first line that is `wanted`, or None once `timeout` passed."""
+        deadline = time.time() + timeout
+        while (left := deadline - time.time()) > 0:
+            try:
+                line = self.lines.get(timeout=left)
+            except queue.Empty:
+                break
+            if line is None or line["type"] == "error":
+                sys.exit(f"the phone bridge ended the session: {line}")
+            if wanted(line):
+                return line
+        return None
+
+    def watch(self):
+        self.send(type="request", id=1, op="work.watch")
+        return self.until(lambda line: line.get("event") == "work")
+
+
+def uncommitted(line, branch):
+    return next((item.get("uncommitted", 0) for item in line["data"]["items"]
+                 if item.get("branch") == branch), None)
+
+
+# A window that comes into view watches the board. Commit in an Active worktree
+# once its reads are under way: the event must not wait for all of them.
+before = set(known)
+own, children = times()
+watcher = Watcher()
+looked = time.time()
+board = watcher.watch()
+print(f"look: first board after {time.time() - looked:.2f} s, {len(board['data']['items'])} items")
+time.sleep(1)
+if edited:
+    had = uncommitted(board, "w1")
+    subprocess.run(["git", "-C", edited, "-c", "user.name=fixture", "-c", "user.email=fixture@example.test",
+                    "commit", "-qam", "seen while the board is read"], check=True)
+    committed = time.time()
+    arrived = watcher.until(lambda line: line.get("event") == "work" and uncommitted(line, "w1") == 0)
+    print("look: a commit reached the board after "
+          + (f"{time.time() - committed:.2f} s" if arrived else "more than 300 s")
+          + f" (it had {had} uncommitted)")
+while True:
+    time.sleep(1)
+    collect()
+    latest = max((entry[1] + entry[2] for name, entry in known.items() if name not in before), default=looked)
+    if time.time() - max(latest, looked) > 10:
+        break
+now_own, now_children = times()
+reads = [name for name in known if name not in before]
+ended = max((known[name][1] + known[name][2] for name in reads if known[name][0] == "status"), default=looked)
+print(f"look: last status read after {ended - looked:.1f} s")
+report("look", reads, max(ended - looked, 0.01))
+print(f"look cpu s: daemon {(now_own - own) / ticks:.1f}, exited children {(now_children - children) / ticks:.1f}")
+watcher.bridge.stdin.close()
 EOF
