@@ -75,6 +75,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Refuse a tag that is no release of main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/require-release-ref
+
       - name: Install the pinned toolchain
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
 

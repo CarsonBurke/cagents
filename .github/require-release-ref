@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# For a workflow that a person may start on main or at a release: refuses any
+# other tag, and one whose commit is not on main. A job's `if` can match only the
+# start of a tag's name. Needs GH_TOKEN.
+set -euo pipefail
+
+refuse() {
+    printf '::error::%s\n' "$*"
+    exit 1
+}
+
+[[ $GITHUB_REF != refs/heads/main ]] || exit 0
+# As release.yml names them.
+[[ $GITHUB_REF =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]] || refuse "$GITHUB_REF is neither main nor a release tag."
+for try in 1 2 3 4 5; do
+    if tip=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) \
+        && relation=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...$tip" --jq .status); then
+        case $relation in
+            ahead|identical) exit 0 ;;
+            *) refuse "$GITHUB_REF is not on main." ;;
+        esac
+    fi
+    ((try == 5)) || sleep 5
+done
+refuse "GitHub does not say whether $GITHUB_REF is on main."

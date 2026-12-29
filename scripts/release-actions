@@ -123,6 +123,8 @@ BUILD_CHECK_CONTEXT=cagents/main-build
 BUILD_CHECK_WALK_LIMIT=8
 # The step of release-macos.yml that runs only when the compiler rejected the code.
 MACOS_BROKEN_STEP='The code does not compile for Apple Silicon'
+# Its last job, which has no Mac and fails if one that had did.
+MACOS_OUTCOME_JOB='Fail if a job that had a Mac failed'
 RUST_TEST_LANES=(cli editor ui host dictate cef)
 RUST_RUNS_CHECKED=5
 RUST_RUN_PAGES=10
@@ -1024,10 +1026,10 @@ macos_broken_job() {
     jq -r --arg step "$MACOS_BROKEN_STEP" 'first(.jobs[] | select(any(.steps[]?; .name == $step and .conclusion == "success")) | .html_url)'
 }
 
-# The names of the jobs that had a machine and failed, of those read from standard
+# The names of the jobs that had a Mac and failed, of those read from standard
 # input. A job that got none was cancelled before its first step.
 macos_failed_jobs() {
-    jq -r '[.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out"
+    jq -r --arg outcome "$MACOS_OUTCOME_JOB" '[.jobs[] | select(.name != $outcome) | select(.conclusion == "failure" or .conclusion == "timed_out"
         or (.conclusion == "cancelled" and (.steps | length) > 0)) | .name] | join(", ")'
 }
 
@@ -1065,7 +1067,7 @@ macos_build() {
 }
 
 macos_bundle() {
-    local commit=$2 title="Apple Silicon $2 for run $1" build run status artifact relation jobs broken failed
+    local commit=$2 title="Apple Silicon $2 for run $1" build run status artifact relation jobs broken failed outcome
     local said='' misses=0 seconds=${CAGENTS_RELEASE_POLL_SECONDS:-30} url="https://github.com/$REPOSITORY/actions/runs"
     [[ $1 =~ ^[1-9][0-9]*$ && $commit =~ ^[0-9a-f]{40}$ ]] || fail 'macos-bundle needs a run ID and a full commit SHA'
     while :; do
@@ -1100,6 +1102,11 @@ macos_bundle() {
     done
     failed=$(macos_failed_jobs <<< "$jobs") || fail "cannot inspect the jobs of $url/$run"
     [[ -z $failed ]] || fail "the Apple Silicon build failed ($failed): $url/$run"
+    # It may know of a failure that GitHub does not show on the job.
+    outcome=$(jq -r --arg outcome "$MACOS_OUTCOME_JOB" \
+        '[.jobs[] | select(.name == $outcome and .conclusion != "success" and .conclusion != "skipped")][0].html_url // empty' <<< "$jobs") \
+        || fail "cannot inspect the jobs of $url/$run"
+    [[ -z $outcome ]] || fail "the last job of the Apple Silicon build failed, though no job that had a Mac shows a failure: $outcome"
     printf '::warning::GitHub had no Mac to give the Apple Silicon build (%s), so this run makes no complete bundle. Start another: gh workflow run release.yml -R %s --ref main -f commit=%s -f verify_macos=true\n' \
         "$url/$run" "$REPOSITORY" "$commit"
 }

@@ -249,6 +249,39 @@ class RepositoryManifest(unittest.TestCase):
                     self.assertTrue(follows or "github.ref == 'refs/heads/main'" in condition
                                     or condition in ("github.event_name == 'push'", "github.event_name == 'release'"),
                                     f"{job.partition(':')[0]} would run on a branch: {condition}")
+                    if "refs/tags/" in condition:
+                        # Its name could be any that starts so. The job's first use of the tag is to check it.
+                        self.assertRegex(job, r"uses: actions/checkout@.*\n(?:        .*\n)*\n?      - name: .*\n        env:\n"
+                                              r"          GH_TOKEN: .*\n        run: \.github/require-release-ref\n")
+
+    @staticmethod
+    def dispatch_inputs(text):
+        """The inputs a workflow takes when started by hand, by indentation: hosted Pythons may have no YAML parser."""
+        above, found = [], set()
+        for line in text.splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip())
+            while above and above[-1][0] >= indent:
+                above.pop()
+            key, _, value = line.strip().partition(":")
+            above.append((indent, key.strip("'\"")))
+            path = [name for _, name in above]
+            if path in (["on"], ["on", "workflow_dispatch"], ["on", "workflow_dispatch", "inputs"]) and value.partition(" #")[0].strip():
+                raise AssertionError(f"give each on its own line: {line}")
+            if path[:-1] == ["on", "workflow_dispatch", "inputs"]:
+                found.add(path[-1])
+        return found
+
+    def test_the_inputs_of_a_workflow_are_found_however_they_are_written(self):
+        text = ("on:\n  push:\n  workflow_dispatch: # by hand\n    # Why.\n\n    inputs:\n  # Out of line.\n      source-commit:\n"
+                "        description: >-\n          commit: of what\n        default: x\n      'quoted':\n        type: string\n"
+                "  workflow_call:\n    inputs:\n      other:\n        type: string\njobs:\n  inputs:\n    name: x\n")
+        self.assertEqual(self.dispatch_inputs(text), {"source-commit", "quoted"})
+        for inline in ("on: {workflow_dispatch: {inputs: {commit: {}}}}\n", "on:\n  workflow_dispatch: {inputs: {commit: {}}}\n",
+                       "on:\n  workflow_dispatch:\n    inputs: {commit: {}}\n"):
+            with self.assertRaisesRegex(AssertionError, "on its own line"):
+                self.dispatch_inputs(inline)
 
     def test_a_run_on_main_builds_no_commit_of_a_branch(self):
         """An input could name one, and later builds start from what a run on main leaves."""
@@ -266,8 +299,7 @@ class RepositoryManifest(unittest.TestCase):
                   *(("macos-update-proof.yml", name) for name in ("profile", "cargo_profile"))}
         found = set()
         for path in (ROOT / ".github/workflows").glob("*.yml"):
-            inputs = re.search(r"^  workflow_dispatch:\n    inputs:\n((?:(?:      .*|    #.*)?\n)*)", path.read_text(), re.MULTILINE)
-            found |= {(path.name, name) for name in re.findall(r"^      (\w+):", inputs[1] if inputs else "", re.MULTILINE)}
+            found |= {(path.name, name) for name in self.dispatch_inputs(path.read_text())}
         self.assertEqual(found, set(refusals) | others, "a new input that names a commit must refuse one that is not on main")
         for (name, _), refusal in refusals.items():
             self.assertEqual((ROOT / ".github/workflows" / name).read_text().count(refusal), 1, name)

@@ -614,6 +614,22 @@ printf '%s\\n' "$answer"
         # Also for a job that ran out of time, which GitHub calls cancelled.
         self.assertIn("if: ${{ !success() }}\n", step(macos["ui"], "Tell a failure from having had no Mac"))
 
+    def test_a_run_at_a_tag_is_of_a_release_on_main(self):
+        tip = {"object": {"sha": "e" * 40}}
+        for ref, answers, refused in (
+            ("refs/heads/main", ["fails"], None), ("refs/tags/v0.2.24", [tip, {"status": "ahead"}], None),
+            ("refs/tags/v0.2.24", [tip, {"status": "identical"}], None),
+            ("refs/tags/v0.2.24", ["fails", tip, "fails", tip, {"status": "ahead"}], None),
+            ("refs/tags/v0.2.24", [tip, {"status": "diverged"}], "is not on main"),
+            ("refs/tags/v0.2.24", ["fails"], "GitHub does not say"),
+            *((ref, [tip, {"status": "ahead"}], "neither main nor a release tag") for ref in (
+                "refs/tags/vfoo", "refs/tags/v0.2.24-topic", "refs/tags/v0.2", "refs/tags/main", "refs/heads/v0.2.24", "refs/heads/topic"))):
+            with self.subTest(ref=ref, answers=answers):
+                result, _ = self.run_script([str(ROOT / ".github/require-release-ref")], *answers, GITHUB_REF=ref, GITHUB_SHA=self.HEAD)
+                self.assertEqual(result.returncode, 1 if refused else 0, result.stderr)
+                self.assertIn(refused or "", result.stdout)
+        self.assertRegex(workflow(), r'(?m)^    tags:\n      - "v\[0-9\]\+\.\[0-9\]\+\.\[0-9\]\+"\n')
+
     def test_a_mac_refuses_a_commit_that_is_not_on_main(self):
         name = "Refuse a commit that is not on main"
         for answers, commit, refused in (
@@ -835,6 +851,17 @@ printf '%s\\n' "$answer"
             step = f"cd '{self.root}'\n" + workflow_step("Look at what the jobs did")
             result, _ = self.run_script(["bash", "-e", "-c", step], FAILED=failed)
             self.assertEqual(result.returncode, status, result.stderr)
+        # The last job had no Mac. It is told apart from those, and counts when none of them shows a failure.
+        last = {"name": "Fail if a job that had a Mac failed", "steps": work, "html_url": "https://github.com/the-last-job"}
+        for listed, said in (([left | {"conclusion": "failure"}, last | {"conclusion": "failure"}], "build failed (ui on macos-15): "),
+                             ([never, last | {"conclusion": "failure"}], "no job that had a Mac shows a failure: https://github.com/the-last-job"),
+                             ([never, last | {"conclusion": "cancelled"}], "no job that had a Mac shows a failure: https://github.com/the-last-job"),
+                             ([never, last | {"conclusion": "success"}], None), ([never, last | {"conclusion": "skipped"}], None)):
+            with self.subTest(listed=listed):
+                result, outputs = self.await_bundle(self.build("completed"), gone, {"jobs": listed})
+                self.assertEqual((result.returncode, outputs), (1 if said else 0, {}), result.stderr)
+                self.assertIn(said or "", result.stderr)
+        self.assertIn(f"    name: {last['name']}\n", macos_workflow())
         outcome = jobs(macos_workflow())["outcome"]
         self.assertIn("    needs: [ui, ui-again, core, core-again]\n    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}\n", outcome)
         self.assertIn("          FAILED: ${{ contains(needs.*.outputs.failed, 'true') }}\n", outcome)
