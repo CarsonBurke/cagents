@@ -1524,12 +1524,6 @@ impl Definition {
             .all(|when| when.scope() == Some(PromptScope::Everywhere))
     }
 
-    /// Whether an event in any project starts it, whatever else does.
-    pub fn reaches_every_project(&self) -> bool {
-        self.all_triggers()
-            .any(|when| when.scope() == Some(PromptScope::Everywhere))
-    }
-
     /// Whether running it by hand has it answer the prompts that wait, which it
     /// does only while it is on, rather than giving it a run of its own.
     pub fn answers_when_run(&self) -> bool {
@@ -3436,11 +3430,6 @@ impl Summary {
 
     pub fn answers_when_run(&self) -> bool {
         self.has_permission_prompt() && !self.starts_without_app_event()
-    }
-
-    pub fn reaches_every_project(&self) -> bool {
-        self.app_events()
-            .any(|when| when.scope() == Some(PromptScope::Everywhere))
     }
 
     pub fn answers_everywhere(&self) -> bool {

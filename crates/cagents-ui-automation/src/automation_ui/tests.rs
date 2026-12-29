@@ -11044,10 +11044,7 @@ fn what_waits_behind_a_run_is_said_of_every_trigger() {
 fn a_row_belongs_to_every_project_only_if_all_its_triggers_do() {
     use cagents_ui_kit::bot::place;
     for bot in scheduled_reviewers() {
-        assert_eq!(
-            place(&bot.summary(None)),
-            "/atlas, and every project for some triggers"
-        );
+        assert_eq!(place(&bot.summary(None)), "/atlas");
     }
     let mut everywhere = reviewer(true);
     everywhere.definition.bot.extra_triggers = vec![When::PullRequestMerged {

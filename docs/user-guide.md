@@ -1771,7 +1771,7 @@ Right-click a bot in the sidebar for the same actions, and to pin it. **Enable**
 and **Run now** there, and **Paused** at the end of its row, start it at once if
 you enabled it before and it hasn't been changed since. Otherwise its page opens,
 for you to read and turn it on there; one that follows a saved command always
-opens. The inspector beside a bot's chat has the same switch, with what turning it on
+opens. The switch in the inspector beside a bot's chat does the same, with what turning it on
 allows beside it. The search button above the list finds a name, a folder, what starts a
 bot or a state: try `paused`, `failed` or `waiting`.
 
@@ -2312,11 +2312,13 @@ Codex, which has to be installed and signed in.
   files worth keeping, such as `.env`. It runs read-only on Codex, in any project in
   your sidebar, also with no window open.
 
-A built-in you haven't edited is improved by later versions of cagents. Once you
-edit anything but its triggers, its account, where its runs are shown or its reuse
-time, it stays as you left it; its page notes when a newer default exists, and **Restore default…** in its **⋯**
-menu opens the editor with the default filled in and those three kept, to review and
-save. Saving it removes the triggers you added. A removed built-in isn't added back on its own: the Automations list offers
+A built-in you haven't edited is improved by later versions of cagents, also with
+another account, reuse time or place to show its runs. So is one with other triggers,
+unless the new version lets its agent do more. Edit anything else and it stays as you
+left it. Its page notes when a newer default exists, and **Restore default…** in its
+**⋯** menu opens the editor with the default filled in, to review and save. That keeps
+the account, the reuse time and where its runs are shown, and removes the triggers you
+added. A removed built-in isn't added back on its own: the Automations list offers
 **Add Permission reviewer** or **Add Merged worktree check**. The Permission
 reviewer answers in one chat until that has been idle for 30 minutes, then starts a
 new one; change that under **Keep the same chat for**.

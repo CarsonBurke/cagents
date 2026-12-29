@@ -411,10 +411,7 @@ impl Cagents {
                 // The button that was pressed goes with its state.
                 let focus = iced::widget::operation::focus(crate::sidebar::bot_row_focus_id(id))
                     .map(cosmic::Action::App);
-                Task::batch([
-                    focus,
-                    self.enable_bot(id, bot_inspector::Saw::Row(revision)),
-                ])
+                Task::batch([focus, self.enable_bot(id, revision)])
             }
             Bots::Do {
                 id,

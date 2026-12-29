@@ -283,19 +283,13 @@ impl State {
     pub fn glance(&self, automation: &Automation, calendar: &Calendar) -> Glance {
         let definition = &automation.definition;
         let mut triggers = definition.all_triggers().map(|when| starts(when, calendar));
+        let first = triggers.next().unwrap_or_default();
         let place = if definition.answers_everywhere() {
             "Every project".to_owned()
+        } else if definition.bot.project_agnostic {
+            "No project".to_owned()
         } else {
-            let own = if definition.bot.project_agnostic {
-                "No project".to_owned()
-            } else {
-                folder_name(self.main_checkout(&definition.agent.target.repository))
-            };
-            if definition.reaches_every_project() {
-                format!("{own}, and every project for some triggers")
-            } else {
-                own
-            }
+            folder_name(self.main_checkout(&definition.agent.target.repository))
         };
         let follows = definition.command.as_ref().map(|command| {
             format!(
@@ -310,12 +304,17 @@ impl State {
             .and_then(|next| crate::ui_controls::timestamp_ms(next.due_ms))
             .map(|at| {
                 let at = calendar.moment(at);
+                // Its schedule may say at what time already.
+                let at = match at.split_once(" at ") {
+                    Some((day, time)) if first.contains(time) => day,
+                    _ => &at,
+                };
                 // In the middle of a line.
                 let at = at.replacen("Today", "today", 1);
                 format!("next run {}", at.replacen("Tomorrow", "tomorrow", 1))
             });
         Glance {
-            starts: triggers.next().unwrap_or_default(),
+            starts: first,
             others: triggers.collect(),
             about: std::iter::once(place)
                 .chain(follows)
@@ -463,7 +462,7 @@ mod tests {
         bot.definition.bot.extra_triggers = vec![command(60)];
         let glance = state.glance(&bot, &calendar);
         assert_eq!(glance.others, ["When a command succeeds"]);
-        assert_eq!(glance.about, "cagents, and every project for some triggers");
+        assert_eq!(glance.about, "cagents");
 
         bot.definition.when = When::External {
             label: Some("CI".into()),
@@ -478,5 +477,28 @@ mod tests {
         assert!(glance.about.starts_with("cagents · next run "));
         bot.enabled = false;
         assert_eq!(state.glance(&bot, &calendar).about, "cagents");
+    }
+
+    #[test]
+    fn a_glance_says_the_time_of_the_next_run_once() {
+        let state = State::default();
+        let due_ms = 1_800_000_000_000;
+        let calendar = Calendar::at_unix_ms(due_ms - 3_600_000);
+        let at = calendar.moment(crate::ui_controls::timestamp_ms(due_ms).unwrap());
+        let (_, time) = at.split_once(" at ").unwrap();
+        let mut bot = super::super::test_support::automation();
+        bot.enabled = true;
+        bot.next = Some(crate::automations::Occurrence {
+            due_ms,
+            local: String::new(),
+        });
+        for (label, says_time) in [(time, false), ("CI", true)] {
+            bot.definition.when = When::External {
+                label: Some(label.to_owned()),
+            };
+            let about = state.glance(&bot, &calendar).about;
+            assert!(about.contains("next run "), "{about}");
+            assert_eq!(about.contains(time), says_time, "{about}");
+        }
     }
 }

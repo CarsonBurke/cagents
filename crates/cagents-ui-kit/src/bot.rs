@@ -239,15 +239,10 @@ pub fn place(row: &Summary) -> Cow<'_, str> {
     if row.answers_everywhere() {
         return "Every project".into();
     }
-    let own = if row.project_agnostic {
+    if row.project_agnostic {
         "No project".into()
     } else {
         crate::ui_controls::display_path(&row.directory)
-    };
-    if row.reaches_every_project() {
-        format!("{own}, and every project for some triggers").into()
-    } else {
-        own
     }
 }
 

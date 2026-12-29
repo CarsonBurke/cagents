@@ -170,17 +170,6 @@ impl Seen {
             command: shown_command(automation),
         }
     }
-
-    /// Asks to turn `automation` on, unless it is no longer what was seen.
-    pub fn enable(self, automation: &Automation) -> Option<Request> {
-        (Self::of(automation) == self).then_some(Request::SetEnabled {
-            id: self.automation,
-            revision: self.revision,
-            enabled: true,
-            confirmed: true,
-            shown_command: self.command,
-        })
-    }
 }
 
 impl State {
@@ -226,7 +215,13 @@ impl State {
             return None;
         }
         if enable {
-            let request = shown.enable(automation)?;
+            let request = Request::SetEnabled {
+                id: automation.id,
+                revision: shown.revision,
+                enabled: true,
+                confirmed: true,
+                shown_command: shown.command,
+            };
             return self.request(Pending::Turn { on: true }, request);
         }
         let (id, execution_revision) = (automation.id, automation.execution_revision);
@@ -267,7 +262,7 @@ impl State {
 }
 
 /// Said where a press agreed to something other than what the page shows now.
-pub const CHANGED_MEANWHILE: &str =
+pub(super) const CHANGED_MEANWHILE: &str =
     "It changed as you pressed that, so nothing was done. Read what it says now, then try again.";
 
 #[cfg(test)]
@@ -317,7 +312,8 @@ mod tests {
                 automation.active_firing = active.then(Uuid::new_v4);
                 automation.blocked = blocked.then(|| "Its run may still go on".into());
                 let offered: Vec<_> = Offers::of(&automation.summary(None)).listed().collect();
-                assert_eq!(offered.len(), 6, "{offered:?}");
+                let by_hand = usize::from(automation.definition.starts_without_app_event());
+                assert_eq!(offered.len(), 5 + by_hand, "{offered:?}");
                 for action in actions {
                     let listed = offered.iter().find(|(listed, _)| *listed == action);
                     let page = action.on_page(&automation).is_some();

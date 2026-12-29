@@ -7,7 +7,7 @@ use super::automation_ui::{failure_cause, transport};
 use super::context_sections;
 use super::*;
 use crate::agent_execution::Origin;
-use crate::automation_ui::{BotAction, Seen};
+use crate::automation_ui::BotAction;
 use crate::automations::{Automation, Request, Response, Summary};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -56,62 +56,43 @@ pub enum Action {
         id: Uuid,
         found: String,
     },
-    /// It isn't what the person saw when they turned it on, but this.
-    ChangedMeanwhile(Box<Automation>),
     MutationFinished {
         id: Uuid,
         result: Arc<Result<Option<Automation>, String>>,
     },
 }
 
-/// Where the person turned a bot on, and what they saw of it there.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum Saw {
-    /// A row says little of it, at this revision.
-    Row(u64),
-    /// The inspector says what they agree to, as its page does.
-    Inspector(Seen),
-}
-
-/// What came of asking to turn a bot on.
-#[derive(Debug, PartialEq)]
-enum Enabling {
-    On(Box<Automation>),
-    /// Its page has to be read first.
-    Unread,
-    /// It is this now, which isn't what the person saw.
-    Changed(Box<Automation>),
-}
-
-/// Turns on bot `id` if the person agrees to it by what they `saw`, or did to
-/// just that before.
+/// Turns on bot `id` if the person saw it at `revision` and agreed to just that
+/// before, and gives it as it then is; nothing where its page, which has all of
+/// its instructions, has to be read first.
 fn enable_agreed(
     mut send: impl FnMut(Request) -> Result<Response, String>,
     id: Uuid,
-    saw: Saw,
-) -> Result<Enabling, String> {
+    revision: u64,
+) -> Result<Option<Automation>, String> {
     let automation = shown_bot(id, send(Request::Show { id })?)?;
-    let seen = match saw {
-        Saw::Inspector(seen) => seen,
-        Saw::Row(revision) => match send(Request::Audit {
-            id,
-            before: None,
-            limit: crate::automation_ui::AGREEMENT_EVENTS,
-        }) {
-            Ok(Response::Audit(page))
-                if crate::automation_ui::enables_unread(&automation, revision, &page.events) =>
-            {
-                Seen::of(&automation)
-            }
-            // A record that can't be read says nothing, so the page is.
-            _ => return Ok(Enabling::Unread),
-        },
+    let agreed = match send(Request::Audit {
+        id,
+        before: None,
+        limit: crate::automation_ui::AGREEMENT_EVENTS,
+    }) {
+        Ok(Response::Audit(page)) => {
+            crate::automation_ui::enables_unread(&automation, revision, &page.events)
+        }
+        // A record that can't be read says nothing, so the page is.
+        _ => false,
     };
-    let Some(request) = seen.enable(&automation) else {
-        return Ok(Enabling::Changed(Box::new(automation)));
-    };
-    match send(request)? {
-        Response::Automation(updated) => Ok(Enabling::On(updated)),
+    if !agreed {
+        return Ok(None);
+    }
+    match send(Request::SetEnabled {
+        id,
+        revision: automation.revision,
+        enabled: true,
+        confirmed: true,
+        shown_command: None,
+    })? {
+        Response::Automation(updated) => Ok(Some(*updated)),
         other => {
             tracing::warn!(bot_id = %id, response = ?other, "unexpected daemon response while enabling bot");
             Err("Couldn't enable the bot.".into())
@@ -373,10 +354,9 @@ impl Cagents {
         open
     }
 
-    /// Turns on bot `id`, wherever the person is, if they agree to what it is by
-    /// what they `saw` or did before; otherwise its page shows what that would
-    /// run.
-    pub(super) fn enable_bot(&mut self, id: Uuid, saw: Saw) -> Task<Message> {
+    /// Turns on bot `id`, wherever the person is, if they saw it at `revision`
+    /// and agreed to that before; otherwise its page shows what that would run.
+    pub(super) fn enable_bot(&mut self, id: Uuid, revision: u64) -> Task<Message> {
         if self.refuse_workspace_write() || !self.bot_inspector.mutating.insert(id) {
             return Task::none();
         }
@@ -385,20 +365,15 @@ impl Cagents {
         let context = transport::Context::capture();
         iced::Task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                enable_agreed(|request| context.clone().request(request), id, saw)
+                enable_agreed(|request| context.clone().request(request), id, revision)
             })
             .await
             .unwrap_or_else(|error| Err(error.to_string()));
             Message::BotInspector(match result {
-                Ok(Enabling::On(on)) => Action::MutationFinished {
+                Ok(None) => Action::ReviewBeforeEnabling { id },
+                result => Action::MutationFinished {
                     id,
-                    result: Arc::new(Ok(Some(*on))),
-                },
-                Ok(Enabling::Unread) => Action::ReviewBeforeEnabling { id },
-                Ok(Enabling::Changed(now)) => Action::ChangedMeanwhile(now),
-                Err(error) => Action::MutationFinished {
-                    id,
-                    result: Arc::new(Err(error)),
+                    result: Arc::new(result),
                 },
             })
         })
@@ -453,7 +428,6 @@ impl Cagents {
                 Action::Loaded { .. }
                     | Action::MutationFinished { .. }
                     | Action::ReviewBeforeEnabling { .. }
-                    | Action::ChangedMeanwhile(_)
             )
         {
             return Task::none();
@@ -497,8 +471,8 @@ impl Cagents {
                 .map(cosmic::Action::App)
             }
             Action::Turn { id, on: false } => self.pause_bot(id),
-            Action::Turn { id, on: true } => match self.drawn_bot(id).map(Seen::of) {
-                Some(seen) => self.enable_bot(id, Saw::Inspector(seen)),
+            Action::Turn { id, on: true } => match self.drawn_bot(id).map(|bot| bot.revision) {
+                Some(revision) => self.enable_bot(id, revision),
                 None => self.review_before_enabling(id),
             },
             Action::RunNow { id } => {
@@ -548,14 +522,6 @@ impl Cagents {
                 self.bot_inspector.mutating.remove(&id);
                 self.bot_inspector.turning.remove(&id);
                 self.review_before_enabling(id)
-            }
-            Action::ChangedMeanwhile(now) => {
-                let id = now.id;
-                self.bot_inspector.cache.insert(id, *now);
-                self.handle_bot_inspector(Action::MutationFinished {
-                    id,
-                    result: Arc::new(Err(crate::automation_ui::CHANGED_MEANWHILE.into())),
-                })
             }
             Action::DiscardFound { id, found } => {
                 if self.refuse_workspace_write() || self.bot_inspector.mutating.contains(&id) {
@@ -750,6 +716,7 @@ impl Cagents {
             column = column.push(
                 widget::row::with_children([says, switch.into()])
                     .spacing(space::S)
+                    .align_y(iced::Alignment::Center)
                     .width(Length::Fill),
             );
             column = column.push_maybe(about.map(design::caption));
@@ -773,7 +740,7 @@ impl Cagents {
             let tone = cosmic::theme::Text::Custom(design::destructive_text);
             column = column.push(
                 widget::row::with_children([
-                    Icon::Warning
+                    Icon::Error
                         .handle()
                         .icon()
                         .size(design::LEADING_ICON_SIZE)
@@ -1216,18 +1183,8 @@ mod tests {
         let error = |app: &Cagents| app.bot_inspector.errors.get(&id).cloned();
         assert_eq!(error(&app).unwrap(), "Couldn't reach the daemon");
 
-        // What it is by now is shown where it was turned on.
+        // What wasn't agreed to before is read on its page.
         drop(app.handle_bot_inspector(Action::Turn { id, on: true }));
-        bot.revision += 1;
-        drop(app.handle_bot_inspector(Action::ChangedMeanwhile(Box::new(bot.clone()))));
-        assert_eq!(app.bot_inspector.cache[&id].revision, bot.revision);
-        let changed = crate::automation_ui::CHANGED_MEANWHILE;
-        assert_eq!(error(&app).unwrap(), changed);
-        assert!(app.bot_inspector.turning.is_empty());
-        assert!(!app.automation_ui.showing_for_test());
-
-        // A row says too little to agree to by.
-        drop(app.enable_bot(id, Saw::Row(bot.revision)));
         drop(app.handle_bot_inspector(Action::ReviewBeforeEnabling { id }));
         assert!(!app.is_changing_bot(id) && app.bot_inspector.turning.is_empty());
         assert!(app.automation_ui.showing_for_test());
@@ -1241,10 +1198,6 @@ mod tests {
         use crate::automations::{LifecycleActor, LifecycleCause, LifecycleEvent, LifecyclePage};
         let mut bot = crate::automation_ui::test_support::automation();
         bot.enabled = false;
-        let turned_on = |result: Result<Enabling, String>| match result.unwrap() {
-            Enabling::On(bot) => bot.enabled,
-            other => panic!("{other:?}"),
-        };
         let event = |cause, enabled| LifecycleEvent {
             sequence: 1,
             automation: bot.id,
@@ -1258,7 +1211,7 @@ mod tests {
         };
         let agreed = event(LifecycleCause::Enabled, true);
         let edited = event(LifecycleCause::Edited, false);
-        let ask = |saw: Saw, record: Option<LifecycleEvent>, turned: Result<(), &str>| {
+        let ask = |saw: u64, record: Option<LifecycleEvent>, turned: Result<(), &str>| {
             let mut asked = Vec::new();
             let result = enable_agreed(
                 |request| {
@@ -1290,8 +1243,8 @@ mod tests {
             (asked, result)
         };
 
-        let (asked, on) = ask(Saw::Row(bot.revision), Some(agreed.clone()), Ok(()));
-        assert!(turned_on(on));
+        let (asked, on) = ask(bot.revision, Some(agreed.clone()), Ok(()));
+        assert!(on.unwrap().is_some_and(|bot| bot.enabled));
         assert!(
             matches!(
                 asked.as_slice(),
@@ -1311,12 +1264,12 @@ mod tests {
         );
         // Its page is read first where nothing says it was agreed to.
         for (saw, record) in [
-            (Saw::Row(bot.revision), None),
-            (Saw::Row(bot.revision), Some(edited)),
-            (Saw::Row(bot.revision.wrapping_sub(1)), Some(agreed.clone())),
+            (bot.revision, None),
+            (bot.revision, Some(edited)),
+            (bot.revision.wrapping_sub(1), Some(agreed.clone())),
         ] {
             let (asked, on) = ask(saw, record, Ok(()));
-            assert_eq!(on, Ok(Enabling::Unread));
+            assert_eq!(on, Ok(None));
             assert!(
                 matches!(
                     asked.as_slice(),
@@ -1325,32 +1278,8 @@ mod tests {
                 "{asked:?}"
             );
         }
-        let (_, refused) = ask(Saw::Row(bot.revision), Some(agreed), Err("It changed"));
+        let (_, refused) = ask(bot.revision, Some(agreed), Err("It changed"));
         assert_eq!(refused, Err("It changed".to_owned()));
-
-        // The inspector says what is agreed to, so one press there is enough,
-        // whatever was agreed to before, unless the bot has changed since.
-        let (asked, on) = ask(Saw::Inspector(Seen::of(&bot)), None, Ok(()));
-        assert!(turned_on(on));
-        assert!(
-            matches!(
-                asked.as_slice(),
-                [
-                    Request::Show { .. },
-                    Request::SetEnabled {
-                        enabled: true,
-                        confirmed: true,
-                        ..
-                    },
-                ]
-            ),
-            "{asked:?}"
-        );
-        let mut before = bot.clone();
-        before.revision -= 1;
-        let (asked, on) = ask(Saw::Inspector(Seen::of(&before)), None, Ok(()));
-        assert_eq!(on, Ok(Enabling::Changed(Box::new(bot.clone()))));
-        assert!(matches!(asked.as_slice(), [Request::Show { .. }]));
     }
 
     /// It says what starts the bot, where, and what went wrong; while it is
