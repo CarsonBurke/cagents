@@ -108,6 +108,36 @@ pub(super) fn prompts(
     reply_with(remote::serve(host, client_id, request)?)
 }
 
+/// Reads which linked computers answer the prompts here, or stops one; see
+/// [`crate::automations::prompts::remote::Answering`].
+pub(super) fn answerers(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::{
+        automations::prompts::remote::Answering,
+        host::{
+            agent_execution::terminals::{Guardrail, admit_person_only, admit_person_or_full},
+            automations::prompts::remote,
+        },
+    };
+    let DeviceAnswerers(request) = payload::<DeviceAnswerers>(frame)?;
+    match request {
+        Answering::Read => admit_person_or_full(host, client_id)?,
+        Answering::Stop { .. } => admit_person_only(host, client_id, Guardrail::LinkedAnswerers)?,
+    }
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    super::super::ensure_control_open(host)?;
+    if let Answering::Stop { peer } = request {
+        remote::stop(host, client_id, peer)?;
+    }
+    let answerers = DeviceAnswerersReply(crate::host::device_trust::answerers()?);
+    reply::<DeviceAnswerers>(frame, proof, answerers, Vec::new())
+}
+
 /// Reads or chooses the linked devices whose prompts an automation here
 /// answers; see [`crate::automations::prompts::devices`].
 pub(super) fn prompt_devices(

@@ -5,7 +5,7 @@ use crate::{
     agent_execution::{Authority, Destination, Lineage, Submit},
     automations::{
         PromptScope, When,
-        prompts::{Verdict, VerdictKind},
+        prompts::{Verdict, VerdictKind, remote::Answering},
     },
     device_trust::{LinkKey, Relay, Request as Trust, relay_proof},
     host::{
@@ -15,6 +15,7 @@ use crate::{
         automations::prompts::{Handle, Inner, Sending},
         sandbox_approvals::{SandboxApprovals, SandboxRequest},
     },
+    terminal_ipc::named::DeviceAnswerers,
 };
 
 const MODULE: &str = "host::automations::prompts::remote::tests";
@@ -956,6 +957,117 @@ fn a_choice_that_ended_here_is_never_taken_up_again() {
         Some(Vec::new())
     );
     assert_eq!(say(vec![choice(33)]), Reply::Set);
+}
+
+/// Stopping a computer here needs nothing of it. It holds against what that
+/// computer still says without knowing, until a person there chose this device
+/// again.
+#[test]
+fn a_computer_stopped_here_stays_stopped_until_it_is_chosen_again() {
+    if isolated(&format!(
+        "{MODULE}::a_computer_stopped_here_stays_stopped_until_it_is_chosen_again"
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let (device, _) = Device::asking();
+    let approval = device.decide(device.offered()[0], yes());
+    let seen = device.watch(None).seen;
+    let answerers = || trust::answerers().unwrap();
+    assert_eq!(answerers()[0].peer, device.laptop);
+    assert_eq!(answerers()[0].automations, [reviewer().name]);
+    let allowed = trust::prompt_deciders(device.laptop).unwrap().unwrap();
+    let stopped = allowed[0].clone();
+
+    // It can't list, stop or start anyone over the connection it relays with.
+    for request in [
+        Answering::Read,
+        Answering::Stop {
+            peer: device.laptop,
+        },
+    ] {
+        let asked =
+            crate::host::client::ask_fixture(&device.host, CLIENT, DeviceAnswerers(request));
+        denied_to(asked.unwrap_err());
+    }
+    denied_to(stop(&device.host, CLIENT, device.laptop).unwrap_err());
+    std::thread::scope(|scope| {
+        let watching = scope.spawn(|| {
+            device.serve(Request::Watch {
+                by: reviewer().automation,
+                seen: Some(seen),
+            })
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        stop(&device.host, PERSON, device.laptop).unwrap();
+        assert_eq!(watching.join().unwrap(), Reply::NotAllowed);
+    });
+    assert_eq!(answerers(), []);
+    device.gives_nothing(&approval);
+
+    // What that computer still says, not knowing, changes nothing. Nor does
+    // letting nobody answer, or another of its bots, forget the stop.
+    let say = |deciders| set_allowed(&device.host, PERSON, device.laptop, deciders).unwrap();
+    let id = reviewer().automation;
+    assert_eq!(say(vec![stopped.clone()]), Reply::Stopped(vec![id]));
+    assert_eq!(say(Vec::new()), Reply::Set);
+    let another = Decider {
+        automation: Uuid::from_u128(4),
+        name: "Another".into(),
+        choice: Uuid::from_u128(40),
+    };
+    assert_eq!(say(vec![another]), Reply::Set);
+    assert_eq!(say(vec![stopped]), Reply::Stopped(vec![id]));
+    device.gives_nothing(&approval);
+
+    // What waited meanwhile stays the person's, as whenever one is allowed.
+    device.allow();
+    assert_eq!(device.offered(), []);
+    let session = device.ask("ASK_PERMISSION second");
+    assert_eq!(device.offered(), [session]);
+    // The next stop ends that choice as the first did the one before.
+    let chosen = trust::prompt_deciders(device.laptop).unwrap().unwrap();
+    stop(&device.host, PERSON, device.laptop).unwrap();
+    assert_eq!(say(chosen), Reply::Stopped(vec![id]));
+    // Stopping one that isn't linked, or again, changes nothing.
+    stop(&device.host, PERSON, device.laptop).unwrap();
+    stop(&device.host, PERSON, Uuid::new_v4()).unwrap();
+}
+
+/// A stop that was confirmed is one no answer lands after. It takes effect
+/// before it is confirmed, and another computer's answers don't hold it up.
+#[test]
+fn a_stop_waits_for_an_answer_being_handed_over() {
+    if isolated(&format!(
+        "{MODULE}::a_stop_waits_for_an_answer_being_handed_over"
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let (device, _) = Device::asking();
+    let offers = device.host.services().prompt_offers();
+    let _others = offers.hand_over(Uuid::new_v4());
+    let handing = offers.hand_over(device.laptop);
+    std::thread::scope(|scope| {
+        let stopping = scope.spawn(|| stop(&device.host, PERSON, device.laptop).unwrap());
+        eventually(
+            || trust::answerers().unwrap().is_empty(),
+            "the stop waited before it took effect",
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!stopping.is_finished());
+        drop(handing);
+        stopping.join().unwrap();
+    });
+    // Nothing is left counted.
+    let approval = Request::Watch {
+        by: reviewer().automation,
+        seen: None,
+    };
+    assert_eq!(device.serve(approval), Reply::NotAllowed);
+    assert_eq!(offers.handing.lock().unwrap().len(), 1);
 }
 
 /// The person can stop it at any moment, and each part looks again before it

@@ -49,6 +49,8 @@ use dispatch::process_admitted_request;
 #[cfg(test)]
 pub(in crate::host) use dispatch::terminals::type_in;
 mod named;
+#[cfg(test)]
+pub(in crate::host) use named::ask_fixture;
 mod own_admission;
 mod project_sessions;
 pub(in crate::host) use project_sessions::{close_worktree_sessions, worktree_sessions};

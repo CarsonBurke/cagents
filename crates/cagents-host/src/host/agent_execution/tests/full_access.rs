@@ -492,6 +492,27 @@ fn a_full_agent_types_into_agents_terminals_but_never_as_someone_else() {
     // It asks nothing on its own computer, which gives it no more here.
     connect(LINKED, linked_session(&host, LINKED));
 
+    // Which computers answer the prompts here is for the person and an agent
+    // with Full approvals to read, and only the person's to change.
+    let answerers = |client: u64, request| {
+        use crate::terminal_ipc::named::DeviceAnswerers;
+        crate::host::client::ask_fixture(&host, client, DeviceAnswerers(request)).map(|_| ())
+    };
+    use crate::automations::prompts::remote::Answering;
+    let stop = Answering::Stop {
+        peer: uuid::Uuid::from_u128(1),
+    };
+    for client in [USER, FULL] {
+        answerers(client, Answering::Read).unwrap();
+    }
+    answerers(USER, stop.clone()).unwrap();
+    for client in [LIMITED, LINKED] {
+        refusal(answerers(client, Answering::Read));
+    }
+    for client in [FULL, LIMITED, LINKED] {
+        refusal(answerers(client, stop.clone()));
+    }
+
     let spawn = |program: String, arguments: &[&str]| {
         let recipe = LaunchRecipe {
             unset_environment: Default::default(),

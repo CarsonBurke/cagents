@@ -65,6 +65,27 @@ pub struct Decider {
     pub choice: Uuid,
 }
 
+/// A linked computer whose automations a device lets answer its prompts, as the
+/// device lists them for the person there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answerer {
+    pub peer: Uuid,
+    /// The name it gave itself as it was linked.
+    pub computer: String,
+    /// What it calls them.
+    pub automations: Vec<String>,
+}
+
+/// What a person asks a device about who answers its prompts, on the device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Answering {
+    /// The linked computers that may.
+    Read,
+    /// `peer` answers here no more, whether or not it can be reached. Only a
+    /// person choosing this device there again lets it.
+    Stop { peer: Uuid },
+}
+
 /// One prompt on the device, by its session and its [`digest`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Named {
