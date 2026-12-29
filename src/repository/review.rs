@@ -20,10 +20,10 @@ use crate::chat_pictures::{CommittedPicture, Unread};
 use crate::github::polling::RateLimit;
 use crate::github::{
     AddReviewThreadRequest, GitHubError, GitHubReviewApi, ListPullRequestsRequest, PendingReview,
-    PullRequest, PullRequestComment, PullRequestConversation, PullRequestFilePage,
-    PullRequestFiles, PullRequestPage, PullRequestReviewThread, ReplyToThreadRequest,
-    ReviewContext, ReviewMutationOutcome, ReviewRefresh, SubmitReviewRequest, SubmittedReview,
-    review_requests,
+    PullRequest, PullRequestActivity, PullRequestComment, PullRequestConversation,
+    PullRequestFilePage, PullRequestFiles, PullRequestPage, PullRequestReviewThread,
+    ReplyToThreadRequest, ReviewContext, ReviewMutationOutcome, ReviewRefresh, SubmitReviewRequest,
+    SubmittedReview, review_requests,
 };
 use crate::github_identity::{GitHubRepoKey, PullRequestKey};
 
@@ -262,6 +262,8 @@ pub enum ReviewOperation {
     /// A picture a pull request's text shows, from the commit it names in the
     /// checkout's repository. Appended.
     Picture(CommittedPicture),
+    /// Its conversation, checks and links. Appended.
+    Activity(PullRequestKey),
 }
 
 /// A picture's file, as base64 text in JSON.
@@ -295,6 +297,8 @@ pub enum ReviewAnswer {
     MatchedRemote(Option<String>),
     /// Appended.
     Picture(Result<PictureBytes, Unread>),
+    /// Appended.
+    Activity(Box<PullRequestActivity>),
 }
 
 /// Why a [`ReviewOperation`] has no answer, keeping what the review tells
@@ -367,6 +371,7 @@ impl ReviewOperation {
             | Self::Refresh(key)
             | Self::Files(key)
             | Self::Conversation(key)
+            | Self::Activity(key)
             | Self::PullRequest(key)
             | Self::MergeBase { key, .. }
             | Self::FilePage { key, .. }
@@ -440,6 +445,7 @@ impl ReviewOperation {
             | Self::Refresh(key)
             | Self::Files(key)
             | Self::Conversation(key)
+            | Self::Activity(key)
             | Self::PullRequest(key) => github(key.validate()),
             Self::MergeBase { key, base, head } => {
                 github(key.validate())?;
@@ -608,6 +614,7 @@ impl ReviewOperation {
             }
             Self::Files(key) => ReviewAnswer::Files(api.pull_request_files(&key, c)?),
             Self::Conversation(key) => ReviewAnswer::Conversation(api.conversation(&key, c)?),
+            Self::Activity(key) => ReviewAnswer::Activity(Box::new(api.activity(&key, c)?)),
             Self::PullRequest(key) => {
                 ReviewAnswer::PullRequest(Box::new(api.pull_request(&key, c)?))
             }

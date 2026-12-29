@@ -115,6 +115,8 @@ impl Default for QuestionIds {
 pub use cagents::pull_request_checkout as checkout;
 pub use cagents::review_cache as cache;
 pub use checkout::CheckoutTarget;
+pub use description::Page;
+pub mod activity;
 mod cache_saves;
 pub mod checkout_ui;
 mod description;
@@ -350,6 +352,7 @@ pub enum Action {
         action: Box<Action>,
     },
     Discussion(discussion_ui::Action),
+    Activity(activity::Action),
     SetSource(Option<ReviewSource>),
     Cached {
         generation: u64,
@@ -414,6 +417,8 @@ pub enum Action {
     /// the two after it may follow an open at once: they apply once the
     /// review has loaded, and only to the pull request with that number.
     ShowDescription(u64),
+    /// Shows another page of the open pull request.
+    ShowPage(u64, Page),
     /// Shows a pull request's changes: the open file while it isn't viewed,
     /// or else the first that isn't.
     ReviewChanges(u64),
@@ -492,6 +497,7 @@ impl Action {
                         | discussion_ui::Action::Reanchored { .. }
                 )
         ) || matches!(self, Self::Description(action) if action.is_completion())
+            || matches!(self, Self::Activity(action) if action.is_completion())
     }
 }
 
@@ -591,6 +597,8 @@ pub struct AgentAsk {
     pub target: ReviewTarget,
     /// Their own words, which may be none.
     pub text: String,
+    /// What on the page they are about, quoted, if not all of it.
+    pub about: Option<String>,
 }
 
 /// One row of the rendered tree: a directory or a file.
@@ -893,6 +901,8 @@ pub struct State {
     landing: Option<description::Landing>,
     /// The description, in shells that show one while no file is open.
     description: Option<description::Description>,
+    /// What its other pages show.
+    activity: activity::Activity,
     git: ReviewGit,
     /// Set by shells that list through this state rather than their own.
     source: Option<ReviewSource>,
@@ -978,6 +988,8 @@ pub struct State {
     /// The next read brings the discussion too, whether or not GitHub says it
     /// changed.
     force_conversation: bool,
+    /// Whether the next load is to read the activity however lately it was.
+    activity_asked_for: bool,
     authority_revision: u64,
     range: Option<PullRequestRange>,
     files: Vec<ReviewFile>,
@@ -1045,6 +1057,7 @@ impl State {
         if let Some(description) = &mut self.description {
             description.restyle(theme);
         }
+        self.activity.restyle(theme);
     }
 
     fn adopt_cache(&mut self, snapshot: cache::Snapshot) {
@@ -1282,6 +1295,7 @@ impl State {
             restore_selection: None,
             landing: None,
             description: None,
+            activity: activity::Activity::default(),
             git,
             source: None,
             list: ListState::Idle,
@@ -1331,6 +1345,7 @@ impl State {
             context: None,
             loaded_snapshot: None,
             force_conversation: true,
+            activity_asked_for: false,
             authority_revision: 0,
             range: None,
             files: Vec::new(),
@@ -2017,7 +2032,13 @@ impl State {
     }
 
     pub fn update(&mut self, action: Action) -> ActionTask {
+        let described = self.shows_description();
         let task = self.update_inner(action);
+        let activity = if !described && self.shows_description() {
+            self.refresh_activity(false)
+        } else {
+            ActionTask::none()
+        };
         self.keep_early_text();
         let generation = self.generation;
         let authority_revision = self.authority_revision;
@@ -2037,7 +2058,15 @@ impl State {
         let page = self.load_file_page(false);
         self.open_if_known();
         let limit = self.limit_mark_wait();
-        ActionTask::batch([task, reveal, describe, page, limit, self.persist_cache()])
+        ActionTask::batch([
+            task,
+            activity,
+            reveal,
+            describe,
+            page,
+            limit,
+            self.persist_cache(),
+        ])
     }
 
     fn update_inner(&mut self, action: Action) -> ActionTask {
@@ -2123,6 +2152,7 @@ impl State {
                 self.update(*action)
             }
             Action::Discussion(action) => self.update_discussion(action),
+            Action::Activity(action) => self.update_activity(action),
             Action::SetSource(source) => self.set_source(source),
             Action::BrowserFocused => self.refresh_if_due(Instant::now()),
             Action::LoadList => self.load_list(),
@@ -2281,7 +2311,7 @@ impl State {
                     return ActionTask::none();
                 }
                 self.refreshing = false;
-                self.load_started = None;
+                let load_started = self.load_started.take();
                 // The next one waits its turn from here, so that a slow read
                 // isn't followed by another at once.
                 self.last_refresh = Some(Instant::now());
@@ -2298,6 +2328,10 @@ impl State {
                                     && self.discussion.is_read_as(&loaded.context.viewer)
                                     && same_diff_authority(&loaded.context, &previous.context)
                             });
+                        // Something was said or done since the last read of it.
+                        let touched = self.loaded_snapshot.as_ref().is_some_and(|previous| {
+                            previous.discussion_stamp != loaded.discussion_stamp
+                        });
                         self.loaded_snapshot = Some(loaded.clone());
                         self.adopt(&loaded);
                         if let Some(reader) = loaded.reader
@@ -2320,7 +2354,11 @@ impl State {
                             }
                         }
                         self.look_for_pictures_again();
-                        let comparing = self.start_comparisons();
+                        let mut comparing = self.start_comparisons();
+                        if touched {
+                            comparing =
+                                ActionTask::batch([comparing, self.activity_touched(load_started)]);
+                        }
                         if let Some(shown) = self.show_discussion_ahead() {
                             return ActionTask::batch([comparing, shown]);
                         }
@@ -2391,10 +2429,8 @@ impl State {
                     closed
                 }
             }
-            Action::ShowDescription(number) => {
-                self.show_description(number);
-                ActionTask::none()
-            }
+            Action::ShowDescription(number) => self.show_page_of(number, Page::Description),
+            Action::ShowPage(number, page) => self.show_page_of(number, page),
             Action::ReviewChanges(number) => {
                 self.go_on_to(number, description::Landing::Changes);
                 ActionTask::none()
@@ -3098,6 +3134,7 @@ impl State {
         if let Some(description) = &mut self.description {
             description.clear();
         }
+        self.activity.clear();
         self.landing = self
             .description
             .is_none()
@@ -3271,6 +3308,7 @@ impl State {
 
     fn refresh_mode(&mut self, manual: bool) -> ActionTask {
         self.force_conversation |= manual;
+        self.activity_asked_for |= manual;
         if self.target.is_none() || self.discussion_is_busy() {
             return ActionTask::none();
         }
@@ -3359,7 +3397,9 @@ impl State {
             },
             |action| action,
         );
-        ActionTask::batch([review, discussion])
+        let asked_for = std::mem::take(&mut self.activity_asked_for);
+        let activity = self.refresh_activity(asked_for);
+        ActionTask::batch([review, discussion, activity])
     }
 
     /// Installs a load without undoing mutations which were pending or settled
@@ -4244,7 +4284,7 @@ impl State {
             );
         }
         widget::column::with_capacity(5)
-            .push_maybe(self.description_row(modal_open))
+            .push_maybe(self.page_rows(modal_open))
             .push(toolbar)
             .push(widget::container(widget::column::with_children(status)).padding([0.0, space::M]))
             .push(list)

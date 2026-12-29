@@ -170,6 +170,17 @@ impl Cagents {
         main.push(design::horizontal_rule());
         let in_review = move |action| Message::PullRequestReview { card: id, action };
         if collapsed && review.is_open() {
+            // The side panel's rows lead to these pages while it shows.
+            if review.shows_description()
+                && let Some(tabs) = review.page_tabs(modal_open)
+            {
+                main.push(
+                    widget::container(tabs.map(in_review))
+                        .padding([space::S, space::S])
+                        .width(Length::Fill)
+                        .into(),
+                );
+            }
             main.push(review.notice(modal_open).map(in_review));
         }
         if let Some(opening) = review.opening_page(collapsed, modal_open) {
@@ -286,7 +297,7 @@ impl Cagents {
             review.header_with(true, modal_open, preparing)
         } else {
             widget::row::with_capacity(2)
-                .push(design::heading("Description").width(Length::Fill))
+                .push(design::heading(review.shown_page().label()).width(Length::Fill))
                 .push_maybe(review.description_control(modal_open))
                 .align_y(Alignment::Center)
                 .padding(Padding::ZERO.left(design::TOOLBAR_INSET))

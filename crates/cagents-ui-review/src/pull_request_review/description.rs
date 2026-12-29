@@ -2,7 +2,10 @@
 //! is open, and what an opening review goes on to from there.
 
 use super::*;
-use crate::github_markdown::{self, Article};
+use crate::{
+    github_markdown::{self, Article},
+    ui_controls::{CountTone, ViewTab},
+};
 
 /// The most files listed beneath a description; the side panel has them all.
 const MOST_FILES: usize = 100;
@@ -17,7 +20,29 @@ pub(super) enum Landing {
     Changes,
 }
 
+/// What a review shows of its pull request while none of its files is open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Page {
+    #[default]
+    Description,
+    Checks,
+    Conversation,
+}
+
+impl Page {
+    const ALL: [Self; 3] = [Self::Description, Self::Checks, Self::Conversation];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Description => "Description",
+            Self::Checks => "Checks",
+            Self::Conversation => "Conversation",
+        }
+    }
+}
+
 pub(super) struct Description {
+    shown: Page,
     article: Article,
     scroll: widget::Id,
     /// The page as what the keyboard scrolls.
@@ -30,11 +55,18 @@ impl Description {
     /// Forgets the pull request it was about.
     pub(super) fn clear(&mut self) {
         self.article.clear();
+        self.shown = Page::default();
         self.scroll = widget::Id::unique();
     }
 
     pub(super) fn name_after(&mut self, pull_request: &str) {
         self.scroll = widget::Id::new(format!("{pull_request}.description"));
+    }
+
+    /// An article for another text about the pull request, shown as this one
+    /// is.
+    pub(super) fn another(&self, theme: crate::settings::SyntaxTheme) -> Article {
+        self.article.another(theme)
     }
 
     pub(super) fn restyle(&mut self, theme: crate::settings::SyntaxTheme) {
@@ -48,6 +80,7 @@ impl State {
     #[must_use]
     pub fn with_descriptions(mut self, open: bool) -> Self {
         self.description = Some(Description {
+            shown: Page::default(),
             article: Article::new(self.syntax_theme, open),
             scroll: widget::Id::unique(),
             page: widget::Id::unique(),
@@ -72,12 +105,48 @@ impl State {
         if let Some(description) = &mut self.description {
             description.article.set_open(open);
         }
+        self.activity.set_open(open);
     }
 
-    /// Whether the pane shows a review's description, or is about to: its
-    /// pull request may still be being looked up.
+    /// Whether the pane shows the review's description, or another of its
+    /// [`Page`]s, rather than a file, or is about to: its pull request may
+    /// still be being looked up.
     pub fn shows_description(&self) -> bool {
         self.description.is_some() && self.is_open() && self.selected.is_none()
+    }
+
+    /// The page shown while no file is.
+    pub fn shown_page(&self) -> Page {
+        self.description
+            .as_ref()
+            .map_or_else(Page::default, |description| description.shown)
+    }
+
+    /// Shows `page` of the pull request open, from its start, or the
+    /// conversation from its end, which is the latest of it.
+    pub(super) fn show_page(&mut self, page: Page) -> ActionTask {
+        use iced::widget::{operation, scrollable::RelativeOffset};
+
+        let Some(description) = &mut self.description else {
+            return ActionTask::none();
+        };
+        if std::mem::replace(&mut description.shown, page) == page {
+            return ActionTask::none();
+        }
+        if page == Page::Conversation {
+            return self.show_latest();
+        }
+        operation::snap_to(description.scroll.clone(), RelativeOffset::START)
+    }
+
+    /// Scrolls the conversation, where it shows, to its end.
+    pub(super) fn show_latest(&self) -> ActionTask {
+        match &self.description {
+            Some(description) if description.shown == Page::Conversation => {
+                iced::widget::operation::snap_to_end(description.scroll.clone())
+            }
+            _ => ActionTask::none(),
+        }
     }
 
     /// The comment box, while it is on the page, takes text and has nothing
@@ -151,10 +220,12 @@ impl State {
         self.subject().is_some_and(|(_, open)| open == number)
     }
 
-    pub(super) fn show_description(&mut self, number: u64) {
-        if self.is_on(number) {
-            self.leave_file();
+    pub(super) fn show_page_of(&mut self, number: u64, page: Page) -> ActionTask {
+        if !self.is_on(number) {
+            return ActionTask::none();
         }
+        self.leave_file();
+        self.show_page(page)
     }
 
     /// Shows no file, and goes on to none.
@@ -210,9 +281,10 @@ impl State {
         }
     }
 
-    /// The review's description on a page `width` wide, beneath `above`, with
-    /// the box to answer it in at the foot of the page. With `files`, the
-    /// changed files follow it, for a page whose side panel is hidden.
+    /// The review's [`Page`] shown, `width` wide, with the box to answer the
+    /// pull request in at its foot. A description comes beneath `above`, and
+    /// with `files` the changed files follow it, where the side panel is
+    /// hidden.
     pub fn description_page<'a>(
         &'a self,
         above: Option<Element<'a, Action>>,
@@ -223,29 +295,13 @@ impl State {
         let Some(description) = &self.description else {
             return widget::Space::new().into();
         };
-        let text: Element<'a, Action> = if description.article.is_blank() {
-            widget::container(
-                design::transcript("No description")
-                    .class(cosmic::theme::Text::Custom(design::muted_text)),
-            )
-            .padding([0.0, space::S])
-            .into()
-        } else {
-            description
-                .article
-                .view(width - 2.0 * space::XS)
-                .map(Action::Description)
+        let inner = width - 2.0 * space::XS;
+        let (above, text) = match description.shown {
+            Page::Description => (above, self.described(description, inner, files)),
+            Page::Checks => (None, self.checks_page(answering.list.is_some())),
+            Page::Conversation => (None, self.conversation_page(inner)),
         };
-        let mut text = widget::column::with_capacity(3)
-            .push(text)
-            .spacing(space::M)
-            .padding([space::M, space::XS]);
-        if description.article.leaves_out() {
-            text = text.push(self.left_out());
-        }
-        if files {
-            text = text.push_maybe(self.changed_files());
-        }
+        let text = widget::container(text).padding([space::M, space::XS]);
         let answer = self
             .comment_box(description.answer.clone(), answering)
             .map(|answer| {
@@ -273,7 +329,7 @@ impl State {
         let page = crate::ui_controls::keyboard_scroll::keyboard_page(
             page,
             description.page.clone(),
-            "Description",
+            description.shown.label(),
         );
         let answer_section = answer.map(|answer| {
             widget::column::with_capacity(2)
@@ -286,6 +342,36 @@ impl State {
             .push_maybe(answer_section)
             .height(Length::Fill)
             .into()
+    }
+
+    /// The description on a page `width` wide.
+    fn described<'a>(
+        &'a self,
+        description: &'a Description,
+        width: f32,
+        files: bool,
+    ) -> Element<'a, Action> {
+        let text: Element<'a, Action> = if description.article.is_blank() {
+            widget::container(
+                design::transcript("No description")
+                    .class(cosmic::theme::Text::Custom(design::muted_text)),
+            )
+            .padding([0.0, space::S])
+            .into()
+        } else {
+            description.article.view(width).map(Action::Description)
+        };
+        let mut text = widget::column::with_capacity(4)
+            .push(self.facts())
+            .push(text)
+            .spacing(space::M);
+        if description.article.leaves_out() {
+            text = text.push(self.left_out());
+        }
+        if files {
+            text = text.push_maybe(self.changed_files());
+        }
+        text.into()
     }
 
     pub(super) fn turn_description_page(&self, forward: bool) -> ActionTask {
@@ -376,42 +462,101 @@ impl State {
         let article = &self
             .description
             .as_ref()
-            .filter(|_| self.shows_description())?
+            .filter(|shown| shown.shown == Page::Description && self.shows_description())?
             .article;
         article.has_folds().then(|| article.is_open())
     }
 
-    /// The row above a review's files that leads to its description.
-    pub(super) fn description_row(&self, modal_open: bool) -> Option<Element<'_, Action>> {
+    /// The rows above a review's files that lead to its pages.
+    pub(super) fn page_rows(&self, modal_open: bool) -> Option<Element<'_, Action>> {
         self.description.as_ref()?;
         let (_, number) = self.subject()?;
-        let selected = self.selected.is_none();
-        let row = button::custom(
-            widget::row::with_children(vec![
-                widget::container(widget::icon(Icon::TextFile.into()).size(ROW_ICON_SIZE))
-                    .center_x(Length::Fixed(ROW_ICON_WIDTH))
-                    .into(),
-                crate::ui_controls::fade_text("Description")
-                    .width(Length::Fill)
-                    .into(),
-            ])
-            .spacing(space::XS)
-            .align_y(Alignment::Center)
-            .height(Length::Fill),
-        )
-        .class(sidebar_button_style(selected))
-        .name("Description")
-        .selected(selected)
-        .padding([0.0, space::XS])
-        .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
-        .width(Length::Fill)
-        .on_press_maybe((!modal_open).then_some(Action::ShowDescription(number)));
+        let shown = self.selected.is_none().then(|| self.shown_page());
+        let rows = Page::ALL.map(|page| {
+            let (icon, mark) = match page {
+                Page::Description => (plain_icon(Icon::TextFile), None),
+                Page::Checks => match self.checks_mark() {
+                    Some((Some(state), said)) => (
+                        crate::ui_controls::check_state_glyph(state, said.clone(), ROW_ICON_SIZE),
+                        Some(said),
+                    ),
+                    mark => (plain_icon(Icon::Check), mark.map(|(_, said)| said)),
+                },
+                Page::Conversation => {
+                    let comments = self.comment_count();
+                    let mark = (comments > 0).then(|| comments.to_string());
+                    (plain_icon(Icon::Comment), mark)
+                }
+            };
+            let label = page.label();
+            let name = match &mark {
+                Some(mark) => format!("{label}, {mark}"),
+                None => label.to_owned(),
+            };
+            let selected = shown == Some(page);
+            button::custom(
+                widget::row::with_capacity(3)
+                    .push(widget::container(icon).center_x(Length::Fixed(ROW_ICON_WIDTH)))
+                    .push(crate::ui_controls::fade_text(label).width(Length::Fill))
+                    .push_maybe(mark.map(|mark| {
+                        design::caption(mark)
+                            .class(cosmic::theme::Text::Custom(design::muted_text))
+                            .wrapping(iced::widget::text::Wrapping::None)
+                    }))
+                    .spacing(space::XS)
+                    .align_y(Alignment::Center)
+                    .height(Length::Fill),
+            )
+            .class(sidebar_button_style(selected))
+            .name(name)
+            .selected(selected)
+            .padding([0.0, space::XS])
+            .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
+            .width(Length::Fill)
+            .on_press_maybe((!modal_open).then_some(Action::ShowPage(number, page)))
+            .into()
+        });
         Some(
-            widget::container(row)
+            widget::container(widget::column::with_children(rows))
                 .padding(design::with_vertical_rail(Padding::from([0.0, space::S])))
                 .into(),
         )
     }
+
+    /// The review's pages as tabs, for a pane whose side panel is hidden.
+    pub fn page_tabs(&self, modal_open: bool) -> Option<Element<'_, Action>> {
+        self.description.as_ref()?;
+        let (_, number) = self.subject()?;
+        let tabs = Page::ALL.map(|page| {
+            let count = match page {
+                Page::Description => None,
+                Page::Checks => self.checks_mark().map(|(state, said)| {
+                    let tone = if state == Some(crate::work::CheckState::Failed) {
+                        CountTone::Danger
+                    } else {
+                        CountTone::Neutral
+                    };
+                    (said.into(), tone)
+                }),
+                Page::Conversation => Some(self.comment_count())
+                    .filter(|count| *count > 0)
+                    .map(|count| (count.to_string().into(), CountTone::Neutral)),
+            };
+            ViewTab {
+                label: page.label().into(),
+                description: page.label().into(),
+                count,
+                selected: page == self.shown_page(),
+                id: None,
+                on_press: (!modal_open).then_some(Action::ShowPage(number, page)),
+            }
+        });
+        Some(crate::ui_controls::view_tabs(tabs.into(), true))
+    }
+}
+
+fn plain_icon<'a>(icon: Icon) -> Element<'a, Action> {
+    widget::icon(icon.into()).size(ROW_ICON_SIZE).into()
 }
 
 /// What pressing the control that turns every section does, by whether they
@@ -572,7 +717,7 @@ mod tests {
             );
             assert!(matches!(
                 list(&state).as_deref(),
-                Some([Action::ShowDescription(1)])
+                Some([Action::ShowPage(1, Page::Description)])
             ));
 
             drop(state.update(Action::TargetLoaded {
@@ -905,7 +1050,7 @@ mod tests {
         );
         assert!(matches!(
             pressed.as_deref(),
-            Some([Action::ShowDescription(1)])
+            Some([Action::ShowPage(1, Page::Description)])
         ));
 
         // A shell that shows none has no way to one either.

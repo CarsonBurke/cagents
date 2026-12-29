@@ -709,7 +709,16 @@ file shows its diff instead; **Description**, above the files, leads back.
 Pictures are links, and a description with parts written in HTML, which aren't
 shown, says so and links to GitHub.
 
-The box beneath a description takes a comment, or what an agent should do. Once
+Above the description are its labels, who it is assigned to, whose review it
+waits for and the issues it closes besides those the description names.
+**Checks**, above the files, says how many are failing or running, and lists them
+all, those first, with how long each took. Press one to open it on GitHub, or
+**Ask an agent** beneath them, which takes along what failed. **Conversation** holds the comments,
+reviews and commits, oldest first, and opens at the latest; a comment you post
+leads there. With the files hidden, the three are tabs. Comments on lines of the
+code are beside those lines, in each file's diff.
+
+The box beneath takes a comment, or what an agent should do. Once
 the pull request has loaded, typing while the pane is focused goes into it, so
 nothing needs pressing first. **Ask an
 agent**, or `Ctrl+Enter` (`Cmd+Enter` on macOS), puts the text in a chat, where you send it, and

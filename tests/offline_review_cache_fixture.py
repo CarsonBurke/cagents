@@ -211,6 +211,19 @@ class OfflineReviewCache(unittest.TestCase):
         context = self.graphql(self.refresh_query())
         self.assertIn("PR_fixture57", context.stdout)
 
+    def test_a_discussed_review_has_a_conversation_checks_and_links(self):
+        self.helper("--live", "--discussed")
+        reply = self.graphql("query CagentsPullRequestActivity($owner:String!){repository{pullRequest(number:$number)}}")
+        pr = json.loads(reply.stdout[reply.stdout.index("{"):])["data"]["repository"]["pullRequest"]
+        # The timeline is in the order it happened.
+        self.assertEqual([node["__typename"] for node in pr["timelineItems"]["nodes"]],
+                         ["PullRequestCommit"] * 2 + ["ReviewRequestedEvent"] * 2 + ["IssueComment"] * 2
+                         + ["PullRequestReview", "HeadRefForcePushedEvent"])
+        checks = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]
+        self.assertEqual((checks["totalCount"], len(checks["nodes"])), (5, 5))
+        self.assertEqual([issue["number"] for issue in pr["closingIssuesReferences"]["nodes"]], [41])
+        self.assertEqual(pr["latestOpinionatedReviews"]["nodes"][0]["state"], "CHANGES_REQUESTED")
+
     def test_live_checkout_query_matches_the_existing_worktree_and_remote_branch(self):
         seed = json.loads(self.helper("--live").stdout)
         source = (GITHUB_SOURCE / "github/checkout.rs").read_text()

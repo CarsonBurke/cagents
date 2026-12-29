@@ -4169,6 +4169,7 @@ fn asking_an_agent_hands_over_only_what_the_person_wrote() {
         [Effect::AskAgent(AgentAsk {
             target: target(1),
             text: "Why two reads?".into(),
+            about: None,
         })]
     );
     assert_eq!(state.discussion.comment.text(), "Why two reads?");
@@ -4206,6 +4207,7 @@ fn posting_a_comment_is_blocked_while_asking_an_agent() {
         [Effect::AskAgent(AgentAsk {
             target: target(1),
             text: "Why two reads?".into(),
+            about: None,
         })]
     );
 

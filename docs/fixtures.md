@@ -974,7 +974,8 @@ the project the remote `https://github.com/Octo-Org/Fixture-App` while the
 forge reports `octo-org/fixture-app` as the canonical name. The forge answers
 review context, files, discussion and checkout reads for #57. Git fetches the
 base, pull request head and `fix/cache-key` branch from the fixture's local
-repository.
+repository. Add `--discussed` for comments, a review that asks for changes,
+checks in every state, labels, reviewers and an issue it closes.
 
 ```sh
 scripts/native-evidence env python3 -I "$PWD/tests/fixtures/offline-review-cache.py" --live

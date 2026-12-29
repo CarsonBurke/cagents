@@ -1,0 +1,1204 @@
+//! What surrounds a pull request's changes: who and what it is linked to, its
+//! checks, and its conversation, read from GitHub apart from the review.
+
+use super::*;
+use crate::{
+    github::{
+        GitHubLabel, Happened, Issue, PullRequestActivity, Reviewer, ReviewerAnswer,
+        merging::Against,
+    },
+    github_markdown::{self, Article},
+    ui_controls::{ChecksSummary, ReferenceState, list_row},
+    work::CheckState,
+};
+use jiff::Timestamp;
+
+/// How long one read stands while nothing says that it changed. Checks finish
+/// and labels change without the pull request itself being touched.
+const STANDS_FOR: Duration = Duration::from_secs(90);
+
+#[derive(Debug, Clone)]
+pub enum Action {
+    Loaded {
+        generation: u64,
+        /// Which read this answers; only the last one asked for counts.
+        read: u64,
+        result: Result<Arc<PullRequestActivity>, String>,
+    },
+    Retry,
+    /// What a comment's text did, by the comment's ID.
+    Text(String, github_markdown::Action),
+}
+
+impl Action {
+    /// Whether this only brings what was already asked for.
+    pub fn is_completion(&self) -> bool {
+        match self {
+            Self::Loaded { .. } => true,
+            Self::Text(_, action) => action.is_completion(),
+            Self::Retry => false,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Activity {
+    read: Option<Arc<PullRequestActivity>>,
+    /// What the conversation shows of it, oldest first.
+    rows: Vec<Row>,
+    /// Its checks, those most in need of attention first.
+    checks: Vec<Check>,
+    summary: Option<ChecksSummary>,
+    /// The comments' texts, by the comments' IDs.
+    texts: HashMap<String, Article>,
+    asked: u64,
+    loading: bool,
+    /// When the last read was asked for, and the last that succeeded.
+    asked_at: Option<Instant>,
+    read_from: Option<Instant>,
+    failed: Option<String>,
+    /// Whether the conversation is to go to its end once the next read is
+    /// in it: it had none before, or the person just added to it.
+    follow: bool,
+}
+
+struct Check {
+    state: Option<CheckState>,
+    name: String,
+    took: Option<String>,
+    link: Url,
+}
+
+#[derive(Debug, PartialEq)]
+enum Row {
+    /// A comment, or a review that says something.
+    Said {
+        id: String,
+        by: String,
+        at: Option<Timestamp>,
+        /// What the review answered.
+        answer: Option<&'static str>,
+        url: Option<Url>,
+    },
+    /// Anything else, in a line.
+    Did {
+        icon: Icon,
+        by: String,
+        did: String,
+        at: Option<Timestamp>,
+        url: Option<Url>,
+    },
+}
+
+fn someone(login: Option<&String>) -> String {
+    login.map_or_else(|| "Deleted account".to_owned(), Clone::clone)
+}
+
+fn counted(count: usize, one: &str, many: &str) -> String {
+    if count == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{count} {many}")
+    }
+}
+
+/// What a review answered, as a verb.
+fn answered(state: &str) -> &'static str {
+    match state {
+        "APPROVED" => "approved",
+        "CHANGES_REQUESTED" => "asked for changes",
+        "DISMISSED" => "gave a review since dismissed",
+        _ => "reviewed",
+    }
+}
+
+/// The conversation as it is shown: neighbouring commits by one person are one
+/// line, as are neighbouring reviews that only comment on the changes, and a
+/// merge isn't followed by the closing it brings.
+fn rows(activity: &PullRequestActivity) -> Vec<Row> {
+    let mut rows: Vec<Row> = Vec::with_capacity(activity.entries.len());
+    let mut entries = activity.entries.iter().peekable();
+    let mut merged = false;
+    while let Some(entry) = entries.next() {
+        let by = someone(entry.by.as_ref());
+        let mut at = entry.at.parse().ok();
+        let mut link = None;
+        let (icon, did) = match &entry.what {
+            Happened::Commented {
+                hidden: true, url, ..
+            } => {
+                link = Url::parse(url).ok();
+                (Icon::Hide, "wrote a comment that was hidden".to_owned())
+            }
+            Happened::Commented { id, url, .. } => {
+                rows.push(Row::Said {
+                    id: id.clone(),
+                    by,
+                    at,
+                    answer: None,
+                    url: Url::parse(url).ok(),
+                });
+                continue;
+            }
+            Happened::Reviewed {
+                id,
+                state,
+                body,
+                url,
+                hidden: false,
+                ..
+            } if !body.trim().is_empty() => {
+                rows.push(Row::Said {
+                    id: id.clone(),
+                    by,
+                    at,
+                    answer: Some(answered(&state.0)),
+                    url: Url::parse(url).ok(),
+                });
+                continue;
+            }
+            Happened::Reviewed {
+                state,
+                url,
+                comments,
+                ..
+            } => {
+                link = Url::parse(url).ok();
+                let mut comments = *comments;
+                if state.0 == "COMMENTED" {
+                    while let Some(next) = entries.next_if(|next| {
+                        next.by == entry.by
+                            && matches!(&next.what, Happened::Reviewed { state, body, .. }
+                                if state.0 == "COMMENTED" && body.trim().is_empty())
+                    }) {
+                        if let Happened::Reviewed { comments: more, .. } = &next.what {
+                            comments += more;
+                        }
+                        at = next.at.parse().ok();
+                    }
+                }
+                let icon = match state.0.as_str() {
+                    "APPROVED" => Icon::ReviewApproved,
+                    "CHANGES_REQUESTED" => Icon::ReviewChanges,
+                    _ => Icon::Comment,
+                };
+                let on_changes = counted(comments, "comment", "comments");
+                let did = match (state.0.as_str(), comments) {
+                    (state, 0) => answered(state).to_owned(),
+                    ("COMMENTED", _) => format!("left {on_changes} on the changes"),
+                    (state, _) => format!("{}, with {on_changes} on the changes", answered(state)),
+                };
+                (icon, did)
+            }
+            Happened::Committed { headline, .. } => {
+                let mut count = 1;
+                while let Some(next) = entries.next_if(|next| {
+                    next.by == entry.by && matches!(next.what, Happened::Committed { .. })
+                }) {
+                    count += 1;
+                    at = next.at.parse().ok();
+                }
+                let did = if count == 1 {
+                    format!("committed “{headline}”")
+                } else {
+                    format!("added {count} commits")
+                };
+                (Icon::Commit, did)
+            }
+            Happened::ForcePushed => {
+                let mut count = 1;
+                while let Some(next) = entries
+                    .next_if(|next| next.by == entry.by && next.what == Happened::ForcePushed)
+                {
+                    count += 1;
+                    at = next.at.parse().ok();
+                }
+                let did = if count == 1 {
+                    "force-pushed".to_owned()
+                } else {
+                    format!("force-pushed {count} times")
+                };
+                (Icon::Push, did)
+            }
+            Happened::Merged { into } => {
+                merged = true;
+                (Icon::MergedPullRequest, format!("merged this into {into}"))
+            }
+            Happened::Closed if merged => continue,
+            Happened::Closed => (Icon::ClosedPullRequest, "closed this".to_owned()),
+            Happened::Reopened => (Icon::PullRequest, "reopened this".to_owned()),
+            Happened::Readied => (
+                Icon::PullRequest,
+                "marked this as ready for review".to_owned(),
+            ),
+            Happened::Drafted => (Icon::DraftPullRequest, "made this a draft".to_owned()),
+            Happened::Requested { .. } => {
+                let mut asked = Vec::new();
+                let mut request = Some(entry);
+                while let Some(Happened::Requested { reviewer }) =
+                    request.map(|request| &request.what)
+                {
+                    let reviewer = reviewer.as_deref().unwrap_or("a team");
+                    if !asked.contains(&reviewer) {
+                        asked.push(reviewer);
+                    }
+                    request = entries.next_if(|next| {
+                        next.by == entry.by && matches!(next.what, Happened::Requested { .. })
+                    });
+                }
+                let did = format!("asked {} for a review", listed(&asked));
+                (Icon::ReviewRequired, did)
+            }
+            Happened::Renamed { to } => (Icon::Rename, format!("renamed this to “{to}”")),
+            Happened::Unknown => continue,
+        };
+        rows.push(Row::Did {
+            icon,
+            by,
+            did,
+            at,
+            url: link,
+        });
+    }
+    rows
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn listed(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+/// Where the reviewers stand: `Approved by cat · Review asked of ben`. That one asked
+/// for changes is said beside the pull request and in its conversation.
+fn reviewers_said(reviewers: &[Reviewer]) -> Option<String> {
+    let of = |answer| {
+        let names: Vec<&str> = reviewers
+            .iter()
+            .filter(|reviewer| reviewer.answer == answer)
+            .map(|reviewer| reviewer.name.as_deref().unwrap_or("a team"))
+            .collect();
+        (!names.is_empty()).then(|| listed(&names))
+    };
+    let said: Vec<String> = [
+        of(ReviewerAnswer::Approved).map(|names| format!("Approved by {names}")),
+        of(ReviewerAnswer::Waiting).map(|names| format!("Review asked of {names}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!said.is_empty()).then(|| said.join(" · "))
+}
+
+/// How long a check ran, to the second under an hour: `48s`, `3m 5s`, `1h 2m`.
+fn took(started: Option<&str>, completed: Option<&str>) -> Option<String> {
+    let started: Timestamp = started?.parse().ok()?;
+    let completed: Timestamp = completed?.parse().ok()?;
+    let seconds = completed.as_second().checked_sub(started.as_second())?;
+    // GitHub dates what never ran in the year 1.
+    if !(0..30 * 24 * 3600).contains(&seconds) {
+        return None;
+    }
+    Some(match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, seconds) => format!("{seconds}s"),
+        (0, minutes, 0) => format!("{minutes}m"),
+        (0, minutes, seconds) => format!("{minutes}m {seconds}s"),
+        (hours, 0, _) => format!("{hours}h"),
+        (hours, minutes, _) => format!("{hours}h {minutes}m"),
+    })
+}
+
+fn checks(activity: &PullRequestActivity) -> Vec<Check> {
+    let mut checks: Vec<Check> = activity
+        .checks
+        .iter()
+        .map(|check| Check {
+            state: check.work_state(),
+            name: if check.workflow.is_empty() || check.workflow == check.name {
+                check.name.clone()
+            } else {
+                format!("{} / {}", check.workflow, check.name)
+            },
+            took: (check.work_state() != Some(CheckState::Skipped))
+                .then(|| took(check.started_at.as_deref(), check.completed_at.as_deref()))
+                .flatten(),
+            link: check.link.clone(),
+        })
+        .collect();
+    // One in a state this build doesn't know comes last.
+    checks.sort_by(|a, b| {
+        (a.state.is_none(), a.state, &a.name).cmp(&(b.state.is_none(), b.state, &b.name))
+    });
+    checks
+}
+
+impl Check {
+    fn view<'a>(&self) -> Element<'a, super::Action> {
+        let state = self
+            .state
+            .map_or("unknown", crate::ui_controls::check_state_label);
+        let mut row = list_row(None, self.name.clone())
+            .name(format!("Open the {} check, {state}", self.name))
+            .dense()
+            .on_press(super::Action::OpenUrl(self.link.clone()));
+        row = match self.state {
+            Some(shown) => row.icon_element(crate::ui_controls::check_state_glyph(
+                shown,
+                state,
+                design::COMPACT_ICON_SIZE,
+            )),
+            None => row,
+        };
+        if let Some(took) = &self.took {
+            row = row.trailing(quiet_caption(took.clone()));
+        }
+        row.into()
+    }
+}
+
+fn quiet_caption<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, super::Action> {
+    design::caption(text)
+        .class(cosmic::theme::Text::Custom(design::muted_text))
+        .into()
+}
+
+fn when<'a>(at: Option<Timestamp>) -> Option<Element<'a, super::Action>> {
+    at.map(|at| crate::ui_controls::time_caption(&crate::ui_controls::Calendar::now(), at))
+}
+
+fn tinted<'a>(
+    icon: Icon,
+    size: u16,
+    tone: fn(&cosmic::Theme) -> iced::Color,
+) -> Element<'a, super::Action> {
+    widget::icon(icon.handle())
+        .size(size)
+        .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
+            iced::widget::svg::Style {
+                color: Some(tone(theme)),
+            }
+        })))
+        .into()
+}
+
+/// The colour GitHub gives a label, as `d73a4a`.
+fn label_color(hex: &str) -> Option<iced::Color> {
+    let value = (hex.len() == 6)
+        .then(|| u32::from_str_radix(hex, 16).ok())
+        .flatten()?;
+    let [_, red, green, blue] = value.to_be_bytes();
+    Some(iced::Color::from_rgb8(red, green, blue))
+}
+
+impl Activity {
+    /// Forgets the pull request it was about.
+    pub(super) fn clear(&mut self) {
+        // One still under way answers a read this no longer waits for.
+        *self = Self {
+            asked: self.asked,
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn restyle(&mut self, theme: crate::settings::SyntaxTheme) {
+        for text in self.texts.values_mut() {
+            text.restyle(theme);
+        }
+    }
+
+    pub(super) fn set_open(&mut self, open: bool) {
+        for text in self.texts.values_mut() {
+            text.set_open(open);
+        }
+    }
+
+    /// Has the next look at the page read it again, whatever a read already
+    /// under way answers.
+    fn outdate(&mut self) {
+        self.read_from = None;
+        self.asked = self.asked.wrapping_add(1);
+        self.loading = false;
+    }
+
+    /// Whether a read at `now` could say something new.
+    fn is_due(&self, now: Instant) -> bool {
+        self.failed.is_some()
+            || self
+                .read_from
+                .is_none_or(|read| now.saturating_duration_since(read) >= STANDS_FOR)
+            || self
+                .checks
+                .iter()
+                .any(|check| check.state == Some(CheckState::Pending))
+    }
+
+    fn adopt(&mut self, read: Arc<PullRequestActivity>) {
+        self.rows = rows(&read);
+        self.checks = checks(&read);
+        self.summary = ChecksSummary::of(self.checks.iter().filter_map(|check| check.state));
+        self.read = Some(read);
+    }
+}
+
+impl State {
+    /// Something was said or done, as a read of the review begun at `since`
+    /// found. An activity read asked for since then says it too.
+    pub(super) fn activity_touched(&mut self, since: Option<Instant>) -> ActionTask {
+        if since.is_some_and(|since| self.activity.asked_at.is_some_and(|asked| asked >= since)) {
+            return ActionTask::none();
+        }
+        self.activity.outdate();
+        if self.shows_description() {
+            // In place of one under way, which began before.
+            self.load_activity()
+        } else {
+            ActionTask::none()
+        }
+    }
+
+    /// Reads the activity again if that could say something new. While a file
+    /// covers it, that waits until it is back.
+    pub(super) fn refresh_activity(&mut self, asked_for: bool) -> ActionTask {
+        if !self.shows_description() {
+            if asked_for {
+                self.activity.outdate();
+            }
+            return ActionTask::none();
+        }
+        let due = asked_for || self.activity.is_due(Instant::now());
+        if due && !self.activity.loading {
+            self.load_activity()
+        } else {
+            ActionTask::none()
+        }
+    }
+
+    /// The person's comment was posted: the conversation shows it, once it
+    /// is read again.
+    pub(super) fn follow_comment(&mut self) -> ActionTask {
+        self.activity.follow = true;
+        self.show_page(Page::Conversation)
+    }
+
+    pub(super) fn load_activity(&mut self) -> ActionTask {
+        // Only the description's page shows it.
+        let (Some(_), Some(target)) = (&self.description, &self.target) else {
+            return ActionTask::none();
+        };
+        let Ok(key) = PullRequestKey::new(target.repository.clone(), target.pull_request.number)
+        else {
+            return ActionTask::none();
+        };
+        self.activity.asked = self.activity.asked.wrapping_add(1);
+        self.activity.asked_at = Some(Instant::now());
+        self.activity.loading = true;
+        let read = self.activity.asked;
+        let generation = self.generation;
+        let api = Arc::clone(&self.api);
+        let cancellation = self.cancellation.clone();
+        ActionTask::perform(
+            async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    api.activity(&key, &cancellation)
+                        .map(Arc::new)
+                        .map_err(|error| error.reported_detail())
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+                super::Action::Activity(Action::Loaded {
+                    generation,
+                    read,
+                    result,
+                })
+            },
+            |action| action,
+        )
+    }
+
+    pub(super) fn update_activity(&mut self, action: Action) -> ActionTask {
+        match action {
+            Action::Loaded {
+                generation,
+                read,
+                result,
+            } => {
+                if generation != self.generation || read != self.activity.asked {
+                    return ActionTask::none();
+                }
+                self.activity.loading = false;
+                match result {
+                    Ok(activity) => {
+                        self.activity.failed = None;
+                        self.activity.read_from = self.activity.asked_at;
+                        let follow = std::mem::take(&mut self.activity.follow)
+                            || self.activity.read.is_none();
+                        if self.activity.read.as_ref() != Some(&activity) {
+                            self.activity.adopt(activity);
+                        }
+                        let texts = self.read_texts();
+                        if follow {
+                            texts.chain(self.show_latest())
+                        } else {
+                            texts
+                        }
+                    }
+                    Err(error) => {
+                        self.activity.failed = Some(error);
+                        ActionTask::none()
+                    }
+                }
+            }
+            Action::Retry => self.refresh_activity(true),
+            Action::Text(id, action) => {
+                if let Some(link) = self
+                    .activity
+                    .texts
+                    .get_mut(&id)
+                    .and_then(|text| text.update(action))
+                    && let Ok(url) = Url::parse(&link)
+                {
+                    self.effects.push(Effect::OpenUrl(url));
+                }
+                ActionTask::none()
+            }
+        }
+    }
+
+    /// Has the text of every comment shown read, and the others forgotten.
+    fn read_texts(&mut self) -> ActionTask {
+        let (Some(description), Some(target), Some(read)) =
+            (&self.description, &self.target, &self.activity.read)
+        else {
+            return ActionTask::none();
+        };
+        let mut before = std::mem::take(&mut self.activity.texts);
+        let mut reading = Vec::new();
+        for entry in &read.entries {
+            let (Happened::Commented { id, body, .. } | Happened::Reviewed { id, body, .. }) =
+                &entry.what
+            else {
+                continue;
+            };
+            let mut text = before
+                .remove(id)
+                .unwrap_or_else(|| description.another(self.syntax_theme));
+            text.look_again();
+            let shown = id.clone();
+            reading.push(
+                text.show(body, Some(&target.repository), &target.worktree)
+                    .map(move |action| {
+                        super::Action::Activity(Action::Text(shown.clone(), action))
+                    }),
+            );
+            self.activity.texts.insert(id.clone(), text);
+        }
+        ActionTask::batch(reading)
+    }
+
+    /// Has the open pull request's activity be `activity`, its texts read at
+    /// once, for tests that look at the result.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn show_activity_now(&mut self, activity: PullRequestActivity) {
+        self.activity.adopt(Arc::new(activity));
+        drop(self.read_texts());
+        let Some(read) = &self.activity.read else {
+            return;
+        };
+        for entry in &read.entries {
+            if let Happened::Commented { id, body, .. } | Happened::Reviewed { id, body, .. } =
+                &entry.what
+                && let Some(text) = self.activity.texts.get_mut(id)
+            {
+                text.show_now(body, None);
+            }
+        }
+    }
+
+    /// How the checks stand, in the words that lead to their list, by the
+    /// activity read or, until then, by what the review said of merging.
+    pub(super) fn checks_mark(&self) -> Option<(Option<CheckState>, String)> {
+        let of = |state: CheckState, count: usize| {
+            let label = crate::ui_controls::check_state_label(state);
+            let said = match state {
+                CheckState::Passed | CheckState::Skipped => label.to_owned(),
+                _ => format!("{count} {label}"),
+            };
+            (Some(state), said)
+        };
+        if self.activity.read.is_some() {
+            let Some(summary) = &self.activity.summary else {
+                return Some((None, "none".to_owned()));
+            };
+            let worst = Some(summary.worst);
+            let count = self
+                .activity
+                .checks
+                .iter()
+                .filter(|check| check.state == worst);
+            return Some(of(summary.worst, count.count()));
+        }
+        let standing = self.standing()?;
+        let count = |of: fn(&Against) -> bool| standing.against.iter().filter(|it| of(it)).count();
+        let failed = count(|it| matches!(it, Against::FailedCheck(_)));
+        let running = count(|it| matches!(it, Against::RunningCheck(_)));
+        if failed > 0 {
+            Some(of(CheckState::Failed, failed))
+        } else if standing.against.contains(&Against::Checks) {
+            Some((
+                Some(CheckState::Failed),
+                crate::ui_controls::check_state_label(CheckState::Failed).to_owned(),
+            ))
+        } else if running > 0 {
+            Some(of(CheckState::Pending, running))
+        } else {
+            standing.without_checks.then(|| (None, "none".to_owned()))
+        }
+    }
+
+    /// Whether nothing failed as far as the checks were read, which may say so
+    /// before the review does, as when they run again.
+    pub(super) fn no_check_fails(&self) -> bool {
+        let fails = |check: &Check| {
+            matches!(
+                check.state,
+                Some(CheckState::Failed | CheckState::Cancelled)
+            )
+        };
+        self.activity.read.is_some() && !self.activity.checks.iter().any(fails)
+    }
+
+    /// How many comments and reviews with something to say there are.
+    pub(super) fn comment_count(&self) -> usize {
+        let said = |row: &&Row| matches!(row, Row::Said { .. });
+        self.activity.rows.iter().filter(said).count()
+    }
+
+    /// Who has it, how it is labelled and what it closes.
+    pub(super) fn facts(&self) -> Element<'static, super::Action> {
+        let body = self
+            .target
+            .as_ref()
+            .and_then(|target| target.pull_request.body.as_deref());
+        facts(self.activity.read.as_deref(), body.unwrap_or_default())
+    }
+
+    /// What a page says in place of what isn't read yet, couldn't be, or
+    /// isn't there: `none`.
+    fn unread(&self, icon: Icon, none: &'static str) -> Element<'_, super::Action> {
+        let activity = &self.activity;
+        let said = crate::ui_controls::placeholder;
+        let page = match &activity.failed {
+            _ if activity.read.is_some() => said(none).icon(icon),
+            Some(error) => said("Couldn’t read this from GitHub")
+                .icon(icon)
+                .detail(error.as_str())
+                .action(
+                    crate::ui_controls::button::secondary("Try again")
+                        .instead("Trying…", activity.loading)
+                        .on_press_maybe(
+                            (!activity.loading).then_some(super::Action::Activity(Action::Retry)),
+                        ),
+                ),
+            None => said("Loading…").icon(icon),
+        };
+        widget::container(page.height(Length::Shrink))
+            .center_x(Length::Fill)
+            .padding([space::XL, 0.0])
+            .into()
+    }
+
+    /// Every check, those most in need of attention first. The pull request may
+    /// be one of those `listed` to go through.
+    pub(super) fn checks_page(&self, listed: bool) -> Element<'_, super::Action> {
+        let activity = &self.activity;
+        let (Some(read), Some(summary)) = (&activity.read, &activity.summary) else {
+            return self.unread(Icon::Check, "No checks");
+        };
+        // The box beneath asks an agent, except while going through a list.
+        let ask = self
+            .failed_checks()
+            .filter(|_| listed && !self.no_check_fails())
+            .map(|_| {
+                crate::interaction::tooltip(
+                    crate::ui_controls::button::secondary("Ask an agent")
+                        .on_press(self.review_action(discussion_ui::Action::AskAboutChecks)),
+                    "Puts the failed checks in a chat, where you send it",
+                )
+            });
+        let head = widget::row::with_capacity(2)
+            .push(widget::container(quiet_caption(summary.label.as_str())).width(Length::Fill))
+            .push_maybe(ask)
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .padding([0.0, space::S]);
+        let mut page = widget::column::with_capacity(3)
+            .push(head)
+            .push(widget::column::with_children(
+                activity.checks.iter().map(Check::view),
+            ))
+            .spacing(space::S);
+        if read.unlisted_checks > 0
+            && let Some(target) = &self.target
+            && let Ok(all) = Url::parse(&format!("{}/checks", target.pull_request.url))
+        {
+            page = page.push(
+                list_row(
+                    Some(Icon::PopOut),
+                    format!("{} more on GitHub", read.unlisted_checks),
+                )
+                .name("Open every check on GitHub")
+                .dense()
+                .on_press(super::Action::OpenUrl(all)),
+            );
+        }
+        page.max_width(design::READABLE_MEASURE + 2.0 * space::S)
+            .into()
+    }
+
+    /// What was said and done, oldest first, on a page `width` wide.
+    pub(super) fn conversation_page(&self, width: f32) -> Element<'_, super::Action> {
+        let activity = &self.activity;
+        let Some(read) = activity.read.as_ref().filter(|_| !activity.rows.is_empty()) else {
+            return self.unread(Icon::Comment, "No comments yet");
+        };
+        let mut page = widget::column::with_capacity(activity.rows.len() + 1).spacing(space::S);
+        if read.earlier
+            && let Some(target) = &self.target
+        {
+            page = page.push(
+                crate::ui_controls::button::quiet("Earlier activity on GitHub")
+                    .on_press(super::Action::OpenUrl(target.pull_request.url.clone())),
+            );
+        }
+        for row in &activity.rows {
+            page = page.push(self.conversation_row(row, width));
+        }
+        page.max_width(design::READABLE_MEASURE + 2.0 * space::S)
+            .into()
+    }
+
+    fn conversation_row<'a>(&'a self, row: &'a Row, width: f32) -> Element<'a, super::Action> {
+        match row {
+            Row::Said {
+                id,
+                by,
+                at,
+                answer,
+                url,
+            } => {
+                let said = self.activity.texts.get(id);
+                let unseen = said.and_then(|text| {
+                    if text.leaves_out() {
+                        Some("Parts written in HTML aren't shown.")
+                    } else {
+                        text.is_blank().then_some("No visible text")
+                    }
+                });
+                let unseen = unseen
+                    .map(|said| widget::container(quiet_caption(said)).padding([0.0, space::S]));
+                let text = said.filter(|text| !text.is_blank()).map(|text| {
+                    text.view(width - 2.0 * space::S)
+                        .map(|action| super::Action::Activity(Action::Text(id.clone(), action)))
+                });
+                let head = widget::row::with_capacity(4)
+                    .push(design::heading(by.as_str()))
+                    .push_maybe(answer.map(quiet_caption))
+                    .push(widget::Space::new().width(Length::Fill))
+                    .push_maybe(when(*at).map(|at| {
+                        match url {
+                            // Its time leads to it, as on GitHub.
+                            Some(url) => widget::button::custom(at)
+                                .class(crate::sidebar::sidebar_button_style(false))
+                                .name(format!("Open what {by} said on GitHub"))
+                                .padding(0)
+                                .on_press(super::Action::OpenUrl(url.clone()))
+                                .into(),
+                            None => at,
+                        }
+                    }))
+                    .spacing(space::S)
+                    .align_y(Alignment::Center)
+                    .padding([0.0, space::S]);
+                widget::container(
+                    widget::column::with_capacity(3)
+                        .push(head)
+                        .push_maybe(text)
+                        .push_maybe(unseen)
+                        .spacing(space::XS)
+                        .width(Length::Fill),
+                )
+                .padding([space::S, 0.0])
+                .width(Length::Fill)
+                .class(design::surface(
+                    Some(design::raised),
+                    [design::RADIUS_M; 4],
+                    false,
+                ))
+                .into()
+            }
+            Row::Did {
+                icon,
+                by,
+                did,
+                at,
+                url,
+            } => {
+                let line = widget::row::with_capacity(3)
+                    .push(tinted(
+                        *icon,
+                        design::COMPACT_ICON_SIZE,
+                        design::muted_icon_color,
+                    ))
+                    .push(
+                        design::caption(format!("{by} {did}"))
+                            .class(cosmic::theme::Text::Custom(design::muted_text))
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill),
+                    )
+                    .push_maybe(when(*at))
+                    .spacing(space::S)
+                    .align_y(Alignment::Center);
+                match url {
+                    Some(url) => widget::button::custom(line)
+                        .class(crate::sidebar::sidebar_button_style(false))
+                        .name(format!("{by} {did}. Open on GitHub"))
+                        .padding([space::XXS, space::S])
+                        .width(Length::Fill)
+                        .on_press(super::Action::OpenUrl(url.clone()))
+                        .into(),
+                    None => widget::container(line)
+                        .padding([space::XXS, space::S])
+                        .into(),
+                }
+            }
+        }
+    }
+}
+
+/// Who has it, how it is labelled and what it closes besides what `body` says,
+/// in one quiet line, or more where it is narrow. As high while it is read, so
+/// that the text beneath stays where it is.
+fn facts(read: Option<&PullRequestActivity>, body: &str) -> Element<'static, super::Action> {
+    let mut facts: Vec<Element<'static, super::Action>> = Vec::new();
+    if let Some(read) = read {
+        facts.extend(label_views(&read.labels));
+        let mut said = Vec::new();
+        if !read.assignees.is_empty() {
+            let names: Vec<&str> = read.assignees.iter().map(String::as_str).collect();
+            said.push(format!("Assigned to {}", listed(&names)));
+        }
+        said.extend(reviewers_said(&read.reviewers));
+        said.extend(
+            read.milestone
+                .as_ref()
+                .map(|milestone| format!("Milestone {milestone}")),
+        );
+        facts.extend(said.into_iter().map(quiet_caption));
+        let unsaid = read
+            .closes
+            .iter()
+            .filter(|issue| !names_issue(body, issue.number));
+        facts.extend(unsaid.map(closes_view));
+    }
+    if facts.is_empty() {
+        facts.push(quiet_caption(" "));
+    }
+    widget::container(
+        widget::row::with_children(facts)
+            .spacing(space::M)
+            .align_y(Alignment::Center)
+            .wrap(),
+    )
+    .padding([0.0, space::S])
+    .into()
+}
+
+/// Whether `body` names the issue `number`, as `#41` or by its address.
+fn names_issue(body: &str, number: u64) -> bool {
+    [format!("#{number}"), format!("/issues/{number}")]
+        .iter()
+        .any(|name| {
+            body.match_indices(name.as_str()).any(|(at, _)| {
+                !body[at + name.len()..].starts_with(|next: char| next.is_ascii_digit())
+            })
+        })
+}
+
+/// An issue that merging it closes, which opens it.
+fn closes_view(issue: &Issue) -> Element<'static, super::Action> {
+    let said = quiet_caption(format!("Closes #{}", issue.number));
+    let shown: Element<'static, super::Action> = match Url::parse(&issue.url) {
+        Ok(url) => widget::button::custom(said)
+            .class(crate::sidebar::sidebar_button_style(false))
+            .name(format!("Closes #{}: {}", issue.number, issue.title))
+            .padding(0)
+            .on_press(super::Action::OpenUrl(url))
+            .into(),
+        Err(_) => said,
+    };
+    crate::interaction::tooltip(shown, issue.title.clone())
+}
+
+/// Each label with its colour, as quiet as what is said beside it.
+fn label_views(
+    labels: &[GitHubLabel],
+) -> impl Iterator<Item = Element<'static, super::Action>> + use<'_> {
+    labels.iter().map(|label| {
+        let color = label_color(&label.color);
+        let dot = widget::container(widget::Space::new().width(8.0).height(8.0)).class(
+            cosmic::theme::Container::custom(move |theme| widget::container::Style {
+                background: Some(
+                    color
+                        .unwrap_or_else(|| design::muted_icon_color(theme))
+                        .into(),
+                ),
+                border: iced::Border {
+                    radius: 4.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        );
+        let shown = widget::row::with_capacity(2)
+            .push(dot)
+            .push(quiet_caption(label.name.clone()))
+            .spacing(space::XS)
+            .align_y(Alignment::Center);
+        match label.description.clone().filter(|said| !said.is_empty()) {
+            Some(description) => crate::interaction::tooltip(shown, description),
+            None => shown.into(),
+        }
+    })
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::{super::test_support, *};
+    use crate::github::{ActivityEntry, RemoteValue};
+
+    fn did(by: &str, what: Happened) -> ActivityEntry {
+        ActivityEntry {
+            by: Some(by.into()),
+            at: "2026-10-13T00:00:00Z".into(),
+            what,
+        }
+    }
+
+    fn reviewed(state: &str, body: &str, comments: usize) -> Happened {
+        Happened::Reviewed {
+            id: format!("PRR_{state}_{comments}"),
+            state: RemoteValue(state.into()),
+            body: body.into(),
+            url: "https://github.com/o/r/pull/1".into(),
+            comments,
+            hidden: false,
+        }
+    }
+
+    fn commit() -> Happened {
+        Happened::Committed {
+            oid: "a".repeat(40),
+            headline: "fix it".into(),
+        }
+    }
+
+    fn activity(entries: Vec<ActivityEntry>) -> PullRequestActivity {
+        PullRequestActivity {
+            head_oid: "a".repeat(40),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            milestone: None,
+            reviewers: Vec::new(),
+            closes: Vec::new(),
+            checks: Vec::new(),
+            unlisted_checks: 0,
+            entries,
+            earlier: false,
+        }
+    }
+
+    #[test]
+    fn neighbouring_activity_of_one_person_is_one_line() {
+        let said = rows(&activity(vec![
+            did("ann", commit()),
+            did("ann", commit()),
+            did("ben", commit()),
+            did("cat", reviewed("COMMENTED", "", 1)),
+            did("cat", reviewed("COMMENTED", " ", 2)),
+            did("cat", reviewed("COMMENTED", "Read this first", 1)),
+            did("cat", reviewed("APPROVED", "", 0)),
+            did(
+                "ann",
+                Happened::Requested {
+                    reviewer: Some("dan".into()),
+                },
+            ),
+            did("ann", Happened::Requested { reviewer: None }),
+            did(
+                "ann",
+                Happened::Merged {
+                    into: "main".into(),
+                },
+            ),
+            did("ann", Happened::Closed),
+        ]))
+        .into_iter()
+        .map(|row| match row {
+            Row::Did { by, did, .. } => format!("{by} {did}"),
+            Row::Said { by, answer, .. } => format!("{by}: {}", answer.unwrap_or_default()),
+        })
+        .collect::<Vec<_>>();
+        assert_eq!(
+            said,
+            [
+                "ann added 2 commits",
+                "ben committed “fix it”",
+                "cat left 3 comments on the changes",
+                "cat: reviewed",
+                "cat approved",
+                "ann asked dan and a team for a review",
+                "ann merged this into main",
+            ]
+        );
+    }
+
+    pub(in crate::pull_request_review) fn nothing_said() -> PullRequestActivity {
+        PullRequestActivity {
+            head_oid: "a".repeat(40),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            milestone: None,
+            reviewers: Vec::new(),
+            closes: Vec::new(),
+            checks: Vec::new(),
+            unlisted_checks: 0,
+            entries: Vec::new(),
+            earlier: false,
+        }
+    }
+
+    #[test]
+    fn what_a_file_covers_is_read_once_it_is_back() {
+        let (state, _) = test_support::state();
+        let mut state = state.with_descriptions(true);
+        state.target = Some(test_support::target(7));
+        state.show_activity_now(nothing_said());
+        state.activity.read_from = Some(Instant::now());
+        state.selected = Some(RepoPath::parse("a.rs").unwrap());
+        drop(state.refresh_activity(true));
+        drop(state.activity_touched(None));
+        assert!(!state.activity.loading);
+        // One already under way began before what it is outdated by.
+        state.activity.loading = true;
+        let read = state.activity.asked;
+        drop(state.activity_touched(None));
+        let late = Action::Loaded {
+            generation: state.generation,
+            read,
+            result: Ok(Arc::new(nothing_said())),
+        };
+        drop(state.update(super::super::Action::Activity(late)));
+        assert!(state.activity.read_from.is_none());
+
+        drop(state.update(super::super::Action::ShowDescription(7)));
+        assert!(state.selected.is_none() && state.activity.loading);
+    }
+
+    #[test]
+    fn a_read_asked_for_with_the_review_is_not_asked_for_twice() {
+        let (state, _) = test_support::state();
+        let mut state = state.with_descriptions(true);
+        state.target = Some(test_support::target(7));
+        let began = Instant::now();
+        drop(state.refresh_activity(true));
+        let asked = state.activity.asked;
+        drop(state.activity_touched(Some(began)));
+        assert_eq!(state.activity.asked, asked);
+        // One from before may not say it.
+        drop(state.activity_touched(Some(Instant::now() + Duration::from_secs(1))));
+        assert_ne!(state.activity.asked, asked);
+    }
+
+    #[test]
+    fn a_posted_comment_leads_to_the_conversation_and_another_pull_request_to_its_description() {
+        let (state, _) = test_support::state();
+        let mut state = state.with_descriptions(true);
+        drop(state.update(super::super::Action::Open(test_support::target(1))));
+        state.show_activity_now(activity(vec![did("ann", commit())]));
+        for page in [Page::Checks, Page::Conversation, Page::Description] {
+            drop(state.update(super::super::Action::ShowPage(2, page)));
+            assert_eq!(
+                state.shown_page(),
+                Page::Description,
+                "asked of another one"
+            );
+        }
+        drop(state.update(super::super::Action::ShowPage(1, Page::Checks)));
+        assert_eq!(state.shown_page(), Page::Checks);
+        assert!(state.sections_open().is_none(), "no description is shown");
+
+        drop(state.follow_comment());
+        assert_eq!(state.shown_page(), Page::Conversation);
+        drop(state.update(super::super::Action::Open(test_support::target(2))));
+        assert_eq!(state.shown_page(), Page::Description);
+    }
+
+    #[test]
+    fn a_page_says_when_there_is_nothing_or_it_could_not_be_read() {
+        let (state, _) = test_support::state();
+        let mut state = state.with_descriptions(true);
+        state.target = Some(test_support::target(1));
+        let texts = super::super::tests::element_texts;
+        assert_eq!(texts(state.checks_page(false)), ["Loading…"]);
+        assert_eq!(state.checks_mark(), None);
+        state.activity.failed = Some("offline".into());
+        assert!(texts(state.conversation_page(600.0)).contains(&"offline".to_owned()));
+        state.show_activity_now(nothing_said());
+        assert_eq!(texts(state.checks_page(false)), ["No checks"]);
+        assert_eq!(texts(state.conversation_page(600.0)), ["No comments yet"]);
+        assert_eq!(state.checks_mark(), Some((None, "none".to_owned())));
+    }
+
+    #[test]
+    fn a_check_says_how_long_it_took() {
+        let took = |to| took(Some("2026-10-13T00:00:00Z"), Some(to));
+        assert_eq!(took("2026-10-13T00:00:48Z").as_deref(), Some("48s"));
+        assert_eq!(took("2026-10-13T00:03:05Z").as_deref(), Some("3m 5s"));
+        assert_eq!(took("2026-10-13T01:02:05Z").as_deref(), Some("1h 2m"));
+        // GitHub's date for one that never finished.
+        assert_eq!(took("0001-01-01T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn reviewers_who_approved_come_before_those_still_asked() {
+        let reviewer = |name: &str, answer| Reviewer {
+            name: Some(name.into()),
+            answer,
+        };
+        assert_eq!(
+            reviewers_said(&[
+                reviewer("ben", ReviewerAnswer::Waiting),
+                Reviewer {
+                    name: None,
+                    answer: ReviewerAnswer::Waiting
+                },
+                reviewer("cat", ReviewerAnswer::Approved),
+                reviewer("dan", ReviewerAnswer::ChangesRequested),
+            ])
+            .as_deref(),
+            Some("Approved by cat · Review asked of ben and a team")
+        );
+        assert_eq!(reviewers_said(&[]), None);
+    }
+
+    #[test]
+    fn an_issue_the_description_names_is_not_said_again() {
+        assert!(names_issue("Closes #41.", 41));
+        assert!(names_issue("See https://github.com/o/r/issues/41", 41));
+        assert!(!names_issue("Closes #412", 41));
+        assert!(!names_issue("", 41));
+    }
+}

@@ -377,7 +377,11 @@ impl Cagents {
         };
         let reviewing = pane.review.is_open();
         let described = pane.review.shows_description();
-        let asked = matches!(&action, pull_request_review::Action::ShowDescription(_));
+        let asked = matches!(
+            &action,
+            pull_request_review::Action::ShowDescription(_)
+                | pull_request_review::Action::ShowPage(..)
+        );
         // Explicit selection or dismissal supersedes deferred restoration.
         // Otherwise the next GitHub refresh can reopen a dismissed review.
         let dismissed_pending =
@@ -424,6 +428,7 @@ impl Cagents {
             pull_request_review::Action::Open(target) => Some(target.pull_request.number),
             pull_request_review::Action::OpenNumber(number)
             | pull_request_review::Action::ShowDescription(number)
+            | pull_request_review::Action::ShowPage(number, _)
             | pull_request_review::Action::ReviewChanges(number) => Some(*number),
             _ => None,
         };
@@ -928,6 +933,7 @@ fn attends(action: &pull_request_review::Action) -> bool {
             return attends(action);
         }
         Action::Description(action) => return !action.is_completion(),
+        Action::Activity(action) => return !action.is_completion(),
         Action::Discussion(action) => {
             return !matches!(
                 unfenced(action),
@@ -946,6 +952,7 @@ fn attends(action: &pull_request_review::Action) -> bool {
             | Action::Open(_)
             | Action::OpenNumber(_)
             | Action::ShowDescription(_)
+            | Action::ShowPage(..)
             | Action::ReviewChanges(_)
             | Action::Merge(_)
             | Action::Refresh

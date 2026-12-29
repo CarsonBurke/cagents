@@ -47,7 +47,7 @@ impl State {
 
     /// Where the open pull request stood when it was last read, if GitHub
     /// said. A device's review says nothing of it.
-    fn standing(&self) -> Option<&Standing> {
+    pub(super) fn standing(&self) -> Option<&Standing> {
         self.loaded_snapshot.as_ref()?.merging.as_ref()
     }
 
@@ -156,6 +156,14 @@ impl State {
         }
         let line =
             |text: String| design::caption(text).wrapping(iced::widget::text::Wrapping::Word);
+        // The row that leads to the checks says how they stand.
+        let paged = self.description.is_some();
+        let of_checks = |against: &Against| {
+            matches!(
+                against,
+                Against::FailedCheck(_) | Against::RunningCheck(_) | Against::Checks
+            )
+        };
         let failed = self.failed_checks().map_or_else(Vec::new, |standing| {
             let failed = |against: &&Against| matches!(against, Against::FailedCheck(_));
             said(
@@ -169,9 +177,20 @@ impl State {
         });
         let without_checks = self
             .standing()
-            .is_some_and(|standing| standing.held.is_none() && standing.without_checks);
+            .is_some_and(|standing| standing.held.is_none() && standing.without_checks)
+            && !paged;
         self.standing()
-            .map(|standing| said(&standing.against))
+            .map(|standing| {
+                let shown = |against: &&Against| !(paged && of_checks(against));
+                said(
+                    &standing
+                        .against
+                        .iter()
+                        .filter(shown)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                )
+            })
             .unwrap_or_default()
             .into_iter()
             .map(|against| {
@@ -297,7 +316,33 @@ mod tests {
             "About 1 check that didn't pass, in the failed checks of pull request #1:\n"
         ));
 
+        // From the page of the checks, what one writes takes them along.
+        let mut state = state.with_descriptions(true);
+        for (page, takes) in [
+            (Page::Conversation, None),
+            (Page::Checks, Some(quote.clone())),
+        ] {
+            drop(state.update(Action::ShowPage(1, page)));
+            drop(state.update_discussion(discussion_ui::Action::HandedOver(None)));
+            drop(state.take_effects());
+            drop(state.update_discussion(discussion_ui::Action::AskAgent));
+            let effects = state.take_effects();
+            let [Effect::AskAgent(ask)] = &effects[..] else {
+                panic!("{effects:?}");
+            };
+            assert_eq!(ask.about, takes);
+        }
+
+        // They run again, which the page knows before the review does.
+        state.show_activity_now(super::super::activity::tests::nothing_said());
+        drop(state.update_discussion(discussion_ui::Action::HandedOver(None)));
+        drop(state.take_effects());
+        drop(state.update_discussion(discussion_ui::Action::AskAgent));
+        let effects = state.take_effects();
+        assert!(matches!(&effects[..], [Effect::AskAgent(ask)] if ask.about.is_none()));
+
         state.agents = false;
+        state.description = None;
         assert_eq!(offers(&state), [false, false]);
     }
 

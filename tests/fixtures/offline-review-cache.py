@@ -14,6 +14,9 @@ Add --pictures, with --live, for a pull request whose description shows
 pictures of the page before and after, from a branch of the project's own
 history, as this repository's pull requests do.
 
+Add --discussed, with --live, for a pull request with comments, a review that
+asks for changes, checks in every state, labels and an issue it closes.
+
 Add --device NAME, with --live, to review it in a window on the fixture
 device NAME instead: the project is devices/NAME/home/project, made if
 missing, and the device's gh and Git load the review there. The forge is the
@@ -443,8 +446,8 @@ def write(path, content):
 
 
 def arguments(given):
-    """(live, website, pictures, device) from the command line, or a usage failure."""
-    usage = f"usage: scripts/native-evidence env python3 {sys.argv[0]} [--live [--website | --pictures] [--device NAME]]"
+    """(live, website, pictures, discussed, device) from the command line, or a usage failure."""
+    usage = f"usage: scripts/native-evidence env python3 {sys.argv[0]} [--live [--website | --pictures | --discussed] [--device NAME]]"
     device = None
     if "--device" in given:
         at = given.index("--device")
@@ -453,13 +456,74 @@ def arguments(given):
             fail(usage)
         device = given[at + 1]
         given = given[:at] + given[at + 2:]
-    if given not in ([], ["--live"], ["--live", "--website"], ["--live", "--pictures"]) or (device and not given):
+    if given not in ([], ["--live"], *(["--live", extra] for extra in ("--website", "--pictures", "--discussed"))) or (device and not given):
         fail(usage)
-    return bool(given), "--website" in given, "--pictures" in given, device
+    return bool(given), "--website" in given, "--pictures" in given, "--discussed" in given, device
+
+
+def talk_about(pr, config):
+    """Give #57 a conversation, checks in every state, labels, reviewers and
+    an issue it closes."""
+    def at(minute, second=0):
+        return f"2026-11-18T10:{minute:02}:{second:02}Z"
+
+    def run(name, conclusion, seconds, workflow="CI"):
+        done = conclusion is not None
+        number = len(pr["statusCheckRollup"]) + 1
+        pr["statusCheckRollup"].append({
+            "__typename": "CheckRun", "name": name, "status": "COMPLETED" if done else "IN_PROGRESS",
+            "conclusion": conclusion, "workflowName": workflow, "event": "pull_request",
+            "detailsUrl": f"{REMOTE}/actions/runs/570/job/{number}", "startedAt": at(12),
+            "completedAt": at(12 + seconds // 60, seconds % 60) if done else None})
+
+    run("test (ubuntu-latest)", "FAILURE", 318)
+    run("test (macos-latest)", None, 0)
+    run("lint", "SUCCESS", 48)
+    run("build", "SUCCESS", 185)
+    run("docs", "SKIPPED", 0, "Documentation")
+    pr["labels"] = [{"name": "bug", "color": "d73a4a", "description": "Something isn't working"},
+                    {"name": "area: cache", "color": "0e8a16", "description": None}]
+    pr["fixtureAssignees"] = ["octocat"]
+    pr["fixtureRequested"] = ["hubot"]
+    pr["body"] += "\nCloses #41\n"
+    write(config / "fixture-forge-issues.json", json.dumps([{
+        "number": 41, "url": f"{REMOTE}/issues/41", "title": "French visitors see the English page",
+        "state": "OPEN", "updatedAt": at(0), "author": {"login": "marie-l"}}], indent=1) + "\n")
+
+    def said(number, login, minute, body):
+        return {"id": f"IC_fixture{number}", "author": {"login": login}, "body": body, "createdAt": at(minute),
+                "url": f"{pr['url']}#issuecomment-{number}"}
+
+    pr["fixtureComments"] = [
+        said(1, "marie-l", 20, "I can still get the English page when the header is `fr-CA`. Does the key hold "
+                               "the whole tag, or only the language?"),
+        said(2, "octocat", 24, "Only the language, which is what `Accept-Language` is matched on:\n\n"
+                               "```rust\nlet language = tag.split('-').next();\n```\n\n"
+                               "I'll add a test for `fr-CA`."),
+    ]
+    pr["fixtureReviews"] = [{
+        "id": "PRR_fixture1", "author": {"login": "fixture-reviewer"}, "state": "CHANGES_REQUESTED",
+        "commit": {"oid": pr["headRefOid"]}, "submittedAt": at(31), "url": pr["url"] + "#pullrequestreview-1",
+        "body": "Close. The old entries have no locale, so they would be served to everyone until they expire.",
+        "comments": {"totalCount": 1}}]
+
+    def commit(oid, headline, minute):
+        return {"__typename": "PullRequestCommit", "commit": {
+            "oid": oid * 40, "messageHeadline": headline, "committedDate": at(minute),
+            "author": {"name": "Octo Cat", "user": {"login": "octocat"}}}}
+
+    pr["fixtureTimeline"] = [
+        commit("c", "Key the response cache by locale", 2), commit("d", "Say so in the docs", 4),
+        {"__typename": "ReviewRequestedEvent", "actor": {"login": "octocat"}, "createdAt": at(6),
+         "requestedReviewer": {"login": "fixture-reviewer"}},
+        {"__typename": "ReviewRequestedEvent", "actor": {"login": "octocat"}, "createdAt": at(6),
+         "requestedReviewer": {"login": "hubot"}},
+        {"__typename": "HeadRefForcePushedEvent", "actor": {"login": "octocat"}, "createdAt": at(35)},
+    ]
 
 
 def main():
-    live, website, pictures, device = arguments(sys.argv[1:])
+    live, website, pictures, discussed, device = arguments(sys.argv[1:])
     fixture = os.environ.get("CAGENTS_EVIDENCE_FIXTURE")
     if not fixture:
         fail("run it in a native-evidence fixture: scripts/native-evidence env python3 " + sys.argv[0])
@@ -515,6 +579,8 @@ def main():
             pr["title"] = "Show overdue invoices first"
             pr["body"] = PICTURED.format(before=f"{at}/invoices-before.png?raw=true",
                                          after=f"{at}/invoices-after.png?raw=true")
+        if discussed:
+            talk_about(pr, config)
         if not website:
             pr["fixtureReviewThreads"] = [{
                 "id": "PRRT_fixture57",

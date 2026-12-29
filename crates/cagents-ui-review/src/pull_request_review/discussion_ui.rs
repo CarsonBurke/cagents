@@ -1499,6 +1499,7 @@ impl State {
                 self.discussion.busy = false;
                 self.discussion.confirmation = None;
                 let applied = outcome == Outcome::Applied;
+                let commented = applied && self.discussion.sent == Some(cache::Sent::Comment);
                 // A comment that wasn't posted is still there to be written.
                 let returns_to = self
                     .discussion
@@ -1612,6 +1613,11 @@ impl State {
                     let submit = self.question_ids.submit.clone();
                     self.effects.push(Effect::CatchKeyboard(Some(submit)));
                 }
+                let shown = if commented {
+                    self.follow_comment()
+                } else {
+                    ActionTask::none()
+                };
                 if self.target.as_ref().is_some_and(|target| {
                     self.api
                         .polling_ready(&target.repository.authority(), applied)
@@ -1620,7 +1626,7 @@ impl State {
                     let load = self.start_load();
                     self.notice_survives_load = Some(self.load_generation);
                     self.discussion.returns_to = returns_to;
-                    return load;
+                    return ActionTask::batch([shown, load]);
                 }
                 if applied && self.target.is_some() {
                     self.arm_review_catch_up(Instant::now());
@@ -1629,6 +1635,7 @@ impl State {
                 self.effects.extend(returns_to);
                 self.refreshing = false;
                 self.load_started = None;
+                return shown;
             }
             Action::Settle { arrived } if !self.discussion.busy => {
                 self.mark_draft_cache_dirty();
@@ -1778,6 +1785,7 @@ impl State {
                     self.effects.push(Effect::AskAgent(AgentAsk {
                         target: target.clone(),
                         text: self.discussion.comment.text(),
+                        about: self.failure_shown(),
                     }));
                 }
             }
@@ -2531,10 +2539,14 @@ impl State {
             &self.discussion.comment
         };
         let selected = content.selection_span().selection.is_some();
+        let about_failure = self.shows_failure();
         let editor = crate::ui_controls::field::editor("Comment", content)
             .id(id)
             .placeholder(match answering.list {
                 Some(_) => "Say what its agent should change, or press Enter to go on",
+                None if about_failure => {
+                    "Write a comment, or what an agent should do about the failure"
+                }
                 None => "Write a comment, or what an agent should do",
             })
             .height(COMMENT_BOX_HEIGHT);
@@ -2590,8 +2602,12 @@ impl State {
                 crate::ui_controls::button::secondary("Ask an agent")
                     .instead("Opening…", self.discussion.asking)
                     .on_press_maybe(ask),
-                crate::interaction::RichTip::new("Puts this in a chat, where you send it")
-                    .shortcut(SEND_KEYS),
+                crate::interaction::RichTip::new(if about_failure {
+                    "Puts this and what failed in a chat, where you send it"
+                } else {
+                    "Puts this in a chat, where you send it"
+                })
+                .shortcut(SEND_KEYS),
             );
             popup_actions(ask, post)
         };
@@ -2607,6 +2623,20 @@ impl State {
         }
         let element: Element<'_, Action> = rows.push(actions).into();
         Some(element.map(|action| self.review_action(action)))
+    }
+
+    /// Whether the page is on checks that failed.
+    fn shows_failure(&self) -> bool {
+        self.shows_description()
+            && self.shown_page() == super::Page::Checks
+            && self.failed_checks().is_some()
+            && !self.no_check_fails()
+    }
+
+    /// What failed, quoted for an agent, while the page is on it.
+    fn failure_shown(&self) -> Option<String> {
+        let target = self.target.as_ref().filter(|_| self.shows_failure())?;
+        Some(quotation::failed_checks(self.failed_checks()?, target))
     }
 
     /// GitHub accepts no new comment into a pending review of an older head.

@@ -38,6 +38,10 @@
 #       what it said, or `refused` or `limited` before what GitHub didn't do.
 #       fixtureComments are the comments on the pull request itself, in the
 #       shape of the review query's nodes. Posting one adds it here.
+#       fixtureTimeline are other nodes of its timeline, in the shape of the
+#       activity query's, which the comments and reviews join by when they
+#       were made. fixtureAssignees and fixtureRequested are logins, and
+#       fixtureUnlistedChecks counts checks past the ones GitHub listed.
 #       fixtureCommits lists its commits' IDs, oldest first, or else it has
 #       only its head.
 #   home/.config/fixture-forge-base-checks.json  An array of checks in the
@@ -68,6 +72,8 @@
 #       read by the daemon fails; the windows' reads still answer.
 #   home/.config/fixture-forge-discussion-error  What gh says on stderr
 #       when loading discussion, while the review context and files still load.
+#   home/.config/fixture-forge-activity-error  What gh says on stderr when
+#       loading a pull request's checks and conversation.
 #   home/.config/fixture-forge-comment-error  GitHub's words as it refuses a
 #       comment on a pull request.
 #   home/.config/fixture-forge-viewed-error  GitHub's words as it refuses to
@@ -598,15 +604,48 @@ review_read() {
                 exit 1
             fi
             ;;
+        activity)
+            if [ -f "$config/fixture-forge-activity-error" ]; then
+                cat -- "$config/fixture-forge-activity-error" >&2
+                exit 1
+            fi
+            ;;
     esac
     check_seed
+    known_issues=$issues
+    [ -f "$known_issues" ] || known_issues=/dev/null
     found=$(seeded "$owner/$name" | jq -c --argjson number "${number:-0}" '
         first(.[] | select(.number == $number and (.fixtureReviewFiles | type) == "array")) // empty')
     if [ -z "$found" ]; then
         review_not_found
     fi
     ! "$include" || headers '200 OK' graphql
-    printf '%s\n' "$found" | jq -c --arg login "$login" --arg section "$review_section" --argjson offset "${cursor:-0}" "$checks_jq$threads_jq"'
+    printf '%s\n' "$found" | jq -c --arg login "$login" --arg section "$review_section" --argjson offset "${cursor:-0}" \
+        --slurpfile issues "$known_issues" "$checks_jq$threads_jq$closes_jq"'
+        def timeline:
+            .updatedAt as $updated
+            | [(.fixtureComments // [] | .[] | {__typename: "IssueComment", isMinimized: false} + .),
+               (.fixtureReviews // [] | .[]
+                | {__typename: "PullRequestReview", body: "", submittedAt: $updated, isMinimized: false,
+                   comments: {totalCount: 0}} + .),
+               (.fixtureTimeline // [] | .[])]
+            | sort_by(.createdAt // .submittedAt // .commit.committedDate);
+        def activity:
+            (.url | sub("/pull/[0-9]+$"; "/issues/") | ascii_downcase) as $prefix
+            | closes as $closed
+            | {number, url, headRefOid, labels: {nodes: (.labels // [])}, milestone: null,
+               assignees: {nodes: (.fixtureAssignees // [] | map({login: .}))},
+               reviewRequests: {nodes: (.fixtureRequested // [] | map({requestedReviewer: {login: .}}))},
+               latestOpinionatedReviews: {nodes: (.fixtureReviews // []
+                    | map(select(.state | IN("COMMENTED", "PENDING") | not)) | group_by(.author.login) | map(last))},
+               closingIssuesReferences: {nodes: ($issues[0] // []
+                    | map(select((.url | ascii_downcase | startswith($prefix))
+                        and (.number as $number | any($closed[]; . == $number)))))},
+               commits: {nodes: [{commit: {statusCheckRollup:
+                    (if (.statusCheckRollup // [] | length) == 0 then null
+                     else (.fixtureUnlistedChecks // 0) as $more
+                        | {contexts: (.statusCheckRollup | contexts(0) | .totalCount += $more)} end)}}]},
+               timelineItems: (timeline | {nodes: .[-60:], pageInfo: {hasPreviousPage: (length > 60)}})};
         def checkout_head:
             {headRefName, headRefOid, maintainerCanModify: false,
              headRef: (if .fixtureHeadBranchDeleted then null else {name: .headRefName} end),
@@ -642,6 +681,8 @@ review_read() {
             {files: files}
          elif $section == "reviewThreads" then
             {reviewThreads: connection(.fixtureReviewThreads // [] | map(seen_thread); null)}
+         elif $section == "activity" then
+            activity
          elif $section == "reviews" then
             {reviews: connection(.fixtureReviews // [] | map({viewerDidAuthor: (.author.login == $login)} + .); null)}
          elif $section == "comments" then
@@ -1350,6 +1391,7 @@ api() {
                              else {contexts: ($checks | contexts(0))} end)}]}}},
                         pullRequest: {commits: {nodes: []}}}}}'
                 ;;
+            'query CagentsPullRequestActivity('*) review_read activity ;;
             'query('*'pullRequest(number:$number){headRefName headRefOid maintainerCanModify '*) review_read checkout ;;
             'query('*'pullRequest(number:$number){'*'reviews(first:10,'*) review_read context ;;
             'query('*'pullRequest(number:$number){...Reviewed}'*) review_read context ;;

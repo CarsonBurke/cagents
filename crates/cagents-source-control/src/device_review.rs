@@ -6,9 +6,10 @@ use super::{answer_repository, predates_request};
 use cagents::chat_pictures::{CommittedPicture, Unread};
 use cagents::github::{
     AddReviewThreadRequest, GitHubError, GitHubReviewApi, GitHubService, ListPullRequestsRequest,
-    PendingReview, PullRequest, PullRequestComment, PullRequestConversation, PullRequestFilePage,
-    PullRequestFiles, PullRequestPage, PullRequestReviewThread, ReplyToThreadRequest,
-    ReviewContext, ReviewMutationOutcome, ReviewRefresh, SubmitReviewRequest, SubmittedReview,
+    PendingReview, PullRequest, PullRequestActivity, PullRequestComment, PullRequestConversation,
+    PullRequestFilePage, PullRequestFiles, PullRequestPage, PullRequestReviewThread,
+    ReplyToThreadRequest, ReviewContext, ReviewMutationOutcome, ReviewRefresh, SubmitReviewRequest,
+    SubmittedReview,
     polling::{self, RateLimit},
     review_requests,
 };
@@ -363,6 +364,19 @@ impl GitHubReviewApi for DeviceReview {
             cancellation,
             answer!(Conversation),
         )
+    }
+
+    fn activity(
+        &self,
+        key: &PullRequestKey,
+        cancellation: &CancellationToken,
+    ) -> Result<PullRequestActivity, GitHubError> {
+        self.forge(
+            ReviewOperation::Activity(key.clone()),
+            cancellation,
+            answer!(Activity),
+        )
+        .map(|activity| *activity)
     }
 
     fn start_review(

@@ -168,6 +168,7 @@ fn each_operation_runs_the_services_own_commands() {
             cursor: Some(HOSTILE.into()),
         },
         ReviewOperation::Conversation(key(7)),
+        ReviewOperation::Activity(key(7)),
         ReviewOperation::PullRequest(key(7)),
         ReviewOperation::SearchPullRequests {
             repository: repository(),

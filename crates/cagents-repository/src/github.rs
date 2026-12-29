@@ -25,6 +25,7 @@ use crate::{
 };
 use cagents_os::credentials::without_credentials;
 
+mod activity;
 mod authored;
 mod base_checks;
 mod branch_heads;
@@ -46,6 +47,7 @@ mod review_refresh;
 pub mod review_requests;
 mod sidebar;
 mod work;
+pub use activity::{ActivityEntry, Happened, PullRequestActivity, Reviewer, ReviewerAnswer};
 pub use authored::AuthoredPullRequests;
 pub use base_checks::{BaseChecks, OnBase};
 pub use branch_heads::{BRANCH_HEAD_BATCH, BranchHead, BranchPullRequest};
@@ -1537,6 +1539,17 @@ pub trait GitHubReviewApi: Send + Sync {
         key: &PullRequestKey,
         cancellation: &CancellationToken,
     ) -> Result<PullRequestConversation, GitHubError>;
+
+    /// Its conversation, checks and links, which nothing else waits for.
+    fn activity(
+        &self,
+        _key: &PullRequestKey,
+        _cancellation: &CancellationToken,
+    ) -> Result<PullRequestActivity, GitHubError> {
+        Err(GitHubError::Inspection(
+            "The conversation is unavailable with this review service".into(),
+        ))
+    }
 
     /// Creates the viewer's pending review; fails at the forge if one exists.
     fn start_review(
@@ -3589,6 +3602,14 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
         cancellation: &CancellationToken,
     ) -> Result<PullRequestConversation, GitHubError> {
         GitHubService::conversation(self, key, cancellation)
+    }
+
+    fn activity(
+        &self,
+        key: &PullRequestKey,
+        cancellation: &CancellationToken,
+    ) -> Result<PullRequestActivity, GitHubError> {
+        self.pull_request_activity(key, cancellation)
     }
 
     fn start_review(
