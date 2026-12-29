@@ -56,7 +56,7 @@ pub(crate) fn set_default(
         let current = identity(account);
         if account.registry_key().and_then(|key| registry.find(key))
             .zip(current).is_some_and(|(registered, current)| registered.conflicts_with(current)) {
-            return Err("The account reports a different login; review it in Accounts before choosing a default".into());
+            return Err("The account reports a different login; review it in Accounts before new chats use it".into());
         }
         let home = account.resolved_home();
         for other in accounts.iter().filter(|other| other.provider == provider && other.id() != *id) {

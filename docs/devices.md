@@ -124,7 +124,7 @@ projects the device's chats [trust](user-guide.md#trust-a-project-in-chats). If
 the device can't be reached, or runs a cagents too old to be asked, it says so,
 and **Chosen on DEVICE**.
 Under **Settings → Accounts**, provider switches and usage display are also
-local preferences. Provider availability, default accounts, and sign-ins
+local preferences. Provider availability, the accounts new chats use, and sign-ins
 belong to the device named in the window. **Open Accounts** shows that device's
 accounts.
 

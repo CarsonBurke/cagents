@@ -97,56 +97,48 @@ pub(super) fn launch_description<'a>(
             .iter()
             .map(|when| ("Also", trigger_in_full(when, calendar))),
     );
-    facts.extend([
-        (
-            "Runs in",
-            match &definition.when {
-                // As the automation's page says it.
-                When::StewardQueue { scope, .. } => format!(
-                    "Each item's worktree. One without a worktree runs in {place}{}",
-                    match scope {
-                        PromptScope::Everywhere => ", or in its own project's folder",
-                        PromptScope::Project => "",
-                    }
-                ),
-                _ => place.into_owned(),
-            },
-        ),
-        (
-            "Agent",
-            format!(
-                "{}{} · Account: {account}",
-                provider_index(agent.provider).map_or(agent.provider.label(), |index| {
-                    AUTOMATION_PROVIDERS[index].label()
-                }),
-                // Its own defaults go without saying.
-                [&agent.model, &agent.reasoning_effort]
-                    .into_iter()
-                    .flatten()
-                    .map(|chosen| format!(" · {chosen}"))
-                    .collect::<String>(),
-            ),
-        ),
-        (
-            "Permissions",
-            format!(
-                "{}. {}",
-                permission_label(agent.provider, agent.permission_mode.as_deref()),
-                if definition.when.answers_prompts() {
-                    "It can read files but change nothing.".to_owned()
-                } else {
-                    permission_effect(
-                        agent.provider,
-                        agent.permission_mode.as_deref(),
-                        while_asking(
-                            definition.when.stewards(),
-                            matches!(definition.when, When::PullRequestMerged { .. }),
-                        ),
-                    )
+    facts.push((
+        "Runs in",
+        match &definition.when {
+            // As the automation's page says it.
+            When::StewardQueue { scope, .. } => format!(
+                "Each item's worktree. One without a worktree runs in {place}{}",
+                match scope {
+                    PromptScope::Everywhere => ", or in its own project's folder",
+                    PromptScope::Project => "",
                 }
             ),
+            _ => place.into_owned(),
+        },
+    ));
+    let account_at = facts.len();
+    // Its own defaults go without saying.
+    facts.extend(agent.model.clone().map(|model| ("Model", model)));
+    facts.extend(agent.reasoning_effort.as_deref().map(|effort| {
+        (
+            "Effort",
+            crate::launch_form::effort_label(effort).into_owned(),
+        )
+    }));
+    facts.push((
+        "Permissions",
+        format!(
+            "{}. {}",
+            permission_label(agent.provider, agent.permission_mode.as_deref()),
+            if definition.when.answers_prompts() {
+                "It can read files but change nothing.".to_owned()
+            } else {
+                permission_effect(
+                    agent.provider,
+                    agent.permission_mode.as_deref(),
+                    while_asking(
+                        definition.when.stewards(),
+                        matches!(definition.when, When::PullRequestMerged { .. }),
+                    ),
+                )
+            }
         ),
-    ]);
+    ));
     if definition.session_mode == SessionMode::Reuse {
         facts.push((
             "Chat",
@@ -201,26 +193,55 @@ pub(super) fn launch_description<'a>(
         "Instructions",
         shown.unwrap_or_else(|| definition.prompt.clone()),
     ));
-    widget::column::with_children(facts.into_iter().map(|(name, value)| {
-        widget::row::with_children(vec![
-            widget::container(
-                crate::design::body(name)
-                    .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
-            )
-            .width(Length::Fixed(FACT_NAME_WIDTH))
-            .into(),
+    let mut rows = facts
+        .into_iter()
+        .map(|(name, value)| {
             // A command can go on without a place to break, and nothing of it
             // may run past the edge.
-            crate::design::body(value)
+            let value = crate::design::body(value)
                 .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
-                .width(Length::Fill)
-                .into(),
-        ])
-        .spacing(space::M)
+                .width(Length::Fill);
+            fact(name, value.into())
+        })
+        .collect::<Vec<_>>();
+    let account = crate::design::body(account).width(Length::Fill);
+    rows.insert(
+        account_at,
+        fact("Account", beside_provider(agent.provider, account.into())),
+    );
+    widget::column::with_children(rows)
+        .spacing(space::S)
+        .width(Length::Fill)
         .into()
-    }))
+}
+
+/// One of an automation's settings, by name.
+fn fact<'a>(name: &'static str, value: Element<'a, Action>) -> Element<'a, Action> {
+    widget::row::with_children(vec![
+        widget::container(
+            crate::design::body(name).class(cosmic::theme::Text::Custom(crate::design::muted_text)),
+        )
+        .width(Length::Fixed(FACT_NAME_WIDTH))
+        .into(),
+        value,
+    ])
+    .spacing(space::M)
+    .into()
+}
+
+/// What is said of an account, after the icon of the provider it signs in to.
+pub(super) fn beside_provider<'a>(
+    provider: Provider,
+    said: Element<'a, Action>,
+) -> Element<'a, Action> {
+    let icon = widget::icon(crate::ui_controls::provider_icon(provider))
+        .size(crate::design::LEADING_ICON_SIZE);
+    widget::row::with_children(vec![
+        crate::ui_controls::labelled(icon, provider.label()),
+        said,
+    ])
     .spacing(space::S)
-    .width(Length::Fill)
+    .align_y(cosmic::iced::Alignment::Center)
     .into()
 }
 

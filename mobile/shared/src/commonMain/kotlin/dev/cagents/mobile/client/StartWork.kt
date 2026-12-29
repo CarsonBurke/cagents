@@ -962,14 +962,11 @@ fun StartAccount.standing(now: Long): String? = listOfNotNull(
 private val StartAccount.out: Boolean get() = signedOut || limited
 
 /**
- * What leaving the account to the computer is called, as on the computer: "Default (Personal)" where the person has a
- * default account, by name while that takes the work, and "Automatic" where the one with the most room does.
+ * What leaving the account to the computer is called, as on the computer: "Auto", with the account the person chose
+ * for new work while that takes it, as in "Auto (Personal)".
  */
 val ResolvedStart.automaticAccountLabel: String
-    get() = when {
-        provider?.preferredAccount == null -> "Automatic"
-        else -> preferredAccount?.takeIf { !it.out }?.let { "Default (${it.label})" } ?: "Default"
-    }
+    get() = preferredAccount?.takeIf { !it.out }?.let { "Auto (${it.label})" } ?: "Auto"
 
 /** What leaving the account to the computer means now. */
 val ResolvedStart.automaticAccountDetail: String

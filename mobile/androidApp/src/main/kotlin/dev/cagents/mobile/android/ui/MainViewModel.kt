@@ -893,7 +893,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
                 _messages.trySend(ShortMessage("Couldn't undo that while another choice is being saved. Choose the account in Usage."))
             }
         }, explain = { e ->
-            if (mayHaveBeenDone(e)) "The answer was lost, so the default account may have changed. Look at which one it is before you choose again." else explain(e)
+            if (mayHaveBeenDone(e)) "The answer was lost, so new chats may already use another account. Look at which one before you choose again." else explain(e)
         }) { made = reading.choose(choice) }
     }
 

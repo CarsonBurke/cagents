@@ -65,7 +65,7 @@ the window, and your agents keep working.
 
 | | |
 | --- | --- |
-| ![Claude Code's accounts on Automatic, with their weekly usage history](website/src/screens/accounts-dark.webp) | ![A token refresh fix and its diff in chat](website/src/screens/agents-dark.webp) |
+| ![Claude Code's accounts on Auto, with their weekly usage history](website/src/screens/accounts-dark.webp) | ![A token refresh fix and its diff in chat](website/src/screens/agents-dark.webp) |
 | Compare accounts and choose where new chats start | See an edit in chat |
 | ![A chat about an empty cart beside the working-tree diff](website/src/screens/review-dark.webp) | ![Active branches and agent status in the Work board](website/src/screens/worktrees-dark.webp) |
 | Review the diff beside the chat | Check active work across projects |

@@ -2713,7 +2713,7 @@ impl Cagents {
         }
         entries.push((
             "Open Accounts".into(),
-            "Sign in, usage and defaults".into(),
+            "Sign in, see usage and choose what new chats use".into(),
             Message::AccountUi(account_ui::Action::OpenPane),
         ));
         entries.extend(SettingsCategory::listed().map(|page| {

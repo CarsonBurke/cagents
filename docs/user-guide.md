@@ -1746,11 +1746,11 @@ removed in the meantime, the form says so, and saving once more adds it as a new
 one. An automation you open from a chat while another is being saved or changed
 opens once that is done.
 
-**Account** is where you choose the agent, and which of its accounts runs use. With
-**any account**, cagents picks each run's account by the usage each has left. Your
-default account, if you set one, comes first until it is out
-of usage or signed out. If an account is set for the project, every new chat
-uses that one. When runs [keep one chat](#keep-one-chat-across-runs), that chat
+**Account** is where you choose the agent, by its icon, and which of its accounts runs
+use. With **Auto**, a run uses the account set for its project, if there is one. Next
+comes the account you chose for new chats under **Settings → Accounts**, until it is out
+of usage or signed out. Otherwise cagents picks each run's account by the usage each has
+left. When runs [keep one chat](#keep-one-chat-across-runs), that chat
 keeps the account it is on. Choose an account to keep every run on it. A line
 under the account says so where runs may still move, as they can for automations
 saved by an older cagents; choose the account again there to keep every run on it.
@@ -1874,10 +1874,10 @@ by you, press **Enable**: the button there is **Use this folder**, which leaves 
 paused. An automation that answers permission prompts stays on, but its runs fail
 until you press **Use this folder**. Agents can't confirm a folder.
 
-A run moves to another account only where the automation uses **any account**, or it
-was saved by an older cagents on your default account, and its project has no account
-of its own. Any other waits for the account you chose. To
-use another for a run yet to start, press **Cancel run**, choose **any account**, then press
+A run moves to another account only where the automation uses **Auto**, or it
+was saved by an older cagents on the account your new chats used, and its project has no
+account of its own. Any other waits for the account you chose. To
+use another for a run yet to start, press **Cancel run**, choose **Auto**, then press
 **Run now**. A run's page says which account it went to and why. A run that was
 stopped continues in the same chat with a short prompt saying what happened; its own
 prompt is never sent twice.
@@ -2311,8 +2311,8 @@ with its own model, reasoning effort and permissions. The instructions can be
 plain words: the agent is also given the pull request or issue it runs on and
 what you typed for it. To place those yourself, as a slash command needs,
 write a name such as `{{pr.url}}` or `{{input}}`; the editor lists the ones a
-command can use. **Automatic**
-accounts lets the background service pick the account with the most usage to spare for
+command can use. **Auto**
+under **Accounts** lets the background service pick the account with the most usage to spare for
 the time left in its window; you can pin it to chosen accounts instead, and it
 then picks among those. An account whose usage for the command's model is used
 up is passed over, and so is one that would charge you beyond its plan, that
@@ -3039,9 +3039,9 @@ what isn't used or who pays, and
 details. cagents never keeps or shows a credential's value.
 
 An account whose own `settings.json` sets a key says **Uses an API key** in place of its
-limits. **Automatic** starts new work on a plan with room first, and on the agent's
+limits. **Auto** starts new work on a plan with room first, and on the agent's
 own login where no plan has any, also if that may bill each use. If that login, or the
-account you made the default, was never set up or is signed out, an account with a key
+account you chose for new chats, was never set up or is signed out, an account with a key
 takes the work; if it has only used up its limits, the work waits for the reset. It
 never moves work under way to one unless you chose it.
 
@@ -3105,7 +3105,7 @@ the row has the same login as another one in conflict, settle that one.
 For an unchanged **Same login** row, its menu offers **Archive duplicate**.
 This hides the extra account from choices without signing out or deleting its
 credentials, history, or files. Saved chats keep their original home;
-defaults move to the login that stays. Archived accounts are listed under
+new chats that used it use the login that stays. Archived accounts are listed under
 **Archived** at the end of the pane, each with its last known login and its home.
 **Restore** lists one again with its saved chats. `cagents account list --archived` lists
 them too. You can't add a login that is already listed.

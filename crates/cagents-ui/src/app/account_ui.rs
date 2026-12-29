@@ -3685,20 +3685,17 @@ impl StartsNewWork {
         &self.account == id && self.default.as_ref() != Some(id)
     }
 
-    /// `id`'s tag and what it means, if it is the default or new work
-    /// starts on it.
-    pub(super) fn tag(&self, id: &AccountId) -> Option<(&'static str, &'static str)> {
-        const USED: &str = "Used for new chats";
+    /// What `id` has to do with new work, if the reader chose it for that or
+    /// new work starts on it.
+    pub(super) fn why(&self, id: &AccountId) -> Option<&'static str> {
         let used = &self.account == id;
         match &self.default {
             // The daemon compares every account when a conversation starts, so
             // only a terminal is sure to start here.
-            None => used.then_some((
-                "Automatic",
-                "cagents picks the account for each new chat by what every account has left. Terminals start on this one until it runs out. Set an account as the default to start on it first.",
-            )),
-            Some(default) if default == id => Some((
-                "Default",
+            None => used.then_some(
+                "cagents picks the account for each new chat by what every account has left. Terminals start on this one until it runs out.",
+            ),
+            Some(default) if default == id => Some(
                 if used {
                     "New chats start on this account. While it is out, they start on another."
                 } else if self.default_signed_out {
@@ -3706,15 +3703,14 @@ impl StartsNewWork {
                 } else {
                     "This account is out, so new chats start on another until it has usage again."
                 },
-            )),
-            Some(_) => used.then_some((
-                USED,
+            ),
+            Some(_) => used.then_some(
                 if self.default_signed_out {
-                    "Your default account isn't signed in, so new chats start here until it is."
+                    "The account you chose for new chats isn't signed in, so they start here until it is."
                 } else {
-                    "Your default account is out, so new chats start here until it has usage again."
+                    "The account you chose for new chats is out, so they start here until it has usage again."
                 },
-            )),
+            ),
         }
     }
 
@@ -3724,8 +3720,7 @@ impl StartsNewWork {
         self.default
             .as_ref()
             .is_some_and(|default| default != &self.account)
-            .then(|| self.tag(id))?
-            .map(|(_, why)| why)
+            .then(|| self.why(id))?
     }
 }
 

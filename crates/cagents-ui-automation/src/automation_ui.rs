@@ -1700,8 +1700,8 @@ impl Draft {
         }
     }
 
-    /// The agents offered with their accounts, by what each is called: any
-    /// account first, then each of its own.
+    /// The accounts offered, by what each is called beside its agent's icon:
+    /// for each agent, cagents' choice first, then each of its own.
     fn agent_choices(
         &self,
         turned_off: &BTreeSet<Provider>,
@@ -1709,27 +1709,16 @@ impl Draft {
         let mut choices = Vec::new();
         for index in self.offered_providers(turned_off) {
             let provider = provider(index);
-            let agent = provider.label();
-            let listed = self
-                .accounts
-                .iter()
-                .enumerate()
-                .filter(|(_, account)| account.provider == provider)
-                .collect::<Vec<_>>();
-            choices.push((
-                if listed.is_empty() {
-                    agent.to_owned()
-                } else {
-                    format!("{agent} · any account")
-                },
-                (index, DraftAccount::Auto),
-            ));
-            choices.extend(listed.into_iter().map(|(account, choice)| {
-                (
-                    format!("{agent} · {}", choice.label),
-                    (index, DraftAccount::Listed(account)),
-                )
-            }));
+            choices.push((AUTO.to_owned(), (index, DraftAccount::Auto)));
+            choices.extend(
+                self.accounts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, account)| account.provider == provider)
+                    .map(|(account, choice)| {
+                        (choice.label.clone(), (index, DraftAccount::Listed(account)))
+                    }),
+            );
         }
         choices
     }

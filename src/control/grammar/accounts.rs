@@ -45,7 +45,7 @@ pub enum AccountCommand {
     },
     /// Choose the account for new chats.
     Default {
-        /// Provider whose default changes. OMP accepts automatic only.
+        /// Provider whose new chats it is for. OMP accepts automatic only.
         #[arg(value_parser = super::agents::parse_provider)]
         provider: crate::agent::Provider,
         /// An account of that provider, by email, label, the part of its email before @, or ID; or automatic.
@@ -78,7 +78,7 @@ pub enum AccountCommand {
     },
     /// List accounts with their plan and what is left of each.
     #[command(
-        after_help = "One row per active account, and the one you run on even if it is archived: its provider and name, default and current markers, plan, and the window that limits it most, with what is left and when it resets. Plans and usage limits are the selected background service's last reading; nothing is probed, so an account it has not read shows unknown. For every window, resets and extra usage, use account info.\n\nEvery command takes an account by its email or label as listed here, by the part of its email before @ (plan1 for plan1@example.com), after its provider where two providers share it (claude/plan1), or by its ID. A name that matches no account, or more than one, is refused with the accounts it could mean."
+        after_help = "One row per active account, and the one you run on even if it is archived: its provider and name, whether new chats use it (default) and whether you run on it (current), plan, and the window that limits it most, with what is left and when it resets. Plans and usage limits are the selected background service's last reading; nothing is probed, so an account it has not read shows unknown. For every window, resets and extra usage, use account info.\n\nEvery command takes an account by its email or label as listed here, by the part of its email before @ (plan1 for plan1@example.com), after its provider where two providers share it (claude/plan1), or by its ID. A name that matches no account, or more than one, is refused with the accounts it could mean."
     )]
     List {
         /// Limit rows to claude, codex, agy, muse, or omp; never probe its CLI.

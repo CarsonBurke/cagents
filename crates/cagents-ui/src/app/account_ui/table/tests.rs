@@ -1950,9 +1950,9 @@ fn removal_menu_warns_for_default_account_and_shows_plan_failure_reason() {
     let texts = collect(&app, &managed, project);
     assert!(
         texts.iter().any(|text| {
-            text.contains("This is your default Codex account.")
-                && text.contains("New chats will use")
-                && text.contains("It is also the account for cagents.")
+            text.starts_with(
+                "New Codex chats use this account, and cagents is set to it. They will use ",
+            )
         }),
         "{texts:?}"
     );
@@ -1968,9 +1968,7 @@ fn removal_menu_warns_for_default_account_and_shows_plan_failure_reason() {
     let texts = collect(&app, &managed, None);
     assert!(
         texts.iter().any(|text| {
-            text.contains("This is your default Codex account.")
-                && text.contains("choose among your remaining accounts automatically")
-                && text.contains("1 project")
+            text == "New Codex chats use this account, and 1 project is set to it. They will go back to Auto, which picks one of your other accounts."
         }),
         "{texts:?}"
     );
@@ -2793,7 +2791,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
     ] {
         assert!(shown.contains(&label), "{label}: {shown:?}");
     }
-    // A screen reader hears radio buttons, with Automatic checked and
+    // A screen reader hears radio buttons, with Auto checked and
     // the account it chose saying so.
     let automatic_name = format!(
         "Choose the {} account automatically",
@@ -2831,7 +2829,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         (false, None)
     );
     let shown = texts(&app);
-    assert!(shown.contains(&"Automatic".to_owned()), "{shown:?}");
+    assert!(shown.contains(&"Auto".to_owned()), "{shown:?}");
     // The choice is the radio, not a badge beside a name.
     for badge in ["Default", "Used for new chats", "Most to spare"] {
         assert!(!shown.contains(&badge.to_owned()), "{badge}: {shown:?}");
@@ -2847,10 +2845,10 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         "{chosen:?}"
     );
 
-    // The status bar's list puts "Automatic" on the provider heading and uses
+    // The status bar's list puts "Auto" on the provider heading and uses
     // the short account name ("Own login") without repeating the provider.
     let list = rendered_texts(app.account_popover_content(), 360.0);
-    assert!(list.contains(&"Automatic".to_owned()), "{list:?}");
+    assert!(list.contains(&"Auto".to_owned()), "{list:?}");
     assert!(!list.contains(&"Default".to_owned()), "{list:?}");
     assert!(!list.contains(&"Managed account".to_owned()), "{list:?}");
     assert!(!list.contains(&"Linked account".to_owned()), "{list:?}");
@@ -2892,7 +2890,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         "{offered:?}"
     );
 
-    // A default the reader chose is their choice, and Automatic is not.
+    // A default the reader chose is their choice, and Auto is not.
     let mut registry = app.account_ui.registry.clone();
     registry.set_default(&app.account_ui.account(&first).unwrap().account);
     app.account_ui.set_registry(registry);
@@ -2929,7 +2927,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
     );
     let list = rendered_texts(app.account_popover_content(), 360.0);
     assert!(list.contains(&"New chats".to_owned()), "{list:?}");
-    assert!(!list.contains(&"Automatic".to_owned()), "{list:?}");
+    assert!(!list.contains(&"Auto".to_owned()), "{list:?}");
     let chosen = accessible(details(&app, &first), iced::Size::new(360.0, 900.0));
     assert!(
         !chosen.iter().any(|(label, _, _)| *label == use_it),
@@ -3092,7 +3090,7 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
     };
     let tags = |app: &Cagents| {
         let texts = rendered_texts(app.account_popover_content(), 360.0);
-        ["Default", "Used for new chats", "New chats", "Automatic"]
+        ["Default", "Used for new chats", "New chats", "Auto"]
             .into_iter()
             .filter(|tag| texts.iter().any(|text| text == tag))
             .collect::<Vec<_>>()
@@ -3115,10 +3113,9 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
         360.0,
     );
     assert!(
-        default_details
-            .iter()
-            .any(|text| text.contains("Default for new Claude Code chats")
-                && text.contains("currently out")),
+        default_details.iter().any(
+            |text| text.contains("You chose this account for new Claude Code chats. It is out")
+        ),
         "{default_details:?}"
     );
     // New chats already start on the other account, so nothing is suggested.
@@ -3204,7 +3201,9 @@ fn a_new_chat_says_why_it_leaves_the_default() {
         said(&app, Hold::Preferred),
         [
             Some("This account is out, so new chats start on another until it has usage again."),
-            Some("Your default account is out, so new chats start here until it has usage again."),
+            Some(
+                "The account you chose for new chats is out, so they start here until it has usage again."
+            ),
         ]
     );
     // One the reader picked for the chat stays, so there is nothing to say.
@@ -3220,7 +3219,9 @@ fn a_new_chat_says_why_it_leaves_the_default() {
         said(&app, Hold::Preferred),
         [
             Some("This account isn't signed in, so new chats start on another until it is."),
-            Some("Your default account isn't signed in, so new chats start here until it is."),
+            Some(
+                "The account you chose for new chats isn't signed in, so they start here until it is."
+            ),
         ]
     );
 }

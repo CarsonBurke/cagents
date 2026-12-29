@@ -67,7 +67,7 @@ export const features = {
     screenshot: "accounts",
     highlights: [
       "Session and week left on every login, and a warning before one runs out",
-      "Automatic moves to another account when one runs out",
+      "Auto moves to another account when one runs out",
       "Pin an account to a chat or a project",
     ],
     docs: { href: `${DOCS}accounts/`, label: "Set up your accounts" },

@@ -2,7 +2,7 @@
 //! third look for the choice made on the reader's behalf.
 //!
 //! A list whose choice can be left to the app, such as which account new
-//! chats start on, has an "Automatic" choice of its own. While it is chosen,
+//! chats start on, has an "Auto" choice of its own. While it is chosen,
 //! the row the app picked is still worth pointing at: that row's ring is
 //! dashed, in the accent, so it reads as "in use" without reading as the
 //! reader's choice.

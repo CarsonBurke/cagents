@@ -30,14 +30,14 @@
 
       <section class="section" aria-labelledby="automatic-title">
         <header class="section-head">
-          <h2 id="automatic-title">Automatic picks the account with room</h2>
+          <h2 id="automatic-title">Auto picks the account with room</h2>
           <p class="section-lede">
-            Automatic is the default. It picks an account with room for each new
+            Unless you choose one, Auto picks an account with room for each new
             chat, and moves a chat to another when its account runs out.
           </p>
         </header>
         <ul class="points">
-          <li><h3>Chats, terminals and the CLI</h3><p>New chats, new terminals and agents started from the command line all start on the account Automatic picks.</p></li>
+          <li><h3>Chats, terminals and the CLI</h3><p>New chats, new terminals and agents started from the command line all start on the account Auto picks.</p></li>
           <li><h3>Finishes what was cut off</h3><p>When an account runs out during a turn, the conversation moves to another one and is asked once to finish the turn.</p></li>
           <li><h3>Waits for what is still going</h3><p>The move first waits for the conversation's subagents, open questions and queued messages.</p></li>
           <li><h3>Only current usage counts</h3><p>Accounts whose usage is stale, unknown or conflicting are left out.</p></li>
@@ -49,16 +49,16 @@
           <h2 id="pin-title">Pin an account where it matters</h2>
           <p>
             Keep client work on the client's plan. Choose its account for one
-            conversation, or for everything in a project. A default account
-            only comes first: while it is out of usage or signed out, another
-            one stands in for new work.
+            conversation, or for everything in a project. The one you choose for
+            new chats only comes first: while it is out of usage or signed
+            out, another one stands in.
           </p>
           <ul class="points">
             <li><h3>For one conversation</h3><p>Pick an account from the chat's account picker before you send the first message.</p></li>
             <li><h3>For new chats</h3><p>Select an account in Accounts, or choose “Use for new chats” from its menu.</p></li>
-            <li><h3>Back to Automatic</h3><p>Choose Automatic in Accounts to hand the choice back to cagents. A dashed ring marks the account it picked.</p></li>
+            <li><h3>Back to Auto</h3><p>Choose Auto in Accounts to hand the choice back to cagents. A dashed ring marks the account it picked.</p></li>
             <li><h3>For a project</h3><p>Choose “Use for <em>project</em> only” from an account's menu, and new chats and terminals in every worktree of that project use that login.</p></li>
-            <li><h3>From the command line</h3><p><code>cagents account default claude automatic</code> sets or restores a provider's default.</p></li>
+            <li><h3>From the command line</h3><p><code>cagents account default claude automatic</code> lets cagents pick for new Claude Code chats again. Name an account instead to have them use it.</p></li>
             <li><h3>Use a reset</h3><p>When an account nears its limit and its plan offers a reset, a button to use it appears beneath the account's row and in the chat that hit the limit. cagents asks you to confirm first.</p></li>
           </ul>
         </div>

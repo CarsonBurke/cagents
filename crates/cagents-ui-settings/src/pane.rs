@@ -804,7 +804,7 @@ fn default_account_choice<'a>(
             .position(|choice| choice.selected)
             .map_or(0, |index| index + 1),
     );
-    let labels = std::iter::once("Automatic".to_owned())
+    let labels = std::iter::once("Auto".to_owned())
         .chain(choices.iter().map(|choice| match &choice.standing {
             Some(standing) => format!("{} · {standing}", choice.label),
             None => choice.label.clone(),
@@ -2426,8 +2426,7 @@ fn settings_layout<'a>(
             "To change a setting that says \u{201c}{}\u{201d}, use cagents on {device} or its settings.toml.",
             chosen_on(device)
         );
-        let accounts =
-            "Preferences are saved on this computer. Default accounts and sign-ins are on";
+        let accounts = "Preferences are saved on this computer. Sign-ins, and the accounts new chats use, are on";
         let trust = format!("Trust is saved on {device}.");
         let scope = if searching {
             format!("{accounts} {device}. {trust} {chosen_there}")
@@ -3579,7 +3578,7 @@ mod keyboard_table_tests {
     #[test]
     fn antigravity_default_setting_says_open_chats_keep_their_account() {
         let found = laid_out_group(settings_group(
-            "Default account",
+            "New chats use",
             "",
             vec![default_account_choice(agent::Provider::Antigravity, &[])],
         ));
@@ -4303,12 +4302,12 @@ mod keyboard_table_tests {
                 (
                     SettingsCategory::Accounts,
                     "",
-                    "Default accounts and sign-ins are on amd.",
+                    "Sign-ins, and the accounts new chats use, are on amd.",
                 ),
                 (
                     SettingsCategory::Appearance,
                     "default accounts",
-                    "Default accounts and sign-ins are on amd.",
+                    "Sign-ins, and the accounts new chats use, are on amd.",
                 ),
                 (SettingsCategory::Projects, "", "Trust is saved on amd."),
                 (
