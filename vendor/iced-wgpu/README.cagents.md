@@ -41,7 +41,7 @@ The editor's text area iterates `Buffer::draw_runs` instead of `layout_runs`, so
 
 A `Svg` with a `spin` (see `vendor/iced-core/README.cagents.md`, "Animation
 frames that only present") is rotated by `Spin::angle` at the instant the
-renderer prepares the frame, on top of its `rotation`. Every SVG in a frame
+renderer draws the frame, on top of its `rotation`. Every SVG in a frame
 uses the same instant, so spinners stay in phase. A spinning SVG always uses
 the filtered path for rotated vectors, even on the frame where its angle is
 upright, so its edges do not change sampling once a turn. A window can then
@@ -51,23 +51,24 @@ its widgets.
 # Presenting unchanged layers again (#3581)
 
 `Renderer::draw` remembers what it last prepared its layers for: the physical
-size, the scale factor, the layer `Stack::revision`
+size, the scale factor, the color beneath them, the layer `Stack::revision`
 (vendor/iced-graphics/README.cagents.md), how many times the text atlas,
 which every window's renderer shares, had been trimmed, and how many background
 raster-image uploads had landed in this renderer's image cache before the frame
 prepared (`image::Cache::completed_uploads`). When a window presents
 the same layers again for the same target, as it does for a frame that only
-turns spinners, the renderer neither merges nor prepares them, except for the
-image layers holding a spinning SVG, prepared again at their own index, and
-the custom primitives, which may expect a `prepare` per frame. Quads, meshes,
-text and every other image layer render from what they uploaded last time.
+turns spinners, the renderer neither merges nor prepares them. It uploads only
+the spinning SVGs, which have one instance buffer for all layers, and prepares
+the custom primitives, which may expect that for each frame. Quads, meshes,
+text and every other image render from what they uploaded last time.
 Nothing is trimmed, since a trim would release glyphs and atlas entries the
 retained layers still draw. Image layers therefore keep their instances
 through a trim, clearing each one when it is next prepared, and clear the
 layers a frame left unused. Another window's trim lets its next prepare evict
 glyphs this window's layers draw, so it makes this window prepare in full on
-its next frame. Meshes are projected onto the multisampled targets every
-window shares, so a window prepares in full too once another has grown them.
+its next frame, unless that draws no text (see the next section). Meshes are
+projected onto the multisampled targets every window shares, so once another
+has grown them, a window that is about to draw its meshes prepares in full too.
 A finished background raster upload (> 2 MiB) increments the renderer's upload
 count, so a retained present that previously skipped the uploading image
 prepares again and draws it (#3518).
@@ -80,9 +81,40 @@ prepares again and draws it (#3518).
 mise run test:contracts -- -- image::cache::tests
 ```
 
-Native traces of a window with spinners over long transcripts cover the rest.
 iced_tiny_skia is not vendored, so the software fallback ignores `spin` and
 draws every frame in full.
+
+# Spinners turn over a picture of the window (#11625)
+
+Drawing every layer again took more than half of such a frame's time, though
+only a few hundred pixels of it differ from the last. `backdrop` keeps all that
+stands still in a texture of the window's size, drawn once. A frame then takes
+one pass, which copies the texture and draws the spinning SVGs, then what lies
+above them, such as an open menu or the fade at the end of a list.
+What lies above is left out of the texture in the pixels an SVG covers at any
+angle, and drawn after it in only those. So every pixel is blended from the
+same primitives in the same order as in a full draw, and comes out the same:
+`a_backdrop_changes_no_pixel` compares the two on random scenes.
+
+`plan` finds no way to do that, and every layer is drawn as before, where
+
+- a layer has a custom primitive, which may look different in each frame;
+- a mesh lies above a spinning SVG, since the meshes of a layer are smoothed
+  together in a texture of their own;
+- a filtered image lies above one in the same layer, whose images that stand
+  still are drawn all together or not at all;
+- spinning SVGs of two layers overlap.
+
+The texture is drawn when layers are presented a second time, or right away if
+the ones before them were, so new widgets after a frame that only turned
+spinners take two passes: into the texture, and from it to the window. Layers
+that change with every frame, as while scrolling, are drawn straight to the
+window. The texture takes four bytes for each pixel of a window with a spinner,
+and is given back once nothing turns in the window.
+
+```sh
+mise run test:contracts -- -- backdrop
+```
 
 # Presentation timing
 
@@ -91,8 +123,8 @@ presentation stage with `iced_graphics::present::lap`: acquiring the surface
 texture, preparing and rendering the layers, trimming caches after a full
 draw, finishing the command encoder
 (where wgpu encodes the passes it queued), submitting, and presenting the
-texture, and `Renderer::render` reports how many layers it draws
-(vendor/iced-graphics/README.cagents.md). Outside a timed
+texture, and `Renderer::render` reports how many layers, or pieces of them, it
+draws (vendor/iced-graphics/README.cagents.md). Outside a timed
 presentation a lap touches one thread-local cell and nothing else. Remove it with
 the iced-graphics timing.
 

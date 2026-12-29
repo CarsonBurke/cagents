@@ -128,15 +128,31 @@ A spinner asks its window for animation frames (`Shell::request_animation`)
 and draws itself as an SVG that spins from an instant with a period
 (`Svg::spin`). While nothing else has changed since the window last drew its
 widgets, iced-winit answers such a frame without updating or drawing the
-widget tree, and iced_wgpu presents the layers it already has: it prepares
-only the image layers holding a spinning SVG, at the frame's instant, and
-renders. Anything else that needs a drawing, an event, a rebuild, a layout
-or a timed redraw, draws the window as before, and the spinners renew their
-requests on its redraw event. The vendored crates' READMEs (`iced-core`,
-`iced-runtime`, `iced-winit`, `iced-graphics`, `iced-wgpu`) describe each
-part (#3581).
+widget tree (#3581), and iced_wgpu draws only the spinning images, over a
+picture it keeps of everything else in the window (#11625). Anything else that
+needs a drawing, an event, a rebuild, a layout or a timed redraw, draws the
+window as before, and the spinners renew their requests on its redraw event.
+The vendored crates' READMEs (`iced-core`, `iced-runtime`, `iced-winit`,
+`iced-graphics`, `iced-wgpu`) describe each part.
 
-Before that, every spinner step redrew the whole window: the redraw event and
+Measured on fw16 (Ryzen 7 7840HS, load average 23-32 on 16 threads) with
+`tests/fixtures/busy-workspace-scene.sh`: thirty chats in ten channels, five of
+them streaming, in a 1600x1000 window at scale 1. Both builds are at opt-level
+2, and each row is 21 s at 60 frames a second:
+
+| Channel shown | Build | UI main thread | Instructions | GPU | Present p50 |
+| --- | --- | --- | --- | --- | --- |
+| Its chats rest | `1d37f5d0c0` | 8.2% | 90 M/s | 2.7% | 1.22 ms |
+| Its chats rest | with the picture | 4.2% | 13 M/s | 0.8% | 0.51 ms |
+| One of its chats streams | `1d37f5d0c0` | 8.2% | 92 M/s | 2.8% | 1.19 ms |
+| One of its chats streams | with the picture | 4.7% | 18 M/s | 0.8% | 0.53 ms |
+
+What is left of such a frame is mostly the kernel's and the driver's work for
+any frame: acquiring an image, one render pass, submitting and swapping. The
+picture takes 4 bytes a pixel, 6.4 MB for this window, for as long as something
+turns in it.
+
+Before #3581, every spinner step redrew the whole window: the redraw event and
 drawing walked the whole widget tree, and the present prepared every layer.
 Two changes had made that cheaper (#3564): iced_wgpu keeps a text group's
 prepared glyphs while it draws the same text in the same place (#3571), and a
@@ -166,10 +182,9 @@ So spinners turn three times as often for less of the UI thread than before.
 The frames are paced by the compositor's frame callbacks (16.7 ms at 60 Hz).
 Frame work p99 stays at 12-16 ms because of the full draws in the window,
 about one or two a second from the chat's clock and the agents' output,
-which cost what they did before. A spinner-only frame now costs about
-0.7 ms, most of it encoding a render pass over every layer of the window:
-wgpu has no partial present, and keeping the rest of the window in an
-offscreen texture to composite spinners over is not done. An unfocused
+which cost what they did before. A spinner-only frame still cost about
+0.7 ms, most of it encoding a render pass over every layer of the window,
+which the picture of the window now saves. An unfocused
 window keeps its 500 ms cadence; with the window hidden behind another one,
 the compositor sends no frame callbacks and the app drew once a second at
 1.5% of a core.
@@ -288,7 +303,8 @@ wgpu only queues), `trim` (releasing caches and atlas space the frame no
 longer uses, on a full draw), `finish` (wgpu validating and encoding the queued passes
 into a command buffer), `submit` (handing it to the GPU queue) and `swap`
 (handing the image back), and `Present layers` how many layers each frame
-drew. Where `cpu` falls short of `total`, the thread was blocked, as on the
+drew, or how many pieces of them where a spinner turns over a picture of the
+rest. Where `cpu` falls short of `total`, the thread was blocked, as on the
 GPU or the compositor, or preempted on a loaded host; see
 `vendor/iced-graphics/README.cagents.md`.
 `ui-trace latency key press queued MS` measures from winit delivering a key

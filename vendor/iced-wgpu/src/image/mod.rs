@@ -10,26 +10,142 @@ mod raster;
 mod vector;
 
 use crate::Buffer;
+use crate::backdrop::{Parts, Region};
 use crate::core::border;
+use crate::core::image::FilterMethod;
+use crate::core::svg::Spin;
+use crate::core::time::Instant;
 use crate::core::{Rectangle, Size, Transformation};
 use crate::graphics::Shell;
 
 use bytemuck::{Pod, Zeroable};
 
 use std::mem;
+use std::ops::Range;
 use std::sync::Arc;
 
 pub use crate::graphics::Image;
 
 pub type Batch = Vec<Image>;
 
-/// Whether the [`Image`] looks different from one instant to the next, so a
-/// layer presented again must prepare it again.
-pub fn is_animated(image: &Image) -> bool {
-    match image {
-        Image::Raster { .. } => false,
-        Image::Vector { svg, .. } => svg.spin.is_some(),
+/// How an [`Image`] is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// From the nearest texels, beneath all that are filtered.
+    Nearest,
+    /// Filtered.
+    Linear,
+    /// Filtered, and at another angle from one instant to the next.
+    Turning,
+}
+
+impl Kind {
+    fn of(image: &Image) -> Self {
+        match image {
+            Image::Raster { image, .. } => match image.filter_method {
+                FilterMethod::Nearest => Self::Nearest,
+                FilterMethod::Linear => Self::Linear,
+            },
+            // A vector's raster is made for its bounds at this scale, so an
+            // upright one maps one texel to one physical pixel: nearest
+            // sampling keeps it exact as long as the quad covers exactly the
+            // raster's pixels. A rotated raster no longer lines up with the
+            // pixel grid at all; nearest sampling turns its antialiased edges
+            // into steps, so it is filtered instead. A spinning vector passes
+            // upright for a single frame per turn, so it stays filtered
+            // throughout.
+            Image::Vector { svg, .. } => {
+                if svg.spin.is_some() {
+                    Self::Turning
+                } else if f32::from(svg.rotation) == 0.0 {
+                    Self::Nearest
+                } else {
+                    Self::Linear
+                }
+            }
+        }
     }
+}
+
+/// The pixels of `region` that each image that turns may cover, at any angle.
+pub fn turning(
+    images: &Batch,
+    region: Region,
+    scale: f32,
+) -> impl Iterator<Item = Region> + '_ {
+    images
+        .iter()
+        .filter(|image| Kind::of(image) == Kind::Turning)
+        .filter_map(move |image| {
+            let (bounds, clip_bounds) = extent(image, scale);
+
+            region.within(clip_bounds)?.within(bounds)
+        })
+}
+
+/// Whether an image that stands still may be drawn in `region`.
+pub fn meet(images: &Batch, region: Region, scale: f32) -> bool {
+    images.iter().any(|image| {
+        Kind::of(image) != Kind::Turning && meets(image, region, scale)
+    })
+}
+
+/// Whether an image that stands still may be drawn in `region` over one that
+/// turns.
+pub fn meet_above_turning(images: &Batch, region: Region, scale: f32) -> bool {
+    images
+        .iter()
+        .skip_while(|image| Kind::of(image) != Kind::Turning)
+        .any(|image| {
+            Kind::of(image) == Kind::Linear && meets(image, region, scale)
+        })
+}
+
+fn meets(image: &Image, region: Region, scale: f32) -> bool {
+    let (bounds, clip_bounds) = extent(image, scale);
+
+    // Aligning a vector with the pixel grid moves it by up to half a pixel and
+    // makes it up to one longer. Snapping moves any edge by up to a half.
+    region.meets(bounds.expand(2.0)) && region.meets(clip_bounds.expand(1.0))
+}
+
+/// The bounds that hold an [`Image`] at any angle, and those it is clipped to,
+/// in physical pixels.
+fn extent(image: &Image, scale: f32) -> (Rectangle, Rectangle) {
+    let (bounds, clip_bounds, is_upright) = match image {
+        Image::Raster {
+            image,
+            bounds,
+            clip_bounds,
+        } => (bounds, clip_bounds, f32::from(image.rotation) == 0.0),
+        Image::Vector {
+            svg,
+            bounds,
+            clip_bounds,
+        } => (
+            bounds,
+            clip_bounds,
+            f32::from(svg.rotation) == 0.0 && svg.spin.is_none(),
+        ),
+    };
+
+    let bounds = if is_upright {
+        *bounds
+    } else {
+        // The corners stay on a circle around the center. The shader may round
+        // them to a little outside of it.
+        let center = bounds.center();
+        let radius = bounds.width.hypot(bounds.height) / 2.0 * 1.001;
+
+        Rectangle {
+            x: center.x - radius,
+            y: center.y - radius,
+            width: 2.0 * radius,
+            height: 2.0 * radius,
+        }
+    };
+
+    (bounds * scale, *clip_bounds * scale)
 }
 
 #[derive(Debug, Clone)]
@@ -230,20 +346,53 @@ impl Pipeline {
     }
 }
 
-#[derive(Default)]
 pub struct State {
     layers: Vec<Layer>,
     prepare_layer: usize,
     nearest_instances: Vec<Instance>,
     linear_instances: Vec<Instance>,
+    turning: Turning,
+}
+
+/// The images that turn, of every layer. Only they need to be uploaded again
+/// to present the same layers at another instant.
+struct Turning {
+    instances: Vec<Instance>,
+    /// The rotation each instance turns from, and how it turns.
+    spins: Vec<(f32, Spin)>,
+    buffer: Buffer<Instance>,
 }
 
 impl State {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self {
+            layers: Vec::new(),
+            prepare_layer: 0,
+            nearest_instances: Vec::new(),
+            linear_instances: Vec::new(),
+            turning: Turning {
+                instances: Vec::new(),
+                spins: Vec::new(),
+                buffer: Buffer::new(
+                    device,
+                    "iced_wgpu::image turning instance buffer",
+                    Instance::INITIAL,
+                    wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                ),
+            },
+        }
     }
 
-    /// Prepares the next layer of the frame.
+    /// Forgets the images that turn, before the layers of a frame are
+    /// prepared.
+    pub fn begin(&mut self) {
+        self.turning.instances.clear();
+        self.turning.spins.clear();
+    }
+
+    /// Prepares the next layer of the frame. Returns where, for [`render`].
+    ///
+    /// [`render`]: Self::render
     pub fn prepare(
         &mut self,
         pipeline: &Pipeline,
@@ -254,40 +403,10 @@ impl State {
         images: &Batch,
         transformation: Transformation,
         scale: f32,
-        now: crate::core::time::Instant,
-    ) {
-        self.prepare_at(
-            self.prepare_layer,
-            pipeline,
-            device,
-            belt,
-            encoder,
-            cache,
-            images,
-            transformation,
-            scale,
-            now,
-        );
+    ) -> usize {
+        let index = self.prepare_layer;
 
-        self.prepare_layer += 1;
-    }
-
-    /// Prepares the layer at `index` again, replacing what it held, while
-    /// the other layers keep theirs.
-    pub fn prepare_at(
-        &mut self,
-        index: usize,
-        pipeline: &Pipeline,
-        device: &wgpu::Device,
-        belt: &mut wgpu::util::StagingBelt,
-        encoder: &mut wgpu::CommandEncoder,
-        cache: &mut Cache,
-        images: &Batch,
-        transformation: Transformation,
-        scale: f32,
-        now: crate::core::time::Instant,
-    ) {
-        while self.layers.len() <= index {
+        if self.layers.len() <= index {
             self.layers.push(Layer::new(
                 device,
                 &pipeline.constant_layout,
@@ -299,53 +418,45 @@ impl State {
         let layer = &mut self.layers[index];
         layer.clear();
 
-        let mut atlas: Option<Arc<wgpu::BindGroup>> = None;
-
         for image in images {
-            match &image {
+            let kind = Kind::of(image);
+
+            let instances = match kind {
+                Kind::Nearest => &mut self.nearest_instances,
+                Kind::Linear => &mut self.linear_instances,
+                Kind::Turning => &mut self.turning.instances,
+            };
+
+            let start = instances.len();
+
+            let atlas = match image {
                 #[cfg(feature = "image")]
                 Image::Raster {
                     image,
                     bounds,
                     clip_bounds,
                 } => {
-                    if let Some((atlas_entry, bind_group)) = cache
-                        .upload_raster(device, encoder, belt, &image.handle)
-                    {
-                        match atlas.as_mut() {
-                            None => {
-                                atlas = Some(bind_group.clone());
-                            }
-                            Some(atlas) if atlas != bind_group => {
-                                layer.push(
-                                    atlas,
-                                    &self.nearest_instances,
-                                    &self.linear_instances,
-                                );
+                    let Some((atlas_entry, bind_group)) = cache.upload_raster(
+                        device,
+                        encoder,
+                        belt,
+                        &image.handle,
+                    ) else {
+                        continue;
+                    };
 
-                                *atlas = Arc::clone(bind_group);
-                            }
-                            _ => {}
-                        }
+                    add_instances(
+                        *bounds,
+                        *clip_bounds,
+                        image.border_radius,
+                        f32::from(image.rotation),
+                        image.opacity,
+                        image.snap,
+                        atlas_entry,
+                        instances,
+                    );
 
-                        add_instances(
-                            *bounds,
-                            *clip_bounds,
-                            image.border_radius,
-                            f32::from(image.rotation),
-                            image.opacity,
-                            image.snap,
-                            atlas_entry,
-                            match image.filter_method {
-                                crate::core::image::FilterMethod::Nearest => {
-                                    &mut self.nearest_instances
-                                }
-                                crate::core::image::FilterMethod::Linear => {
-                                    &mut self.linear_instances
-                                }
-                            },
-                        );
-                    }
+                    bind_group
                 }
                 #[cfg(not(feature = "image"))]
                 Image::Raster { .. } => continue,
@@ -356,85 +467,52 @@ impl State {
                     bounds,
                     clip_bounds,
                 } => {
-                    if let Some((atlas_entry, bind_group)) = cache
-                        .upload_vector(
-                            device,
-                            encoder,
-                            belt,
-                            &svg.handle,
-                            svg.color,
-                            bounds.size(),
-                            scale,
-                        )
-                    {
-                        match atlas.as_mut() {
-                            None => {
-                                atlas = Some(bind_group.clone());
-                            }
-                            Some(atlas) if atlas != bind_group => {
-                                layer.push(
-                                    atlas,
-                                    &self.nearest_instances,
-                                    &self.linear_instances,
-                                );
+                    let Some((atlas_entry, bind_group)) = cache.upload_vector(
+                        device,
+                        encoder,
+                        belt,
+                        &svg.handle,
+                        svg.color,
+                        bounds.size(),
+                        scale,
+                    ) else {
+                        continue;
+                    };
 
-                                *atlas = bind_group.clone();
-                            }
-                            _ => {}
-                        }
+                    let rotation = f32::from(svg.rotation);
+                    let is_aligned = kind == Kind::Nearest;
 
-                        let rotation = f32::from(svg.rotation)
-                            + svg
-                                .spin
-                                .map_or(0.0, |spin| f32::from(spin.angle(now)));
-
-                        // The raster was made for these bounds at this scale,
-                        // so an upright vector maps one texel to one physical
-                        // pixel: nearest sampling keeps it exact as long as
-                        // the quad covers exactly the raster's pixels. Snapping
-                        // each corner on its own makes a fractional extent one
-                        // pixel short, which skips a row or column of texels.
-                        // A rotated raster no longer lines up with the pixel
-                        // grid at all; nearest sampling turns its antialiased
-                        // edges into steps, so it is filtered instead.
-                        // A spinning vector passes upright for a single
-                        // frame per turn, so it stays filtered throughout.
-                        if rotation == 0.0 && svg.spin.is_none() {
-                            add_instances(
-                                pixel_aligned(
-                                    *bounds,
-                                    atlas_entry.size(),
-                                    scale,
-                                ),
-                                *clip_bounds,
-                                border::radius(0),
-                                rotation,
-                                svg.opacity,
-                                true,
-                                atlas_entry,
-                                &mut self.nearest_instances,
-                            );
+                    add_instances(
+                        if is_aligned {
+                            // Snapping each corner on its own makes a
+                            // fractional extent one pixel short, which skips a
+                            // row or column of texels.
+                            pixel_aligned(*bounds, atlas_entry.size(), scale)
                         } else {
-                            add_instances(
-                                *bounds,
-                                *clip_bounds,
-                                border::radius(0),
-                                rotation,
-                                svg.opacity,
-                                false,
-                                atlas_entry,
-                                &mut self.linear_instances,
-                            );
-                        }
+                            *bounds
+                        },
+                        *clip_bounds,
+                        border::radius(0),
+                        rotation,
+                        svg.opacity,
+                        is_aligned,
+                        atlas_entry,
+                        instances,
+                    );
+
+                    if let Some(spin) = svg.spin {
+                        self.turning
+                            .spins
+                            .resize(instances.len(), (rotation, spin));
                     }
+
+                    bind_group
                 }
                 #[cfg(not(feature = "svg"))]
                 Image::Vector { .. } => continue,
-            }
-        }
+            };
 
-        if let Some(atlas) = &atlas {
-            layer.push(atlas, &self.nearest_instances, &self.linear_instances);
+            layer.push(kind, atlas, start as u32..instances.len() as u32);
         }
 
         layer.prepare(
@@ -449,13 +527,49 @@ impl State {
 
         self.nearest_instances.clear();
         self.linear_instances.clear();
+        self.prepare_layer += 1;
+
+        index
     }
 
+    /// Uploads the images that turn as they are at an instant.
+    pub fn turn(
+        &mut self,
+        device: &wgpu::Device,
+        belt: &mut wgpu::util::StagingBelt,
+        encoder: &mut wgpu::CommandEncoder,
+        now: Instant,
+    ) {
+        let Turning {
+            instances,
+            spins,
+            buffer,
+        } = &mut self.turning;
+
+        if instances.is_empty() {
+            return;
+        }
+
+        for (instance, (rotation, spin)) in instances.iter_mut().zip(spins) {
+            instance._rotation = *rotation + f32::from(spin.angle(now));
+        }
+
+        let _ = buffer.resize(device, instances.len());
+        let _ = buffer.write(encoder, belt, 0, instances);
+    }
+
+    /// Whether the last frame prepared has an image that turns.
+    pub fn is_turning(&self) -> bool {
+        !self.turning.instances.is_empty()
+    }
+
+    /// Draws the images of a layer that `parts` has.
     pub fn render<'a>(
         &'a self,
         pipeline: &'a Pipeline,
         layer: usize,
         bounds: Rectangle<u32>,
+        parts: Parts,
         render_pass: &mut wgpu::RenderPass<'a>,
     ) {
         if let Some(layer) = self.layers.get(layer) {
@@ -468,7 +582,7 @@ impl State {
                 bounds.height,
             );
 
-            layer.render(render_pass);
+            layer.render(&self.turning.buffer, parts, render_pass);
         }
     }
 
@@ -497,10 +611,12 @@ struct Layer {
     linear_total: usize,
 }
 
+/// Instances of one kind in a row that are drawn from the same atlas.
 #[derive(Debug)]
 struct Group {
+    kind: Kind,
     atlas: Arc<wgpu::BindGroup>,
-    instance_count: usize,
+    instances: Range<u32>,
 }
 
 impl Layer {
@@ -610,6 +726,9 @@ impl Layer {
         )
         .copy_from_slice(bytes);
 
+        self.nearest_total = nearest.len();
+        self.linear_total = linear.len();
+
         let _ = self
             .instances
             .resize(device, self.nearest_total + self.linear_total);
@@ -625,62 +744,74 @@ impl Layer {
         }
     }
 
+    /// Has instances drawn from `atlas`, given where they are in the list of
+    /// their kind.
     fn push(
         &mut self,
+        kind: Kind,
         atlas: &Arc<wgpu::BindGroup>,
-        nearest: &[Instance],
-        linear: &[Instance],
+        instances: Range<u32>,
     ) {
-        let new_nearest = nearest.len() - self.nearest_total;
-
-        if new_nearest > 0 {
-            self.nearest.push(Group {
-                atlas: atlas.clone(),
-                instance_count: new_nearest,
-            });
-
-            self.nearest_total = nearest.len();
+        // An image without pixels has none.
+        if instances.is_empty() {
+            return;
         }
 
-        let new_linear = linear.len() - self.linear_total;
+        let groups = match kind {
+            Kind::Nearest => &mut self.nearest,
+            Kind::Linear | Kind::Turning => &mut self.linear,
+        };
 
-        if new_linear > 0 {
-            self.linear.push(Group {
-                atlas: atlas.clone(),
-                instance_count: new_linear,
-            });
-
-            self.linear_total = linear.len();
+        match groups.last_mut() {
+            Some(last) if last.kind == kind && last.atlas == *atlas => {
+                last.instances.end = instances.end;
+            }
+            _ => groups.push(Group {
+                kind,
+                atlas: Arc::clone(atlas),
+                instances,
+            }),
         }
     }
 
-    fn render<'a>(&'a self, render_pass: &mut wgpu::RenderPass<'a>) {
-        render_pass.set_vertex_buffer(0, self.instances.slice(..));
+    fn render<'a>(
+        &'a self,
+        turning: &'a Buffer<Instance>,
+        parts: Parts,
+        render_pass: &mut wgpu::RenderPass<'a>,
+    ) {
+        let mut current = None;
 
-        let mut offset = 0;
-
-        if !self.nearest.is_empty() {
-            render_pass.set_bind_group(0, &self.nearest_layout, &[]);
-
-            for group in &self.nearest {
-                render_pass.set_bind_group(1, group.atlas.as_ref(), &[]);
-                render_pass
-                    .draw(0..6, offset..offset + group.instance_count as u32);
-
-                offset += group.instance_count as u32;
+        for group in self.nearest.iter().chain(&self.linear) {
+            if !parts.contains(match group.kind {
+                Kind::Nearest | Kind::Linear => Parts::IMAGES,
+                Kind::Turning => Parts::TURNING,
+            }) {
+                continue;
             }
-        }
 
-        if !self.linear.is_empty() {
-            render_pass.set_bind_group(0, &self.linear_layout, &[]);
+            if current != Some(group.kind) {
+                current = Some(group.kind);
 
-            for group in &self.linear {
-                render_pass.set_bind_group(1, group.atlas.as_ref(), &[]);
-                render_pass
-                    .draw(0..6, offset..offset + group.instance_count as u32);
+                let filtered = self.nearest_total + self.linear_total;
+                let (layout, instances) = match group.kind {
+                    Kind::Nearest => (
+                        &self.nearest_layout,
+                        self.instances.range(0, self.nearest_total),
+                    ),
+                    Kind::Linear => (
+                        &self.linear_layout,
+                        self.instances.range(self.nearest_total, filtered),
+                    ),
+                    Kind::Turning => (&self.linear_layout, turning.slice(..)),
+                };
 
-                offset += group.instance_count as u32;
+                render_pass.set_bind_group(0, layout, &[]);
+                render_pass.set_vertex_buffer(0, instances);
             }
+
+            render_pass.set_bind_group(1, group.atlas.as_ref(), &[]);
+            render_pass.draw(0..6, group.instances.clone());
         }
     }
 

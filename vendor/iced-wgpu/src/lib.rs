@@ -32,6 +32,7 @@ pub mod window;
 #[cfg(feature = "geometry")]
 pub mod geometry;
 
+mod backdrop;
 mod buffer;
 mod color;
 mod engine;
@@ -47,6 +48,7 @@ mod image;
 #[path = "image/null.rs"]
 mod image;
 
+use backdrop::{Parts, Piece, Region};
 use buffer::Buffer;
 
 use iced_debug as debug;
@@ -74,6 +76,7 @@ pub use settings::Settings;
 pub use geometry::Geometry;
 
 use crate::core::renderer;
+use crate::core::time::Instant;
 use crate::core::{
     Background, Color, Font, Pixels, Point, Radians, Rectangle, Size,
     Transformation, Vector, image::FilterMethod,
@@ -110,6 +113,36 @@ pub struct Renderer {
     /// What the layers were last prepared for. Presenting them again,
     /// unchanged, for the same target prepares only what changes with time.
     prepared: Option<Prepared>,
+    /// The layers that were prepared then, from the lowest up.
+    placed: Vec<Placed>,
+    /// What stands still in them, for as long as they are presented again.
+    backdrop: backdrop::State,
+}
+
+/// A layer that has something to draw in the window, and where each of its
+/// batches was prepared.
+#[derive(Debug, Clone, Copy)]
+struct Placed {
+    /// Its index in the stack.
+    layer: usize,
+    /// Its bounds within the window, in physical pixels.
+    bounds: Rectangle,
+    /// The whole pixels it is clipped to.
+    region: Region,
+    quads: usize,
+    meshes: usize,
+    #[cfg(any(feature = "svg", feature = "image"))]
+    images: usize,
+    text: usize,
+}
+
+/// What a frame is drawn over.
+#[derive(Debug, Clone, Copy)]
+enum Beneath {
+    /// This color, or else what the target holds.
+    Color(Option<Color>),
+    /// What stands still in the window.
+    Backdrop,
 }
 
 /// The target a layer stack was prepared for.
@@ -117,6 +150,7 @@ pub struct Renderer {
 struct Prepared {
     physical_size: Size<u32>,
     scale_factor: f64,
+    clear_color: Option<Color>,
     revision: u64,
     /// The shared text atlas's trim count once this renderer had trimmed.
     /// Another renderer's trim may let glyphs these layers draw be evicted.
@@ -129,6 +163,18 @@ struct Prepared {
     /// retained layer that skipped an uploading image must prepare again.
     #[cfg(any(feature = "svg", feature = "image"))]
     image_uploads: u64,
+}
+
+impl Prepared {
+    /// Whether both show the same at any one time. What windows share decides
+    /// only whether their layers can be drawn as they were prepared.
+    fn shows_same(&self, other: &Self) -> bool {
+        Self {
+            text_atlas_trims: other.text_atlas_trims,
+            msaa_size: other.msaa_size,
+            ..*self
+        } == *other
+    }
 }
 
 impl Renderer {
@@ -151,7 +197,7 @@ impl Renderer {
             text_viewport: engine.text_pipeline.create_viewport(&engine.device),
 
             #[cfg(any(feature = "svg", feature = "image"))]
-            image: image::State::new(),
+            image: image::State::new(&engine.device),
 
             #[cfg(any(feature = "svg", feature = "image"))]
             image_cache: std::cell::RefCell::new(engine.create_image_cache()),
@@ -165,6 +211,8 @@ impl Renderer {
             ),
 
             prepared: None,
+            placed: Vec::new(),
+            backdrop: backdrop::State::default(),
 
             engine,
         }
@@ -175,6 +223,7 @@ impl Renderer {
         clear_color: Option<Color>,
         target: &wgpu::TextureView,
         viewport: &Viewport,
+        now: Instant,
     ) -> wgpu::CommandEncoder {
         let mut encoder = self.engine.device.create_command_encoder(
             &wgpu::CommandEncoderDescriptor {
@@ -182,17 +231,13 @@ impl Renderer {
             },
         );
 
-        // Drawings that change with time alone, such as a spinning SVG, are
-        // worked out for this instant. A window may present the same layers
-        // again for their next frame without drawing its widgets.
-        let now = core::time::Instant::now();
-
         #[cfg(any(feature = "svg", feature = "image"))]
         let image_uploads = self.image_cache.borrow_mut().completed_uploads();
 
         let prepared = Prepared {
             physical_size: viewport.physical_size(),
             scale_factor: viewport.scale_factor(),
+            clear_color,
             revision: self.layers.revision(),
             text_atlas_trims: self.engine.text_pipeline.trims(),
             msaa_size: self.engine.triangle_pipeline.msaa_size(),
@@ -205,20 +250,43 @@ impl Renderer {
         // again. They are not merged again either: merging merged layers
         // can still move primitives between them. Nothing was left unused,
         // so nothing is trimmed: a trim would evict what they still draw.
-        if self.prepared == Some(prepared) {
-            self.prepare_animations(&mut encoder, viewport, now);
-            graphics::present::lap(graphics::present::Stage::Prepare);
-            self.render(&mut encoder, target, clear_color, viewport);
-            graphics::present::lap(graphics::present::Stage::Render);
+        let again = self.prepared.is_some_and(|last| {
+            // The backdrop needs nothing of what windows share. Only text
+            // drawn over it does.
+            let is_kept = || {
+                self.backdrop.turning().is_some_and(|pieces| {
+                    !pieces
+                        .iter()
+                        .any(|piece| piece.parts.contains(Parts::TEXT))
+                })
+            };
 
-            return encoder;
+            last == prepared || (last.shows_same(&prepared) && is_kept())
+        });
+
+        if !again {
+            self.layers.merge();
+            self.prepare(&mut encoder, viewport);
         }
 
-        self.layers.merge();
-        self.prepare(&mut encoder, viewport, now);
+        self.prepare_primitives(viewport);
+
+        #[cfg(any(feature = "svg", feature = "image"))]
+        self.image.turn(
+            &self.engine.device,
+            &mut self.staging_belt,
+            &mut encoder,
+            now,
+        );
         graphics::present::lap(graphics::present::Stage::Prepare);
-        self.render(&mut encoder, target, clear_color, viewport);
+
+        self.draw_layers(&mut encoder, target, clear_color, viewport, again);
+        debug::layers_rendered(|| self.placed.len());
         graphics::present::lap(graphics::present::Stage::Render);
+
+        if again {
+            return encoder;
+        }
 
         self.quad.trim();
         self.triangle.trim();
@@ -253,7 +321,10 @@ impl Renderer {
         frame: &wgpu::TextureView,
         viewport: &Viewport,
     ) -> wgpu::SubmissionIndex {
-        let encoder = self.draw(clear_color, frame, viewport);
+        // Drawings that change with time alone, such as a spinning SVG, are
+        // worked out for this instant. A window may present the same layers
+        // again for their next frame without drawing its widgets.
+        let encoder = self.draw(clear_color, frame, viewport, Instant::now());
 
         self.staging_belt.finish();
         let commands = encoder.finish();
@@ -271,6 +342,15 @@ impl Renderer {
         &mut self,
         viewport: &Viewport,
         background_color: Color,
+    ) -> Vec<u8> {
+        self.screenshot_at(viewport, background_color, Instant::now())
+    }
+
+    fn screenshot_at(
+        &mut self,
+        viewport: &Viewport,
+        background_color: Color,
+        now: Instant,
     ) -> Vec<u8> {
         #[derive(Clone, Copy, Debug)]
         struct BufferDimensions {
@@ -323,7 +403,8 @@ impl Renderer {
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let mut encoder = self.draw(Some(background_color), &view, viewport);
+        let mut encoder =
+            self.draw(Some(background_color), &view, viewport, now);
 
         let texture = crate::color::convert(
             &self.engine.device,
@@ -386,7 +467,6 @@ impl Renderer {
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         viewport: &Viewport,
-        now: core::time::Instant,
     ) {
         let scale_factor = viewport.scale_factor();
 
@@ -397,21 +477,41 @@ impl Renderer {
             viewport.physical_size(),
         ));
 
-        for layer in self.layers.iter() {
-            let clip_bounds = layer.bounds * scale_factor as f32;
+        self.placed.clear();
 
-            if physical_bounds
-                .intersection(&clip_bounds)
-                .and_then(Rectangle::snap)
-                .is_none()
-            {
+        #[cfg(any(feature = "svg", feature = "image"))]
+        self.image.begin();
+
+        for (index, layer) in self.layers.iter().enumerate() {
+            if layer.is_empty() {
                 continue;
             }
+
+            let Some(bounds) = physical_bounds
+                .intersection(&(layer.bounds * scale_factor as f32))
+            else {
+                continue;
+            };
+
+            let Some(region) = bounds.snap() else {
+                continue;
+            };
+
+            let mut placed = Placed {
+                layer: index,
+                bounds,
+                region: region.into(),
+                quads: 0,
+                meshes: 0,
+                #[cfg(any(feature = "svg", feature = "image"))]
+                images: 0,
+                text: 0,
+            };
 
             if !layer.quads.is_empty() {
                 let prepare_span = debug::prepare(debug::Primitive::Quad);
 
-                self.quad.prepare(
+                placed.quads = self.quad.prepare(
                     &self.engine.quad_pipeline,
                     &self.engine.device,
                     &mut self.staging_belt,
@@ -427,7 +527,7 @@ impl Renderer {
             if !layer.triangles.is_empty() {
                 let prepare_span = debug::prepare(debug::Primitive::Triangle);
 
-                self.triangle.prepare(
+                placed.meshes = self.triangle.prepare(
                     &self.engine.triangle_pipeline,
                     &self.engine.device,
                     &mut self.staging_belt,
@@ -440,34 +540,11 @@ impl Renderer {
                 prepare_span.finish();
             }
 
-            if !layer.primitives.is_empty() {
-                let prepare_span = debug::prepare(debug::Primitive::Shader);
-
-                let mut primitive_storage = self
-                    .engine
-                    .primitive_storage
-                    .write()
-                    .expect("Write primitive storage");
-
-                for instance in &layer.primitives {
-                    instance.primitive.prepare(
-                        &mut primitive_storage,
-                        &self.engine.device,
-                        &self.engine.queue,
-                        self.engine.format,
-                        &instance.bounds,
-                        viewport,
-                    );
-                }
-
-                prepare_span.finish();
-            }
-
             #[cfg(any(feature = "svg", feature = "image"))]
             if !layer.images.is_empty() {
                 let prepare_span = debug::prepare(debug::Primitive::Image);
 
-                self.image.prepare(
+                placed.images = self.image.prepare(
                     &self.engine.image_pipeline,
                     &self.engine.device,
                     &mut self.staging_belt,
@@ -476,7 +553,6 @@ impl Renderer {
                     &layer.images,
                     viewport.projection(),
                     scale_factor as f32,
-                    now,
                 );
 
                 prepare_span.finish();
@@ -485,7 +561,7 @@ impl Renderer {
             if !layer.text.is_empty() {
                 let prepare_span = debug::prepare(debug::Primitive::Text);
 
-                self.text.prepare(
+                placed.text = self.text.prepare(
                     &self.engine.text_pipeline,
                     &self.engine.device,
                     &self.engine.queue,
@@ -498,98 +574,176 @@ impl Renderer {
 
                 prepare_span.finish();
             }
+
+            self.placed.push(placed);
         }
     }
 
-    /// Prepares layers that were prepared for this viewport before, and not
-    /// reset since, for another frame: only their images that change with
-    /// time, and their custom primitives, which may expect a `prepare` per
-    /// frame. Everything else keeps what it uploaded last time.
-    ///
-    /// Images are prepared per layer in the order [`Self::prepare`] visits
-    /// them, so a layer's index here matches the one it had there and the
-    /// one [`Self::render`] draws.
-    fn prepare_animations(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        viewport: &Viewport,
-        now: core::time::Instant,
-    ) {
-        let scale_factor = viewport.scale_factor();
+    /// Prepares the custom primitives, which may expect that for each frame.
+    fn prepare_primitives(&self, viewport: &Viewport) {
+        for placed in &self.placed {
+            let layer = &self.layers.as_slice()[placed.layer];
 
-        let physical_bounds = Rectangle::<f32>::from(Rectangle::with_size(
-            viewport.physical_size(),
-        ));
-
-        #[cfg(any(feature = "svg", feature = "image"))]
-        let mut image_layer = 0;
-
-        for layer in self.layers.iter() {
-            let clip_bounds = layer.bounds * scale_factor as f32;
-
-            if physical_bounds
-                .intersection(&clip_bounds)
-                .and_then(Rectangle::snap)
-                .is_none()
-            {
+            if layer.primitives.is_empty() {
                 continue;
             }
 
-            if !layer.primitives.is_empty() {
-                let mut primitive_storage = self
-                    .engine
-                    .primitive_storage
-                    .write()
-                    .expect("Write primitive storage");
+            let prepare_span = debug::prepare(debug::Primitive::Shader);
 
-                for instance in &layer.primitives {
-                    instance.primitive.prepare(
-                        &mut primitive_storage,
-                        &self.engine.device,
-                        &self.engine.queue,
-                        self.engine.format,
-                        &instance.bounds,
-                        viewport,
-                    );
-                }
+            let mut primitive_storage = self
+                .engine
+                .primitive_storage
+                .write()
+                .expect("Write primitive storage");
+
+            for instance in &layer.primitives {
+                instance.primitive.prepare(
+                    &mut primitive_storage,
+                    &self.engine.device,
+                    &self.engine.queue,
+                    self.engine.format,
+                    &instance.bounds,
+                    viewport,
+                );
             }
 
-            #[cfg(any(feature = "svg", feature = "image"))]
-            if !layer.images.is_empty() {
-                if layer.images.iter().any(image::is_animated) {
-                    let prepare_span = debug::prepare(debug::Primitive::Image);
-
-                    self.image.prepare_at(
-                        image_layer,
-                        &self.engine.image_pipeline,
-                        &self.engine.device,
-                        &mut self.staging_belt,
-                        encoder,
-                        &mut self.image_cache.borrow_mut(),
-                        &layer.images,
-                        viewport.projection(),
-                        scale_factor as f32,
-                        now,
-                    );
-
-                    prepare_span.finish();
-                }
-
-                image_layer += 1;
-            }
+            prepare_span.finish();
         }
     }
 
-    fn render(
+    /// Draws the prepared layers. Those of the last frame are presented
+    /// `again` for the images that turn in them, so then only these are drawn,
+    /// over a picture of the rest.
+    fn draw_layers(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        frame: &wgpu::TextureView,
+        target: &wgpu::TextureView,
         clear_color: Option<Color>,
         viewport: &Viewport,
+        again: bool,
+    ) {
+        #[cfg(any(feature = "svg", feature = "image"))]
+        if !self.image.is_turning() {
+            self.backdrop = backdrop::State::default();
+        } else if self.backdrop.begin(again) {
+            // Without a color there is something beneath the layers, which the
+            // picture would hide.
+            let plan = clear_color
+                .and_then(|_| self.plan(viewport.scale_factor() as f32));
+
+            if let Some(plan) = plan {
+                let picture = self.backdrop.target(
+                    self.engine.backdrop_pipeline(),
+                    &self.engine.device,
+                    viewport.physical_size(),
+                );
+
+                self.render(
+                    encoder,
+                    &picture,
+                    Beneath::Color(clear_color),
+                    viewport,
+                    plan.still,
+                );
+
+                self.backdrop.keep(plan.turning);
+            } else {
+                self.backdrop.refuse();
+            }
+        }
+
+        if let Some(turning) = self.backdrop.turning() {
+            self.render(
+                encoder,
+                target,
+                Beneath::Backdrop,
+                viewport,
+                turning.iter().copied(),
+            );
+        } else {
+            self.render(
+                encoder,
+                target,
+                Beneath::Color(clear_color),
+                viewport,
+                self.placed.iter().enumerate().map(|(layer, placed)| Piece {
+                    layer,
+                    parts: Parts::all(),
+                    region: placed.region,
+                }),
+            );
+        }
+    }
+
+    /// Finds out how to draw the images that turn over a picture of the rest.
+    #[cfg(any(feature = "svg", feature = "image"))]
+    fn plan(&self, scale: f32) -> Option<backdrop::Plan> {
+        let layer = |placed: &Placed| &self.layers.as_slice()[placed.layer];
+
+        // A custom primitive may look different in each frame, and it alone
+        // knows where it draws.
+        if self
+            .placed
+            .iter()
+            .any(|placed| !layer(placed).primitives.is_empty())
+        {
+            return None;
+        }
+
+        let regions: Vec<_> =
+            self.placed.iter().map(|placed| placed.region).collect();
+
+        let turning =
+            self.placed.iter().enumerate().flat_map(|(index, placed)| {
+                image::turning(&layer(placed).images, placed.region, scale)
+                    .map(move |region| (index, region))
+            });
+
+        backdrop::plan(&regions, turning, |below, index, region| {
+            let placed = &self.placed[index];
+            let layer = layer(placed);
+            let has_text = self.text.meets(placed.text, &layer.text, region);
+
+            let mut parts = Parts::empty();
+            parts.set(Parts::TEXT, has_text);
+
+            if index == below {
+                // Images are drawn in one go, those that turn among them.
+                return (!image::meet_above_turning(
+                    &layer.images,
+                    region,
+                    scale,
+                ))
+                .then_some(parts);
+            }
+
+            // Meshes are smoothed in a texture of their own and then drawn all
+            // together, clipped to their layer.
+            if triangle::meet(
+                &layer.triangles,
+                region,
+                Transformation::scale(scale),
+            ) {
+                return None;
+            }
+
+            parts.set(Parts::QUADS, layer.quads.meet(region, scale));
+            parts.set(Parts::IMAGES, image::meet(&layer.images, region, scale));
+
+            Some(parts)
+        })
+    }
+
+    /// Draws pieces of the prepared layers in the given order.
+    fn render(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::TextureView,
+        beneath: Beneath,
+        viewport: &Viewport,
+        pieces: impl IntoIterator<Item = Piece>,
     ) {
         use std::mem::ManuallyDrop;
-
-        graphics::present::layers(self.layers.iter().count());
 
         let mut render_pass = ManuallyDrop::new(encoder.begin_render_pass(
             &wgpu::RenderPassDescriptor {
@@ -599,20 +753,26 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: match clear_color {
-                            Some(background_color) => wgpu::LoadOp::Clear({
-                                let [r, g, b, a] =
-                                    graphics::color::pack(background_color)
-                                        .components();
+                        load: match beneath {
+                            Beneath::Color(Some(background_color)) => {
+                                wgpu::LoadOp::Clear({
+                                    let [r, g, b, a] =
+                                        graphics::color::pack(background_color)
+                                            .components();
 
-                                wgpu::Color {
-                                    r: f64::from(r),
-                                    g: f64::from(g),
-                                    b: f64::from(b),
-                                    a: f64::from(a),
-                                }
-                            }),
-                            None => wgpu::LoadOp::Load,
+                                    wgpu::Color {
+                                        r: f64::from(r),
+                                        g: f64::from(g),
+                                        b: f64::from(b),
+                                        a: f64::from(a),
+                                    }
+                                })
+                            }
+                            Beneath::Color(None) => wgpu::LoadOp::Load,
+                            // Every pixel is about to be drawn over.
+                            Beneath::Backdrop => {
+                                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                            }
                         },
                         store: wgpu::StoreOp::Store,
                     },
@@ -624,54 +784,48 @@ impl Renderer {
             },
         ));
 
-        let mut quad_layer = 0;
-        let mut mesh_layer = 0;
-        let mut text_layer = 0;
+        if let Beneath::Backdrop = beneath {
+            self.backdrop
+                .render(self.engine.backdrop_pipeline(), &mut render_pass);
+        }
 
-        #[cfg(any(feature = "svg", feature = "image"))]
-        let mut image_layer = 0;
+        let scale = Transformation::scale(viewport.scale_factor() as f32);
+        let mut drawn_pieces = 0;
 
-        let scale_factor = viewport.scale_factor();
-        let physical_bounds = Rectangle::<f32>::from(Rectangle::with_size(
-            viewport.physical_size(),
-        ));
+        for Piece {
+            layer,
+            parts,
+            region,
+        } in pieces
+        {
+            let placed = &self.placed[layer];
+            let layer = &self.layers.as_slice()[placed.layer];
+            let physical_bounds = placed.bounds;
+            let scissor_rect = Rectangle::from(region);
 
-        let scale = Transformation::scale(scale_factor as f32);
+            drawn_pieces += 1;
 
-        for layer in self.layers.iter() {
-            let Some(physical_bounds) = physical_bounds
-                .intersection(&(layer.bounds * scale_factor as f32))
-            else {
-                continue;
-            };
-
-            let Some(scissor_rect) = physical_bounds.snap() else {
-                continue;
-            };
-
-            if !layer.quads.is_empty() {
+            if parts.contains(Parts::QUADS) && !layer.quads.is_empty() {
                 let render_span = debug::render(debug::Primitive::Quad);
                 self.quad.render(
                     &self.engine.quad_pipeline,
-                    quad_layer,
+                    placed.quads,
                     scissor_rect,
                     &layer.quads,
                     &mut render_pass,
                 );
                 render_span.finish();
-
-                quad_layer += 1;
             }
 
-            if !layer.triangles.is_empty() {
+            if parts.contains(Parts::MESHES) && !layer.triangles.is_empty() {
                 let _ = ManuallyDrop::into_inner(render_pass);
 
                 let render_span = debug::render(debug::Primitive::Triangle);
-                mesh_layer += self.triangle.render(
+                self.triangle.render(
                     &self.engine.triangle_pipeline,
                     encoder,
                     frame,
-                    mesh_layer,
+                    placed.meshes,
                     &layer.triangles,
                     physical_bounds,
                     scale,
@@ -700,7 +854,8 @@ impl Renderer {
                 ));
             }
 
-            if !layer.primitives.is_empty() {
+            if parts.contains(Parts::PRIMITIVES) && !layer.primitives.is_empty()
+            {
                 let render_span = debug::render(debug::Primitive::Shader);
 
                 let primitive_storage = self
@@ -798,25 +953,26 @@ impl Renderer {
             }
 
             #[cfg(any(feature = "svg", feature = "image"))]
-            if !layer.images.is_empty() {
+            if parts.intersects(Parts::IMAGES | Parts::TURNING)
+                && !layer.images.is_empty()
+            {
                 let render_span = debug::render(debug::Primitive::Image);
                 self.image.render(
                     &self.engine.image_pipeline,
-                    image_layer,
+                    placed.images,
                     scissor_rect,
+                    parts,
                     &mut render_pass,
                 );
                 render_span.finish();
-
-                image_layer += 1;
             }
 
-            if !layer.text.is_empty() {
+            if parts.contains(Parts::TEXT) && !layer.text.is_empty() {
                 let render_span = debug::render(debug::Primitive::Text);
-                text_layer += self.text.render(
+                self.text.render(
                     &self.engine.text_pipeline,
                     &self.text_viewport,
-                    text_layer,
+                    placed.text,
                     &layer.text,
                     scissor_rect,
                     &mut render_pass,
@@ -827,17 +983,7 @@ impl Renderer {
 
         let _ = ManuallyDrop::into_inner(render_pass);
 
-        debug::layers_rendered(|| {
-            self.layers
-                .iter()
-                .filter(|layer| {
-                    !layer.is_empty()
-                        && physical_bounds
-                            .intersection(&(layer.bounds * scale_factor as f32))
-                            .is_some_and(|viewport| viewport.snap().is_some())
-                })
-                .count()
-        });
+        graphics::present::layers(drawn_pieces);
     }
 
     fn draw_overlay(

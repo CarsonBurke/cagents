@@ -49,7 +49,7 @@ unchanged layers again without preparing them while it holds
 `present` (`src/present.rs`) times one presentation by stage: acquiring the
 surface image, preparing and rendering the layers, finishing and submitting
 the command buffer and swapping, with the presenting thread's CPU time over
-all of it and the number of layers drawn. The
+all of it and the number of layers drawn, or of their pieces. The
 shell brackets each presentation with `begin` and `end` only while the
 application traces frames (vendor/iced-winit/README.cagents.md), and the wgpu
 compositor marks each stage with `lap` (vendor/iced-wgpu/README.cagents.md).
