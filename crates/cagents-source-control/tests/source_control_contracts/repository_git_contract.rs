@@ -4003,6 +4003,35 @@ fn a_pull_request_fetch_writes_only_its_private_refs_and_proves_the_head() {
     assert!(old_label.starts_with("main ("), "{old_label}");
     assert!(new_label.starts_with("#12 ("), "{new_label}");
 
+    // Everything it needs is here now, so the same range is read with no
+    // remote to ask, and its refs are written again.
+    fixture.git_in_work(&["update-ref", "-d", "refs/cagents/pull/12/head"]);
+    fixture.git_in_work(&["remote", "set-url", "origin", "/nowhere"]);
+    let here = service
+        .pull_request_range_here(&fixture.work(), &fetch, &CancellationToken::new())
+        .expect("a range that is here");
+    assert_eq!(here, range);
+    assert_eq!(fixture.text(&["for-each-ref"]), refs_after);
+    // A commit that isn't here, or a base known only as a branch, is for a
+    // fetch to answer.
+    for lacking in [
+        PullRequestFetch {
+            head: Oid::parse("d".repeat(40)).unwrap(),
+            ..fetch.clone()
+        },
+        PullRequestFetch {
+            base: None,
+            ..fetch.clone()
+        },
+    ] {
+        assert_eq!(
+            service.pull_request_range_here(&fixture.work(), &lacking, &CancellationToken::new()),
+            None
+        );
+    }
+    assert_eq!(fixture.text(&["for-each-ref"]), refs_after);
+    fixture.git_in_work(&["remote", "set-url", "origin", origin_url]);
+
     // A head the forge no longer serves is refused rather than reviewed.
     let moved = service.fetch_pull_request_range(
         &fixture.work(),

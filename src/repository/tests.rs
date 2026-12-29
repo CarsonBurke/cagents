@@ -3436,7 +3436,12 @@ fn a_review_here_lets_its_fetch_run_longer() {
         head: oid(2),
     };
     let limits = |review: bool| {
-        let service = fake_service(vec![success(b"/repo/.git\n"), Err(unstarted_failure())]);
+        // A review first looks for the commits here.
+        let mut answers = vec![success(b"/repo/.git\n"), Err(unstarted_failure())];
+        if review {
+            answers.insert(0, Err(unstarted_failure()));
+        }
+        let service = fake_service(answers);
         let cancellation = CancellationToken::new();
         let worktree = Path::new("/repo");
         let refused = if review {
@@ -3458,8 +3463,9 @@ fn a_review_here_lets_its_fetch_run_longer() {
     let (usual, review) = (limits(false), limits(true));
     assert_eq!(usual.len(), 2);
     assert_eq!(usual[0], usual[1]);
-    assert_eq!(review[0], usual[0]);
-    assert_eq!(review[1], Duration::from_secs(240));
+    assert_eq!(review.len(), 3);
+    assert_eq!(review[1], usual[0]);
+    assert_eq!(review[2], Duration::from_secs(240));
 }
 
 #[test]

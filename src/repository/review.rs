@@ -45,8 +45,9 @@ pub trait PullRequestGit: Send + Sync {
         cancellation: &CancellationToken,
     ) -> Result<Option<String>, RepositoryError>;
 
-    /// Fetches the pull request's ends. The range's `base_tip` is the
-    /// fetch's `base` whenever it names one.
+    /// The pull request's ends, which the forge has just named, fetched if
+    /// the repository lacks them. The range's `base_tip` is the fetch's `base`
+    /// whenever it names one.
     fn fetch_pull_request_range(
         &self,
         worktree: &Path,
@@ -108,6 +109,9 @@ impl<E: ProcessExecutor> PullRequestGit for RepositoryService<E> {
         fetch: &PullRequestFetch,
         cancellation: &CancellationToken,
     ) -> Result<PullRequestRange, RepositoryError> {
+        if let Some(range) = self.pull_request_range_here(worktree, fetch, cancellation) {
+            return Ok(range);
+        }
         self.fetch_pull_request_range_within(
             worktree,
             fetch,
@@ -576,7 +580,10 @@ impl ReviewOperation {
             Self::Remotes => ReviewAnswer::Remotes(git.remotes(worktree, c)?),
             Self::MatchRemote(_) => ReviewAnswer::MatchedRemote(matched_remote),
             Self::FetchRange(fetch) => {
-                ReviewAnswer::Range(git.fetch_pull_request_range(worktree, &fetch, c)?)
+                ReviewAnswer::Range(match git.pull_request_range_here(worktree, &fetch, c) {
+                    Some(range) => range,
+                    None => git.fetch_pull_request_range(worktree, &fetch, c)?,
+                })
             }
             Self::RangeEntries { old, new } => {
                 ReviewAnswer::Entries(git.range_diff_entries(worktree, &old, &new, c)?)

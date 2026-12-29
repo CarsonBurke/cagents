@@ -347,7 +347,17 @@ const SAVING: &str = "Your review draft is still being saved. Try again in a mom
 const EARLY: &str = "What you wrote on a pull request before it loaded isn't saved. Open that pull request again, then send it or clear it.";
 const CHECKING_OUT: &str = "This pull request is still being checked out. Try again once it's done, or press Cancel checkout above the review's files. If they're hidden, press Show review files first.";
 
+/// The discussion of a review that is opening, asked for beside the review
+/// itself, which says who reads it and which lines it is on.
+pub(super) enum Ahead {
+    Reading,
+    Read(Arc<PullRequestConversation>),
+    /// The review is here, and shows it once it is.
+    Awaited,
+}
+
 pub(super) struct DiscussionState {
+    pub(super) ahead: Option<Ahead>,
     revision: u64,
     conversation: Option<Arc<PullRequestConversation>>,
     /// The account `conversation` was read as. Another one's pending comments
@@ -470,6 +480,7 @@ impl Settling {
 impl Default for DiscussionState {
     fn default() -> Self {
         Self {
+            ahead: None,
             revision: 0,
             conversation: None,
             read_as: None,
@@ -1019,6 +1030,35 @@ impl State {
         )
     }
 
+    /// Reads the discussion while the review is still being read.
+    pub(super) fn load_discussion_ahead(&mut self) -> ActionTask {
+        let reading = self.load_discussion();
+        self.discussion.loading = false;
+        self.discussion.ahead = Some(Ahead::Reading);
+        reading
+    }
+
+    /// Shows, now that the review is here, the discussion that was asked for
+    /// beside it, or has it shown once it arrives. `None` if there is none.
+    pub(super) fn show_discussion_ahead(&mut self) -> Option<ActionTask> {
+        let ahead = self.discussion.ahead.replace(Ahead::Awaited);
+        match ahead {
+            Some(Ahead::Read(conversation)) => Some(self.update_discussion(Action::Loaded {
+                generation: self.generation,
+                load: self.load_generation,
+                result: Ok(conversation),
+            })),
+            Some(Ahead::Reading | Ahead::Awaited) => {
+                self.discussion.loading = true;
+                Some(ActionTask::none())
+            }
+            None => {
+                self.discussion.ahead = None;
+                None
+            }
+        }
+    }
+
     fn authority(&self) -> Option<Authority> {
         Some(Authority {
             target: self.target.clone()?,
@@ -1330,10 +1370,19 @@ impl State {
                 if generation != self.generation || load != self.load_generation {
                     return ActionTask::none();
                 }
+                if matches!(self.discussion.ahead, Some(Ahead::Reading)) {
+                    // One that failed is read again once the review is here.
+                    self.discussion.ahead = result.ok().map(Ahead::Read);
+                    return ActionTask::none();
+                }
+                let ahead = self.discussion.ahead.take().is_some();
                 self.discussion.loading = false;
                 match result {
                     Ok(conversation) => {
-                        self.force_conversation = false;
+                        // GitHub may have answered it before a comment that
+                        // the review's own answer counts, so the next refresh
+                        // reads it once more.
+                        self.force_conversation = ahead;
                         self.discussion.rewritten = false;
                         if let Some(error) = &mut self.discussion.submit_error
                             && error.starts_with(UNREAD)

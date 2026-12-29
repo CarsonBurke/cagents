@@ -50,6 +50,8 @@ fn a_listed_review_loads_from_an_ssh_alias_and_checks_its_authority() {
     use crate::repository::{CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput};
     use std::{collections::VecDeque, sync::Mutex};
 
+    /// Answers each command once, with the first answer left for it: a review
+    /// that opens asks GitHub and Git at the same time.
     struct Sequence(Mutex<VecDeque<(&'static str, &'static str, String)>>);
     impl ProcessExecutor for Sequence {
         fn execute(
@@ -57,12 +59,16 @@ fn a_listed_review_loads_from_an_ssh_alias_and_checks_its_authority() {
             command: &CommandSpec,
             _: &CancellationToken,
         ) -> Result<ProcessOutput, ProcessFailure> {
-            let (program, argument, stdout) = self.0.lock().unwrap().pop_front().unwrap();
-            assert_eq!(command.program, Path::new(program));
-            assert!(
-                command.arguments.iter().any(|arg| arg == argument),
-                "{command:?}"
-            );
+            let (_, argument, stdout) = {
+                let mut answers = self.0.lock().unwrap();
+                let answer = answers.iter().position(|(program, argument, _)| {
+                    command.program == Path::new(program)
+                        && command.arguments.iter().any(|arg| arg == argument)
+                });
+                answers
+                    .remove(answer.unwrap_or_else(|| panic!("{command:?}")))
+                    .unwrap()
+            };
             if argument.starts_with('+') {
                 for expected in ["origin", "+refs/pull/1/head:refs/cagents/pull/1/head"] {
                     assert!(
@@ -71,9 +77,11 @@ fn a_listed_review_loads_from_an_ssh_alias_and_checks_its_authority() {
                     );
                 }
             }
+            // The commits aren't here yet.
+            let success = argument != "rev-list";
             Ok(ProcessOutput {
-                success: true,
-                exit_code: Some(0),
+                success,
+                exit_code: Some(if success { 0 } else { 128 }),
                 signal: None,
                 stdout: stdout.into_bytes(),
                 stderr: vec![],
@@ -114,6 +122,7 @@ fn a_listed_review_loads_from_an_ssh_alias_and_checks_its_authority() {
         ("ssh", "git", ssh_config.clone()),
         ("gh", "repo", repo_view),
         ("gh", "view", pr.to_string()),
+        ("git", "rev-list", String::new()),
         (
             "git",
             "--git-common-dir",
@@ -194,6 +203,41 @@ fn a_listed_review_loads_from_an_ssh_alias_and_checks_its_authority() {
         FileViewedState::Viewed
     );
     assert!(executor.0.lock().unwrap().is_empty());
+}
+
+/// The discussion is asked for beside the review, and waits for it if it
+/// arrives first. The next refresh reads it again, as GitHub may have answered
+/// it before a comment that the review's answer already counts.
+#[test]
+fn a_discussion_that_arrives_before_its_review_shows_once_the_review_does() {
+    let (mut state, _) = state();
+    drop(state.update(Action::Open(target(1))));
+    let arrived = |state: &State| {
+        Action::Discussion(discussion_ui::Action::Loaded {
+            generation: state.generation,
+            load: state.load_generation,
+            result: Ok(Arc::default()),
+        })
+    };
+    let action = arrived(&state);
+    drop(state.update(action));
+    assert!(!state.discussion.has_conversation());
+    finish_load(&mut state, loaded(Vec::new(), Vec::new()));
+    assert!(state.discussion.has_conversation());
+    assert!(state.force_conversation);
+
+    let action = arrived(&state);
+    drop(state.update(action));
+    assert!(!state.force_conversation);
+
+    // The review can be first as well.
+    let (mut state, _) = test_support::state();
+    drop(state.update(Action::Open(target(1))));
+    finish_load(&mut state, loaded(Vec::new(), Vec::new()));
+    assert!(!state.discussion.has_conversation());
+    let action = arrived(&state);
+    drop(state.update(action));
+    assert!(state.discussion.has_conversation());
 }
 
 #[test]
