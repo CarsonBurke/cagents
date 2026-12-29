@@ -364,17 +364,18 @@ pub enum Action {
     /// Lists the Agents section's finished subagents in full, or folds them
     /// back behind their count.
     AgentsFinished(Target, bool),
-    /// Lists the next page of the Agents section's subagents, past the
-    /// rows it lists at first.
-    AgentsMore(Target),
+    /// Lists the next page of the Agents section's rows, past those it lists
+    /// at first, and hands a keyboard that pressed for it to one of them.
+    AgentsMore(Target, widget::Id),
     /// Brings forward the pane of an agent the conversation started.
     OpenStartedAgent(Target, crate::model::AgentId),
     /// Opens an automation related to the conversation in the Automations
     /// pane.
     OpenAutomation(Target, uuid::Uuid),
     /// Lists every automation related to the conversation in the Scheduled
-    /// section, past the first few.
-    AutomationsMore(Target),
+    /// section, past the first few, and hands a keyboard that pressed for it
+    /// to the first of them.
+    AutomationsMore(Target, widget::Id),
     /// Opens the Automations pane, for the related automations the daemon
     /// left out of its listing.
     OpenAutomations(Target),
