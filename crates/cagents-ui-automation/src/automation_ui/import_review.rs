@@ -483,25 +483,31 @@ impl ImportReview {
                 rows.push(field("Project", detail.as_str(), select.into()));
             }
             let open = bot.instructions_open;
-            let mut instructions = widget::column::with_capacity(2).spacing(space::XS).push(
-                button::disclosure("Show instructions", "Hide instructions", open)
-                    .outdent()
-                    .on_press(Message::Instructions(index)),
-            );
+            let toggle = button::disclosure("Show instructions", "Hide instructions", open)
+                .outdent()
+                .on_press(Message::Instructions(index));
+            rows.push(field("", "", toggle.into()).label_in_control());
             if open {
-                instructions = instructions.push(
-                    design::body(
-                        bot.said
-                            .instructions
-                            .as_ref()
-                            .unwrap_or(&bot.shared.instructions)
-                            .as_str(),
+                let instructions = bot
+                    .said
+                    .instructions
+                    .as_ref()
+                    .unwrap_or(&bot.shared.instructions);
+                // A row of its own, as tall as they are: the button's is one
+                // line, whatever is in it.
+                rows.push(
+                    field(
+                        "",
+                        "",
+                        design::body(instructions.as_str())
+                            .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill)
+                            .into(),
                     )
-                    .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
-                    .width(Length::Fill),
+                    .label_in_control()
+                    .stacked(),
                 );
             }
-            rows.push(field("", "", instructions.into()).label_in_control());
         }
         group("", "", rows)
             .view("", "")

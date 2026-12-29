@@ -79,7 +79,7 @@ fn refused(why: &str) -> Result<(), Unsaved> {
 }
 
 #[derive(Default)]
-struct Texts(Vec<String>);
+struct Texts(Vec<(String, f32)>);
 
 impl cosmic::iced::advanced::widget::Operation for Texts {
     fn traverse(
@@ -88,13 +88,19 @@ impl cosmic::iced::advanced::widget::Operation for Texts {
     ) {
         visit(self);
     }
-    fn text(&mut self, _: Option<&widget::Id>, _: cosmic::iced::Rectangle, text: &str) {
-        self.0.push(text.to_owned());
+    fn text(&mut self, _: Option<&widget::Id>, at: cosmic::iced::Rectangle, text: &str) {
+        self.0.push((text.to_owned(), at.y));
     }
 }
 
 /// What the page draws, `width` wide.
 fn texts(review: &ImportReview, width: f32) -> Vec<String> {
+    let placed = placed(review, width).into_iter();
+    placed.map(|(text, _)| text).collect()
+}
+
+/// The same, each with how far down it begins.
+fn placed(review: &ImportReview, width: f32) -> Vec<(String, f32)> {
     use cosmic::iced::{
         Size,
         advanced::{Layout, layout, widget::Tree},
@@ -287,6 +293,22 @@ fn the_page_shows_all_a_hostile_bot_would_run_and_may_do() {
     );
     review.update(Message::Instructions(0));
     assert!(texts(&review, 900.0).contains(&"Tidy.\\u{2066} Then more.".to_owned()));
+}
+
+#[test]
+fn opened_instructions_take_the_room_they_need() {
+    let bots = file(&[
+        json!({"instructions": "Look.\n".repeat(20)}),
+        json!({"name": "Next"}),
+    ]);
+    let mut review = ImportReview::new(bots, web(), &[]);
+    let next = |review: &ImportReview| {
+        let placed = placed(review, 900.0);
+        placed.iter().find(|(text, _)| text == "Next").unwrap().1
+    };
+    let closed = next(&review);
+    review.update(Message::Instructions(0));
+    assert!(next(&review) - closed > 20.0 * 12.0);
 }
 
 #[test]
