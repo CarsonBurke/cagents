@@ -458,7 +458,7 @@ fn answering(client: &mut ControlClient, stop: Option<&str>) -> Result<CommandOu
     }
     let human = match &stopped {
         Some(computer) => format!(
-            "{0} no longer answers the permission prompts here.\nTo let it answer again, choose this device for the bot on {0}.",
+            "{} no longer answers the permission prompts here.\nTo let it answer again, go to that computer and choose this device for its bot.",
             cagents::hidden_text::shown_line(&computer.computer)
         ),
         None => list_answerers(&answerers),

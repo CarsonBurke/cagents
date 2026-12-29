@@ -138,6 +138,12 @@ impl Device {
         assert_eq!(set, Reply::Set);
     }
 
+    /// As a person here stops `peer`, until none of its answers can land.
+    fn stop(&self, peer: Uuid) {
+        let stop = Answering::Stop { peer };
+        crate::host::client::ask_fixture(&self.host, PERSON, DeviceAnswerers(stop)).unwrap();
+    }
+
     /// As a person chooses the device anew.
     fn allow(&self) {
         self.set(vec![Decider {
@@ -996,7 +1002,7 @@ fn a_computer_stopped_here_stays_stopped_until_it_is_chosen_again() {
             crate::host::client::ask_fixture(&device.host, CLIENT, DeviceAnswerers(request));
         denied_to(asked.unwrap_err());
     }
-    denied_to(stop(&device.host, CLIENT, device.laptop).unwrap_err());
+    denied_to(stop(&device.host, CLIENT, device.laptop).err().unwrap());
     std::thread::scope(|scope| {
         let watching = scope.spawn(|| {
             device.serve(Request::Watch {
@@ -1005,7 +1011,7 @@ fn a_computer_stopped_here_stays_stopped_until_it_is_chosen_again() {
             })
         });
         std::thread::sleep(Duration::from_millis(50));
-        stop(&device.host, PERSON, device.laptop).unwrap();
+        device.stop(device.laptop);
         assert_eq!(watching.join().unwrap(), Reply::NotAllowed);
     });
     assert_eq!(answerers(), []);
@@ -1033,15 +1039,16 @@ fn a_computer_stopped_here_stays_stopped_until_it_is_chosen_again() {
     assert_eq!(device.offered(), [session]);
     // The next stop ends that choice as the first did the one before.
     let chosen = trust::prompt_deciders(device.laptop).unwrap().unwrap();
-    stop(&device.host, PERSON, device.laptop).unwrap();
+    device.stop(device.laptop);
     assert_eq!(say(chosen), Reply::Stopped(vec![id]));
     // Stopping one that isn't linked, or again, changes nothing.
-    stop(&device.host, PERSON, device.laptop).unwrap();
-    stop(&device.host, PERSON, Uuid::new_v4()).unwrap();
+    device.stop(device.laptop);
+    device.stop(Uuid::new_v4());
 }
 
 /// A stop that was confirmed is one no answer lands after. It takes effect
-/// before it is confirmed, and another computer's answers don't hold it up.
+/// before it is confirmed, and another computer's answers don't hold it up. Nor
+/// does it hold up an update meanwhile, which would hold up every window.
 #[test]
 fn a_stop_waits_for_an_answer_being_handed_over() {
     if isolated(&format!(
@@ -1051,27 +1058,37 @@ fn a_stop_waits_for_an_answer_being_handed_over() {
     {
         return;
     }
-    let (device, _) = Device::asking();
+    let (device, session) = Device::asking();
+    let approval = device.decide(session, yes());
     let offers = device.host.services().prompt_offers();
     let _others = offers.hand_over(Uuid::new_v4());
-    let handing = offers.hand_over(device.laptop);
+    let (reached, at_its_session) = std::sync::mpsc::channel();
+    let (go_on, wait) = std::sync::mpsc::channel();
+    *offers.slow.lock().unwrap() = Some((reached, wait));
     std::thread::scope(|scope| {
-        let stopping = scope.spawn(|| stop(&device.host, PERSON, device.laptop).unwrap());
+        // Dropped if anything here fails, so that the answer goes on.
+        let go_on = go_on;
+        let answering = scope.spawn(|| device.answer(&approval));
+        at_its_session
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the answer never got to its session");
+        let stopping = scope.spawn(|| device.stop(device.laptop));
         eventually(
             || trust::answerers().unwrap().is_empty(),
             "the stop waited before it took effect",
         );
+        let gate = crate::host::client::control_gate(&device.host);
+        let update = gate.exclusive_until(Instant::now() + Duration::from_secs(2));
+        drop(update.expect("the stop held up an update"));
         std::thread::sleep(Duration::from_millis(50));
         assert!(!stopping.is_finished());
-        drop(handing);
+        go_on.send(()).unwrap();
         stopping.join().unwrap();
+        // It had landed by then.
+        assert_eq!(device.sessions(), BTreeSet::new());
+        assert_eq!(answering.join().unwrap().outcome, Outcome::Approved);
     });
-    // Nothing is left counted.
-    let approval = Request::Watch {
-        by: reviewer().automation,
-        seen: None,
-    };
-    assert_eq!(device.serve(approval), Reply::NotAllowed);
+    // Only the other computer's is left counted.
     assert_eq!(offers.handing.lock().unwrap().len(), 1);
 }
 

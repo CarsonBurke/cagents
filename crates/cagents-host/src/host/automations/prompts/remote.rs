@@ -92,6 +92,10 @@ pub(in crate::host) struct Offers {
     /// How often a watch read what waits.
     #[cfg(test)]
     reads: AtomicUsize,
+    /// Holds up the next answer that is about to be given to its session: told
+    /// as it gets there, and it goes on once the other end answers or is gone.
+    #[cfg(test)]
+    slow: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 impl Offers {
@@ -132,6 +136,15 @@ impl Offers {
         let mut handing = self.handing.lock().unwrap_or_else(|p| p.into_inner());
         *handing.entry(peer).or_default() += 1;
         Handing(self, peer)
+    }
+
+    #[cfg(test)]
+    fn hold_up(&self) {
+        let slow = self.slow.lock().unwrap().take();
+        if let Some((reached, go_on)) = slow {
+            reached.send(()).unwrap();
+            let _ = go_on.recv();
+        }
     }
 
     /// Waits until no answer of `peer` is being handed over. One that takes
@@ -291,15 +304,16 @@ pub(in crate::host) fn set_allowed(
 }
 
 /// Stops the linked computer `peer` answering the prompts here, as the person
-/// asked over `client`, whether or not that computer can be reached. Once this
-/// returns none of its answers lands any more: one on its way is refused, and
-/// one already being handed to its session is waited for. The caller has
-/// already refused a connection that acts for an agent.
+/// asked over `client`, whether or not that computer can be reached. An answer
+/// on its way is refused from now on. What this returns waits for one already
+/// being handed to its session, which can take seconds: once that is done none
+/// lands any more. The caller has already refused a connection that acts for an
+/// agent.
 pub(in crate::host) fn stop(
     host: &SharedHost,
     client: ClientId,
     peer: Uuid,
-) -> Result<(), ProtocolError> {
+) -> Result<impl FnOnce() + use<'_>, ProtocolError> {
     if host.peers().linked(client) {
         return Err(denied(
             "Only a person stops a linked computer answering the prompts here",
@@ -312,8 +326,7 @@ pub(in crate::host) fn stop(
             offers.changed();
         }
     }
-    offers.until_handed_over(peer, HANDED_OVER);
-    Ok(())
+    Ok(move || offers.until_handed_over(peer, HANDED_OVER))
 }
 
 /// Serves the linked computer that `client` was proved for.
@@ -592,7 +605,13 @@ impl<'a> Asker<'a> {
         let (ruling, refused) = session::give(
             self.host,
             kept,
-            |key| self.is_allowed().unwrap_or(false) && is_elsewheres(self.host, registry, key.0),
+            |key| {
+                let gives =
+                    self.is_allowed().unwrap_or(false) && is_elsewheres(self.host, registry, key.0);
+                #[cfg(test)]
+                self.host.services().prompt_offers().hold_up();
+                gives
+            },
             written.unwrap_or_default(),
             reply,
             ruling,

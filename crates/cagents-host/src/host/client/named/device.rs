@@ -129,12 +129,19 @@ pub(super) fn answerers(
         Answering::Stop { .. } => admit_person_only(host, client_id, Guardrail::LinkedAnswerers)?,
     }
     let gate = control_gate(host);
-    let _shared = gate.shared();
+    let shared = gate.shared();
     super::super::ensure_control_open(host)?;
-    if let Answering::Stop { peer } = request {
-        remote::stop(host, client_id, peer)?;
-    }
+    let stopping = match request {
+        Answering::Read => None,
+        Answering::Stop { peer } => Some(remote::stop(host, client_id, peer)?),
+    };
     let answerers = DeviceAnswerersReply(crate::host::device_trust::answerers()?);
+    // The stop is recorded. What it still waits for can take seconds, and an
+    // update queued meanwhile would hold up every window.
+    drop(shared);
+    if let Some(wait) = stopping {
+        wait();
+    }
     reply::<DeviceAnswerers>(frame, proof, answerers, Vec::new())
 }
 
