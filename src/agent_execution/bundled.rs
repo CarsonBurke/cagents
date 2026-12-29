@@ -313,11 +313,10 @@ fn antigravity_config(
     }
 }
 
-/// Unit tests launch providers and shells with the developer's inherited
-/// environment, `CLAUDE_CONFIG_DIR` included, the daemon's own tests among
-/// them, which build this crate with `test-support`. Only fixture roots
-/// outside the account's home may receive the bundle; an account that cannot
-/// be looked up refuses every root.
+/// An executable built with `test-support` can run with the developer's own
+/// environment, `CLAUDE_CONFIG_DIR` included, where a library test process has
+/// a home of its own. Only fixture roots outside the account's home may
+/// receive the bundle; an account that cannot be looked up refuses every root.
 #[cfg(any(test, feature = "test-support"))]
 fn in_account_home(root: &Path) -> bool {
     use std::{ffi::CStr, os::unix::ffi::OsStrExt};

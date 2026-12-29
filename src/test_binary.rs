@@ -62,6 +62,9 @@ macro_rules! test_binary_setup {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+mod home;
+
+#[cfg(any(test, feature = "test-support"))]
 static TEST_BINARY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(any(test, feature = "test-support"))]
@@ -74,6 +77,7 @@ pub fn setup_test_binary() {
             1
         });
     }
+    home::leave();
     TEST_BINARY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 

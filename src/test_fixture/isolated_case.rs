@@ -11,7 +11,7 @@ use std::{
 /// What would lead a case out of its empty home, to the saved conversations,
 /// accounts and settings of whoever runs it: reading many took longer than a
 /// case may.
-const OUTSIDE_HOME: [&str; 9] = [
+pub(crate) const OUTSIDE_HOME: [&str; 9] = [
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "CODEX_SQLITE_HOME",
