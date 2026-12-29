@@ -641,8 +641,7 @@ impl Draft {
             chosen,
             move |choice| Action::Place(places[choice]),
         )];
-        let host = crate::device::selected().map(|device| device.name.as_str());
-        rows.extend(self.devices_setting(host));
+        rows.extend(self.devices_setting());
         if chooses_checkout {
             let labels = checkouts
                 .iter()

@@ -75,6 +75,7 @@ pub struct MultiOption<K> {
     note: Option<String>,
     fixed: bool,
     left_out: bool,
+    taken_in: bool,
 }
 
 impl<K> MultiOption<K> {
@@ -86,6 +87,7 @@ impl<K> MultiOption<K> {
             note: None,
             fixed: false,
             left_out: false,
+            taken_in: false,
         }
     }
 
@@ -116,6 +118,13 @@ impl<K> MultiOption<K> {
         self
     }
 
+    /// Among everything only because it was picked as [left out](Self::left_out).
+    /// Picking it again undoes that: see [`Changed::Excluded`].
+    pub fn taken_in(mut self) -> Self {
+        self.taken_in = true;
+        self
+    }
+
     pub fn is_left_out(&self) -> bool {
         self.left_out
     }
@@ -135,6 +144,9 @@ pub enum Changed<K> {
     /// Everything stays chosen, and is to take in this one, which it had
     /// [left out](MultiOption::left_out). The application does that.
     Included(K),
+    /// Everything stays chosen, but no longer takes in this one, which it had
+    /// [taken in](MultiOption::taken_in). The application does that.
+    Excluded(K),
 }
 
 /// A row of the list.
@@ -279,13 +291,16 @@ impl<K: Clone + Eq> Offer<K> {
         Chosen::These(keys)
     }
 
-    /// The option picked with `place`, if everything is chosen but for it.
-    fn left_out(&self, place: &Place<K>, chosen: &Chosen<K>) -> Option<&MultiOption<K>> {
+    /// The option picked with `place`, if everything is chosen and picking it
+    /// only adds it to that, or takes it out again.
+    fn apart(&self, place: &Place<K>, chosen: &Chosen<K>) -> Option<&MultiOption<K>> {
         let Place::One(key) = place else {
             return None;
         };
         let mut options = self.options.iter();
-        options.find(|option| *chosen == Chosen::All && option.left_out && option.key == *key)
+        options
+            .find(|option| option.key == *key)
+            .filter(|option| *chosen == Chosen::All && (option.left_out || option.taken_in))
     }
 
     /// Turns `place` on or off, and says what came of it. `chosen` is left as
@@ -525,10 +540,15 @@ impl<K: Clone + Eq> MultiSelectState<K> {
         {
             open.highlighted = offer.highlight(&found, row);
         }
-        let changed = if let Some(option) = offer.left_out(place, chosen) {
+        let changed = if let Some(option) = offer.apart(place, chosen) {
             let every = offer.name(None);
-            self.said = Some(format!("{} added, {every} chosen", option.name));
-            Changed::Included(option.key.clone())
+            let (done, changed) = if option.left_out {
+                ("added", Changed::Included(option.key.clone()))
+            } else {
+                ("removed", Changed::Excluded(option.key.clone()))
+            };
+            self.said = Some(format!("{} {done}, {every} chosen", option.name));
+            changed
         } else {
             let before = chosen.clone();
             self.said = offer.toggle(place, chosen);

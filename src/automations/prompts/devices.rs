@@ -9,6 +9,11 @@ use uuid::Uuid;
 
 use crate::device_trust::RelayState;
 
+/// Why a device can't be chosen that isn't linked, or no longer is.
+pub fn not_linked(device: &str) -> String {
+    format!("{device} is not linked to this computer.")
+}
+
 /// Why another bot has no devices to answer.
 pub const ONLY_EVERY_PROJECT: &str = "Only a bot that answers the permission prompts of every project can answer those on other devices";
 

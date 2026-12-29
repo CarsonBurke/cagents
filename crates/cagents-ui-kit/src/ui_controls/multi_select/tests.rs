@@ -141,6 +141,7 @@ impl Window {
                 Changed::No => {}
                 Changed::Chosen => self.changes += 1,
                 Changed::Included(device) => self.included.push(device),
+                Changed::Excluded(device) => self.included.retain(|other| *other != device),
             }
             self.run(task);
         }
@@ -431,13 +432,20 @@ fn one_left_out_of_all_is_added_to_it() {
     assert_eq!(window.said(), "device 2 added, Every device chosen");
     assert_eq!(window.ticked(), ["Every device"]);
 
+    // Picked again, it is only taken out of it again.
+    window.options[2] = devices(3)[2].clone().taken_in();
+    window.key(key::Named::Enter);
+    assert_eq!(window.chosen, Chosen::All);
+    assert!(window.included.is_empty());
+    assert_eq!(window.said(), "device 2 removed, Every device chosen");
+
     // Among others chosen one by one it is as any other.
     window.key(key::Named::Home);
     window.key(key::Named::Enter);
     window.key(key::Named::End);
     window.key(key::Named::Enter);
     assert_eq!(window.chosen, these([2]));
-    assert_eq!(window.included, [2]);
+    assert!(window.included.is_empty());
 }
 
 #[test]

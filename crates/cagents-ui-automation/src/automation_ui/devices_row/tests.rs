@@ -129,7 +129,31 @@ fn one_not_covered_is_added_to_every_device() {
         assert_eq!(row.uncovered(), "");
         assert_eq!(left_out(&row), [false; 3]);
         assert_eq!(choice(&row), saves(true, "laptop office", "office"));
+        // Pressed again, it is as it was.
+        assert!(row.exclude(&Place::Device("office".into())));
+        assert_eq!(row.chosen, Chosen::All);
+        assert_eq!(left_out(&row), [false, false, true]);
+        assert_eq!(choice(&row), None);
     }
+}
+
+/// The name comes from the window's own device, chosen as its process starts.
+#[test]
+fn the_bot_is_on_the_device_of_the_window() {
+    if cagents_ui_kit::repository_widget::test_support::isolated_test(
+        "automation_ui::devices_row::tests::the_bot_is_on_the_device_of_the_window",
+    ) {
+        return;
+    }
+    assert_eq!(host(), None);
+    crate::device::save(crate::device::Device {
+        name: "media-box".into(),
+        host: "media-box".into(),
+        executable: "cagents".into(),
+    })
+    .unwrap();
+    crate::device::select(Some("media-box")).unwrap();
+    assert_eq!(host(), Some("media-box"));
 }
 
 /// A window can show another device, whose bots decide there.
@@ -411,14 +435,7 @@ fn devices_left_as_they_were_are_not_saved() {
 #[test]
 fn only_a_bot_for_every_project_has_devices() {
     let (mut state, _) = form();
-    let shows = |state: &State| {
-        state
-            .draft
-            .as_ref()
-            .unwrap()
-            .devices_setting(None)
-            .is_some()
-    };
+    let shows = |state: &State| state.draft.as_ref().unwrap().devices_setting().is_some();
     let drops = |state: &State| state.draft.as_ref().unwrap().drops_devices();
     assert!(shows(&state) && drops(&state).is_none());
     choose(&mut state, &["laptop", "office"]);

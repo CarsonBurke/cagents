@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::automations::prompts::{
-    devices::{Device, Devices, Standing},
+    devices::{Device, Devices, Standing, not_linked},
     remote::MAX_DECIDERS,
 };
 use crate::host::{automations::service::Moved, model::automation_prompts::Bot};
@@ -145,9 +145,7 @@ impl Store {
     ) -> Result<(), String> {
         let mut named = devices.iter().chain(again);
         if let Some(unlinked) = named.find(|device| self.link(device).is_none()) {
-            return Err(format!(
-                "{unlinked} is not linked to this computer. `cagents device list` shows the devices that are."
-            ));
+            return Err(not_linked(unlinked));
         }
         for link in &mut self.links {
             let prompts = &mut link.prompts;
@@ -437,10 +435,8 @@ mod tests {
         assert_eq!(store.follows(deciders), []);
         let unknown = store.choose(bot.automation, false, &["elsewhere".into()], &[]);
         let why = unknown.unwrap_err();
-        assert!(
-            why.contains("device list") && !why.contains("allow-agents"),
-            "{why}"
-        );
+        // The app shows it as well, so it names no command.
+        assert_eq!(why, "elsewhere is not linked to this computer.");
 
         store
             .choose(bot.automation, false, &["laptop".into()], &[])

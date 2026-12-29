@@ -185,6 +185,7 @@ impl DevicesRow {
                 true
             }
             Changed::Included(place) => self.include(place),
+            Changed::Excluded(place) => self.exclude(&place),
         };
         (changed, task)
     }
@@ -194,6 +195,14 @@ impl DevicesRow {
         match place {
             Place::Here => false,
             Place::Device(device) => self.by_hand.insert(device),
+        }
+    }
+
+    /// Undoes [`Self::include`]. Whether it did.
+    fn exclude(&mut self, place: &Place) -> bool {
+        match place {
+            Place::Here => false,
+            Place::Device(device) => self.by_hand.remove(device),
         }
     }
 
@@ -231,13 +240,15 @@ impl DevicesRow {
     /// Whether the bot answers `device` once this is saved.
     fn answers(&self, device: &Device) -> bool {
         match &self.chosen {
-            Chosen::All => {
-                answered(device)
-                    || self.covered.contains(&device.device)
-                    || self.by_hand.contains(&device.device)
-            }
+            Chosen::All => self.covers(device) || self.by_hand.contains(&device.device),
             Chosen::These(places) => places.contains(&Place::Device(device.device.clone())),
         }
+    }
+
+    /// Whether every device takes in `device` by itself, without the person
+    /// ticking that one.
+    fn covers(&self, device: &Device) -> bool {
+        answered(device) || self.covered.contains(&device.device)
     }
 
     /// What is to be saved: `None` while it is as it was read.
@@ -302,8 +313,12 @@ impl DevicesRow {
             let place = Place::Device(device.device.clone());
             let mut option =
                 MultiOption::new(place, shown_line(&device.device).into_owned()).icon(Icon::Server);
-            if self.chosen == Chosen::All && !self.answers(device) {
-                option = option.left_out();
+            if self.chosen == Chosen::All && !self.covers(device) {
+                option = if self.answers(device) {
+                    option.taken_in()
+                } else {
+                    option.left_out()
+                };
             }
             let note = match (self.lack(device), &device.connection) {
                 (Some((note, _)), _) => Some(note),
@@ -333,6 +348,12 @@ impl DevicesRow {
             .map(super::Action::Devices);
         Some(field("Devices", self.uncovered(), control))
     }
+}
+
+/// The device this window is on, and so the bots in it, unless that is this
+/// computer.
+fn host() -> Option<&'static str> {
+    crate::device::selected().map(|device| device.name.as_str())
 }
 
 /// Where the bot decides: `host`, or this computer.
@@ -420,13 +441,12 @@ impl Draft {
     }
 
     /// The devices whose prompts it answers, where it can and any is linked.
-    /// `host` is the device the bot is on, unless that is this computer.
-    pub(super) fn devices_setting(&self, host: Option<&str>) -> Option<Setting<'_, super::Action>> {
+    pub(super) fn devices_setting(&self) -> Option<Setting<'_, super::Action>> {
         if !self.offers_devices() {
             return None;
         }
         match (&self.devices.row, &self.devices.failure) {
-            (Some(row), _) => row.setting(host),
+            (Some(row), _) => row.setting(host()),
             (None, Some(failure)) => Some(
                 field(
                     "Devices",
