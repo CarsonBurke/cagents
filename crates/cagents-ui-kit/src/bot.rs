@@ -3,9 +3,11 @@
 
 use crate::{
     automations::{AWAITING_SIGN_IN, FiringState, LifecycleCause, Summary, When},
+    interaction,
     moment::Calendar,
-    ui_controls::Icon,
+    ui_controls::{Icon, field},
 };
+use cosmic::{Element, widget};
 use std::borrow::Cow;
 use unicode_casefold::UnicodeCaseFold;
 
@@ -38,7 +40,7 @@ impl BotAction {
 
     pub fn icon(self) -> Icon {
         match self {
-            Self::Run => Icon::Send,
+            Self::Run => Icon::Run,
             Self::Enable => Icon::Check,
             Self::Pause => Icon::Pause,
             Self::Edit => Icon::Edit,
@@ -46,6 +48,35 @@ impl BotAction {
             Self::Export => Icon::Export,
             Self::Remove => Icon::Delete,
         }
+    }
+}
+
+/// The switch that turns the bot `name` on or off by what `turn` gives, unless
+/// it can't be turned on because it is `refused`. What that agrees to is to be
+/// read near it.
+pub fn switch<'a, Message: 'static>(
+    name: &str,
+    on: bool,
+    refused: Option<&'static str>,
+    id: widget::Id,
+    turn: Option<impl Fn(bool) -> Message + 'a>,
+) -> Element<'a, Message> {
+    let turned = widget::Id::new(format!("bot.switch.{name}.{on}"));
+    let switch = field::toggle(on)
+        .spacing(0.0)
+        .name(name)
+        .id(id)
+        .on_toggle_maybe(turn.filter(|_| refused.is_none()));
+    // A double click, or a key held down, turns it once.
+    let switch = interaction::closes_whole(turned, interaction::presses_once(switch));
+    match refused {
+        Some(reason) => interaction::disabled_tooltip(switch, reason),
+        // Its name and state say as much.
+        None => interaction::tooltip_described(
+            switch,
+            format!("Turn {} {name}", if on { "off" } else { "on" }),
+            "",
+        ),
     }
 }
 
@@ -96,8 +127,6 @@ pub struct Offers {
 enum Runs {
     #[default]
     ByHand,
-    /// One that answers prompts looks for them, once it is on.
-    WhileOn,
     /// Only what starts it says what a run is about.
     No,
 }
@@ -109,7 +138,7 @@ impl Offers {
         // trigger.
         let by_hand = row.runs_by_hand.unwrap_or(row.next.is_some());
         let runs = match &row.event {
-            _ if row.answers_when_run() => Runs::WhileOn,
+            _ if row.answers_when_run() => Runs::No,
             // One that an event starts may have another trigger beside that.
             Some(When::PullRequestMerged { .. } | When::StewardQueue { .. }) if !by_hand => {
                 Runs::No
@@ -137,7 +166,6 @@ impl Offers {
     pub fn listed(self) -> impl Iterator<Item = (BotAction, bool)> {
         let run = match self.runs {
             Runs::ByHand => Some(self.held.is_none()),
-            Runs::WhileOn => Some(self.enabled && !self.blocked),
             Runs::No => None,
         };
         let turn = if self.enabled {

@@ -153,6 +153,8 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
         }
         Pending::EnableSaved { .. } => "Enabling bot…",
         Pending::Mutate
+        | Pending::Turn { .. }
+        | Pending::AddTrigger
         | Pending::CheckFolder(_)
         | Pending::SaveFolder(_)
         | Pending::ResumeFolder(_) => "Updating bot…",

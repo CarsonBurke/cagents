@@ -1704,7 +1704,7 @@ Under **Instructions** you can choose a [saved command](#saved-commands) instead
 of writing them. Each run then follows the command as it is when the run starts,
 and the run's page names it. The form shows what the command says now. Only the instructions come from the command: the
 agent, its account and its permissions are the automation's own, so editing the
-command never lets the automation do more. **Enable** and **Run now** agree to
+command never lets the automation do more. Turning it on and **Run now** agree to
 the command as the page shows it: if it was changed since, nothing starts until
 you have read what it says now. That also goes for a run you started that is
 still waiting to begin. An answer to what a command asks counts only for
@@ -1748,9 +1748,10 @@ couldn't be read, the form says that saving will pause it.
 **Model** lists what the agent offers on its account, as a chat does. To use one that
 isn't listed, choose **Another model…** and type its ID.
 
-A paused automation's page shows what it will do and with which settings, and
-**Enable** or **Run now** there starts it at once. **Duplicate** and **Remove…** are in
-the **⋯** menu beside them. **Duplicate** opens the new bot form filled in from this
+The switch at the top of an automation's page turns it on and off. While it is off, the
+page says above its settings what turning it on lets it do. The play button beside it
+runs it now, unless only something in cagents starts it, such as a permission prompt.
+**Open chat**, **Pin**, **Duplicate** and **Remove…** are in the **⋯** menu. **Duplicate** opens the new bot form filled in from this
 one, under a name of its own, and makes nothing until you save.
 
 To give bots to someone, press **Export** at the top of the bot list and choose a
@@ -1769,14 +1770,14 @@ file](#share-automations-as-a-file) says how projects and saved commands are mat
 Right-click a bot in the sidebar for the same actions, and to pin it. **Enable**
 and **Run now** there, and **Paused** at the end of its row, start it at once if
 you enabled it before and it hasn't been changed since. Otherwise its page opens,
-for you to read and press **Enable** there; one that follows a saved command always
-opens. **Enable** in a bot's inspector starts it at once, except for one that follows a
-saved command. The search button above the list finds a name, a folder, what starts a
+for you to read and turn it on there; one that follows a saved command always
+opens. The inspector beside a bot's chat has the same switch, with what turning it on
+allows beside it. The search button above the list finds a name, a folder, what starts a
 bot or a state: try `paused`, `failed` or `waiting`.
 
 When cagents pauses an automation itself, it says why and what to do next: on
 the automation's page, in its row, in a notification that opens it, and in
-`cagents automation list` and `show`. Once that is seen to, **Enable** carries on.
+`cagents automation list` and `show`. Once that is seen to, turn it on again to carry on.
 
 ### Where an automation's runs appear
 
@@ -1868,7 +1869,7 @@ An automation runs only in the folder it was saved with. If a different folder i
 that path, or a restart leaves cagents unable to tell that it is the same one, the
 automation pauses and its page says which. If the folder there is the right one,
 press **Use this folder and resume**. If it was paused for another reason, such as
-by you, press **Enable**: the button there is **Use this folder**, which leaves it
+by you, turn it on at the top: the button there is **Use this folder**, which leaves it
 paused. An automation that answers permission prompts stays on, but its runs fail
 until you press **Use this folder**. Agents can't confirm a folder.
 
@@ -2018,7 +2019,10 @@ paused copy.
 
 #### Change what starts a bot
 
-A bot can have several triggers, of any kinds: up to 17, counting the first.
+A bot can have several triggers, of any kinds: up to 17, counting the first. Its page
+lists them. Add one there on a schedule, when a command succeeds, or when a script
+starts it, and remove any but the last. In a terminal you can add every kind, and
+change one:
 
 ```sh
 cagents bot triggers BOT_ID
@@ -2184,8 +2188,8 @@ transcript, such as "Allowed by Permission reviewer: …", or "Permission review
 couldn't decide this: …" when its runs failed or its answer couldn't be given, and under
 **Decisions** on the automation's page, where selecting one opens its chat. Runs that
 decided nothing, such as failed ones, are under **Unfinished runs**; **Run history** has
-them all. **Run now** has it answer what is waiting, including prompts it left for you
-or that waited before you turned it on. A waiting prompt says whether an automation will
+them all. `cagents automation run-now` has it answer what is waiting, including prompts it
+left for you or that waited before you turned it on. A waiting prompt says whether an automation will
 decide it or has left it for you, and offers **Turn off for this chat**, which also
 holds when you resume it; when no prompt is waiting, use
 `cagents automation session SESSION_ID off` (or `on`). Only you can change these

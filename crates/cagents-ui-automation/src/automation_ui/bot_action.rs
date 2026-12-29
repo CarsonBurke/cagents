@@ -80,42 +80,25 @@ impl Asked {
     }
 }
 
-/// Whether `automation` runs when asked to: `None` where only what starts it
-/// says what a run is about, else whether it can now, or why not.
+/// Whether a run of `automation` makes sense when a person asks for one:
+/// `None` where only an event says what a run is about, else whether it can
+/// now, or why not.
 pub fn run_by_hand(
     automation: &Automation,
     paused_by: Option<crate::automations::LifecycleCause>,
 ) -> Option<Result<(), &'static str>> {
-    let blocked = automation.blocked.is_some();
-    let held = held_reason(
-        blocked,
-        automation.active_firing.is_some(),
-        paused_by.or_else(|| interrupted(automation.paused_because.as_deref())),
-    );
-    let refused = if automation.definition.answers_when_run() {
-        held.filter(|_| blocked)
-            .or((!automation.enabled).then_some("Enable it first"))
-    } else if automation.definition.can_run_manually() {
-        held
-    } else {
-        return None;
-    };
-    Some(refused.map_or(Ok(()), Err))
+    automation.definition.starts_without_app_event().then(|| {
+        held_reason(
+            automation.blocked.is_some(),
+            automation.active_firing.is_some(),
+            paused_by.or_else(|| interrupted(automation.paused_because.as_deref())),
+        )
+        .map_or(Ok(()), Err)
+    })
 }
 
 /// How many of the newest lifecycle events say whether something was agreed to.
 pub const AGREEMENT_EVENTS: usize = PAUSE_CAUSE_EVENTS;
-
-/// Whether pressing Enable is enough to turn `automation` on, where the person
-/// `saw` what it runs: it is still that, and it says all of it.
-pub fn enables_as_shown(automation: &Automation, saw: u64) -> bool {
-    let asked = Asked {
-        action: BotAction::Enable,
-        seen: Some(saw),
-    };
-    BotAction::Enable.on_page(automation).is_some()
-        && asked.agreement(automation) == Agreement::OnRecord
-}
 
 /// Whether `automation` can be turned on where little of it is shown: it is
 /// what the person `saw`, and by its newest `events` they agreed to just that
@@ -125,7 +108,13 @@ pub fn enables_unread(
     saw: u64,
     events: &[crate::automations::LifecycleEvent],
 ) -> bool {
-    enables_as_shown(automation, saw) && agreed_before(automation, events)
+    let asked = Asked {
+        action: BotAction::Enable,
+        seen: Some(saw),
+    };
+    BotAction::Enable.on_page(automation).is_some()
+        && asked.agreement(automation) == Agreement::OnRecord
+        && agreed_before(automation, events)
 }
 
 /// Whether pressing for it away from the automation's page is enough to do it.
@@ -181,6 +170,17 @@ impl Seen {
             command: shown_command(automation),
         }
     }
+
+    /// Asks to turn `automation` on, unless it is no longer what was seen.
+    pub fn enable(self, automation: &Automation) -> Option<Request> {
+        (Self::of(automation) == self).then_some(Request::SetEnabled {
+            id: self.automation,
+            revision: self.revision,
+            enabled: true,
+            confirmed: true,
+            shown_command: self.command,
+        })
+    }
 }
 
 impl State {
@@ -226,29 +226,18 @@ impl State {
             return None;
         }
         if enable {
-            let request = Request::SetEnabled {
-                id: automation.id,
-                revision: shown.revision,
-                enabled: true,
-                confirmed: true,
-                shown_command: shown.command,
-            };
-            return self.request(Pending::Mutate, request);
+            let request = shown.enable(automation)?;
+            return self.request(Pending::Turn { on: true }, request);
         }
         let (id, execution_revision) = (automation.id, automation.execution_revision);
-        let request = if automation.definition.answers_when_run() {
-            Uuid::new_v4()
-        } else {
-            // One whose reply was lost is asked for again rather than twice.
-            let request = self
-                .manual_requests
-                .get(&id)
-                .filter(|(revision, _)| *revision == execution_revision)
-                .map_or_else(Uuid::new_v4, |(_, request)| *request);
-            self.manual_requests
-                .insert(id, (execution_revision, request));
-            request
-        };
+        // One whose reply was lost is asked for again rather than twice.
+        let request = self
+            .manual_requests
+            .get(&id)
+            .filter(|(revision, _)| *revision == execution_revision)
+            .map_or_else(Uuid::new_v4, |(_, request)| *request);
+        self.manual_requests
+            .insert(id, (execution_revision, request));
         self.request(
             Pending::Mutate,
             Request::RunNow {
@@ -278,7 +267,7 @@ impl State {
 }
 
 /// Said where a press agreed to something other than what the page shows now.
-const CHANGED_MEANWHILE: &str =
+pub const CHANGED_MEANWHILE: &str =
     "It changed as you pressed that, so nothing was done. Read what it says now, then try again.";
 
 #[cfg(test)]

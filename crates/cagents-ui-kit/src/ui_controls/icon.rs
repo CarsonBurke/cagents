@@ -151,6 +151,7 @@ icons! {
     ReviewApproved => "review-approved",
     ReviewChanges => "review-changes",
     ReviewRequired => "review-required",
+    Run => "run",
     Save => "save",
     Search => "search",
     Send => "send",

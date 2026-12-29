@@ -24,6 +24,7 @@ pub struct Toggler<'a, Message> {
     is_toggled: bool,
     on_toggle: Option<Box<dyn Fn(bool) -> Message + 'a>>,
     label: Option<String>,
+    name: Option<String>,
     width: Length,
     size: f32,
     text_size: Option<f32>,
@@ -54,6 +55,7 @@ impl<'a, Message> Toggler<'a, Message> {
             is_toggled,
             on_toggle: None,
             label: None,
+            name: None,
             width: Length::Shrink,
             size: Self::DEFAULT_SIZE,
             text_size: None,
@@ -146,6 +148,12 @@ impl<'a, Message> Toggler<'a, Message> {
     /// Sets the label of the switch.
     pub fn label(mut self, label: impl Into<Option<String>>) -> Self {
         self.label = label.into();
+        self
+    }
+
+    /// What assistive technology calls the switch, where it has no label.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
         self
     }
 }
@@ -558,8 +566,8 @@ impl<'a, Message> Widget<Message, crate::Theme, crate::Renderer> for Toggler<'a,
 
         let bounds = layout.bounds() - layout.virtual_offset();
         let mut node = Node::new(Role::Switch);
-        if let Some(label) = &self.label {
-            node.set_label(label.clone());
+        if let Some(name) = self.name.as_ref().or(self.label.as_ref()) {
+            node.set_label(name.clone());
         }
         node.set_toggled(if self.is_toggled {
             Toggled::True

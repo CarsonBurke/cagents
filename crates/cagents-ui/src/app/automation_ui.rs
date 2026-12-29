@@ -38,6 +38,14 @@ fn bot_warning(row: &crate::automations::Summary) -> Option<crate::sidebar::BotW
 
 /// That the bot's last run failed, with why.
 fn last_failure(row: &crate::automations::Summary) -> Option<String> {
+    Some(match failure_cause(row)? {
+        Some(why) => format!("Last run failed: {why}"),
+        None => "Last run failed".into(),
+    })
+}
+
+/// Why the bot's last run failed, where it did, as far as that is known.
+pub(super) fn failure_cause(row: &crate::automations::Summary) -> Option<Option<String>> {
     const LONGEST: usize = 200;
     if row.last_state != Some(crate::automations::FiringState::Failed) {
         return None;
@@ -46,19 +54,16 @@ fn last_failure(row: &crate::automations::Summary) -> Option<String> {
         .failed_because
         .as_deref()
         .and_then(|why| why.lines().map(str::trim).find(|line| !line.is_empty()));
-    Some(match why {
-        Some(why) => {
-            let why = crate::hidden_text::shown_line(why);
-            let cut = if why.chars().nth(LONGEST).is_some() {
-                "…"
-            } else {
-                ""
-            };
-            let why: String = why.chars().take(LONGEST).collect();
-            format!("Last run failed: {why}{cut}")
-        }
-        None => "Last run failed".into(),
-    })
+    Some(why.map(|why| {
+        let why = crate::hidden_text::shown_line(why);
+        let cut = if why.chars().nth(LONGEST).is_some() {
+            "…"
+        } else {
+            ""
+        };
+        let why: String = why.chars().take(LONGEST).collect();
+        format!("{why}{cut}")
+    }))
 }
 
 #[derive(Clone, Copy)]
@@ -989,6 +994,19 @@ impl Cagents {
         if let Action::Export(id) = action {
             let close = self.apply_automation_ui(Action::Menu(false), None, None);
             return Task::batch([close, self.export_bots(Some(vec![id]))]);
+        }
+        // These are done as they are from the sidebar.
+        if let Action::DiscardFound { id, found } = action {
+            return self.handle_bot_inspector(bot_inspector::Action::DiscardFound { id, found });
+        }
+        if let Action::CopyTriggerCommand(id) = action {
+            chat_ui::invalidate_copy_intent();
+            self.status = Some(TransientNotice::success(
+                Raised::Asked,
+                "Copied bot trigger command.",
+            ));
+            return iced::clipboard::write(format!("cagents bot trigger {id} --stdin"))
+                .map(cosmic::Action::App);
         }
         // Leaving the page is asked about where leaving a form is.
         let action = match action {

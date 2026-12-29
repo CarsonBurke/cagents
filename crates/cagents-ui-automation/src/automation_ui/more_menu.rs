@@ -35,7 +35,8 @@ impl State {
         popover(
             anchor,
             open.then(|| {
-                widget::container(more_choices(selected, self.is_pinned(selected), held))
+                let has_chat = self.history.iter().any(|run| run.agent.is_some());
+                widget::container(more_choices(selected, self.is_pinned(selected), held, has_chat))
                     .id(content_id())
                     .into()
             }),
@@ -58,8 +59,17 @@ fn more_choices<'a>(
     selected: &Automation,
     pinned: bool,
     held: Option<&'static str>,
+    has_chat: bool,
 ) -> Element<'a, Action> {
-    let mut choices: Vec<Element<'a, Action>> = Vec::with_capacity(5);
+    let mut choices: Vec<Element<'a, Action>> = Vec::with_capacity(6);
+    if has_chat {
+        choices.push(keyboard_list_row(popover_item(
+            Icon::Chat.handle(),
+            "Open chat",
+            "",
+            Action::OpenChat(selected.id),
+        )));
+    }
     choices.push(keyboard_list_row(popover_item(
         Icon::Pin.handle(),
         if pinned { "Unpin" } else { "Pin" },
