@@ -3339,9 +3339,10 @@ pub struct Summary {
     /// What starts it, when an event does rather than a schedule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<When>,
-    /// The app events that start it besides what `event` and `next` tell of.
+    /// What starts it besides its first trigger, which `event` or `next` and
+    /// `trigger_label` tell of, without the shell commands.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub other_events: Vec<When>,
+    pub other_triggers: Vec<When>,
     /// The built-in it began as, if it is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin: Option<builtin::Reference>,
@@ -3382,8 +3383,8 @@ impl Summary {
     fn app_events(&self) -> impl Iterator<Item = &When> {
         self.event
             .iter()
+            .chain(&self.other_triggers)
             .filter(|when| when.scope().is_some())
-            .chain(&self.other_events)
     }
 
     fn starts_without_app_event(&self) -> bool {
@@ -3435,13 +3436,12 @@ impl Automation {
             trigger_notes: self.trigger_notes.clone(),
             visibility: self.definition.visibility.unwrap_or_default(),
             event: redacted_when.is_event().then(|| redacted_when.clone()),
-            other_events: self
+            other_triggers: self
                 .definition
                 .bot
                 .extra_triggers
                 .iter()
-                .filter(|when| when.scope().is_some())
-                .cloned()
+                .map(When::list_redacted)
                 .collect(),
             builtin: self.definition.builtin.clone(),
             command: self.definition.command.as_ref().map(|command| command.id),

@@ -1767,8 +1767,9 @@ Right-click a bot in the sidebar for the same actions, and to pin it. **Enable**
 and **Run now** there, and **Paused** at the end of its row, start it at once if
 you enabled it before and it hasn't been changed since. Otherwise its page opens,
 for you to read and press **Enable** there; one that follows a saved command always
-opens. The search button above the list finds a name, a folder or a state: try
-`paused`, `failed` or `waiting`.
+opens. **Enable** in a bot's inspector starts it at once, except for one that follows a
+saved command. The search button above the list finds a name, a folder, what starts a
+bot or a state: try `paused`, `failed` or `waiting`.
 
 When cagents pauses an automation itself, it says why and what to do next: on
 the automation's page, in its row, in a notification that opens it, and in
@@ -2294,8 +2295,8 @@ Codex, which has to be installed and signed in.
   your sidebar, also with no window open.
 
 A built-in you haven't edited is improved by later versions of cagents. Once you
-edit anything but its account, where its runs are shown or its reuse time, it stays
-as you left it; its page notes when a newer default exists, and **Restore default…** in its **⋯**
+edit anything but its triggers, its account, where its runs are shown or its reuse
+time, it stays as you left it; its page notes when a newer default exists, and **Restore default…** in its **⋯**
 menu opens the editor with the default filled in and those three kept, to review and
 save. Saving it removes the triggers you added. A removed built-in isn't added back on its own: the Automations list offers
 **Add Permission reviewer** or **Add Merged worktree check**. The Permission

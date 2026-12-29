@@ -61,7 +61,9 @@ pub use formatting::{
 use rows::{Derived, Tracked};
 pub use run_work::{NamedIssue, RunWork, WorkItem};
 pub use shown::{Returning, Shown};
-pub use triggers::{BY_A_COMMAND, BY_A_SCRIPT, ON_A_SCHEDULE, TriggerRow, consent, purpose, triggers_card};
+pub use triggers::{
+    BY_A_COMMAND, BY_A_SCRIPT, ON_A_SCHEDULE, TriggerRow, consent, purpose, triggers_card,
+};
 use triggers::{KINDS, trigger_rows};
 
 const PAGE: usize = 50;

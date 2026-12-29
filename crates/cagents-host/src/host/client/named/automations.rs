@@ -354,7 +354,7 @@ mod tests {
             project_agnostic: false,
             trigger_label: None,
             trigger_count: 0,
-            other_events: Vec::new(),
+            other_triggers: Vec::new(),
             runs_by_hand: None,
             channel: None,
             reuse_agent: None,

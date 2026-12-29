@@ -200,9 +200,7 @@ fn enable_agreed(
 ) -> Result<Option<Automation>, String> {
     let automation = shown_bot(id, send(Request::Show { id })?)?;
     let agreed = match saw {
-        Saw::Inspector(revision) => {
-            crate::automation_ui::enables_as_shown(&automation, revision)
-        }
+        Saw::Inspector(revision) => crate::automation_ui::enables_as_shown(&automation, revision),
         Saw::Row(revision) => match send(Request::Audit {
             id,
             before: None,
@@ -1486,7 +1484,7 @@ mod tests {
             project_agnostic: true,
             trigger_label: Some("wacli-ai".into()),
             trigger_count: 2,
-            other_events: Vec::new(),
+            other_triggers: Vec::new(),
             runs_by_hand: None,
             channel: None,
             reuse_agent: None,
@@ -1614,7 +1612,7 @@ mod tests {
             project_agnostic: true,
             trigger_label: None,
             trigger_count: 1,
-            other_events: Vec::new(),
+            other_triggers: Vec::new(),
             runs_by_hand: None,
             channel: None,
             reuse_agent: Some(crate::model::AgentId::from_uuid(pa_card.as_uuid())),
@@ -1955,7 +1953,8 @@ mod tests {
         let mut bot = crate::automation_ui::test_support::automation();
         bot.enabled = false;
         bot.definition.bot.extra_triggers = vec![When::PermissionPrompt { scope: Everywhere }];
-        let consent = "Once enabled, it reads the chats that ask for permission and answers for you.";
+        let consent =
+            "Once enabled, it reads the chats that ask for permission and answers for you.";
         let paused = texts(&bot);
         assert!(place(&paused, consent).unwrap() < place(&paused, "Enable").unwrap());
 

@@ -230,9 +230,11 @@ pub fn place(row: &Summary) -> Cow<'_, str> {
 
 /// What tells `row` apart from another of its name, and how it stands: where,
 /// how its last run went, and when it runs next or what starts it. The row
-/// itself says `end`.
+/// itself says `end`. Of several triggers it names the first and counts the
+/// rest, which [`trigger_words`] has for a search.
 pub fn facts(row: &Summary, end: Option<End>, calendar: &Calendar) -> String {
     let started_by_hand = !row.enabled && row.waiting.is_some();
+    let others = row.trigger_count.saturating_sub(1);
     [
         Some(place(row).into_owned()),
         match end {
@@ -255,11 +257,36 @@ pub fn facts(row: &Summary, end: Option<End>, calendar: &Calendar) -> String {
                 .map(|at| format!("Next: {}", calendar.moment(at)))
                 .or_else(|| row.trigger_label.clone()),
         },
+        match others {
+            0 => None,
+            1 => Some("+1 trigger".to_owned()),
+            _ => Some(format!("+{others} triggers")),
+        },
     ]
     .into_iter()
     .flatten()
     .collect::<Vec<_>>()
     .join(" · ")
+}
+
+/// What a search finds `row` by of each of its triggers.
+pub fn trigger_words(row: &Summary) -> String {
+    let first = row
+        .trigger_label
+        .clone()
+        .or_else(|| row.event.as_ref().map(When::trigger_summary));
+    let others = row.other_triggers.iter().flat_map(|when| {
+        // As its page names it, and as `facts` does the first.
+        [
+            Some(when.trigger_summary()),
+            when.event_summary().map(str::to_owned),
+        ]
+    });
+    std::iter::once(first)
+        .chain(others)
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// The states a search finds `row` by.

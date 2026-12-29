@@ -345,15 +345,6 @@ impl Cagents {
                 let working = row.active_firing.is_some()
                     && row.waiting.is_none()
                     && row.last_state != Some(crate::automations::FiringState::Waiting);
-                let trigger_summary = row
-                    .trigger_label
-                    .clone()
-                    .or_else(|| {
-                        row.event
-                            .as_ref()
-                            .map(crate::automations::When::trigger_summary)
-                    })
-                    .unwrap_or_default();
                 crate::sidebar::SidebarBot {
                     id: row.id,
                     revision: row.revision,
@@ -364,7 +355,7 @@ impl Cagents {
                     unread,
                     attention,
                     warning,
-                    trigger_summary,
+                    trigger_summary: cagents_ui_kit::bot::trigger_words(row),
                     facts: cagents_ui_kit::bot::facts(row, end, &calendar),
                     end,
                     states: cagents_ui_kit::bot::states(row),
@@ -398,7 +389,10 @@ impl Cagents {
                 // The button that was pressed goes with its state.
                 let focus = iced::widget::operation::focus(crate::sidebar::bot_row_focus_id(id))
                     .map(cosmic::Action::App);
-                Task::batch([focus, self.enable_bot(id, bot_inspector::Saw::Row(revision))])
+                Task::batch([
+                    focus,
+                    self.enable_bot(id, bot_inspector::Saw::Row(revision)),
+                ])
             }
             Bots::Do {
                 id,

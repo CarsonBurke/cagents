@@ -56,7 +56,7 @@ struct BaselineSummary {
     #[serde(skip)]
     event: Option<When>,
     #[serde(skip)]
-    other_events: Vec<When>,
+    other_triggers: Vec<When>,
     #[serde(skip)]
     builtin: Option<builtin::Reference>,
     #[serde(skip)]

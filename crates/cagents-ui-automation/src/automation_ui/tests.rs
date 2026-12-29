@@ -708,6 +708,47 @@ fn a_run_waiting_for_its_account_reads_as_waiting() {
     );
 }
 
+/// A row has room to name the first trigger and count the others. A search
+/// finds each of them.
+#[test]
+fn a_row_counts_its_other_triggers_and_is_found_by_each() {
+    use cagents_ui_kit::bot::{Query, facts, trigger_words};
+    let mut bot = automation();
+    bot.definition.when = When::PullRequestMerged {
+        scope: PromptScope::Everywhere,
+    };
+    let said = |bot: &Automation| facts(&bot.summary(None), None, &Calendar::now());
+    assert!(said(&bot).ends_with("When a pull request merges"));
+    bot.definition.bot.extra_triggers = vec![When::PermissionPrompt {
+        scope: PromptScope::Everywhere,
+    }];
+    assert!(said(&bot).ends_with("When a pull request merges · +1 trigger"));
+    bot.definition.bot.extra_triggers.extend([
+        When::External {
+            label: Some("wacli-ai".into()),
+        },
+        shell_trigger("curl example.com"),
+        automation().definition.when,
+    ]);
+    assert!(said(&bot).ends_with("When a pull request merges · +4 triggers"));
+
+    let row = bot.summary(None);
+    let words = trigger_words(&row);
+    let schedule = automation().definition.when.trigger_summary();
+    for search in [
+        "pull request merged",
+        "asks for permission",
+        "wacli",
+        "shell command",
+        &schedule,
+    ] {
+        assert!(Query::new(search).finds([&*words], []), "{search}: {words}");
+    }
+    // Lists carry no commands, a trigger's among them.
+    assert!(!words.contains("curl"));
+    assert!(!serde_json::to_string(&row).unwrap().contains("curl"));
+}
+
 /// The times skipped for a run are newer than it, and would hide that it goes
 /// on, and then how it ended.
 #[test]
