@@ -285,36 +285,29 @@ impl Reconnect {
     /// can take hours if the device or the command hangs, so a second close
     /// leaves, and once asked to close this says so. Neither the device's
     /// update nor the command that opens this computer's window ends with
-    /// this one.
-    fn waits_for(&self) -> Option<String> {
+    /// this one. Until then the card speaks for the update.
+    fn waits_for(&self) -> Option<&'static str> {
         if self.closes_at_once() {
             return None;
         }
-        // The card says how the update is going, which this can't know better
-        // once the link is lost.
-        let (wait, then) = match &self.phase {
-            _ if self.opening_here => (
-                "Opening on this computer…",
-                "This window closes once it has opened.",
+        match (&self.phase, self.asked_to_leave) {
+            (_, false) => self.opening_here.then_some("Opening on this computer…"),
+            (_, true) if self.opening_here => {
+                Some("Opening on this computer… Close again to leave without stopping it.")
+            }
+            (
+                Phase::Needs {
+                    need: Need::Install,
+                    ..
+                },
+                true,
+            ) => Some(
+                "Waiting for the installation to end. Close again to leave without stopping it.",
             ),
-            Phase::Needs {
-                need: Need::Install,
-                ..
-            } => (
-                "Waiting for the installation to end.",
-                "This window will show how it went.",
-            ),
-            _ => (
-                "Waiting for the update to end.",
-                "This window will show how it went.",
-            ),
-        };
-        let then = if self.asked_to_leave {
-            "Close again to leave without stopping it."
-        } else {
-            then
-        };
-        Some(format!("{wait} {then}"))
+            (_, true) => {
+                Some("Waiting for the update to end. Close again to leave without stopping it.")
+            }
+        }
     }
 
     /// Closes the window, which ends the process once a check or a connection
@@ -748,10 +741,26 @@ impl cosmic::Application for Reconnect {
         );
         // The window is small and a failure reports what the device or the
         // command said, so the text scrolls and the buttons stay in reach.
-        let footer = widget::column::with_capacity(2)
-            .push_maybe(waits_for.map(design::caption))
-            .push(widget::row::with_children(actions).spacing(space::S))
-            .spacing(space::M);
+        // The line has its place there even when it says nothing: the buttons
+        // would otherwise lose the keyboard as it comes and goes.
+        let line: Element<'_, ReconnectMessage> = match waits_for {
+            Some(text) => {
+                let text = design::caption(text);
+                widget::container(if self.asked_to_leave {
+                    // All that a close which stays does.
+                    design::announced(text)
+                } else {
+                    text
+                })
+                .padding(Padding::ZERO.bottom(space::M))
+                .into()
+            }
+            None => iced::widget::Space::new().into(),
+        };
+        let footer = widget::column::with_children(vec![
+            line,
+            widget::row::with_children(actions).spacing(space::S).into(),
+        ]);
         widget::container(super::dialog_ui::scrolling_with_actions_at_bottom(
             widget::column::with_children(rows).spacing(space::L),
             footer,
@@ -1352,26 +1361,24 @@ mod tests {
     #[test]
     fn every_close_waits_once_for_what_it_cannot_stop_and_then_leaves() {
         for close in closes() {
-            for (busy, wait, then) in [
+            for (busy, before, after) in [
                 (
+                    // The card says it until then.
                     taken_over as fn() -> Reconnect,
-                    "Waiting for the update to end.",
-                    "This window will show how it went.",
+                    None,
+                    "Waiting for the update to end. Close again to leave without stopping it.",
                 ),
                 (
                     opening_here,
-                    "Opening on this computer…",
-                    "This window closes once it has opened.",
+                    Some("Opening on this computer…"),
+                    "Opening on this computer… Close again to leave without stopping it.",
                 ),
             ] {
                 let mut screen = busy();
-                assert_eq!(screen.waits_for(), Some(format!("{wait} {then}")));
+                assert_eq!(screen.waits_for(), before);
                 assert_eq!(close(&mut screen).units(), 0);
                 assert!(!screen.left);
-                assert_eq!(
-                    screen.waits_for(),
-                    Some(format!("{wait} Close again to leave without stopping it."))
-                );
+                assert_eq!(screen.waits_for(), Some(after));
                 assert_eq!(close(&mut screen).units(), 1);
                 assert!(screen.left);
             }
@@ -1414,6 +1421,79 @@ mod tests {
         );
         assert_eq!(screen.update(ReconnectMessage::Close).units(), 1);
         assert!(screen.left);
+    }
+
+    /// The keyboard stays on Close as the line above it comes, which is then
+    /// read out: Close is what the line says to press again.
+    #[test]
+    fn close_keeps_the_keyboard_and_is_answered_aloud() {
+        use iced::advanced::{
+            mouse,
+            widget::{Id, Operation, operation::Focusable},
+        };
+        use iced::runtime::{UserInterface, user_interface::Cache};
+
+        /// Whether each control has the keyboard, once `take` gave it to the
+        /// last of them, which is Close.
+        #[derive(Default)]
+        struct Keyboard {
+            take: Option<usize>,
+            held: Vec<bool>,
+        }
+        impl Operation for Keyboard {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn focusable(&mut self, _: Option<&Id>, _: iced::Rectangle, state: &mut dyn Focusable) {
+                if self.take == Some(self.held.len()) {
+                    state.focus();
+                }
+                self.held.push(state.is_focused());
+            }
+        }
+
+        // Asked to close while it could be cancelled, as the device took over;
+        // and while this computer's window opens.
+        let mut cancelling = updating(Cancel::of(None));
+        let _ = cancelling.update(ReconnectMessage::Close);
+        for (mut screen, then) in [
+            (cancelling, ReconnectMessage::UpdateCommitted),
+            (taken_over(), ReconnectMessage::Close),
+            (opening_here(), ReconnectMessage::Close),
+        ] {
+            let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let mut ui = UserInterface::build(screen.view(), SIZE, Cache::new(), &mut renderer);
+            let mut count = Keyboard::default();
+            ui.operate(&renderer, &mut count);
+            let last = count.held.len() - 1;
+            let mut focus = Keyboard {
+                take: Some(last),
+                ..Keyboard::default()
+            };
+            ui.operate(&renderer, &mut focus);
+            assert!(focus.held[last], "Close takes the keyboard");
+            let cache = ui.into_cache();
+
+            let _ = screen.update(then);
+            let mut ui = UserInterface::build(screen.view(), SIZE, cache, &mut renderer);
+            let mut after = Keyboard::default();
+            ui.operate(&renderer, &mut after);
+            assert_eq!(after.held.iter().filter(|held| **held).count(), 1);
+            assert_eq!(after.held.last(), Some(&true), "Close still has it");
+
+            let said = screen.waits_for().expect("the close is answered");
+            let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable);
+            assert!(
+                nodes
+                    .root()
+                    .iter()
+                    .chain(nodes.children())
+                    .map(|node| node.node())
+                    .any(|node| node.live().is_some()
+                        && (node.value() == Some(said) || node.label() == Some(said))),
+                "{said} is read out"
+            );
+        }
     }
 
     /// However long the text above them, at the window's own size and its
