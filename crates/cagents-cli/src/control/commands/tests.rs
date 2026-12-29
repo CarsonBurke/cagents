@@ -749,14 +749,14 @@ fn no_eligible_account_prints_the_first_reset_and_retains_the_account_identity()
         RunError::NoEligibleAccount {
             earliest: Some(reset),
         },
-        Some("codex me@example.invalid (system login)".into()),
+        Some("codex me@example.invalid (own login)".into()),
     );
     assert_eq!(error.kind, "no_eligible_account");
     assert!(error.message.contains("earliest Codex account"));
     assert!(
         error
             .message
-            .contains("(codex me@example.invalid (system login))"),
+            .contains("(codex me@example.invalid (own login))"),
         "{}",
         error.message
     );

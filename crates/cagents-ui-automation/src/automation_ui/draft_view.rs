@@ -774,10 +774,12 @@ impl Draft {
             .iter()
             .position(|choice| *choice == (self.provider, self.account));
         let providers = choices.iter().map(|(index, _)| provider(*index)).collect();
-        let detail = if self.may_leave_account() {
-            "Runs may move to another account when this one is out of usage. Choose it again to keep them on it."
+        let detail: Cow<'_, str> = if self.may_leave_account() {
+            "Runs may move to another account when this one is out of usage. Choose it again to keep them on it.".into()
+        } else if self.account == DraftAccount::Auto {
+            self.auto_account().unwrap_or_default().into()
         } else {
-            ""
+            "".into()
         };
         let error = if self.account == DraftAccount::Gone {
             Some("The account it was saved with is no longer listed. Choose another.")

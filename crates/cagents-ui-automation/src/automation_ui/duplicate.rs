@@ -46,12 +46,14 @@ mod tests {
                 label: "Fixture".into(),
                 target,
                 defaults: BTreeMap::new(),
+                own: BTreeSet::new(),
                 may_leave: Arc::default(),
             }],
             vec![AccountChoice {
                 label: "Account".into(),
                 provider: of.agent.provider,
                 id: of.agent.account.clone().unwrap(),
+                new_chats: false,
             }],
         )
     }

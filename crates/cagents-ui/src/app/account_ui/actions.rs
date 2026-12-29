@@ -117,6 +117,8 @@ impl Cagents {
                 label: self.account_ui.display_name(state),
                 provider: state.account.provider,
                 id: state.id.clone(),
+                new_chats: !self.account_ui.registry.automatic(state.account.provider)
+                    && self.account_ui.registry.is_default(&state.account),
             })
             .collect()
     }
@@ -134,9 +136,10 @@ impl Cagents {
         let omp = Account::system(Provider::Omp);
         if !choices.iter().any(|choice| choice.id == omp.id()) {
             choices.push(crate::automation_ui::AccountChoice {
-                label: "Oh My Pi (its own sign-in)".into(),
+                label: "Oh My Pi's own login".into(),
                 provider: Provider::Omp,
                 id: omp.id(),
+                new_chats: false,
             });
         }
         choices
@@ -5333,7 +5336,11 @@ impl Cagents {
     }
 
     /// The account the project at `repository` chose for `provider`.
-    fn project_account(&self, provider: Provider, repository: &Path) -> Option<Account> {
+    pub(in crate::app) fn project_account(
+        &self,
+        provider: Provider,
+        repository: &Path,
+    ) -> Option<Account> {
         let account = self.account_ui.registry.fixed_account(
             repository,
             provider,

@@ -846,6 +846,13 @@ impl Cagents {
                     (provider, account.id())
                 })
                 .collect();
+            let own: std::collections::BTreeSet<_> = crate::agent::Provider::ALL
+                .into_iter()
+                .filter(|provider| {
+                    self.project_account(*provider, &project.repository)
+                        .is_some()
+                })
+                .collect();
             let may_leave = self.automation_accounts_left(&project.repository);
             let main = project.primary_worktree();
             let mut directories: Vec<_> = automation_directories(project).collect();
@@ -872,6 +879,7 @@ impl Cagents {
                     placement: None,
                 },
                 defaults: defaults.clone(),
+                own: own.clone(),
                 may_leave: Arc::clone(&may_leave),
             }));
         }

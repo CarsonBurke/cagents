@@ -533,12 +533,14 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
             label: "Original account".into(),
             id: existing.definition.agent.account.clone().unwrap(),
             provider: Provider::Claude,
+            new_chats: false,
         };
         let target = TargetChoice {
             project: "Fixture".into(),
             label: "Original target".into(),
             target: existing.definition.agent.target.clone(),
             defaults: BTreeMap::new(),
+            own: BTreeSet::new(),
             may_leave: Arc::default(),
         };
         let mut state = State {
@@ -3317,12 +3319,14 @@ fn editing(model: Option<&str>, effort: Option<&str>) -> (State, Automation) {
             label: "Fixture".into(),
             target: agent.target.clone(),
             defaults: BTreeMap::new(),
+            own: BTreeSet::new(),
             may_leave: Arc::default(),
         }],
         vec![AccountChoice {
             label: "Codex".into(),
             provider: Provider::Codex,
             id: agent.account.clone().unwrap(),
+            new_chats: false,
         }],
         models(),
     );
@@ -3346,6 +3350,7 @@ fn the_models_offered_are_the_accounts_own() {
         label: "Other".into(),
         provider: Provider::Codex,
         id: own.clone(),
+        new_chats: false,
     });
     let mut models = models();
     let latest = models.latest[&Provider::Codex].clone();
@@ -3565,12 +3570,14 @@ fn a_new_automation_shows_every_setting() {
             label: "Fixture".into(),
             target: automation().definition.agent.target,
             defaults: BTreeMap::new(),
+            own: BTreeSet::new(),
             may_leave: Arc::default(),
         }],
         vec![AccountChoice {
             label: "Work".into(),
             provider: Provider::Claude,
             id: crate::account::Account::system(Provider::Claude).id(),
+            new_chats: false,
         }],
         Models::default(),
     );
@@ -3882,6 +3889,94 @@ fn another_model_asks_for_its_id() {
     assert_eq!(saved_effort(&state), Ok(None));
 }
 
+/// What was saved is kept on the account it was saved for. Another account
+/// may list the model without that effort, which its provider would lower or
+/// refuse.
+#[test]
+fn an_effort_kept_from_another_account_is_checked_on_the_new_one() {
+    let (mut state, _) = editing(Some("sol"), Some("low"));
+    let mut accounts = state.accounts.clone();
+    accounts.push(AccountChoice {
+        id: "codex/6f0a5e54-6b0c-4a5c-9a7e-0f8f2f1f7a11"
+            .parse()
+            .unwrap(),
+        ..accounts[0].clone()
+    });
+    state.set_choices(state.targets.clone(), accounts, models());
+    state.draft = None;
+    state.update(Action::Edit);
+    let codex = provider_index(Provider::Codex).unwrap();
+    assert_eq!(saved_effort(&state), Ok(Some("low".into())));
+
+    for account in [DraftAccount::Listed(1), DraftAccount::Auto] {
+        state.update(Action::Agent(codex, account));
+        let error = saved_effort(&state).unwrap_err();
+        assert!(error.contains("SOL does not offer the low"), "{error}");
+        // Its own account again keeps it.
+        state.update(Action::Agent(codex, DraftAccount::Listed(0)));
+        assert_eq!(saved_effort(&state), Ok(Some("low".into())));
+    }
+
+    state.update(Action::Agent(codex, DraftAccount::Listed(1)));
+    state.update(Action::Effort(Some("medium".into())));
+    assert_eq!(saved_effort(&state), Ok(Some("medium".into())));
+}
+
+/// Under Auto the form says which account a run uses: the project's, or the
+/// one chosen for new chats, or else that cagents picks one each time.
+#[test]
+fn auto_says_which_account_runs_use() {
+    let (mut state, _) = editing(None, None);
+    let codex = provider_index(Provider::Codex).unwrap();
+    let says = |state: &mut State, targets: Vec<TargetChoice>, accounts: Vec<AccountChoice>| {
+        state.set_choices(targets, accounts, models());
+        state.draft = None;
+        state.update(Action::Edit);
+        state.update(Action::Agent(codex, DraftAccount::Auto));
+        state.draft.as_ref().unwrap().auto_account()
+    };
+    let mut targets = state.targets.clone();
+    let mut accounts = state.accounts.clone();
+    accounts[0].label = "Work".into();
+    assert_eq!(
+        says(&mut state, targets.clone(), accounts.clone()).as_deref(),
+        Some("Runs use Work.")
+    );
+
+    let personal: AccountId = "codex/6f0a5e54-6b0c-4a5c-9a7e-0f8f2f1f7a11"
+        .parse()
+        .unwrap();
+    accounts.push(AccountChoice {
+        label: "Personal".into(),
+        id: personal.clone(),
+        ..accounts[0].clone()
+    });
+    assert_eq!(
+        says(&mut state, targets.clone(), accounts.clone()).as_deref(),
+        Some("Each run uses whichever account has the most usage to spare.")
+    );
+    accounts[0].new_chats = true;
+    assert_eq!(
+        says(&mut state, targets.clone(), accounts.clone()).as_deref(),
+        Some("Runs use Work, or another account while it’s out of usage.")
+    );
+    targets[0].defaults = BTreeMap::from([(Provider::Codex, personal)]);
+    targets[0].own = BTreeSet::from([Provider::Codex]);
+    assert_eq!(
+        says(&mut state, targets, accounts).as_deref(),
+        Some("Runs use Personal, this project’s account.")
+    );
+    let shown = Outline::of(&state, 900.0, 2400.0);
+    assert!(shown.says("Runs use Personal, this project’s account."));
+
+    // Outside a project only the new chats' choice counts.
+    state.draft.as_mut().unwrap().project_agnostic = true;
+    assert_eq!(
+        state.draft.as_ref().unwrap().auto_account().as_deref(),
+        Some("Runs use Work, or another account while it’s out of usage.")
+    );
+}
+
 /// What the Model select offers and has, and whether a field for another
 /// shows.
 fn model_row(state: &State) -> (Vec<String>, String, bool) {
@@ -3984,6 +4079,7 @@ fn account(label: &str, provider: Provider) -> AccountChoice {
         id: format!("{}/{}", provider.executable(), Uuid::new_v4())
             .parse()
             .unwrap(),
+        new_chats: false,
     }
 }
 
@@ -4033,6 +4129,7 @@ fn a_new_automation_leaves_its_account_to_each_run() {
         label: "Work project".into(),
         target: automation().definition.agent.target,
         defaults: BTreeMap::new(),
+        own: BTreeSet::new(),
         may_leave: Arc::default(),
     };
     let mut state = State::default();
@@ -4250,12 +4347,14 @@ fn an_older_automation_may_leave_its_account_until_one_is_picked() {
                     ..existing.definition.agent.target.clone()
                 },
                 defaults: BTreeMap::new(),
+                own: BTreeSet::new(),
                 may_leave: may_leave.into(),
             }],
             vec![AccountChoice {
                 label: "Codex".into(),
                 provider: Provider::Codex,
                 id: saved.clone(),
+                new_chats: false,
             }],
             models(),
         );
@@ -8387,6 +8486,7 @@ fn atlas_and_notes() -> Vec<TargetChoice> {
             placement: None,
         },
         defaults: BTreeMap::new(),
+        own: BTreeSet::new(),
         may_leave: Arc::default(),
     })
     .into()
@@ -10011,12 +10111,14 @@ fn switching_bot_with_extra_triggers_to_prompt_or_steward_clears_extra_triggers(
         label: "Default".into(),
         id: existing.definition.agent.account.clone().unwrap(),
         provider: Provider::Claude,
+        new_chats: false,
     };
     let target = TargetChoice {
         project: "Fixture".into(),
         label: "Main checkout".into(),
         target: existing.definition.agent.target.clone(),
         defaults: BTreeMap::new(),
+        own: BTreeSet::new(),
         may_leave: Arc::default(),
     };
 

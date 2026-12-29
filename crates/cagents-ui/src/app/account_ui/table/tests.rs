@@ -2782,10 +2782,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
     );
     let shown = labels(&app);
     for label in [
-        format!(
-            "Choose the {} account automatically",
-            Provider::Claude.label()
-        ),
+        format!("Auto for {}", Provider::Claude.label()),
         format!("Start new chats on {}", name(&app, &system)),
         format!("Start new chats on {}", name(&app, &first)),
     ] {
@@ -2793,10 +2790,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
     }
     // A screen reader hears radio buttons, with Auto checked and
     // the account it chose saying so.
-    let automatic_name = format!(
-        "Choose the {} account automatically",
-        Provider::Claude.label()
-    );
+    let automatic_name = format!("Auto for {}", Provider::Claude.label());
     let (_, layout) = table_layout(&app.account_ui, 1_200.0);
     let heard = radios(group(&app, Provider::Claude, &layout, None), size);
     let heard_as = |heard: &[(String, bool, Option<String>)], label: &str| {
@@ -2937,10 +2931,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
     let automatic = press(
         group(&app, Provider::Claude, &layout, None),
         size,
-        &format!(
-            "Choose the {} account automatically",
-            Provider::Claude.label()
-        ),
+        &format!("Auto for {}", Provider::Claude.label()),
     );
     assert!(
         matches!(

@@ -419,8 +419,8 @@ cagents account list --provider codex --json
 `account list` answers which accounts there are, which plan each is on and how
 much is left. It reads active accounts and any retained caller account from the
 selected daemon. Its table names each account by provider and by its email or
-label, which any `--account` accepts; a provider's system login is marked as
-such. It also shows defaults, current caller selection, the plan, and the window
+label, which any `--account` accepts; a provider's own login is marked
+`(own login)`. It also shows defaults, current caller selection, the plan, and the window
 that limits the account most: what is left of it and when it resets. That is an
 account-wide window, or one model's allowance where the account has no other.
 For an account that is out, it is the window whose reset gives it usage again.

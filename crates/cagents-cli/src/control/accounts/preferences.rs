@@ -96,9 +96,12 @@ fn output(
     CommandOutput {
         command: "account.default",
         human: format!(
-            "Default for {}: {}",
+            "New {} chats use: {}",
             provider.executable(),
-            called.unwrap_or(&selected)
+            match selection {
+                DefaultSelection::Automatic => "Auto",
+                DefaultSelection::Account(_) => called.unwrap_or(&selected),
+            }
         ),
         data: json!({"provider": provider.executable(), "selection": selected, "revision": revision}),
     }
@@ -137,7 +140,7 @@ mod tests {
     #[test]
     fn account_default_output_contains_only_preference_metadata() {
         let automatic = output(Provider::Claude, &DefaultSelection::Automatic, None, 7);
-        assert_eq!(automatic.human, "Default for claude: automatic");
+        assert_eq!(automatic.human, "New claude chats use: Auto");
         assert_eq!(
             automatic.data,
             json!({"provider":"claude","selection":"automatic","revision":7})
@@ -145,12 +148,12 @@ mod tests {
         let explicit = output(
             Provider::Codex,
             &DefaultSelection::Account("codex/system".parse().unwrap()),
-            Some("me@example.invalid (system login)"),
+            Some("me@example.invalid (own login)"),
             8,
         );
         assert_eq!(
             explicit.human,
-            "Default for codex: me@example.invalid (system login)"
+            "New codex chats use: me@example.invalid (own login)"
         );
         assert_eq!(
             explicit.data,

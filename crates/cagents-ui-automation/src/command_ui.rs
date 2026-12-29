@@ -351,14 +351,14 @@ impl Draft {
 
     /// The account every run on `provider` uses, when only one may.
     fn account(&self, provider: Provider) -> Option<&AccountId> {
-        if self.automatic {
-            return None;
-        }
-        let mut pinned = self
-            .pinned
-            .iter()
-            .filter(|account| provider_of(account) == Some(provider));
-        pinned.next().filter(|_| pinned.next().is_none())
+        only_account(self.automatic, &self.pinned, provider)
+    }
+
+    /// Whether an agent of `provider` would run on another account than when
+    /// the form was opened.
+    fn moved_account(&self, provider: Provider) -> bool {
+        let opened = &self.baseline;
+        self.account(provider) != only_account(opened.automatic, &opened.pinned, provider)
     }
 
     /// The definition as entered, checked as far as this window can; the
@@ -374,9 +374,10 @@ impl Draft {
         let mut variants = Vec::with_capacity(self.variants.len());
         for variant in &self.variants {
             let provider = variant.provider();
-            variant
-                .launch
-                .check(models.of(provider, self.account(provider)))?;
+            variant.launch.check(
+                models.of(provider, self.account(provider)),
+                self.moved_account(provider),
+            )?;
             variants.push(Variant {
                 provider,
                 model: variant.launch.model(),
@@ -1149,6 +1150,18 @@ pub fn routing_line(decision: &RoutingDecision, account: &str) -> String {
     format!("{line} — {}", decision.reason.describe())
 }
 
+/// The one account of `provider` among those a command is limited to. `None`
+/// where cagents chooses among several.
+fn only_account(automatic: bool, pinned: &[AccountId], provider: Provider) -> Option<&AccountId> {
+    if automatic {
+        return None;
+    }
+    let mut pinned = pinned
+        .iter()
+        .filter(|account| provider_of(account) == Some(provider));
+    pinned.next().filter(|_| pinned.next().is_none())
+}
+
 /// An account as the reader named it. One this window does not list is named
 /// by its provider alone: its ID is the installation's, not the reader's.
 pub fn account_label<'a>(
@@ -1160,7 +1173,9 @@ pub fn account_label<'a>(
     }
     let (_, key) = id.as_str().split_once('/').unwrap_or_default();
     match (provider_of(id), key) {
-        (Some(provider), "system") => format!("{} signed-in account", provider.label()),
+        (Some(provider), "system") => {
+            format!("{}'s own login", crate::account::probe::cli_name(provider))
+        }
         (Some(provider), _) => format!("another {} account", provider.label()),
         (None, _) => "another account".into(),
     }

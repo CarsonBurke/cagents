@@ -444,7 +444,7 @@ mod tests {
         assert!(
             output
                 .human
-                .contains("  My account (system login) (identity conflict)  ")
+                .contains("  My account (own login) (identity conflict)  ")
         );
         assert!(
             !output.human.contains("claude/system"),
@@ -873,7 +873,7 @@ mod tests {
             cells(rows[1]),
             [
                 "claude",
-                "system login",
+                "own login",
                 "no",
                 "no",
                 "Max 20x",
@@ -902,7 +902,7 @@ mod tests {
             cells(rows[5]),
             [
                 "codex",
-                "system login",
+                "own login",
                 "no",
                 "no",
                 "Pro Lite",
@@ -917,7 +917,7 @@ mod tests {
         // `account info` names the same plans, in its text and its JSON.
         let info = super::super::human(&report, false, None, None, None);
         assert!(
-            info.contains("\nclaude  system login\n  Plan: Max 20x (reported tier default_claude_max_20x)\n  Usage: ok, as of 1 min ago (from a usage probe)\n  5-hour: 75% left; resets in 3 hr ("),
+            info.contains("\nclaude  own login\n  Plan: Max 20x (reported tier default_claude_max_20x)\n  Usage: ok, as of 1 min ago (from a usage probe)\n  5-hour: 75% left; resets in 3 hr ("),
             "{info}"
         );
         assert!(

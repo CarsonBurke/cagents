@@ -3697,6 +3697,7 @@ pub(super) mod tests {
             id: known_account,
             provider: Provider::Codex,
             label: "Work Codex".into(),
+            new_chats: false,
         }];
         let summary = command_approval_summary(&proposal, None, &accounts).join("\n");
         assert!(summary.contains("Ship checklist\n"), "{summary}");
