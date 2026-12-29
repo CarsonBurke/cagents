@@ -948,6 +948,13 @@ fn a_choice_that_ended_here_is_never_taken_up_again() {
     // So does linking that computer again.
     device.link();
     assert_eq!(say(vec![choice(32)]), Reply::Stopped(vec![id]));
+    // Also if that came between the look at what ended and the write.
+    let late = trust::set_prompt_deciders(device.laptop, vec![choice(32)]);
+    assert_eq!(late.unwrap(), [id]);
+    assert_eq!(
+        trust::prompt_deciders(device.laptop).unwrap(),
+        Some(Vec::new())
+    );
     assert_eq!(say(vec![choice(33)]), Reply::Set);
 }
 

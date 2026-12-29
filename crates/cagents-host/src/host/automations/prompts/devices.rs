@@ -418,7 +418,9 @@ impl Watcher {
             return Err(End::Done);
         };
         if progress.told != self.following.deciders {
-            self.tell(backoff)?;
+            // Left unproved: it is the person who says who may answer there.
+            let mut client = self.open(backoff)?;
+            self.tell(&mut over(&mut client))?;
         }
         let Some(desk) = desk else {
             return Err(End::Done);
@@ -435,7 +437,7 @@ impl Watcher {
 
     /// Tells the device whom the person chose here. A choice someone ended
     /// there stays ended, and nothing is told.
-    fn tell(&self, backoff: &mut Backoff) -> Result<(), End> {
+    fn tell(&self, ask: &mut Ask<'_>) -> Result<(), End> {
         let Following {
             device,
             link,
@@ -443,15 +445,22 @@ impl Watcher {
             deciders,
             ..
         } = &self.following;
-        // Left unproved: it is the person who says who may answer there.
-        let mut client = self.open(backoff)?;
         let set = Request::SetAllowed {
             peer: *peer,
             deciders: deciders.clone(),
         };
-        match over(&mut client)(set, REQUEST) {
+        match ask(set, REQUEST) {
             Ok(Reply::Set) => {}
-            Ok(Reply::Stopped(automations)) => return Err(End::Stopped(automations)),
+            Ok(Reply::Stopped(mut automations)) => {
+                // One that names none of them says nothing, and isn't asked
+                // again at once.
+                automations.retain(|id| deciders.iter().any(|to| to.automation == *id));
+                return Err(if automations.is_empty() {
+                    out_of_turn()
+                } else {
+                    End::Stopped(automations)
+                });
+            }
             // One too old to be told gives nobody its prompts.
             Err(Failure::Unsupported) if deciders.is_empty() => {}
             Ok(_) => return Err(out_of_turn()),

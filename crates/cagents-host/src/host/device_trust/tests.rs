@@ -281,6 +281,50 @@ fn whom_a_person_let_answer_prompts_is_forgotten_rather_than_guessed() {
     assert!(deciders().is_empty());
 }
 
+/// The latest choices that ended are known after a restart, however many there
+/// were.
+#[test]
+fn the_latest_ended_choices_of_a_computer_are_kept() {
+    let (_directory, path) = store();
+    let peer = uuid::Uuid::new_v4();
+    register(&path, peer, key(5));
+    let choice = |choice: usize| Decider {
+        automation: uuid::Uuid::from_u128(3),
+        name: "Permission reviewer".into(),
+        choice: uuid::Uuid::from_u128(choice as u128),
+    };
+    // Each ends the one before it.
+    for next in 0..=MAX_ENDED + 1 {
+        let mut store = Store::load(&path).unwrap();
+        store.peers[0].let_answer(vec![choice(next)]);
+        store.save(&path).unwrap();
+    }
+    let ended = |of| {
+        !Store::load(&path).unwrap().peers[0]
+            .ended(&[choice(of)])
+            .is_empty()
+    };
+    assert!(!ended(0), "the oldest is forgotten");
+    assert!((1..=MAX_ENDED).all(ended));
+    assert!(!ended(MAX_ENDED + 1), "it still answers");
+
+    // They outlast another link too, which ends the last.
+    register(&path, peer, key(6));
+    assert!((2..=MAX_ENDED + 1).all(ended));
+}
+
+/// A store too large to be read again would take every link with it.
+#[test]
+fn a_store_that_could_not_be_read_again_is_not_written() {
+    let (_directory, path) = store();
+    let peer = uuid::Uuid::new_v4();
+    register(&path, peer, key(5));
+    let mut large = Store::load(&path).unwrap();
+    large.peers[0].label = "x".repeat(256 * 1024);
+    assert!(large.save(&path).is_err());
+    assert_eq!(Store::load(&path).unwrap().peers[0].label, "laptop");
+}
+
 #[test]
 fn a_proof_answers_one_challenge_and_its_capability_ends_with_the_connection() {
     let (_directory, path) = store();

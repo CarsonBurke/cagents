@@ -65,6 +65,13 @@ pub(super) fn save<T: Serialize>(path: &Path, record: &T) -> Result<(), String> 
     crate::secure_file::prepare_private_directory(directory).map_err(failed)?;
     let mut bytes = serde_json::to_vec_pretty(record).map_err(|error| error.to_string())?;
     bytes.push(b'\n');
+    // Written, it could never be read again.
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(format!(
+            "could not save {}: it would be larger than it can be",
+            path.display()
+        ));
+    }
     replace(directory, name, path, |file| file.write_all(&bytes)).map_err(failed)
 }
 
