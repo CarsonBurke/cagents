@@ -174,14 +174,41 @@ pub fn scrolling_with_actions<'a, M: 'a>(
     fill: fn(&cosmic::Theme) -> iced::Color,
 ) -> Element<'a, M> {
     crate::interaction::footed(
-        crate::interaction::overflow_fade_y(
-            // Tab to a field below the fold brings it into view.
-            crate::interaction::reveal_focus(
-                scroller(scrolled_body(content, padding)).height(Length::Shrink),
-            ),
-            fill,
-        ),
+        fading_scroll(content, padding, fill, Length::Shrink),
         actions,
+    )
+}
+
+/// [`scrolling_with_actions`] that takes the whole height, with the actions
+/// at the bottom of it: for a window whose content changes, where they would
+/// otherwise move with it.
+pub fn scrolling_with_actions_at_bottom<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    actions: impl Into<Element<'a, M>>,
+    padding: Padding,
+    fill: fn(&cosmic::Theme) -> iced::Color,
+) -> Element<'a, M> {
+    // A column measures what fills it last, so the actions have their height
+    // before the content is given the rest.
+    widget::column::with_children(vec![
+        fading_scroll(content, padding, fill, Length::Fill),
+        actions.into(),
+    ])
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn fading_scroll<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    padding: Padding,
+    fill: fn(&cosmic::Theme) -> iced::Color,
+    height: Length,
+) -> Element<'a, M> {
+    crate::interaction::overflow_fade_y(
+        // Tab to a field below the fold brings it into view.
+        crate::interaction::reveal_focus(scroller(scrolled_body(content, padding)).height(height)),
+        fill,
     )
 }
 
