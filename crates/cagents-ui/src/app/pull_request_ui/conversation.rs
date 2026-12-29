@@ -285,6 +285,15 @@ impl Slot {
 #[derive(Debug, Default)]
 pub struct Choices(HashMap<TerminalId, Chosen>);
 
+impl Choices {
+    /// Has every open Merged row start again at its first [`PAGE`].
+    pub(super) fn start_merged_over(&mut self) {
+        for chosen in self.0.values_mut() {
+            chosen.more_merged = 0;
+        }
+    }
+}
+
 /// Whether `list` comes from a transcript not yet read, and so says nothing
 /// about the conversation's work.
 fn unread(list: &ConversationPullRequests) -> bool {
@@ -310,6 +319,9 @@ struct Chosen {
     worktree: Option<PathBuf>,
     /// The pull request whose checks are listed beneath its row.
     checks: Option<PullRequestKey>,
+    /// How many merged pull requests past the first [`PAGE`] the open Merged
+    /// row lists.
+    more_merged: usize,
 }
 
 impl State {
@@ -612,6 +624,18 @@ impl State {
         };
         let listed = self.checks_listed(choices, row);
         choices.0.entry(conversation).or_default().checks = (!listed).then_some(key);
+    }
+
+    /// Has the open Merged row list a [`PAGE`] more.
+    pub(super) fn list_more_merged(&self, choices: &mut Choices) {
+        if let Some(conversation) = self.conversation {
+            choices.0.entry(conversation).or_default().more_merged += PAGE;
+        }
+    }
+
+    /// How many past the first [`PAGE`] the open Merged row lists.
+    pub(super) fn more_merged(&self, choices: &Choices) -> usize {
+        self.chosen(choices).map_or(0, |chosen| chosen.more_merged)
     }
 
     /// Whether `row`'s checks are listed beneath it.
@@ -992,8 +1016,12 @@ const FOLD_MERGED_AT: usize = 5;
 /// ...in a list of at least this many rows. A short list stays flat.
 const FOLD_LIST_AT: usize = 8;
 
-/// One row of a Work or Mentioned list: a piece of work, or the row the
-/// merged pull requests fold into.
+/// How many merged pull requests an open fold or a search lists at first,
+/// and how many more each press of the "Show more" row adds.
+pub(super) const PAGE: usize = 50;
+
+/// One row of a Work or Mentioned list: a piece of work, the row the merged
+/// pull requests fold into, or the row that lists more.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Entry<'w> {
     Work(Work<'w>),
@@ -1001,6 +1029,11 @@ pub(crate) enum Entry<'w> {
     Merged {
         count: usize,
         open: bool,
+    },
+    /// `hidden` more merged pull requests than are listed, `next` first.
+    More {
+        next: Work<'w>,
+        hidden: usize,
     },
 }
 
@@ -1053,31 +1086,31 @@ pub(super) fn folds(work: &Work<'_>, merged_open: bool, shown: &dyn Fn(&Work<'_>
 }
 
 /// The rows a list of `work` draws. With a `query`, already lowercased,
-/// only the work it matches, folded or not, so a search finds merged pull
-/// requests too. Otherwise, when many have merged in a long list, they fold
-/// into one row after the rest, listed beneath it while `merged_open`. One
-/// that `shown` says a pane shows stays listed above a closed fold, so its
-/// mark is never folded away.
+/// only the work it matches, the merged pull requests among it last, folded
+/// or not. Otherwise, when many have merged in a long list, they fold into
+/// one row after the rest, listed beneath it while `merged_open`. One that
+/// `shown` says a pane shows stays listed above a closed fold, so its mark is
+/// never folded away. A search and an open fold list `limit` merged ones;
+/// what hasn't merged is always listed whole.
 pub(crate) fn entries<'w>(
     work: &[Work<'w>],
     query: Option<&str>,
     merged_open: bool,
+    limit: usize,
     shown: &dyn Fn(&Work<'_>) -> bool,
 ) -> Vec<Entry<'w>> {
-    if let Some(query) = query.filter(|query| !query.is_empty()) {
-        return work
-            .iter()
-            .filter(|work| matches(work, query))
-            .map(|work| Entry::Work(*work))
-            .collect();
-    }
     let listed = |work: Vec<Work<'w>>| work.into_iter().map(Entry::Work);
+    if let Some(query) = query.filter(|query| !query.is_empty()) {
+        let found = work.iter().copied().filter(|work| matches(work, query));
+        let (merged, rest): (Vec<_>, Vec<_>) = found.partition(merged);
+        return listed(rest).chain(paged(merged, limit, shown)).collect();
+    }
     let (merged, rest): (Vec<_>, Vec<_>) = work.iter().copied().partition(merged);
     if merged.len() < FOLD_MERGED_AT || work.len() < FOLD_LIST_AT {
         return listed(work.to_vec()).collect();
     }
-    // An open fold lists every one of them already; moving the shown one out
-    // would only take it from under the pointer that pressed it.
+    // An open fold lists the shown one already; moving it out would only take
+    // it from under the pointer that pressed it.
     let (kept, folded): (Vec<_>, Vec<_>) = merged
         .into_iter()
         .partition(|work| !folds(work, merged_open, shown));
@@ -1089,9 +1122,30 @@ pub(crate) fn entries<'w>(
         });
     }
     if merged_open {
-        entries.extend(listed(folded));
+        entries.extend(paged(folded, limit, shown));
     }
     entries
+}
+
+/// The first `limit` of `merged`, any past them that `shown` says a pane
+/// shows, so its mark stays in sight, and then a row for the rest.
+fn paged<'w>(
+    merged: Vec<Work<'w>>,
+    limit: usize,
+    shown: &dyn Fn(&Work<'_>) -> bool,
+) -> impl Iterator<Item = Entry<'w>> {
+    let (listed, rest): (Vec<_>, Vec<_>) = merged
+        .into_iter()
+        .enumerate()
+        .partition(|(index, work)| *index < limit || shown(work));
+    let more = rest.first().map(|(_, next)| Entry::More {
+        next: *next,
+        hidden: rest.len(),
+    });
+    listed
+        .into_iter()
+        .map(|(_, work)| Entry::Work(work))
+        .chain(more)
 }
 
 /// `card`'s list of `entries`, the Work section's or the Mentioned
@@ -1123,6 +1177,13 @@ pub(super) fn view<'a>(
                 children.push((
                     *blake3::hash(b"merged").as_bytes(),
                     merged_row(card, *count, *open),
+                ));
+                continue;
+            }
+            Entry::More { next, hidden } => {
+                children.push((
+                    *blake3::hash(b"more").as_bytes(),
+                    more_row(card, *next, *hidden),
                 ));
                 continue;
             }
@@ -1216,6 +1277,39 @@ fn merged_row<'a>(card: CardId, count: usize, open: bool) -> Element<'a, Action>
         .dense()
         .on_press(Action::ToggleMerged(card));
     crate::interaction::context_menu_lazy(row, move || copy_menu(card, Copying::Merged))
+}
+
+/// The control ID of the row that lists more of `card`'s Work.
+pub(super) fn more_id(card: CardId) -> widget::Id {
+    card_control_id(card, "inspector.work.more")
+}
+
+/// The control ID of `work`'s row in `card`'s inspector.
+pub(super) fn row_id(card: CardId, work: Work<'_>) -> widget::Id {
+    let key = blake3::Hash::from(row_key(work, b"row\0"));
+    card_control_id(card, &format!("inspector.work.{}", key.to_hex()))
+}
+
+/// The row that lists more merged pull requests, of the `hidden` not listed.
+/// `next` is the first it lists, and takes its place.
+fn more_row<'a>(card: CardId, next: Work<'_>, hidden: usize) -> Element<'a, Action> {
+    let more = hidden.min(PAGE);
+    crate::ui_controls::list_row(None, format!("Show {more} more"))
+        .icon_element(crate::ui_controls::passive_icon(
+            Icon::ChevronDown,
+            design::COMPACT_ICON_SIZE,
+        ))
+        .name(format!(
+            "Show {more} more merged pull request{}, of {hidden} not listed",
+            if more == 1 { "" } else { "s" },
+        ))
+        .id(more_id(card))
+        .dense()
+        .on_press(Action::MoreWork {
+            card,
+            next: row_id(card, next),
+        })
+        .into()
 }
 
 /// Why the list may be incomplete or out of date, when it may be.
@@ -1657,6 +1751,7 @@ fn work_row<'a>(
         .label(label)
         .icon_element(glyph)
         .name(described)
+        .id(row_id(card, work))
         .selected(shown)
         .dense()
         .on_press_maybe(press);

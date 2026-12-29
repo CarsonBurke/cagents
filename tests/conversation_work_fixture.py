@@ -411,12 +411,12 @@ class ConversationWork(unittest.TestCase):
             self.assertEqual(self.helper(check=False, arguments=arguments).returncode, 2)
 
     def test_the_merged_ones_are_opened_then_merged(self):
-        self.helper(arguments=("--merged", "2"))
+        self.helper(arguments=("--merged", "110"))
         frames = [json.loads(line) for line in
                   (self.fixture / "home/.claude/fixture-frames.jsonl").read_text().splitlines()]
         printed = [block["content"] for frame in frames if frame.get("type") == "user"
                    for block in frame["message"]["content"]]
-        for number in (100, 101):
+        for number in (100, 209):
             opened = printed.index(f"https://github.com/octo-org/fixture-app/pull/{number}")
             self.assertIn(f"merged pull request octo-org/fixture-app#{number}", printed[opened + 1])
             self.assertEqual(self.gh("pr", "view", str(number), "--json", "state")["state"], "MERGED")

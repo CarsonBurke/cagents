@@ -142,6 +142,12 @@ pub enum Action {
     /// Show or fold the merged pull requests `card`'s Work list folds into
     /// one row.
     ToggleMerged(CardId),
+    /// List more of the merged pull requests in `card`'s Work list, or of
+    /// those its search finds. `next` is the first row it adds.
+    MoreWork {
+        card: CardId,
+        next: widget::Id,
+    },
     /// Open `card`'s Work search, or close it while it is open and empty,
     /// from the Work header's search button.
     SearchWork(CardId),
@@ -269,6 +275,23 @@ pub(super) struct WorkSummary {
     pub scope: WorkScope,
 }
 
+/// A pane's open Work search.
+#[derive(Debug, Default)]
+pub(super) struct Search {
+    /// Empty while it waits for some.
+    text: String,
+    /// How many merged pull requests it lists past the first page.
+    more: usize,
+}
+
+impl Search {
+    /// What it looks for, lowercased, while it holds text.
+    fn query(&self) -> Option<String> {
+        let query = self.text.trim();
+        (!query.is_empty()).then(|| query.to_lowercase())
+    }
+}
+
 /// Changes a press asked for that are still to be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct UnreadReview {
@@ -289,9 +312,8 @@ pub struct State {
     /// What was chosen in each conversation's inspector, whichever pane
     /// chose it.
     choices: conversation::Choices,
-    /// The text of each pane's open Work search, empty while it waits for
-    /// some.
-    pub(super) searches: HashMap<CardId, String>,
+    /// Each pane's open Work search.
+    pub(super) searches: HashMap<CardId, Search>,
     /// The changes a press in a pane's inspector asked for before they were
     /// read, so they open once they are, and are read while no pane in view
     /// reads them.
@@ -502,7 +524,24 @@ impl Cagents {
             }
             Action::ToggleMerged(_) => {
                 self.context_sections.merged_shown = !self.context_sections.merged_shown;
+                self.pull_request_inspector.choices.start_merged_over();
                 self.save_settings_task(false)
+            }
+            Action::MoreWork { card, next } => {
+                let inspector = &mut self.pull_request_inspector;
+                let search = inspector.searches.get_mut(&card);
+                if let Some(search) = search.filter(|search| search.query().is_some()) {
+                    search.more += conversation::PAGE;
+                } else if let Some(state) = inspector.conversations.get(&card) {
+                    state.list_more_merged(&mut inspector.choices);
+                }
+                // `next` takes the place of the row pressed, so a keyboard
+                // on that row goes to it.
+                if crate::interaction::pointer_pressed_last() {
+                    Task::none()
+                } else {
+                    iced::widget::operation::focus(next).map(cosmic::Action::App)
+                }
             }
             Action::SearchWork(card) => {
                 // An open search is focused again; one left empty closed as
@@ -528,14 +567,18 @@ impl Cagents {
                 ])
             }
             Action::SearchWorkInput { card, query } => {
-                self.pull_request_inspector.searches.insert(card, query);
+                let search = Search {
+                    text: query,
+                    more: 0,
+                };
+                self.pull_request_inspector.searches.insert(card, search);
                 Task::none()
             }
             Action::SearchWorkLeft(card) => {
                 let searches = &mut self.pull_request_inspector.searches;
                 if searches
                     .get(&card)
-                    .is_some_and(|query| query.trim().is_empty())
+                    .is_some_and(|search| search.query().is_none())
                 {
                     searches.remove(&card);
                 }
@@ -734,14 +777,18 @@ impl Cagents {
         // list mentions just now.
         let mentioned = conversation.mentioned(true);
         let taken: Vec<conversation::Work<'_>> = match copying {
-            // Those the list draws, in its order: any it folds come after
-            // the rest, as they do beneath the Merged row.
+            // All of the list, or of what its search finds, in its order,
+            // listed yet or not: any it folds come after the rest, as they do
+            // beneath the Merged row.
             Copying::Work => {
-                conversation::entries(&work, self.work_query(card).as_deref(), true, &|_| false)
+                let query = self.work_query(card);
+                conversation::entries(&work, query.as_deref(), true, usize::MAX, &|_| false)
                     .into_iter()
                     .filter_map(|entry| match entry {
                         conversation::Entry::Work(work) => Some(work),
-                        conversation::Entry::Merged { .. } => None,
+                        conversation::Entry::Merged { .. } | conversation::Entry::More { .. } => {
+                            None
+                        }
                     })
                     .collect()
             }
@@ -1423,11 +1470,21 @@ impl Cagents {
 
     /// `card`'s Work search, lowercased, while it holds text.
     pub(super) fn work_query(&self, card: CardId) -> Option<String> {
-        self.pull_request_inspector
-            .searches
-            .get(&card)
-            .map(|query| query.trim().to_lowercase())
-            .filter(|query| !query.is_empty())
+        self.pull_request_inspector.searches.get(&card)?.query()
+    }
+
+    /// How many merged pull requests `card`'s Work search lists, or its open
+    /// Merged row.
+    fn work_limit(&self, card: CardId) -> usize {
+        let inspector = &self.pull_request_inspector;
+        let search = inspector.searches.get(&card);
+        let more = match search.filter(|search| search.query().is_some()) {
+            Some(search) => search.more,
+            None => inspector
+                .conversation(card)
+                .map_or(0, |state| state.more_merged(&inspector.choices)),
+        };
+        conversation::PAGE + more
     }
 
     /// Whether `card`'s Work list holds a pull request to copy.
@@ -1467,6 +1524,7 @@ impl Cagents {
                 &conversation.work(),
                 self.work_query(card).as_deref(),
                 self.context_sections.merged_shown,
+                self.work_limit(card),
                 &|work| self.work_in_pane(work),
             )
         };
@@ -1492,8 +1550,8 @@ impl Cagents {
         .map(|(key, row)| (key, row.map(Message::PullRequestUi)))
         .collect();
         let mut column = widget::column::with_capacity(2).width(Length::Fill);
-        if !mentions && let Some(text) = self.pull_request_inspector.searches.get(&card) {
-            column = column.push(self.work_search_field(card, text));
+        if !mentions && let Some(search) = self.pull_request_inspector.searches.get(&card) {
+            column = column.push(self.work_search_field(card, &search.text));
             if self.work_query(card).is_some() && entries.is_empty() {
                 column = column.push(
                     widget::container(
@@ -1881,7 +1939,7 @@ pub(super) mod tests {
         assert!(!app.work_copied(chat));
     }
 
-    /// Copies take the rows the list draws, in its order. In a list long
+    /// Copies take the list's rows in the order it draws them. In a list long
     /// enough to fold its merged pull requests, the header's copy lists
     /// them after the rest, as they sit beneath the Merged row, and that
     /// row's menu copies just those it folds. A mentioned row's menu copies it,
@@ -1944,6 +2002,74 @@ pub(super) mod tests {
             app.settings.show_mentioned_pull_requests = shown;
             assert_eq!(copy(&app, Copying::One(key(10))).as_deref(), Some("#10"));
         }
+    }
+
+    /// "Show more" lists another page in its place: pressed with a key, it
+    /// leaves the keyboard on the first row it lists, and clicked, where it
+    /// was. A search has pages of its own, copying takes every match, and
+    /// folding the merged pull requests starts them over.
+    #[test]
+    fn show_more_lists_another_page_of_work_in_its_place() {
+        use conversation::PAGE;
+        let (
+            mut app,
+            Panes {
+                conversation, chat, ..
+            },
+        ) = working_app(&[], Vec::new());
+        let merged = |number| opened(number, crate::work::PullRequestState::Merged);
+        let all = 3 * PAGE + 12;
+        let rows = (1..=all as u64).map(merged).collect();
+        drop(app.handle_pull_request_ui(listed_rows(conversation, rows)));
+        app.context_sections.merged_shown = true;
+        let row = |app: &Cagents, place: usize| {
+            let conversation = app.pull_request_inspector.conversation(chat).unwrap();
+            conversation::row_id(chat, conversation.work()[place])
+        };
+        let more = conversation::more_id(chat);
+        let mut window = super::super::tests::Keyboard::new(&mut app);
+        window.focus(&more);
+        window.press(keyboard::key::Named::Enter);
+        let first = row(window.app, PAGE);
+        assert_eq!(window.focused(), Some(first));
+
+        window.focus(&more);
+        window.click_at(iced::Point::new(-10.0, -10.0));
+        let next = row(window.app, 2 * PAGE);
+        let held = window.focused();
+        window.update(Message::PullRequestUi(Action::MoreWork {
+            card: chat,
+            next: next.clone(),
+        }));
+        assert_eq!(window.focused(), held);
+        window.focus(&next);
+        // The last page is shorter, and nothing is left for the row to list.
+        window.focus(&more);
+        window.press(keyboard::key::Named::Enter);
+        let last = row(window.app, 3 * PAGE);
+        assert_eq!(window.focused(), Some(last));
+        assert_eq!(app.work_limit(chat), 4 * PAGE);
+
+        let search = |app: &mut Cagents, query: &str| {
+            drop(app.handle_pull_request_ui(Action::SearchWorkInput {
+                card: chat,
+                query: query.into(),
+            }));
+            app.work_limit(chat)
+        };
+        assert_eq!(search(&mut app, "chang"), PAGE);
+        drop(app.handle_pull_request_ui(Action::MoreWork { card: chat, next }));
+        assert_eq!(app.work_limit(chat), 2 * PAGE);
+        assert_eq!(search(&mut app, "change"), PAGE);
+        let (copied, _) = app
+            .copy_pull_requests(chat, &Copying::Work, CopyAs::Number)
+            .unwrap();
+        assert_eq!(copied.split(' ').count(), all);
+        drop(app.handle_pull_request_ui(Action::CloseWorkSearch(chat)));
+        assert_eq!(app.work_limit(chat), 4 * PAGE);
+
+        drop(app.handle_pull_request_ui(Action::ToggleMerged(chat)));
+        assert_eq!(app.work_limit(chat), PAGE);
     }
 
     /// The pull request each review pane is on, of those numbered up to ten.
