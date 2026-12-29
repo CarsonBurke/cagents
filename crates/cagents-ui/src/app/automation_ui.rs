@@ -490,7 +490,7 @@ impl Cagents {
     pub(super) fn focused_bots_page(&self) -> Option<crate::sidebar::BotsPage> {
         use crate::sidebar::BotsPage;
         let focused = self.card_state(self.workspace.focused()?)?;
-        if focused.kind != CardKind::Automations || self.automation_ui.reviews_import() {
+        if focused.kind != CardKind::Automations || self.automation_ui.shows_import() {
             None
         } else if self.automation_ui.shows_commands() {
             Some(BotsPage::Commands)
@@ -1283,7 +1283,7 @@ impl Cagents {
             }
         };
         if restores_draft_dialog_focus {
-            let focus = if !self.modal_is_open() && self.automation_ui.reviews_import() {
+            let focus = if !self.modal_is_open() && self.automation_ui.shows_import() {
                 iced::widget::operation::focus(crate::automation_ui::import_review::focus_id())
                     .map(cosmic::Action::App)
             } else if self.modal_is_open() || !self.automation_ui.has_draft() {

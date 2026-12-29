@@ -130,7 +130,7 @@ pub struct ImportReview {
     places: Vec<Place>,
     /// Those still to add, the one asked for now first.
     queue: Vec<usize>,
-    /// The person chose something here.
+    /// The person chose something here, or began to import.
     touched: bool,
 }
 
@@ -188,6 +188,18 @@ impl ImportReview {
         self.touched
     }
 
+    /// What leaving would lose.
+    pub fn lost(&self) -> Cow<'static, str> {
+        let tried = self
+            .bots
+            .iter()
+            .any(|bot| bot.saved || bot.failure.is_some());
+        match self.to_add().len() {
+            left if tried && left > 0 => format!("{} won't be imported.", bots(left)).into(),
+            _ => "What you chose for its bots will be lost.".into(),
+        }
+    }
+
     /// Whether bots are being added, which closing the page would not stop.
     pub fn importing(&self) -> bool {
         !self.queue.is_empty()
@@ -220,6 +232,9 @@ impl ImportReview {
             Message::Import => {
                 if self.obstacle().is_none() {
                     self.queue = self.to_add();
+                    // Should one fail, only this page can try it again without
+                    // adding another.
+                    self.touched = true;
                     for index in self.queue.clone() {
                         self.bots[index].failure = None;
                     }
@@ -270,7 +285,12 @@ impl ImportReview {
                     // It was added and removed since: the next is a new one.
                     bot.id = Uuid::new_v4();
                 }
-                bot.failure = Some(unsaved.why);
+                bot.failure = Some(if unsaved.unanswered {
+                    unsaved.why
+                } else {
+                    // That it failed is said over all the bots.
+                    design::failure_cause(&unsaved.why).to_owned()
+                });
                 if unsaved.unanswered {
                     self.queue.clear();
                 }
