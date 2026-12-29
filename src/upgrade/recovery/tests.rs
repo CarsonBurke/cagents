@@ -5216,7 +5216,8 @@ mod forwarding_tests {
             // starting a provider or the installed daemon. The negative
             // target deliberately has identical bytes and basename.
             for executable in ["bin/cagentsd", "other/cagentsd"] {
-                fs::copy("/bin/sh", case.join(executable)).unwrap();
+                crate::test_fixture::copy_program(Path::new("/bin/sh"), &case.join(executable))
+                    .unwrap();
                 fs::set_permissions(case.join(executable), fs::Permissions::from_mode(0o700))
                     .unwrap();
             }
