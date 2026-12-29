@@ -38,9 +38,12 @@ there. The forge is the fixture's one, which answers the device too; its
 pull requests then head the device project's commits, not this computer's.
 Running it again rewrites the forge seeds and frames and keeps the worktrees.
 
-With --merged N the conversation also merged N more pull requests, #100
-onwards (`gh pr merge`), so its Work list is long and mostly merged, as a
-long-running conversation's becomes.
+With --merged N the conversation also opened and merged N more pull requests,
+#100 onwards, so its Work list is long and mostly merged, as a long-running
+conversation's becomes.
+
+With --prompt TEXT only a turn whose prompt has TEXT in it replays all this,
+so that a chat can start an agent that does this work and do none itself.
 
 With --survey the turn answers with a table of other people's pull requests
 instead, #211 to #300: eight are among the fifty newest, which the window's own
@@ -66,6 +69,7 @@ from fixture_home import require_fixture_home
 import json
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 
@@ -372,18 +376,20 @@ def merged_pull_requests(oids, count):
 
 
 def merge_frames(count):
-    """The turn's `gh pr merge` calls for [`merged_pull_requests`]."""
+    """The turn's calls that open and merge [`merged_pull_requests`]."""
     lines = []
-    for index in range(count):
-        number = 100 + index
-        call = f"work-merge-{number}-@TURN@"
-        lines.append({"type": "assistant", "uuid": f"{call}-call", "message": {
-            "id": f"{call}-call", "role": "assistant", "content": [{
-                "type": "tool_use", "id": call, "name": "Bash",
-                "input": {"command": f"gh pr merge {number} --squash", "description": "Merge it"}}]}})
-        lines.append({"type": "user", "uuid": f"{call}-result", "message": {"role": "user", "content": [{
-            "type": "tool_result", "tool_use_id": call, "is_error": False,
-            "content": f"✓ Squashed and merged pull request octo-org/fixture-app#{number}"}]}})
+    for number in range(100, 100 + count):
+        for step, command, description, printed in (
+                ("open", f"gh pr create --fill --head chore/tidy-{number}", "Open it", f"{REMOTE}/pull/{number}"),
+                ("merge", f"gh pr merge {number} --squash", "Merge it",
+                 f"✓ Squashed and merged pull request octo-org/fixture-app#{number}")):
+            call = f"work-{step}-{number}-@TURN@"
+            lines.append({"type": "assistant", "uuid": f"{call}-call", "message": {
+                "id": f"{call}-call", "role": "assistant", "content": [{
+                    "type": "tool_use", "id": call, "name": "Bash",
+                    "input": {"command": command, "description": description}}]}})
+            lines.append({"type": "user", "uuid": f"{call}-result", "message": {"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": call, "is_error": False, "content": printed}]}})
     return lines
 
 
@@ -465,6 +471,26 @@ def write(path, content):
     partial.replace(path)
 
 
+def replay(claude, frames, prompt):
+    """Has every turn replay `frames`, or only one whose prompt has `prompt`
+    in it."""
+    # Each turn is this program's while it is there, before any frames.
+    work = claude / "fixture-work"
+    every = claude / "fixture-frames.jsonl"
+    if prompt is None:
+        work.unlink(missing_ok=True)
+        write(every, frames)
+        return
+    every.unlink(missing_ok=True)
+    asked = claude / "fixture-work-frames.jsonl"
+    write(asked, frames)
+    # Its third argument is the turn's step. A turn it prints nothing for goes on
+    # as without it.
+    write(work, f'#!/bin/sh\nif [ "$3" = 1 ] && grep -qF -e {shlex.quote(prompt)}; then\n'
+                f"    cat {shlex.quote(str(asked))}\nfi\n")
+    work.chmod(0o755)
+
+
 def main():
     require_fixture_home("HOME")
     arguments = sys.argv[1:]
@@ -479,12 +505,19 @@ def main():
             fail("--merged takes a count from 1 to 60")
         merged = int(arguments[at + 1])
         del arguments[at:at + 2]
+    prompt = None
+    if "--prompt" in arguments:
+        at = arguments.index("--prompt")
+        prompt = "".join(arguments[at + 1:at + 2])
+        if not prompt.strip() or "\n" in prompt:
+            fail("--prompt takes one line of the prompt")
+        del arguments[at:at + 2]
     device = None
     # A name fixture-ssh.sh resolves, so never `..` or a path.
     if len(arguments) == 2 and arguments[0] == "--device" and re.fullmatch(r"[A-Za-z0-9_-]+", arguments[1]):
         device = arguments[1]
     elif arguments:
-        fail(f"takes only --device NAME, --merged N, --survey and --author-pushed; run it as: scripts/native-evidence env python3 {sys.argv[0]}")
+        fail(f"takes only --device NAME, --merged N, --prompt TEXT, --survey and --author-pushed; run it as: scripts/native-evidence env python3 {sys.argv[0]}")
     fixture = os.environ.get("CAGENTS_EVIDENCE_FIXTURE")
     if not fixture:
         fail("run it in a native-evidence fixture: scripts/native-evidence env python3 " + sys.argv[0])
@@ -525,7 +558,7 @@ def main():
     write(config / "fixture-forge-prs.json", json.dumps(seeds, indent=1) + "\n")
     if "origin" not in git(project, "remote").split():
         git(project, "remote", "add", "origin", REMOTE)
-    write(claude / "fixture-frames.jsonl", survey_frames() if survey else frames(project, oids, merged))
+    replay(claude, survey_frames() if survey else frames(project, oids, merged), prompt)
     print(json.dumps({"project": str(project),
                       "worktrees": sorted(str(path) for path in (project / ".worktrees").iterdir())}))
 

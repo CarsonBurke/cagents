@@ -390,6 +390,37 @@ class ConversationWork(unittest.TestCase):
                  self.git(project, "rev-parse", "--short=7", "feat/retry-budget"))
         self.assertIn(f"{retry[0]}..{retry[1]}  feat/retry-budget -> feat/retry-budget", text)
 
+    def test_with_a_prompt_only_its_turn_replays_the_work(self):
+        self.helper()
+        claude = self.fixture / "home" / ".claude"
+        frames = (claude / "fixture-frames.jsonl").read_text()
+        self.helper(arguments=("--prompt", "the cache's locale"))
+        self.assertFalse((claude / "fixture-frames.jsonl").exists())
+
+        def played(prompt, step=1):
+            return subprocess.run([claude / "fixture-work", "history", "1", str(step)], input=prompt, text=True,
+                                  capture_output=True, check=True, env=self.environment()).stdout
+        self.assertEqual(played("Prepare the release"), "")
+        self.assertEqual(played("Fix the cache's locale, then stop"), frames)
+        self.assertEqual(played("Fix the cache's locale, then stop", step=2), "", "once a turn")
+        # Every turn replays it again without one.
+        self.helper()
+        self.assertFalse((claude / "fixture-work").exists())
+        self.assertEqual((claude / "fixture-frames.jsonl").read_text(), frames)
+        for arguments in (("--prompt",), ("--prompt", " ")):
+            self.assertEqual(self.helper(check=False, arguments=arguments).returncode, 2)
+
+    def test_the_merged_ones_are_opened_then_merged(self):
+        self.helper(arguments=("--merged", "2"))
+        frames = [json.loads(line) for line in
+                  (self.fixture / "home/.claude/fixture-frames.jsonl").read_text().splitlines()]
+        printed = [block["content"] for frame in frames if frame.get("type") == "user"
+                   for block in frame["message"]["content"]]
+        for number in (100, 101):
+            opened = printed.index(f"https://github.com/octo-org/fixture-app/pull/{number}")
+            self.assertIn(f"merged pull request octo-org/fixture-app#{number}", printed[opened + 1])
+            self.assertEqual(self.gh("pr", "view", str(number), "--json", "state")["state"], "MERGED")
+
     def test_a_fixture_device_gets_the_work_in_its_own_home(self):
         home = self.fixture / "devices" / "fixture-device" / "home"
         absent = self.helper(check=False, arguments=("--device", "fixture-device"))
