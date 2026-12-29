@@ -1182,6 +1182,7 @@ fn watched(
             reaper,
             freeze_scope,
             pinned_family,
+            left_by_close: std::sync::Mutex::new(Vec::new()),
         },
         holder,
         launch_directory,
@@ -1857,8 +1858,14 @@ pub(super) struct HeldChild {
     /// Registry scope for close-time crash recovery journals.
     freeze_scope: Option<super::close_processes::FreezeScope>,
     /// Family members pinned while the root was still unreaped (live
-    /// observation on Linux/macOS plus pre-reap holder capture on macOS).
+    /// observation on Linux/macOS plus pre-reap holder capture on macOS). They
+    /// give a close authority over what it finds left. They don't make the
+    /// terminal wait: one still in the root's session is counted there, and
+    /// one that left it, such as a daemon started here, outlives the terminal.
     pinned_family: Arc<std::sync::Mutex<Vec<super::close_processes::PinnedMember>>>,
+    /// What a confirmed close was to stop and couldn't. The terminal's cleanup
+    /// waits for these whatever session they are in.
+    left_by_close: std::sync::Mutex<Vec<super::close_processes::PinnedMember>>,
 }
 
 impl HeldChild {
@@ -1882,11 +1889,32 @@ impl HeldChild {
             reaper: None,
             freeze_scope: None,
             pinned_family: Arc::new(std::sync::Mutex::new(Vec::new())),
+            left_by_close: std::sync::Mutex::new(Vec::new()),
         }
     }
 
     pub(super) fn record_pinned_family(&self, members: Vec<super::close_processes::PinnedMember>) {
         record_pinned_into(&self.pinned_family, members);
+    }
+
+    /// Records what a confirmed close left running, as pins like any other
+    /// and as what the cleanup has to wait for.
+    pub(super) fn record_left_by_close(&self, members: Vec<super::close_processes::PinnedMember>) {
+        let pins = members
+            .iter()
+            .filter_map(|member| member.try_clone().ok())
+            .collect();
+        record_pinned_into(&self.pinned_family, pins);
+        record_pinned_into(&self.left_by_close, members);
+    }
+
+    /// Whether something a confirmed close couldn't stop still runs.
+    pub(super) fn awaits_left_by_close(&self) -> bool {
+        self.left_by_close
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .any(super::close_processes::PinnedMember::is_live)
     }
 
     pub(super) fn prune_exited_pins(&self) {
@@ -1907,6 +1935,8 @@ impl HeldChild {
             .any(|member| member.group == group && member.is_live())
     }
 
+    /// Whether anything pinned still runs, in the root's session or not. Only
+    /// a failed start waits for all of it.
     pub(super) fn has_live_pinned_family(&self) -> bool {
         let pinned = self
             .pinned_family
