@@ -152,16 +152,10 @@ fn open(
     // Windows share the cache, each reading its own accounts' histories.
     let listing = listing.shared();
     let total = listing.total();
+    let mut resolved = crate::resolved_directories(resolve);
+    // A reply carries only paths it can spell.
     missing.retain(|path| path.to_str().is_some());
-    let resolved = resolve
-        .iter()
-        .filter_map(|path| {
-            let resolved = path.canonicalize().ok()?;
-            // A reply carries only paths it can spell.
-            resolved.to_str()?;
-            (resolved != *path).then(|| (path.clone(), resolved))
-        })
-        .collect();
+    resolved.retain(|(_, path)| path.to_str().is_some());
     let id = uuid::Uuid::new_v4().to_string();
     let dropped = {
         let mut kept = kept().lock().unwrap_or_else(|poison| poison.into_inner());

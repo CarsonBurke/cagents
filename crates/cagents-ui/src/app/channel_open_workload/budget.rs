@@ -64,8 +64,8 @@ const BUDGETS: &[Budget] = &[
     Budget::of("the pointer moves down a sidebar row", 8.4, 4.7),
     Budget::of("scroll a long chat up and down again", 30.5, 15.0),
     Budget::of("a chat starts and stops beside scheduled ones", 205.2, 64.1),
-    Budget::of("open the resume picker on 2,000 chats", 20_362.0, 4_345.0),
-    Budget::of("type a key in the resume picker", 5_850.0, 2_916.0),
+    Budget::of("open the resume picker on 2,000 chats", 354.9, 48.8),
+    Budget::of("type a key in the resume picker", 60.9, 21.8),
     Budget::of("type a key in a new chat", 4.4, 4.1),
 ];
 
