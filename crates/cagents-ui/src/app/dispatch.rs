@@ -4189,7 +4189,12 @@ impl Cagents {
                     self.shared_views.structural_tail_count += 1;
                 }
                 let notices = projection_stage!("notice_popup", self.reconcile_notice_popup());
-                Task::batch([notices, self.project_workspace(reconcile_row_selection)])
+                #[cfg(any(test, feature = "development"))]
+                let projected =
+                    self.project_fully(oracle_message.as_deref(), reconcile_row_selection);
+                #[cfg(not(any(test, feature = "development")))]
+                let projected = self.project_workspace(reconcile_row_selection);
+                Task::batch([notices, projected])
             }
         };
         #[cfg(any(test, feature = "development"))]

@@ -683,7 +683,9 @@ stale declaration and state found stale before an update, with the update
 before it. Each check keeps what its full projection repaired and runs the
 tasks it returned, so such a session behaves as though every update
 projected everything: it cannot show a stale title or sidebar, and only its
-log shows whether a declaration was wrong. The check adds full projections
+log shows whether a declaration was wrong. It also logs what the full
+projection of every other update changed, which finds the messages that
+project everything for nothing. The check adds full projections
 to narrower updates, so the timing tests turn it off and native measurements
 run without the variable.
 
