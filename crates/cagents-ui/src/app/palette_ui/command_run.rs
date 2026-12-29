@@ -92,6 +92,11 @@ pub(in crate::app) struct Context {
     pub(in crate::app) subject: Option<Subject>,
 }
 
+/// The folder a person knows the project at `repository` by, not its key.
+fn project_folder(repository: &Path) -> std::borrow::Cow<'_, str> {
+    crate::ui_controls::display_path(crate::workspace_model::primary_checkout(repository))
+}
+
 /// `subject` as typed for a run: a number in the project it runs in, or a
 /// link.
 fn typed_subject(subject: &Subject) -> String {
@@ -753,7 +758,7 @@ fn refusal(
                 .iter()
                 .map(|project| {
                     (
-                        crate::ui_controls::display_path(project).into_owned(),
+                        project_folder(project).into_owned(),
                         Action::InProject(project.clone()),
                     )
                 })
@@ -761,10 +766,7 @@ fn refusal(
                 .collect(),
         ),
         RunError::ProjectClosed { project } => (
-            format!(
-                "{} isn't open in cagents.",
-                crate::ui_controls::display_path(project)
-            ),
+            format!("{} isn't open in cagents.", project_folder(project)),
             None,
             vec![("Open project…".into(), Action::OpenProject), back()],
         ),
@@ -1740,7 +1742,7 @@ impl Cagents {
         let place = flow
             .project
             .as_deref()
-            .map(|path| crate::ui_controls::display_path(path).into_owned())
+            .map(|path| project_folder(path).into_owned())
             .or_else(|| {
                 // A link runs in its own repository's project, which is
                 // known once the run starts.

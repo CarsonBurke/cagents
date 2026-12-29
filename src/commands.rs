@@ -591,7 +591,7 @@ pub enum RunError {
         repository: GitHubRepoKey,
         projects: Vec<PathBuf>,
     },
-    #[error("Project {} is closed", project.display())]
+    #[error("Project {} is closed", crate::workspace_model::primary_checkout(project).display())]
     ProjectClosed { project: PathBuf },
     #[error("Select a project to run this command")]
     NoFocusedProject,
@@ -909,6 +909,18 @@ mod tests {
         assert!(postcard::from_bytes::<CauseChain>(&bytes).is_err());
         let too_long = serde_json::to_vec(&too_long).unwrap();
         assert!(serde_json::from_slice::<CauseChain>(&too_long).is_err());
+    }
+
+    #[test]
+    fn a_closed_project_is_named_by_its_folder() {
+        let closed = |project: &str| {
+            RunError::ProjectClosed {
+                project: project.into(),
+            }
+            .to_string()
+        };
+        assert_eq!(closed("/work/app/.git"), "Project /work/app is closed");
+        assert_eq!(closed("/work/notes"), "Project /work/notes is closed");
     }
 
     #[test]

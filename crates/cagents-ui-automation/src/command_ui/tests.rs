@@ -469,7 +469,8 @@ fn run(subject: Option<crate::commands::Subject>, input: Option<&str>) -> RunSum
         origin: crate::agent_execution::Origin::User,
         subject,
         input: input.map(str::to_owned),
-        project: "/work/app".into(),
+        // A Git project is recorded by its key.
+        project: "/work/app/.git".into(),
         session: Session::Foreground,
         routing: None,
         accepted_ms: 1,
