@@ -188,11 +188,9 @@ impl Cagents {
     }
 
     /// Hands the view what keeps each chat's agent from finishing its work,
-    /// from what the window is told anyway, while a pane lists them.
+    /// from what the window is told anyway. It hears of it with no pane open
+    /// too, so that what it says of a chat never lags behind the sidebar.
     pub(super) fn refresh_candidate_halts(&mut self) {
-        if !self.live_panes_active() {
-            return;
-        }
         let mut halts: HashMap<_, _> = self
             .unfinished_chats()
             .map(|(chat, fact)| (chat, Halt::Stopped(fact.clone())))
@@ -219,6 +217,7 @@ impl Cagents {
     pub(super) fn refresh_candidates_pane(&mut self) {
         self.candidates_ui
             .set_pull_request_filter(self.settings.candidates_pull_request_filter);
+        self.refresh_candidate_halts();
         if !self.live_panes_active() {
             return;
         }
@@ -227,7 +226,6 @@ impl Cagents {
         let revision = sidebar::SharedRevisioned::revision(&self.sidebar_model.projects);
         self.candidates_ui
             .refresh(revision, &self.sidebar_model.projects);
-        self.refresh_candidate_halts();
     }
 
     /// Reads the list again when it is older than the view's own poll, for
