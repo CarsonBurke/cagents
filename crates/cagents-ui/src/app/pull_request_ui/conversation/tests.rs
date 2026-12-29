@@ -75,6 +75,21 @@ fn listed(
     }
 }
 
+/// A list from a daemon that says `error` of reading GitHub.
+fn listed_while(
+    error: Option<&str>,
+    conversation: TerminalId,
+    revision: u64,
+    rows: Vec<ConversationPullRequest>,
+) -> Watch {
+    let mut watch = listed(conversation, revision, rows, revision == 1);
+    let Watch::Listed { list, .. } = &mut watch else {
+        unreachable!()
+    };
+    Arc::make_mut(list).forge_error = error.map(str::to_owned);
+    watch
+}
+
 fn check(name: &str, state: CheckState) -> Check {
     Check {
         name: name.to_owned(),
@@ -180,31 +195,135 @@ fn a_fresh_unread_list_keeps_the_work_already_listed() {
     );
     assert!(state.lists_work());
     // A restarted daemon lists the conversation afresh before reading
-    // its transcript again.
-    let Watch::Listed { list, .. } = listed(conversation, 1, Vec::new(), true) else {
-        unreachable!()
+    // its transcript again, and knows sooner what its agents did.
+    let agents = ConversationPullRequest {
+        by_subagent: true,
+        ..row(5, Relation::Created)
     };
-    let unread = Arc::new(ConversationPullRequests {
-        issues: Vec::new(),
-        transcript: TranscriptCoverage::Pending,
-        ..(*list).clone()
-    });
-    state.update(
-        Watch::Listed {
-            conversation,
-            revision: 1,
-            list: unread,
-            first: true,
-        },
-        &Observations::default(),
-    );
-    assert!(state.lists_work(), "the work it listed stays");
+    for (revision, rows) in [(1, Vec::new()), (2, vec![agents])] {
+        let mut unread = listed(conversation, revision, rows, revision == 1);
+        let Watch::Listed { list, .. } = &mut unread else {
+            unreachable!()
+        };
+        Arc::make_mut(list).transcript = TranscriptCoverage::Pending;
+        state.update(unread, &Observations::default());
+        assert_eq!(
+            state.rows(),
+            [row(4, Relation::Created)],
+            "the work it listed stays"
+        );
+    }
     // The read that follows is what replaces it, even when it finds none.
     state.update(
-        listed(conversation, 2, Vec::new(), false),
+        listed(conversation, 3, Vec::new(), false),
         &Observations::default(),
     );
     assert!(!state.lists_work());
+}
+
+/// A daemon that has just started, or can't reach GitHub, lists pull requests
+/// without saying what they are.
+#[test]
+fn rows_the_daemon_cannot_describe_keep_what_was_known_of_them() {
+    let conversation = TerminalId::new();
+    let unread = |number| ConversationPullRequest {
+        pull_request: None,
+        ..row(number, Relation::Created)
+    };
+    let mut known = row(4, Relation::Created);
+    known.checks = vec![
+        check("lint", CheckState::Passed),
+        check("test", CheckState::Passed),
+    ];
+    let mut state = State::default();
+    state.retarget(Some(conversation));
+    show(
+        &mut state,
+        listed(conversation, 1, vec![known.clone()], true),
+    );
+    show(
+        &mut state,
+        listed(conversation, 1, vec![unread(4), unread(5)], true),
+    );
+    assert_eq!(state.rows(), [known.clone(), unread(5)]);
+
+    // What was remembered from before a restart fills in the rest, and only
+    // the daemon says what the conversation did.
+    let Watch::Listed {
+        list: remembered, ..
+    } = listed(conversation, 1, vec![row(5, Relation::Mentioned)], true)
+    else {
+        unreachable!()
+    };
+    state.recall(&remembered, &Observations::default());
+    assert_eq!(state.rows(), [known, row(5, Relation::Created)]);
+}
+
+/// A chat's agents can have worked on hundreds of pull requests, so none of
+/// them shows as a number alone while GitHub is about to say what it is.
+#[test]
+fn an_agents_pull_request_shows_once_github_has_described_it() {
+    let conversation = TerminalId::new();
+    let described = ConversationPullRequest {
+        by_subagent: true,
+        ..row(5, Relation::Created)
+    };
+    let agents = ConversationPullRequest {
+        pull_request: None,
+        ..described.clone()
+    };
+    let own = ConversationPullRequest {
+        pull_request: None,
+        ..row(4, Relation::Created)
+    };
+    let list = |revision, rows, error| listed_while(error, conversation, revision, rows);
+    let mut state = State::default();
+    state.retarget(Some(conversation));
+    show(&mut state, list(1, vec![agents.clone()], None));
+    assert!(!state.lists_work());
+    assert_eq!(state.run_work(), None, "unread is not the same as none");
+    let mentioned = row(3, Relation::Mentioned);
+    show(&mut state, list(2, vec![agents.clone(), mentioned], None));
+    assert_eq!(state.run_work(), None, "nor is having only named others");
+    show(&mut state, list(3, vec![own.clone(), agents.clone()], None));
+    assert_eq!(rows_of(&state), ["#4"]);
+    show(
+        &mut state,
+        list(4, vec![own.clone(), agents.clone()], Some("rate limited")),
+    );
+    assert_eq!(rows_of(&state), ["#4", "#5"]);
+    // GitHub can be read again but has yet to describe them: the one shown
+    // stays, and one not shown waits.
+    let another = ConversationPullRequest {
+        number: 6,
+        ..agents.clone()
+    };
+    for revision in [5, 6] {
+        let rows = vec![own.clone(), agents.clone(), another.clone()];
+        show(&mut state, list(revision, rows, None));
+        assert_eq!(rows_of(&state), ["#4", "#5"]);
+    }
+    show(&mut state, list(7, vec![own, described], None));
+    assert_eq!(rows_of(&state), ["#4", "#5"]);
+}
+
+/// A run's page keeps them too, though it gives no row a place of its own.
+#[test]
+fn a_run_page_keeps_an_agents_pull_request_shown_by_its_number() {
+    let conversation = TerminalId::new();
+    let agents = ConversationPullRequest {
+        by_subagent: true,
+        pull_request: None,
+        ..row(5, Relation::Created)
+    };
+    let mut state = State::default();
+    state.retarget(Some(conversation));
+    for (revision, error) in [(1, Some("rate limited")), (2, None), (3, None)] {
+        let watch = listed_while(error, conversation, revision, vec![agents.clone()]);
+        state.update(watch, &Observations::default());
+        let work = state.run_work().expect("the page has it to show");
+        assert_eq!(work.items.len(), 1, "list {revision}");
+    }
 }
 
 fn worktree(path: &str, pull_request: Option<u64>) -> ConversationWorktree {

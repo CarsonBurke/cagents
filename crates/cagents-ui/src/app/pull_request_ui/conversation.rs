@@ -136,7 +136,8 @@ thread_local! {
 pub struct State {
     pub(super) conversation: Option<TerminalId>,
     revision: u64,
-    /// What the daemon listed.
+    /// What the daemon listed, with what the window knows of the pull requests
+    /// it couldn't describe.
     listed: Option<Arc<ConversationPullRequests>>,
     /// `listed` as shown: each pull request as the window last saw it.
     list: Option<Arc<ConversationPullRequests>>,
@@ -184,8 +185,12 @@ enum Listed {
 impl Listed {
     /// The work `list` names, as the daemon orders it: pull requests first,
     /// each with the worktree whose branch it is from, then the worktrees
-    /// none of them is from.
-    fn all(list: &ConversationPullRequests) -> Vec<Self> {
+    /// none of them is from. One still [`awaited`] is left out unless it
+    /// `shows` already.
+    fn all(
+        list: &ConversationPullRequests,
+        shows: impl Fn(&ConversationPullRequest) -> bool,
+    ) -> Vec<Self> {
         // A worktree's pull request is of the conversation's own repository.
         let own = |row: &ConversationPullRequest| {
             list.repository
@@ -201,7 +206,7 @@ impl Listed {
         let mut alone = vec![true; list.worktrees.len()];
         let mut all = Vec::with_capacity(list.pull_requests.len() + alone.len());
         for (index, row) in list.pull_requests.iter().enumerate() {
-            if !row.relation.worked_on() {
+            if !row.relation.worked_on() || (awaited(list, row) && !shows(row)) {
                 continue;
             }
             let worktree = heading.get(&row.number).copied().filter(|_| own(row));
@@ -288,6 +293,16 @@ fn unread(list: &ConversationPullRequests) -> bool {
         && list.worktrees.is_empty()
 }
 
+/// Whether `row` waits for GitHub to describe it. A conversation's agents can
+/// have worked on hundreds of pull requests, whose numbers alone tell a person
+/// nothing; while GitHub can't be read, that is all there is to show.
+fn awaited(list: &ConversationPullRequests, row: &ConversationPullRequest) -> bool {
+    row.by_subagent
+        && row.relation.worked_on()
+        && row.pull_request.is_none()
+        && list.forge_error.is_none()
+}
+
 /// What the user chose in one conversation's inspector.
 #[derive(Debug, Default)]
 struct Chosen {
@@ -303,7 +318,7 @@ impl State {
             Watch::Listed {
                 conversation,
                 revision,
-                list,
+                mut list,
                 first,
             } => {
                 if self.conversation != Some(conversation) || (!first && revision <= self.revision)
@@ -312,11 +327,20 @@ impl State {
                 }
                 self.revision = revision;
                 // A daemon that has only begun reading the conversation
-                // again, as after it restarts, names nothing yet. The list
-                // already held stays until that read says otherwise, so its
-                // Work section doesn't vanish for a read and come back.
-                if unread(&list) && self.list.is_some() {
+                // again, as after it restarts, names nothing yet, or only
+                // what its agents did. The list already held stays until that
+                // read says otherwise, so its Work section doesn't vanish for
+                // a read and come back.
+                if let Some(held) = &self.list
+                    && list.transcript == TranscriptCoverage::Pending
+                    && (held.transcript != TranscriptCoverage::Pending || unread(&list))
+                {
                     return;
+                }
+                // What was shown of a pull request stays until the daemon can
+                // describe it again.
+                if let Some(shown) = &self.list {
+                    memory::fill_shared(&mut list, shown);
                 }
                 self.listed = Some(list);
                 self.show_pull_requests(seen);
@@ -332,12 +356,20 @@ impl State {
         }
     }
 
+    /// Shows what `remembered` says of the pull requests the daemon couldn't
+    /// describe.
+    pub(super) fn recall(&mut self, remembered: &ConversationPullRequests, seen: &Observations) {
+        if (self.listed.as_mut()).is_some_and(|list| memory::fill_shared(list, remembered)) {
+            self.show_pull_requests(seen);
+        }
+    }
+
     /// Shows the list's pull requests as the newest read the window has seen,
     /// and returns the conversation when that changed the list.
     pub(super) fn show_pull_requests(&mut self, seen: &Observations) -> Option<TerminalId> {
         let shown = seen.show_conversation(self.listed.as_ref()?);
         let changed = self.list.as_ref() != Some(&shown);
-        self.order = Listed::all(&shown);
+        self.order = Listed::all(&shown, |row| self.shows(row));
         self.order.sort_by_cached_key(|listed| {
             let work = listed.work(&shown);
             self.slots
@@ -348,6 +380,20 @@ impl State {
         self.list = Some(shown);
         self.lapses_at = None;
         changed.then_some(self.conversation).flatten()
+    }
+
+    /// Whether the pull request `row` names is listed already. One listed by
+    /// its number alone, from while GitHub couldn't be read, stays until it is
+    /// described, rather than leave and come back.
+    fn shows(&self, row: &ConversationPullRequest) -> bool {
+        let rows = self.rows();
+        self.order.iter().any(|listed| match listed {
+            Listed::PullRequest { row: shown, .. } => {
+                let shown = &rows[*shown];
+                shown.number == row.number && shown.repository.same_repository(&row.repository)
+            }
+            Listed::Worktree(_) => false,
+        })
     }
 
     /// Holds the listed pull requests' states to what their last reads still
@@ -492,7 +538,7 @@ impl State {
             return;
         };
         let now = list.generated_at_unix_ms;
-        let mut order = Listed::all(&list);
+        let mut order = Listed::all(&list, |row| self.shows(row));
         let work: Vec<Work<'_>> = order.iter().map(|listed| listed.work(&list)).collect();
         self.followed = self
             .followed_in(&work, openable)
@@ -608,16 +654,18 @@ impl State {
     /// touched.
     pub(super) fn run_work(&self) -> Option<crate::automation_ui::RunWork> {
         let list = self.list.as_deref().filter(|list| !unread(list))?;
-        let unsettled = list.pull_requests.is_empty()
-            && list.worktrees.is_empty()
+        let listed = Listed::all(list, |row| self.shows(row));
+        let awaits = list.pull_requests.iter().any(|row| awaited(list, row));
+        let unnamed = list.pull_requests.is_empty()
             && matches!(
                 list.transcript,
                 TranscriptCoverage::Complete | TranscriptCoverage::Partial
             );
+        let unsettled = listed.is_empty() && (awaits || unnamed);
         if unsettled && list.issues.is_empty() {
             return None;
         }
-        let items = Listed::all(list)
+        let items = listed
             .into_iter()
             .filter_map(|listed| run_work_item(list, self.held_at, &listed.work(list)))
             .collect();
@@ -662,6 +710,11 @@ impl State {
     /// Whether the Work section lists anything.
     pub(super) fn lists_work(&self) -> bool {
         !self.order.is_empty()
+    }
+
+    /// Whether the Work section lists a pull request.
+    pub(super) fn lists_pull_requests(&self) -> bool {
+        (self.order.iter()).any(|listed| matches!(listed, Listed::PullRequest { .. }))
     }
 }
 
