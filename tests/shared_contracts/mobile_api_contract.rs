@@ -671,6 +671,80 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             })),
         ),
         (
+            "welcome start commands",
+            server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
+                api: 1,
+                server_version: "0.4.0".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                service: None,
+                now: None,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::StartWork,
+                    Feature::StartCommands,
+                ],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "work.commands",
+            request(
+                97,
+                Call::WorkCommands {
+                    project: "/home/person/shop/.git".into(),
+                    worktree: None,
+                    provider: "claude".into(),
+                    account: None,
+                },
+            ),
+        ),
+        (
+            "work.commands in a worktree on an account",
+            request(
+                98,
+                Call::WorkCommands {
+                    project: "/home/person/shop/.git".into(),
+                    worktree: Some("feature/invoices".into()),
+                    provider: "codex".into(),
+                    account: Some("codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46".into()),
+                },
+            ),
+        ),
+        (
+            "ok work commands",
+            server(ServerLine::Ok {
+                id: 97,
+                reply: Reply {
+                    catalog: Some(Box::new(Catalog {
+                        commands: vec![SlashCommand {
+                            name: "context".into(),
+                            description: "Show current context usage".into(),
+                        }],
+                        skills: vec![Skill {
+                            name: "release".into(),
+                            description: "Cut a release".into(),
+                            invocation: "/release".into(),
+                        }],
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok work commands where there are none",
+            server(ServerLine::Ok {
+                id: 97,
+                reply: Reply {
+                    catalog: Some(Box::default()),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
             "welcome attach files",
             server(ServerLine::Welcome(Welcome {
                 computers: Vec::new(),

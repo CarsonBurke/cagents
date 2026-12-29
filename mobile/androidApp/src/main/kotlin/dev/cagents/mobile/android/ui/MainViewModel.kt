@@ -764,6 +764,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             restoredError = kept?.error,
             finished = finished,
             options = StartOptions(viewModelScope, controller::workOptions, ::optionsFailure),
+            commands = StartCommands(viewModelScope, controller::workCommands),
             describe = { failure -> failure.describe(computer(), withheld = remote.value.withholds(Feature.StartWork)) },
             onStarted = ::followStart,
             keep = keep,

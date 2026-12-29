@@ -54,7 +54,8 @@ What it does:
   project with an agent at work. Permissions are always the ones that
   computer would use. Those, the account and a new worktree are behind
   **+**, and what differs from the computer's own choice is said above the
-  message.
+  message. A message can begin with a `/` command or skill of the agent's,
+  listed as you type it, on computers that say which there are.
 - **Older computers.** The app shows only what the computer's cagents
   serves. Where a newer one would do more, such as opening a command's
   output, it says to update cagents on that computer, by name. One that

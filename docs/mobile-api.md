@@ -333,6 +333,7 @@ clock, so count how long until one from it: the phone's own may be off.
 | `resume_uploads` | `file.resume`: a file whose connection dropped goes on from what the computer has. See [Files](#files). |
 | `message_keys` | The welcome's `service`, a message's `key`, and `message.outcome`: finding out what became of a message whose answer was lost. See [Messages whose answer was lost](#messages-whose-answer-was-lost). |
 | `start_attachments` | With `start_work`, `session.start_attached`: images and files with a new agent's first message. See [Files with a first message](#files-with-a-first-message). |
+| `start_commands` | `work.commands`: the slash commands and skills a new chat can begin with. Only for a phone paired to start work, and only while the computer's background service can say. See [Commands in a first message](#commands-in-a-first-message). |
 | `history` | `history.search`, and, for a phone paired to start work, `history.reopen` and `history.resume`: finding the conversations the computer's providers keep and going on with one. See [Saved conversations](#saved-conversations). |
 | `usage` | `accounts.read`, for a phone paired to start work, and each session's `limit`: what the computer's accounts have left and when it resets, and which agents ran out. See [Accounts and usage limits](#accounts-and-usage-limits). |
 | `account_default` | `accounts.set_default`, for a phone paired to start work, with the accounts' `revision` and `id` and a provider's `shells`: choosing the account new agents start on. See [Accounts and usage limits](#accounts-and-usage-limits). |
@@ -446,6 +447,7 @@ Detail requests return one page in the request's `ok` reply.
 | `notifications.unregister` | `phone`, `signature` | Stops waking this phone. |
 | `request.answer` | `session`, `token`, `action`, `answers`, `note` | Answers a waiting session's `request` by its `token`, without watching. |
 | `work.options` | `project`, `worktree`, `fresh` | Answers with `start`: what a new agent in the project, or in that worktree of it, can start on, and the project's worktrees. See [Starting work](#starting-work). |
+| `work.commands` | `project`, `worktree`, `provider`, `account` | Answers with `catalog`: the slash commands and skills a new chat with the provider can begin with there. Needs `start_commands`. See [Commands in a first message](#commands-in-a-first-message). |
 | `worktree.create` | `project`, `branch` | Makes a worktree of the project on a new branch, and answers with its name in `worktree`. |
 | `channel.create` | `project`, `channel`, `title`, `worktree` | Adds the channel with the ID the phone chose, and answers with it in `channel`. |
 | `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `model`, `reasoning`, `account`, `prompt`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
@@ -1645,7 +1647,8 @@ a time for all its phones together, over every connection; one asked for
 meanwhile is `unavailable` too, and can be sent again shortly. Such a
 refusal says nothing about an earlier request whose answer was lost, so
 keep repeating that one as it was. `work.options` only reads: a few can be
-under way on a connection beside a change, and more are `unavailable`. A
+under way on a connection beside a change, `work.commands` among them, and
+more are `unavailable`. A
 computer whose cagents settings can't be read answers each of them with
 `unavailable`, rather than offer a provider the person turned off.
 
@@ -1655,6 +1658,33 @@ U+200E, U+200F, U+202A–U+202E and U+2066–U+2069); a line or paragraph
 separator (U+2028, U+2029); or an invisible space (U+200B, U+2060, U+FEFF),
 any of which could make a name read otherwise than it is. Branch names take
 only ASCII letters, digits, `.`, `_`, `-` and `/`.
+
+#### Commands in a first message
+
+On a computer with `start_commands`, `work.commands` answers with the slash
+commands and skills to offer while the first message is written, as the
+desktop's new chat offers them:
+
+```json
+{"type":"request","id":97,"op":"work.commands","params":{"project":"/home/person/shop/.git","provider":"claude"}}
+{"type":"ok","id":97,"catalog":{
+  "commands":[{"name":"context","description":"Show current context usage"}],
+  "skills":[{"name":"release","description":"Cut a release","invocation":"/release"}]}}
+```
+
+`project` and `worktree` are as in `work.options`, `provider` is one it offers
+and `account` one of the provider's `accounts`. Without `account`, the answer
+is for the account a new agent there starts on. The lists differ by all four,
+so ask again when one changes, and don't show those of another.
+
+They are what the provider last listed for that account in that folder, or,
+where no chat has run yet, in general, with the skills found on disk. Commands
+that need a conversation, such as `/compact`, are left out. Show them as a
+running chat's `catalog` is shown. The first message is then sent as it is
+written: the provider reads a command or skill it begins with. The lists are
+a guess at what the provider will take, so without them, on a computer that
+lacks the feature or when the request fails, let the person write as ever and
+don't report it.
 
 #### Files with a first message
 

@@ -50,38 +50,59 @@ private const val COMPACT = "compact"
 data class Suggestion(
     val name: String,
     val description: String,
+    /** As the list shows it: how the message names it. */
+    val label: String,
     /** What replaces the draft when it is chosen, ready for arguments. */
     val insert: String,
     val skill: Boolean,
 )
 
 /**
- * What to offer while [draft] is a `/` and the start of a name, best first:
- * names that start with what is typed, then those that contain it. Nothing
+ * What to offer while [draft] is a `/` and the start of a name, as the
+ * desktop's composer does, best first: the name typed, then those that start
+ * with it, then those that contain it, each in the provider's own order. A
+ * skill is also found by the provider's spelling of it, and isn't offered
+ * where its `/name` would run a command instead. Nothing
  * once the name is followed by a space, or when the computer runs no
  * commands. While a turn runs ([busy]) only skills: a command sent then
  * would reach the agent as words, so commands wait for the turn to end.
  */
-fun suggestions(draft: String, catalog: Catalog, controls: Controls?, commands: Boolean, busy: Boolean = false, limit: Int = 8): List<Suggestion> {
+fun suggestions(draft: String, catalog: Catalog, controls: Controls?, commands: Boolean, busy: Boolean = false): List<Suggestion> {
     if (!commands || !draft.startsWith('/') || draft.any { it.isWhitespace() }) return emptyList()
     val typed = draft.substring(1)
     val offered = buildList {
         if (!busy) {
-            catalog.commands.forEach { add(Suggestion(it.name, it.description, "/${it.name} ", skill = false)) }
+            catalog.commands.forEach { add(command(it.name, it.description)) }
             if (controls?.compact == true && catalog.commands.none { it.name.equals(COMPACT, ignoreCase = true) }) {
-                add(Suggestion(COMPACT, "Summarise the chat to free context", "/$COMPACT ", skill = false))
+                add(command(COMPACT, "Summarise the chat to free context"))
             }
         }
+        val runs = mapTo(mutableSetOf()) { it.label.lowercase() }
+        val named = catalog.skills.groupingBy { it.name }.eachCount()
         catalog.skills.forEach { skill ->
             // Every skill can be named as a command, which the computer rewrites to the provider's spelling.
             val invocation = skill.invocation.ifEmpty { "/${skill.name}" }
-            add(Suggestion(skill.name, skill.description, "$invocation ", skill = true))
+            if (invocation.lowercase() in runs) return@forEach
+            // Codex's link to a skill is shown by its name, which is enough unless another has it too.
+            val linked = invocation.startsWith("[$")
+            val label = if (linked) "$${skill.name}" else invocation
+            add(Suggestion(skill.name, skill.description, label, "${if (linked && named[skill.name] == 1) label else invocation} ", skill = true))
         }
     }
-    val starting = offered.filter { it.name.startsWith(typed, ignoreCase = true) }
-    val containing = offered.filter { it !in starting && it.name.contains(typed, ignoreCase = true) }
-    return (starting + containing).take(limit)
+    return offered.mapNotNull { suggestion -> suggestion.rank(typed)?.let { it to suggestion } }.sortedBy { it.first }.map { it.second }
 }
+
+private fun command(name: String, description: String) = Suggestion(name, description, "/$name", "/$name ", skill = false)
+
+/** How well [typed] names it, 0 being best, or null where it doesn't. */
+private fun Suggestion.rank(typed: String): Int? = listOf(name, label.drop(1)).mapNotNull {
+    when {
+        it.equals(typed, ignoreCase = true) -> 0
+        it.startsWith(typed, ignoreCase = true) -> 1
+        it.contains(typed, ignoreCase = true) -> 2
+        else -> null
+    }
+}.minOrNull()
 
 /**
  * Whether the computer takes [draft], sent outright, for a command, which

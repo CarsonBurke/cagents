@@ -68,7 +68,7 @@ use cagents::{
         introductions,
     },
     model::{HostSessionProof, TerminalId},
-    terminal::ipc::capabilities::Capability::{PullRequestMerge, StewardQueue},
+    terminal::ipc::capabilities::Capability::{DeviceDraftCommands, PullRequestMerge, StewardQueue},
 };
 
 /// How many reads of what can start one phone may have under way at once.
@@ -513,6 +513,8 @@ struct Daemon {
     merges: bool,
     /// It keeps the queue that stewarding automations work through.
     stewards: bool,
+    /// It says which commands a new chat can begin with.
+    offers_commands: bool,
 }
 
 impl Daemon {
@@ -526,6 +528,7 @@ impl Daemon {
             starts_attached: control.starts_attached(),
             merges: control.supports(PullRequestMerge),
             stewards: control.supports(StewardQueue),
+            offers_commands: control.supports(DeviceDraftCommands),
         }
     }
 }
@@ -535,8 +538,9 @@ impl Daemon {
 /// and [`api::Feature::AnswerUnwatched`], [`api::Feature::History`],
 /// [`api::Feature::LimitWaits`], [`api::Feature::AttachFiles`],
 /// [`api::Feature::ResumeUploads`], [`api::Feature::MessageKeys`],
-/// [`api::Feature::StartAttachments`], [`api::Feature::Merge`] and
-/// [`api::Feature::Steward`] only when the daemon serves them. What `scope` doesn't allow is withheld, unless the
+/// [`api::Feature::StartAttachments`], [`api::Feature::Merge`],
+/// [`api::Feature::Steward`] and [`api::Feature::StartCommands`] only when the
+/// daemon serves them. What `scope` doesn't allow is withheld, unless the
 /// daemon couldn't do it anyway.
 fn welcome(
     api_version: u32,
@@ -573,6 +577,9 @@ fn welcome(
     }
     if daemon.stewards && scope.start_work {
         features.push(api::Feature::Steward);
+    }
+    if daemon.offers_commands && scope.start_work {
+        features.push(api::Feature::StartCommands);
     }
     if push.is_some() {
         features.push(api::Feature::PushWake);
@@ -1440,6 +1447,7 @@ impl Bridge {
                 self.answer_unwatched(id, session, token, action, answers, expires_at_ms)
             }
             call @ (api::Call::WorkOptions { .. }
+            | api::Call::WorkCommands { .. }
             | api::Call::CreateWorktree { .. }
             | api::Call::CreateChannel { .. }
             | api::Call::StartSession { .. }

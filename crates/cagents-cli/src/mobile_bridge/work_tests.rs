@@ -9,6 +9,7 @@ use std::{
 
 use cagents::{
     agent_execution::{Accepted, Agent, Origin, Run, State, Submitted},
+    chat::draft_commands,
     model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
     terminal::ipc::{
         ClientEnvelope, ClientRequest, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION,
@@ -109,6 +110,13 @@ struct Computer {
     start: Start,
     /// The starts whose first message carries files, as the daemon got them.
     attached: Arc<Mutex<Vec<StartAttached>>>,
+    /// The person's home, as the daemon's environment names it.
+    home: PathBuf,
+    /// What a new chat can begin with, the skills on disk where they can be
+    /// read, and the places the daemon was asked about.
+    commands: draft_commands::Offered,
+    skills: Option<Vec<cagents::chat::Skill>>,
+    commands_asked: Arc<Mutex<Vec<draft_commands::Place>>>,
     make_worktree: MakeWorktree,
     /// A channel creation the daemon keeps out of the model, as it does
     /// a deleted channel's ID.
@@ -164,6 +172,10 @@ impl Computer {
             models_asked: Arc::default(),
             start: Start::Accept,
             attached: Arc::default(),
+            home: "/home/person".into(),
+            commands: draft_commands::Offered::default(),
+            skills: Some(Vec::new()),
+            commands_asked: Arc::default(),
             make_worktree: MakeWorktree::Make,
             deleted: None,
             histories: Vec::new(),
@@ -249,6 +261,10 @@ impl Computer {
         let models_asked = Arc::clone(&self.models_asked);
         let start = self.start;
         let attached = Arc::clone(&self.attached);
+        let home = self.home.clone();
+        let commands = self.commands.clone();
+        let skills = self.skills.clone();
+        let commands_asked = Arc::clone(&self.commands_asked);
         let make_worktree = self.make_worktree;
         let deleted = self.deleted;
         let mut histories = self.histories.clone().into_iter();
@@ -312,6 +328,22 @@ impl Computer {
                             _ => break,
                         }
                     }
+                    Frame::Named(named)
+                        if named.capability() == Some(draft_commands::Request::CAPABILITY) =>
+                    {
+                        let draft_commands::Request(place) = named.decode_payload().unwrap();
+                        commands_asked.lock().unwrap().push(place);
+                        let offered = NamedEnvelope::new(
+                            PROTOCOL_VERSION,
+                            named.request_id,
+                            proof(),
+                            draft_commands::Request::CAPABILITY,
+                            commands.clone(),
+                        )
+                        .unwrap();
+                        write_frame(&mut writer, &offered.wire()).unwrap();
+                        continue;
+                    }
                     Frame::Named(named) => {
                         let AccountModels { accounts: asked } = named.decode_payload().unwrap();
                         models_asked.lock().unwrap().extend(asked);
@@ -363,6 +395,37 @@ impl Computer {
                             },
                         }
                     }
+                    ClientRequest::DeviceOperation {
+                        operation: device_service::Operation::Home,
+                    } => ServerMessage::Response {
+                        response: ServerResponse::DeviceOperation {
+                            reply: device_service::Reply::Home {
+                                path: home.clone(),
+                                shell: "/bin/sh".into(),
+                                environment: Provider::ALL
+                                    .into_iter()
+                                    .map(|provider| {
+                                        let home = home.to_string_lossy().into_owned();
+                                        (provider, [("HOME".to_owned(), home)].into())
+                                    })
+                                    .collect(),
+                            },
+                        },
+                    },
+                    ClientRequest::DeviceOperation {
+                        operation: device_service::Operation::Skills { .. },
+                    } => match &skills {
+                        Some(skills) => ServerMessage::Response {
+                            response: ServerResponse::DeviceOperation {
+                                reply: device_service::Reply::Skills(skills.clone()),
+                            },
+                        },
+                        None => ServerMessage::Error(ProtocolError {
+                            code: ProtocolErrorCode::InvalidRequest,
+                            message: "Permission denied".into(),
+                            retryable: false,
+                        }),
+                    },
                     ClientRequest::DeviceOperation {
                         operation: device_service::Operation::AccountsRead,
                     } => ServerMessage::Response {
@@ -2251,6 +2314,119 @@ fn an_automatic_start_offers_a_model_only_another_account_lists() {
     computer.accounts = accounts(&chosen, now, UsageStatus::Ok);
     assert_eq!(offered(&computer), [opus]);
     assert_eq!(code(start(&computer, "low")).0, api::ErrorCode::BadRequest);
+}
+
+/// The phone's new chat offers what the desktop's does: the provider's
+/// commands in its order, without those the desktop keeps for itself, and the
+/// skills on disk before those only the provider listed.
+#[test]
+fn a_new_chat_s_commands_are_those_the_desktop_offers() {
+    let mut computer = Computer::new();
+    let skill = |name: &str, description: &str| {
+        json!({"name": name, "description": description, "invocation": format!("/{name}")})
+    };
+    computer.commands = serde_json::from_value(json!({
+        "commands": [
+            {"name": "goal", "description": "Set a goal"},
+            {"name": "Resume", "description": "The provider's own"},
+            {"name": "permissions", "description": "The provider's own"},
+            {"name": "context", "description": "Show current context usage"},
+        ],
+        "skills": [
+            skill("release", "As it was listed"),
+            skill("figma:implement", "From a plugin"),
+        ],
+        "here": true,
+    }))
+    .unwrap();
+    computer.skills = Some(vec![
+        serde_json::from_value(skill("release", "As it is on disk")).unwrap(),
+    ]);
+    let commands = |computer: &Computer, mut params: serde_json::Value| {
+        params["project"] = computer.project_id().into();
+        params["provider"] = "claude".into();
+        let (done, asked) = computer.ask("work.commands", params);
+        let Done::Commands(catalog) = done.unwrap() else {
+            panic!("commands");
+        };
+        let place = computer.commands_asked.lock().unwrap().pop().unwrap();
+        (catalog, place, asked)
+    };
+    let (catalog, place, asked) = commands(&computer, json!({}));
+    assert_eq!(
+        serde_json::to_value(&catalog).unwrap(),
+        json!({
+            "commands": [
+                {"name": "goal", "description": "Set a goal"},
+                {"name": "context", "description": "Show current context usage"},
+            ],
+            "skills": [
+                skill("release", "As it is on disk"),
+                skill("figma:implement", "From a plugin"),
+            ],
+        })
+    );
+    assert_eq!(place.provider, Provider::Claude);
+    assert_eq!(place.account, Path::new("/home/person/.claude"));
+    assert_eq!(place.folder, computer.checkout.main);
+    // The skills are looked for with the same launch.
+    let Some(ClientRequest::DeviceOperation {
+        operation: device_service::Operation::Skills { launch },
+    }) = asked.last()
+    else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(draft_commands::Place::of(launch), Some(place));
+
+    // In a worktree, for the project's account, and for the one chosen.
+    let own = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (registry, linked) = two_claude_accounts(own.path(), work.path());
+    computer.accounts = claude_accounts(&registry, own.path(), json!([]));
+    let (_, place, _) = commands(&computer, json!({"worktree": "feature"}));
+    assert_eq!(place.account, own.path());
+    assert_eq!(
+        translate::worktree_name(&computer.checkout.repository, &place.folder),
+        "feature"
+    );
+    let (_, place, _) = commands(&computer, json!({"account": linked.to_string()}));
+    assert_eq!(place.account, work.path());
+
+    // Skills that can't be read cost only those on disk.
+    computer.skills = None;
+    let (catalog, _, _) = commands(&computer, json!({}));
+    assert_eq!(catalog.commands.len(), 2);
+    assert_eq!(catalog.skills.len(), 2);
+}
+
+#[test]
+fn commands_are_offered_only_where_a_new_chat_can_start() {
+    let mut computer = Computer::new();
+    computer.settings.set_uses_provider(Provider::Codex, false);
+    let project = computer.project_id();
+    for (params, refused) in [
+        (
+            json!({"project": CLOSED, "provider": "claude"}),
+            api::ErrorCode::NotFound,
+        ),
+        (
+            json!({"project": project, "provider": "claude", "worktree": "../elsewhere"}),
+            api::ErrorCode::NotFound,
+        ),
+        (
+            json!({"project": project, "provider": "codex"}),
+            api::ErrorCode::BadRequest,
+        ),
+        (
+            json!({"project": project, "provider": "claude", "account": "claude/gone"}),
+            api::ErrorCode::BadRequest,
+        ),
+    ] {
+        let (code, asked) = code(computer.ask("work.commands", params));
+        assert_eq!(code, refused);
+        assert!(only_reads(&asked), "{asked:?}");
+    }
+    assert!(computer.commands_asked.lock().unwrap().is_empty());
 }
 
 /// Asked for the current models, the computer reads those of every account the

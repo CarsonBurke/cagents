@@ -102,12 +102,15 @@ import dev.cagents.mobile.client.choice
 import dev.cagents.mobile.client.fixedTo
 import dev.cagents.mobile.client.modelLabel
 import dev.cagents.mobile.client.promptProblem
+import dev.cagents.mobile.client.runsCommand
 import dev.cagents.mobile.client.standing
 import dev.cagents.mobile.client.startAttachmentsHint
 import dev.cagents.mobile.client.startChoicesHint
+import dev.cagents.mobile.client.suggestions
 import dev.cagents.mobile.client.unnamed
 import dev.cagents.mobile.client.worktreeBranch
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
 import dev.cagents.mobile.protocol.Project
@@ -322,6 +325,8 @@ internal class NewWorkRun(
     finished: StartMemory? = null,
     /** What can start there. */
     val options: StartOptions,
+    /** What its first message can begin with. */
+    val commands: StartCommands,
     private val describe: (StartFailed) -> String,
     private val onStarted: (Started, label: String) -> Unit,
     /** Keeps what the start holds, and the error showing, where it outlives the app; see [StartsUnderWay]. */
@@ -493,6 +498,7 @@ internal class NewWorkRun(
         keepDraft()
         drafting.cancel()
         options.close()
+        commands.close()
     }
 }
 
@@ -766,6 +772,20 @@ internal fun NewWorkSheet(
     }
     LaunchedEffect(run, live, project, worktree) { if (live && project != null) run.options.load(project, worktree) }
 
+    // The provider's commands differ by where the agent will work and as whom.
+    val commandsState by run.commands.state.collectAsStateWithLifecycle()
+    val runsCommands = remote.supports(Feature.StartCommands)
+    val provider = resolved?.provider?.id
+    val commandsAsked = if (runsCommands && project != null && provider != null) {
+        Call.ReadWorkCommands(project, worktree, provider, resolved.account?.id)
+    } else {
+        null
+    }
+    // Asked again as one is typed, should it have failed.
+    val namesCommand = prompt.startsWith('/')
+    LaunchedEffect(run, live, commandsAsked, namesCommand) { if (live && commandsAsked != null) run.commands.load(commandsAsked) }
+    val catalog = commandsState.of(commandsAsked)
+
     val started = progress.started
     val latestStarted by rememberUpdatedState(onStarted)
     val latestDismiss by rememberUpdatedState(onDismiss)
@@ -837,8 +857,12 @@ internal fun NewWorkSheet(
     val lacksPrompt = run.restored && progress.memory.lacksPrompt(prompt, attached.images, attached.outgoing)
     // The message is fixed only once the agent may have been asked for with it.
     val writable = !busy && (!progress.memory.agentUnsure || lacksPrompt)
+    val loadedCommand = !attached.isEmpty && runsCommand(prompt, catalog, controls = null, commands = runsCommands)
+    val offered = remember(prompt, catalog, runsCommands, writable) {
+        if (writable) suggestions(prompt, catalog, controls = null, commands = runsCommands) else emptyList()
+    }
     val canStart = live && !busy && started == null && optionsState.answers(project, worktree) &&
-        !attached.reading && (attached.isEmpty || startsWithFiles) && request() != null
+        !attached.reading && (attached.isEmpty || startsWithFiles) && !loadedCommand && request() != null
     val focus = LocalFocusManager.current
     val field = remember { FocusRequester() }
     // Ready to write at once, as the desktop's is, once there is a project to work in.
@@ -1027,6 +1051,7 @@ internal fun NewWorkSheet(
                 // Under way, the request answers or fails by itself; "once connected" would contradict "Starting".
                 if (!live && options != null && !starting) Hint("You can start once $where is connected.")
                 if (!attached.isEmpty && !startsWithFiles) Hint(startAttachmentsHint(where))
+                if (loadedCommand) Hint(COMMAND_TAKES_NO_FILES)
                 attached.error?.let { Note(it, error = true, onDismiss = attached::dismissError) }
                 DictationNote(dictating)
                 (
@@ -1034,6 +1059,9 @@ internal fun NewWorkSheet(
                         ?: "The app was closed before it could keep the first message. Write the same one to find out whether the agent started, or start over."
                             .takeIf { lacksPrompt && !busy }
                     )?.let { Note(it, error = promptProblem != null) }
+            }
+            if (offered.isNotEmpty()) {
+                SuggestionList(offered, Modifier.weight(1f, fill = false).padding(horizontal = 8.dp).padding(top = 4.dp)) { run.input = it }
             }
             MessageBox(
                 value = run.input,

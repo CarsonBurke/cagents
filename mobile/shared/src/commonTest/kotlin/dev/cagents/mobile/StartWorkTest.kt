@@ -35,10 +35,12 @@ import dev.cagents.mobile.client.reasoningLabel
 import dev.cagents.mobile.client.standing
 import dev.cagents.mobile.client.worktreeBranch
 import dev.cagents.mobile.protocol.Allowance
+import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.PermissionMode
+import dev.cagents.mobile.protocol.SlashCommand
 import dev.cagents.mobile.protocol.StartAccount
 import dev.cagents.mobile.protocol.StartOffer
 import dev.cagents.mobile.protocol.StartProvider
@@ -727,6 +729,20 @@ class StartWorkTest {
 
         val missing = async { runCatching { controller.workOptions(PROJECT) } }
         connection.ok(connection.expect("work.options"))
+        assertTrue(missing.await().isFailure)
+    }
+
+    @Test
+    fun aNewChatsCommandsAreThoseOfItsPlace() = runTest {
+        val (controller, connection) = connected("start_work", "start_commands")
+        val commands = async { controller.workCommands(Call.ReadWorkCommands(PROJECT, "feature/invoices", "claude", "claude/work")) }
+        val request = connection.expect("work.commands")
+        assertEquals(listOf("feature/invoices", "claude", "claude/work"), listOf("worktree", "provider", "account").map { request.param(it) })
+        connection.send("""{"type":"ok","id":${request.id},"catalog":{"commands":[{"name":"context","description":"Show current context usage"}]}}""")
+        assertEquals(listOf(SlashCommand("context", "Show current context usage")), commands.await().commands)
+
+        val missing = async { runCatching { controller.workCommands(Call.ReadWorkCommands(PROJECT, null, "claude")) } }
+        connection.ok(connection.expect("work.commands"))
         assertTrue(missing.await().isFailure)
     }
 

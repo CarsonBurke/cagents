@@ -606,24 +606,31 @@ pub fn catalog(snapshot: &chat::Snapshot, provider: Provider) -> api::Catalog {
                 },
             })
             .collect(),
-        commands: snapshot
-            .commands
-            .iter()
-            .map(|command| api::SlashCommand {
-                name: command.name.trim_start_matches('/').into(),
-                description: command.description.clone(),
-            })
-            .collect(),
-        skills: snapshot
-            .skills
-            .iter()
-            .map(|skill| api::Skill {
-                name: skill.name.clone(),
-                description: skill.description.clone(),
-                invocation: skill.invocation.clone(),
-            })
-            .collect(),
+        commands: commands(&snapshot.commands),
+        skills: skills(&snapshot.skills),
     }
+}
+
+/// The provider's commands, in its order.
+pub fn commands(commands: &[chat::SlashCommand]) -> Vec<api::SlashCommand> {
+    commands
+        .iter()
+        .map(|command| api::SlashCommand {
+            name: command.name.trim_start_matches('/').into(),
+            description: command.description.clone(),
+        })
+        .collect()
+}
+
+pub fn skills(skills: &[chat::Skill]) -> Vec<api::Skill> {
+    skills
+        .iter()
+        .map(|skill| api::Skill {
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+            invocation: skill.invocation.clone(),
+        })
+        .collect()
 }
 
 fn request_kind(kind: chat::RequestKind) -> api::RequestKind {

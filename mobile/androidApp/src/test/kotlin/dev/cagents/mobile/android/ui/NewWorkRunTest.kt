@@ -21,6 +21,7 @@ import dev.cagents.mobile.client.StartRequest
 import dev.cagents.mobile.client.StartedAgent
 import dev.cagents.mobile.client.WorkStarter
 import dev.cagents.mobile.protocol.Call
+import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.RemoteError
@@ -119,7 +120,7 @@ class NewWorkRunTest {
             NewWorkRun(
                 target.sheet, DraftKeeper(drafts, DESK, target.draft, scope), drafts, scope,
                 WorkStarter(computer, { "id-${++minted}" }, kept?.memory ?: StartMemory()), kept?.error, finished,
-                StartOptions(scope, { _, _, fresh -> WorkOptions().also { if (!fresh) optionReads++ } }, { it.message.orEmpty() }), { it.message.orEmpty() },
+                StartOptions(scope, { _, _, fresh -> WorkOptions().also { if (!fresh) optionReads++ } }, { it.message.orEmpty() }), StartCommands(scope) { Catalog() }, { it.message.orEmpty() },
                 { started, _ -> shown += started.agent }, keep, { agent, _ -> used += agent },
                 target.about,
             )
