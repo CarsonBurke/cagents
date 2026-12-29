@@ -399,7 +399,9 @@ else:sys.exit(2)
             fcntl.flock(lock, fcntl.LOCK_EX)
             with (self.root / "waiter.log").open("w") as output:
                 peer = subprocess.Popen([str(SCRIPT), "--root", str(self.root), "__desktop", "60"],
-                                        env={**os.environ, "CAGENTS_EVIDENCE_NATIVE_LOCK": str(self.root / "native.lock")},
+                                        # The only slot: with another free, the desktop would take that.
+                                        env={**os.environ, "CAGENTS_EVIDENCE_NATIVE_LOCK": str(self.root / "native.lock"),
+                                             "CAGENTS_EVIDENCE_NATIVE_SLOTS": "1"},
                                         stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
                 try:
                     deadline = time.monotonic()+HANG_GUARD
