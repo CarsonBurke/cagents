@@ -1035,7 +1035,8 @@ class Workflow(unittest.TestCase):
         downloads = [line for line in WORKFLOW.splitlines() if line.strip().startswith("curl ")]
         self.assertEqual(len(downloads), 3)
         for line in downloads:
-            self.assertIn(" --retry 3 ", line)
+            # Waits 1, 2, 4 … 64 seconds: GitHub answered 502 for longer than three tries took.
+            self.assertIn(" --retry 7 ", line)
 
     def test_a_missing_font_fails_the_ui_lane_by_name(self):
         check = "fc-cache -f\n" + step_script("Install the fonts the UI's tests lay text out in").split("fc-cache -f\n")[1]

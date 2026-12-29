@@ -91,7 +91,7 @@ jobs:
           version=$(sed -n 's/^ZIG_VERSION=//p' .github/release-macos-steps)
           digest=$(sed -n 's/^ZIG_SHA256=//p' .github/release-macos-steps)
           name=zig-aarch64-macos-$version
-          curl --disable --proto '=https' --tlsv1.2 --fail --location \
+          curl --disable --proto '=https' --tlsv1.2 --fail --location --retry 7 \
             "https://ziglang.org/download/$version/$name.tar.xz" --output "$RUNNER_TEMP/zig.tar.xz"
           printf '%s  %s\n' "$digest" "$RUNNER_TEMP/zig.tar.xz" | shasum -a 256 --check --strict
           tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"

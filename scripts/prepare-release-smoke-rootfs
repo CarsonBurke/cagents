@@ -78,7 +78,7 @@ WORK=$(mktemp -d "$CACHE/prepare.XXXXXX")
 trap 'rm -rf -- "$WORK"' EXIT
 trap 'exit 1' HUP INT TERM
 if [[ ! -f $CACHE/ubuntu-base.tar.gz ]]; then
-    curl --disable --proto '=https' --tlsv1.2 --fail --location --connect-timeout 20 --max-time 300 "$BASE_URL" \
+    curl --disable --proto '=https' --tlsv1.2 --fail --location --retry 7 --connect-timeout 20 --max-time 300 "$BASE_URL" \
         --output "$WORK/ubuntu-base.tar.gz" >&2
     printf '%s  %s\n' "$BASE_SHA256" "$WORK/ubuntu-base.tar.gz" | sha256sum --check --strict >&2
     mv -- "$WORK/ubuntu-base.tar.gz" "$CACHE/ubuntu-base.tar.gz"
