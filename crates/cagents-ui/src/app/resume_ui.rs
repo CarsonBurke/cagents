@@ -4758,12 +4758,20 @@ impl Cagents {
 /// What the window's budget opens the picker on a long history with.
 #[cfg(all(test, feature = "measurements"))]
 impl Cagents {
-    /// Tells the picker of `progress` as the thread that reads the histories
-    /// does. That thread is stopped: those it would read are the histories of
-    /// whoever runs the benchmark.
-    pub(super) fn resume_progress_for_test(&self, progress: Progress) -> Action {
+    /// Has the picker that just opened read none of the providers' histories,
+    /// whatever becomes of the task that takes in what its thread reads.
+    pub(super) fn stop_reading_histories_for_test(&self) {
         self.resume_ui.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// `progress` as the thread that reads the histories tells of it.
+    pub(super) fn resume_progress_for_test(&self, progress: Progress) -> Action {
         Action::Indexed(self.resume_ui.generation, progress)
+    }
+
+    /// `messages` as the daemon's answer to what it was last asked.
+    pub(super) fn resume_answer_for_test(&self, messages: history::wire::Messages) -> Action {
+        Action::Heard(self.resume_ui.listening.question(), Ok(messages))
     }
 
     /// How many conversations the picker lists.

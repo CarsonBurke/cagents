@@ -22,8 +22,12 @@ use super::*;
 use crate::agent::{ActivityState, Provider};
 use crate::chat;
 use crate::persistence::SavedConversation;
-use cagents_conversation_history::{catalog::Found, scan::Summary};
-use iced::runtime::user_interface::Cache;
+use cagents_conversation_history::{
+    catalog::Found,
+    scan::Summary,
+    wire::{Heard, Messages, Passage},
+};
+use iced::runtime::{UserInterface, user_interface::Cache};
 
 /// Millions of instructions: a scene's whole cost, and its longest single
 /// update or frame, during which the window answers nothing else.
@@ -47,22 +51,22 @@ impl Budget {
 /// between runs. Raise one only in a change that says what the person gets for
 /// it; lower it when a change makes its scene cheaper, so that the gain stays.
 const BUDGETS: &[Budget] = &[
-    Budget::of("open a long chat for the first time", 415.0, 41.0),
-    Budget::of("switch between two long chats", 123.0, 100.0),
-    Budget::of("a frame in which nothing changed", 9.9, 9.9),
-    Budget::of("type a key, nothing else at work", 10.2, 9.9),
-    Budget::of("save a message being written", 11.1, 9.9),
-    Budget::of("one of three visible chats says more", 23.5, 11.2),
-    Budget::of("a hidden chat says more", 10.2, 9.9),
+    Budget::of("open a long chat for the first time", 451.0, 66.6),
+    Budget::of("switch between two long chats", 128.0, 100.5),
+    Budget::of("a frame in which nothing changed", 10.0, 10.0),
+    Budget::of("type a key, nothing else at work", 10.3, 10.0),
+    Budget::of("save a message being written", 11.2, 10.0),
+    Budget::of("one of three visible chats says more", 23.7, 11.3),
+    Budget::of("a hidden chat says more", 10.3, 10.0),
     Budget::of("a hidden chat stops or starts working", 94.0, 50.0),
-    Budget::of("type a key while twenty chats answer", 49.0, 14.2),
-    Budget::of("an agent in another channel changes", 30.9, 21.0),
-    Budget::of("the pointer moves down a sidebar row", 20.9, 10.9),
-    Budget::of("the wheel turns a notch in a long chat", 31.8, 21.2),
+    Budget::of("type a key while twenty chats answer", 49.3, 14.2),
+    Budget::of("an agent in another channel changes", 31.0, 21.0),
+    Budget::of("the pointer moves down a sidebar row", 21.1, 11.0),
+    Budget::of("the wheel turns a notch in a long chat", 32.2, 21.4),
     Budget::of("a chat starts or stops beside scheduled ones", 108.5, 63.5),
-    Budget::of("open the resume picker on 2,000 chats", 25_090.0, 6_660.0),
-    Budget::of("type a key in the resume picker", 4_309.0, 4_298.0),
-    Budget::of("type a key in a new chat", 16.9, 16.6),
+    Budget::of("open the resume picker on 2,000 chats", 29_450.0, 6_660.0),
+    Budget::of("type a key in the resume picker", 5_863.0, 2_916.0),
+    Budget::of("type a key in a new chat", 16.0, 15.7),
 ];
 
 /// How far over its budget a scene may run: hash seeds and allocation differ
@@ -109,10 +113,25 @@ impl Hosted {
     }
 }
 
+/// The window as its shell lays it out, with the dialog open over it if there
+/// is one.
+fn laid_out<'a>(
+    app: &'a Cagents,
+    cache: Option<Cache>,
+    renderer: &mut cosmic::Renderer,
+) -> UserInterface<'a, cosmic::Action<Message>, cosmic::Theme, cosmic::Renderer> {
+    UserInterface::build(
+        cosmic::ApplicationExt::view_main(app),
+        WINDOW,
+        cache.unwrap_or_default(),
+        renderer,
+    )
+}
+
 struct Window {
     app: Cagents,
-    /// What answers the chats: a hidden chat's connection lets go of the
-    /// transcript, and one that is shown asks for it again.
+    /// What answers the chats: one that is shown asks what it missed while it
+    /// was hidden, which is the whole transcript if its connection let go of it.
     hosted: Vec<Hosted>,
     renderer: cosmic::Renderer,
     cache: Option<Cache>,
@@ -166,12 +185,7 @@ impl Window {
     fn frame(&mut self, events: &[iced::Event]) -> Vec<Message> {
         self.hold(|window| {
             let mut messages = Vec::new();
-            let mut ui = iced::runtime::UserInterface::build(
-                window.app.view(),
-                WINDOW,
-                window.cache.take().unwrap_or_default(),
-                &mut window.renderer,
-            );
+            let mut ui = laid_out(&window.app, window.cache.take(), &mut window.renderer);
             let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now()));
             for events in [events, std::slice::from_ref(&redraw)] {
                 if !events.is_empty() {
@@ -192,22 +206,55 @@ impl Window {
             );
             window.cache = Some(ui.into_cache());
             messages
+                .into_iter()
+                .map(|message| match message {
+                    cosmic::Action::App(message) => message,
+                    _ => panic!("no scene uses what the shell itself draws"),
+                })
+                .collect()
         })
     }
 
-    /// Sends each chat on screen the transcript its connection doesn't hold,
-    /// as its daemon would, and returns the wakes that tell of it.
-    fn hydrate(&self) -> Vec<Message> {
+    /// Whether the window has a control whose name starts with `name`. Asking
+    /// costs a scene nothing.
+    fn has(&mut self, name: &str) -> bool {
+        let mut ui = laid_out(&self.app, self.cache.take(), &mut self.renderer);
+        // Which is when a dialog is laid out.
+        drop(ui.update(
+            &[],
+            self.pointer,
+            &mut self.renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut Vec::new(),
+        ));
+        let controls = ui.a11y_nodes(self.pointer);
+        let has = controls
+            .root()
+            .iter()
+            .chain(controls.children())
+            .filter_map(|control| control.node().label())
+            .any(|label| label.starts_with(name));
+        self.cache = Some(ui.into_cache());
+        has
+    }
+
+    /// Answers each chat on screen that asked its daemon what it missed: with
+    /// the transcript if its connection let go of it, or else that nothing
+    /// changed. Returns the wakes that tell of it.
+    fn answer_shown(&self) -> Vec<Message> {
         self.hosted
             .iter()
-            .filter(|chat| {
-                chat_ui::shown_for_test(&self.app, chat.target.card)
-                    && chat.handle.resident_snapshot_with_clock().is_none()
-            })
-            .map(|chat| {
-                chat.handle
-                    .publish_snapshot_for_test(chat::Snapshot::clone(&chat.body));
-                chat.changed()
+            .filter(|chat| chat_ui::shown_for_test(&self.app, chat.target.card))
+            .filter_map(|chat| {
+                if chat.handle.resident_snapshot_with_clock().is_none() {
+                    chat.handle
+                        .deliver_snapshot_for_test(chat::Snapshot::clone(&chat.body));
+                } else if chat.handle.is_behind() {
+                    chat.handle.deliver_unchanged_for_test();
+                } else {
+                    return None;
+                }
+                Some(chat.changed())
             })
             .collect()
     }
@@ -222,12 +269,13 @@ impl Window {
             messages.retain(|message| {
                 matches!(
                     message,
-                    Message::ChatUi(
-                        chat_ui::Action::FlowRequest(..) | chat_ui::Action::FlowAvailable
-                    )
+                    Message::ResumeConversation(_)
+                        | Message::ChatUi(
+                            chat_ui::Action::FlowRequest(..) | chat_ui::Action::FlowAvailable
+                        )
                 )
             });
-            messages.extend(self.hydrate());
+            messages.extend(self.answer_shown());
             let ready = chat_ui::parse_for_test(&self.app);
             parsed += ready.len();
             messages.extend(ready);
@@ -738,6 +786,24 @@ fn the_window_stays_within_its_budget() {
             updated_at_unix_ms: index as i64,
         })
         .collect::<Vec<_>>();
+    // Of the words searched for, an agent said "build" in each of them.
+    let said = saved
+        .iter()
+        .filter_map(|chat| chat.session.launch.session_id.clone())
+        .chain(found.iter().map(|chat| chat.summary.id.clone()))
+        .map(|conversation| Heard {
+            provider: Provider::Claude,
+            conversation,
+            words: 1,
+            whole: false,
+            together: false,
+            passages: vec![Passage {
+                by_reader: false,
+                text: "Both failures are fixed, and the build passes.".into(),
+            }],
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(said.len(), SAVED + FOUND);
     let picker = |window: &mut Window, action: resume_ui::Action| {
         window.update(Message::ResumeConversation(action));
         window.settle();
@@ -747,12 +813,32 @@ fn the_window_stays_within_its_budget() {
         let progress = window.app.resume_progress_for_test(progress);
         picker(window, progress);
     };
+    // The daemon looks through what was said once the person pauses.
+    let hear = |window: &mut Window, heard: Vec<Heard>| {
+        let answer = window.app.resume_answer_for_test(Messages {
+            heard,
+            read: SAVED + FOUND,
+            total: SAVED + FOUND,
+            ..Default::default()
+        });
+        picker(window, answer);
+    };
+    let search = |window: &mut Window, query: &str| {
+        picker(window, resume_ui::Action::Query(query.to_owned()));
+        hear(window, said.clone());
+        window.app.resume_listed_for_test()
+    };
+    // From here on the person keeps to the keyboard.
+    window.pointer = iced::mouse::Cursor::Unavailable;
     results.push(window.scene(
         "open the resume picker on 2,000 chats",
         |window, _| picker(window, resume_ui::Action::Close),
         |window, _| {
             use resume_ui::Progress;
-            picker(window, resume_ui::Action::Open);
+            window.update(Message::ResumeConversation(resume_ui::Action::Open));
+            // It would list the chats of whoever runs this.
+            window.app.stop_reading_histories_for_test();
+            window.settle();
             let seeds = vec![saved[0].session.clone()];
             told(window, Progress::saved(saved.clone(), seeds));
             told(window, Progress::Counted(FOUND));
@@ -771,6 +857,7 @@ fn the_window_stays_within_its_budget() {
                 );
             }
             told(window, Progress::Finished);
+            hear(window, Vec::new());
             assert_eq!(
                 window.app.resume_listed_for_test(),
                 listed,
@@ -778,22 +865,33 @@ fn the_window_stays_within_its_budget() {
             );
         },
     ));
+    assert!(
+        window.has("Resume Check the build"),
+        "the picker is drawn over the window"
+    );
+    // The key leaves most of the chats, as one of the first letters does.
     results.push(window.scene(
         "type a key in the resume picker",
-        |_, _| {},
-        |window, round| {
-            let query = "check the build"[..=round].to_owned();
-            picker(window, resume_ui::Action::Query(query));
-            assert_eq!(window.app.resume_listed_for_test(), listed, "all match");
+        |window, _| assert_eq!(search(window, "build "), listed),
+        |window, _| {
+            let fewer = search(window, "build 1");
+            assert!(
+                (listed / 2..listed).contains(&fewer),
+                "one more key lists {fewer} of {listed} chats"
+            );
         },
     ));
     picker(&mut window, resume_ui::Action::Close);
 
+    // It opens beside the long chats, and slides into its place.
     let main = window.app.sidebar_model.projects[0].worktrees[0]
         .path
         .clone();
     let card = chat_ui::tests::draft_chat_in(&mut window.app, Provider::Claude, &main);
+    let slid = window.app.workspace.tick(Duration::from_secs(1));
+    drop(window.app.apply_viewport(slid, true, DurableChange::None));
     window.settle();
+    assert!(!window.app.workspace.is_animating());
     assert!(chat_ui::shown_for_test(&window.app, card));
     let new_chat = chat_ui::target_for_test(&window.app, card);
     results.push(window.scene(
