@@ -11,7 +11,8 @@
 
 use super::super::{publish_automation_pane, registry};
 use super::{
-    After, Attempt, Continuations, HeldRun, Kept, LimitWait, Outcome, RETRY, SharedHost, Turn,
+    After, Attempt, Continuations, HeldRun, Kept, Leaves, LimitWait, Outcome, RETRY, SharedHost,
+    Turn,
     account_selection::{self, AccountSelection, ReservationGuard, Work},
     after, change, give_up, lineage_of, network, now,
     waits::Followed,
@@ -763,6 +764,7 @@ impl Attempt<'_> {
         &self,
         account: &Account,
         left: AccountId,
+        leaves: Leaves,
         score: Option<CapacityScore>,
         given: &Kept,
     ) {
@@ -778,11 +780,11 @@ impl Attempt<'_> {
             let Some(automation) = self.wait.automation else {
                 let reason = match &score {
                     Some(score) => Some((RoutingReason::capacity(score), Some(score.window))),
-                    None => self
-                        .begin
-                        .pick
-                        .is_some()
-                        .then_some((RoutingReason::UserOverride, None)),
+                    // The same login, so what was said of it still holds.
+                    None if leaves == Leaves::Duplicate => None,
+                    None if self.begin.pick.is_some() => Some((RoutingReason::UserOverride, None)),
+                    // The default account, which isn't chosen by its usage.
+                    None => Some((RoutingReason::SelectedAccount, None)),
                 };
                 let to = NewAccount {
                     account: &account.id(),

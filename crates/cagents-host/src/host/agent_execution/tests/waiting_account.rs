@@ -100,7 +100,13 @@ impl Waiting {
     /// `unlisted` of the account it was accepted on.
     fn of_command(ask: impl FnOnce(&mut Spec, &Accounts), unlisted: Option<&str>) -> Self {
         Self::asked_by(ask, |host, request, accounts| {
-            let run = run_command(host, request, &accounts.default, unlisted);
+            let run = run_command(
+                host,
+                request,
+                &accounts.default,
+                (crate::commands::RoutingReason::SelectedAccount, None),
+                unlisted,
+            );
             let store = registry(host).unwrap();
             let store = store.lock().unwrap();
             Accepted {
