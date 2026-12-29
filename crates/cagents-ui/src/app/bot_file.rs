@@ -242,6 +242,19 @@ fn reasons(left_out: &[(String, String)]) -> String {
     lines.join("\n")
 }
 
+/// Why a file couldn't be read or written, in words of its own where the
+/// system's are only a name and a number.
+fn plainly(error: std::io::Error) -> String {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::NotFound => "It isn't there any more.".into(),
+        ErrorKind::PermissionDenied => "You don't have permission.".into(),
+        ErrorKind::ReadOnlyFilesystem => "Its disk is read-only.".into(),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "There is no space left.".into(),
+        _ => error.to_string(),
+    }
+}
+
 /// Writes `text` to the file at `path`, which is as it was if that fails.
 fn replace(path: &Path, text: &[u8]) -> std::io::Result<()> {
     // One reached by a link is the file it leads to.
@@ -251,19 +264,30 @@ fn replace(path: &Path, text: &[u8]) -> std::io::Result<()> {
         Err(error) => return Err(error),
     };
     let folder = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
-    let permissions = match std::fs::metadata(path) {
-        Ok(existing) => Some(existing.permissions()),
-        Err(_) => None,
+    let existing = match std::fs::metadata(path) {
+        Ok(existing) if !existing.is_file() => {
+            return Err(std::io::Error::other("It isn't a file."));
+        }
+        Ok(existing) => {
+            // One the person made read-only isn't to be replaced.
+            std::fs::OpenOptions::new().write(true).open(path)?;
+            Some(existing.permissions())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
     };
-    let mut beside = tempfile::Builder::new()
-        .prefix(".bots-")
+    let mut beside = tempfile::Builder::new();
+    beside.prefix(".bots-");
+    if existing.is_none() {
         // As any new file is made, less what the person's umask keeps back.
-        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666))
-        .tempfile_in(folder)?;
-    beside.write_all(text)?;
-    if let Some(permissions) = permissions {
+        beside.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    }
+    let mut beside = beside.tempfile_in(folder)?;
+    // Before the text, which whoever can't read the old file may not either.
+    if let Some(permissions) = existing {
         beside.as_file().set_permissions(permissions)?;
     }
+    beside.write_all(text)?;
     beside.as_file().sync_all()?;
     beside.persist(path)?;
     Ok(())
@@ -287,7 +311,7 @@ async fn export(ids: Option<Vec<Uuid>>, open: Vec<Open>) -> Result<Option<Export
         Err(error) => return Err(error.to_string()),
     };
     let to = file.clone();
-    away(move || replace(&to, written.text.as_bytes()).map_err(|error| error.to_string())).await?;
+    away(move || replace(&to, written.text.as_bytes()).map_err(plainly)).await?;
     Ok(Some(Exported {
         file,
         count: written.count,
@@ -308,9 +332,7 @@ fn read_file(path: &Path) -> Result<Vec<Shared>, String> {
             .read_to_end(&mut bytes)?;
         Ok(Some(bytes))
     };
-    let bytes = read()
-        .map_err(|error| error.to_string())?
-        .ok_or("It isn't a file.")?;
+    let bytes = read().map_err(plainly)?.ok_or("It isn't a file.")?;
     share::read(&bytes)
 }
 
@@ -603,8 +625,13 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"second");
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o640);
-        // A folder isn't one to replace, and nothing is left beside it.
+        // Neither a folder nor a read-only file is one to replace, and nothing
+        // is left beside them.
         assert!(replace(folder.path(), b"third").is_err());
+        std::fs::set_permissions(&file, PermissionsExt::from_mode(0o400)).unwrap();
+        let refused = replace(&link, b"third").map_err(plainly);
+        assert_eq!(refused, Err("You don't have permission.".into()));
+        assert_eq!(std::fs::read(&file).unwrap(), b"second");
         assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 2);
     }
 
@@ -627,6 +654,15 @@ mod tests {
         assert_eq!(app.automation_ui.title(), "Import bots");
         // Nothing else of the bots is what shows, and it is again once left.
         assert!(app.focused_bots_page().is_none());
+        // Commands may be looked at meanwhile, and is then what shows.
+        app.automation_ui.show_commands();
+        assert_eq!(app.automation_ui.title(), "Commands");
+        assert_eq!(
+            app.focused_bots_page(),
+            Some(crate::sidebar::BotsPage::Commands)
+        );
+        app.automation_ui.leave_commands();
+        assert!(app.automation_ui.shows_import());
         drop(app.update_automation_ui(crate::automation_ui::Action::Import(Review::Close)));
         assert_eq!(
             app.focused_bots_page(),

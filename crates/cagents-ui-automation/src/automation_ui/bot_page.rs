@@ -14,10 +14,21 @@ pub struct Fact {
     detail: String,
     /// Which of its triggers it is about, in their order.
     trigger: Option<usize>,
-    /// The value is a command or another text of several lines.
-    written: bool,
+    shape: Shape,
     /// The agent whose icon the value stands beside.
     provider: Option<Provider>,
+}
+
+/// How the value of a [`Fact`] is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// At the end of its row.
+    Line,
+    /// Across the card, for one of several lines.
+    Text,
+    /// The same, in the font commands have, which tells each character from
+    /// the others.
+    Command,
 }
 
 impl Fact {
@@ -31,13 +42,18 @@ impl Fact {
             value: value.into(),
             detail: detail.into(),
             trigger: None,
-            written: false,
+            shape: Shape::Line,
             provider: None,
         }
     }
 
     pub(super) fn written(mut self) -> Self {
-        self.written = true;
+        self.shape = Shape::Text;
+        self
+    }
+
+    pub(super) fn command(mut self) -> Self {
+        self.shape = Shape::Command;
         self
     }
 
@@ -80,7 +96,7 @@ pub(super) fn fact_row<'a, Message: Clone + 'static>(
         fact.name,
         fact.value.into(),
         fact.detail.into(),
-        fact.written,
+        fact.shape,
         fact.provider,
         controls,
     )
@@ -92,7 +108,7 @@ pub(super) fn kept_fact_row<Message: Clone + 'static>(fact: &Fact) -> Setting<'_
         fact.name,
         fact.value.as_str().into(),
         fact.detail.as_str().into(),
-        fact.written,
+        fact.shape,
         fact.provider,
         Vec::new(),
     )
@@ -102,17 +118,20 @@ fn row_of<'a, Message: Clone + 'static>(
     name: &'static str,
     value: Cow<'a, str>,
     detail: Cow<'a, str>,
-    written: bool,
+    shape: Shape,
     provider: Option<Provider>,
     controls: Vec<Element<'a, Message>>,
 ) -> Setting<'a, Message> {
     // A command can go on without a place to break, and nothing of it may run
     // past the edge.
     let value = crate::design::body(value).wrapping(Wrapping::WordOrGlyph);
-    let value: Element<'a, Message> = if written {
-        value.width(Length::Fill).into()
-    } else {
-        value.into()
+    let value: Element<'a, Message> = match shape {
+        Shape::Line => value.into(),
+        Shape::Text => value.width(Length::Fill).into(),
+        Shape::Command => value
+            .font(cosmic::iced::Font::MONOSPACE)
+            .width(Length::Fill)
+            .into(),
     };
     let value = match provider {
         Some(provider) => beside_provider(provider, value),
@@ -127,7 +146,11 @@ fn row_of<'a, Message: Clone + 'static>(
             .into()
     };
     let row = field(name, detail, value);
-    if written { row.stacked() } else { row }
+    if shape == Shape::Line {
+        row
+    } else {
+        row.stacked()
+    }
 }
 
 /// The command `definition` runs before each run, all of it.
@@ -139,7 +162,7 @@ pub(super) fn first_runs_fact(definition: &Definition) -> Option<Fact> {
             command_in_full(&precheck.command),
             format!("For up to {}", lasting(precheck.timeout_seconds)),
         )
-        .written(),
+        .command(),
     )
 }
 
@@ -186,7 +209,7 @@ pub(super) fn trigger_fact(
             command_in_full(command),
             tried(*interval_seconds, *timeout_seconds),
         )
-        .written(),
+        .command(),
         When::StewardQueue { at_once, .. } => Fact::new(
             name,
             when_description(when, calendar),

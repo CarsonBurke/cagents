@@ -2011,10 +2011,20 @@ pub enum Section {
     Commands,
 }
 
+/// What going on would lose, which the person is asked about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Loses {
+    /// What was changed in the open form.
+    Form,
+    /// What was chosen for the bots of a file.
+    Import,
+}
+
 /// What the person chose over unsaved changes, which waits for whether to
 /// discard them.
 struct HeldBack {
     generation: u64,
+    loses: Loses,
     action: Action,
     /// What is done with the automation it opens, once that is read.
     asks: Option<(Uuid, Asked)>,
@@ -2294,7 +2304,7 @@ impl State {
     /// The bot whose page, form or run the pane shows, by name; one being made
     /// is called what its form is until it is saved.
     pub fn shown_bot(&self) -> Option<&str> {
-        if self.shows_commands() || self.reviews_import() {
+        if self.shows_commands() || self.shows_import() {
             return None;
         }
         if self
@@ -2320,7 +2330,7 @@ impl State {
     pub fn title(&self) -> &str {
         if self.shows_commands() {
             "Commands"
-        } else if self.reviews_import() {
+        } else if self.shows_import() {
             "Import bots"
         } else if let Some(bot) = self.shown_bot() {
             bot
@@ -2634,9 +2644,14 @@ impl State {
         !self.reviews_import()
     }
 
-    /// Whether the page of a file's bots shows, over whatever else is open.
+    /// Whether a file's bots are being reviewed, which Commands may hide.
     pub fn reviews_import(&self) -> bool {
         self.import.is_some()
+    }
+
+    /// Whether the page of a file's bots is what the pane shows.
+    pub fn shows_import(&self) -> bool {
+        self.reviews_import() && !self.shows_commands()
     }
 
     /// Whether bots of a file are being added.
@@ -2701,21 +2716,21 @@ impl State {
             .map(|held| Action::KeepDraft(held.generation))
     }
     pub fn draft_dialog(&self) -> Option<Element<'_, Action>> {
-        let generation = self.discard_draft.as_ref()?.generation;
-        let (title, lost, keep, discard) = if self.reviews_import() {
-            (
+        let held = self.discard_draft.as_ref()?;
+        let generation = held.generation;
+        let (title, lost, keep, discard) = match (held.loses, &self.import) {
+            (Loses::Import, Some(import)) => (
                 "Leave this import?",
-                "What you chose for its bots will be lost.",
+                import.lost(),
                 "Keep reviewing",
                 "Leave",
-            )
-        } else {
-            (
+            ),
+            _ => (
                 "Discard your changes to this bot?",
-                "Your unsaved changes will be lost.",
+                "Your unsaved changes will be lost.".into(),
                 "Keep editing",
                 "Discard changes",
-            )
+            ),
         };
         Some(crate::question::confirmation_surface(
             crate::question::Question::DiscardAutomationDraft,
@@ -3950,7 +3965,7 @@ impl State {
         {
             let touched = self.import.as_ref().is_some_and(|import| import.touched());
             if touched && !self.importing() {
-                self.hold_back(action);
+                self.hold_back(action, Loses::Import);
                 return None;
             }
             if !matches!(action, Action::PickImport) {
@@ -4055,10 +4070,11 @@ impl State {
     }
 
     /// Asks whether to lose what isn't saved, and does `action` once told to.
-    fn hold_back(&mut self, action: Action) {
+    fn hold_back(&mut self, action: Action, loses: Loses) {
         self.discard_generation = self.discard_generation.wrapping_add(1);
         self.discard_draft = Some(HeldBack {
             generation: self.discard_generation,
+            loses,
             action,
             asks: None,
         });
@@ -4306,7 +4322,7 @@ impl State {
         }
         if matches!(action, Action::PickImport) {
             if self.draft_dirty() {
-                self.hold_back(action);
+                self.hold_back(action, Loses::Form);
                 return None;
             }
             return Some(Effect::PickImport);
@@ -4345,11 +4361,10 @@ impl State {
             }
             let held = self.discard_draft.take().expect("checked draft intent");
             if matches!(action, Action::DiscardDraft(_)) {
-                // A form beneath the import is asked about in its turn.
-                if self.reviews_import() {
-                    self.import = None;
-                } else {
-                    self.draft = None;
+                match held.loses {
+                    // A form beneath it is asked about in its turn.
+                    Loses::Import => self.close_import(),
+                    Loses::Form => self.draft = None,
                 }
                 let effect = self.apply(held.action);
                 if let Some((id, asks)) = held.asks {
@@ -5162,7 +5177,7 @@ impl State {
                 | Action::RestoreDefault
         ) && self.draft_dirty()
         {
-            self.hold_back(action);
+            self.hold_back(action, Loses::Form);
             return None;
         }
         // Reading more context or moving an editor cursor is not an

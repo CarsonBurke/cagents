@@ -1133,10 +1133,10 @@ pub(super) fn prepare_builtin(
         .unwrap_or_else(|p| p.into_inner())
         .model()?;
     let unmoved = saved == Some(&definition.agent.target);
+    let directory = project_folder(&definition.agent.target.directory)?;
+    project_folder(&definition.agent.target.repository)?;
     let project =
         crate::project_location::resolve(&definition.agent.target.repository, Some(&model))?;
-    let directory = std::fs::canonicalize(&definition.agent.target.directory)
-        .map_err(|error| format!("Cannot open the automation directory: {error}"))?;
     definition.agent.target.directory = if unmoved {
         directory
     } else {
@@ -1152,6 +1152,26 @@ pub(super) fn prepare_builtin(
     let identity = target::Identity::capture(&directory).map_err(|e| e.to_string())?;
     validate_open_target(host, &definition, &directory, &identity).map_err(|(why, _)| why)?;
     Ok((definition, identity))
+}
+
+/// Where the folder of a project at `path` is, or why it can't be used, for
+/// the person who chose it.
+fn project_folder(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    use std::io::ErrorKind;
+    std::fs::canonicalize(path).map_err(|error| {
+        // A project is known by its Git directory, a person knows its folder.
+        let folder = crate::project_location::main_checkout_of(path).unwrap_or(path);
+        let folder = folder.display();
+        match error.kind() {
+            ErrorKind::NotFound => format!(
+                "The project's folder isn't there: {folder}. It may have been moved or deleted."
+            ),
+            ErrorKind::PermissionDenied => {
+                format!("cagents doesn't have permission to open the project's folder: {folder}.")
+            }
+            _ => format!("Cannot open the project's folder {folder}: {error}"),
+        }
+    })
 }
 
 pub(super) fn validate_target(
@@ -1241,6 +1261,21 @@ mod tests {
         host::state::HostState,
         model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
     };
+
+    #[test]
+    fn a_project_whose_folder_is_gone_is_refused_by_the_folders_name() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        assert_eq!(project_folder(&root), Ok(root.clone()));
+        let site = root.join("site");
+        let gone = format!(
+            "The project's folder isn't there: {}. It may have been moved or deleted.",
+            site.display()
+        );
+        for path in [&site, &site.join(".git")] {
+            assert_eq!(project_folder(path), Err(gone.clone()));
+        }
+    }
 
     #[test]
     fn inherited_execution_authority_cannot_manage_automations() {

@@ -415,6 +415,45 @@ fn turning_to_something_else_drops_the_file_unless_it_is_being_imported() {
 }
 
 #[test]
+fn leaving_after_one_failed_asks_and_keeps_its_retry() {
+    use crate::automation_ui::{Action, State};
+    let mut state = State::default();
+    let bots = file(&[json!({"name": "One"}), json!({"name": "Two"})]);
+    state.review_import(bots, web(), &[]);
+    let (first, _) = adds(state.update_import(Message::Import));
+    let (second, _) = adds(state.update_import(Message::Saved(first, Ok(()))));
+    let why = "Couldn't change bots.\nThe project's folder isn't there: /site.";
+    state.update_import(Message::Saved(second, refused(why)));
+    let import = state.import.as_ref().unwrap();
+    // The page says already that it couldn't be imported.
+    let failure = import.bots[1].failure.as_deref();
+    assert_eq!(failure, Some("The project's folder isn't there: /site."));
+    assert_eq!(import.lost(), "1 bot won't be imported.");
+
+    state.update(Action::AllHistory);
+    let keep = state.keep_draft_action().expect("it asks");
+    state.update(keep);
+    // Trying again asks for the same bot, not another like it.
+    let (again, _) = adds(state.update_import(Message::Import));
+    assert_eq!(again, second);
+}
+
+#[test]
+fn discarding_a_form_beneath_a_running_import_leaves_the_import() {
+    use crate::automation_ui::{Action, State};
+    let mut state = State::default();
+    state.start_new_bot_draft();
+    state.draft.as_mut().unwrap().name = "Mine".into();
+    state.review_import(file(&[json!({}), json!({})]), web(), &[]);
+    let (first, _) = adds(state.update_import(Message::Import));
+    state.update(Action::AllHistory);
+    let asked = state.draft_question().expect("the form is asked about");
+    state.update(Action::DiscardDraft(asked));
+    assert!(!state.has_draft() && state.importing());
+    adds(state.update_import(Message::Saved(first, Ok(()))));
+}
+
+#[test]
 fn leaving_what_was_chosen_asks_first() {
     use crate::automation_ui::{Action, Effect, State};
     let mut state = State::default();
