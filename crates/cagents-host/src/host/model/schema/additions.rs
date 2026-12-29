@@ -48,8 +48,8 @@ const ADDITIONS: &[&str] = &[
          agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
          mode TEXT
      ) STRICT",
-    // The prompts an automation was sent and hasn't decided, and whether the
-    // person wrote in the session since.
+    // The prompts that wait for an automation or that one is deciding, and
+    // whether the person wrote in the session since they were first seen.
     "CREATE TABLE IF NOT EXISTS automation_prompts_sent(
          session TEXT NOT NULL,
          request_id TEXT NOT NULL,

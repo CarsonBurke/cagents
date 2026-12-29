@@ -389,11 +389,11 @@ fn only_an_unedited_reviewer_that_is_on_stays_on_as_it_gets_full_access() {
             builtin::default_at(PERMISSION_REVIEWER, version, target.clone()).unwrap()
         }
     };
-    for version in [1, 2] {
-        assert!(brought(true, &at(version), &at(3), false));
-        assert!(!brought(false, &at(version), &at(3), false));
+    for version in [1, 2, 3] {
+        assert!(brought(true, &at(version), &at(4), false));
+        assert!(!brought(false, &at(version), &at(4), false));
         // The same change as an edit of theirs waits for their yes.
-        assert!(!brought(true, &at(version), &at(3), true));
+        assert!(!brought(true, &at(version), &at(4), true));
     }
     let edited = |version| {
         move |target: &Target| {
@@ -404,8 +404,8 @@ fn only_an_unedited_reviewer_that_is_on_stays_on_as_it_gets_full_access() {
             definition
         }
     };
-    assert!(!brought(true, &edited(2), &at(3), false));
-    assert!(!brought(true, &at(2), &edited(3), false));
+    assert!(!brought(true, &edited(2), &at(4), false));
+    assert!(!brought(true, &at(2), &edited(4), false));
     assert!(!brought(
         true,
         &|target| merged(target, "never/read-only"),
@@ -418,7 +418,7 @@ fn only_an_unedited_reviewer_that_is_on_stays_on_as_it_gets_full_access() {
 /// from then on, once, where the person can read it and take it out.
 #[test]
 fn a_bot_gets_the_rules_it_had_unseen_once() {
-    use crate::automations::prompts::FORMER_RULES;
+    use crate::automations::prompts::{FORMER_RULES, FORMER_TASK_RULES};
 
     let (mut registry, directory, target) = fixture();
     let answers = |name: &str| Definition {
@@ -444,6 +444,13 @@ fn a_bot_gets_the_rules_it_had_unseen_once() {
         builtin::default_at(PERMISSION_REVIEWER, 2, target.clone()).unwrap(),
     );
 
+    // Edited from a reviewer that went by the session's task.
+    let mut edited = builtin::default_at(PERMISSION_REVIEWER, 2, target.clone()).unwrap();
+    edited.prompt.push_str("\n- Also allow Docker commands.");
+    // The registry has one built-in of a kind.
+    edited.builtin = None;
+    let edited = add(&mut registry, edited);
+
     // Shared from an install that added them already.
     let mut shared = answers("Shared");
     shared.prompt = format!("Refuse every push\n\n{FORMER_RULES}");
@@ -463,6 +470,12 @@ fn a_bot_gets_the_rules_it_had_unseen_once() {
         // Its next run starts a chat that is told them.
         assert!(after.execution_revision > before.execution_revision);
     }
+    let after = registry.automation(edited.id).unwrap().definition;
+    let prompt = &edited.definition.prompt;
+    assert_eq!(
+        after.prompt,
+        format!("{prompt}\n\n{FORMER_RULES}\n\n{FORMER_TASK_RULES}")
+    );
     for untouched in [scheduled, builtin, shared] {
         assert_eq!(registry.automation(untouched.id).unwrap(), untouched);
     }

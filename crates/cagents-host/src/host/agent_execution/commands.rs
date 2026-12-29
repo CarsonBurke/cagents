@@ -136,6 +136,12 @@ pub(in crate::host) fn submit_command(
         {
             summary.waits = Some(RunWait::Agent);
         }
+        // The person's, who may have put words of their own in it.
+        if *origin == Origin::User
+            && let Some(session) = &receipt.agent.session
+        {
+            host.services().written().note(host, session.id());
+        }
         // Existing prompts keep their place in the courier queue. A new agent
         // retains the exact directory from admission through its first start.
         announce(host, &registry);

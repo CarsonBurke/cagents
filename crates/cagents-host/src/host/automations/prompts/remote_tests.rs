@@ -651,6 +651,50 @@ fn a_yes_decided_before_the_person_wrote_is_left_for_them() {
     assert_eq!(device.answer(&refusal).outcome, Outcome::Denied);
 }
 
+/// The laptop looks at a prompt only once its turn comes.
+#[test]
+fn a_yes_counts_what_the_person_wrote_since_the_prompt_was_offered() {
+    if isolated(&format!(
+        "{MODULE}::a_yes_counts_what_the_person_wrote_since_the_prompt_was_offered"
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let (device, session) = Device::asking();
+    assert_eq!(device.offered(), [session]);
+    device.write(session, "Don't run anything yet");
+    let left = device.answer(&device.decide(session, yes()));
+    assert_eq!(
+        (left.outcome, left.reason.as_str()),
+        (Outcome::Deferred, WROTE)
+    );
+    assert_eq!(device.decisions(), "");
+}
+
+/// The laptop can be asleep for hours while a prompt waits here.
+#[test]
+fn a_yes_counts_what_the_person_wrote_before_the_prompt_was_offered() {
+    if isolated(&format!(
+        "{MODULE}::a_yes_counts_what_the_person_wrote_before_the_prompt_was_offered"
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let (device, session) = Device::asking();
+    let other = device.ask("ASK_PERMISSION other");
+    device.write(session, "Don't run anything yet");
+    let left = device.answer(&device.decide(session, yes()));
+    assert_eq!(
+        (left.outcome, left.reason.as_str()),
+        (Outcome::Deferred, WROTE)
+    );
+    // Nobody wrote in the other session.
+    let given = device.answer(&device.decide(other, yes()));
+    assert_eq!(given.outcome, Outcome::Approved);
+}
+
 /// A run that failed or gave way is followed by another look, also after a
 /// restart.
 #[test]

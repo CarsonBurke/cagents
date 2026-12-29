@@ -4033,7 +4033,7 @@ fn a_linked_session_runs_no_saved_command_on_an_agent_that_exists() {
     let client = 63;
     let _delivery = host.lock().unwrap().register_client(client);
     let remote = linked_session(&host, client);
-    let child = submit(&host, &remote, request).unwrap();
+    let child = submit(&host, &remote, request.clone()).unwrap();
     assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
     let ask = |client, authority: &Authority, operation| {
         let reply = super::super::client::process_request(
@@ -4101,6 +4101,34 @@ fn a_linked_session_runs_no_saved_command_on_an_agent_that_exists() {
         .unwrap()
         .unfinished_agent_runs(child.agent.id);
     assert!(unfinished.unwrap().is_empty());
+
+    // What the person says with one counts as written in their agent's session.
+    let own = Submit {
+        idempotency_key: "own".into(),
+        ..request
+    };
+    let own = submit(&host, &Authority::default(), own).unwrap();
+    assert_eq!(settled(&host, own.run.id).state, State::Succeeded);
+    let agent = registry.lock().unwrap().agent(own.agent.id).unwrap();
+    let session = agent.session.unwrap().id();
+    let written = || host.services().written().so_far(session);
+    let before = written();
+    let run = ask(
+        1,
+        &Authority::default(),
+        Request::Run(RunRequest {
+            command,
+            revision: 1,
+            subject: None,
+            input: Some("Don't push it".into()),
+            project: None,
+            agent: Some(agent.id),
+            idempotency_key: uuid::Uuid::new_v4(),
+            account: None,
+        }),
+    );
+    assert!(matches!(run, Response::Run(_)), "{run:?}");
+    assert_eq!(written(), before + 1);
 }
 
 /// A conversation that can't show an owner's frame gets a session's words
@@ -7687,6 +7715,45 @@ fn settled_run_requests_offer_only_declines_and_refusal_tells_how_to_continue() 
         },
         "the background permission request was never resolved",
     );
+
+    // What the person writes with an answer holds back a yes to what else waits.
+    let ask = |key: &str| {
+        let request = Submit {
+            name: None,
+            destination: Destination::Existing(agent),
+            prompt: "ASK_PERMISSION again".into(),
+            idempotency_key: key.into(),
+        };
+        let run = submit(&host, &owner, request).unwrap().run.id;
+        (run, pending(&host, &owner, agent).remove(0))
+    };
+    let session = registry(&host).unwrap().lock().unwrap().agent(agent);
+    let session = session.unwrap().session.unwrap().id();
+    for (authority, note, writes) in [
+        (&owner, "Leave it", 0),
+        (&Authority::default(), "", 0),
+        (&Authority::default(), "Leave it", 1),
+    ] {
+        let written = || host.services().written().so_far(session);
+        let before = written();
+        let (run, asked) = ask(&uuid::Uuid::new_v4().to_string());
+        let command = Control::Answer {
+            request_id: asked.id,
+            action: "deny".into(),
+            answers: vec![chat::Answer {
+                field: chat::DENIAL_NOTE.into(),
+                values: vec![note.into()],
+            }],
+        };
+        process(
+            &host,
+            authority.clone(),
+            Operation::Control { agent, command },
+        )
+        .unwrap();
+        assert_eq!(settled(&host, run).state, State::Succeeded);
+        assert_eq!(written(), before + writes);
+    }
 
     // A non-declining answer refused solely because the run settled tells the
     // caller to refuse it and start the agent again, while refusing succeeds.

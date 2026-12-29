@@ -2978,10 +2978,29 @@ impl Registry {
     /// the person to read and delete. Each goes on as it was, on or off.
     ///
     /// One whose default brings its own rules takes those instead. One that
-    /// follows a saved command has no instructions of its own to add to.
+    /// follows a saved command has no instructions of its own to add to. One
+    /// that goes by the session's task, as the Permission reviewer did, is also
+    /// told what to go by without it.
     pub(crate) fn add_former_prompt_rules(&mut self, now_ms: u64) -> Result<(), String> {
-        use crate::automations::prompts::{FORMER_RULES, FORMER_RULES_KEY};
-        if self.builtin_added(FORMER_RULES_KEY)? {
+        use crate::automations::prompts::{
+            FORMER_RULES, FORMER_RULES_KEY, FORMER_TASK_RULES, FORMER_TASK_RULES_KEY, TASK_RULE,
+        };
+        self.add_prompt_rules(FORMER_RULES_KEY, FORMER_RULES, |_| true, now_ms)?;
+        let by_task = |prompt: &str| prompt.contains(TASK_RULE);
+        self.add_prompt_rules(FORMER_TASK_RULES_KEY, FORMER_TASK_RULES, by_task, now_ms)
+    }
+
+    /// Adds `rules` to the end of the instructions of each automation answering
+    /// prompts whose instructions `need` them, unless that was done before, as
+    /// `key` says.
+    fn add_prompt_rules(
+        &mut self,
+        key: &str,
+        rules: &str,
+        need: impl Fn(&str) -> bool,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        if self.builtin_added(key)? {
             return Ok(());
         }
         let tx = self
@@ -3005,11 +3024,12 @@ impl Registry {
                 || definition.command.is_some()
                 || crate::automations::builtin::brings_rules(definition)
                 // Shared from an install that added them.
-                || definition.prompt.contains(FORMER_RULES)
+                || definition.prompt.contains(rules)
+                || !need(&definition.prompt)
             {
                 continue;
             }
-            let prompt = format!("{}\n\n{FORMER_RULES}", definition.prompt.trim_end());
+            let prompt = format!("{}\n\n{rules}", definition.prompt.trim_end());
             if prompt.len() > crate::agent_execution::MAX_PROMPT_BYTES {
                 tracing::warn!(automation = %automation.id, "an automation's instructions are too long to add the rules for answering prompts to");
                 continue;
@@ -3029,7 +3049,7 @@ impl Registry {
         }
         tx.execute(
             "INSERT OR IGNORE INTO automation_builtins_added(key, added_ms) VALUES (?1, ?2)",
-            params![FORMER_RULES_KEY, now_ms as i64],
+            params![key, now_ms as i64],
         )
         .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())

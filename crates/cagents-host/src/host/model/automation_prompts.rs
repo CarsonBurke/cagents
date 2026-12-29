@@ -198,14 +198,14 @@ pub(crate) struct Settled {
     pub(crate) at_ms: u64,
 }
 
-/// A prompt an automation was sent and hasn't decided.
+/// A prompt that waits for an automation or that one is deciding.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SentPrompt {
     pub(crate) session: TerminalId,
     pub(crate) request_id: String,
     /// `None` where it can't be read.
     pub(crate) request: Option<SettledRequest>,
-    /// When it was first sent.
+    /// When it was first seen.
     pub(crate) at_ms: u64,
     /// Whether the person wrote in the session since.
     pub(crate) written: bool,
@@ -764,18 +764,7 @@ impl Registry {
             .collect()
     }
 
-    /// Keeps that the person wrote in `session` after the prompts sent there.
-    pub(crate) fn wrote_after_prompts(&self, session: TerminalId) -> Result<(), String> {
-        self.db
-            .execute(
-                "UPDATE automation_prompts_sent SET written = 1 WHERE session = ?1 AND written = 0",
-                [session.to_string()],
-            )
-            .map(drop)
-            .map_err(|error| error.to_string())
-    }
-
-    /// Forgets that prompt `request_id` of `session` was sent.
+    /// Forgets that prompt `request_id` of `session` waited for an automation.
     pub(crate) fn forget_sent_prompt(
         &self,
         session: TerminalId,

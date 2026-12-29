@@ -6910,6 +6910,12 @@ fn control(
                 answers,
             };
             let synchronization = super::chat::retained_actor::AnswerSync::capture(host, handle)?;
+            if answerer.person
+                && super::automations::prompts::tells(&command)
+                && let Some(chat) = target.session()
+            {
+                host.services().written().note(host, chat);
+            }
             if let Allowed::IfRefusing(why) = allowed {
                 handle.decline_answer(command).map_err(|error| {
                     if error != chat::runtime::NOT_A_DECLINE {

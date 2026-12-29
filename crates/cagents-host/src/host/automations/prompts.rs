@@ -662,12 +662,18 @@ impl Handle {
             // Nothing is forgotten until they are kept.
             work.forgot_ms = Some(now);
         }
+        let written = host.services().written();
         if answerers.is_empty() {
+            // Those of a linked computer's automations.
+            if let Err(error) = written.forget_gone(host, &registry, now) {
+                tracing::warn!(%error, "cannot forget the prompts that no longer wait");
+            }
             self.asked().clear();
             work.looked = true;
             work.forget_settled(&registry, now);
             return Ok(Tick::Wait(Some(FORGET_EVERY)));
         }
+        let before = written.before_look();
         let (pending, withheld) = scan(host, &registry, &answerers, &opt_outs)?;
         let settled = work.arm(&answerers, &pending, now);
         keep_settled(&registry, &settled, now)?;
@@ -686,13 +692,15 @@ impl Handle {
                 .map(|(_, session, request)| (*session, request.clone()));
             let given = work.ledger.take_back(owner, waiting, now);
             for key in &given {
-                host.services().written().forget(&registry, key);
+                written.forget(&registry, key);
             }
             registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .unsettle_prompts(&given)?;
         }
+        // Before any waits its turn.
+        written.seen(host, &registry, work.ledger.undecided(), &before, now)?;
         work.forget_settled(&registry, now);
         // A confirmed update holds new runs and ends those in flight; the
         // prompts wait for it.
@@ -910,7 +918,7 @@ impl Handle {
             .filter_map(|(key, request)| {
                 // Before anything is read, so that what is written meanwhile
                 // counts.
-                let count = match written.sending(host, registry, key.0, &request, now) {
+                let count = match written.sending(registry, key.0, &request, now) {
                     Ok(count) => count,
                     Err(error) => return Some(Err(error)),
                 };
@@ -1814,6 +1822,7 @@ mod tests {
         model::{AgentId, RunId},
     };
     use std::{
+        collections::BTreeSet,
         sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
@@ -2308,7 +2317,7 @@ mod tests {
                 ..context(&self.host, key.0, &request).unwrap()
             };
             let written = self.host.services().written();
-            let written = written.sending(&self.host, &self.registry, key.0, &request, 0);
+            let written = written.sending(&self.registry, key.0, &request, 0);
             let turn = Turn {
                 firing: Uuid::new_v4(),
                 written: [(key.clone(), written.unwrap())].into(),
@@ -2488,15 +2497,13 @@ mod tests {
             let written = host.services().written();
             let send = || {
                 let [request] = <[_; 1]>::try_from(deciding.handle.requests()).unwrap();
-                written.sending(host, &deciding.registry, session, &request, 0)
+                written.sending(&deciding.registry, session, &request, 0)
             };
-            // Before it was sent says nothing of it.
-            written.note(host, session);
             let first = send().unwrap();
-            assert_eq!(first, 1);
+            assert_eq!(first, 0);
             if writes {
                 written.note(host, session);
-                assert_eq!(send().unwrap(), first);
+                assert_ne!(send().unwrap(), written.so_far(session));
             }
             if restarts {
                 written.restart();
@@ -2520,7 +2527,7 @@ mod tests {
         let written = host.services().written();
         let [request] = <[_; 1]>::try_from(deciding.handle.requests()).unwrap();
         written
-            .sending(host, &deciding.registry, session, &request, 0)
+            .sending(&deciding.registry, session, &request, 0)
             .unwrap();
         written.restart();
         // No registry is open for it yet.
@@ -2530,24 +2537,159 @@ mod tests {
         deciding.close();
     }
 
-    /// One no session shows any more is forgotten after a day, and one that
-    /// waits longer isn't.
+    /// Before anything looked at it, and whether or not the store can keep it.
     #[test]
-    fn a_prompt_sent_is_remembered_while_it_waits() {
+    fn a_yes_counts_what_the_person_wrote_before_the_first_look() {
+        for (fails, restarts) in [(false, false), (false, true), (true, false)] {
+            let deciding = Deciding::new();
+            let (host, session) = (&deciding.host, deciding.key.0);
+            host.services()
+                .set_execution_registry(Some(Arc::clone(&deciding.registry)));
+            let written = host.services().written();
+            let execute = |sql: &str| {
+                let registry = deciding.registry.lock().unwrap();
+                registry.fixture_connection().execute_batch(sql).unwrap();
+            };
+            if fails {
+                execute(
+                    "CREATE TRIGGER full BEFORE INSERT ON automation_prompts_sent
+                     BEGIN SELECT RAISE(ABORT, 'full'); END",
+                );
+            }
+            written.note(host, session);
+            let look = || {
+                let before = written.before_look();
+                let work = deciding.answering.work();
+                let prompts = work.ledger.undecided();
+                written.seen(host, &deciding.registry, prompts, &before, 0)
+            };
+            let sent = || deciding.registry.lock().unwrap().sent_prompts().unwrap();
+            if fails {
+                look().unwrap_err();
+                execute("DROP TRIGGER full");
+            }
+            look().unwrap();
+            assert!(sent()[0].written);
+            if restarts {
+                written.restart();
+            }
+            deciding.run("allow", || {});
+            assert_eq!(deciding.recorded()[0].reason, WROTE);
+            assert!(deciding.answers().is_empty());
+            host.services().set_execution_registry(None);
+            deciding.close();
+        }
+    }
+
+    /// Also where the store could not keep it at first.
+    #[test]
+    fn a_prompt_counts_from_the_look_the_store_failed_on() {
+        let deciding = Deciding::new();
+        let (host, session) = (&deciding.host, deciding.key.0);
+        let written = host.services().written();
+        let execute = |sql: &str| {
+            let registry = deciding.registry.lock().unwrap();
+            registry.fixture_connection().execute_batch(sql).unwrap();
+        };
+        execute(
+            "CREATE TRIGGER full BEFORE INSERT ON automation_prompts_sent
+             BEGIN SELECT RAISE(ABORT, 'full'); END",
+        );
+        let [request] = <[_; 1]>::try_from(deciding.handle.requests()).unwrap();
+        let send = || written.sending(&deciding.registry, session, &request, 0);
+        send().unwrap_err();
+        execute("DROP TRIGGER full");
+        assert_eq!(send(), Ok(0));
+        let kept = deciding.registry.lock().unwrap().sent_prompts().unwrap();
+        assert_eq!(kept.len(), 1);
+        deciding.close();
+    }
+
+    /// Nobody but the person decides it, so nothing is kept.
+    #[test]
+    fn a_prompt_nothing_may_decide_is_not_counted() {
+        let deciding = Deciding::new();
+        let (host, session) = (&deciding.host, deciding.key.0);
+        host.services()
+            .set_execution_registry(Some(Arc::clone(&deciding.registry)));
+        let turned_off = {
+            let registry = deciding.registry.lock().unwrap();
+            let connection = registry.fixture_connection();
+            connection
+                .execute("UPDATE automations SET enabled = 0", [])
+                .unwrap()
+        };
+        assert_eq!(turned_off, 1);
+        host.services().written().note(host, session);
+        let kept = deciding.registry.lock().unwrap().sent_prompts().unwrap();
+        assert_eq!(kept, []);
+        host.services().set_execution_registry(None);
+        deciding.close();
+    }
+
+    /// Many prompts can wait their turn, and nothing was sent of this one yet.
+    #[test]
+    fn a_yes_counts_what_the_person_wrote_while_the_prompt_waited_its_turn() {
+        for restarts in [false, true] {
+            let deciding = Deciding::new();
+            let (host, session) = (&deciding.host, deciding.key.0);
+            host.services()
+                .set_execution_registry(Some(Arc::clone(&deciding.registry)));
+            let written = host.services().written();
+            let before = written.before_look();
+            let look = || {
+                let work = deciding.answering.work();
+                let prompts = work.ledger.undecided();
+                written
+                    .seen(host, &deciding.registry, prompts, &before, 0)
+                    .unwrap();
+            };
+            look();
+            written.note(host, session);
+            look();
+            if restarts {
+                written.restart();
+            }
+            deciding.run("allow", || {});
+            assert_eq!(deciding.recorded()[0].reason, WROTE);
+            assert!(deciding.answers().is_empty());
+            host.services().set_execution_registry(None);
+            deciding.close();
+        }
+    }
+
+    /// One that waits is counted for however long that takes. One that is gone
+    /// has a while to be shown again, longer where its session isn't open.
+    #[test]
+    fn a_prompt_is_forgotten_once_it_is_gone_for_a_while() {
+        const MINUTE: u64 = 60 * 1000;
+        const DAY: u64 = 24 * 60 * MINUTE;
         let deciding = Deciding::new();
         let (host, session) = (&deciding.host, deciding.key.0);
         let written = host.services().written();
         let [request] = <[_; 1]>::try_from(deciding.handle.requests()).unwrap();
-        let send = |request: &chat::Request, now| {
-            written.sending(host, &deciding.registry, session, request, now)
+        let gone = prompt_request("gone", "Gone");
+        let closed = TerminalId::new();
+        for (session, request) in [(session, &request), (session, &gone), (closed, &gone)] {
+            written
+                .sending(&deciding.registry, session, request, 0)
+                .unwrap();
+        }
+        let left = |now| {
+            written.forget_gone(host, &deciding.registry, now).unwrap();
+            let kept = deciding.registry.lock().unwrap().sent_prompts().unwrap();
+            let kept = kept.into_iter();
+            kept.map(|kept| (kept.session, kept.request_id))
+                .collect::<BTreeSet<_>>()
         };
-        send(&request, 0).unwrap();
-        send(&prompt_request("gone", "Gone"), 0).unwrap();
-        written.note(host, session);
-        assert_eq!(send(&request, 2 * SETTLED_RETENTION_MS).unwrap(), 0);
-        let kept = deciding.registry.lock().unwrap().sent_prompts().unwrap();
-        let [kept] = <[_; 1]>::try_from(kept).unwrap();
-        assert_eq!(kept.request_id, request.id);
+        let waits = (session, request.id.clone());
+        let elsewhere = (closed, gone.id.clone());
+        let both = BTreeSet::from([waits.clone(), elsewhere.clone()]);
+        assert_eq!(left(MINUTE).len(), 3);
+        assert_eq!(left(5 * MINUTE).len(), 3);
+        assert_eq!(left(6 * MINUTE), both);
+        assert_eq!(left(DAY), both);
+        assert_eq!(left(MINUTE + DAY), BTreeSet::from([waits]));
         deciding.close();
     }
 

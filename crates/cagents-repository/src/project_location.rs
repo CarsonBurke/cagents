@@ -48,6 +48,18 @@ pub fn git_directories(checkout: &Path) -> Option<GitDirectories> {
     Some(GitDirectories { private, common })
 }
 
+/// Whether `folder` lies in a linked worktree rather than in a repository's
+/// main checkout. `None` where it lies in no checkout, or that can't be told.
+pub fn in_linked_worktree(folder: &Path) -> Option<bool> {
+    let folder = fs::canonicalize(folder).ok()?;
+    // The nearest is the one Git works in, whether or not it can be read.
+    let checkout = folder
+        .ancestors()
+        .find(|folder| fs::symlink_metadata(folder.join(".git")).is_ok())?;
+    let directories = git_directories(checkout)?;
+    Some(directories.private != directories.common)
+}
+
 /// The Git directory that the file `marker` names, as a linked worktree's
 /// does. It may be missing, or closed to the account.
 pub fn named_git_directory(marker: &Path) -> Option<PathBuf> {
@@ -194,6 +206,20 @@ mod tests {
                 common: common.clone(),
             })
         );
+
+        // The nearest checkout around a folder is the one it is in.
+        let inside = root.join("repository/.worktrees/other/src");
+        fs::create_dir_all(&inside).unwrap();
+        assert_eq!(in_linked_worktree(&inside), Some(false));
+        fs::copy(linked.join(".git"), inside.join("../.git")).unwrap();
+        assert_eq!(in_linked_worktree(&inside), None, "it can't be read");
+        fs::write(
+            inside.join("../.git"),
+            format!("gitdir: {}\n", private.display()),
+        )
+        .unwrap();
+        assert_eq!(in_linked_worktree(&inside), Some(true));
+        assert_eq!(in_linked_worktree(&root.join("gone")), None);
 
         // Without `commondir`, the private directory is the common one.
         assert_eq!(

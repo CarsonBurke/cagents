@@ -402,9 +402,12 @@ pub(in crate::host) fn previous_author_feedback(
         return Ok(None);
     };
     // A crash between posting a pending message and clearing its halt leaves
-    // the pre-restart halt standing. Heal only pre-restart halts after
+    // the pre-restart halt standing, and what the person wrote not noted. Heal only pre-restart halts after
     // releasing the registry lock.
     if let Some((session, who)) = heal_halt {
+        if who == Who::Person {
+            host.services().written().note(host, session);
+        }
         crate::host::unfinished::wrote(host, session, who, Stops::default());
         super::mailbox::wake(host);
     }
