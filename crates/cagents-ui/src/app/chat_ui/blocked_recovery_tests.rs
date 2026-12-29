@@ -3088,12 +3088,10 @@ fn a_stopped_conversation_is_reopened_by_the_message_sent_to_it() {
         let (mut app, card) = blocked_app_with(true, true, true, reopen);
         let target = chat_runtime(&app, card).target;
         app.chat_runtime_mut(target).unwrap().disconnected = true;
-        let labels = pane_labels(&mut app, card);
+        app.chat_runtime_mut(target).unwrap().refresh_failure_ui();
+        let labels = labels(&frame(app.card_view(card, true, false), 1200.0, None).0).join("\n");
         for absent in [REOPEN_LABEL, STOPPED_HEADLINE, "Retry", "Close"] {
-            assert!(
-                labels.iter().all(|label| label != absent),
-                "{reopen:?}: {labels:?}"
-            );
+            assert!(!labels.contains(absent), "{reopen:?}: {labels}");
         }
         assert_eq!(chat_runtime(&app, card).send_refusal(false), None);
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));

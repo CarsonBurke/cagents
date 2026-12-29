@@ -1039,7 +1039,7 @@ mod tests {
         }
         // What a stopped, read-only or starting conversation reports about
         // side questions is not yet its own, so the state is what's said.
-        let cases: [(&dyn Fn(&mut Runtime), &str); 7] = [
+        let cases: [(&dyn Fn(&mut Runtime), &str); 6] = [
             (
                 &|runtime| {
                     let snapshot = snapshot(runtime);
@@ -1060,22 +1060,14 @@ mod tests {
                 &|runtime| {
                     snapshot(runtime).exited = false;
                     runtime.disconnected = true;
+                    // Nothing to go back to, so asking can't connect it.
+                    runtime.session.launch.session_id = None;
                 },
                 "isn't connected",
             ),
             (
                 &|runtime| {
                     runtime.disconnected = false;
-                    runtime.resume_failed = true;
-                    let snapshot = snapshot(runtime);
-                    snapshot.ready = true;
-                    snapshot.capabilities.side_questions = true;
-                },
-                "isn't running",
-            ),
-            (
-                &|runtime| {
-                    runtime.resume_failed = false;
                     let snapshot = snapshot(runtime);
                     snapshot.ready = false;
                     snapshot.capabilities.side_questions = false;

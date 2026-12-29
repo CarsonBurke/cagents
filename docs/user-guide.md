@@ -2724,9 +2724,9 @@ chat, says so and doesn't start it a second time.
 A Claude or Codex chat that isn't connected, as after the computer restarts,
 still shows its saved messages, as does one you open once its agent has ended,
 such as a finished automation run. Send a message to continue it: the chat
-connects first, then the message goes, once. If it can't connect, the message
-stays in the composer and a card says why. Chats with other agents
-appear once they connect.
+comes back first, then the message goes, once. If it can't, the message
+stays in the box and a card says why. Chats with other agents show their
+earlier messages once you send one.
 
 ### Resume from the command line
 
@@ -3445,29 +3445,19 @@ then, the notice says so and offers **Open**, to end it there. A terminal that
 runs an agent follows the same rule while the agent is known to be working or
 waiting for you.
 
-A chat that loses its connection, as when the background service restarts, keeps its draft and
-reconnects by itself, starting its agent again if that went down too. When it is back within ten
-seconds, as after an update, you see nothing of it, and a message sent meanwhile goes once the
-chat is back. After that its pane shows **Reconnecting**, and **Reconnect now** skips the wait.
-A chat that still cannot reconnect keeps **Reconnect** and the reason, and one notice says how
-many chats came back and how many did not. No message is sent again. One that was queued behind
-the interrupted turn returns to the composer for you to send; where the agent has no queue of
-its own, it is sent once the chat is ready. A chat whose agent had already stopped is not
-started again by itself, nor is one started with `cagents agent spawn`. A window opened on
-another computer reconnects by itself only the chats that computer still runs; use **Reconnect**
-for the others.
+A chat whose agent isn't running looks like any other, whether it had been idle, you had closed
+it, or cagents or the computer restarted. Send a message, and the chat comes back and answers
+it. A model or permission mode you pick before then is kept and set first; picking one starts
+nothing. If the agent refuses it, the chat says so and your message stays unsent.
 
-An agent that stops by itself, as after a crash, leaves its chat open. **Resume
-chat** in its pane starts it again on the same chat, with the same model and
-permission mode, as do a message from another agent and `cagents resume`. If it
-stops again before finishing a turn, only **Resume chat** or your own `cagents
-resume` starts it. Messages that were waiting stay for you to send. A Codex chat that
-still had messages queued starts again only from **Resume chat**, which puts them back
-in your draft. The button isn't shown while cagents can't tell that the old agent has
-ended or which permissions it last had, as when it stopped before it took up a
-permission mode you had chosen; close that chat and open it again from its history.
-This covers Claude Code, Codex on Linux, Antigravity and Muse, though not a Codex chat
-that is also open in a terminal.
+A chat that loses its connection while it works, as when the background service restarts, keeps
+your draft and reconnects by itself. Only when that has failed for about a minute does it say so,
+with **Retry**. No message is sent again. One that was queued goes before the next message
+you send; one that may already have arrived is left out, and offers **Send again** and
+**Remove**.
+
+If the chat can't be brought back, it says what went wrong and keeps your message; **Retry**
+sends it. An agent that crashed says what happened until you send your next message.
 
 In a long chat, use **Load earlier history** to go back and **New activity**, shown
 when something arrives below where you are reading, to jump to the latest.

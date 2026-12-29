@@ -124,11 +124,18 @@ struct Lost {
     /// The automatic reconnect whose `Ready(Ok)` arrived while the pane was
     /// quiet and waits in `held_ready` for a file chooser or staging to finish.
     held_quiet: Option<Target>,
+    /// A test's word that its quick attempts are over, however many it made.
+    #[cfg(test)]
+    outlasted: bool,
 }
 
 impl Lost {
     /// Whether its quick attempts are all spent, the last of them answered.
     fn spent(&self) -> bool {
+        #[cfg(test)]
+        if self.outlasted {
+            return true;
+        }
         self.attempts >= DELAYS.len()
             && !(self.attempts == DELAYS.len() && matches!(self.step, Step::Attaching(_)))
     }
@@ -344,6 +351,8 @@ impl Cagents {
             gave_up_unresponsive: false,
             told: false,
             held_quiet: None,
+            #[cfg(test)]
+            outlasted: false,
         });
         match lost.step {
             // This is how the attempt went, which `reattach_answered` hears of
@@ -632,7 +641,7 @@ impl Cagents {
     #[cfg(test)]
     pub(in crate::app) fn chat_loss_shows_for_test(&mut self, card: CardId) {
         if let Some(lost) = self.chat_ui.reattach.chats.get_mut(&card) {
-            lost.attempts = DELAYS.len() + 1;
+            lost.outlasted = true;
             lost.held_quiet = None;
         }
         drop(self.show_reattaching());
@@ -693,12 +702,18 @@ impl Cagents {
                 gave_up_unresponsive: false,
                 told: false,
                 held_quiet: None,
+                #[cfg(test)]
+                outlasted: false,
             });
             // Whatever it waited on answers again; its next attempt says
             // whether it still does.
             lost.away = false;
             lost.stopped = false;
             lost.gave_up_unresponsive = false;
+            #[cfg(test)]
+            {
+                lost.outlasted = false;
+            }
             match lost.step {
                 Step::Waiting(due) => {
                     lost.attempts = 0;
@@ -1332,15 +1347,16 @@ pub(super) mod tests {
     /// `card`'s quick attempts have all failed.
     fn spend_quick_attempts(app: &mut Cagents, card: CardId) {
         let lost = app.chat_ui.reattach.chats.get_mut(&card);
-        lost.expect("a chat that lost its connection").attempts = DELAYS.len() + 1;
+        lost.expect("a chat that lost its connection").outlasted = true;
     }
 
-    /// The time is over for which a chat reconnects in silence.
+    /// The time is over for which a chat reconnects in silence, and what was
+    /// due meanwhile is under way.
     pub(in crate::app::chat_ui) fn end_the_silence(app: &mut Cagents) {
         for lost in app.chat_ui.reattach.chats.values_mut() {
-            lost.attempts = DELAYS.len() + 1;
+            lost.outlasted = true;
         }
-        drop(app.show_reattaching());
+        drop(app.pump_reattach(Instant::now() + crate::daemon_health::UNMENTIONED));
     }
 
     /// The attempt that is out for `card` finds nobody.
@@ -2070,7 +2086,8 @@ pub(super) mod tests {
             assert_eq!(runtime.composer.text().trim(), "Go on");
             let said = visible_text(&app, card);
             assert!(
-                said.iter().any(|text| text.contains("wasn't sent")),
+                said.iter()
+                    .any(|text| text.contains("wasn't sent") || text.contains("Nothing was sent")),
                 "attempting: {attempting}, failed before: {failed_before}: {said:?}"
             );
         }
@@ -2085,6 +2102,7 @@ pub(super) mod tests {
         let mut app = test_app();
         let lost = Instant::now();
         let card = working_chat_quietly_lost(&mut app, lost);
+        Arc::make_mut(&mut chat_runtime_mut(&mut app, card).snapshot).busy = true;
         make_attempt(&mut app, card);
         refuse(&mut app, card, chat::Recovery::Unreached);
         assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::Quiet);
@@ -2285,9 +2303,7 @@ pub(super) mod tests {
         let card = first_attach_refused(&mut app, chat::OWNERSHIP_CHANGING);
         let runtime = chat_runtime(&app, card);
         assert!(runtime.disconnected && runtime.rejoin.follows());
-        let guidance = runtime.stopped(false, false).guidance;
-        assert!(!guidance.contains("Lost the connection"), "{guidance}");
-        assert!(guidance.contains("isn't connected yet"), "{guidance}");
+        assert!(runtime.comes_back_on_send(false), "nothing is said of it");
 
         make_attempt(&mut app, card);
         assert_eq!(
@@ -2321,7 +2337,7 @@ pub(super) mod tests {
         assert!(app.chat_ui.reattach.gave_up(card));
         assert_eq!(
             chat_runtime(&app, card).stopped(false, false).primary,
-            Some(("Reconnect", stopped::Press::Reconnect, true))
+            Some(("Retry", stopped::Press::Retry, true))
         );
     }
 
@@ -3612,11 +3628,11 @@ pub(super) mod tests {
         assert!(runtime.connected() && runtime.start_blocked.is_none());
     }
 
-    /// Reopening a chat whose agent ended with its daemon says that it
-    /// connects, no longer that the connection was lost, nor that the message
-    /// is to wait for the reopen it now has (#11793).
+    /// Sending to a chat whose agent ended with its daemon reopens it, and
+    /// says neither that the connection was lost nor that the message is to
+    /// wait (#11793).
     #[test]
-    fn reopening_puts_away_what_was_said_before_it() {
+    fn sending_reopens_a_chat_whose_agent_ended_with_its_daemon() {
         let mut app = test_app();
         let card = working_chat_quietly_lost(&mut app, Instant::now());
         make_attempt(&mut app, card);
@@ -3624,9 +3640,6 @@ pub(super) mod tests {
         refuse(&mut app, card, chat::Recovery::DaemonLost);
         type_on(&mut app, card, "Go on.");
         submit(&mut app, card);
-        assert!(chat_runtime(&app, card).declined_send_note().is_some());
-
-        drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
         assert_eq!(chat_runtime(&app, card).declined_send_note(), None);
         let shown = visible_text(&app, card).join("\n");
         assert!(!shown.contains("Lost the connection"), "{shown}");
@@ -3635,10 +3648,7 @@ pub(super) mod tests {
 
         reconnect(&mut app, card);
         assert_eq!(chat_runtime(&app, card).composer_note(), None);
-        assert_eq!(
-            chat_runtime(&app, card).composer.text().trim_end(),
-            "Go on."
-        );
+        assert_eq!(chat_runtime(&app, card).composer.text().trim_end(), "");
     }
 
     /// A managed Codex conversation's reconnect says that its closed project
@@ -3938,7 +3948,7 @@ pub(super) mod tests {
         chat_runtime(&app, card)
             .visible
             .store(true, Ordering::Relaxed);
-        lose(&mut app, card, Instant::now());
+        lose_quietly(&mut app, card, Instant::now());
         for _ in 0..=DELAYS.len() {
             make_attempt(&mut app, card);
             refuse(&mut app, card, chat::Recovery::Unreached);
@@ -3954,7 +3964,7 @@ pub(super) mod tests {
         let stopped = runtime.stopped(false, false);
         assert_eq!(
             stopped.guidance,
-            "Lost the connection to this chat. Claude Code may still be working."
+            "Lost the connection to this chat. Codex may still be working."
         );
         assert_eq!(
             stopped.primary,
@@ -3975,7 +3985,7 @@ pub(super) mod tests {
             runtime
                 .stopped(false, false)
                 .guidance
-                .starts_with("This chat reconnects once")
+                .starts_with("This chat is back once")
         );
         assert_eq!(runtime.reported_errors().next(), None);
         assert_eq!(
@@ -4002,10 +4012,10 @@ pub(super) mod tests {
         chat_runtime(&app, card)
             .visible
             .store(true, Ordering::Relaxed);
-        lose(&mut app, card, Instant::now());
+        lose_quietly(&mut app, card, Instant::now());
         let runtime = chat_runtime(&app, card);
         assert!(runtime.error.is_some());
-        assert_eq!(runtime.rejoin, Rejoin::Lingering);
+        assert_eq!(runtime.rejoin, Rejoin::Quiet);
         assert_eq!(runtime.reported_errors().next(), None);
         assert!(runtime.failure_ui.incidents.is_empty());
         assert_ne!(runtime.conversation_status_base(false).1, "Error");

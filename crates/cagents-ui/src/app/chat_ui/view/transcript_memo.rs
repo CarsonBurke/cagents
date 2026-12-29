@@ -827,7 +827,7 @@ impl Runtime {
             let page = self.empty_page();
             // Where the line above the composer already explains how to
             // continue, omit a second contradictory empty-page caption
-            // ("once Codex connects" / "Send a message to begin").
+            // ("once you send a new one" / "Send a message to begin").
             if self.disconnected
                 && !self.comes_back_on_send(self.offers_fresh_conversation())
                 && matches!(
@@ -2016,7 +2016,7 @@ impl Runtime {
                 disabled,
             } => earlier_history_view(self.target, *paging_earlier, *disabled),
             RowBuild::EmptyState { page } => widget::container(
-                design::transcript(page.says(self.session.launch.provider.label()))
+                design::transcript(page.says())
                     .class(cosmic::theme::Text::Custom(design::muted_text)),
             )
             .center_x(Length::Fill)

@@ -97,22 +97,20 @@ pub(super) enum EmptyPage {
     Starting,
     /// Its saved conversation is opening.
     OpeningSaved,
-    /// It has a saved conversation that only connecting can show.
+    /// It has a saved conversation that only its agent can show.
     NeedsConnection,
     /// It is opening, and most do before there is a need to say so.
     Quiet,
 }
 
 impl EmptyPage {
-    pub(super) fn says(self, provider: &str) -> Cow<'static, str> {
+    pub(super) fn says(self) -> &'static str {
         match self {
-            Self::Unbegun => "Your chat appears here. Send a message to begin.".into(),
-            Self::Starting => "This chat is starting.".into(),
-            Self::OpeningSaved => "Opening the saved chat.".into(),
-            Self::NeedsConnection => {
-                format!("Your chat appears here once {provider} connects.").into()
-            }
-            Self::Quiet => "".into(),
+            Self::Unbegun => "Your chat appears here. Send a message to begin.",
+            Self::Starting => "This chat is starting.",
+            Self::OpeningSaved => "Opening the saved chat.",
+            Self::NeedsConnection => "Earlier messages appear here once you send a new one.",
+            Self::Quiet => "",
         }
     }
 }
@@ -258,8 +256,11 @@ impl Runtime {
             EmptyPage::OpeningSaved | EmptyPage::Starting if self.page_is_quiet() => {
                 EmptyPage::Quiet
             }
-            // It hasn't been asked for yet.
-            EmptyPage::NeedsConnection if matches!(self.page_wait, Some((_, PageWait::Answer))) => {
+            // It hasn't been asked for yet, or is back by itself.
+            EmptyPage::NeedsConnection
+                if self.reconnects_quietly()
+                    || matches!(self.page_wait, Some((_, PageWait::Answer))) =>
+            {
                 EmptyPage::Quiet
             }
             page => page,
@@ -811,7 +812,7 @@ mod tests {
     use super::super::tests::{
         answer_start, chat_runtime, chat_runtime_attempt, chat_runtime_mut,
         close_tab_of_sending_chat, fixture_handle, found_before_the_window, item, live_app_for,
-        presentation_text, publish, republish, settle, text, texts, visible_text, write,
+        presentation_text, publish, republish, settle, text, visible_text, write,
     };
     use super::*;
     use crate::workspace_widget::WorkspaceViewportEvent;
@@ -916,8 +917,8 @@ mod tests {
         visible_text(app, card).join("\n")
     }
 
-    /// The page is there to read, one line says how to go on, and the
-    /// technical reason waits under Details.
+    /// The page is there to read, and nothing is said of an agent that the
+    /// next message brings back.
     #[test]
     fn a_chat_that_was_never_reached_shows_its_saved_conversation() {
         for provider in [Provider::Claude, Provider::Codex] {
@@ -947,33 +948,14 @@ mod tests {
             assert!(runtime.composer_submit_available());
 
             let said = shown(&app, card);
-            let line = format!(
-                "{} isn't connected. Send a message to continue.",
-                provider.label()
-            );
-            assert_eq!(said.matches(&line).count(), 1, "{said}");
+            for absent in ["isn't connected", "Reconnect", "Retry", "Details"] {
+                assert!(!said.contains(absent), "{absent}: {said}");
+            }
             // Message bodies are rich text, which reports no words here; what
             // leads the page shows that it is drawn.
             assert!(said.contains("Load earlier history"), "{said}");
             assert!(!said.contains(REASON), "{said}");
             assert!(!said.contains("Finished with error"), "{said}");
-
-            let key = chat_runtime(&app, card)
-                .failure_ui
-                .incidents
-                .iter()
-                .find(|incident| incident.active_recovery)
-                .expect("the reason")
-                .key
-                .clone();
-            drop(app.update(Message::ChatUi(Action::ToggleFailure(target, key.clone()))));
-            let said = texts(app.chat_view(card), iced::Size::new(900.0, 980.0)).join("\n");
-            assert!(said.contains("Hide details"), "{said}");
-            // Drawn as rich text too.
-            let (preview, _) = chat_runtime(&app, card)
-                .failure_preview(&key)
-                .expect("the opened reason");
-            assert!(preview.contains(REASON), "{preview}");
         }
     }
 
@@ -1043,9 +1025,9 @@ mod tests {
     }
 
     /// A new window shows what was said and typed in a chat that stopped with
-    /// its service, beside Reopen, which is what starts it again.
+    /// its service, and nothing about its agent.
     #[test]
-    fn a_chat_that_stopped_shows_its_saved_conversation_beside_reopen() {
+    fn a_chat_that_stopped_shows_its_saved_conversation() {
         for provider in [Provider::Claude, Provider::Codex] {
             let (mut app, card, _) = refused(
                 provider,
@@ -1062,10 +1044,7 @@ mod tests {
             assert!(runtime.disconnected);
             assert_eq!(runtime.snapshot.items.len(), 2);
             assert_eq!(runtime.composer.text().trim_end(), "Kept words");
-            assert_eq!(
-                runtime.stopped(false, false).primary,
-                Some((blocked_recovery::REOPEN_LABEL, stopped::Press::Reopen, true))
-            );
+            assert!(runtime.comes_back_on_send(false));
             let session = runtime.session.clone();
             assert!(app.chat_ui.attempt(card).is_none());
 
@@ -1122,13 +1101,10 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert!(matches!(runtime.saved_view, Some(SavedView::Unavailable)));
         assert_eq!(runtime.empty_page(), EmptyPage::NeedsConnection);
-        // While disconnected and showing the recovery notice below, the empty
-        // transcript omits the contradictory "once ... connects" caption.
         let said = shown(&app, card);
-        assert!(
-            !said.contains("appears here once"),
-            "disconnected empty chat must not say 'appears here once ... connects': {said}"
-        );
+        let line = "Earlier messages appear here once you send a new one.";
+        assert_eq!(said.matches(line).count(), 1, "{said}");
+        assert!(!said.contains("connect"), "{said}");
         // It isn't asked for again until the chat has tried to connect again.
         drop(app.open_saved_views());
         assert!(matches!(
@@ -1315,10 +1291,6 @@ mod tests {
         assert!(!runtime.commands.is_idle(), "the page is on its way");
         assert!(runtime.composer_submit_available());
         assert_eq!(runtime.send_refusal(false), None);
-        assert!(matches!(
-            runtime.stopped(false, false).primary,
-            Some((_, stopped::Press::Reconnect, true))
-        ));
 
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
         let attempt = chat_runtime_attempt(&app, card);

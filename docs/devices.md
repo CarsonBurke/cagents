@@ -310,8 +310,8 @@ says whether it is on, and `loginctl disable-linger` turns it off again.
 When the connection is
 lost, as when this computer sleeps or changes network, a banner says so, and
 open terminals and chats reconnect by themselves once the device answers. Chats
-and terminals rejoin only what still runs there; otherwise a chat keeps
-**Reconnect** and a terminal **Retry**. When this computer wakes, a window asks
+and terminals rejoin only what still runs there; otherwise a chat
+comes back with your next message, and a terminal keeps **Retry**. When this computer wakes, a window asks
 the device at once whether their connection still works, and tries another
 after three seconds without an answer. One that does answer is kept, with
 everything under way on it. Startup failures identify the selected device and include

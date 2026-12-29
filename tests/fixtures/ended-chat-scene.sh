@@ -12,6 +12,10 @@
 #   ended-failed   after a message whose start failed
 #   ended-retried  after pressing Retry, where that is offered
 #
+# With `end` it stops at the first, for a phone paired with the fixture
+# (scripts/mobile-pair-fixture) to go on from. With `end-again` it only ends
+# the agents that run now, their daemon staying.
+#
 # What the window showed goes to logs/ended-SIDE.txt in the task.
 set -euo pipefail
 here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
@@ -92,6 +96,11 @@ PY
     kill -KILL "${pids[@]}"
 }
 
+if [ "${1:-}" = end-again ]; then
+    end_agent agents
+    exit
+fi
+
 reply 'The documentation is tidy. Two pages had old links, and both are fixed.'
 evidence cli project open "$project" >/dev/null
 channel=$(evidence cli --json channel spawn --repository "$project" --title 'Tidy the docs' |
@@ -114,6 +123,7 @@ sleep 8
 press 'Open channel Tidy the docs' || :
 sleep 4
 shot ended
+[ "${1:-}" != end ] || exit 0
 
 reply 'I checked the links again. All of them work.'
 send 'Check the links once more'
