@@ -233,6 +233,8 @@ class RepositoryManifest(unittest.TestCase):
 
     def test_nothing_runs_on_a_branch(self):
         """Only main is built and tested. What a person can start refuses any branch but main."""
+        # GitHub runs *.yaml too, which nothing here reads.
+        self.assertEqual([path.name for path in (ROOT / ".github/workflows").iterdir() if path.suffix != ".yml"], [], "name it *.yml")
         for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
             with self.subTest(path.name):
                 head, _, jobs = path.read_text().partition("\njobs:\n")
@@ -256,21 +258,27 @@ class RepositoryManifest(unittest.TestCase):
 
     @staticmethod
     def dispatch_inputs(text):
-        """The inputs a workflow takes when started by hand, by indentation: hosted Pythons may have no YAML parser."""
-        above, found = [], set()
+        """The inputs a workflow takes when started by hand, by indentation: hosted Pythons may have no YAML parser.
+        Down to them it refuses any line that is not a plain key alone."""
+        above, found, down = [], set(), ["on", "workflow_dispatch", "inputs"]
+        triggers = False
         for line in text.splitlines():
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
             indent = len(line) - len(line.lstrip())
             while above and above[-1][0] >= indent:
                 above.pop()
-            key, _, value = line.strip().partition(":")
-            above.append((indent, key.strip("'\"")))
-            path = [name for _, name in above]
-            if path in (["on"], ["on", "workflow_dispatch"], ["on", "workflow_dispatch", "inputs"]) and value.partition(" #")[0].strip():
-                raise AssertionError(f"give each on its own line: {line}")
-            if path[:-1] == ["on", "workflow_dispatch", "inputs"]:
+            key = re.fullmatch(r"""(['"]?)([\w-]+)\1:(\s.*)?""", line.strip())
+            parents = [name for _, name in above]
+            path = [*parents, key[2] if key else None]
+            above.append((indent, path[-1]))
+            if parents == down[:len(parents)] and not key or path == down[:len(path)] and (key[3] or "").partition(" #")[0].strip():
+                raise AssertionError(f"write it as a plain key on its own line: {line}")
+            triggers = triggers or path == ["on"]
+            if parents == down:
                 found.add(path[-1])
+        if not triggers:
+            raise AssertionError("nothing says what it runs on")
         return found
 
     def test_the_inputs_of_a_workflow_are_found_however_they_are_written(self):
@@ -278,10 +286,21 @@ class RepositoryManifest(unittest.TestCase):
                 "        description: >-\n          commit: of what\n        default: x\n      'quoted':\n        type: string\n"
                 "  workflow_call:\n    inputs:\n      other:\n        type: string\njobs:\n  inputs:\n    name: x\n")
         self.assertEqual(self.dispatch_inputs(text), {"source-commit", "quoted"})
-        for inline in ("on: {workflow_dispatch: {inputs: {commit: {}}}}\n", "on:\n  workflow_dispatch: {inputs: {commit: {}}}\n",
-                       "on:\n  workflow_dispatch:\n    inputs: {commit: {}}\n"):
-            with self.assertRaisesRegex(AssertionError, "on its own line"):
-                self.dispatch_inputs(inline)
+        plain = "name: x\non:\n  workflow_dispatch:\n    inputs:\n      commit:\n        type: string\n"
+        self.assertEqual(self.dispatch_inputs(plain), {"commit"})
+        for key in ("on", "workflow_dispatch", "inputs", "commit"):
+            other = plain.replace(f"{key}:", f"{key} :")
+            with self.subTest(other), self.assertRaisesRegex(AssertionError, "a plain key"):
+                self.dispatch_inputs(other)
+        for other in ("on: {workflow_dispatch: {inputs: {commit: {}}}}\n", "on:\n  workflow_dispatch: {inputs: {commit: {}}}\n",
+                      "on:\n  workflow_dispatch:\n    inputs: {commit: {}}\n", "on:\n  {workflow_dispatch: {inputs: {commit: {}}}}\n",
+                      "on:\n  workflow_dispatch:\n    {inputs: {commit: {}}}\n", "on:\n  workflow_dispatch:\n    inputs:\n      {commit: {}}\n",
+                      "{on: {workflow_dispatch: {inputs: {commit: {}}}}}\n", "on:\n  workflow_dispatch: *shared\n",
+                      "on:\n  workflow_dispatch:\n    <<: *shared\n", "on:\n  ? workflow_dispatch\n", '"\\x6fn":\n  workflow_dispatch:\n'):
+            with self.subTest(other), self.assertRaisesRegex(AssertionError, "a plain key"):
+                self.dispatch_inputs(other)
+        with self.assertRaisesRegex(AssertionError, "nothing says what it runs on"):
+            self.dispatch_inputs("name: x\njobs:\n  on:\n    name: x\n")
 
     def test_a_run_on_main_builds_no_commit_of_a_branch(self):
         """An input could name one, and later builds start from what a run on main leaves."""
