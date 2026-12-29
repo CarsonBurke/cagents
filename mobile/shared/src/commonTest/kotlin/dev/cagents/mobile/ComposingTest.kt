@@ -3,6 +3,7 @@ package dev.cagents.mobile
 import dev.cagents.mobile.client.busyModes
 import dev.cagents.mobile.client.queueTitle
 import dev.cagents.mobile.client.reasoningFor
+import dev.cagents.mobile.client.opens
 import dev.cagents.mobile.client.runsCommand
 import dev.cagents.mobile.client.sendNowCaption
 import dev.cagents.mobile.client.sendLabel
@@ -50,8 +51,56 @@ class ComposingTest {
         assertEquals(emptyList(), suggestions("/review ", catalog, everything, commands = true))
         assertEquals(emptyList(), suggestions("review", catalog, everything, commands = true))
         assertEquals(emptyList(), suggestions("/", catalog, everything, commands = false))
-        assertEquals(5, suggestions("/", catalog, everything, commands = true).size)
+        assertEquals(
+            listOf("/review", "/release-notes", "/compact", "\$release"),
+            suggestions("/", catalog, everything, commands = true).map { it.label },
+            "a skill whose name runs a command isn't offered beside it",
+        )
         assertEquals("/compact ", suggestions("/compact", catalog, everything, commands = true).single().insert)
+    }
+
+    @Test
+    fun suggestionsComeInTheDesktopsOrder() {
+        val catalog = Catalog(
+            commands = listOf("code-review", "reviewer", "Review", "goal").map { SlashCommand(it) },
+            skills = listOf(Skill("review", invocation = "/skill:review"), Skill("reviews", invocation = "/reviews"), Skill("skills", invocation = "/skills")),
+        )
+        fun offered(draft: String) = suggestions(draft, catalog, controls = null, commands = true).map { it.label }
+        // The name itself, then what it opens, then what contains it, each in the provider's order.
+        assertEquals(listOf("/Review", "/skill:review", "/reviewer", "/reviews", "/code-review"), offered("/review"))
+        // The provider's own spelling finds a skill too.
+        assertEquals(listOf("/skill:review"), offered("/skill:re"))
+        val many = Catalog(commands = List(40) { SlashCommand("command-$it") })
+        assertEquals(40, suggestions("/", many, controls = null, commands = true).size)
+    }
+
+    @Test
+    fun aLinkedSkillIsNamedByItsPathOnlyWhereAnotherHasItsName() {
+        val catalog = Catalog(
+            skills = listOf(
+                Skill("notes", invocation = "[\$notes](/a/notes)"),
+                Skill("lint", invocation = "[\$lint](/a/lint)"),
+                Skill("lint", invocation = "[\$lint](/b/lint)"),
+            ),
+        )
+        val offered = suggestions("/", catalog, controls = null, commands = true)
+        assertEquals(listOf("\$notes", "\$lint", "\$lint"), offered.map { it.label })
+        assertEquals(listOf("\$notes ", "[\$lint](/a/lint) ", "[\$lint](/b/lint) "), offered.map { it.insert })
+    }
+
+    @Test
+    fun aMessageOpensWithWhatItWasGiven() {
+        val offered = suggestions("/", catalog, everything, commands = true)
+        fun opening(draft: String) = offered.filter { it.opens(draft) }.map { it.label }
+        for (draft in listOf("/review", "/review ", "/Review the parser", "/review\nshort")) {
+            assertEquals(listOf("/review"), opening(draft), draft)
+        }
+        assertEquals(listOf("\$release"), opening("\$release now"))
+        for (draft in listOf("", "/", "/rev", "/reviews", "Run /review", "\$Release", "\$release-notes")) {
+            assertEquals(emptyList(), opening(draft), draft)
+        }
+        val linked = suggestions("/", Catalog(skills = listOf("a", "b").map { Skill("lint", invocation = "[\$lint](/$it/lint)") }), null, commands = true)
+        assertEquals(listOf(linked[1]), linked.filter { it.opens("[\$lint](/b/lint) the parser") })
     }
 
     @Test

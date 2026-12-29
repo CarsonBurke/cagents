@@ -7,6 +7,7 @@ import dev.cagents.mobile.protocol.AgentOwner
 import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.Allowance
 import dev.cagents.mobile.protocol.Call
+import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.ChangeKind
 import dev.cagents.mobile.protocol.Check
 import dev.cagents.mobile.protocol.CheckCounts
@@ -45,6 +46,8 @@ import dev.cagents.mobile.protocol.SendNow
 import dev.cagents.mobile.protocol.SentBack
 import dev.cagents.mobile.protocol.ServerLine
 import dev.cagents.mobile.protocol.SessionLimit
+import dev.cagents.mobile.protocol.Skill
+import dev.cagents.mobile.protocol.SlashCommand
 import dev.cagents.mobile.protocol.StartAccount
 import dev.cagents.mobile.protocol.StepTally
 import dev.cagents.mobile.protocol.StewardState
@@ -273,6 +276,20 @@ class RecordedMessagesTest {
     fun aComputerSaysWhetherANewChatTakesFiles() {
         assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome start attachments")).welcome.supports(Feature.StartAttachments))
         assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome history")).welcome.supports(Feature.StartAttachments))
+    }
+
+    @Test
+    fun aComputerSaysWhatANewChatCanBeginWith() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome start commands")).welcome.supports(Feature.StartCommands))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome start attachments")).welcome.supports(Feature.StartCommands))
+        assertEquals(
+            Catalog(
+                commands = listOf(SlashCommand("context", "Show current context usage")),
+                skills = listOf(Skill("release", "Cut a release", "/release")),
+            ),
+            assertIs<ServerLine.Ok>(server("ok work commands")).catalog,
+        )
+        assertEquals(Catalog(), assertIs<ServerLine.Ok>(server("ok work commands where there are none")).catalog)
     }
 
     @Test
@@ -914,6 +931,10 @@ class RecordedMessagesTest {
             "conversation.compact" to Call.Compact(session),
             "work.options" to Call.ReadWorkOptions(shop),
             "work.options in a worktree" to Call.ReadWorkOptions(shop, "feature/invoices"),
+            "work.commands" to Call.ReadWorkCommands(shop, null, "claude"),
+            "work.commands in a worktree on an account" to Call.ReadWorkCommands(
+                shop, "feature/invoices", "codex", "codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46",
+            ),
             "worktree.create" to Call.CreateWorktree(shop, "fix/totals"),
             "channel.create" to Call.CreateChannel(shop, "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", "Fix the totals", "fix/totals"),
             "channel.create in the main checkout without a title" to Call.CreateChannel(shop, "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a45"),

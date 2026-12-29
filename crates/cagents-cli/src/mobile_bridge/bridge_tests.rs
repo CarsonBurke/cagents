@@ -18,6 +18,7 @@ const CURRENT: Daemon = Daemon {
     starts_attached: true,
     merges: true,
     stewards: true,
+    offers_commands: true,
 };
 
 fn hello(api_min: u32, api_max: u32) -> api::Hello {
@@ -96,6 +97,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "message_keys",
             "start_attachments",
             "steward",
+            "start_commands",
         ])
     );
 }
@@ -131,6 +133,8 @@ fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
     assert!(!bare.features.contains(&api::Feature::StartAttachments));
     // Nor the steward queue, which starts agents.
     assert!(!bare.features.contains(&api::Feature::Steward));
+    // Nor the commands a new chat can begin with.
+    assert!(!bare.features.contains(&api::Feature::StartCommands));
     let reader = Scope {
         start_work: false,
         ..ALL
@@ -139,6 +143,7 @@ fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
     assert!(reading.features.contains(&api::Feature::AttachFiles));
     assert!(!reading.features.contains(&api::Feature::StartAttachments));
     assert!(!reading.features.contains(&api::Feature::Steward));
+    assert!(!reading.features.contains(&api::Feature::StartCommands));
     assert!(!welcome.features.contains(&api::Feature::Unknown));
     let mut unique = welcome.features.clone();
     unique.sort();

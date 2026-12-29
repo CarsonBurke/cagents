@@ -68,7 +68,9 @@ use cagents::{
         introductions,
     },
     model::{HostSessionProof, TerminalId},
-    terminal::ipc::capabilities::Capability::{PullRequestMerge, StewardQueue},
+    terminal::ipc::capabilities::Capability::{
+        DeviceDraftCommands, PullRequestMerge, StewardQueue,
+    },
 };
 
 /// How many reads of what can start one phone may have under way at once.
@@ -77,6 +79,11 @@ const MAX_OPTIONS_READS: usize = 4;
 /// How many of those that wait for provider CLIs, which are counted apart so
 /// that they never keep the phone from an answer the computer already has.
 const MAX_FRESH_READS: usize = 2;
+
+/// How many of those of a new chat's commands, which may wait for a CLI too
+/// and only spare typing, so that they never keep the phone from what can
+/// start.
+const MAX_COMMANDS_READS: usize = 4;
 
 /// How many reads of branches and pull requests one phone may have under way
 /// at once: enough to open files while a page is still being read.
@@ -513,6 +520,8 @@ struct Daemon {
     merges: bool,
     /// It keeps the queue that stewarding automations work through.
     stewards: bool,
+    /// It says which commands a new chat can begin with.
+    offers_commands: bool,
 }
 
 impl Daemon {
@@ -526,6 +535,7 @@ impl Daemon {
             starts_attached: control.starts_attached(),
             merges: control.supports(PullRequestMerge),
             stewards: control.supports(StewardQueue),
+            offers_commands: control.supports(DeviceDraftCommands),
         }
     }
 }
@@ -535,8 +545,9 @@ impl Daemon {
 /// and [`api::Feature::AnswerUnwatched`], [`api::Feature::History`],
 /// [`api::Feature::LimitWaits`], [`api::Feature::AttachFiles`],
 /// [`api::Feature::ResumeUploads`], [`api::Feature::MessageKeys`],
-/// [`api::Feature::StartAttachments`], [`api::Feature::Merge`] and
-/// [`api::Feature::Steward`] only when the daemon serves them. What `scope` doesn't allow is withheld, unless the
+/// [`api::Feature::StartAttachments`], [`api::Feature::Merge`],
+/// [`api::Feature::Steward`] and [`api::Feature::StartCommands`] only when the
+/// daemon serves them. What `scope` doesn't allow is withheld, unless the
 /// daemon couldn't do it anyway.
 fn welcome(
     api_version: u32,
@@ -573,6 +584,9 @@ fn welcome(
     }
     if daemon.stewards && scope.start_work {
         features.push(api::Feature::Steward);
+    }
+    if daemon.offers_commands && scope.start_work {
+        features.push(api::Feature::StartCommands);
     }
     if push.is_some() {
         features.push(api::Feature::PushWake);
@@ -916,6 +930,8 @@ struct Bridge {
     options_slots: Arc<()>,
     /// [`Self::options_slots`] for the reads that wait for provider CLIs.
     fresh_slots: Arc<()>,
+    /// Held by each read of the commands a new chat can begin with.
+    commands_slots: Arc<()>,
     /// Held by each read of a branch or pull request.
     board_slots: Arc<()>,
     /// Held by a commit, a push or a new pull request: one at a time, so that
@@ -1001,6 +1017,7 @@ impl Bridge {
             resume_slot: Arc::new(()),
             options_slots: Arc::new(()),
             fresh_slots: Arc::new(()),
+            commands_slots: Arc::new(()),
             board_slots: Arc::new(()),
             publish_slot: Arc::new(()),
             steward_slots: Arc::new(()),
@@ -1440,6 +1457,7 @@ impl Bridge {
                 self.answer_unwatched(id, session, token, action, answers, expires_at_ms)
             }
             call @ (api::Call::WorkOptions { .. }
+            | api::Call::WorkCommands { .. }
             | api::Call::CreateWorktree { .. }
             | api::Call::CreateChannel { .. }
             | api::Call::StartSession { .. }
@@ -1692,6 +1710,12 @@ impl Bridge {
                 &self.fresh_slots,
                 MAX_FRESH_READS,
                 "The computer is still reading the current models; try again shortly.",
+            )
+        } else if request.reads_commands() {
+            Slot::take(
+                &self.commands_slots,
+                MAX_COMMANDS_READS,
+                "The computer is still reading the commands; try again shortly.",
             )
         } else {
             Slot::take(

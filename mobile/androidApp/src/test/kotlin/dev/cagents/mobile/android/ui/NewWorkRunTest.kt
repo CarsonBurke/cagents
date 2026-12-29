@@ -21,9 +21,11 @@ import dev.cagents.mobile.client.StartRequest
 import dev.cagents.mobile.client.StartedAgent
 import dev.cagents.mobile.client.WorkStarter
 import dev.cagents.mobile.protocol.Call
+import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.RemoteError
+import dev.cagents.mobile.protocol.SlashCommand
 import dev.cagents.mobile.protocol.Surface
 import dev.cagents.mobile.protocol.WorkOptions
 import kotlinx.coroutines.CompletableDeferred
@@ -119,7 +121,7 @@ class NewWorkRunTest {
             NewWorkRun(
                 target.sheet, DraftKeeper(drafts, DESK, target.draft, scope), drafts, scope,
                 WorkStarter(computer, { "id-${++minted}" }, kept?.memory ?: StartMemory()), kept?.error, finished,
-                StartOptions(scope, { _, _, fresh -> WorkOptions().also { if (!fresh) optionReads++ } }, { it.message.orEmpty() }), { it.message.orEmpty() },
+                StartOptions(scope, { _, _, fresh -> WorkOptions().also { if (!fresh) optionReads++ } }, { it.message.orEmpty() }), StartCommands(scope) { Catalog() }, { it.message.orEmpty() },
                 { started, _ -> shown += started.agent }, keep, { agent, _ -> used += agent },
                 target.about,
             )
@@ -269,6 +271,30 @@ class NewWorkRunTest {
         next.start(requestOf(next).copy(prompt = asks.prompt), "Claude Code")
         while (askedAttached.size < 2) settle()
         assertEquals(askedAttached[0].first, askedAttached[1].first)
+        app.cancel()
+    }
+
+    @Test
+    fun aCommandWaitsForItsFilesToGoButNeverHoldsARetry() = runTest {
+        withFiles("/deploy now")
+        val app = app()
+        val run = app.sheet("a")
+        val listed = Catalog(commands = listOf(SlashCommand("deploy")))
+        fun waits(catalog: Catalog = listed) = run.waitsForFiles(run.progress.value, catalog, commands = true)
+        assertTrue(waits())
+        // Not known for a command yet, it goes, and the answer is lost.
+        assertFalse(waits(Catalog()))
+        uploaded.complete(Unit)
+        run.start(requestOf(run).copy(prompt = run.prompt), "Claude Code")
+        while (askedAttached.isEmpty()) settle()
+        askedAttached[0].second.completeExceptionally(ConnectionLost("Lost"))
+        while (run.progress.value.busy) settle()
+        assertTrue(run.progress.value.memory.agentUnsure)
+        assertFalse(run.writable(run.progress.value))
+        assertFalse(waits(), "the retry finds out what became of it")
+        run.startOver()
+        while (run.progress.value.busy || run.progress.value.memory.agentUnsure) settle()
+        assertTrue(waits())
         app.cancel()
     }
 

@@ -198,3 +198,8 @@
 {"direction":"client","message":{"id":87,"op":"work.unsteward","params":{"item":"5f0c6b7e5a108d4f2a8e3c554b8e9d2a"},"type":"request"},"name":"work.unsteward"}
 {"direction":"server","message":{"id":87,"stewarding":{"can_remove":true,"notes":["“Nightly” takes it when its turn comes"],"state":"queued","text":"Steward: Queued 2"},"type":"ok"},"name":"ok work stewarding"}
 {"direction":"server","message":{"id":87,"stewarding":{"can_mark":true},"type":"ok"},"name":"ok work stewarding of one not in the queue"}
+{"direction":"server","message":{"api":1,"conversation_details":true,"features":["conversation_details","start_work","start_commands"],"host":"desktop","server_version":"0.4.0","type":"welcome"},"name":"welcome start commands"}
+{"direction":"client","message":{"id":97,"op":"work.commands","params":{"project":"/home/person/shop/.git","provider":"claude"},"type":"request"},"name":"work.commands"}
+{"direction":"client","message":{"id":98,"op":"work.commands","params":{"account":"codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46","project":"/home/person/shop/.git","provider":"codex","worktree":"feature/invoices"},"type":"request"},"name":"work.commands in a worktree on an account"}
+{"direction":"server","message":{"catalog":{"commands":[{"description":"Show current context usage","name":"context"}],"skills":[{"description":"Cut a release","invocation":"/release","name":"release"}]},"id":97,"type":"ok"},"name":"ok work commands"}
+{"direction":"server","message":{"catalog":{},"id":97,"type":"ok"},"name":"ok work commands where there are none"}

@@ -44,6 +44,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -55,6 +56,8 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -92,6 +95,7 @@ import dev.cagents.mobile.client.StartPlace
 import dev.cagents.mobile.client.StartRequest
 import dev.cagents.mobile.client.StartStep
 import dev.cagents.mobile.client.Started
+import dev.cagents.mobile.client.Suggestion
 import dev.cagents.mobile.client.WorkStarter
 import dev.cagents.mobile.client.agent
 import dev.cagents.mobile.client.automaticAccountDetail
@@ -101,13 +105,18 @@ import dev.cagents.mobile.client.changes
 import dev.cagents.mobile.client.choice
 import dev.cagents.mobile.client.fixedTo
 import dev.cagents.mobile.client.modelLabel
+import dev.cagents.mobile.client.opens
 import dev.cagents.mobile.client.promptProblem
+import dev.cagents.mobile.client.runsCommand
 import dev.cagents.mobile.client.standing
 import dev.cagents.mobile.client.startAttachmentsHint
 import dev.cagents.mobile.client.startChoicesHint
+import dev.cagents.mobile.client.suggestions
 import dev.cagents.mobile.client.unnamed
 import dev.cagents.mobile.client.worktreeBranch
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.Call
+import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
 import dev.cagents.mobile.protocol.Project
@@ -322,6 +331,8 @@ internal class NewWorkRun(
     finished: StartMemory? = null,
     /** What can start there. */
     val options: StartOptions,
+    /** What its first message can begin with. */
+    val commands: StartCommands,
     private val describe: (StartFailed) -> String,
     private val onStarted: (Started, label: String) -> Unit,
     /** Keeps what the start holds, and the error showing, where it outlives the app; see [StartsUnderWay]. */
@@ -334,6 +345,13 @@ internal class NewWorkRun(
     /** The first message being written. */
     var input by mutableStateOf(TextFieldValue())
     val prompt: String get() = input.text
+
+    /**
+     * The command or skill a list last had that the message opened with, so
+     * that the sheet can say so where another project or agent has none by
+     * its name.
+     */
+    var named by mutableStateOf<Suggestion?>(null)
 
     /** The words of the person's in it: none while it only names what it is [about]. */
     val written: String get() = if (prompt.isBlank() || prompt.trim() == about) "" else prompt
@@ -396,6 +414,20 @@ internal class NewWorkRun(
         restored = true
         snapshotFlow { draft }.collect(keeper::edited)
     }
+
+    /** Whether the message of a start as it stands [at] has to be written again: the app was ended before it could be kept, and a retry needs it. */
+    fun lacksPrompt(at: StartProgress): Boolean = restored && at.memory.lacksPrompt(prompt, attached.images, attached.outgoing)
+
+    /** Whether the message can change: it is fixed only once the agent may have been asked for with it. */
+    fun writable(at: StartProgress): Boolean = !at.busy && (!at.memory.agentUnsure || lacksPrompt(at))
+
+    /**
+     * Whether the message waits for its photos and files to be removed, being
+     * a command by [catalog]. One that can't change any more doesn't: a retry
+     * asks what became of it, and starts nothing the computer refused.
+     */
+    fun waitsForFiles(at: StartProgress, catalog: Catalog, commands: Boolean): Boolean =
+        !attached.isEmpty && writable(at) && runsCommand(prompt, catalog, controls = null, commands)
 
     /** Writes the message now rather than once typing pauses, unless it has been sent. */
     fun keepDraft() {
@@ -493,6 +525,7 @@ internal class NewWorkRun(
         keepDraft()
         drafting.cancel()
         options.close()
+        commands.close()
     }
 }
 
@@ -766,6 +799,20 @@ internal fun NewWorkSheet(
     }
     LaunchedEffect(run, live, project, worktree) { if (live && project != null) run.options.load(project, worktree) }
 
+    // The provider's commands differ by where the agent will work and as whom.
+    val commandsState by run.commands.state.collectAsStateWithLifecycle()
+    val runsCommands = remote.supports(Feature.StartCommands)
+    val provider = resolved?.provider?.id
+    val commandsAsked = if (runsCommands && project != null && provider != null) {
+        Call.ReadWorkCommands(project, worktree, provider, resolved.account?.id)
+    } else {
+        null
+    }
+    // Asked again with each letter of one that is typed, should it have failed.
+    val naming = if (prompt.startsWith('/')) prompt.takeWhile { !it.isWhitespace() } else null
+    LaunchedEffect(run, live, commandsAsked, naming) { if (live && commandsAsked != null) run.commands.load(commandsAsked) }
+    val catalog = commandsState.of(commandsAsked)
+
     val started = progress.started
     val latestStarted by rememberUpdatedState(onStarted)
     val latestDismiss by rememberUpdatedState(onDismiss)
@@ -833,12 +880,19 @@ internal fun NewWorkSheet(
     var added by remember { mutableStateOf(false) }
     val photos = rememberPhotoSources(attached, MAX_UPLOAD_IMAGES, attached::say) { added = true }
     val chooseFiles = rememberFilePicker(attached, MAX_UPLOAD_IMAGES, attached::say) { added = true }
-    // Ended mid-start before the message could be kept, a retry needs it again.
-    val lacksPrompt = run.restored && progress.memory.lacksPrompt(prompt, attached.images, attached.outgoing)
-    // The message is fixed only once the agent may have been asked for with it.
-    val writable = !busy && (!progress.memory.agentUnsure || lacksPrompt)
+    val lacksPrompt = run.lacksPrompt(progress)
+    val writable = run.writable(progress)
+    val loadedCommand = run.waitsForFiles(progress, catalog, runsCommands)
+    val offered = remember(prompt, catalog, runsCommands, writable) {
+        if (writable) suggestions(prompt, catalog, controls = null, commands = runsCommands) else emptyList()
+    }
+    // What the message opened with where it was chosen may not be here. The list is a guess, so that only says so.
+    val listed = remember(catalog, runsCommands) { suggestions("/", catalog, controls = null, commands = runsCommands) }
+    val opening = remember(prompt, listed) { listed.firstOrNull { it.opens(prompt) } }
+    LaunchedEffect(run, opening) { if (opening != null) run.named = opening }
+    val unlisted = run.named?.takeIf { writable && opening == null && commandsState.knows(commandsAsked) && it.opens(prompt) }
     val canStart = live && !busy && started == null && optionsState.answers(project, worktree) &&
-        !attached.reading && (attached.isEmpty || startsWithFiles) && request() != null
+        !attached.reading && (attached.isEmpty || startsWithFiles) && !loadedCommand && request() != null
     val focus = LocalFocusManager.current
     val field = remember { FocusRequester() }
     // Ready to write at once, as the desktop's is, once there is a project to work in.
@@ -962,9 +1016,9 @@ internal fun NewWorkSheet(
         }
         val starting = busy || started != null
         val promptProblem = promptProblem(prompt, attached = !attached.isEmpty)
-        Column(content) {
-            // Gives way to the message box, which stays whole over the keyboard.
-            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+        var aboveHeight by remember { mutableIntStateOf(0) }
+        val above = @Composable {
+            Column(Modifier.verticalScroll(rememberScrollState()).onSizeChanged { aboveHeight = it.height }) {
                 NewChatTitle(
                     newChatTitle(channelTitle?.ifBlank { null } ?: "this channel".takeIf { !newChannel }, projectName, choosing = link.projects != null && project == null),
                     // Only where the project's name doesn't say it.
@@ -1034,6 +1088,18 @@ internal fun NewWorkSheet(
                         ?: "The app was closed before it could keep the first message. Write the same one to find out whether the agent started, or start over."
                             .takeIf { lacksPrompt && !busy }
                     )?.let { Note(it, error = promptProblem != null) }
+            }
+        }
+        val list = @Composable {
+            if (offered.isNotEmpty()) {
+                SuggestionList(offered, Modifier.padding(horizontal = 8.dp).padding(top = 4.dp, bottom = 4.dp).nestedScroll(KeepsScrolling)) { run.input = it }
+            }
+        }
+        OverMessageBox({ aboveHeight }, content, above, list) {
+            if (loadedCommand) {
+                Hint(COMMAND_TAKES_NO_FILES)
+            } else if (unlisted != null) {
+                Hint("${resolved?.provider?.label ?: "The agent"} doesn't list ${unlisted.label} here. You can still send it.")
             }
             MessageBox(
                 value = run.input,

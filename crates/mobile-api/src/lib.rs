@@ -472,6 +472,21 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         fresh: bool,
     },
+    /// The slash commands and skills a new chat with `provider` can begin
+    /// with in an open project, in `worktree` or its main checkout as
+    /// `work.options` takes it, as the desktop's new chat offers them:
+    /// answered with the reply's `catalog`. `account` is one of
+    /// [`StartProvider::accounts`]; without it, they are those of the account
+    /// a new agent there starts on. Under [`Feature::StartCommands`].
+    #[serde(rename = "work.commands")]
+    WorkCommands {
+        project: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
+        provider: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
     /// Make a linked worktree of an open Git project on a new `branch`, from
     /// the main checkout's current commit, in the project's managed worktree
     /// folder, as the desktop does. Answered with the worktree's name, as
@@ -769,6 +784,7 @@ impl Call {
         "list_commands",
         "run_command",
         "work.options",
+        "work.commands",
         "worktree.create",
         "channel.create",
         "session.start",
@@ -849,6 +865,7 @@ impl Call {
             // A saved command starts a conversation of its own.
             Self::RunCommand { .. }
             | Self::WorkOptions { .. }
+            | Self::WorkCommands { .. }
             | Self::CreateWorktree { .. }
             | Self::CreateChannel { .. }
             | Self::StartSession { .. }
@@ -1044,6 +1061,10 @@ pub struct Reply {
     /// The `work.options` result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<Box<StartOptions>>,
+    /// The `work.commands` result, of which only `commands` and `skills` are
+    /// ever filled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<Box<Catalog>>,
     /// The worktree `worktree.create` made or found, as
     /// [`Channel::worktree`] names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1291,6 +1312,10 @@ pub enum Feature {
     /// [`Feature::StartWork`]: images and files with a new agent's first
     /// message.
     StartAttachments,
+    /// The `work.commands` op, for a phone paired to allow
+    /// [`Feature::StartWork`]: the slash commands and skills a new chat can
+    /// begin with.
+    StartCommands,
     /// Each [`Item::pictures`], and `conversation.image`'s `picture`: the
     /// pictures an answer shows and those an agent's tools returned, with
     /// their sizes, so they show in place.
@@ -2032,7 +2057,8 @@ pub struct ConversationUpdate {
     pub catalog: Option<Catalog>,
 }
 
-/// The choices a conversation offers, as [`ConversationUpdate::catalog`].
+/// The choices a conversation offers, as [`ConversationUpdate::catalog`], or
+/// those a new one can begin with, as [`Reply::catalog`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     /// The models the person can switch to, when the provider lets them;

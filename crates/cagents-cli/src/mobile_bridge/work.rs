@@ -28,7 +28,7 @@ use cagents::{
         Accepted, Agent, Authority, Destination, Operation, Placement, Reply, Spec, Submit,
         Submitted, Target, valid_reasoning_effort,
     },
-    chat::{draft_model, permission_mode},
+    chat::{Launch, compose, draft_commands::Place, draft_model, permission_mode},
     control::{ControlClient, ControlError},
     device_service,
     model::{ChannelId, ChannelTitleSource, LaunchRecipe, ProjectKind, TerminalId},
@@ -104,6 +104,12 @@ pub enum Request {
         worktree: Option<String>,
         fresh: bool,
     },
+    Commands {
+        project: String,
+        worktree: Option<String>,
+        provider: String,
+        account: Option<String>,
+    },
     CreateWorktree {
         project: String,
         branch: String,
@@ -141,6 +147,17 @@ impl Request {
                 project,
                 worktree,
                 fresh,
+            }),
+            api::Call::WorkCommands {
+                project,
+                worktree,
+                provider,
+                account,
+            } => Ok(Self::Commands {
+                project,
+                worktree,
+                provider,
+                account,
             }),
             api::Call::CreateWorktree { project, branch } => {
                 branch_folder(&branch).map(|_| Self::CreateWorktree { project, branch })
@@ -232,10 +249,13 @@ impl Request {
         }
     }
 
-    /// Whether it changes the computer; reading the options or the histories
-    /// doesn't.
+    /// Whether it changes the computer; reading the options, the commands or
+    /// the histories doesn't.
     pub fn changes(&self) -> bool {
-        !matches!(self, Self::Options { .. } | Self::SearchHistory(_))
+        !matches!(
+            self,
+            Self::Options { .. } | Self::Commands { .. } | Self::SearchHistory(_)
+        )
     }
 
     /// Whether one bridge at a time may do it ([`ChangeLock`]). Going on with
@@ -256,6 +276,11 @@ impl Request {
     /// Whether it waits for provider CLIs, which can take most of a minute.
     pub fn waits_for_providers(&self) -> bool {
         matches!(self, Self::Options { fresh: true, .. })
+    }
+
+    /// Whether it reads the commands a new chat can begin with.
+    pub fn reads_commands(&self) -> bool {
+        matches!(self, Self::Commands { .. })
     }
 
     /// Carries the request out over `control`, as the person, and says what
@@ -289,6 +314,25 @@ impl Request {
                     settings,
                     &accounts,
                 )))
+            }
+            Self::Commands {
+                project,
+                worktree,
+                provider,
+                account,
+            } => {
+                let model = read_model(control)?;
+                let project = open_project(&model, &project)?;
+                let directory = match worktree {
+                    Some(name) => self::worktree(project, &name)?,
+                    None => main_checkout(project).ok_or_else(|| {
+                        bad_request("This project has no main checkout to start in.")
+                    })?,
+                };
+                let accounts = Accounts::read(control);
+                let provider = offered_provider(settings, &accounts, &provider)?;
+                let runs_as = accounts.chosen(&project.repository, provider, account.as_deref())?;
+                commands(control, provider, directory, runs_as.first()).map(Done::Commands)
             }
             Self::CreateWorktree { project, branch } => {
                 let model = read_model(control)?;
@@ -502,6 +546,7 @@ impl Attached {
 #[derive(Debug, PartialEq)]
 pub enum Done {
     Options(api::StartOptions),
+    Commands(api::Catalog),
     Worktree(String),
     Channel(ChannelId),
     Started {
@@ -528,6 +573,10 @@ impl Done {
         match self {
             Self::Options(options) => api::Reply {
                 start: Some(Box::new(options)),
+                ..nothing
+            },
+            Self::Commands(catalog) => api::Reply {
+                catalog: Some(Box::new(catalog)),
                 ..nothing
             },
             Self::Worktree(name) => api::Reply {
@@ -869,6 +918,29 @@ impl Accounts {
         )
     }
 
+    /// Who a new agent of `provider` in `repository` runs as where the phone
+    /// chose the account `id`, or none.
+    fn chosen(
+        &self,
+        repository: &std::path::Path,
+        provider: Provider,
+        id: Option<&str>,
+    ) -> Result<RunsAs, api::Error> {
+        let Some(id) = id else {
+            return Ok(self.runs_as(repository, provider));
+        };
+        self.of_provider(provider)
+            .into_iter()
+            .find(|account| account.id().as_str() == id)
+            .map(RunsAs::Fixed)
+            .ok_or_else(|| {
+                bad_request(&format!(
+                    "{} no longer has that account on this computer; choose another.",
+                    provider.label()
+                ))
+            })
+    }
+
     /// The account the daemon picks for `runs_as` while it can take work:
     /// the person's default for `provider`, where they have one.
     fn preferred(&self, provider: Provider, runs_as: &RunsAs) -> Option<AccountId> {
@@ -1077,6 +1149,18 @@ fn offered(settings: &AppSettings, accounts: &Accounts) -> Vec<Provider> {
                 && accounts.computer.installed.get(provider) != Some(&false)
         })
         .collect()
+}
+
+/// The one of [`offered`] the phone names `id`.
+fn offered_provider(
+    settings: &AppSettings,
+    accounts: &Accounts,
+    id: &str,
+) -> Result<Provider, api::Error> {
+    offered(settings, accounts)
+        .into_iter()
+        .find(|offered| translate::provider_id(*offered) == id)
+        .ok_or_else(|| bad_request("That agent can't start on this computer."))
 }
 
 /// The harness a new agent starts on, as the computer's settings choose it
@@ -1336,6 +1420,74 @@ fn options(
     }
 }
 
+/// The commands and skills a new chat of `provider` in `directory` can begin
+/// with on `account`, as the desktop's new chat lists them: what the
+/// provider last listed there, and the skills on disk.
+fn commands(
+    control: &mut ControlClient,
+    provider: Provider,
+    directory: PathBuf,
+    account: Option<&Account>,
+) -> Result<api::Catalog, api::Error> {
+    // Where a provider keeps its own is said by the environment the daemon
+    // starts it in, which isn't this process's.
+    let environment = match control
+        .device_operation(device_service::Operation::Home)
+        .map_err(not_done)?
+    {
+        device_service::Reply::Home {
+            mut environment, ..
+        } => environment.remove(&provider).unwrap_or_default(),
+        _ => Default::default(),
+    };
+    let mut recipe = LaunchRecipe {
+        environment,
+        ..new_agents::policy_recipe(provider, &directory)
+    };
+    if let Some(account) = account {
+        account
+            .bind_launch(&mut recipe)
+            .map_err(|message| error(api::ErrorCode::Unavailable, &message))?;
+    }
+    let launch = Launch {
+        provider,
+        recipe,
+        session_id: None,
+        draft_model: None,
+    };
+    let offered = match Place::of(&launch) {
+        Some(place) => control.draft_commands(place).map_err(not_done)?,
+        None => None,
+    }
+    .unwrap_or_default();
+    // Without the skills on disk, there are still the provider's commands.
+    let found = match control.device_operation(device_service::Operation::Skills { launch }) {
+        Ok(device_service::Reply::Skills(found)) => found,
+        Ok(_) => Vec::new(),
+        Err(error) => {
+            tracing::debug!(%error, "skills not read for a new chat");
+            Vec::new()
+        }
+    };
+    let mut commands = translate::commands(&offered.commands);
+    commands.retain(|command| !desktops_own(provider, &command.name));
+    Ok(api::Catalog {
+        commands,
+        skills: translate::skills(&offered.skills_with(found)),
+        ..api::Catalog::default()
+    })
+}
+
+/// Whether the desktop's composer keeps the command `name` for something of
+/// its own, so that a new chat there doesn't offer `provider`'s.
+fn desktops_own(provider: Provider, name: &str) -> bool {
+    ["resume", "btw"]
+        .iter()
+        .any(|own| name.eq_ignore_ascii_case(own))
+        || (name.eq_ignore_ascii_case(compose::PERMISSIONS_COMMAND)
+            && !permission_mode::draft_modes(provider).is_empty())
+}
+
 /// Makes a worktree of `project` on the new `branch`, as a device window
 /// does, in the project's managed worktree folder, or finds the one the
 /// project already has on it, so that a retry after a lost reply answers
@@ -1512,24 +1664,8 @@ fn submission(
     prompt: String,
     idempotency_key: String,
 ) -> Result<Submit, api::Error> {
-    let provider = offered(settings, accounts)
-        .into_iter()
-        .find(|offered| translate::provider_id(*offered) == provider)
-        .ok_or_else(|| bad_request("That agent can't start on this computer."))?;
-    let runs_as = match &choices.account {
-        None => accounts.runs_as(&project.repository, provider),
-        Some(id) => accounts
-            .of_provider(provider)
-            .into_iter()
-            .find(|account| account.id().as_str() == id)
-            .map(RunsAs::Fixed)
-            .ok_or_else(|| {
-                bad_request(&format!(
-                    "{} no longer has that account on this computer; choose another.",
-                    provider.label()
-                ))
-            })?,
-    };
+    let provider = offered_provider(settings, accounts, provider)?;
+    let runs_as = accounts.chosen(&project.repository, provider, choices.account.as_deref())?;
     let modes = permission_modes(provider, &directory, &runs_as);
     let permission_mode = match choices.permission_mode {
         // A phone that showed the default names it, so this one showed the

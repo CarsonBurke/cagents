@@ -2,6 +2,7 @@ package dev.cagents.mobile.client
 
 import dev.cagents.mobile.protocol.Accounts
 import dev.cagents.mobile.protocol.Call
+import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.DetailPage
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.ImageAttachment
@@ -833,6 +834,10 @@ class RemoteController(
      */
     suspend fun workOptions(project: String, worktree: String? = null, fresh: Boolean = false): WorkOptions =
         answer(Call.ReadWorkOptions(project, worktree, fresh)).start ?: throw unexpected("what can start there")
+
+    /** The slash commands and skills a new chat can begin with, as [request] names it. See docs/mobile-api.md#commands-in-a-first-message. */
+    suspend fun workCommands(request: Call.ReadWorkCommands): Catalog =
+        answer(request).catalog ?: throw unexpected("the commands a chat there can begin with")
 
     override suspend fun createWorktree(project: String, branch: String): String =
         answer(Call.CreateWorktree(project, branch)).worktree ?: throw unexpected("the worktree it made")

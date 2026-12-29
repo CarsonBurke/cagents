@@ -10,16 +10,11 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.Add
@@ -34,7 +29,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -51,10 +45,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.busyModes
@@ -160,41 +151,8 @@ internal fun Composer(
 
     Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
         if (offered.isNotEmpty()) {
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                shape = RoundedCornerShape(16.dp),
-                // Gives way to the message box, which stays whole over the keyboard.
-                modifier = Modifier.weight(1f, fill = false).fillMaxWidth().padding(bottom = 8.dp),
-            ) {
-                Column(Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState()).padding(vertical = 4.dp)) {
-                    offered.forEach { suggestion ->
-                        Column(
-                            Modifier
-                                .fillMaxWidth()
-                                .clickable(onClickLabel = if (suggestion.skill) "Use skill" else "Use command") {
-                                    watch.input = TextFieldValue(suggestion.insert, TextRange(suggestion.insert.length))
-                                }
-                                .heightIn(min = 48.dp)
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
-                        ) {
-                            Text(
-                                (if (suggestion.skill) "Skill · " else "/") + suggestion.name,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            if (suggestion.description.isNotBlank()) {
-                                Text(
-                                    suggestion.description,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            // Gives way to the message box, which stays whole over the keyboard.
+            SuggestionList(offered, Modifier.weight(1f, fill = false).padding(bottom = 8.dp)) { watch.input = it }
         }
         // A command typed during a turn has nothing to match; say why rather than nothing.
         if (busy && commands && offered.isEmpty() && text.startsWith('/') && text.none { it.isWhitespace() } &&
@@ -215,7 +173,7 @@ internal fun Composer(
                 },
             )
         }
-        if (loadedCommand) Hint("Send photos and files with a message, not a command.")
+        if (loadedCommand) Hint(COMMAND_TAKES_NO_FILES)
         watch.attached.error?.let { Note(it, error = true, onDismiss = watch.attached::dismissError) }
         DictationNote(dictating)
         MessageBox(

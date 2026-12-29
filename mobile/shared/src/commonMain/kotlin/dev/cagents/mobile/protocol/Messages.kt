@@ -118,6 +118,9 @@ enum class Feature(override val wire: String) : WireEnum {
     /** Photos and files with a new chat's first message, with [Call.StartAttached]. */
     StartAttachments("start_attachments"),
 
+    /** The slash commands and skills a new chat can begin with, with [Call.ReadWorkCommands]. */
+    StartCommands("start_commands"),
+
     /** Finding out what became of a message whose answer was lost, by the key it went under; see [Call.MessageOutcome]. */
     MessageKeys("message_keys"),
 
@@ -867,7 +870,7 @@ data class ConversationUpdate(
     val catalog: Catalog? = null,
 )
 
-/** What a conversation offers to switch to and run. */
+/** What a conversation offers to switch to and run, or, of its commands and skills, what a new one can begin with. */
 @Serializable
 data class Catalog(
     val models: List<ModelChoice> = emptyList(),

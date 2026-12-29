@@ -41,8 +41,8 @@ sealed interface ServerLine {
 
     /**
      * An answer: [page] for a detail or a changed file, for starting work
-     * what `work.options` offers ([start]), the worktree, channel and agent
-     * made, and the agent's [session] once the computer has one, the
+     * what `work.options` offers ([start]) and the commands a new chat can
+     * begin with ([catalog]), the worktree, channel and agent made, and the agent's [session] once the computer has one, the
      * [history] of a terminal, for work in progress its [pullRequest] or its
      * [changes], its [next] steps or what one of them [done], the [saved]
      * conversations found, the computer's [accounts], or the [limit] a
@@ -52,6 +52,7 @@ sealed interface ServerLine {
         val id: Long,
         val page: DetailPage? = null,
         val start: WorkOptions? = null,
+        val catalog: Catalog? = null,
         val worktree: String? = null,
         val channel: String? = null,
         val agent: String? = null,
@@ -111,6 +112,7 @@ fun decodeServerLine(line: String): ServerLine {
             obj.requireLong("id"),
             obj["page"]?.let { WireJson.decodeFromJsonElement<DetailPage>(it) },
             start = obj["start"]?.let { WireJson.decodeFromJsonElement<WorkOptions>(it) },
+            catalog = obj["catalog"]?.let { WireJson.decodeFromJsonElement<Catalog>(it) },
             worktree = obj.string("worktree"),
             channel = obj.string("channel"),
             agent = obj.string("agent"),
@@ -748,6 +750,19 @@ sealed class Call(val op: String) {
             put("project", project)
             worktree?.let { put("worktree", it) }
             if (fresh) put("fresh", true)
+        }
+    }
+
+    /**
+     * The slash commands and skills a new chat with [provider] can begin with in [project], or in its worktree
+     * [worktree], on [account], or on the one it would start on. Needs [Feature.StartCommands].
+     */
+    data class ReadWorkCommands(val project: String, val worktree: String?, val provider: String, val account: String? = null) : Call("work.commands") {
+        override fun params() = buildJsonObject {
+            put("project", project)
+            worktree?.let { put("worktree", it) }
+            put("provider", provider)
+            account?.let { put("account", it) }
         }
     }
 
