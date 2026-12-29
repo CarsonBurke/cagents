@@ -144,6 +144,7 @@ NOT_APPLICABLE = {
     "computers-ssh.py": "runs commands only as a marked private user beside its own root; see tests/computers_ssh.py",
     "neutral-host-name.c": "library that only answers the host name; opens no files",
     "slept-clock.c": "library that only reads the fixture's slept-seconds; writes no files",
+    "later-clock.c": "library that only moves a daemon's wall clock; opens no files",
     "storage-fault.c": "library that only reads its marker below HOME; the scene that preloads it is guarded",
     "notification-server.py": "notification recorder on the session bus; writes only the record, cursor and shot paths native-evidence gives it",
     "many-subagents-frames.py": "generates a static JSONL asset from an explicit output path",
