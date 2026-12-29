@@ -1,7 +1,7 @@
 use super::*;
 use crate::model::{BootId, ChannelId, ProjectChannel, WorktreeId};
 
-fn terminal(directory: &Path) -> CardState {
+pub(in crate::app) fn terminal(directory: &Path) -> CardState {
     let launch = LaunchRecipe {
         program: "/fixture-terminal-never-executed".into(),
         arguments: Vec::new(),
@@ -31,7 +31,7 @@ fn terminal(directory: &Path) -> CardState {
     }
 }
 
-fn fixture(root: &Path) -> Cagents {
+pub(in crate::app) fn fixture(root: &Path) -> Cagents {
     let path = root.join("alpha");
     std::fs::create_dir_all(&path).unwrap();
     let mut app = context_inspector_test_app(false);
@@ -57,7 +57,7 @@ fn fixture(root: &Path) -> Cagents {
 
 /// Use the same snapshot and WindowView save boundaries as shutdown, then
 /// reopen the actual SQLite store. No runtime tasks or providers are executed.
-fn restart(app: Cagents, database: &Path, legacy_view: bool) -> Cagents {
+pub(in crate::app) fn restart(app: Cagents, database: &Path, legacy_view: bool) -> Cagents {
     restart_with(app, database, legacy_view, None, false)
 }
 

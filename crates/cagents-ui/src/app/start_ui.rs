@@ -183,22 +183,23 @@ impl Cagents {
         if self.slots_shown() || self.workspace.shown().next().is_some() {
             return None;
         }
-        Some(
-            if self.active_workspace.is_some() || self.durable.active_channel.is_some() {
-                Page::Scoped
-            } else if self.sidebar_model.has_project_rows() {
-                Page::Choose
-            } else if (self.sidebar_model.data_state == sidebar::SidebarDataState::Loading
-                && !self.start_ui.projects_read)
-                || self.awaits_device()
-            {
-                Page::Loading
-            } else if crate::device::is_remote() {
-                Page::Device
-            } else {
-                Page::First
-            },
-        )
+        Some(if self.shown_bot_place().is_some() {
+            // Its bot's page is on its way.
+            Page::Loading
+        } else if self.active_workspace.is_some() || self.durable.active_channel.is_some() {
+            Page::Scoped
+        } else if self.sidebar_model.has_project_rows() {
+            Page::Choose
+        } else if (self.sidebar_model.data_state == sidebar::SidebarDataState::Loading
+            && !self.start_ui.projects_read)
+            || self.awaits_device()
+        {
+            Page::Loading
+        } else if crate::device::is_remote() {
+            Page::Device
+        } else {
+            Page::First
+        })
     }
 
     /// Whether the window's device has yet to answer. Its projects come with

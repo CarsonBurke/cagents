@@ -8378,6 +8378,72 @@ fn attached_for_find(
     (client, peer)
 }
 
+/// A bot's run that ends while nobody looks leaves its chat to its transcript.
+#[test]
+fn a_chat_the_daemon_let_go_of_ends_its_connection_when_it_is_shown() {
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let peer = thread::spawn(move || {
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        finding_handshake(&mut server, &mut codec, false);
+        let start: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        let ClientRequest::ChatStart { session, .. } = start.request else {
+            panic!("start expected");
+        };
+        handoff_reply(
+            &mut server,
+            &mut codec,
+            Some(start.request_id),
+            &handoff_proof(),
+            ServerMessage::Response {
+                response: ServerResponse::ChatAttached {
+                    session,
+                    snapshot: Snapshot::default(),
+                },
+            },
+        );
+        let shown: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        handoff_reply(
+            &mut server,
+            &mut codec,
+            Some(shown.request_id),
+            &handoff_proof(),
+            ServerMessage::Error(ipc::ProtocolError::new(
+                ipc::ProtocolErrorCode::TerminalUnavailable,
+                crate::chat::failure::NOT_HOSTED,
+                false,
+            )),
+        );
+        // The refusal ends the connection, not the socket's end.
+        let _ = finished.recv();
+    });
+    let (wakes, woken) = std::sync::mpsc::channel();
+    let client = ClientHandle::connect_on(
+        crate::device::registry().primary(),
+        client,
+        omp_card(None, None),
+        Intent::Start,
+        None,
+        false,
+        None,
+        None,
+        move |wake| {
+            let _ = wakes.send(wake);
+        },
+    )
+    .unwrap();
+    client.set_interest(true, true).unwrap();
+    let why = loop {
+        if let Wake::Disconnected(why) = woken.recv_timeout(Duration::from_secs(5)).unwrap() {
+            break why;
+        }
+    };
+    assert_eq!(why, crate::chat::failure::NOT_HOSTED);
+    assert!(!client.is_connected());
+    drop(done);
+    peer.join().unwrap();
+}
+
 #[test]
 fn a_message_too_large_to_send_is_refused_and_the_chat_goes_on() {
     use crate::chat::{PromptMode, failure::delivery::OVERSIZED_INPUT};

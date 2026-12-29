@@ -121,6 +121,15 @@ impl BotOptions {
 pub fn bot_workspace_dir(data_dir: &std::path::Path, id: Uuid) -> std::path::PathBuf {
     data_dir.join("bots").join(id.to_string())
 }
+
+/// The bot whose own folder `path` is, as [`bot_workspace_dir`] names it on
+/// any device.
+pub fn folder_bot(path: &std::path::Path) -> Option<Uuid> {
+    let name = path.file_name()?.to_str()?;
+    let bot = Uuid::try_parse(name).ok()?;
+    (path.parent()?.file_name()? == "bots" && bot.to_string() == name).then_some(bot)
+}
+
 /// What a run's diagnostic starts with that lists what ended with its chat.
 pub const STOPPED_WITH_IT: &str =
     "What its agent had left running in the background stopped with it: ";
@@ -3386,6 +3395,10 @@ pub struct Summary {
     /// Active channel owned by this bot, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<ChannelId>,
+    /// Whether [`Self::channel`] was made for its runs, rather than chosen
+    /// for them. Absent from a daemon that doesn't say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_channel: bool,
     /// Reused persistent agent owned by this bot, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reuse_agent: Option<AgentId>,
@@ -3473,6 +3486,8 @@ impl Automation {
             trigger_count: 1 + self.definition.bot.extra_triggers.len(),
             runs_by_hand: Some(self.definition.can_run_manually()),
             channel: self.channel,
+            own_channel: self.channel.is_some()
+                && self.channel != self.definition.agent.target.channel(),
             reuse_agent: self.reuse_agent,
         }
     }

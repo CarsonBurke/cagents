@@ -3427,6 +3427,10 @@ impl ClientHandle {
                         answered(false);
                         reads.mark_due();
                     },
+                    // Nothing more comes of this connection, so it ends as one
+                    // that was lost: whoever shows the chat attaches again and
+                    // finds what it left, as the transcript of a finished run.
+                    ServerMessage::Error(error) if error.message == super::failure::NOT_HOSTED => break error.message,
                     ServerMessage::Error(error) => {
                         // The failure is this reader's, not the daemon's:
                         // the next read asks for everything, so an unchanged

@@ -1684,9 +1684,12 @@ and **Show it here** moves it as it is.
 ## Scheduled automations
 
 cagents calls an automation a bot. Choose **Bots** in the sidebar to list them
-all there, with **Run history** and **Commands** below them. Choose a bot to open
-its latest chat, or its page if it has none or there is something new about the
-bot; the chat's inspector leads to the page too.
+all there, with **Run history** and **Commands** below them. A bot is a place of
+its own, as a channel is. Choose it to go there: it opens with its latest chat, or
+its page if it has none, and the chat's
+inspector leads to the page too. What you open there stays with the bot, and the
+channel you came from is as you left it. Choose the bot again to go to its latest
+chat.
 
 To make one, choose **+** above the list, say what the agent should do, when, and
 in which project or worktree, then choose **Save and enable**, or **Save** to leave it paused. With
@@ -1777,15 +1780,13 @@ the automation's page, in its row, in a notification that opens it, and in
 
 ### Where an automation's runs appear
 
-An automation's first run makes a channel named after it, unless you chose an
-existing one, and later runs stay there. Renaming the automation leaves the
-channel's title; rename the channel itself if you want both.
+An automation's runs appear with it: choose it in the sidebar. If you chose a
+channel for them, they appear there instead, and in a worktree's channel if that is
+where it works. A run that starts while you are elsewhere opens nothing where you
+are; the automation's row says how it is going. If the folder the automation works
+in is removed or replaced, it pauses until you have looked at it.
 
-Closing that channel doesn't stop the automation: the next run opens a new one.
-If the folder the automation works in is removed or replaced, it pauses until you
-have looked at it.
-
-Every run is shown in that channel as it starts, in place of the last one's, and
+Every run is shown there as it starts, in place of the last one's, and
 **Next decision** reaches one that waits for you. Reading it and answering what it
 asks leave the chat with the automation, and one you are looking at stays until you
 leave it. **Run history** has the earlier ones. When runs
@@ -1809,8 +1810,9 @@ You get a notification on this computer when a scheduled run is skipped, or fail
 before its agent starts, at most one a day for each automation. It opens the
 automation, whose history says why, and where **Run now** makes up for it. A run
 that its own first command turned down sends none. After a skipped run the bot
-also has a small dot in the sidebar, and choosing it there opens the automation
-the first time.
+also has a small dot in the sidebar until you choose it there. Its chat then opens
+as ever, and the status bar says that a run was skipped, with **See why** to the
+bot's page.
 
 **A command succeeds** runs a shell command of yours again and again,
 outside the agent's permissions. Each time it exits with zero, a run starts and is

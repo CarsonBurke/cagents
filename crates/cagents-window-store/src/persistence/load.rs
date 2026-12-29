@@ -447,6 +447,14 @@ pub(super) fn load_workspace_manifest_connection(
         .map(|value| from_json("workspace history", &value))
         .transpose()?
         .unwrap_or_default(),
+        bot_pages: metadata(connection, &format!("workspace:{id}:navigation:bot_pages"))?
+            .map(|value| from_json("workspace bot pages", &value))
+            .transpose()?
+            .unwrap_or_default(),
+        bot_runs: metadata(connection, &format!("workspace:{id}:navigation:bot_runs"))?
+            .map(|value| from_json("workspace bot runs", &value))
+            .transpose()?
+            .unwrap_or_default(),
         repository_navigation: metadata(
             connection,
             &format!("workspace:{id}:navigation:repository_navigation"),

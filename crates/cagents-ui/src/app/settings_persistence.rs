@@ -278,6 +278,7 @@ impl Cagents {
             .cards
             .insert(durable_index.min(durable.cards.len()), card);
         durable.card_scopes.remove(&id);
+        self.worktree_owners.remove(&id);
         for channel in &mut durable.channels {
             channel.cards.retain(|card| *card != id);
             if channel.focused == Some(id) {

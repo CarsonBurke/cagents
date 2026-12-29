@@ -274,6 +274,10 @@ impl Cagents {
         let project = (!runtime.project_unchosen()).then(|| {
             self.project_for_directory(directory).map_or_else(
                 || {
+                    // A bot's own folder is named by a number nobody chose.
+                    if crate::automations::folder_bot(directory).is_some() {
+                        return "No project".to_owned();
+                    }
                     directory.file_name().map_or_else(
                         || directory.display().to_string(),
                         |name| name.to_string_lossy().into_owned(),

@@ -2000,7 +2000,7 @@ impl Cagents {
                 NoticeSeverity::Warning => {
                     tracing::warn!(message = %notice.message, details, "application notice")
                 }
-                NoticeSeverity::Success | NoticeSeverity::Progress => {}
+                NoticeSeverity::Success | NoticeSeverity::News | NoticeSeverity::Progress => {}
             }
             self.notices.record(notice);
         }

@@ -505,7 +505,22 @@ impl Cagents {
     /// row leads to come last.
     fn cards_in_sidebar_order(&self) -> Vec<CardId> {
         use crate::sidebar::SelectionRow;
-        let mut order = Vec::new();
+        // The bots stand over the projects.
+        let mut theirs: HashMap<_, Vec<_>> = HashMap::new();
+        if !self.sidebar_model.bots.is_empty() {
+            for card in &self.durable.cards {
+                if let Some(bot) = self.card_bot_place(card.id) {
+                    theirs.entry(bot).or_default().push(card.id);
+                }
+            }
+        }
+        let mut order: Vec<_> = self
+            .sidebar_model
+            .bots
+            .iter()
+            .filter_map(|bot| theirs.remove(&bot.id))
+            .flatten()
+            .collect();
         for project in &self.sidebar_model.projects {
             for row in crate::sidebar::rows_in_sidebar_order(project, &self.sidebar_state) {
                 match row {
