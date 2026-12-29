@@ -2178,7 +2178,7 @@ impl RunAccount {
                 ". Every account may run out, and this one holds up the least work".into()
             }
             (AccountReason::Chosen, _) => ", the account this automation names".into(),
-            (AccountReason::Default, _) => ", the default account for its project".into(),
+            (AccountReason::Default, _) => ", the account new chats in its project use".into(),
             (AccountReason::SameAgent, _) => ", the account its agent was already on".into(),
             (AccountReason::Routed(reason), _) => format!(": {}", reason.describe()),
         };

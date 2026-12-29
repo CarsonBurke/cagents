@@ -16,6 +16,8 @@ pub struct Fact {
     trigger: Option<usize>,
     /// The value is a command or another text of several lines.
     written: bool,
+    /// The agent whose icon the value stands beside.
+    provider: Option<Provider>,
 }
 
 impl Fact {
@@ -26,6 +28,7 @@ impl Fact {
             detail: detail.into(),
             trigger: None,
             written: false,
+            provider: None,
         }
     }
 
@@ -57,6 +60,10 @@ pub fn facts_card<'a, Message: Clone + 'static>(
                 value.width(Length::Fill).into()
             } else {
                 value.into()
+            };
+            let value = match fact.provider {
+                Some(provider) => beside_provider(provider, value),
+                None => value,
             };
             let value = if controls.is_empty() {
                 value
@@ -244,51 +251,52 @@ impl State {
         Fact::new("Project", value, detail)
     }
 
-    fn agent_facts(&self, definition: &Definition) -> [Fact; 2] {
+    fn agent_facts(&self, definition: &Definition) -> Vec<Fact> {
         let agent = &definition.agent;
-        // Its own defaults go without saying.
-        let chosen = [&agent.model, &agent.reasoning_effort]
-            .into_iter()
-            .flatten()
-            .map(|chosen| format!(" · {chosen}"))
-            .collect::<String>();
-        let name = provider_index(agent.provider).map_or(agent.provider.label(), |index| {
-            AUTOMATION_PROVIDERS[index].label()
-        });
-        let account = agent.account.as_ref().map(|saved| {
+        let account = agent.account.as_ref().map_or(AUTO, |saved| {
             self.accounts
                 .iter()
                 .chain(&self.archived_accounts)
                 .find(|account| account.id == *saved)
-                .map_or_else(
-                    || "Saved account is unavailable".to_owned(),
-                    |account| format!("Account: {}", account.label),
-                )
+                .map_or("Saved account is unavailable", |account| {
+                    account.label.as_str()
+                })
         });
         let mode = agent.permission_mode.as_deref();
-        [
-            Fact::new(
-                "Agent",
-                format!("{name}{chosen}"),
-                account.unwrap_or_default(),
-            ),
-            Fact::new(
-                "Permissions",
-                permission_label(agent.provider, mode),
-                if definition.when.answers_prompts() {
-                    "It can read files but change nothing.".to_owned()
-                } else {
-                    permission_effect(
-                        agent.provider,
-                        mode,
-                        while_asking(
-                            definition.when.stewards(),
-                            matches!(definition.when, When::PullRequestMerged { .. }),
-                        ),
-                    )
-                },
-            ),
-        ]
+        let mut facts = vec![Fact {
+            provider: Some(agent.provider),
+            ..Fact::new("Account", account, "")
+        }];
+        // Its own defaults go without saying.
+        facts.extend(
+            agent
+                .model
+                .as_deref()
+                .map(|model| Fact::new("Model", model, "")),
+        );
+        facts.extend(
+            agent
+                .reasoning_effort
+                .as_deref()
+                .map(|effort| Fact::new("Effort", crate::launch_form::effort_label(effort), "")),
+        );
+        facts.push(Fact::new(
+            "Permissions",
+            permission_label(agent.provider, mode),
+            if definition.when.answers_prompts() {
+                "It can read files but change nothing.".to_owned()
+            } else {
+                permission_effect(
+                    agent.provider,
+                    mode,
+                    while_asking(
+                        definition.when.stewards(),
+                        matches!(definition.when, When::PullRequestMerged { .. }),
+                    ),
+                )
+            },
+        ));
+        facts
     }
 
     /// `selected`'s name, and what can be done with it.

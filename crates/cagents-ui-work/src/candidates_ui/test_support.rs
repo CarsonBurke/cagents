@@ -106,6 +106,11 @@ pub fn read(state: &mut State, answer: Result<Vec<Candidate>, String>) {
     state.update(Action::Listed(ticket, answer));
 }
 
+/// Draws the list in a view this tall, scrolled this far down.
+pub fn scrolled(state: &State, down: f32, view: f32) {
+    state.scroll.set((down, view));
+}
+
 /// The list of a board's work and of what was filed, once both are read.
 pub fn viewing(board: Board, candidates: Vec<Candidate>) -> State {
     let mut state = State::default();

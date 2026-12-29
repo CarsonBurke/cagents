@@ -3369,7 +3369,7 @@ impl Worker {
                         {
                             self.published.root_exited.store(true, Ordering::Release);
                         }
-                        self.child.record_left_by_close(family.pinned_jobs());
+                        self.child.record_awaited_jobs(family.pinned_jobs());
                         self.checked_close_started = false;
                         let mut order = self
                             .published

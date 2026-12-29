@@ -52,7 +52,7 @@ impl State {
             .is_some_and(|on| on.instead_of.is_none())
             && let Some(on) = firing.describe_account(|id| self.account_name(id))
         {
-            page.push(crate::design::caption(on).into());
+            page.push(said_of_account(firing, crate::design::caption(on).into()));
         }
         page.extend(self.run_reasons(run));
         page.extend(self.run_prompt(run));
@@ -168,7 +168,7 @@ impl State {
             .is_some_and(|on| on.instead_of.is_some())
             && let Some(on) = firing.describe_account(|id| self.account_name(id))
         {
-            reasons.push(crate::design::body(on).into());
+            reasons.push(said_of_account(firing, crate::design::body(on).into()));
         }
         if firing.waits_for().is_some()
             && !firing.trigger.follows_enabled()
@@ -278,5 +278,17 @@ fn run_origin(firing: &Firing, calendar: &Calendar) -> String {
             format!("Scheduled for {}", moment(calendar, occurrence.due_ms))
         }
         _ => started_by(firing),
+    }
+}
+
+/// Which account a run is on, after its provider's icon.
+fn said_of_account<'a>(firing: &Firing, said: Element<'a, Action>) -> Element<'a, Action> {
+    match firing
+        .account
+        .as_ref()
+        .and_then(|on| crate::launch_form::provider_of(&on.account))
+    {
+        Some(provider) => beside_provider(provider, said),
+        None => said,
     }
 }

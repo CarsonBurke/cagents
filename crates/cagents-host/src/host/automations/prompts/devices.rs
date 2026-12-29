@@ -259,10 +259,9 @@ impl State {
 /// Why a connection to a device is given up.
 enum End {
     Failed(Failure),
-    /// The device lets `automation` answer no more: someone stopped it there.
-    Stopped {
-        automation: Uuid,
-    },
+    /// The device lets these automations answer no more: someone stopped them
+    /// there.
+    Stopped(Vec<Uuid>),
     /// Nothing more is to be done for what it is followed for.
     Done,
 }
@@ -329,11 +328,18 @@ impl Watcher {
             }
             let failure = match ended {
                 Ok(()) | Err(End::Done) => break,
-                Err(End::Stopped { automation }) => {
-                    let Following { device, link, .. } = &self.following;
-                    match chosen::stopped_on_device(device, *link, automation) {
+                Err(End::Stopped(automations)) => {
+                    let Following {
+                        device,
+                        link,
+                        deciders,
+                        ..
+                    } = &self.following;
+                    let mut ended = deciders.clone();
+                    ended.retain(|to| automations.contains(&to.automation));
+                    match chosen::stopped_on_device(device, *link, &ended) {
                         Ok(()) => {
-                            tracing::info!(%device, %automation, "an automation was stopped on the device");
+                            tracing::info!(%device, ?automations, "automations were stopped on the device");
                             self.owner.0.devices.changed();
                             self.owner.wake();
                             break;
@@ -412,7 +418,9 @@ impl Watcher {
             return Err(End::Done);
         };
         if progress.told != self.following.deciders {
-            self.tell(&progress.told, backoff)?;
+            // Left unproved: it is the person who says who may answer there.
+            let mut client = self.open(backoff)?;
+            self.tell(&mut over(&mut client))?;
         }
         let Some(desk) = desk else {
             return Err(End::Done);
@@ -427,10 +435,9 @@ impl Watcher {
         desk.serve(&self.owner, &self.control, &mut ask, backoff)
     }
 
-    /// Tells the device whom the person chose here. One of `told`, which it let
-    /// answer before, that it no longer does was stopped there: that holds, and
-    /// nothing is told.
-    fn tell(&self, told: &[Decider], backoff: &mut Backoff) -> Result<(), End> {
+    /// Tells the device whom the person chose here. A choice someone ended
+    /// there stays ended, and nothing is told.
+    fn tell(&self, ask: &mut Ask<'_>) -> Result<(), End> {
         let Following {
             device,
             link,
@@ -438,28 +445,22 @@ impl Watcher {
             deciders,
             ..
         } = &self.following;
-        let kept: Vec<Uuid> = told
-            .iter()
-            .map(|told| told.automation)
-            .filter(|told| deciders.iter().any(|to| to.automation == *told))
-            .collect();
-        if !kept.is_empty() {
-            let mut client = self.proved(backoff)?;
-            let mut ask = over(&mut client);
-            for by in kept {
-                if ask(Request::Watch { by, seen: None }, REQUEST)? == Reply::NotAllowed {
-                    return Err(End::Stopped { automation: by });
-                }
-            }
-        }
-        // Left unproved: it is the person who says who may answer there.
-        let mut client = self.open(backoff)?;
         let set = Request::SetAllowed {
             peer: *peer,
             deciders: deciders.clone(),
         };
-        match over(&mut client)(set, REQUEST) {
+        match ask(set, REQUEST) {
             Ok(Reply::Set) => {}
+            Ok(Reply::Stopped(mut automations)) => {
+                // One that names none of them says nothing, and isn't asked
+                // again at once.
+                automations.retain(|id| deciders.iter().any(|to| to.automation == *id));
+                return Err(if automations.is_empty() {
+                    out_of_turn()
+                } else {
+                    End::Stopped(automations)
+                });
+            }
             // One too old to be told gives nobody its prompts.
             Err(Failure::Unsupported) if deciders.is_empty() => {}
             Ok(_) => return Err(out_of_turn()),
@@ -564,7 +565,7 @@ impl Desk {
                 Ok(Some(seen))
             }
             Reply::Unchanged => Ok(seen),
-            Reply::NotAllowed => Err(End::Stopped { automation: by }),
+            Reply::NotAllowed => Err(End::Stopped(vec![by])),
             _ => Err(out_of_turn()),
         }
     }
@@ -577,7 +578,7 @@ impl Desk {
         for _ in 0..ARM_ROUNDS {
             let waiting = match ask(Request::Watch { by, seen: None }, REQUEST)? {
                 Reply::Waiting(waiting) => waiting.prompts,
-                Reply::NotAllowed => return Err(End::Stopped { automation: by }),
+                Reply::NotAllowed => return Err(End::Stopped(vec![by])),
                 _ => return Err(out_of_turn()),
             };
             if waiting.is_empty() {
@@ -601,7 +602,7 @@ impl Desk {
         let by = self.by.id;
         match ask(Request::Leave { by, prompt, why }, REQUEST)? {
             Reply::Left => Ok(()),
-            Reply::NotAllowed => Err(End::Stopped { automation: by }),
+            Reply::NotAllowed => Err(End::Stopped(vec![by])),
             _ => Err(out_of_turn()),
         }
     }
@@ -843,9 +844,7 @@ impl Desk {
             let became = match ask(answer, REQUEST) {
                 Ok(Reply::NotAllowed) => {
                     pending.sent = before;
-                    return Err(End::Stopped {
-                        automation: self.by.id,
-                    });
+                    return Err(End::Stopped(vec![self.by.id]));
                 }
                 Ok(reply) => Ok(reply),
                 // One the device can't take must not hold up the rest. Any
@@ -980,7 +979,7 @@ impl Desk {
                         self.leave(registry, &key, &request, UNREAD, self.by(None, None), now);
                     }
                 }
-                Reply::NotAllowed => return Err(End::Stopped { automation: by }),
+                Reply::NotAllowed => return Err(End::Stopped(vec![by])),
                 _ => return Err(out_of_turn()),
             }
         }

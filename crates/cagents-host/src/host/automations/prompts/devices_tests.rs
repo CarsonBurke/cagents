@@ -414,7 +414,7 @@ fn nothing_is_sent_once_it_is_off_here_or_stopped_there() {
     device.allowed = false;
     assert!(matches!(
         deciding.deliver(&mut device),
-        Err(End::Stopped { automation }) if automation == PERMISSION_REVIEWER_ID
+        Err(End::Stopped(automations)) if automations == [PERMISSION_REVIEWER_ID]
     ));
     assert!(device.answers.is_empty());
 }
@@ -525,4 +525,51 @@ fn a_devices_prompts_wait_for_this_computers_and_share_no_chat_with_them() {
     assert_eq!(decision.outcome, Outcome::Failed);
     assert_eq!(decision.device.as_deref(), Some(DEVICE));
     assert!(matches!(desk.untold.front(), Some(Untold::Leave(..))));
+}
+
+/// What a device says of choices it wasn't sent stops nothing, and is no
+/// reason to connect to it again at once.
+#[test]
+fn only_what_a_device_was_told_can_be_stopped_there() {
+    let owner = Handle(Arc::new(Inner {
+        host: std::sync::Weak::new(),
+        watching: std::sync::atomic::AtomicBool::new(true),
+        wake: Default::default(),
+        work: Default::default(),
+        progress: Default::default(),
+        marks: Default::default(),
+        started_ms: 0,
+        asked: Default::default(),
+        devices: Default::default(),
+    }));
+    let decider = |id| Decider {
+        automation: Uuid::from_u128(id),
+        name: "Bot".into(),
+        choice: Uuid::from_u128(id * 10),
+    };
+    let peer = Uuid::new_v4();
+    let key = crate::device_trust::LinkKey::generate().unwrap();
+    let following = Following {
+        device: DEVICE.into(),
+        link: LinkId::of(peer, &key),
+        peer,
+        deciders: vec![decider(1), decider(2)],
+        by: None,
+    };
+    let watcher = Watcher::new(owner, following, Default::default());
+    let told = |stopped: &[u128]| {
+        let stopped: Vec<Uuid> = stopped.iter().map(|id| Uuid::from_u128(*id)).collect();
+        watcher.tell(&mut |request, _| {
+            assert!(matches!(request, Request::SetAllowed { .. }));
+            Ok(Reply::Stopped(stopped.clone()))
+        })
+    };
+    assert!(matches!(told(&[2]), Err(End::Stopped(ids)) if ids == [Uuid::from_u128(2)]));
+    assert!(matches!(told(&[7, 1]), Err(End::Stopped(ids)) if ids == [Uuid::from_u128(1)]));
+    for unknown in [&[][..], &[7]] {
+        assert!(matches!(
+            told(unknown),
+            Err(End::Failed(Failure::Failed(_)))
+        ));
+    }
 }

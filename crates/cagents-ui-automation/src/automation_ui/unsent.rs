@@ -120,11 +120,11 @@ impl Draft {
             .unwrap_or_default();
         if let Some(index) = provider_index(unsent.agent.provider) {
             self.provider = index;
-            self.launch = ModelSelection {
-                model: unsent.agent.model,
-                custom: unsent.agent.custom_model,
-                effort: unsent.agent.effort,
-            };
+            self.launch = std::mem::take(&mut self.launch).resumed(
+                unsent.agent.model,
+                unsent.agent.custom_model,
+                unsent.agent.effort,
+            );
             self.permission = unsent.agent.permission;
             self.account = unsent
                 .account

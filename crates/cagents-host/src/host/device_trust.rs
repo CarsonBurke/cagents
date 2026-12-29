@@ -38,6 +38,8 @@ const CAPABILITY_PREFIX: &str = "peer-";
 const MAX_LINKS: usize = 64;
 const MAX_PEERS: usize = 64;
 const MAX_LABEL_CHARS: usize = 64;
+/// How many ended choices of one linked computer are kept.
+const MAX_ENDED: usize = 32;
 /// What a linked computer is called where its link's label can't be read.
 const ANOTHER_COMPUTER: &str = "another computer";
 
@@ -654,6 +656,33 @@ struct StoredPeer {
     /// leaves it out when it next writes the store.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     prompt_deciders: Vec<Decider>,
+    /// The choices of those that no longer do, the latest last. Its computer
+    /// may still ask for one, not knowing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prompt_choices_ended: Vec<uuid::Uuid>,
+}
+
+impl StoredPeer {
+    /// Those of `deciders` whose choice already ended here.
+    fn ended(&self, deciders: &[Decider]) -> Vec<uuid::Uuid> {
+        let ended = deciders
+            .iter()
+            .filter(|decider| self.prompt_choices_ended.contains(&decider.choice));
+        ended.map(|decider| decider.automation).collect()
+    }
+
+    /// Lets exactly `deciders` answer the prompts here, and keeps which choices
+    /// that ends.
+    fn let_answer(&mut self, deciders: Vec<Decider>) {
+        let before = std::mem::replace(&mut self.prompt_deciders, deciders);
+        let stays = |choice| self.prompt_deciders.iter().any(|to| to.choice == choice);
+        let ended = before.iter().map(|decider| decider.choice);
+        self.prompt_choices_ended
+            .extend(ended.filter(|choice| !stays(*choice)));
+        // The oldest are of requests long gone.
+        let over = self.prompt_choices_ended.len().saturating_sub(MAX_ENDED);
+        self.prompt_choices_ended.drain(..over);
+    }
 }
 
 /// A key written as hexadecimal.
@@ -793,6 +822,12 @@ impl Store {
                     .filter(|character| !character.is_control())
                     .take(MAX_LABEL_CHARS)
                     .collect();
+                // Linking it again ends what was chosen before, for good.
+                let mut before = self.peers.iter_mut();
+                let ended = before.find(|stored| stored.peer == peer).map(|stored| {
+                    stored.let_answer(Vec::new());
+                    std::mem::take(&mut stored.prompt_choices_ended)
+                });
                 self.peers.retain(|stored| stored.peer != peer);
                 if self.peers.len() >= MAX_PEERS {
                     return Err(format!(
@@ -805,6 +840,7 @@ impl Store {
                     key: StoredKey(key),
                     linked_at: now(),
                     prompt_deciders: Vec::new(),
+                    prompt_choices_ended: ended.unwrap_or_default(),
                 });
                 (Reply::Registered, true)
             }
@@ -1124,28 +1160,43 @@ pub(in crate::host) fn prompts_decided_elsewhere() -> Result<bool, ProtocolError
         .any(|stored| !stored.prompt_deciders.is_empty()))
 }
 
+/// Those of `deciders` whose choice already ended here, so that only another
+/// lets them answer again.
+pub(in crate::host) fn ended_deciders(
+    peer: uuid::Uuid,
+    deciders: &[Decider],
+) -> Result<Vec<uuid::Uuid>, ProtocolError> {
+    let store = read()?;
+    Ok(store
+        .peer(peer)
+        .map(|stored| stored.ended(deciders))
+        .unwrap_or_default())
+}
+
 /// Records that `peer` may answer the prompts here with exactly `deciders`,
 /// as the person asked. Only a linked computer can be allowed; any other
-/// already may not.
+/// already may not. Changes nothing if the choice of any of them already ended
+/// here, as when the computer was linked again meanwhile, and returns those.
 pub(in crate::host) fn set_prompt_deciders(
     peer: uuid::Uuid,
     deciders: Vec<Decider>,
-) -> Result<(), ProtocolError> {
+) -> Result<Vec<uuid::Uuid>, ProtocolError> {
     let path = trust_path()?;
     let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
     let mut store = Store::load(&path).map_err(store_failed)?;
     let Some(stored) = store.peers.iter_mut().find(|stored| stored.peer == peer) else {
         return if deciders.is_empty() {
-            Ok(())
+            Ok(Vec::new())
         } else {
             Err(not_linked())
         };
     };
-    if stored.prompt_deciders == deciders {
-        return Ok(());
+    let ended = stored.ended(&deciders);
+    if ended.is_empty() && stored.prompt_deciders != deciders {
+        stored.let_answer(deciders);
+        store.save(&path).map_err(store_failed)?;
     }
-    stored.prompt_deciders = deciders;
-    store.save(&path).map_err(store_failed)
+    Ok(ended)
 }
 
 fn read() -> Result<Store, ProtocolError> {

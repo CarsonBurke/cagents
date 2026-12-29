@@ -1,15 +1,15 @@
 {
   "accounts": {
-    "alt": "The Accounts pane with Claude Code on Automatic and its weekly usage history. A dashed ring marks Personal, the account Automatic chose, and Work's week is forecast to run out Friday night.",
+    "alt": "The Accounts pane with Claude Code on Automatic and its weekly usage history. A dashed ring marks Personal, the account Automatic chose, whose week is forecast to run out Thursday morning.",
     "themes": ["dark"],
     "full": "full/accounts.webp",
-    "origin": [1548, 90]
+    "origin": [1360, 90]
   },
   "account-picker": {
-    "alt": "A new chat’s account picker with Personal, Work and Side project, each with its plan and the weekly allowance left.",
+    "alt": "A new chat’s account picker with Personal, Work and Side project, each with its plan and what is left of its week and its five hours.",
     "themes": ["dark"],
     "full": "full/account-picker.webp",
-    "origin": [1530, 1420]
+    "origin": [1562, 520]
   },
   "agents": {
     "alt": "A token refresh fix in native chat.",
@@ -30,16 +30,10 @@
     "origin": [521, 90]
   },
   "worktrees": {
-    "alt": "The Work board with cards in Active, Started, In review and Landed. Two agents are working and one waits for its plan to be approved.",
+    "alt": "Candidates listing the work in five projects: two agents at work, one waiting for its plan to be reviewed, two drafts and four pull requests whose checks pass.",
     "themes": ["dark"],
     "mobile": "worktrees-mobile",
     "origin": [517, 90]
-  },
-  "worktrees-pane": {
-    "alt": "Checkouts and their pull requests.",
-    "themes": ["dark"],
-    "full": "full/worktrees-pane.webp",
-    "origin": [1750, 90]
   },
   "editor": {
     "alt": "Editing src/api.rs beside the chat.",
@@ -58,7 +52,7 @@
     "themes": ["dark"],
     "full": "full/pr-review.webp",
     "mobile": "pr-review-mobile",
-    "origin": [1040, 650]
+    "origin": [1044, 637]
   },
   "devices": {
     "alt": "The Devices menu with This computer selected and the saved build-server connection.",
@@ -67,7 +61,7 @@
     "origin": [2300, 1480]
   },
   "sidebar-attention": {
-    "alt": "The Projects sidebar filtered to chats with unread messages.",
+    "alt": "The Projects sidebar filtered to what needs an answer: a chat waiting for its plan to be reviewed, with two agents still working.",
     "themes": ["dark"],
     "full": "full/sidebar-attention.webp",
     "origin": [0, 90]

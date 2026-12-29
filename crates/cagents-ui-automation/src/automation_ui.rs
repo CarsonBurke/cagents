@@ -1154,9 +1154,9 @@ impl Draft {
 
     /// Starts a new draft on the provider at `index` rather than the first,
     /// as though it had opened there: nothing is yet changed.
-    fn start_on(&mut self, index: usize, models: &Models) {
+    fn start_on(&mut self, index: usize) {
         self.provider = index;
-        self.choose_model(ModelChoice::Default, models);
+        self.launch = ModelSelection::default();
         self.baseline = Some(self.values());
     }
 
@@ -1724,8 +1724,8 @@ impl Draft {
         }
     }
 
-    /// The agents offered with their accounts, by what each is called: any
-    /// account first, then each of its own.
+    /// The accounts offered, by what each is called beside its agent's icon:
+    /// for each agent, cagents' choice first, then each of its own.
     fn agent_choices(
         &self,
         turned_off: &BTreeSet<Provider>,
@@ -1733,27 +1733,16 @@ impl Draft {
         let mut choices = Vec::new();
         for index in self.offered_providers(turned_off) {
             let provider = provider(index);
-            let agent = provider.label();
-            let listed = self
-                .accounts
-                .iter()
-                .enumerate()
-                .filter(|(_, account)| account.provider == provider)
-                .collect::<Vec<_>>();
-            choices.push((
-                if listed.is_empty() {
-                    agent.to_owned()
-                } else {
-                    format!("{agent} · any account")
-                },
-                (index, DraftAccount::Auto),
-            ));
-            choices.extend(listed.into_iter().map(|(account, choice)| {
-                (
-                    format!("{agent} · {}", choice.label),
-                    (index, DraftAccount::Listed(account)),
-                )
-            }));
+            choices.push((AUTO.to_owned(), (index, DraftAccount::Auto)));
+            choices.extend(
+                self.accounts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, account)| account.provider == provider)
+                    .map(|(account, choice)| {
+                        (choice.label.clone(), (index, DraftAccount::Listed(account)))
+                    }),
+            );
         }
         choices
     }
@@ -2582,7 +2571,7 @@ impl State {
             .position(|provider| !self.turned_off.contains(provider))
             && index != draft.provider
         {
-            draft.start_on(index, &self.models);
+            draft.start_on(index);
         } else {
             draft.baseline = Some(draft.values());
         }
@@ -3235,19 +3224,25 @@ impl State {
         crate::command_ui::account_label(self.accounts.iter().chain(&self.archived_accounts), id)
     }
 
-    /// Whether the run shown names an account this window doesn't list, such
-    /// as one added from the command line, so that the accounts are worth
+    /// Whether the run or automation shown names an account this window
+    /// doesn't list, such as one added from the command line, so that the accounts are worth
     /// reading again. Asked once for each account.
     pub fn take_unlisted_account(&mut self) -> bool {
-        let Some(on) = self
+        let ran = self
             .run
             .as_ref()
-            .and_then(|run| run.firing.account.as_ref())
-        else {
-            return false;
-        };
-        let unlisted = std::iter::once(&on.account)
-            .chain(on.instead_of.as_ref().map(|left| &left.account))
+            .and_then(|run| run.firing.account.as_ref());
+        let chosen = self
+            .selected
+            .as_ref()
+            .and_then(|automation| automation.definition.agent.account.as_ref());
+        let unlisted = ran
+            .into_iter()
+            .flat_map(|on| {
+                std::iter::once(&on.account).chain(on.instead_of.as_ref().map(|left| &left.account))
+            })
+            .chain(chosen)
+            .filter(|id| !self.unlisted_accounts.contains(*id))
             .find(|id| {
                 !self
                     .accounts
@@ -5093,7 +5088,7 @@ impl State {
                     .position(|provider| !self.turned_off.contains(provider))
                     && index != draft.provider
                 {
-                    draft.start_on(index, &self.models);
+                    draft.start_on(index);
                 }
                 self.open_draft(draft);
                 self.run = None;
@@ -5150,7 +5145,7 @@ impl State {
                     {
                         draft.provider = index;
                         draft.choose_account(DraftAccount::Auto);
-                        draft.choose_model(ModelChoice::Default, &self.models);
+                        draft.launch = ModelSelection::default();
                         draft.permission.clear();
                     }
                 }
@@ -5259,7 +5254,7 @@ impl State {
                         // Model IDs, effort names and permissions belong to
                         // one provider.
                         draft.choose_account(DraftAccount::Auto);
-                        draft.choose_model(ModelChoice::Default, &self.models);
+                        draft.launch = ModelSelection::default();
                         draft.permission.clear();
                     }
                     // An account belongs to one provider.

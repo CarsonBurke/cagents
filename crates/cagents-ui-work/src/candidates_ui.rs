@@ -959,6 +959,26 @@ impl State {
         self.deletions.get(&self.item(row)?.worktree.as_ref()?.path)
     }
 
+    /// Whether the list, where it is on screen, shows the row of the work in
+    /// `worktree`: not folded away, filtered out, scrolled past or under a
+    /// page.
+    pub fn shows_worktree(&self, worktree: &Path) -> bool {
+        if self.page.is_some() || !self.ready() {
+            return false;
+        }
+        let is_it = |line: &Line| {
+            matches!(line, Line::Row(row) if self.item(&self.rows[*row])
+                .and_then(|item| item.worktree.as_ref())
+                .is_some_and(|tree| tree.path == worktree))
+        };
+        let Some(line) = self.lines.iter().position(is_it) else {
+            return false;
+        };
+        let (top, view) = self.scroll.get();
+        let bottom = list::height_of(&self.lines[..=line]);
+        bottom - list::height_of(&self.lines[line..=line]) >= top && bottom <= top + view
+    }
+
     /// The rows folded under `fold` that selecting it selects: those whose
     /// worktree is being deleted are dealt with.
     fn pickable(&self, fold: Fold) -> impl Iterator<Item = &CardRef> {
@@ -976,6 +996,7 @@ impl State {
             RowCommand::OpenWorktree
                 | RowCommand::OpenEditor(_)
                 | RowCommand::Reveal
+                | RowCommand::CopyPath
                 | RowCommand::DeleteWorktree
         ) && self.deletes_worktree(row)
         {

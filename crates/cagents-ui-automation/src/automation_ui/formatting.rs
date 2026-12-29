@@ -3,6 +3,22 @@
 use super::*;
 use crate::chat::permission_mode;
 
+/// What is said of an account, after the icon of the provider it signs in to.
+pub(super) fn beside_provider<'a, Message: 'a>(
+    provider: Provider,
+    said: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let icon = widget::icon(crate::ui_controls::provider_icon(provider))
+        .size(crate::design::LEADING_ICON_SIZE);
+    widget::row::with_children(vec![
+        crate::ui_controls::labelled(icon, provider.label()),
+        said,
+    ])
+    .spacing(space::S)
+    .align_y(cosmic::iced::Alignment::Center)
+    .into()
+}
+
 /// A command as a person agrees to it: every line, with nothing hidden.
 pub(super) fn command_in_full(command: &str) -> Cow<'_, str> {
     crate::hidden_text::reveal_command(command).map_or(Cow::Borrowed(command), Cow::Owned)
