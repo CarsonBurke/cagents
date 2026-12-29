@@ -615,7 +615,7 @@ os.execl(sys.argv[1], sys.argv[1], "--exact", sys.argv[2])
         // programs, and with it the marker the holder knows its terminal's
         // processes by. It shows that of this test program.
         format!(
-            "{STAND_IN}=1 /usr/bin/python3 setsid.py '{}' {STAND_IN_TEST}",
+            "{STAND_IN}=stand-in.ready /usr/bin/python3 setsid.py '{}' {STAND_IN_TEST}",
             std::env::current_exe().unwrap().display()
         )
     };
@@ -635,6 +635,11 @@ os.execl(sys.argv[1], sys.argv[1], "--exact", sys.argv[2])
     shell.wait_for_text("READY_FORKED");
     #[cfg(target_os = "macos")]
     {
+        // The test harness prints before it runs the stand-in. Once the
+        // shell's exit has revoked the terminal, that would end it.
+        shell.wait_for("the stand-in to have printed all it does", || {
+            shell.home.path().join("stand-in.ready").exists()
+        });
         let marker = format!("{}=", holder::CUSTODY_MARKER_ENV);
         assert!(
             crate::process::inspect::arguments(outside.0.pid())
@@ -655,10 +660,12 @@ const STAND_IN_TEST: &str =
     "terminal::worker::close_tests::stands_in_for_a_process_outside_the_session";
 
 /// The process [`process_outside_the_session`] starts, and nothing otherwise.
+/// It writes the file it is given once it only sleeps.
 #[cfg(target_os = "macos")]
 #[test]
 fn stands_in_for_a_process_outside_the_session() {
-    if std::env::var_os(STAND_IN).is_some() {
+    if let Some(ready) = std::env::var_os(STAND_IN) {
+        fs::write(ready, "").unwrap();
         std::thread::sleep(Duration::from_secs(60));
     }
 }
