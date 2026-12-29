@@ -3232,12 +3232,12 @@ impl Cagents {
         }
         // Listed in the queue, it goes from the box, where nothing else has
         // been written since.
-        (!runtime.composer_has_draft() && runtime.return_unconnected_followups()).then(|| {
+        (!runtime.composer_has_draft() && runtime.return_unconnected_followups()).then_some(
             IdleResumeAction::Submit {
                 revision: runtime.revision,
                 mode: PromptMode::Send,
-            }
-        })
+            },
+        )
     }
 
     /// Sends what is written in `target`'s chat, which isn't connected, by
