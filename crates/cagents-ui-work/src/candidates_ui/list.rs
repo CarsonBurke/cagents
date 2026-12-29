@@ -854,14 +854,18 @@ impl<'a> View<'a> {
                 state.facts.project_name(&row.card.project),
             ));
         }
-        about.push(match words {
+        // Why its worktree is still there is all there is to go by, so it is
+        // read to its end however narrow the list, and the row grows with it.
+        let whole = matches!(state.deletion(row), Some(RowDeletion::Failed { .. }));
+        let words = match words {
+            Some(words) if whole => words.paragraph(),
             Some(words) => words.line(),
             None => widget::Space::new().width(Length::Fill).into(),
-        });
-        about.extend(self.size(row));
+        };
+        let mut beside = self.size(row);
         let steward = state.steward.as_deref();
         let stewarded = steward.zip(state.stewarded(&row.card));
-        about.extend(stewarded.map(|(queue, stewarded)| {
+        beside.extend(stewarded.map(|(queue, stewarded)| {
             let landing = state.landing(row, stewarded);
             steward_ui::state_text(
                 steward_ui::words(queue, stewarded, landing),
@@ -869,69 +873,74 @@ impl<'a> View<'a> {
                 landing,
             )
         }));
-        about.push(entry.status());
+        beside.push(entry.status());
+        // What stands beside the words keeps to their first line.
+        let on_first_line = |items: Vec<Element<'a, Action>>| {
+            widget::row::with_children(items)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .height(design::line_caption())
+        };
+        if !about.is_empty() {
+            about = vec![on_first_line(about).into()];
+        }
+        about.extend([words, on_first_line(beside).into()]);
 
+        let tall = row_height(design::typography());
         let hover = hover_reveal::Region::new();
-        let button = widget::button::custom(widget::row::with_children(vec![
-            row_mark(entry.glyph(), selected, format!("Select {}", row.title))
-                .region(&hover)
-                .line_center(title_center())
-                .width(MARK_WIDTH)
-                .on_press_maybe(self.gated(Action::Check(row.card.clone())))
-                .sweep(sweep, Action::CheckTo(row.card.clone()))
-                .into(),
-            widget::column::with_children(vec![
-                widget::row::with_children(title)
-                    .spacing(space::M)
-                    .align_y(Alignment::Center)
-                    .height(design::line_body())
+        let button = widget::button::custom(
+            widget::row::with_children(vec![
+                row_mark(entry.glyph(), selected, format!("Select {}", row.title))
+                    .region(&hover)
+                    .line_center(title_center())
+                    .width(MARK_WIDTH)
+                    .on_press_maybe(self.gated(Action::Check(row.card.clone())))
+                    .sweep(sweep, Action::CheckTo(row.card.clone()))
                     .into(),
-                widget::row::with_children(about)
-                    .spacing(space::S)
-                    .align_y(Alignment::Center)
-                    .height(design::line_caption())
+                widget::column::with_children(vec![
+                    widget::row::with_children(title)
+                        .spacing(space::M)
+                        .align_y(Alignment::Center)
+                        .height(design::line_body())
+                        .into(),
+                    widget::row::with_children(about).spacing(space::S).into(),
+                ])
+                .spacing(space::XXS)
+                .padding(Padding::ZERO.top(ROW_TOP).bottom(ROW_BOTTOM))
+                .width(Length::Fill)
+                .into(),
+                // No row is lower than the others.
+                widget::Space::new().width(space::S).height(tall).into(),
+                // Its button is pressed by a Space on it, which selects the row
+                // anywhere else in it.
+                widget::container(crate::interaction::space_presses(self.agent(&entry, halt)))
+                    .center_x(AGENT_WIDTH)
+                    .center_y(tall)
                     .into(),
             ])
-            .spacing(space::XXS)
-            .padding(Padding::ZERO.top(ROW_TOP))
-            .width(Length::Fill)
-            .into(),
-            widget::Space::new().width(space::S).into(),
-            // Its button is pressed by a Space on it, which selects the row
-            // anywhere else in it.
-            widget::container(crate::interaction::space_presses(self.agent(&entry, halt)))
-                .center_x(AGENT_WIDTH)
-                .center_y(Length::Fill)
-                .into(),
-        ]))
+            .height(Length::Shrink),
+        )
         .name(name)
         .id(row_id(&row.card))
         .class(row_style(current, selected))
         .padding(Padding::ZERO.right(space::S))
         .width(Length::Fill)
-        .height(row_height(design::typography()))
+        .height(if whole {
+            Length::Shrink
+        } else {
+            Length::Fixed(tall)
+        })
         .on_press_maybe(self.gated(Action::Click(row.card.clone())));
         let mut button = owned(row.card.clone(), hover_reveal::region(button, &hover));
         if let Some(item) = entry.item {
             let queue = steward.filter(|_| state.item_to_steward(row).is_some());
             let view = *self;
             button = context_menu_lazy(button, move || {
-                let [sessions, open, copy, delete] =
-                    (view.places(row, item)).map(|group| choices(&row.card, &group));
                 let steward = queue.map_or_else(Vec::new, |queue| {
                     let choices = state.steward_choices(queue, item, selected);
                     steward_ui::menu_choices(&choices, Action::Steward)
                 });
-                let mut groups = vec![sessions, open, copy, steward, delete];
-                groups.retain(|group| !group.is_empty());
-                let mut entries = Vec::new();
-                for group in groups {
-                    if !entries.is_empty() {
-                        entries.extend(choices_divider());
-                    }
-                    entries.extend(group);
-                }
-                entries
+                view.row_menu(row, item, steward)
             });
         }
         // Space selects the row, as it does wherever the keyboard is in the
@@ -941,6 +950,26 @@ impl<'a> View<'a> {
             is_space(event).then(|| toggle.clone()).flatten()
         });
         place.option(button, selected)
+    }
+
+    /// A row's menu: where it leads and what `steward` offers, a line between
+    /// one group and the next.
+    pub(super) fn row_menu(
+        &self,
+        row: &Row,
+        item: &Item,
+        steward: Vec<menu::Tree<Action>>,
+    ) -> Vec<menu::Tree<Action>> {
+        let [sessions, open, copy, delete] =
+            (self.places(row, item)).map(|group| choices(&row.card, &group));
+        let mut entries = Vec::new();
+        for group in [sessions, open, copy, steward, delete] {
+            if !entries.is_empty() && !group.is_empty() {
+                entries.push(choices_divider());
+            }
+            entries.extend(group);
+        }
+        entries
     }
 
     /// Where a row's own menu leads, in groups, without the places its work
@@ -1895,11 +1924,8 @@ fn choices(card: &CardRef, places: &[Choice]) -> Vec<menu::Tree<Action>> {
 }
 
 /// What stands between two groups of a row's menu.
-fn choices_divider() -> Vec<menu::Tree<Action>> {
-    menu::items(
-        &HashMap::new(),
-        vec![menu::Item::<OnRow<'_>, String>::Divider],
-    )
+fn choices_divider() -> menu::Tree<Action> {
+    menu::Tree::from(Element::from(widget::divider::horizontal::light()))
 }
 
 /// A choice of a row's menu, as the native menu takes one.
@@ -1918,6 +1944,30 @@ impl menu::Action for OnRow<'_> {
 type TextClass = fn(&Theme) -> iced::widget::text::Style;
 
 impl<'a> Words<'a> {
+    /// All of it, on as many lines as it takes.
+    fn paragraph(self) -> Element<'a, Action> {
+        let mut parts = Vec::with_capacity(3);
+        if !self.lead.is_empty() {
+            parts.push((self.lead.into(), None));
+        }
+        parts.push((self.text, Some(self.class)));
+        parts.extend(self.also.map(|(also, class)| (also, Some(class))));
+        let lines = parts.into_iter().map(|(text, class): (Cow<'a, str>, _)| {
+            design::caption(text)
+                .class(class.map_or(cosmic::theme::Text::Default, cosmic::theme::Text::Custom))
+                .size(design::text_description())
+                .line_height(iced::widget::text::LineHeight::Absolute(
+                    design::line_caption().into(),
+                ))
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .into()
+        });
+        widget::column::with_children(lines.collect::<Vec<_>>())
+            .width(Length::Fill)
+            .into()
+    }
+
     /// The line, which fades where it runs out of room. What the person can
     /// clear stays in view beside an agent that stopped.
     fn line(self) -> Element<'a, Action> {
