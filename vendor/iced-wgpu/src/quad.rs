@@ -4,6 +4,7 @@ mod solid;
 use gradient::Gradient;
 use solid::Solid;
 
+use crate::backdrop::Region;
 use crate::core::{Background, Rectangle, Transformation};
 use crate::graphics;
 use crate::graphics::color;
@@ -46,6 +47,27 @@ pub struct Quad {
     pub snap: u32,
 }
 
+impl Quad {
+    /// Where the shaders draw it at this scale, in physical pixels, and a
+    /// little more: snapping moves an edge by up to half a pixel, and smoothing
+    /// adds half of one. A gradient has no shadow, but may as well have one.
+    fn extent(&self, scale: f32) -> Rectangle {
+        let [x, y] = self.position;
+        let [width, height] = self.size;
+        let [shadow_x, shadow_y] = self.shadow_offset;
+        let blur = self.shadow_blur_radius;
+
+        let drawn = Rectangle {
+            x: x + shadow_x.min(0.0) - blur,
+            y: y + shadow_y.min(0.0) - blur,
+            width: width + shadow_x.abs() + 2.0 * blur,
+            height: height + shadow_y.abs() + 2.0 * blur,
+        };
+
+        (drawn * scale).expand(1.5)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Pipeline {
     solid: solid::Pipeline,
@@ -64,6 +86,9 @@ impl State {
         Self::default()
     }
 
+    /// Prepares the quads of a layer. Returns where, for [`render`].
+    ///
+    /// [`render`]: Self::render
     pub fn prepare(
         &mut self,
         pipeline: &Pipeline,
@@ -73,16 +98,20 @@ impl State {
         quads: &Batch,
         transformation: Transformation,
         scale: f32,
-    ) {
-        if self.layers.len() <= self.prepare_layer {
+    ) -> usize {
+        let index = self.prepare_layer;
+
+        if self.layers.len() <= index {
             self.layers
                 .push(Layer::new(device, &pipeline.constant_layout));
         }
 
-        let layer = &mut self.layers[self.prepare_layer];
+        let layer = &mut self.layers[index];
         layer.prepare(device, encoder, belt, quads, transformation, scale);
 
         self.prepare_layer += 1;
+
+        index
     }
 
     pub fn render<'a>(
@@ -261,6 +290,15 @@ impl Batch {
     /// Returns true if there are no quads of any type in [`Quads`].
     pub fn is_empty(&self) -> bool {
         self.solids.is_empty() && self.gradients.is_empty()
+    }
+
+    /// Whether one of them may be drawn in `region` at this scale.
+    pub fn meet(&self, region: Region, scale: f32) -> bool {
+        self.solids
+            .iter()
+            .map(|solid| &solid.quad)
+            .chain(self.gradients.iter().map(|gradient| &gradient.quad))
+            .any(|quad| region.meets(quad.extent(scale)))
     }
 
     /// Adds a [`Quad`] with the provided `Background` type to the quad [`Layer`].

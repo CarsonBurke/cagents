@@ -2,6 +2,7 @@
 mod msaa;
 
 use crate::Buffer;
+use crate::backdrop::Region;
 use crate::core::{Point, Rectangle, Size, Transformation, Vector};
 use crate::graphics::Antialiasing;
 use crate::graphics::mesh::{self, Mesh};
@@ -25,6 +26,28 @@ pub enum Item {
         transformation: Transformation,
         cache: mesh::Cache,
     },
+}
+
+/// Whether a mesh of `batch` may be drawn in `region` at this scale.
+pub fn meet(batch: &Batch, region: Region, scale: Transformation) -> bool {
+    batch.iter().any(|item| {
+        let (meshes, transformation) = match item {
+            Item::Group {
+                transformation,
+                meshes,
+            } => (meshes.as_slice(), transformation),
+            Item::Cached {
+                transformation,
+                cache,
+            } => (cache.batch(), transformation),
+        };
+
+        // Clips are rounded to whole pixels.
+        meshes.iter().any(|mesh| {
+            let clip = mesh.clip_bounds() * (scale * *transformation);
+            region.meets(clip.expand(1.0))
+        })
+    })
 }
 
 #[derive(Debug)]
@@ -148,6 +171,9 @@ impl State {
         }
     }
 
+    /// Prepares the meshes of a layer. Returns where, for [`render`].
+    ///
+    /// [`render`]: Self::render
     pub fn prepare(
         &mut self,
         pipeline: &Pipeline,
@@ -157,7 +183,8 @@ impl State {
         items: &[Item],
         scale: Transformation,
         target_size: Size<u32>,
-    ) {
+    ) -> usize {
+        let start = self.prepare_layer;
         let projection = if let Some((state, pipeline)) =
             self.msaa.as_mut().zip(pipeline.msaa.as_ref())
         {
@@ -210,10 +237,12 @@ impl State {
                 }
             }
         }
+
+        start
     }
 
     pub fn render(
-        &mut self,
+        &self,
         pipeline: &Pipeline,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
@@ -221,7 +250,7 @@ impl State {
         batch: &Batch,
         bounds: Rectangle,
         screen_transformation: Transformation,
-    ) -> usize {
+    ) {
         let mut layer_count = 0;
 
         let items = batch.iter().filter_map(|item| match item {
@@ -261,8 +290,6 @@ impl State {
             bounds,
             items,
         );
-
-        layer_count
     }
 
     pub fn trim(&mut self) {

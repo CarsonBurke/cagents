@@ -142,7 +142,7 @@ draws its widgets, so a widget renews its request on every
 The renderer does the animating. `Svg::spin` takes a `svg::Spin`, a steady
 turn from an instant with a period; `Spin::angle` gives the turn at a given
 instant. The pinned wgpu renderer adds it to the SVG's rotation when it
-prepares a frame (see `vendor/iced-wgpu/README.cagents.md`). A renderer that
+draws a frame (see `vendor/iced-wgpu/README.cagents.md`). A renderer that
 ignores it, such as the software fallback, draws the SVG at its `rotation`,
 which the widget sets to the angle at its last redraw event, so between
 the frames that draw the widgets such a spinner holds still.

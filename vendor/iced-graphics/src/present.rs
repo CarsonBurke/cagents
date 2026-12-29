@@ -112,13 +112,13 @@ pub fn lap(stage: Stage) {
     PRESENTING.set(Some(presenting));
 }
 
-/// Notes how many layers the timed presentation draws. Does nothing outside
+/// Adds to how many layers the timed presentation draws. Does nothing outside
 /// a timed presentation.
 pub fn layers(count: usize) {
     let Some(mut presenting) = PRESENTING.take() else {
         return;
     };
-    presenting.timing.layers = Some(count);
+    *presenting.timing.layers.get_or_insert(0) += count;
     PRESENTING.set(Some(presenting));
 }
 

@@ -99,6 +99,14 @@ impl TextRenderer {
         })
     }
 
+    /// The position and size of each glyph the last `prepare` drew, in physical
+    /// pixels and clipped as it draws them.
+    pub fn glyphs(&self) -> impl Iterator<Item = ([i32; 2], [u16; 2])> + '_ {
+        self.glyph_vertices
+            .iter()
+            .map(|glyph| (glyph.pos, glyph.dim))
+    }
+
     /// Prepares all of the provided text areas for rendering.
     pub fn prepare_with_depth<'a>(
         &mut self,

@@ -1,10 +1,11 @@
+use crate::backdrop;
 use crate::graphics::{Antialiasing, Shell};
 use crate::primitive;
 use crate::quad;
 use crate::text;
 use crate::triangle;
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 #[derive(Clone)]
 pub struct Engine {
@@ -17,6 +18,7 @@ pub struct Engine {
     pub(crate) triangle_pipeline: triangle::Pipeline,
     #[cfg(any(feature = "image", feature = "svg"))]
     pub(crate) image_pipeline: crate::image::Pipeline,
+    backdrop_pipeline: Arc<OnceLock<backdrop::Pipeline>>,
     pub(crate) primitive_storage: Arc<RwLock<primitive::Storage>>,
     _shell: Shell,
 }
@@ -48,6 +50,8 @@ impl Engine {
                 crate::image::Pipeline::new(&device, format, backend)
             },
 
+            backdrop_pipeline: Arc::default(),
+
             primitive_storage: Arc::new(RwLock::new(
                 primitive::Storage::default(),
             )),
@@ -65,6 +69,13 @@ impl Engine {
             &self.queue,
             &self._shell,
         )
+    }
+
+    /// The pipeline that draws a [`backdrop`], made when it is first needed so
+    /// that it doesn't delay the first window.
+    pub(crate) fn backdrop_pipeline(&self) -> &backdrop::Pipeline {
+        self.backdrop_pipeline
+            .get_or_init(|| backdrop::Pipeline::new(&self.device, self.format))
     }
 
     pub fn trim(&mut self) {

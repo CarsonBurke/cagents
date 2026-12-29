@@ -1,3 +1,4 @@
+use crate::backdrop::Region;
 use crate::core::alignment;
 use crate::core::text::Alignment;
 use crate::core::{Rectangle, Size, Transformation};
@@ -435,6 +436,9 @@ impl State {
         Self::default()
     }
 
+    /// Prepares the text of a layer. Returns where, for [`render`].
+    ///
+    /// [`render`]: Self::render
     pub fn prepare(
         &mut self,
         pipeline: &Pipeline,
@@ -445,7 +449,8 @@ impl State {
         batch: &Batch,
         layer_bounds: Rectangle,
         layer_transformation: Transformation,
-    ) {
+    ) -> usize {
+        let start = self.prepare_layer;
         let mut atlas = pipeline.atlas.write().expect("Write to text atlas");
 
         for item in batch {
@@ -539,6 +544,36 @@ impl State {
                 }
             }
         }
+
+        start
+    }
+
+    /// Whether the text of a layer, which was prepared from `start` on, has a
+    /// glyph in `region`.
+    pub fn meets(&self, start: usize, batch: &Batch, region: Region) -> bool {
+        let mut group = start;
+
+        batch.iter().any(|item| {
+            let renderer = match item {
+                Item::Group { .. } => {
+                    group += 1;
+                    &self.renderers[group - 1]
+                }
+                Item::Cached { cache, .. } => match self.storage.get(cache) {
+                    Some((_, upload)) => &upload.renderer,
+                    None => return false,
+                },
+            };
+
+            renderer.glyphs().any(|([x, y], [width, height])| {
+                region.meets(Rectangle {
+                    x: x as f32,
+                    y: y as f32,
+                    width: f32::from(width),
+                    height: f32::from(height),
+                })
+            })
+        })
     }
 
     pub fn render<'a>(
@@ -549,7 +584,7 @@ impl State {
         batch: &'a Batch,
         bounds: Rectangle<u32>,
         render_pass: &mut wgpu::RenderPass<'a>,
-    ) -> usize {
+    ) {
         let atlas = pipeline.atlas.read().expect("Read text atlas");
         let mut layer_count = 0;
 
@@ -581,8 +616,6 @@ impl State {
                 }
             }
         }
-
-        layer_count
     }
 
     pub fn trim(&mut self) {
