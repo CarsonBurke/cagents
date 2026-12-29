@@ -24,8 +24,8 @@ mod view;
 
 /// Conversations read before the first found ones are listed, so the newest
 /// appear at once, and between later listings.
-const FIRST_BATCH: usize = 64;
-const BATCH: usize = 512;
+pub(super) const FIRST_BATCH: usize = 64;
+pub(super) const BATCH: usize = 512;
 /// Why a second chat isn't opened from the list of saved ones.
 const ALREADY_OPENING: &str = "A chat is already opening. Wait for it to open, then try again.";
 /// A conversation written to this recently may still be running elsewhere.
@@ -4752,6 +4752,31 @@ impl Cagents {
         if !self.resume_ui.open {
             self.status = Some(TransientNotice::error(Raised::Asked, error));
         }
+    }
+}
+
+/// What the window's budget opens the picker on a long history with.
+#[cfg(all(test, feature = "measurements"))]
+impl Cagents {
+    /// Has the picker that just opened read none of the providers' histories,
+    /// whatever becomes of the task that takes in what its thread reads.
+    pub(super) fn stop_reading_histories_for_test(&self) {
+        self.resume_ui.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// `progress` as the thread that reads the histories tells of it.
+    pub(super) fn resume_progress_for_test(&self, progress: Progress) -> Action {
+        Action::Indexed(self.resume_ui.generation, progress)
+    }
+
+    /// `messages` as the daemon's answer to what it was last asked.
+    pub(super) fn resume_answer_for_test(&self, messages: history::wire::Messages) -> Action {
+        Action::Heard(self.resume_ui.listening.question(), Ok(messages))
+    }
+
+    /// How many conversations the picker lists.
+    pub(super) fn resume_listed_for_test(&self) -> usize {
+        self.resume_ui.visible.len()
     }
 }
 
