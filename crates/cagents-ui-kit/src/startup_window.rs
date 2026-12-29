@@ -204,6 +204,10 @@ impl cosmic::Application for Window {
     fn core_mut(&mut self) -> &mut Core {
         &mut self.core
     }
+    // The title bar's Close does what the desktop's does.
+    fn on_app_exit(&mut self) -> Option<Message> {
+        Some(Message::Close)
+    }
     fn on_close_requested(&self, _: iced::window::Id) -> Option<Message> {
         Some(Message::Close)
     }

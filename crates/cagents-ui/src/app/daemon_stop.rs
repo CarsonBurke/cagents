@@ -120,7 +120,7 @@ impl Application for DaemonStop {
         match message {
             StopMessage::Key(event) if is_escape_press(&event) => self.update(StopMessage::Cancel),
             StopMessage::Cancel if !self.pending => {
-                let report = self.report.take().unwrap_or(StopReport::Cancelled);
+                let report = self.report.clone().unwrap_or(StopReport::Cancelled);
                 if let Ok(line) = serde_json::to_string(&report) {
                     let _ = writeln!(std::io::stdout(), "{line}");
                 }
@@ -515,6 +515,12 @@ mod tests {
             let _ = app.update(StopMessage::Finished(outcome));
             assert!(app.failed.load(Ordering::Acquire));
             assert!(app.settled);
+            // The tray takes the last report, so a close asked for twice at
+            // once gives the same one again.
+            let report = app.report.clone();
+            assert!(report.is_some());
+            let _closed = app.update(StopMessage::Cancel);
+            assert_eq!(app.report, report);
         }
     }
 
