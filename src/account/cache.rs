@@ -2398,10 +2398,21 @@ mod tests {
         let mut document: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         document["settled"]["system"] = serde_json::json!({"state": "from_a_later_build"});
+        // One from before its check was dated reads as checked long ago.
+        document["settled"]["undated"] =
+            serde_json::json!({"state": "reported", "reported": "a", "other": "b"});
         std::fs::write(&path, document.to_string()).unwrap();
         assert_eq!(cache.load(10).len(), 1);
         assert_eq!(cache.settled("system"), None);
         assert_eq!(cache.settled("work"), Some(Settled::SignedIn { at: 5 }));
+        assert_eq!(
+            cache.settled("undated"),
+            Some(Settled::Reported {
+                reported: "a".into(),
+                other: "b".into(),
+                checked_at: 0,
+            })
+        );
     }
 
     /// The settlement and the identity last cached are read, and the new

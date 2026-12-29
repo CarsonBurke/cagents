@@ -512,18 +512,15 @@ impl Client {
         self.verified_profile(expected).await.map(|_| ())
     }
 
-    /// Whose the frozen bearer is, against `reported`: `Some(true)` where the
-    /// service names that login, `Some(false)` where it names another
-    /// address, and `None` where it said neither.
+    /// Whether the service says the frozen bearer is the login `reported`
+    /// names, or `None` where it didn't say whose it is. Only addresses are
+    /// compared, as records of a login are: an organization can be renamed,
+    /// and spending verifies it separately.
     pub(super) async fn belongs_to(&self, reported: &Identity) -> Option<bool> {
         let profile = self.request("GET", "/api/oauth/profile", None).await.ok()?;
-        if self.verify_profile(&profile, reported).is_ok() {
-            return Some(true);
-        }
-        let named = profile_email(&profile).map(str::trim)?;
+        let named = profile_email(&profile)?.trim();
         let expected = reported.email.as_deref()?.trim();
-        // An organization that differs, renamed perhaps, isn't another login.
-        (!named.is_empty() && !named.eq_ignore_ascii_case(expected)).then_some(false)
+        (!named.is_empty()).then(|| named.eq_ignore_ascii_case(expected))
     }
 
     /// Optional display metadata is fetched once per login, separately from

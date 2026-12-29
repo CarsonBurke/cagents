@@ -1247,8 +1247,12 @@ async fn the_service_settles_records_that_disagree_again() {
     ));
     assert_eq!(settled_at(), None);
 
-    // Confirmed again, without anyone signing in.
+    // Confirmed again, without anyone signing in, whatever its organization
+    // is called by now.
     service_names(ME);
+    change_state(&root, "claude", |state| {
+        state["profile"]["organization"]["uuid"] = json!("00000000-0000-4000-8000-000000000002");
+    });
     let confirmed = read().await;
     assert!(super::super::resets::may_act_for(
         Some(&confirmed),
