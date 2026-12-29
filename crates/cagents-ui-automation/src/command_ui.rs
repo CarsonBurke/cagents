@@ -1227,10 +1227,7 @@ fn run_label(run: &RunSummary) -> String {
     if let Some(line) = typed.lines().map(str::trim).find(|line| !line.is_empty()) {
         return line.to_owned();
     }
-    run.project.file_name().map_or_else(
-        || run.project.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    )
+    crate::workspace_model::repository_display_name(&run.project, None)
 }
 
 fn error_text<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a, Action> {

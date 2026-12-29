@@ -533,6 +533,34 @@ fn a_command_refused_for_want_of_a_project_offers_to_open_one() {
     assert!(matches!(ways[1], (_, Action::Back)));
 }
 
+/// A Git project's key is its repository's `.git` folder, which nobody opened.
+#[test]
+fn a_refusal_names_a_project_by_its_folder() {
+    let (closed, _, _) = refusal(
+        &RunError::ProjectClosed {
+            project: "/work/app/.git".into(),
+        },
+        &[],
+    );
+    assert_eq!(closed, "/work/app isn't open in cagents.");
+    let shared = RunError::AmbiguousRepository {
+        repository: GitHubRepoKey {
+            host: "github.com".into(),
+            port: None,
+            owner: "acme".into(),
+            name: "app".into(),
+        },
+        projects: vec!["/work/app/.git".into(), "/work/notes".into()],
+    };
+    let (_, _, ways) = refusal(&shared, &[]);
+    assert_eq!(ways[0].0, "/work/app");
+    assert!(
+        matches!(&ways[0].1, Action::InProject(project) if project == Path::new("/work/app/.git")),
+        "it still runs by the project's key"
+    );
+    assert_eq!(ways[1].0, "/work/notes");
+}
+
 #[test]
 fn choosing_a_command_that_needs_nothing_starts_it_in_the_palette() {
     let tidy = summary("Tidy up", Accepts::Nothing, None);
