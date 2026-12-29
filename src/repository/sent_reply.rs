@@ -215,7 +215,9 @@ impl ReviewAnswer {
             | Self::MatchedRemote(_)
             | Self::Picture(_)
             | Self::Activity(_)
-            | Self::FailedLog(_)) => answer,
+            | Self::FailedLog(_)
+            | Self::IssuePage(_)
+            | Self::Issue(_)) => answer,
         }
     }
 }

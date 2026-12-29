@@ -104,6 +104,7 @@ impl Cagents {
                 .into();
         let side = side.map(move |action| Message::PullRequestReview { card: id, action });
 
+        let in_review = move |action| Message::PullRequestReview { card: id, action };
         let mut main: Vec<Element<'a, Message>> = Vec::new();
         let file_panel_toggle = || {
             crate::ui_controls::icon_button(
@@ -111,6 +112,8 @@ impl Cagents {
                 match (collapsed, review.is_open()) {
                     (true, true) => "Show review files",
                     (false, true) => "Hide review files",
+                    (true, false) if review.shows_issues() => "Show issues",
+                    (false, false) if review.shows_issues() => "Hide issues",
                     (true, false) => "Show pull requests",
                     (false, false) => "Hide pull requests",
                 },
@@ -131,6 +134,19 @@ impl Cagents {
         review_controls.push(file_panel_toggle().into());
         if review.shows_description() {
             main.push(self.description_toolbar(id, review, collapsed, file_panel_toggle().into()));
+        } else if let Some(header) = review.issue_header(collapsed, modal_open) {
+            main.push(
+                widget::container(
+                    widget::row::with_capacity(2)
+                        .push(widget::container(header.map(in_review)).width(Length::Fill))
+                        .push(file_panel_toggle())
+                        .align_y(Alignment::Center),
+                )
+                .padding([0.0, design::TOOLBAR_INSET])
+                .height(design::HEADER_CONTENT_HEIGHT)
+                .align_y(Alignment::Center)
+                .into(),
+            );
         } else if let Some(toolbar) = repository_widget::selected_file_chrome_mapped_with(
             id,
             &pane.runtime,
@@ -150,6 +166,8 @@ impl Cagents {
         } else {
             let heading = if review.is_open() {
                 "Changes"
+            } else if review.shows_issues() {
+                "Issues"
             } else {
                 "Pull requests"
             };
@@ -168,7 +186,6 @@ impl Cagents {
             );
         }
         main.push(design::horizontal_rule());
-        let in_review = move |action| Message::PullRequestReview { card: id, action };
         if collapsed && review.is_open() {
             // The side panel's rows lead to these pages while it shows.
             if review.shows_description()
@@ -197,6 +214,15 @@ impl Cagents {
             let files = collapsed && answering.list.is_some();
             let page = review.description_page(above, page_width, answering, files);
             main.push(page.map(in_review));
+        } else if let Some(page) = review.issue_page(
+            if collapsed {
+                width
+            } else {
+                width - panel_width
+            },
+            modal_open,
+        ) {
+            main.push(page.map(in_review));
         } else if review.selected().is_some() {
             main.push(
                 repository_widget::view_with_review(
@@ -215,8 +241,13 @@ impl Cagents {
         } else {
             let explain = self.review_explained_in_main_area(id, collapsed);
             let (prompt, link) = review_placeholder(review, explain);
+            let icon = if review.shows_issues() {
+                Icon::Issue
+            } else {
+                Icon::PullRequest
+            };
             let mut placeholder = vec![
-                Icon::PullRequest.handle().icon().size(24).into(),
+                icon.handle().icon().size(24).into(),
                 design::caption(prompt)
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .wrapping(iced::widget::text::Wrapping::Word)

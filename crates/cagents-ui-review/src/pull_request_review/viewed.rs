@@ -1199,9 +1199,9 @@ impl State {
 }
 
 impl Action {
-    /// What to say of the marks this answer refused, for a shell whose pane
-    /// closed before the answer came.
-    pub fn refused_marks(&self) -> Option<String> {
+    /// What to say of the marks, or the change to an issue, that this answer
+    /// refused, for a shell whose pane closed before the answer came.
+    pub fn refused(&self) -> Option<String> {
         let (number, said) = match self {
             Self::ViewedApplied {
                 number, results, ..
@@ -1218,6 +1218,7 @@ impl Action {
                 total,
                 ..
             } if shortfall.refused > 0 => (number, shortfall.summary(*total)),
+            Self::Issues(action) => return action.refused(),
             _ => return None,
         };
         Some(refused_in(*number, &said))

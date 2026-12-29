@@ -356,8 +356,8 @@ impl Cagents {
     ) -> Task<Message> {
         let action = {
             let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
-                // The pane closed before GitHub answered for marks made there.
-                if let Some(said) = action.refused_marks() {
+                // The pane closed before GitHub answered what was done there.
+                if let Some(said) = action.refused() {
                     self.status = Some(TransientNotice::warning(Raised::Asked, said));
                 }
                 return Task::none();
@@ -377,6 +377,7 @@ impl Cagents {
         };
         let reviewing = pane.review.is_open();
         let described = pane.review.shows_description();
+        let on_issue = pane.review.open_issue();
         let asked = matches!(
             &action,
             pull_request_review::Action::ShowDescription(_)
@@ -390,6 +391,7 @@ impl Cagents {
             action,
             pull_request_review::Action::Open(_)
                 | pull_request_review::Action::OpenNumber(_)
+                | pull_request_review::Action::Issues(pull_request_review::issues::Action::Open(_))
                 | pull_request_review::Action::Close
         ) {
             pane.pending_number = None;
@@ -465,8 +467,8 @@ impl Cagents {
         // A panel opened to go from the description to a file, or back, has
         // served its purpose where it leaves no room to read either.
         let chosen = narrow
-            && pane.review.is_open()
-            && (asked || described != pane.review.shows_description())
+            && ((pane.review.is_open() && (asked || described != pane.review.shows_description()))
+                || (on_issue != pane.review.open_issue() && pane.review.open_issue().is_some()))
             && pane.file_panel_collapsed == Some(false);
         // Hiding a review's files says nothing of the pull requests the panel
         // goes back to when that review closes.
@@ -494,6 +496,7 @@ impl Cagents {
             .selection_changed
             .or_else(|| dismissed_pending.then_some(None));
         let links = applied.open_urls;
+        let page = applied.open_page;
         let checkout = applied.checkout.and_then(|target| {
             pane.project(&self.sidebar_model)
                 .map(|project| (project, target))
@@ -510,6 +513,9 @@ impl Cagents {
         }
         if let Some(ask) = applied.ask_agent {
             tasks.push(self.ask_agent_about(card, ask));
+        }
+        if let Some(ask) = applied.ask_about_issue {
+            tasks.push(self.ask_agent_about_issue(card, ask));
         }
         if let Some(quote) = applied.ask_about {
             tasks.push(self.ask_agent_about_quote(card, quote));
@@ -549,6 +555,9 @@ impl Cagents {
             tasks.push(self.save_settings_task(false));
         }
         for url in links {
+            tasks.push(self.open_clicked_issue_or_link(Some(card), url));
+        }
+        if let Some(url) = page {
             tasks.push(self.open_clicked_link_from(Some(card), url));
         }
         if let Some((project, path)) = checkout_open {
@@ -934,6 +943,7 @@ fn attends(action: &pull_request_review::Action) -> bool {
         }
         Action::Description(action) => return !action.is_completion(),
         Action::Activity(action) => return !action.is_completion(),
+        Action::Issues(action) => return !action.is_completion(),
         Action::Discussion(action) => {
             return !matches!(
                 unfenced(action),

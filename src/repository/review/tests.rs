@@ -274,6 +274,18 @@ fn each_operation_runs_the_services_own_commands() {
             before: Some(HOSTILE.into()),
         },
         ReviewOperation::Picture(picture(&"a".repeat(40), "shots/--output=a.png")),
+        ReviewOperation::IssuePage {
+            repository: repository(),
+            open: true,
+            search: HOSTILE.into(),
+            cursor: Some(HOSTILE.into()),
+        },
+        ReviewOperation::Issue(key(9)),
+        ReviewOperation::SetIssueState {
+            repository: repository(),
+            issue_id: "I_9".into(),
+            state: crate::work::IssueState::NotPlanned,
+        },
     ];
     for operation in operations {
         let github = operation.repository().is_some();

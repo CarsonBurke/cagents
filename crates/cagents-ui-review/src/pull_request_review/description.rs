@@ -106,6 +106,7 @@ impl State {
             description.article.set_open(open);
         }
         self.activity.set_open(open);
+        self.issues.set_open(open);
     }
 
     /// Whether the pane shows the review's description, or another of its

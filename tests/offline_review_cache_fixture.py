@@ -247,6 +247,43 @@ class OfflineReviewCache(unittest.TestCase):
         self.assertEqual((again["status"], again["detailsUrl"].rsplit("/", 1)[1]), ("IN_PROGRESS", "1001"))
         self.assertFalse([check for check in checks if check["conclusion"] == "FAILURE"])
 
+    def test_issues_are_listed_read_answered_closed_and_reopened(self):
+        self.helper("--live", "--discussed")
+
+        def ask(query, *fields, check=True):
+            fields = [part for field in ("owner=OCTO-ORG", "name=Fixture-App", *fields) for part in ("-f", field)]
+            return self.gh_run("api", "graphql", "-f", f"query={query}", *fields, check=check)
+
+        def numbers(reply, connection):
+            return [node["number"] for node in connection(json.loads(reply.stdout)["data"])["nodes"]]
+
+        def read(number):
+            reply = ask("query CagentsIssue($owner:String!)", f"number={number}")
+            return json.loads(reply.stdout)["data"]["repository"]["issueOrPullRequest"]
+
+        def issues(data):
+            return data["repository"]["issues"]
+
+        self.assertEqual(numbers(ask("query CagentsIssues($owner:String!){states:OPEN}"), issues), [46, 44, 41])
+        self.assertEqual(numbers(ask("query CagentsIssues($owner:String!){states:CLOSED}"), issues), [38, 35])
+        for terms, found in (('is:open sort:created-desc "FRENCH" in:title', [41]),
+                             ("is:closed sort:created-desc author:sam-w", [35])):
+            reply = ask("query CagentsIssueSearch($searchText:String!){search(type:ISSUE,query:$searchText,",
+                        f"searchText=repo:octo-org/fixture-app is:issue {terms}")
+            self.assertEqual(numbers(reply, lambda data: data["search"]), found)
+        self.assertEqual(read(57), {"__typename": "PullRequest"})
+        self.assertEqual(ask("query CagentsIssue($owner:String!)", "number=999", check=False).returncode, 1)
+
+        ask("mutation($pullRequest:ID!,$body:String!){addComment(", "pullRequest=I_fixture41", "body=On it.")
+        ask("mutation($issue:ID!){closeIssue(input:{stateReason:NOT_PLANNED", "issue=I_fixture41")
+        issue = read(41)
+        self.assertEqual((issue["state"], issue["stateReason"], issue["comments"]["totalCount"]),
+                         ("CLOSED", "NOT_PLANNED", 3))
+        self.assertEqual([node["__typename"] for node in issue["timelineItems"]["nodes"]][-2:],
+                         ["IssueComment", "ClosedEvent"])
+        ask("mutation($issue:ID!){reopenIssue(", "issue=I_fixture41")
+        self.assertEqual((read(41)["state"], read(41)["stateReason"]), ("OPEN", None))
+
     def test_live_checkout_query_matches_the_existing_worktree_and_remote_branch(self):
         seed = json.loads(self.helper("--live").stdout)
         source = (GITHUB_SOURCE / "github/checkout.rs").read_text()

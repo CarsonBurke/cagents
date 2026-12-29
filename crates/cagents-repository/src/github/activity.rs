@@ -1,6 +1,7 @@
 //! What happened on a pull request and where it stands, beside its diff: its
 //! conversation, every check, and who and what it is linked to.
 use super::{authored::context, *};
+use crate::work::IssueState;
 use std::{collections::HashSet, sync::PoisonError};
 
 /// How much of the timeline one read brings, newest last.
@@ -115,7 +116,11 @@ pub enum Happened {
     Merged {
         into: String,
     },
-    Closed,
+    Closed {
+        /// What an issue was closed as, if GitHub says.
+        #[serde(default)]
+        state: Option<IssueState>,
+    },
     Reopened,
     Readied,
     Drafted,
@@ -131,11 +136,11 @@ pub enum Happened {
     Unknown,
 }
 
-fn text(node: &serde_json::Value, pointer: &str) -> Option<String> {
+pub(super) fn text(node: &serde_json::Value, pointer: &str) -> Option<String> {
     node.pointer(pointer)?.as_str().map(str::to_owned)
 }
 
-fn nodes<'a>(
+pub(super) fn nodes<'a>(
     of: &'a serde_json::Value,
     pointer: &str,
 ) -> impl Iterator<Item = &'a serde_json::Value> {
@@ -154,7 +159,7 @@ fn reviewer(node: &serde_json::Value) -> Option<String> {
 impl ActivityEntry {
     /// `None` for what isn't to be shown: a review still being written, or
     /// something that wasn't asked for.
-    fn decode(node: &serde_json::Value) -> Option<Self> {
+    pub(super) fn decode(node: &serde_json::Value) -> Option<Self> {
         let hidden = node["isMinimized"].as_bool().unwrap_or_default();
         let (mut by, mut at) = ("/actor/login", "/createdAt");
         let what = match node["__typename"].as_str()? {
@@ -198,7 +203,11 @@ impl ActivityEntry {
             "MergedEvent" => Happened::Merged {
                 into: text(node, "/mergeRefName")?,
             },
-            "ClosedEvent" => Happened::Closed,
+            "ClosedEvent" => Happened::Closed {
+                state: node["stateReason"]
+                    .as_str()
+                    .and_then(|reason| IssueState::of_github("CLOSED", Some(reason))),
+            },
             "ReopenedEvent" => Happened::Reopened,
             "ReadyForReviewEvent" => Happened::Readied,
             "ConvertToDraftEvent" => Happened::Drafted,

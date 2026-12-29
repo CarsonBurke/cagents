@@ -6,12 +6,12 @@ mod failed_check;
 use super::*;
 use crate::{
     github::{
-        FailedStep, GitHubLabel, Happened, Issue, PullRequestActivity, Reviewer, ReviewerAnswer,
-        merging::Against,
+        ActivityEntry, FailedStep, GitHubLabel, Happened, Issue, PullRequestActivity, Reviewer,
+        ReviewerAnswer, merging::Against,
     },
     github_markdown::{self, Article},
-    ui_controls::{ChecksSummary, ReferenceState, list_row},
-    work::CheckState,
+    ui_controls::{ChecksSummary, ReferenceKind, ReferenceState, list_row},
+    work::{CheckState, IssueState},
 };
 use jiff::Timestamp;
 
@@ -95,7 +95,7 @@ struct Check {
 }
 
 #[derive(Debug, PartialEq)]
-enum Row {
+pub(super) enum Row {
     /// A comment, or a review that says something.
     Said {
         id: String,
@@ -115,11 +115,11 @@ enum Row {
     },
 }
 
-fn someone(login: Option<&String>) -> String {
+pub(super) fn someone(login: Option<&String>) -> String {
     login.map_or_else(|| "Deleted account".to_owned(), Clone::clone)
 }
 
-fn counted(count: usize, one: &str, many: &str) -> String {
+pub(super) fn counted(count: usize, one: &str, many: &str) -> String {
     if count == 1 {
         format!("1 {one}")
     } else {
@@ -139,10 +139,14 @@ fn answered(state: &str) -> &'static str {
 
 /// The conversation as it is shown: neighbouring commits by one person are one
 /// line, as are neighbouring reviews that only comment on the changes, and a
-/// merge isn't followed by the closing it brings.
-fn rows(activity: &PullRequestActivity) -> Vec<Row> {
-    let mut rows: Vec<Row> = Vec::with_capacity(activity.entries.len());
-    let mut entries = activity.entries.iter().peekable();
+/// merge isn't followed by the closing it brings. `of` is what it happened to.
+pub(super) fn rows(entries: &[ActivityEntry], of: ReferenceKind) -> Vec<Row> {
+    let (closed, reopened) = match of {
+        ReferenceKind::Issue => (Icon::CompletedIssue, Icon::Issue),
+        _ => (Icon::ClosedPullRequest, Icon::PullRequest),
+    };
+    let mut rows: Vec<Row> = Vec::with_capacity(entries.len());
+    let mut entries = entries.iter().peekable();
     let mut merged = false;
     while let Some(entry) = entries.next() {
         let by = someone(entry.by.as_ref());
@@ -249,9 +253,18 @@ fn rows(activity: &PullRequestActivity) -> Vec<Row> {
                 merged = true;
                 (Icon::MergedPullRequest, format!("merged this into {into}"))
             }
-            Happened::Closed if merged => continue,
-            Happened::Closed => (Icon::ClosedPullRequest, "closed this".to_owned()),
-            Happened::Reopened => (Icon::PullRequest, "reopened this".to_owned()),
+            Happened::Closed { .. } if merged => continue,
+            Happened::Closed { state } => (
+                state.map_or(closed, |state| ReferenceState::Issue(state).icon()),
+                match state {
+                    Some(IssueState::Completed) => "closed this as completed",
+                    Some(IssueState::NotPlanned) => "closed this as not planned",
+                    Some(IssueState::Duplicate) => "closed this as a duplicate",
+                    Some(IssueState::Open) | None => "closed this",
+                }
+                .to_owned(),
+            ),
+            Happened::Reopened => (reopened, "reopened this".to_owned()),
             Happened::Readied => (
                 Icon::PullRequest,
                 "marked this as ready for review".to_owned(),
@@ -289,7 +302,7 @@ fn rows(activity: &PullRequestActivity) -> Vec<Row> {
 }
 
 /// `a`, `a and b`, `a, b and c`.
-fn listed(names: &[&str]) -> String {
+pub(super) fn listed(names: &[&str]) -> String {
     match names {
         [] => String::new(),
         [one] => (*one).to_owned(),
@@ -409,17 +422,17 @@ impl Check {
     }
 }
 
-fn quiet_caption<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, super::Action> {
+pub(super) fn quiet_caption<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, super::Action> {
     design::caption(text)
         .class(cosmic::theme::Text::Custom(design::muted_text))
         .into()
 }
 
-fn when<'a>(at: Option<Timestamp>) -> Option<Element<'a, super::Action>> {
+pub(super) fn when<'a>(at: Option<Timestamp>) -> Option<Element<'a, super::Action>> {
     at.map(|at| crate::ui_controls::time_caption(&crate::ui_controls::Calendar::now(), at))
 }
 
-fn tinted<'a>(
+pub(super) fn tinted<'a>(
     icon: Icon,
     size: u16,
     tone: fn(&cosmic::Theme) -> iced::Color,
@@ -487,12 +500,46 @@ impl Activity {
     }
 
     fn adopt(&mut self, read: Arc<PullRequestActivity>, repository: Option<&GitHubRepoKey>) {
-        self.rows = rows(&read);
+        self.rows = rows(&read.entries, ReferenceKind::PullRequest);
         self.checks = checks(&read, repository);
         self.forget_replaced_jobs();
         self.summary = ChecksSummary::of(self.checks.iter().filter_map(|check| check.state));
         self.read = Some(read);
     }
+}
+
+/// What the text of the comment `id` did.
+fn text_action(id: String, action: github_markdown::Action) -> super::Action {
+    super::Action::Activity(Action::Text(id, action))
+}
+
+/// Has the text of every comment among `entries` read into `texts`, and the
+/// others forgotten. Links in them are of the repository and checkout `at`.
+pub(super) fn read_texts(
+    texts: &mut HashMap<String, Article>,
+    entries: &[ActivityEntry],
+    blank: impl Fn() -> Article,
+    at: (&GitHubRepoKey, &Path),
+    did: fn(String, github_markdown::Action) -> super::Action,
+) -> ActionTask {
+    let mut before = std::mem::take(texts);
+    let mut reading = Vec::new();
+    for entry in entries {
+        let (Happened::Commented { id, body, .. } | Happened::Reviewed { id, body, .. }) =
+            &entry.what
+        else {
+            continue;
+        };
+        let mut text = before.remove(id).unwrap_or_else(&blank);
+        text.look_again();
+        let shown = id.clone();
+        reading.push(
+            text.show(body, Some(at.0), at.1)
+                .map(move |action| did(shown.clone(), action)),
+        );
+        texts.insert(id.clone(), text);
+    }
+    ActionTask::batch(reading)
 }
 
 impl State {
@@ -646,28 +693,13 @@ impl State {
         else {
             return ActionTask::none();
         };
-        let mut before = std::mem::take(&mut self.activity.texts);
-        let mut reading = Vec::new();
-        for entry in &read.entries {
-            let (Happened::Commented { id, body, .. } | Happened::Reviewed { id, body, .. }) =
-                &entry.what
-            else {
-                continue;
-            };
-            let mut text = before
-                .remove(id)
-                .unwrap_or_else(|| description.another(self.syntax_theme));
-            text.look_again();
-            let shown = id.clone();
-            reading.push(
-                text.show(body, Some(&target.repository), &target.worktree)
-                    .map(move |action| {
-                        super::Action::Activity(Action::Text(shown.clone(), action))
-                    }),
-            );
-            self.activity.texts.insert(id.clone(), text);
-        }
-        ActionTask::batch(reading)
+        read_texts(
+            &mut self.activity.texts,
+            &read.entries,
+            || description.another(self.syntax_theme),
+            (&target.repository, &target.worktree),
+            text_action,
+        )
     }
 
     /// Has the open pull request's activity be `activity`, its texts read at
@@ -849,105 +881,111 @@ impl State {
             );
         }
         for row in &activity.rows {
-            page = page.push(self.conversation_row(row, width));
+            page = page.push(conversation_row(row, &activity.texts, width, text_action));
         }
         page.max_width(design::READABLE_MEASURE + 2.0 * space::S)
             .into()
     }
+}
 
-    fn conversation_row<'a>(&'a self, row: &'a Row, width: f32) -> Element<'a, super::Action> {
-        match row {
-            Row::Said {
-                id,
-                by,
-                at,
-                answer,
-                url,
-            } => {
-                let said = self.activity.texts.get(id);
-                let unseen = said.and_then(|text| {
-                    if text.leaves_out() {
-                        Some("Parts written in HTML aren't shown.")
-                    } else {
-                        text.is_blank().then_some("No visible text")
+/// `row`, with the text it says from `texts`, whose actions `did_in` carries.
+pub(super) fn conversation_row<'a>(
+    row: &'a Row,
+    texts: &'a HashMap<String, Article>,
+    width: f32,
+    did_in: fn(String, github_markdown::Action) -> super::Action,
+) -> Element<'a, super::Action> {
+    match row {
+        Row::Said {
+            id,
+            by,
+            at,
+            answer,
+            url,
+        } => {
+            let said = texts.get(id);
+            let unseen = said.and_then(|text| {
+                if text.leaves_out() {
+                    Some("Parts written in HTML aren't shown.")
+                } else {
+                    text.is_blank().then_some("No visible text")
+                }
+            });
+            let unseen =
+                unseen.map(|said| widget::container(quiet_caption(said)).padding([0.0, space::S]));
+            let text = said.filter(|text| !text.is_blank()).map(|text| {
+                text.view(width - 2.0 * space::S)
+                    .map(move |action| did_in(id.clone(), action))
+            });
+            let head = widget::row::with_capacity(4)
+                .push(design::heading(by.as_str()))
+                .push_maybe(answer.map(quiet_caption))
+                .push(widget::Space::new().width(Length::Fill))
+                .push_maybe(when(*at).map(|at| {
+                    match url {
+                        // Its time leads to it, as on GitHub.
+                        Some(url) => widget::button::custom(at)
+                            .class(crate::sidebar::sidebar_button_style(false))
+                            .name(format!("Open what {by} said on GitHub"))
+                            .padding(0)
+                            .on_press(super::Action::OpenUrl(url.clone()))
+                            .into(),
+                        None => at,
                     }
-                });
-                let unseen = unseen
-                    .map(|said| widget::container(quiet_caption(said)).padding([0.0, space::S]));
-                let text = said.filter(|text| !text.is_blank()).map(|text| {
-                    text.view(width - 2.0 * space::S)
-                        .map(|action| super::Action::Activity(Action::Text(id.clone(), action)))
-                });
-                let head = widget::row::with_capacity(4)
-                    .push(design::heading(by.as_str()))
-                    .push_maybe(answer.map(quiet_caption))
-                    .push(widget::Space::new().width(Length::Fill))
-                    .push_maybe(when(*at).map(|at| {
-                        match url {
-                            // Its time leads to it, as on GitHub.
-                            Some(url) => widget::button::custom(at)
-                                .class(crate::sidebar::sidebar_button_style(false))
-                                .name(format!("Open what {by} said on GitHub"))
-                                .padding(0)
-                                .on_press(super::Action::OpenUrl(url.clone()))
-                                .into(),
-                            None => at,
-                        }
-                    }))
-                    .spacing(space::S)
-                    .align_y(Alignment::Center)
-                    .padding([0.0, space::S]);
-                widget::container(
-                    widget::column::with_capacity(3)
-                        .push(head)
-                        .push_maybe(text)
-                        .push_maybe(unseen)
-                        .spacing(space::XS)
+                }))
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .padding([0.0, space::S]);
+            widget::container(
+                widget::column::with_capacity(3)
+                    .push(head)
+                    .push_maybe(text)
+                    .push_maybe(unseen)
+                    .spacing(space::XS)
+                    .width(Length::Fill),
+            )
+            .padding([space::S, 0.0])
+            .width(Length::Fill)
+            .class(design::surface(
+                Some(design::raised),
+                [design::RADIUS_M; 4],
+                false,
+            ))
+            .into()
+        }
+        Row::Did {
+            icon,
+            by,
+            did,
+            at,
+            url,
+        } => {
+            let line = widget::row::with_capacity(3)
+                .push(tinted(
+                    *icon,
+                    design::COMPACT_ICON_SIZE,
+                    design::muted_icon_color,
+                ))
+                .push(
+                    design::caption(format!("{by} {did}"))
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                         .width(Length::Fill),
                 )
-                .padding([space::S, 0.0])
-                .width(Length::Fill)
-                .class(design::surface(
-                    Some(design::raised),
-                    [design::RADIUS_M; 4],
-                    false,
-                ))
-                .into()
-            }
-            Row::Did {
-                icon,
-                by,
-                did,
-                at,
-                url,
-            } => {
-                let line = widget::row::with_capacity(3)
-                    .push(tinted(
-                        *icon,
-                        design::COMPACT_ICON_SIZE,
-                        design::muted_icon_color,
-                    ))
-                    .push(
-                        design::caption(format!("{by} {did}"))
-                            .class(cosmic::theme::Text::Custom(design::muted_text))
-                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                            .width(Length::Fill),
-                    )
-                    .push_maybe(when(*at))
-                    .spacing(space::S)
-                    .align_y(Alignment::Center);
-                match url {
-                    Some(url) => widget::button::custom(line)
-                        .class(crate::sidebar::sidebar_button_style(false))
-                        .name(format!("{by} {did}. Open on GitHub"))
-                        .padding([space::XXS, space::S])
-                        .width(Length::Fill)
-                        .on_press(super::Action::OpenUrl(url.clone()))
-                        .into(),
-                    None => widget::container(line)
-                        .padding([space::XXS, space::S])
-                        .into(),
-                }
+                .push_maybe(when(*at))
+                .spacing(space::S)
+                .align_y(Alignment::Center);
+            match url {
+                Some(url) => widget::button::custom(line)
+                    .class(crate::sidebar::sidebar_button_style(false))
+                    .name(format!("{by} {did}. Open on GitHub"))
+                    .padding([space::XXS, space::S])
+                    .width(Length::Fill)
+                    .on_press(super::Action::OpenUrl(url.clone()))
+                    .into(),
+                None => widget::container(line)
+                    .padding([space::XXS, space::S])
+                    .into(),
             }
         }
     }
@@ -1018,7 +1056,7 @@ fn closes_view(issue: &Issue) -> Element<'static, super::Action> {
 }
 
 /// Each label with its colour, as quiet as what is said beside it.
-fn label_views(
+pub(super) fn label_views(
     labels: &[GitHubLabel],
 ) -> impl Iterator<Item = Element<'static, super::Action>> + use<'_> {
     labels.iter().map(|label| {
@@ -1052,7 +1090,7 @@ fn label_views(
 #[cfg(test)]
 pub(super) mod tests {
     use super::{super::test_support, *};
-    use crate::github::{ActivityEntry, RemoteValue};
+    use crate::github::RemoteValue;
 
     fn did(by: &str, what: Happened) -> ActivityEntry {
         ActivityEntry {
@@ -1080,46 +1118,34 @@ pub(super) mod tests {
         }
     }
 
-    fn activity(entries: Vec<ActivityEntry>) -> PullRequestActivity {
-        PullRequestActivity {
-            head_oid: "a".repeat(40),
-            labels: Vec::new(),
-            assignees: Vec::new(),
-            milestone: None,
-            reviewers: Vec::new(),
-            closes: Vec::new(),
-            checks: Vec::new(),
-            unlisted_checks: 0,
-            entries,
-            earlier: false,
-        }
-    }
-
     #[test]
     fn neighbouring_activity_of_one_person_is_one_line() {
-        let said = rows(&activity(vec![
-            did("ann", commit()),
-            did("ann", commit()),
-            did("ben", commit()),
-            did("cat", reviewed("COMMENTED", "", 1)),
-            did("cat", reviewed("COMMENTED", " ", 2)),
-            did("cat", reviewed("COMMENTED", "Read this first", 1)),
-            did("cat", reviewed("APPROVED", "", 0)),
-            did(
-                "ann",
-                Happened::Requested {
-                    reviewer: Some("dan".into()),
-                },
-            ),
-            did("ann", Happened::Requested { reviewer: None }),
-            did(
-                "ann",
-                Happened::Merged {
-                    into: "main".into(),
-                },
-            ),
-            did("ann", Happened::Closed),
-        ]))
+        let said = rows(
+            &[
+                did("ann", commit()),
+                did("ann", commit()),
+                did("ben", commit()),
+                did("cat", reviewed("COMMENTED", "", 1)),
+                did("cat", reviewed("COMMENTED", " ", 2)),
+                did("cat", reviewed("COMMENTED", "Read this first", 1)),
+                did("cat", reviewed("APPROVED", "", 0)),
+                did(
+                    "ann",
+                    Happened::Requested {
+                        reviewer: Some("dan".into()),
+                    },
+                ),
+                did("ann", Happened::Requested { reviewer: None }),
+                did(
+                    "ann",
+                    Happened::Merged {
+                        into: "main".into(),
+                    },
+                ),
+                did("ann", Happened::Closed { state: None }),
+            ],
+            ReferenceKind::PullRequest,
+        )
         .into_iter()
         .map(|row| match row {
             Row::Did { by, did, .. } => format!("{by} {did}"),
@@ -1202,7 +1228,10 @@ pub(super) mod tests {
         let (state, _) = test_support::state();
         let mut state = state.with_descriptions(true);
         drop(state.update(super::super::Action::Open(test_support::target(1))));
-        state.show_activity_now(activity(vec![did("ann", commit())]));
+        state.show_activity_now(PullRequestActivity {
+            entries: vec![did("ann", commit())],
+            ..nothing_said()
+        });
         for page in [Page::Checks, Page::Conversation, Page::Description] {
             drop(state.update(super::super::Action::ShowPage(2, page)));
             assert_eq!(

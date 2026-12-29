@@ -5,11 +5,11 @@
 use super::{answer_repository, predates_request};
 use cagents::chat_pictures::{CommittedPicture, Unread};
 use cagents::github::{
-    AddReviewThreadRequest, FailedStep, GitHubError, GitHubReviewApi, GitHubService,
-    ListPullRequestsRequest, PendingReview, PullRequest, PullRequestActivity, PullRequestComment,
-    PullRequestConversation, PullRequestFilePage, PullRequestFiles, PullRequestPage,
-    PullRequestReviewThread, ReplyToThreadRequest, ReviewContext, ReviewMutationOutcome,
-    ReviewRefresh, SubmitReviewRequest, SubmittedReview,
+    AddReviewThreadRequest, FailedStep, GitHubError, GitHubReviewApi, GitHubService, IssueDetail,
+    IssuePage, ListPullRequestsRequest, PendingReview, PullRequest, PullRequestActivity,
+    PullRequestComment, PullRequestConversation, PullRequestFilePage, PullRequestFiles,
+    PullRequestPage, PullRequestReviewThread, ReplyToThreadRequest, ReviewContext,
+    ReviewMutationOutcome, ReviewRefresh, SubmitReviewRequest, SubmittedReview,
     polling::{self, RateLimit},
     review_requests,
 };
@@ -38,11 +38,16 @@ pub type Transport =
 /// What a window says when its device's daemon predates reviewing pull
 /// requests, for a device named `device`.
 pub fn review_outdated(device: Option<&str>) -> String {
+    outdated(device, "review pull requests")
+}
+
+/// What a window says when its device's daemon is too old to `act`.
+fn outdated(device: Option<&str>, act: &str) -> String {
     match device {
         Some(device) => {
-            format!("{device} has an older cagents. Update {device} to review pull requests here.")
+            format!("{device} has an older cagents. Update {device} to {act} here.")
         }
-        None => "This device has an older cagents. Update it to review pull requests here.".into(),
+        None => format!("This device has an older cagents. Update it to {act} here."),
     }
 }
 
@@ -153,11 +158,17 @@ impl DeviceReview {
         {
             return Err(ReviewFailure::RateLimited(limit));
         }
+        let act = match &operation {
+            ReviewOperation::IssuePage { .. }
+            | ReviewOperation::Issue(_)
+            | ReviewOperation::SetIssueState { .. } => "work on issues",
+            _ => "review pull requests",
+        };
         let request = RepositoryRequest::Review {
             worktree: worktree.to_path_buf(),
             operation,
         };
-        let answer = self.answer(request);
+        let answer = self.answer(request, act);
         if let Some((host, resource)) = &budget {
             if let Some(limit) = rate_limit(&answer) {
                 self.paced(|| polling::pause(host, limit.with_resource(resource)));
@@ -170,13 +181,14 @@ impl DeviceReview {
         answer
     }
 
-    fn answer(&self, request: RepositoryRequest) -> Result<ReviewAnswer, ReviewFailure> {
+    fn answer(&self, request: RepositoryRequest, act: &str) -> Result<ReviewAnswer, ReviewFailure> {
         match (self.transport)(request).and_then(RepositoryReply::into_review) {
             Ok(answer) => answer,
             // A device that couldn't read the request predates it, so it
             // never ran.
-            Err(error) if predates_request(&error) => Err(ReviewFailure::Refused(review_outdated(
+            Err(error) if predates_request(&error) => Err(ReviewFailure::Refused(outdated(
                 self.device.as_deref(),
+                act,
             ))),
             // Any other unanswered request may have run.
             Err(error) => Err(ReviewFailure::Failed(error)),
@@ -409,6 +421,58 @@ impl GitHubReviewApi for DeviceReview {
             ReviewOperation::RerunFailedJobs {
                 repository: repository.clone(),
                 run,
+            },
+            cancellation,
+            answer!(Done),
+        )
+    }
+
+    fn issue_page(
+        &self,
+        repository: &GitHubRepoKey,
+        open: bool,
+        search: &str,
+        cursor: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> Result<IssuePage, GitHubError> {
+        self.forge(
+            ReviewOperation::IssuePage {
+                repository: repository.clone(),
+                open,
+                search: search.into(),
+                cursor: cursor.map(Into::into),
+            },
+            cancellation,
+            answer!(IssuePage),
+        )
+    }
+
+    fn issue(
+        &self,
+        repository: &GitHubRepoKey,
+        number: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<IssueDetail>, GitHubError> {
+        self.forge(
+            ReviewOperation::Issue(PullRequestKey::new(repository.clone(), number)?),
+            cancellation,
+            answer!(Issue),
+        )
+        .map(|issue| issue.map(|issue| *issue))
+    }
+
+    fn set_issue_state(
+        &self,
+        repository: &GitHubRepoKey,
+        id: &str,
+        state: cagents::work::IssueState,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
+        self.change(
+            ReviewOperation::SetIssueState {
+                repository: repository.clone(),
+                issue_id: id.into(),
+                state,
             },
             cancellation,
             answer!(Done),

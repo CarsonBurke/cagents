@@ -19,11 +19,11 @@ use super::*;
 use crate::chat_pictures::{CommittedPicture, Unread};
 use crate::github::polling::RateLimit;
 use crate::github::{
-    AddReviewThreadRequest, FailedStep, GitHubError, GitHubReviewApi, ListPullRequestsRequest,
-    PendingReview, PullRequest, PullRequestActivity, PullRequestComment, PullRequestConversation,
-    PullRequestFilePage, PullRequestFiles, PullRequestPage, PullRequestReviewThread,
-    ReplyToThreadRequest, ReviewContext, ReviewMutationOutcome, ReviewRefresh, SubmitReviewRequest,
-    SubmittedReview, review_requests,
+    AddReviewThreadRequest, FailedStep, GitHubError, GitHubReviewApi, IssueDetail, IssuePage,
+    ListPullRequestsRequest, PendingReview, PullRequest, PullRequestActivity, PullRequestComment,
+    PullRequestConversation, PullRequestFilePage, PullRequestFiles, PullRequestPage,
+    PullRequestReviewThread, ReplyToThreadRequest, ReviewContext, ReviewMutationOutcome,
+    ReviewRefresh, SubmitReviewRequest, SubmittedReview, review_requests,
 };
 use crate::github_identity::{GitHubRepoKey, PullRequestKey};
 
@@ -274,6 +274,21 @@ pub enum ReviewOperation {
         repository: GitHubRepoKey,
         run: u64,
     },
+    /// The repository's open or closed issues. Appended.
+    IssuePage {
+        repository: GitHubRepoKey,
+        open: bool,
+        search: String,
+        cursor: Option<String>,
+    },
+    /// One issue with its conversation. Appended.
+    Issue(PullRequestKey),
+    /// Closes or reopens an issue. Appended.
+    SetIssueState {
+        repository: GitHubRepoKey,
+        issue_id: String,
+        state: crate::work::IssueState,
+    },
 }
 
 /// A picture's file, as base64 text in JSON.
@@ -311,6 +326,10 @@ pub enum ReviewAnswer {
     Activity(Box<PullRequestActivity>),
     /// Appended.
     FailedLog(Vec<FailedStep>),
+    /// Appended.
+    IssuePage(IssuePage),
+    /// `None` where the number is a pull request's. Appended.
+    Issue(Option<Box<IssueDetail>>),
 }
 
 /// Why a [`ReviewOperation`] has no answer, keeping what the review tells
@@ -384,6 +403,7 @@ impl ReviewOperation {
             | Self::Files(key)
             | Self::Conversation(key)
             | Self::Activity(key)
+            | Self::Issue(key)
             | Self::PullRequest(key)
             | Self::MergeBase { key, .. }
             | Self::FilePage { key, .. }
@@ -406,7 +426,9 @@ impl ReviewOperation {
             | Self::SetFileViewed { repository, .. }
             | Self::SetFilesViewed { repository, .. }
             | Self::FailedLog { repository, .. }
-            | Self::RerunFailedJobs { repository, .. } => Some(repository),
+            | Self::RerunFailedJobs { repository, .. }
+            | Self::IssuePage { repository, .. }
+            | Self::SetIssueState { repository, .. } => Some(repository),
         }
     }
 
@@ -464,6 +486,7 @@ impl ReviewOperation {
             | Self::Files(key)
             | Self::Conversation(key)
             | Self::Activity(key)
+            | Self::Issue(key)
             | Self::PullRequest(key) => github(key.validate()),
             Self::MergeBase { key, base, head } => {
                 github(key.validate())?;
@@ -492,6 +515,17 @@ impl ReviewOperation {
                 text("search", query, MAX_CURSOR_BYTES)?;
                 cursor(page.as_deref())
             }
+            Self::IssuePage {
+                search,
+                cursor: page,
+                ..
+            } => {
+                if !search.is_empty() {
+                    text("search", search, MAX_CURSOR_BYTES)?;
+                }
+                cursor(page.as_deref())
+            }
+            Self::SetIssueState { issue_id, .. } => github(validate_node_id("issue_id", issue_id)),
             Self::PullRequestPage { cursor: page, .. }
             | Self::ReviewRequestPage { cursor: page, .. } => cursor(page.as_deref()),
             Self::StartReview {
@@ -636,6 +670,26 @@ impl ReviewOperation {
             Self::FailedLog { repository, job } => {
                 ReviewAnswer::FailedLog(api.failed_log(&repository, job, c)?)
             }
+            Self::IssuePage {
+                repository,
+                open,
+                search,
+                cursor,
+            } => ReviewAnswer::IssuePage(api.issue_page(
+                &repository,
+                open,
+                &search,
+                cursor.as_deref(),
+                c,
+            )?),
+            Self::Issue(key) => {
+                ReviewAnswer::Issue(api.issue(&key.repository, key.number, c)?.map(Box::new))
+            }
+            Self::SetIssueState {
+                repository,
+                issue_id,
+                state,
+            } => ReviewAnswer::Done(api.set_issue_state(&repository, &issue_id, state, c)?),
             Self::RerunFailedJobs { repository, run } => {
                 ReviewAnswer::Done(api.rerun_failed_jobs(&repository, run, c)?)
             }

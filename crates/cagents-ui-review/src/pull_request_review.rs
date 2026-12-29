@@ -123,6 +123,7 @@ mod description;
 pub mod discussion;
 pub mod discussion_ui;
 pub mod file_pages;
+pub mod issues;
 mod merging;
 mod more_menu;
 mod quotation;
@@ -353,6 +354,7 @@ pub enum Action {
     },
     Discussion(discussion_ui::Action),
     Activity(activity::Action),
+    Issues(issues::Action),
     SetSource(Option<ReviewSource>),
     Cached {
         generation: u64,
@@ -498,6 +500,7 @@ impl Action {
                 )
         ) || matches!(self, Self::Description(action) if action.is_completion())
             || matches!(self, Self::Activity(action) if action.is_completion())
+            || matches!(self, Self::Issues(action) if action.is_completion())
     }
 }
 
@@ -528,6 +531,8 @@ pub enum Effect {
     NextChange,
     PreviousChange,
     OpenUrl(Url),
+    /// The page on GitHub of what is open here, which opens there.
+    OpenPage(Url),
     Checkout(CheckoutTarget),
     OpenCheckout(PathBuf),
     /// Which pull request is under review changed; `None` after `Close`.
@@ -565,6 +570,8 @@ pub enum Effect {
     Steward(crate::steward_ui::Command),
     /// Put what the person wrote about it in an agent's chat.
     AskAgent(AgentAsk),
+    /// The same of an issue, answered with [`issues::Action::HandedOver`].
+    AskAboutIssue(IssueAsk),
     /// Put this quote of the open pull request in an agent's chat.
     AskAbout(String),
     /// Go through the list the pull request was opened from.
@@ -599,6 +606,19 @@ pub struct AgentAsk {
     pub text: String,
     /// What on the page they are about, quoted, if not all of it.
     pub about: Option<String>,
+}
+
+/// What a person has to say to an agent about an issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueAsk {
+    pub repository: GitHubRepoKey,
+    pub number: u64,
+    /// The issue's address, as [`PullRequestKey::issue_url`] writes it.
+    pub url: String,
+    /// The project's checkout, where a chat about it works.
+    pub worktree: PathBuf,
+    /// Their own words, which may be none.
+    pub text: String,
 }
 
 /// One row of the rendered tree: a directory or a file.
@@ -903,6 +923,8 @@ pub struct State {
     description: Option<description::Description>,
     /// What its other pages show.
     activity: activity::Activity,
+    /// The repository's issues, which the pane can list instead.
+    issues: issues::Issues,
     git: ReviewGit,
     /// Set by shells that list through this state rather than their own.
     source: Option<ReviewSource>,
@@ -1058,6 +1080,7 @@ impl State {
             description.restyle(theme);
         }
         self.activity.restyle(theme);
+        self.issues.restyle(theme);
     }
 
     fn adopt_cache(&mut self, snapshot: cache::Snapshot) {
@@ -1296,6 +1319,7 @@ impl State {
             landing: None,
             description: None,
             activity: activity::Activity::default(),
+            issues: issues::Issues::default(),
             git,
             source: None,
             list: ListState::Idle,
@@ -1400,9 +1424,11 @@ impl State {
         self.browser_lapse = None;
         self.open_error = None;
         self.host_ready_cache = None;
+        self.issues.clear();
         let closed = self.close();
         self.last_opened = None;
         match self.source {
+            Some(_) if self.issues.shown => ActionTask::batch([closed, self.load_issues(false)]),
             Some(_) => ActionTask::batch([closed, self.load_list()]),
             None => closed,
         }
@@ -1422,6 +1448,7 @@ impl State {
             if !self.browser_query.trim().is_empty() {
                 self.search_request.arm_catch_up(now);
             }
+            self.issues.arm_catch_up(now);
         }
         if self.target.is_some() {
             self.arm_review_catch_up(now);
@@ -1498,6 +1525,9 @@ impl State {
         let source = self.source.as_ref()?;
         let host = source.repository.authority();
         let host_ready = self.cached_host_ready(&host, wall_now, now);
+        if self.shows_issues() {
+            return self.issues.next_due(host_ready);
+        }
         let open = self.list_request.next_due(host_ready);
         let search = if self.search_request.loading || self.search_refresh_eligible() {
             self.search_request.next_due(host_ready)
@@ -1696,6 +1726,9 @@ pub struct AppliedRepositoryEffects {
     pub repository_tasks: Vec<iced::Task<crate::repository_widget::RepositoryAction>>,
     /// External URLs to open in the shell's browser or system opener.
     pub open_urls: Vec<Url>,
+    /// The page on GitHub to open there of what is open here, if any (last
+    /// wins).
+    pub open_page: Option<Url>,
     /// Pull-request checkout requested by the review, if any (last wins).
     pub checkout: Option<CheckoutTarget>,
     /// Existing checkout directory the user asked to open, if any (last wins).
@@ -1711,6 +1744,8 @@ pub struct AppliedRepositoryEffects {
     pub steward: Option<crate::steward_ui::Command>,
     /// What the person wants to ask an agent, if anything (last wins).
     pub ask_agent: Option<AgentAsk>,
+    /// What they want to ask one about an issue, if anything (last wins).
+    pub ask_about_issue: Option<IssueAsk>,
     /// The quote the person wants to ask an agent about, if any (last wins).
     pub ask_about: Option<String>,
     /// What the person did as they go through a list, if anything (last wins).
@@ -1743,6 +1778,7 @@ impl State {
         let mut applied = AppliedRepositoryEffects {
             repository_tasks: Vec::new(),
             open_urls: Vec::new(),
+            open_page: None,
             checkout: None,
             open_checkout: None,
             selection_changed: None,
@@ -1750,6 +1786,7 @@ impl State {
             merge: None,
             steward: None,
             ask_agent: None,
+            ask_about_issue: None,
             ask_about: None,
             triage: None,
             refused: None,
@@ -1813,6 +1850,7 @@ impl State {
                     }
                 }
                 Effect::OpenUrl(url) => applied.open_urls.push(url),
+                Effect::OpenPage(url) => applied.open_page = Some(url),
                 Effect::Checkout(target) => applied.checkout = Some(target),
                 Effect::OpenCheckout(path) => applied.open_checkout = Some(path),
                 Effect::SelectionChanged(number) => applied.selection_changed = Some(number),
@@ -1820,6 +1858,7 @@ impl State {
                 Effect::Merge(asked) => applied.merge = Some(asked),
                 Effect::Steward(command) => applied.steward = Some(command),
                 Effect::AskAgent(ask) => applied.ask_agent = Some(ask),
+                Effect::AskAboutIssue(ask) => applied.ask_about_issue = Some(ask),
                 Effect::AskAbout(quote) => applied.ask_about = Some(quote),
                 Effect::Triage(triage) => applied.triage = Some(triage),
                 Effect::Refused(said) => applied.refused = Some(said),
@@ -2153,6 +2192,7 @@ impl State {
             }
             Action::Discussion(action) => self.update_discussion(action),
             Action::Activity(action) => self.update_activity(action),
+            Action::Issues(action) => self.update_issues(action),
             Action::SetSource(source) => self.set_source(source),
             Action::BrowserFocused => self.refresh_if_due(Instant::now()),
             Action::LoadList => self.load_list(),
@@ -2646,6 +2686,7 @@ impl State {
             return ActionTask::none();
         }
         let closed = self.close();
+        self.leave_issues();
         self.opening = Some(number);
         self.last_opened = Some(number);
         self.open_error = None;
@@ -3041,6 +3082,7 @@ impl State {
             return ActionTask::none();
         }
         self.reset_target();
+        self.leave_issues();
         self.open_error = None;
         if let Some(index) = self.parked_discussions.iter().position(|(saved, _)| {
             saved.repository.same_repository(&target.repository)
@@ -3236,6 +3278,9 @@ impl State {
 
     fn refresh_if_due(&mut self, now: Instant) -> ActionTask {
         let _ = self.abandon_stuck_reads(now, REVIEW_LOAD_LIMIT);
+        if self.shows_issues() {
+            return self.refresh_issues_if_due(now);
+        }
         if self.target.is_none()
             && self.source.as_ref().is_some_and(|source| {
                 self.api
@@ -4988,6 +5033,9 @@ impl State {
                 .padding(space::M)
                 .into();
         };
+        if self.shows_issues() {
+            return self.issue_browser(modal_open);
+        }
         let host_limited = self
             .api
             .polling_rate_limit(&source.repository.authority())
@@ -5169,7 +5217,8 @@ impl State {
                 ListState::Idle | ListState::Loading | ListState::Failed(_) => None,
             }
         };
-        let controls = widget::column::with_capacity(4)
+        let controls = widget::column::with_capacity(5)
+            .push_maybe(self.list_switch(modal_open))
             .push(find)
             .push(
                 crate::ui_controls::field::select(
@@ -5184,19 +5233,14 @@ impl State {
             .spacing(space::S)
             .padding(space::M);
         let mut column = widget::column::with_children(vec![controls.into()]);
-        if let Ok(number) = query.trim_start_matches('#').parse::<u64>()
-            && number > 0
-        {
-            column = column.push(
-                widget::container(
-                    crate::ui_controls::button::secondary(format!("Open #{number}"))
-                        .on_press_maybe((!modal_open).then_some(Action::BrowserFenced {
-                            generation: self.browser_generation,
-                            action: Box::new(Action::OpenNumber(number)),
-                        })),
-                )
-                .padding([0.0, space::M]),
-            );
+        if let Some(number) = number_in(&query) {
+            column = column.push(opens_number(
+                number,
+                (!modal_open).then_some(Action::BrowserFenced {
+                    generation: self.browser_generation,
+                    action: Box::new(Action::OpenNumber(number)),
+                }),
+            ));
         }
         let mut column = column.push(list);
         let search_error =
@@ -5319,6 +5363,21 @@ impl State {
         .padding(Padding::from([space::XS, space::M]))
         .into()
     }
+}
+
+/// The number a search is for, as `41` or `#41`.
+fn number_in(query: &str) -> Option<u64> {
+    let number = query.trim().trim_start_matches('#').parse::<u64>().ok()?;
+    (number > 0).then_some(number)
+}
+
+/// What opens `number` whether or not a list has it.
+fn opens_number<'a>(number: u64, press: Option<Action>) -> Element<'a, Action> {
+    widget::container(
+        crate::ui_controls::button::secondary(format!("Open #{number}")).on_press_maybe(press),
+    )
+    .padding([0.0, space::M])
+    .into()
 }
 
 /// Why the browser may not ask GitHub now, if the host's budget forbids it.
@@ -5536,6 +5595,7 @@ fn browser_row<'a>(
         facts.push((Cow::Borrowed(label), tone));
     }
     BrowserRow {
+        opens: "Review pull request",
         number: pull_request.number,
         title: &pull_request.title,
         glyph,
@@ -5572,6 +5632,7 @@ fn request_row<'a>(
         facts.push((Cow::Borrowed(label), Some(design::warning_text)));
     }
     BrowserRow {
+        opens: "Review pull request",
         number: entry.number,
         title: &entry.title,
         glyph: crate::ui_controls::pull_request_state_glyph(Some(state), ROW_ICON_SIZE),
@@ -5584,6 +5645,8 @@ fn request_row<'a>(
 
 /// What a row of the browser shows, whichever read it came from.
 struct BrowserRow<'a> {
+    /// What a press does, for its name.
+    opens: &'static str,
     number: u64,
     title: &'a str,
     glyph: Element<'a, Action>,
@@ -5596,6 +5659,7 @@ struct BrowserRow<'a> {
 impl<'a> BrowserRow<'a> {
     fn view(self, on_press: Option<Action>) -> Element<'a, Action> {
         let Self {
+            opens,
             number,
             title,
             glyph,
@@ -5650,8 +5714,8 @@ impl<'a> BrowserRow<'a> {
                 button::custom(content)
                     .class(sidebar_button_style(selected))
                     .name(match status {
-                        Some(status) => format!("Review pull request #{number} {title}, {status}"),
-                        None => format!("Review pull request #{number} {title}"),
+                        Some(status) => format!("{opens} #{number} {title}, {status}"),
+                        None => format!("{opens} #{number} {title}"),
                     })
                     .selected(selected)
                     .current(selected)
@@ -6215,6 +6279,12 @@ pub struct ScriptedApi {
     pub merge_base_calls: std::sync::atomic::AtomicUsize,
     pub search_pages: std::sync::Mutex<std::collections::VecDeque<PullRequestPage>>,
     pub searches: std::sync::Mutex<Vec<(String, Option<String>)>>,
+    /// Pages of issues, in the order they are answered with.
+    pub issue_pages: std::sync::Mutex<std::collections::VecDeque<crate::github::IssuePage>>,
+    /// Whether open ones were asked for, the search and the cursor.
+    pub issue_reads: std::sync::Mutex<Vec<(bool, String, Option<String>)>>,
+    /// Every issue there is; any other number is a pull request's.
+    pub issues: std::sync::Mutex<Vec<crate::github::IssueDetail>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -6239,12 +6309,66 @@ impl ScriptedApi {
             merge_base_calls: Default::default(),
             search_pages: Default::default(),
             searches: Default::default(),
+            issue_pages: Default::default(),
+            issue_reads: Default::default(),
+            issues: Default::default(),
         }
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl GitHubReviewApi for ScriptedApi {
+    fn issue_page(
+        &self,
+        _repository: &GitHubRepoKey,
+        open: bool,
+        search: &str,
+        cursor: Option<&str>,
+        _cancellation: &CancellationToken,
+    ) -> Result<crate::github::IssuePage, crate::github::GitHubError> {
+        self.issue_reads
+            .lock()
+            .unwrap()
+            .push((open, search.to_owned(), cursor.map(str::to_owned)));
+        Ok(self
+            .issue_pages
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(crate::github::IssuePage {
+                issues: Vec::new(),
+                next_cursor: None,
+            }))
+    }
+
+    fn issue(
+        &self,
+        _repository: &GitHubRepoKey,
+        number: u64,
+        _cancellation: &CancellationToken,
+    ) -> Result<Option<crate::github::IssueDetail>, crate::github::GitHubError> {
+        let issues = self.issues.lock().unwrap();
+        Ok(issues
+            .iter()
+            .find(|issue| issue.issue.number == number)
+            .cloned())
+    }
+
+    fn set_issue_state(
+        &self,
+        _repository: &GitHubRepoKey,
+        id: &str,
+        state: crate::work::IssueState,
+        _cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, crate::github::GitHubError> {
+        for issue in self.issues.lock().unwrap().iter_mut() {
+            if issue.id == id {
+                issue.issue.state = state;
+            }
+        }
+        Ok(ReviewMutationOutcome::Applied(()))
+    }
+
     fn search_pull_requests(
         &self,
         _repository: &GitHubRepoKey,

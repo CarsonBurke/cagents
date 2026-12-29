@@ -36,6 +36,7 @@ mod command_context;
 mod conditional;
 mod failing_checks;
 pub mod issue_status;
+mod issues;
 pub mod merging;
 mod numbered;
 mod objections;
@@ -55,6 +56,7 @@ pub use branch_heads::{BRANCH_HEAD_BATCH, BranchHead, BranchPullRequest};
 pub use check_logs::{FailedStep, LogPart, names_a_problem};
 pub use conditional::{ProbeOutcome, ProbeState, Revalidation, checks_settling, issues_probe_path};
 pub use failing_checks::{BROWSING_CHECKS_WAIT, REFRESH_CHECKS_WAIT};
+pub use issues::{IssueDetail, IssuePage, ListedIssue};
 pub use numbered::{Issue, Numbered, PULL_REQUEST_CHECKS_BATCH, PULL_REQUEST_NUMBER_BATCH};
 pub use objections::{Objection, asked_for_changes};
 pub use review_batches::VIEWED_BATCH_SIZE;
@@ -1574,6 +1576,47 @@ pub trait GitHubReviewApi: Send + Sync {
     ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
         Err(GitHubError::Inspection(
             "Running checks again is unavailable with this review service".into(),
+        ))
+    }
+
+    /// The open issues of `repository`, or the closed ones, that match `search`
+    /// where it says anything.
+    fn issue_page(
+        &self,
+        _repository: &GitHubRepoKey,
+        _open: bool,
+        _search: &str,
+        _cursor: Option<&str>,
+        _cancellation: &CancellationToken,
+    ) -> Result<IssuePage, GitHubError> {
+        Err(GitHubError::Inspection(
+            "Issues are unavailable with this review service".into(),
+        ))
+    }
+
+    /// An issue with its conversation, or `None` where `number` is a pull
+    /// request's.
+    fn issue(
+        &self,
+        _repository: &GitHubRepoKey,
+        _number: u64,
+        _cancellation: &CancellationToken,
+    ) -> Result<Option<IssueDetail>, GitHubError> {
+        Err(GitHubError::Inspection(
+            "Issues are unavailable with this review service".into(),
+        ))
+    }
+
+    /// Closes the issue with the ID `id` as `state` says, or reopens it.
+    fn set_issue_state(
+        &self,
+        _repository: &GitHubRepoKey,
+        _id: &str,
+        _state: crate::work::IssueState,
+        _cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
+        Err(GitHubError::Inspection(
+            "Issues are unavailable with this review service".into(),
         ))
     }
 
@@ -3669,6 +3712,36 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
         self.rerun_failed_jobs_of(repository, run, cancellation)
+    }
+
+    fn issue_page(
+        &self,
+        repository: &GitHubRepoKey,
+        open: bool,
+        search: &str,
+        cursor: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> Result<IssuePage, GitHubError> {
+        self.issues_page(repository, open, search, cursor, cancellation)
+    }
+
+    fn issue(
+        &self,
+        repository: &GitHubRepoKey,
+        number: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<IssueDetail>, GitHubError> {
+        self.issue_detail(repository, number, cancellation)
+    }
+
+    fn set_issue_state(
+        &self,
+        repository: &GitHubRepoKey,
+        id: &str,
+        state: crate::work::IssueState,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
+        self.change_issue_state(repository, id, state, cancellation)
     }
 
     fn start_review(

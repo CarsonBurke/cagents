@@ -3660,7 +3660,7 @@ fn first_line(body: &str) -> Option<String> {
     Some(cut)
 }
 
-fn is_blank(text: &text_editor::Content<cosmic::Renderer>) -> bool {
+pub(super) fn is_blank(text: &text_editor::Content<cosmic::Renderer>) -> bool {
     text.text().trim().is_empty()
 }
 
@@ -3709,7 +3709,7 @@ pub(crate) const READ_ONLY_UNTIL_ANSWERED: &str = "Read only until GitHub answer
 const REVIEW_POPUP_OFFSET: f32 = 30.0;
 const REVIEW_POPUP_WIDTH: f32 = 380.0;
 /// A few lines, for an answer in a sentence or two.
-const COMMENT_BOX_HEIGHT: f32 = 72.0;
+pub(super) const COMMENT_BOX_HEIGHT: f32 = 72.0;
 
 /// Why a comment can't be put on the latest changes.
 fn not_listed(path: &str) -> String {
@@ -3861,22 +3861,22 @@ pub(super) const SEND_KEYS: &str = if cfg!(target_os = "macos") {
 
 /// `editor`, in which [`SEND_KEYS`] ask for `action`, and do nothing while
 /// there is none.
-fn sends<'a>(
-    editor: crate::ui_controls::field::TextEditor<'a, Action>,
-    action: Option<Action>,
+pub(super) fn sends<'a, Message: Clone + 'static>(
+    editor: crate::ui_controls::field::TextEditor<'a, Message>,
+    action: Option<Message>,
     selected: bool,
-) -> crate::ui_controls::field::TextEditor<'a, Action> {
+) -> crate::ui_controls::field::TextEditor<'a, Message> {
     editor.key_binding(move |press| {
         comment_key_binding_for(press, action.as_ref(), selected, cfg!(target_os = "macos"))
     })
 }
 
-fn comment_key_binding_for(
+fn comment_key_binding_for<Message: Clone>(
     press: text_editor::KeyPress,
-    action: Option<&Action>,
+    action: Option<&Message>,
     selected: bool,
     macos: bool,
-) -> Option<text_editor::Binding<Action>> {
+) -> Option<text_editor::Binding<Message>> {
     use iced::keyboard::{Key, key::Named};
     if matches!(press.key, Key::Named(Named::Enter))
         && press.modifiers.command()

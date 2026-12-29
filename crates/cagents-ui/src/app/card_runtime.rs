@@ -483,7 +483,7 @@ pub(super) fn narrow_review(width: f32) -> bool {
 /// single page, with its files beneath its description.
 pub(super) fn review_files_collapsed(pane: &PullRequestPane, width: f32) -> bool {
     pane.file_panel_collapsed.unwrap_or(
-        pane.review.is_open()
+        (pane.review.is_open() || pane.review.open_issue().is_some())
             && (narrow_review(width)
                 || (pane.from_candidates.is_some() && pane.review.shows_description())),
     )
@@ -500,6 +500,7 @@ pub(super) fn review_placeholder(
 ) -> (&str, Option<&Url>) {
     match review.unavailable() {
         (Some(reason), link) if explain && review.source().is_none() => (reason, link),
+        _ if review.shows_issues() => ("Select an issue", None),
         _ => ("Select a pull request", None),
     }
 }

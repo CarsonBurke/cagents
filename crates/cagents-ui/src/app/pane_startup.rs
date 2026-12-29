@@ -1971,7 +1971,60 @@ impl Cagents {
         {
             return self.review_pull_request(project, key.number, false);
         }
+        self.open_clicked_issue_or_link(source, url)
+    }
+
+    /// Opens a clicked link, one to an issue of a project that is open here in
+    /// that project's pull request pane, under the same conditions. A number
+    /// written without saying of what is linked as an issue's, and the pane
+    /// opens the pull request where it is one's.
+    pub(super) fn open_clicked_issue_or_link(
+        &mut self,
+        source: Option<CardId>,
+        url: Url,
+    ) -> Task<Message> {
+        if self.clicked_link_gesture().is_none()
+            && let Ok(key) = crate::github_identity::PullRequestKey::from_issue_url(url.as_str())
+            && let Some(project) = self.reviewable_project(&key.repository)
+        {
+            return self.read_issue(source, project, key.number);
+        }
         self.open_clicked_link_from(source, url)
+    }
+
+    /// Shows issue `number` of `project` in the pull request pane it was
+    /// clicked in, or else in the project's.
+    fn read_issue(
+        &mut self,
+        source: Option<CardId>,
+        project: ProjectId,
+        number: u64,
+    ) -> Task<Message> {
+        if self.refuse_project_elsewhere(project) {
+            return Task::none();
+        }
+        let Some(repository) = self
+            .sidebar_model
+            .project(project)
+            .map(|project| project.repository.clone())
+        else {
+            return Task::none();
+        };
+        let clicked_in = source.filter(|card| {
+            matches!(self.cards.get(card), Some(CardRuntime::PullRequests(pane))
+                if pane.project(&self.sidebar_model) == Some(project))
+        });
+        let (card, created) = match clicked_in.or_else(|| self.pull_requests_card(&repository)) {
+            Some(card) => (card, Task::none()),
+            None => self.add_pull_requests_card(repository),
+        };
+        let focus = cosmic::task::message(Message::FocusCard(card));
+        let bound = self.ensure_pull_request_source(card);
+        let open = self.apply_pull_request_review(
+            card,
+            pull_request_review::Action::Issues(pull_request_review::issues::Action::Open(number)),
+        );
+        Task::batch([created, focus, bound, open])
     }
 
     /// The link gesture held with a click: Ctrl on Linux, Command on macOS,

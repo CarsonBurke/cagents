@@ -699,6 +699,14 @@ the next one listed there instead, whichever project it is in, and Candidates
 keeps its order meanwhile. There, `Enter` sends what you write to the agent that
 made it.
 
+**Issues**, above the list, shows the project's issues there instead, open or
+closed, and finds them by title or `@author`. Choosing one shows it with its
+conversation, where you can comment on it, close it as completed or as not
+planned, or reopen it. **Ask an agent** puts what you wrote in a chat instead,
+beneath the issue's address, for you to send. A link to an issue of a project you have open leads here
+too, such as one a pull request closes. A comment you haven't posted is kept
+until you close cagents.
+
 A pull request opens on its description. Its start is shown whole, and so are the
 section that says what changes, under a heading such as **What changes** or
 **Summary**, and any of a few lines of text. A longer one is a single line, the
@@ -777,8 +785,8 @@ or submit a review until GitHub answers again.
   it on.
 - **Open pull request** in a worktree's menu opens that worktree's pull request
   here.
-- Settings → Browser & links → **Open pull requests in** switches rows and that
-  menu back to plain links.
+- Settings → Browser & links → **Open pull requests in** switches rows, links to
+  issues and that menu back to plain links.
 
 The header names the pull request and holds its whole-PR controls; the title,
 author, and branches read in full beneath it, with the viewed progress beside

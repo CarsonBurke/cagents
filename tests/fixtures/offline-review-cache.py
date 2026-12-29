@@ -510,13 +510,34 @@ def talk_about(pr, config):
     pr["fixtureAssignees"] = ["octocat"]
     pr["fixtureRequested"] = ["hubot"]
     pr["body"] += "\nCloses #41\n"
-    write(config / "fixture-forge-issues.json", json.dumps([{
-        "number": 41, "url": f"{REMOTE}/issues/41", "title": "French visitors see the English page",
-        "state": "OPEN", "updatedAt": at(0), "author": {"login": "marie-l"}}], indent=1) + "\n")
 
-    def said(number, login, minute, body):
+    def said(number, login, minute, body, on=pr["url"]):
         return {"id": f"IC_fixture{number}", "author": {"login": login}, "body": body, "createdAt": at(minute),
-                "url": f"{pr['url']}#issuecomment-{number}"}
+                "url": f"{on}#issuecomment-{number}"}
+
+    def issue(number, title, login, minute, **more):
+        return {"id": f"I_fixture{number}", "number": number, "url": f"{REMOTE}/issues/{number}", "title": title,
+                "state": "OPEN", "createdAt": at(minute), "updatedAt": at(minute), "author": {"login": login}, **more}
+
+    page = f"{REMOTE}/issues/41"
+    write(config / "fixture-forge-issues.json", json.dumps([
+        issue(41, "French visitors see the English page", "marie-l", 0, labels=pr["labels"],
+              fixtureAssignees=["octocat"],
+              body="Opening the home page with `Accept-Language: fr` shows English when someone English came first.\n\n"
+                   "1. Clear the cache\n2. Open `/` in English\n3. Open `/` in French\n\n"
+                   "The third step should be **Bonjour**.",
+              fixtureComments=[
+                  said(11, "octocat", 1, "The cache key leaves out the locale. #57 adds it.", page),
+                  said(12, "marie-l", 3, "Thanks! It happens for `de` too.", page)],
+              fixtureTimeline=[
+                  {"__typename": "ClosedEvent", "actor": {"login": "hubot"}, "createdAt": at(4), "stateReason": "COMPLETED"},
+                  {"__typename": "ReopenedEvent", "actor": {"login": "marie-l"}, "createdAt": at(5)}]),
+        issue(44, "Say how long an entry is kept", "hubot", 6, labels=pr["labels"][1:]),
+        issue(46, "Cached pages keep a header that names the visitor's own region, even after they choose another "
+                  "language in the settings", "sam-w", 8),
+        issue(38, "Clear the cache from the command line", "octocat", 0, state="CLOSED", stateReason="COMPLETED"),
+        issue(35, "Keep the cache in Redis", "sam-w", 0, state="CLOSED", stateReason="NOT_PLANNED"),
+    ], indent=1) + "\n")
 
     pr["fixtureComments"] = [
         said(1, "marie-l", 20, "I can still get the English page when the header is `fr-CA`. Does the key hold "
