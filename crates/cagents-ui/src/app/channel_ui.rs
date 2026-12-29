@@ -4752,9 +4752,8 @@ impl Cagents {
             // regardless of how many unnamed channels it contains.
             let primary_branch = primary_branch_name(project);
             let unnamed = default_channel_title(Some(project));
-            // Only a channel with an explicit checkout needs the index.
-            // Share it among the project's channels, so status refreshes
-            // never walk all worktrees once per channel.
+            // Shared by the project's channels that have a checkout, so none
+            // walks all its worktrees alone.
             let mut worktree_paths = None;
             let mut index = 0;
             // Built in the durable vector's own order, which is the registry's
@@ -4881,24 +4880,7 @@ impl Cagents {
                     .filter(|_| unread)
                     .map(|preview| &preview.text);
                 let linked = channel.checkout.as_deref().and_then(|checkout| {
-                    let paths = worktree_paths.get_or_insert_with(|| {
-                        project
-                            .worktrees
-                            .iter()
-                            .enumerate()
-                            .map(|(index, row)| (row.path.as_path(), (index, row)))
-                            .collect::<HashMap<_, _>>()
-                    });
-                    std::iter::once(checkout)
-                        .chain(
-                            self.known_worktree_roots
-                                .aliases(checkout)
-                                .iter()
-                                .map(PathBuf::as_path),
-                        )
-                        .filter_map(|candidate| paths.get(candidate))
-                        .min_by_key(|(index, _)| *index)
-                        .map(|(_, row)| *row)
+                    self.project_worktree_at(project, checkout, &mut worktree_paths)
                 });
                 let checkout_listed = linked.is_some();
                 let checkout_birth = linked.and_then(SidebarWorktree::checkout_birth_time);

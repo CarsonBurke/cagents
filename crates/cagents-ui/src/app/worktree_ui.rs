@@ -958,6 +958,26 @@ impl WorktreePathIndex {
                 })
         })
     }
+
+    /// The first of `project`'s worktrees at one of `paths`.
+    fn first_worktree_at<'a, 'p>(
+        &self,
+        project: &'a SidebarProject,
+        paths: impl Iterator<Item = &'p Path>,
+    ) -> Option<&'a SidebarWorktree> {
+        let places = paths.flat_map(|path| {
+            let rows = self.rows(path).iter();
+            rows.filter(|(listed, _)| *listed == project.id)
+                .filter_map(|row| self.places.get(row).copied())
+                // A relocated project's main checkout is also filed under
+                // the project's key, where no worktree is.
+                .filter(move |place| {
+                    let row = project.worktrees.get(*place);
+                    row.is_some_and(|row| row.path == path)
+                })
+        });
+        project.worktrees.get(places.min()?)
+    }
 }
 
 /// The deepest worktree of `projects`, or of the one `within` names, that
@@ -2691,6 +2711,41 @@ impl Cagents {
             let scanned = scan_worktrees_holding(projects, within, directory);
             assert_eq!(ids(found), ids(scanned), "{directory:?}");
         }
+        found
+    }
+
+    /// The first of `project`'s worktrees at `checkout` or at a path known to
+    /// lead there. The channels' rows ask on every projection, one after
+    /// another, so while the rows differ from those last indexed the caller's
+    /// `listed` keeps the project's paths between them.
+    pub(super) fn project_worktree_at<'a>(
+        &'a self,
+        project: &'a SidebarProject,
+        checkout: &Path,
+        listed: &mut Option<HashMap<&'a Path, usize>>,
+    ) -> Option<&'a SidebarWorktree> {
+        let aliases = self.known_worktree_roots.aliases(checkout);
+        let paths = || std::iter::once(checkout).chain(aliases.iter().map(PathBuf::as_path));
+        let mut scan = || {
+            let listed = listed.get_or_insert_with(|| {
+                let rows = project.worktrees.iter().enumerate();
+                rows.map(|(place, row)| (row.path.as_path(), place))
+                    .collect()
+            });
+            let place = paths().filter_map(|path| listed.get(path)).min()?;
+            project.worktrees.get(*place)
+        };
+        let index = &self.worktree_paths;
+        if !index.describes(&self.known_worktree_roots, &self.sidebar_model.projects) {
+            return scan();
+        }
+        let found = index.first_worktree_at(project, paths());
+        #[cfg(all(test, debug_assertions))]
+        assert_eq!(
+            found.map(|row| row.id),
+            scan().map(|row| row.id),
+            "{checkout:?}"
+        );
         found
     }
 

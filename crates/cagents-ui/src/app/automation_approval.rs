@@ -1080,8 +1080,8 @@ impl Cagents {
             .iter()
             .map(|project| project.repository.clone())
             .collect();
-        repositories.sort_unstable();
-        repositories.dedup();
+        repositories.sort_unstable_by(|one, other| one.as_os_str().cmp(other.as_os_str()));
+        repositories.dedup_by(|one, other| one.as_os_str() == other.as_os_str());
         repositories
     }
 
@@ -1452,15 +1452,20 @@ impl Cagents {
         let projects = &self.sidebar_model.projects;
         (!projects.is_empty() || state.command_changes > 0)
             && !state.read_for.as_ref().is_some_and(|(read, changes)| {
-                *changes == state.changes
-                    && projects
+                // As bytes, which `approval_repositories` tells them apart
+                // by: comparing paths walks their components.
+                let listed = |repository: &Path| {
+                    projects
                         .iter()
-                        .all(|project| read.binary_search(&project.repository).is_ok())
-                    && read.iter().all(|repository| {
-                        projects
-                            .iter()
-                            .any(|project| project.repository == *repository)
-                    })
+                        .any(|project| project.repository.as_os_str() == repository.as_os_str())
+                };
+                let was_read = |repository: &Path| {
+                    read.iter()
+                        .any(|read| read.as_os_str() == repository.as_os_str())
+                };
+                *changes == state.changes
+                    && projects.iter().all(|project| was_read(&project.repository))
+                    && read.iter().all(|repository| listed(repository))
             })
     }
 
