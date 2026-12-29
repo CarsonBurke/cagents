@@ -20,9 +20,26 @@ impl SkilledDraft {
     pub(super) fn keeps_its_skills_on(mut self, account: &AccountId) -> bool {
         self.launches
             .remove(account)
-            .and_then(|launch| discover_draft_skills(launch, true))
+            .and_then(|launch| {
+                let provider = launch.provider;
+                let mut there = draft_skills(launch, true)?;
+                let everywhere = self.skills.iter().filter(|skill| {
+                    chat::draft_commands::on_every_account(provider, &skill.name)
+                        && there.iter().all(|there| there.name != skill.name)
+                });
+                there.extend(everywhere.cloned().collect::<Vec<_>>());
+                Some(there)
+            })
             .is_some_and(|there| same_skills(&self.text, &self.skills, &there))
     }
+}
+
+/// Every skill a conversation launched as `launch` could name: those on disk,
+/// and those its provider listed there that are found nowhere on disk, such
+/// as a plugin's. As [`discover_draft_skills`] otherwise.
+fn draft_skills(launch: chat::Launch, refresh: bool) -> Option<Vec<chat::Skill>> {
+    let offered = discover_draft_commands(&launch, refresh).unwrap_or_default();
+    Some(offered.skills_with(discover_draft_skills(launch, refresh)?))
 }
 
 /// The skills a conversation launched as `launch` could name, or `None`
@@ -47,6 +64,36 @@ fn discover_draft_skills(launch: chat::Launch, refresh: bool) -> Option<Vec<chat
             tracing::warn!(%error, "the device's skills could not be read");
             None
         }
+    };
+    if refresh {
+        ASKED.ask_afresh(question, read)
+    } else {
+        ASKED.ask(question, read)
+    }
+}
+
+/// What a conversation launched as `launch` could begin with besides the
+/// skills on disk, or `None` where its device gave no answer. To `refresh` is
+/// as in [`discover_draft_skills`]. It blocks.
+fn discover_draft_commands(
+    launch: &chat::Launch,
+    refresh: bool,
+) -> Option<chat::draft_commands::Offered> {
+    use chat::draft_commands::{Offered, Place, Store};
+    let Some(place) = Place::of(launch) else {
+        return Some(Offered::default());
+    };
+    if !crate::device::is_remote() {
+        return Some(Store::installation()?.offered(&place));
+    }
+    // Every draft asks as the window opens, most of them the same.
+    static ASKED: SharedReads<Place, Option<Offered>> = SharedReads::new();
+    let question = place.clone();
+    let read = || {
+        crate::device_service::draft_commands(place).unwrap_or_else(|error| {
+            tracing::warn!(%error, "the device's chat commands could not be read");
+            None
+        })
     };
     if refresh {
         ASKED.ask_afresh(question, read)
@@ -173,12 +220,15 @@ impl Runtime {
     }
 
     /// Whether this draft starts on the account it shows even while that one
-    /// is out. The commands it can name were read from that account, and
-    /// another may not have them. One that names a skill may still go where
-    /// the skill is the same; see [`SkilledDraft`].
+    /// is out: it opens with what cagents itself answers. The provider's own
+    /// commands are on every account, so one goes where words would, as it was
+    /// written. One that names a skill may go where the skill is the same; see
+    /// [`SkilledDraft`].
     fn starts_where_shown(&self) -> bool {
         let text = self.composer.text();
-        slash_invocation(&text, &self.snapshot).is_some() || resume_invocation(&text).is_some()
+        resume_invocation(&text).is_some()
+            || slash_invocation(&text, &self.snapshot)
+                .is_some_and(|invocation| !matches!(invocation, SlashInvocation::Command(_)))
     }
 
     /// Whether this draft stays on the account it shows while that one has
@@ -825,6 +875,7 @@ impl Cagents {
         let mut snapshot = draft_snapshot(provider, models, model.clone(), reasoning.clone());
         if moved.is_none() {
             snapshot.skills.clone_from(&runtime.snapshot.skills);
+            snapshot.commands.clone_from(&runtime.snapshot.commands);
             snapshot
                 .permission_mode
                 .clone_from(&runtime.snapshot.permission_mode);
@@ -1405,8 +1456,9 @@ impl Cagents {
             || runtime.attachment_inserts.count() > 0
             || runtime.composer.text().trim().is_empty() && runtime.attachments.is_empty()
             || self.chat_holds_account(runtime)
-            || slash_invocation(&runtime.composer.text(), &runtime.snapshot).is_some()
-            || resume_invocation(&runtime.composer.text()).is_some()
+            || runtime.starts_where_shown()
+            || !runtime.is_draft()
+                && slash_invocation(&runtime.composer.text(), &runtime.snapshot).is_some()
             || runtime.is_draft()
                 && (self.draft_routes_through_daemon(target)
                     || names_skill(&runtime.composer.text(), &runtime.snapshot.skills))
@@ -3198,6 +3250,7 @@ impl Cagents {
             self.load_draft_permission(target),
             self.load_configured_model(target),
             self.load_draft_skills(target),
+            self.load_draft_commands(target),
             self.load_draft_models(target, false),
         ])
     }
@@ -3452,11 +3505,33 @@ impl Cagents {
             let source = launch.clone();
             // Without an answer the list keeps the skills it has, and the
             // next change to the draft asks again.
-            let skills = tokio::task::spawn_blocking(move || discover_draft_skills(source, false))
+            let skills = tokio::task::spawn_blocking(move || draft_skills(source, false))
                 .await
                 .ok()
                 .flatten();
             Message::ChatUi(Action::DraftSkills(target, launch, skills))
+        })
+    }
+
+    /// Reads what the draft's provider last listed as its commands, as
+    /// [`Self::load_draft_skills`] reads its skills.
+    fn load_draft_commands(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_card_runtime_mut(target) else {
+            return Task::none();
+        };
+        if !runtime.is_draft() {
+            return Task::none();
+        }
+        let launch = runtime.session.launch.clone();
+        cosmic::task::future(async move {
+            let source = launch.clone();
+            let commands =
+                tokio::task::spawn_blocking(move || discover_draft_commands(&source, false))
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|offered| offered.commands);
+            Message::ChatUi(Action::DraftCommands(target, launch, commands))
         })
     }
 

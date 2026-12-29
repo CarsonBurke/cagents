@@ -17055,6 +17055,279 @@ fn unanswered_skill_discovery_keeps_the_skills_listed() {
     assert_eq!(chat_runtime(&app, card).snapshot.skills, vec![skill]);
 }
 
+fn slash_command(name: &str) -> chat::SlashCommand {
+    chat::SlashCommand {
+        name: name.into(),
+        description: format!("Does {name}"),
+    }
+}
+
+/// Every provider's commands can be found and sent before its chat starts.
+/// The running provider's list then decides how the message goes.
+#[test]
+fn a_draft_offers_its_provider_s_commands_and_sends_the_one_chosen() {
+    for (provider, name) in [
+        (Provider::Claude, "code-review"),
+        (Provider::Codex, "goal"),
+        (Provider::Antigravity, "teamwork"),
+        (Provider::Omp, "review"),
+        (Provider::Muse, "import"),
+    ] {
+        for arguments in ["", "the open change"] {
+            let (mut app, card, target) = draft_app_for(provider);
+            let launch = chat_runtime(&app, card).session.launch.clone();
+            let _ = app.update(Message::ChatUi(Action::DraftCommands(
+                target,
+                launch,
+                Some(vec![slash_command(name), slash_command("zzz")]),
+            )));
+            write(&mut app, card, &format!("/{}", &name[..name.len() - 1]));
+            let runtime = chat_runtime(&app, card);
+            let (token, rows) = runtime.completion().expect("commands are offered");
+            assert_eq!(rows.len(), 1, "{provider:?}");
+            assert_eq!(rows[0].insertion, format!("/{name}"));
+            let choice = completion::Choice {
+                source: Arc::new(completion::Source {
+                    revision: runtime.revision,
+                    token,
+                }),
+                insertion: rows[0].insertion.to_string(),
+            };
+            assert!(!app.chat_start_pending(card));
+            drop(app.update(Message::ChatUi(Action::Complete(target, choice, None))));
+            write(&mut app, card, arguments);
+            submit(&mut app, card);
+            assert!(app.chat_start_pending(card), "{provider:?}");
+
+            let expected = format!("/{name} {arguments}");
+            let expected = expected.trim_end();
+            let queued = chat_runtime(&app, card).queued.as_ref().unwrap();
+            let sent = |snapshot: &Snapshot| {
+                submission(
+                    queued.submission_text(snapshot),
+                    snapshot,
+                    &queued.prompt.attachments,
+                    PromptMode::Send,
+                )
+            };
+            let listed = Snapshot {
+                commands: vec![slash_command(name)],
+                ..Snapshot::default()
+            };
+            assert!(
+                matches!(sent(&listed), Ok(Command::Slash { command }) if command == expected),
+                "{provider:?}"
+            );
+            // Its list can come after it is ready, and may no longer have it.
+            assert!(
+                matches!(sent(&Snapshot::default()),
+                    Ok(Command::Prompt { text, .. }) if text.trim_end() == expected),
+                "{provider:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn draft_commands_are_scoped_to_the_current_launch_and_kept_without_an_answer() {
+    let (mut app, card, target) = draft_app_for(Provider::Antigravity);
+    let launch = chat_runtime(&app, card).session.launch.clone();
+    let offered = |app: &Cagents| chat_runtime(app, card).snapshot.commands.clone();
+    let mut other = launch.clone();
+    other
+        .recipe
+        .environment
+        .insert("HOME".into(), "/another/account".into());
+    let _ = app.update(Message::ChatUi(Action::DraftCommands(
+        target,
+        other,
+        Some(vec![slash_command("elsewhere")]),
+    )));
+    assert!(offered(&app).is_empty());
+
+    let _ = app.update(Message::ChatUi(Action::DraftCommands(
+        target,
+        launch.clone(),
+        Some(vec![slash_command("teamwork"), slash_command("dropped")]),
+    )));
+    // An older or unreachable device gives no answer.
+    let _ = app.update(Message::ChatUi(Action::DraftCommands(
+        target,
+        launch.clone(),
+        None,
+    )));
+    assert_eq!(offered(&app).len(), 2);
+    let _ = app.update(Message::ChatUi(Action::DraftModel(
+        target,
+        Provider::Antigravity,
+        None,
+    )));
+    assert_eq!(
+        offered(&app).len(),
+        2,
+        "another model has the same commands"
+    );
+    let _ = app.update(Message::ChatUi(Action::DraftCommands(
+        target,
+        launch.clone(),
+        Some(vec![slash_command("teamwork")]),
+    )));
+    assert_eq!(offered(&app), [slash_command("teamwork")]);
+
+    // A skill there now is offered once, as the skill.
+    let _ = app.update(Message::ChatUi(Action::DraftSkills(
+        target,
+        launch,
+        Some(vec![chat::Skill {
+            name: "teamwork".into(),
+            description: "This project's".into(),
+            invocation: "/teamwork".into(),
+        }]),
+    )));
+    assert!(offered(&app).is_empty());
+    let _ = app.update(Message::ChatUi(Action::DraftModel(
+        target,
+        Provider::Claude,
+        None,
+    )));
+    assert!(offered(&app).is_empty(), "another provider has its own");
+}
+
+/// The chat would start only to give the message back.
+#[test]
+fn a_draft_refuses_a_command_with_attachments_before_it_starts() {
+    let (mut app, card, target) = draft_app_for(Provider::Antigravity);
+    let launch = chat_runtime(&app, card).session.launch.clone();
+    let _ = app.update(Message::ChatUi(Action::DraftCommands(
+        target,
+        launch,
+        Some(vec![slash_command("teamwork")]),
+    )));
+    write(&mut app, card, "/teamwork this");
+    chat_runtime_mut(&mut app, card)
+        .attachments
+        .push(Attachment::file("/workspace/example.txt"));
+    submit(&mut app, card);
+    assert!(!app.chat_start_pending(card));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.is_draft() && runtime.queued.is_none());
+    assert_eq!(runtime.composer.text().trim(), "/teamwork this");
+}
+
+/// A plugin's skill is found only in what the provider listed. It takes a
+/// picture along, as it does once the chat runs.
+#[test]
+fn a_draft_starts_with_a_listed_skill_and_its_attachments() {
+    use chat::draft_commands::Offered;
+
+    let (mut app, card, target) = draft_app_for(Provider::Claude);
+    let launch = chat_runtime(&app, card).session.launch.clone();
+    let offered = Offered {
+        commands: vec![slash_command("context")],
+        skills: vec![chat::Skill {
+            name: "docs:match".into(),
+            description: "Match it".into(),
+            invocation: "/docs:match".into(),
+        }],
+    };
+    let _ = app.update(Message::ChatUi(Action::DraftCommands(
+        target,
+        launch.clone(),
+        Some(offered.commands.clone()),
+    )));
+    let _ = app.update(Message::ChatUi(Action::DraftSkills(
+        target,
+        launch,
+        Some(offered.skills_with(Vec::new())),
+    )));
+    write(&mut app, card, "/docs:match this");
+    let runtime = chat_runtime(&app, card);
+    assert!(chat::compose::names_skill(
+        &runtime.composer.text(),
+        &runtime.snapshot.skills
+    ));
+    let picture = Attachment::file("/workspace/example.png");
+    chat_runtime_mut(&mut app, card)
+        .attachments
+        .push(picture.clone());
+    submit(&mut app, card);
+    assert!(app.chat_start_pending(card));
+    let queued = chat_runtime(&app, card).queued.as_ref().unwrap();
+    assert_eq!(queued.prompt.attachments, [picture]);
+}
+
+/// The provider's commands are on every account, so a draft that opens with
+/// one leaves an account that is out as words do, and goes as it was written.
+#[test]
+fn a_draft_that_opens_with_a_command_is_routed_to_an_account_with_usage_left() {
+    let (mut app, card, target) = draft_app();
+    let storage = tempfile::tempdir().unwrap();
+    open_session_at(
+        &mut app,
+        storage.path().join("route-command.sqlite3"),
+        "chat-route-command",
+    );
+    let shown = Account::system(Provider::Codex).id();
+    let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    report_codex_quota(&mut app, &shown, false);
+    report_codex_quota(&mut app, &alternate, true);
+    choose_read_only(&mut app, card);
+    let launch = chat_runtime(&app, card).session.launch.clone();
+    let _ = app.update(Message::ChatUi(Action::DraftCommands(
+        target,
+        launch,
+        Some(vec![slash_command("goal")]),
+    )));
+    for (text, routed) in [
+        ("/permissions", false),
+        ("/resume", false),
+        ("/goal ship it", true),
+    ] {
+        chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text(text));
+        assert_eq!(app.draft_routes_through_daemon(target), routed, "{text}");
+    }
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let receipt = app.chat_ui.capacity_routes[&target].receipt.clone();
+    drop(app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        route_draft_reply(&alternate),
+    )));
+    let checkpoint = &app.chat_ui.draft_checkpoints[&card];
+    assert_eq!(
+        app.chat_account(Provider::Codex, &checkpoint.candidate.launch.recipe),
+        Some(alternate)
+    );
+
+    let running = Snapshot {
+        commands: vec![slash_command("goal")],
+        ..Snapshot::default()
+    };
+    assert!(matches!(
+        submission(
+            &checkpoint.resolved_text,
+            &running,
+            &checkpoint.attachments,
+            PromptMode::Send,
+        ),
+        Ok(Command::Slash { command }) if command == "/goal ship it"
+    ));
+}
+
+#[test]
+fn a_running_chat_ignores_late_draft_commands() {
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    let runtime = chat_runtime(&app, card);
+    let (target, launch) = (runtime.target, runtime.session.launch.clone());
+    let commands = runtime.snapshot.commands.clone();
+    let _ = app.update(Message::ChatUi(Action::DraftCommands(
+        target,
+        launch,
+        Some(vec![slash_command("late")]),
+    )));
+    assert_eq!(chat_runtime(&app, card).snapshot.commands, commands);
+}
+
 #[test]
 fn a_running_chat_ignores_late_draft_skill_discovery() {
     let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
@@ -19821,8 +20094,8 @@ fn a_chooser_choice_stages_every_file_after_a_deferred_account_change() {
     assert!(runtime.composer_note().is_none());
     assert_eq!(
         task.units(),
-        4,
-        "skills, permission and the model are refreshed while the files stage"
+        5,
+        "skills, commands, permission and the model are refreshed while the files stage"
     );
     assert!(runtime.draft_permission.pending.is_some());
     assert_eq!(

@@ -26,13 +26,6 @@ const LEFT_UNREAD: &str = "Codex didn't say whether this chat has a goal";
 const LEFT_NOT_PAUSED: &str = "Codex didn't answer when asked to pause this chat's goal";
 const NO_GOAL: &str = "No goal is set. Send /goal followed by what to finish.";
 
-pub(super) fn listed() -> chat::SlashCommand {
-    chat::SlashCommand {
-        name: chat::GOAL_COMMAND.into(),
-        description: "Give Codex a goal to keep working on; also pause, resume, clear".into(),
-    }
-}
-
 #[derive(Clone)]
 enum Call {
     Get,

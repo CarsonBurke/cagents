@@ -3672,6 +3672,23 @@ fn request_described<E: From<String>>(
     .map_err(describe)
 }
 
+/// What a new chat at `place`, on the device this process works on,
+/// offers before it starts, or `None` where the device is too old to say.
+#[cfg(feature = "ui")]
+pub fn draft_commands(
+    place: crate::chat::draft_commands::Place,
+) -> Result<Option<crate::chat::draft_commands::Offered>, String> {
+    connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        reader_message,
+    )?
+    .draft_commands(place)
+    .map_err(reader_message)
+}
+
 /// An authenticated connection to the selected daemon, for a caller that
 /// sends it several device operations in turn.
 fn connect_described<E: From<String>>(

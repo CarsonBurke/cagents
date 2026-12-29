@@ -815,6 +815,15 @@ impl Cagents {
             return task;
         }
         if runtime.is_draft() {
+            // The chat would start only to refuse this and give it back.
+            if let Err(refusal) = submission(
+                &runtime.composer.text(),
+                &runtime.snapshot,
+                &runtime.attachments,
+                PromptMode::Send,
+            ) {
+                return self.decline_send(target, SendRefusal::SubmissionRejected, refusal);
+            }
             return self.route_chat_draft(target);
         }
         if mode != PromptMode::Steer && runtime.sends_by_reconnecting() {

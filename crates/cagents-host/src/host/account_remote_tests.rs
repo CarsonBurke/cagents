@@ -182,7 +182,7 @@ fn host_lifecycle_never_deletes_managed_or_linked_files_without_a_permit() {
     store
         .update(|registry| {
             registry.link(
-                Provider::Codex,
+                Provider::Claude,
                 linked_key,
                 linked.clone(),
                 None,
@@ -193,7 +193,7 @@ fn host_lifecycle_never_deletes_managed_or_linked_files_without_a_permit() {
         .unwrap()
         .1
         .unwrap();
-    let account = Account::linked(Provider::Codex, linked_key, linked.clone());
+    let account = Account::linked(Provider::Claude, linked_key, linked.clone());
     let reservation = super::AccountReservation::test_install(
         &host,
         std::slice::from_ref(&account),
@@ -201,13 +201,47 @@ fn host_lifecycle_never_deletes_managed_or_linked_files_without_a_permit() {
         &homes,
     )
     .unwrap();
-    execute_at(
+    // What its chats offered the next one goes with it, and nobody else's.
+    let lists = crate::chat::draft_commands::Store::at(&root.path().join("cache"));
+    let listed_in = |home: &std::path::Path| {
+        let launch = crate::chat::Launch {
+            provider: Provider::Claude,
+            recipe: crate::model::LaunchRecipe {
+                program: "claude".into(),
+                arguments: Vec::new(),
+                working_directory: root.path().join("project"),
+                environment: [
+                    ("HOME".into(), root.path().display().to_string()),
+                    ("CLAUDE_CONFIG_DIR".into(), home.display().to_string()),
+                ]
+                .into(),
+                unset_environment: Default::default(),
+            },
+            session_id: None,
+            draft_model: None,
+        };
+        let newest = crate::chat::SlashCommand {
+            name: "newest".into(),
+            description: "Does it".into(),
+        };
+        lists
+            .keep(&launch, std::slice::from_ref(&newest), &[], 1)
+            .unwrap();
+        let place = crate::chat::draft_commands::Place::of(&launch).unwrap();
+        let lists = lists.clone();
+        move || lists.offered(&place).commands == [newest.clone()]
+    };
+    let (removed, stays) = (listed_in(&linked), listed_in(&root.path().join("other")));
+    assert!(removed() && stays());
+    crate::account::remote::execute_forgetting(
         Operation::Remove { id: account.id() },
         &reservation,
         homes,
         store.clone(),
+        Some(lists),
     )
     .unwrap();
+    assert!(!removed() && stays());
     assert!(store.load().unwrap().find(linked_key).is_none());
     assert_eq!(
         std::fs::read(linked.join("history")).unwrap(),

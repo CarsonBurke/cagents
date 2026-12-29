@@ -771,6 +771,7 @@ fn run(initialized: bool) {
                     Message::ChatUi(
                         Action::Retired(_, Ok(()))
                             | Action::DraftSkills(..)
+                            | Action::DraftCommands(..)
                             | Action::DraftPermissionResolved(..)
                             | Action::DraftModelConfigured(..)
                     )

@@ -108,6 +108,9 @@ pub enum Action {
     /// The skills a draft's provider offers, read without starting it, or
     /// none when they couldn't be found, which keeps those already listed.
     DraftSkills(Target, chat::Launch, Option<Vec<chat::Skill>>),
+    /// The commands a draft's first message can use, or none when they
+    /// couldn't be found, which keeps those already listed.
+    DraftCommands(Target, chat::Launch, Option<Vec<chat::SlashCommand>>),
     DraftPermissionResolved(Target, u64, DraftPermissionReading),
     /// The model a draft's provider settings name for this launch.
     DraftModelConfigured(Target, chat::Launch, Result<Option<String>, String>),
@@ -1101,6 +1104,7 @@ impl Action {
             Self::RestoreAccount(..) => "RestoreAccount",
             Self::AccountRestored(..) => "AccountRestored",
             Self::DraftSkills(..) => "DraftSkills",
+            Self::DraftCommands(..) => "DraftCommands",
             Self::DraftPermissionResolved(..) => "DraftPermissionResolved",
             Self::DraftModelConfigured(..) => "DraftModelConfigured",
             Self::RefreshDraftPermissions => "RefreshDraftPermissions",
@@ -1713,6 +1717,7 @@ impl Action {
             | Self::FlowReady(..)
             | Self::AccountRestored(..)
             | Self::DraftSkills(..)
+            | Self::DraftCommands(..)
             | Self::DraftPermissionResolved(..)
             | Self::DraftModelConfigured(..)
             | Self::RefreshDraftPermissions

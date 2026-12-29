@@ -552,6 +552,16 @@ pub(super) fn program_fingerprint(program: &Path) -> Option<String> {
     Some(crate::digest::hex(&digest.finalize()[..16]))
 }
 
+/// Identifies the CLI `provider`'s conversations run, found on `path`, so that
+/// one version of it can be told from the next.
+#[cfg(feature = "host")]
+pub(crate) fn installed_program(provider: Provider, path: Option<&str>) -> Option<String> {
+    let program = provider
+        .programs()
+        .find_map(|program| find_executable(program, path.map(OsStr::new)))?;
+    program_fingerprint(&program)
+}
+
 fn prepare(
     account: &Account,
     cache: Option<&Cache>,

@@ -5217,6 +5217,69 @@ fn an_agent_s_skills_reach_the_conversation_as_skills_with_its_reach() {
             if capabilities.compact && capabilities.skill_reach == TEST_PROFILE.skill_reach)));
 }
 
+/// The agent lists its commands only after the conversation can take a first
+/// message, which is then sent as words. It reads both alike.
+#[test]
+fn a_first_message_runs_a_command_before_and_after_the_agent_lists_it() {
+    for arguments in ["", " Move the build to the new runner"] {
+        let text = format!("/teamwork{arguments}");
+        let mut before = adapter(&[], None);
+        ready(&mut before);
+        assert_eq!(prompt_texts(&prompt(&mut before, &text)), [text.as_str()]);
+
+        let mut after = adapter(&[], None);
+        let session = ready(&mut after);
+        after
+            .receive(update(
+                &session,
+                json!({"sessionUpdate": "available_commands_update",
+                    "availableCommands": [{"name": "teamwork", "description": "Invoke a team"}]}),
+            ))
+            .unwrap();
+        let step = after
+            .command(Command::Slash {
+                command: text.clone(),
+            })
+            .unwrap();
+        assert_eq!(prompt_texts(only_write(&step)), [text.as_str()]);
+    }
+}
+
+/// Recorded from Antigravity 1.6.4, which lists `/usage` after its skills.
+#[test]
+fn antigravity_s_own_commands_are_told_from_its_skills() {
+    let listed: Vec<_> = [
+        "goal",
+        "compact",
+        "schedule",
+        "browser",
+        "plan",
+        "grill-me",
+        "teamwork",
+        "learn",
+        "boost",
+        "agy-customizations",
+        "antigravity-guide",
+        "run-workflow",
+        "swarm",
+        "usage",
+    ]
+    .map(|name| json!({"name": name, "description": ""}))
+    .into();
+    let (commands, skills) = catalog(antigravity::PROFILE.commands, &json!(listed));
+    assert_eq!(
+        commands
+            .iter()
+            .map(|command| &command.name)
+            .collect::<Vec<_>>(),
+        [
+            "goal", "compact", "schedule", "browser", "plan", "grill-me", "teamwork", "learn",
+            "boost", "usage"
+        ]
+    );
+    assert_eq!(skills.len(), 4);
+}
+
 #[test]
 fn plans_commands_modes_titles_and_usage_are_published() {
     let mut acp = adapter(&[], None);

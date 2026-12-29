@@ -2945,6 +2945,7 @@ impl Actor {
         let mut execution_events = Vec::new();
         let mut interrupted_executions = HashSet::new();
         let mut addresses = Vec::new();
+        let mut commands_listed = false;
         let mut cleared_stopping_detail: Option<String> = None;
         let mut frame_contents = if !suppress_current_notification
             && step
@@ -3139,6 +3140,7 @@ impl Actor {
             if !suppress_current_notification {
                 self.place_in_turn(&mut event, &follow_ups);
             }
+            commands_listed |= matches!(event, Event::Commands(_) | Event::Skills(_));
             let events = if frame_error.is_some() {
                 None
             } else {
@@ -3241,6 +3243,10 @@ impl Actor {
             if let Some(message) = fatal {
                 frame_error.get_or_insert(message);
             }
+        }
+        if commands_listed {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            self.listed_commands.observe(&state.commands, &state.skills);
         }
         if let Some(detail) = step.released_reservation {
             self.apply(Event::Waiting(false));

@@ -443,6 +443,9 @@ fn dispatch(
         Some(device_service::stored_image::Request::CAPABILITY) => {
             device::read_stored_image(host, client_id, frame, proof)
         }
+        Some(crate::chat::draft_commands::Request::CAPABILITY) => {
+            device::draft_commands(host, client_id, frame, proof)
+        }
         Some(PrepareTerminalTranscript::CAPABILITY) => {
             terminals::prepare_transcript(host, client_id, frame, proof, pending_transcript)
         }

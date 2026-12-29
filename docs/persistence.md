@@ -126,6 +126,7 @@ pane JSON, in `pending_chat_admissions`, and in `.final` receipts.
 | Filed candidates, comments on the Work board's items, and when the person last looked at them | daemon | yes | `candidates.sqlite3` |
 | What every conversation used: counts by quarter of an hour, model, directory and account | daemon | yes | `usage.sqlite3` |
 | What was said in every conversation the providers keep, for searching | daemon | yes | `messages.sqlite3`, in the cache directory |
+| What each provider last listed as its commands and skills, by account and folder, for new chats to offer | daemon, or the retained actor a chat runs in | yes | `chat-commands/`, in the cache directory |
 | Which chats are at work, what stopped ones left unfinished, whose last turn failed, and which of those the person marked as done | daemon | yes | `chats.sqlite3` |
 | Which permission mode somebody picked for each conversation | daemon | yes | `chats.sqlite3` |
 | What each agent was last asked and how it last ended, a line each, with the times, until the chat is ended or 180 days pass | daemon | yes | `chats.sqlite3` |
@@ -602,6 +603,7 @@ keep their existing filenames through parked update rollback.
 | `.final` of an actor that ended without retiring | while same-boot recovery can still need it | kept whole for recovery of a lost Close reply. Linux collects obsolete disk-cache copies on the next boot |
 | `.final` and `.retired` receipts | until their ownership row is collected | deleted, `.retired` first; ownership rows need their own lifecycle (below) |
 | Live transcript database and inline images | until its Store drops | deleted on close, or swept when unleased after a crash |
+| Lists in `chat-commands/`: one per account and folder, and one per account of what is the same in every folder. Private files of names and descriptions, each replaced when a chat there is told another list | while among the 256 newest | the oldest are deleted as one is written. Archiving or forgetting an account deletes its own. Losing one costs nothing: a new chat offers the account's list, or a built-in one, until the provider lists its commands again |
 | Runtime chat cache with a drained journal or no journal | until its owner drops | deleted on close, or swept when unleased |
 | Runtime chat cache with an undrained, unleased journal | 24 hours after the newest write in the directory | deleted |
 | `native_actor_ownerships`, `native_actor_retirements`, `native_actor_cursors` | while the actor may still run (this boot, no committed retirement), a console relaunch names it, or a saved pane, open agent, window card (closed conversations included, since they reopen under their allocation) or update record names its allocation | deleted by the runtime collector once two passes in a row find it unreferenced, at most 512 actors a pass, after removing a current-boot actor's receipts. Census reads narrow by indexed `allocation` and `boot` columns (schema 50), so earlier boots' rows no longer count toward this boot's 4096-row census bound |

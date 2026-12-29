@@ -442,6 +442,7 @@ impl LocalHandle {
             idle_frame_buffer_capacity: idle_frame_buffer_capacity.clone(),
         });
         let launch_context = spec.execution.clone();
+        let listed_commands = super::listed_commands::ListedCommands::of(adapter.provider(), &spec);
         let scoped_antigravity = crate::agent::Provider::from_program(&spec.program)
             == Some(crate::agent::Provider::Antigravity)
             && crate::agent::antigravity::selected_home(&spec.arguments)
@@ -543,6 +544,7 @@ impl LocalHandle {
                     published_left: None,
                     published_fork: None,
                     published_error: None,
+                    listed_commands,
                     last_present: Instant::now(),
                     reads_on: false,
                     first_frame: false,

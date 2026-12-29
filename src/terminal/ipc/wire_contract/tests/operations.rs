@@ -106,6 +106,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         WorkShow,
         WorkspaceSequence,
         WorktreeCreation,
+        crate::chat::draft_commands::Request,
         crate::device_service::editor::Request,
         crate::device_service::file_replace::Request,
         crate::device_service::file_upload::TerminalFilePart,

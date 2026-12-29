@@ -1344,6 +1344,17 @@ pub(super) fn ensure_launch(
     ensure_credential_roots(host, cwd, environment, unset, inherit)
 }
 
+/// As [`ensure_launch`], for what is asked of `folder` and of the account that
+/// keeps its files at `account`, without a launch.
+pub(super) fn ensure_place(
+    host: &SharedHost,
+    folder: &Path,
+    account: &Path,
+) -> Result<(), ProtocolError> {
+    super::worktree_removal::ensure_outside(host, folder)?;
+    ensure_paths(host, [folder.join(account)])
+}
+
 fn ensure_credential_roots(
     host: &SharedHost,
     cwd: &Path,
