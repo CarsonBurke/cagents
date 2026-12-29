@@ -1586,8 +1586,9 @@ impl Runtime {
     }
 
     /// The caption that closes a settled transcript, as "Finished 5 min
-    /// ago", or "Last active 2 days ago" where no finish was seen (and "· runs again at 01:30" while work is scheduled), and the
-    /// full time for its tooltip.
+    /// ago", or "Last active 2 days ago" where no finish was seen (and
+    /// "· runs again at 01:30" while work is scheduled), and the full time
+    /// for its tooltip.
     #[cfg(test)]
     pub(in crate::app::chat_ui) fn closing_caption(&self) -> Option<(String, String)> {
         self.closing().map(|(caption, full, again)| {
@@ -1608,11 +1609,9 @@ impl Runtime {
         }
         let (caption, full) = if let Some(stamp) = &self.finished_stamp {
             (self.closing_outcome().caption(&stamp.when), &stamp.full)
-        } else if !self.snapshot.history_loading {
+        } else {
             let active = self.last_active.as_ref()?;
             (format!("Last active {}", active.when), &active.full)
-        } else {
-            return None;
         };
         // A chat the provider will run again by itself is not done.
         let again = self.runs_again();

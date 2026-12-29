@@ -2096,6 +2096,19 @@ impl Subagent {
     }
 }
 
+#[cfg(feature = "host")]
+impl Event {
+    /// The subagent this brings whole items of, live or from its history,
+    /// and those items.
+    pub fn subagent_items(&self) -> Option<(&str, &[Item])> {
+        match self {
+            Self::SubagentItem { id, item } => Some((id, std::slice::from_ref(item))),
+            Self::SubagentHistory { id, items } => Some((id, items)),
+            _ => None,
+        }
+    }
+}
+
 /// Route transcript content without letting child status, identity or usage
 /// overwrite the parent conversation. Adapters keep independent child state.
 #[cfg(feature = "host")]
@@ -2130,13 +2143,12 @@ pub fn child_events(id: &str, events: Vec<Event>) -> Vec<Event> {
                 delta,
             }],
             Event::ItemsRemoved { ids } => vec![Event::SubagentItemsRemoved { id: id.into(), ids }],
-            Event::History { items, .. } | Event::LatestHistory { items, .. } => items
-                .into_iter()
-                .map(|item| Event::SubagentItem {
+            Event::History { items, .. } | Event::LatestHistory { items, .. } => {
+                vec![Event::SubagentHistory {
                     id: id.into(),
-                    item,
-                })
-                .collect(),
+                    items,
+                }]
+            }
             _ => Vec::new(),
         })
         .collect()
@@ -4472,10 +4484,68 @@ impl Item {
             _ => false,
         };
         if changed {
-            self.started_at = self.started_at.or(self.at).or(at);
-            self.at = at;
+            self.ended(at);
         }
         changed
+    }
+
+    /// Times this whole item as it takes the place of `old`, or of nothing.
+    /// One that says when it came was read from history, and keeps that;
+    /// any other changed `now`.
+    #[cfg(feature = "host")]
+    pub fn observed(&mut self, old: Option<&Self>, now: Option<u64>) {
+        if self.at.is_some() {
+            return self.read_back(old);
+        }
+        let Some(old) = old else {
+            self.started_at = now;
+            self.at = now;
+            return;
+        };
+        self.started_at = old.started_at;
+        self.at = old.at;
+        if matches!(self.content, ItemContent::Delivery { .. })
+            && matches!(old.content, ItemContent::Delivery { .. })
+        {
+            // A delivery arrives once. Its row rewritten later, as a report
+            // whose text the provider gives after its heading, still arrived
+            // when it first did.
+            return;
+        }
+        self.ended(now);
+    }
+
+    /// Times this item, read from history, as it takes the place of `old`:
+    /// as what was seen here says, or else as its record does. The moment of
+    /// reading it is neither.
+    #[cfg(feature = "host")]
+    pub fn read_back(&mut self, old: Option<&Self>) {
+        self.started_at = old.and_then(|old| old.started_at).or(self.started_at);
+        let seen = old.and_then(|old| old.at);
+        self.at = if self.started_at.is_some() {
+            self.at.max(seen)
+        } else {
+            self.at.or(seen)
+        };
+    }
+
+    /// Times this item as more of it arrives `now`. One whose record says
+    /// when it came began before anybody here saw it.
+    #[cfg(feature = "host")]
+    pub fn grew(&mut self, began: Option<u64>, now: Option<u64>) {
+        if self.at.is_none() {
+            self.started_at = self.started_at.or(began);
+        }
+        self.at = now;
+    }
+
+    /// Times this item as it takes the status it now has. A step nobody here
+    /// saw begin was cut off before it was read from history, not `now`.
+    #[cfg(feature = "host")]
+    pub fn ended(&mut self, now: Option<u64>) {
+        if self.started_at.is_some() || self.content.status() != Some(ToolStatus::Stopped) {
+            self.at = now;
+        }
     }
 
     /// Bodies whose complete canonical bytes can be copied through the owned
@@ -5234,6 +5304,12 @@ pub enum Event {
     SubagentItem {
         id: String,
         item: Item,
+    },
+    /// Items of a subagent read from its history, as [`Self::History`] is of
+    /// the conversation's own. When they came is what they say, if anything.
+    SubagentHistory {
+        id: String,
+        items: Vec<Item>,
     },
     SubagentOutputDelta {
         id: String,

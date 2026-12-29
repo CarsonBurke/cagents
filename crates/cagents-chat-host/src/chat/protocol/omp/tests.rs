@@ -982,14 +982,7 @@ fn child_partial_replaces_overlapping_history_and_preserves_configured_auto() {
             .iter()
             .any(|event| matches!(event, Event::SubagentTextDelta { .. }))
     );
-    let items: Vec<_> = hydrated
-        .events
-        .iter()
-        .filter_map(|event| match event {
-            Event::SubagentItem { item, .. } => Some(item),
-            _ => None,
-        })
-        .collect();
+    let items = child_items(&hydrated);
     assert!(
         matches!(items.as_slice(), [Item { content: ItemContent::Text { text, .. }, .. }] if text == "hello world")
     );
@@ -1001,6 +994,22 @@ fn child_partial_replaces_overlapping_history_and_preserves_configured_auto() {
     ));
 }
 
+fn child_items(step: &Step) -> Vec<&Item> {
+    step.events
+        .iter()
+        .filter_map(Event::subagent_items)
+        .flat_map(|(_, items)| items)
+        .collect()
+}
+
+fn undated(items: Vec<&Item>) -> Vec<Item> {
+    let undate = |item: &Item| Item {
+        at: None,
+        ..item.clone()
+    };
+    items.into_iter().map(undate).collect()
+}
+
 fn child_failure_notices(step: &Step) -> Vec<(&str, &str)> {
     assert!(
         !step
@@ -1010,13 +1019,12 @@ fn child_failure_notices(step: &Step) -> Vec<(&str, &str)> {
     );
     step.events
         .iter()
-        .filter_map(|event| match event {
-            Event::SubagentItem { id, item } => {
-                assert_eq!(id, "child");
-                chat::failure::provider_error_text(crate::agent::Provider::Omp, item)
-                    .map(|reason| (item.id.as_str(), reason))
-            }
-            _ => None,
+        .filter_map(Event::subagent_items)
+        .inspect(|(id, _)| assert_eq!(*id, "child"))
+        .flat_map(|(_, items)| items)
+        .filter_map(|item| {
+            chat::failure::provider_error_text(crate::agent::Provider::Omp, item)
+                .map(|reason| (item.id.as_str(), reason))
         })
         .collect()
 }
@@ -1202,9 +1210,9 @@ fn buffered_child_failure_at_the_saved_reply_timestamp_stays_superseded() {
         child_failed(&mut adapter);
         let hydrated = child_history_response(&mut adapter, &requested, &[failed, succeeded], true);
         assert!(child_failure_notices(&hydrated).is_empty());
-        assert!(hydrated.events.iter().any(|event| matches!(event,
-            Event::SubagentItem { item: Item { content: ItemContent::Text { text, .. }, .. }, .. }
-                if text == "Recovered reply"
+        assert!(child_items(&hydrated).iter().any(|item| matches!(
+            &item.content,
+            ItemContent::Text { text, .. } if text == "Recovered reply"
         )));
     }
 }
@@ -1238,14 +1246,10 @@ fn child_history_overlap_leaves_an_identical_unfinished_message_live() {
         &mut adapter,
         json!({"type":"message_end","message":message}),
     );
-    let ids: Vec<_> = hydrated
-        .events
+    let ids: Vec<_> = [child_items(&hydrated), child_items(&end)]
+        .concat()
         .iter()
-        .chain(&end.events)
-        .filter_map(|event| match event {
-            Event::SubagentItem { item, .. } => Some(item.id.as_str()),
-            _ => None,
-        })
+        .map(|item| item.id.as_str())
         .collect();
     assert_eq!(
         ids,
@@ -1393,7 +1397,11 @@ fn child_history_reuses_keys_for_content_seen_before_metadata() {
     );
     let requested = child_progress(&mut adapter, "failed");
     let saved = child_history_response(&mut adapter, &requested, &[message], true);
-    assert_eq!([live.events, terminal.events].concat(), saved.events);
+    // Only the saved ones say when they came.
+    assert_eq!(
+        undated([child_items(&live), child_items(&terminal)].concat()),
+        undated(child_items(&saved))
+    );
 }
 
 #[test]
@@ -1406,13 +1414,9 @@ fn child_history_overlap_keeps_a_distinct_completed_response_with_equal_text() {
     live["responseId"] = "msg_live".into();
     child_frame(&mut adapter, json!({"type":"message_end","message":live}));
     let hydrated = child_history_response(&mut adapter, &requested, &[saved], true);
-    let ids: Vec<_> = hydrated
-        .events
+    let ids: Vec<_> = child_items(&hydrated)
         .iter()
-        .filter_map(|event| match event {
-            Event::SubagentItem { item, .. } => Some(item.id.as_str()),
-            _ => None,
-        })
+        .map(|item| item.id.as_str())
         .collect();
     assert_eq!(ids, ["assistant:123:0", "assistant:123:occurrence:2:0"]);
 }
@@ -1464,7 +1468,11 @@ fn child_summary_without_a_row_leaves_the_next_occurrence_available() {
     );
     let requested = child_progress(&mut adapter, "failed");
     let saved = child_history_response(&mut adapter, &requested, &[failed], true);
-    assert_eq!([live.events, terminal.events].concat(), saved.events);
+    // Only the saved ones say when they came.
+    assert_eq!(
+        undated([child_items(&live), child_items(&terminal)].concat()),
+        undated(child_items(&saved))
+    );
 }
 
 #[test]
@@ -1552,10 +1560,9 @@ fn terminal_child_statuses_preserve_a_full_content_buffer_until_history_arrives(
 
     let saved = json!({"role":"user","timestamp":1,"content":"Earlier saved prompt"});
     let hydrated = child_history_response(&mut adapter, &requested, &[saved], true);
-    assert!(hydrated.events.iter().any(|event| matches!(
-        event,
-        Event::SubagentItem { item: Item { content: ItemContent::Text { text, .. }, .. }, .. }
-            if text == "Earlier saved prompt"
+    assert!(child_items(&hydrated).iter().any(|item| matches!(
+        &item.content,
+        ItemContent::Text { text, .. } if text == "Earlier saved prompt"
     )));
 }
 
@@ -5885,6 +5892,11 @@ fn a_reopened_conversation_shows_what_its_ended_process_left_running_as_stopped(
         };
         assert_eq!(status(&shown, "cut"), Some(left));
         assert_eq!(status(&shown, "cut-look"), Some(left));
+        // Nobody here saw them begin, or how long they took.
+        for item in &shown.items {
+            assert_eq!(item.started_at, None, "{item:?}");
+            assert!(item.at.is_some_and(|at| at <= 2), "{item:?}");
+        }
 
         // What runs from now on isn't the history's.
         shown.apply_step(
@@ -5923,6 +5935,51 @@ fn a_reopened_conversation_keeps_when_its_messages_came() {
         [Some(1_797_757_200_000), Some(1_797_757_500_000)]
     );
     assert_eq!(shown.finished_at, None);
+}
+
+/// A subagent's restored messages came when OMP says too.
+#[test]
+fn a_reopened_subagent_keeps_when_its_messages_came() {
+    use crate::chat::runtime::history_test::HistoryHarness;
+
+    let mut adapter = Omp::default();
+    let mut shown = HistoryHarness::default();
+    let listed = adapter
+        .receive(json!({"type":"subagent_progress","payload":{
+            "progress":{"id":"child","status":"aborted"}}}))
+        .unwrap();
+    let request = listed.writes[0]["id"].clone();
+    shown.apply_step(listed);
+    let step = adapter
+        .receive(json!({
+            "type":"response","id":request,"command":"get_subagent_messages","success":true,
+            "data":{"messages":[
+                {"role":"user","content":"Tidy the shed","timestamp":1},
+                {"role":"assistant","timestamp":2,"completedAt":3,"content":[
+                    {"type":"toolCall","id":"cut","name":"bash","arguments":{"command":"sweep"}}]},
+                {"role":"user","content":"Go on"},
+                child_reply(4, "error", "Refused"),
+            ]}
+        }))
+        .unwrap();
+    shown.apply_step(step);
+    shown.exit();
+    let times: Vec<_> = shown.subagents[0]
+        .items
+        .iter()
+        .map(|item| (item.at, item.started_at))
+        .collect();
+    assert_eq!(
+        times,
+        [
+            (Some(1), None),
+            (Some(3), None),
+            (None, None),
+            (Some(4), None)
+        ],
+        "{:?}",
+        shown.subagents[0].items
+    );
 }
 
 #[test]

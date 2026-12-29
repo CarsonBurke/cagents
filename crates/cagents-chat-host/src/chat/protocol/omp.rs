@@ -3202,9 +3202,7 @@ impl Omp {
 
     /// The items of a message read from history, with when it came.
     fn saved_items(&mut self, message: &Value, key: &str) -> Vec<Item> {
-        let at = message["completedAt"]
-            .as_u64()
-            .or_else(|| message["timestamp"].as_u64());
+        let at = message_time(message);
         let mut items = self.message_items(message, key);
         for item in &mut items {
             item.at = at;

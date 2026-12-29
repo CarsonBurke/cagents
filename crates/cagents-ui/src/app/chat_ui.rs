@@ -3697,10 +3697,12 @@ impl LastActive {
     /// for this one's.
     fn of(items: &[Arc<chat::Item>]) -> Option<u64> {
         for item in items.iter().rev() {
-            // What cagents says of the conversation is no part of its work,
-            // and a step left open may have been ended by opening it again.
+            // What cagents says of the conversation is no part of its work, and
+            // a step seen running here stopped as its provider went, which may
+            // be long after its last work. One read from history has no start.
             if item.role == chat::Role::System
-                || item.content.status() == Some(chat::ToolStatus::Stopped)
+                || (item.started_at.is_some()
+                    && item.content.status() == Some(chat::ToolStatus::Stopped))
             {
                 continue;
             }

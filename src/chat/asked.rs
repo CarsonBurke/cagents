@@ -455,7 +455,7 @@ pub fn in_their_place(item: &Item, text: &str, since: u64) -> bool {
             }
         )
         && !text.trim().is_empty()
-        && (since == 0 || item.started_at.is_some_and(|at| at > since))
+        && (since == 0 || item.started_at.or(item.at).is_some_and(|at| at > since))
 }
 
 /// Whether the person may have typed any of `item`, whose text is `text`,

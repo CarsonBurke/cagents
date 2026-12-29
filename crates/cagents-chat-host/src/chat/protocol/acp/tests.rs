@@ -7238,9 +7238,11 @@ fn listed(step: &Step) -> Vec<(&str, &str, Option<ToolStatus>, Option<bool>)> {
 fn child_steps(step: &Step) -> Vec<(&str, &str, ToolStatus)> {
     step.events
         .iter()
-        .filter_map(|event| match event {
-            Event::SubagentItem { id, item } => Some((
-                id.as_str(),
+        .filter_map(Event::subagent_items)
+        .flat_map(|(id, items)| items.iter().map(move |item| (id, item)))
+        .map(|(id, item)| {
+            (
+                id,
                 item.id.as_str(),
                 match &item.content {
                     ItemContent::Command { status, .. } | ItemContent::Tool { status, .. } => {
@@ -7248,8 +7250,7 @@ fn child_steps(step: &Step) -> Vec<(&str, &str, ToolStatus)> {
                     }
                     other => panic!("not a step: {other:?}"),
                 },
-            )),
-            _ => None,
+            )
         })
         .collect()
 }

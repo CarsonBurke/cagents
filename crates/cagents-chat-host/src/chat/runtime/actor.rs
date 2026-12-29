@@ -3461,6 +3461,7 @@ impl Actor {
                 | Event::TextDelta { .. }
                 | Event::OutputDelta { .. }
                 | Event::SubagentItem { .. }
+                | Event::SubagentHistory { .. }
                 | Event::SubagentTextDelta { .. }
                 | Event::SubagentOutputDelta { .. }
                 | Event::ToolSettlement { .. } => false,
@@ -3488,6 +3489,7 @@ impl Actor {
             Event::Subagent { .. }
                 | Event::SubagentRetired { .. }
                 | Event::SubagentItem { .. }
+                | Event::SubagentHistory { .. }
                 | Event::SubagentTextDelta { .. }
                 | Event::SubagentOutputDelta { .. }
                 | Event::SubagentItemsRemoved { .. }

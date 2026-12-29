@@ -3110,7 +3110,6 @@ fn a_reopened_chat_says_when_it_was_last_active() {
         (|s, _| s.busy = true) as fn(&mut chat::Snapshot, &chat::Request),
         |s, _| s.waiting = true,
         |s, request| s.requests = vec![request.clone()],
-        |s, _| s.history_loading = true,
         |s, _| s.has_later = true,
     ] {
         let mut changed = published.clone();
@@ -3118,6 +3117,11 @@ fn a_reopened_chat_says_when_it_was_last_active() {
         assert_eq!(install(&mut runtime, &mut changed), None);
         published.generation = changed.generation;
     }
+    // Reading an earlier page changes nothing at the end.
+    let mut paging = published.clone();
+    paging.history_loading = true;
+    assert_eq!(install(&mut runtime, &mut paging), Some(caption.clone()));
+    published.generation = paging.generation;
 
     // A chat that runs again by itself still says so.
     let mut scheduled = published.clone();
@@ -3178,7 +3182,7 @@ fn a_chat_was_last_active_at_the_newest_time_of_its_last_exchange() {
         ]),
         None
     );
-    // Opening it again may have been what stopped a step.
+    // A step seen running here may have stopped long after its last work.
     let mut step = super::super::tests::item(
         "step",
         Assistant,
@@ -3190,7 +3194,11 @@ fn a_chat_was_last_active_at_the_newest_time_of_its_last_exchange() {
         },
     );
     Arc::make_mut(&mut step).at = Some(9);
-    assert_eq!(last(vec![item("next", User, Some(3)), step]), Some(3));
+    let next = item("next", User, Some(3));
+    // One read from history says when it came.
+    assert_eq!(last(vec![next.clone(), step.clone()]), Some(9));
+    Arc::make_mut(&mut step).started_at = Some(4);
+    assert_eq!(last(vec![next, step]), Some(3));
 }
 
 fn unknown_turn_snapshot(stopped_by_reader: bool) -> chat::Snapshot {
