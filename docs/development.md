@@ -4216,10 +4216,11 @@ under [Settings keys](configuration.md#settings-keys); `system`, the fixture's
 default, draws light. Set it back the same way if a later step expects the
 System theme. In a session started with `--portal gtk`, `evidence nested
 gsettings set org.gnome.desktop.interface color-scheme prefer-dark` changes
-what the portal reports. `nested gsettings get` still prints the default, as it
-reads the fixture's settings rather than the portal's; for those, run `nested
-env XDG_CONFIG_HOME=TASK/compositor/config gsettings get ...`. A relaunched app then drew dark, but the running app
-stayed light when this was tested, so prefer `app_theme`.
+what the portal reports. A relaunched app then drew dark, but the running app
+stayed light when this was tested, so prefer `app_theme`. `nested gsettings get`
+still prints the default, as it reads the fixture's settings rather than the
+portal's; for those, run `nested env XDG_CONFIG_HOME=TASK/compositor/config
+gsettings get ...`.
 
 `nested CMD...` runs a command on the session's compositor and the app's bus, in
 the environment the app has: the fixture's home, XDG and provider directories

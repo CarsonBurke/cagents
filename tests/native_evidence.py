@@ -2546,6 +2546,14 @@ class Evidence(EvidenceFixture):
                 refused = self.run_tool("drive", *arguments, check=False)
                 self.assertEqual(refused.returncode, 2)
                 self.assertIn("use: nested CMD", refused.stderr)
+        # niri-harness takes shortened options, whose value must not pass for
+        # the command.
+        for arguments in (("--wind", "x", "exec", "--", "env"), ("--obs", "ocr", "start", "env"), ("--", "exec", "env")):
+            with self.subTest(arguments=arguments):
+                refused = self.run_tool("drive", *arguments, check=False)
+                self.assertEqual(refused.returncode, 2)
+                self.assertIn(f"does not know the option {arguments[0]};", refused.stderr)
+        self.run_tool("drive", "--window=x", "--json", "observe", "--no-text")
         self.run_tool("drive", "type", "exec")
         driven = [line for line in (self.logs / "harness").read_text().splitlines() if "--session evidence" in line]
         self.assertTrue(driven[-1].endswith(" type exec"), driven)
