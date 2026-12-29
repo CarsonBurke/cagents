@@ -1,6 +1,7 @@
 package dev.cagents.mobile.android.ui
 
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.android.data.DraftKeeper
@@ -105,6 +106,7 @@ class NewWorkRunTest {
     }
     private var minted = 0
     private var optionReads = 0
+    private var optionsFail = false
     private val shown = mutableListOf<String>()
     private val used = mutableListOf<AgentChoice>()
 
@@ -121,7 +123,7 @@ class NewWorkRunTest {
             NewWorkRun(
                 target.sheet, DraftKeeper(drafts, DESK, target.draft, scope), drafts, scope,
                 WorkStarter(computer, { "id-${++minted}" }, kept?.memory ?: StartMemory()), kept?.error, finished,
-                StartOptions(scope, { _, _, fresh -> WorkOptions().also { if (!fresh) optionReads++ } }, { it.message.orEmpty() }), StartCommands(scope) { Catalog() }, { it.message.orEmpty() },
+                StartOptions(scope, { _, _, fresh -> if (optionsFail) error("No such worktree.") else WorkOptions().also { if (!fresh) optionReads++ } }, { it.message.orEmpty() }), StartCommands(scope) { Catalog() }, { it.message.orEmpty() },
                 { started, _ -> shown += started.agent }, keep, { agent, _ -> used += agent },
                 target.about,
             )
@@ -299,7 +301,7 @@ class NewWorkRunTest {
     }
 
     @Test
-    fun aFailedStartOffersNoCommandsUntilItsMessageIsEdited() = runTest {
+    fun aFailedStartOffersNoCommandsUntilItsMessageIsFirstEdited() = runTest {
         val ended = app()
         val run = ended.sheet("a")
         fun suggests(of: NewWorkRun = run) = of.suggests(of.progress.value)
@@ -315,7 +317,9 @@ class NewWorkRunTest {
         assertFalse(suggests())
         type(run, "/in")
         assertTrue(suggests())
+        // Back at the words that failed, the error has been seen.
         type(run, "/init")
+        assertTrue(suggests())
         ended.cancel()
         advanceUntilIdle()
 
@@ -326,6 +330,51 @@ class NewWorkRunTest {
         assertFalse(suggests(next))
         type(next, "/")
         assertTrue(suggests(next))
+        app.cancel()
+    }
+
+    @Test
+    fun everyErrorKeepsTheCommandsAwayUntilTheMessageIsEdited() = runTest {
+        val app = app()
+        val run = app.sheet("a")
+        fun suggests() = run.suggests(run.progress.value)
+        type(run, "/re")
+        val errors = mapOf<String, () -> Unit>(
+            "what can start there couldn't be read" to { run.options.load("shop", "gone", again = true) },
+            "a file couldn't be added" to {
+                run.attached.dismissError()
+                Snapshot.sendApplyNotifications()
+                advanceUntilIdle()
+                run.attached.say("build.log is empty.")
+                Snapshot.sendApplyNotifications()
+            },
+        )
+        optionsFail = true
+        errors.forEach { (what, happens) ->
+            // The same one again hides them again.
+            repeat(2) {
+                assertTrue(suggests(), what)
+                happens()
+                advanceUntilIdle()
+                assertFalse(suggests(), what)
+                // Moving the cursor edits nothing.
+                run.input = TextFieldValue(run.prompt, TextRange(0))
+                assertFalse(suggests(), what)
+                type(run, "/rev")
+                assertTrue(suggests(), what)
+                type(run, "/re")
+            }
+        }
+        // Gone by themselves, they leave nothing to see.
+        run.attached.dismissError()
+        Snapshot.sendApplyNotifications()
+        run.options.load("shop", null)
+        advanceUntilIdle()
+        assertFalse(suggests())
+        optionsFail = false
+        run.options.load("shop", null, again = true)
+        advanceUntilIdle()
+        assertTrue(suggests())
         app.cancel()
     }
 

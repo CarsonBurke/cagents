@@ -131,6 +131,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -342,8 +343,15 @@ internal class NewWorkRun(
     /** What the first message begins with while nothing of it is written; see [NewWorkTarget.about]. */
     private val about: String? = null,
 ) {
-    /** The first message being written. */
-    var input by mutableStateOf(TextFieldValue())
+    private var message by mutableStateOf(TextFieldValue())
+
+    /** The first message being written. Once it is edited, the errors showing have been seen. */
+    var input: TextFieldValue
+        get() = message
+        set(value) {
+            if (value.text != message.text) unseenError = false
+            message = value
+        }
     val prompt: String get() = input.text
 
     /**
@@ -372,8 +380,8 @@ internal class NewWorkRun(
     /** The choice whose list is open in the sheet's place: across a rotation, but not the app being ended. */
     var picking by mutableStateOf<Picking?>(null)
 
-    /** The message as it stood when a start last failed. */
-    private var failedWith by mutableStateOf<String?>(null)
+    /** Whether an error has come up in the sheet, and still shows, since the message was last edited. */
+    private var unseenError by mutableStateOf(false)
 
     private val _progress = MutableStateFlow(
         StartProgress(
@@ -411,12 +419,26 @@ internal class NewWorkRun(
         if (finished?.sent(text, kept.images, kept.files.map(drafts::outgoing)) == true) {
             sent()
         } else {
-            if (_progress.value.error != null) failedWith = text
-            input = TextFieldValue(text, TextRange(text.length))
+            // Not an edit: an error from before the app was ended is still to be seen.
+            message = TextFieldValue(text, TextRange(text.length))
             attached.restore(kept)
         }
         restored = true
         snapshotFlow { draft }.collect(keeper::edited)
+    }
+
+    /** Follows what can go wrong in the sheet: the start, what can start there, and the photos and files. */
+    private val watchingErrors = scope.launch {
+        var before = emptyList<String?>()
+        combine(progress, options.state, snapshotFlow { attached.error }) { start, offers, files -> listOf(start.error, offers.error, files) }
+            .collect { now ->
+                if (now.withIndex().any { (at, error) -> error != null && error != before.getOrNull(at) }) {
+                    unseenError = true
+                } else if (now.all { it == null }) {
+                    unseenError = false
+                }
+                before = now
+            }
     }
 
     /** Whether the message of a start as it stands [at] has to be written again: the app was ended before it could be kept, and a retry needs it. */
@@ -427,10 +449,10 @@ internal class NewWorkRun(
 
     /**
      * Whether commands and skills are offered as the message is written. Not
-     * for one that just failed to start a chat, until it is edited: on a small
-     * phone they would cover why, and Try again.
+     * while an error is new, until the message is edited: on a small phone
+     * they would cover it, and Try again.
      */
-    fun suggests(at: StartProgress): Boolean = writable(at) && (at.error == null || prompt != failedWith)
+    fun suggests(at: StartProgress): Boolean = writable(at) && !unseenError
 
     /**
      * Whether the message waits for its photos and files to be removed, being
@@ -510,7 +532,6 @@ internal class NewWorkRun(
     private suspend fun failed(error: String) {
         // Kept first: once the sheet can close, nothing of it is written after it is forgotten.
         keep(starter.memory, error)
-        failedWith = prompt
         _progress.value = StartProgress(error = error, memory = starter.memory)
     }
 
@@ -536,6 +557,7 @@ internal class NewWorkRun(
     fun close() {
         keepDraft()
         drafting.cancel()
+        watchingErrors.cancel()
         options.close()
         commands.close()
     }
