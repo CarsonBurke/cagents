@@ -860,8 +860,13 @@ fn is_identifier(word: &str) -> bool {
     word.len() >= 4 && word.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
-fn step_succeeded(item: &chat::Item, step: &Step) -> bool {
-    reported(item, step).0 == ToolStatus::Succeeded
+/// How tall an item's card is before it is laid out: a row for each step its
+/// command took.
+pub(super) fn card_estimate(cached: Option<&CachedItem>) -> f32 {
+    let rows = cached
+        .and_then(|cached| cached.coordination.as_deref())
+        .map_or(1, Coordinated::rows);
+    rows as f32 * view::timeline_row()
 }
 
 /// How `step` of `item` went, as its reading reports it, and what it
@@ -1723,9 +1728,8 @@ pub(super) fn message_preview(markdown: &str) -> String {
 }
 
 /// What an incoming message's or an agent's report's row previews of it,
-/// and the launch a report folds into beneath its own, prepared with the
-/// item rather than in each frame: the start of its body, or `None` for any
-/// other item and for one with nothing to show.
+/// prepared with the item rather than in each frame: the start of its body,
+/// or `None` for any other item and for one with nothing to show.
 pub(super) fn delivery_preview(content: &chat::ItemContent) -> Option<String> {
     let chat::ItemContent::Delivery {
         kind: chat::DeliveryKind::Message | chat::DeliveryKind::Report,
@@ -1931,9 +1935,6 @@ struct Row {
     /// What the agent a launch started runs on, as its model and effort,
     /// which the open detail gives beside how it went.
     runs_on: String,
-    /// The start of what came back, which the closed row shows beneath its
-    /// words: see [`Runtime::reply`].
-    reply: Option<Reply>,
     state: RowStatus,
     /// How long the work it started took, where that is not the step's own
     /// time: an agent's, which runs on after the step that started it, and
@@ -1948,16 +1949,6 @@ struct Row {
     copy: &'static str,
     /// The step's place among its item's steps, where it took several.
     place: Option<usize>,
-}
-
-/// The start of what came back to a step, as its closed row shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Reply {
-    /// What the step's agent did, for the row's accessible name, which
-    /// says what the line beneath it is.
-    verb: &'static str,
-    /// One line of it, which fades where the row runs short.
-    preview: String,
 }
 
 /// The type of agent a row started. Drawn, it follows the name as
@@ -2301,22 +2292,6 @@ impl widget::menu::Action for RunCommand<'_> {
             Action::ToggleTurn(self.target, self.key.to_owned())
         })
     }
-}
-
-/// The line beneath a closed row that tells the start of what came back,
-/// muted under the row's words and marked as the detail's answers are.
-fn reply_line(reply: &Reply) -> Element<'static, Message> {
-    widget::row::with_children(vec![
-        muted_glyph(Icon::Chat, design::COMPACT_ICON_SIZE),
-        crate::ui_controls::FadeText::caption(reply.preview.clone())
-            .class(cosmic::theme::Text::Custom(design::muted_text))
-            .width(Length::Fill)
-            .into(),
-    ])
-    .spacing(step::GAP_XS)
-    .align_y(Alignment::Center)
-    .width(Length::Fill)
-    .into()
 }
 
 /// A glyph in the step rows' muted tone, at `size`: a row's lead at
@@ -2748,15 +2723,9 @@ impl Runtime {
                 (Kind::Act(_), _) if several => Some(self.act_row(step, status, output)),
                 (Kind::Act(_), _) => None,
             };
-            let row = row.map(|row| {
-                let row = Row {
-                    reply: self.reply(item, step, status == ToolStatus::Succeeded),
-                    ..row
-                };
-                match unreached {
-                    Some(state) => Row { state, ..row },
-                    None => row,
-                }
+            let row = row.map(|row| match unreached {
+                Some(state) => Row { state, ..row },
+                None => row,
             });
             (step, row)
         })
@@ -2837,7 +2806,6 @@ impl Runtime {
             agent_type: None,
             full: full.join("\n\n").trim().to_owned(),
             runs_on: String::new(),
-            reply: None,
             state,
             elapsed: None,
             several: open.is_none() && listed.len() > 1,
@@ -2875,7 +2843,6 @@ impl Runtime {
             agent_type: None,
             full: said.trim().to_owned(),
             runs_on: String::new(),
-            reply: None,
             state: plan_state(plan, status, output),
             elapsed: None,
             open: None,
@@ -2919,7 +2886,6 @@ impl Runtime {
             shown: row_name(&label),
             full: String::new(),
             runs_on: String::new(),
-            reply: None,
             label,
             tag: String::new(),
             preview: String::new(),
@@ -2988,7 +2954,6 @@ impl Runtime {
             agent_type: None,
             full: title,
             runs_on: String::new(),
-            reply: None,
             state,
             elapsed: None,
             open: None,
@@ -3392,6 +3357,10 @@ impl Runtime {
             None => status == ToolStatus::Running && spawn.waits,
         };
         let state = match observed {
+            Some(BackgroundState::Failed) => RowStatus {
+                detail: self.agent_failure(step),
+                ..BackgroundState::Failed.status()
+            },
             Some(state) => state.status(),
             None => match status {
                 ToolStatus::Running if spawn.waits => RowStatus::live("Working").quiet(),
@@ -3483,7 +3452,6 @@ impl Runtime {
             agent_type,
             full: full.join("\n\n"),
             runs_on: runs_on.join(" · "),
-            reply: None,
             state,
             // A started agent's time, not its launch's, or none at all.
             elapsed: listed
@@ -3542,14 +3510,8 @@ impl Runtime {
             Some(elapsed) => format!("{name} · {elapsed}"),
             None => name,
         };
-        // Open, the whole of what came back is beneath the row.
-        let reply = row.reply.as_ref().filter(|_| !expanded);
-        let name = match reply {
-            Some(reply) => format!("{name} · {}: {}", reply.verb, reply.preview),
-            None => name,
-        };
         let owner = self.row_target(item);
-        let line = disclosure::row_beneath(
+        let line = disclosure::row_named(
             row.headline(),
             name,
             row.glyph,
@@ -3557,7 +3519,6 @@ impl Runtime {
             trailing,
             Some(expanded),
             Some(self.step_toggle(item, row.place)),
-            reply.map(reply_line),
         );
         let line = crate::interaction::tooltip(line, tip);
         let source = if expanded {
@@ -3596,11 +3557,17 @@ impl Runtime {
     }
 
     /// What a row's open detail says first: how its step went, in a
-    /// sentence, and the way into the agent or session it reached.
-    fn outcome_view(&self, row: &Row) -> Option<Element<'static, Message>> {
+    /// sentence, and the way into the agent or session it reached. Why it
+    /// failed is left to the report beneath where that `says_why`.
+    fn outcome_view(&self, row: &Row, says_why: bool) -> Option<Element<'static, Message>> {
+        let went = if says_why {
+            row.state.text.to_string()
+        } else {
+            row.state.told()
+        };
         // What the agent it started runs on goes on from how it went, as
         // "Finished · gpt-5 · low effort".
-        let told = [row.state.told(), row.runs_on.clone()]
+        let told = [went, row.runs_on.clone()]
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
@@ -3759,6 +3726,44 @@ impl Runtime {
         }
     }
 
+    /// Why the agent `step` started failed, where that is known: a Codex
+    /// agent's detail only says how its connection stands. Where several
+    /// failed, each says its own. When a usage limit resets is left out, as
+    /// nothing draws the row again once "tomorrow" has come.
+    fn agent_failure(&self, step: &Step) -> Option<String> {
+        if self.session.launch.provider == Provider::Codex {
+            return None;
+        }
+        let agent = self.failed_agent(step)?;
+        let why = self.child_detail(agent)?;
+        Some(match why.split_once(" · resets ") {
+            Some((limit, _)) => limit.to_owned(),
+            None => why,
+        })
+    }
+
+    /// The agent `step` started that failed, unless several did.
+    fn failed_agent<'a>(&'a self, step: &'a Step) -> Option<&'a chat::Subagent> {
+        let mut failed = self
+            .listed_subagents(step)
+            .filter(|agent| agent.status == ToolStatus::Failed);
+        failed.next().filter(|_| failed.next().is_none())
+    }
+
+    /// Whether the report folded into `item` is how the agent `step` started
+    /// failed, rather than from before it went on.
+    fn report_says_why(&self, item: &chat::Item, step: &Step) -> bool {
+        let Some(ItemContent::Delivery { body, .. }) =
+            self.folded_report(item).map(|(report, _)| &report.content)
+        else {
+            return false;
+        };
+        // What it failed with is cut where a report may go on.
+        let opening = body.trim().lines().next().unwrap_or_default();
+        self.failed_agent(step)
+            .is_some_and(|agent| agent.detail.contains(opening))
+    }
+
     /// What a step's open detail draws: how it went and the way into the
     /// agent it reached, as `row` says them, then the message or prompts in
     /// full, formatted, and what came back. A refused message has no
@@ -3772,8 +3777,10 @@ impl Runtime {
         row: Option<&Row>,
         settings: markdown::Settings,
     ) -> Vec<Element<'static, Message>> {
+        let report = self.folded_report_block(item, step, settings);
+        let says_why = report.is_some() && self.report_says_why(item, step);
         let mut rows: Vec<_> = row
-            .and_then(|row| self.outcome_view(row))
+            .and_then(|row| self.outcome_view(row, says_why))
             .into_iter()
             .collect();
         let detail = self.coordination_step_detail(item, cached, step, settings);
@@ -3791,7 +3798,7 @@ impl Runtime {
             }
         }
         rows.extend(detail);
-        rows.extend(self.folded_report_block(item, step, settings));
+        rows.extend(report);
         rows
     }
 
@@ -3905,229 +3912,59 @@ impl Runtime {
         rows
     }
 
-    /// The report the agent `item` started came back with when it ended,
-    /// which came back as a message of its own and folds into the launch,
-    /// where `step` started it and gave no result of its own, and its
-    /// presentation. An agent that ended with nothing to report says how it
-    /// ended on its row.
-    fn step_report(&self, item: &chat::Item, step: &Step) -> Option<(&chat::Item, &CachedItem)> {
-        if !matches!(step.reading.kind, Kind::Spawn(_))
-            || step
-                .reading
-                .outcome
-                .run
-                .as_ref()
-                .is_some_and(|run| !run.result.is_empty())
-        {
-            return None;
-        }
-        self.folded_report(item).filter(|(report, _)| {
-            matches!(
-                &report.content,
-                ItemContent::Delivery {
-                    kind: chat::DeliveryKind::Report,
-                    body,
-                    ..
-                } if !body.trim().is_empty()
-            )
-        })
-    }
-
-    /// The start of what came back to `item`'s `step`, which its closed row
-    /// shows beneath its words, so that a reader sees an agent has answered
-    /// without opening each row: what the agent it started reported, the
-    /// result of the run it waited on, or the last answer it collected. The
-    /// open detail holds each whole. A step that did not go through, as one
-    /// denied, stopped or failed, came back with why, which its row already
-    /// says, not with an answer: only a step that `succeeded` previews what
-    /// it holds, where nothing reported back since.
-    fn reply(&self, item: &chat::Item, step: &Step, succeeded: bool) -> Option<Reply> {
-        let verb = match step.reading.kind {
-            Kind::Spawn(_) => "reported",
-            Kind::Message(_) => "answered",
-            Kind::Plan(_) | Kind::Artifact(_) | Kind::Act(_) => return None,
-        };
-        let preview = one_line_of(self.replied(item, step, succeeded)?);
-        (!preview.is_empty()).then_some(Reply { verb, preview })
-    }
-
-    /// Holds the line a result would add to a step the reader has in view
-    /// without one: it would push down the text they are reading. It is let
-    /// go once they have moved on, opened the row, or gone to the end, which
-    /// moves as the conversation grows anyway. Until then the row's mark says
-    /// that the step is done, and opening it shows the result.
-    ///
-    /// Called with the conversation as it was drawn, before what is new, and
-    /// as rows that wait leave the reader's view.
-    pub(in crate::app) fn hold_results_in_view(&mut self) {
-        // Rows that lost their presentation do not say what they showed.
-        if self.presentation_evicted {
-            return;
-        }
-        let mut held = HashMap::new();
-        if !self.scroll_memory.follows_end() {
-            let reading = self.scroll_memory.reading_rows(None);
-            for item in &self.snapshot.items {
-                let ran = matches!(
-                    item.content,
-                    ItemContent::Tool { .. } | ItemContent::Command { .. }
-                );
-                if !ran || !reading.contains(&item.id) {
-                    continue;
-                }
-                let places = self.steps_without_result(item);
-                if !places.is_empty() {
-                    held.insert(item.id.clone(), places);
-                }
-            }
-        }
-        self.scroll_memory.await_leaving(held.keys().cloned());
-        if self.held_results == held {
-            return;
-        }
-        let before = std::mem::replace(&mut self.held_results, held.into());
-        let mut dirty = self.dirty_transcript_items.borrow_mut();
-        for (index, item) in self.snapshot.items.iter().enumerate() {
-            if before.contains_key(&item.id)
-                && before.get(&item.id) != self.held_results.get(&item.id)
-            {
-                dirty.mark_item(index);
-            }
-        }
-    }
-
-    /// The places of `item`'s steps that something may yet come back to, and
-    /// whose rows show nothing that did.
-    fn steps_without_result(&self, item: &chat::Item) -> Vec<Option<usize>> {
-        let cached = self
-            .cache
-            .get(super::row_cache_key(&self.parent_cache_keys, item));
-        let Some(coordinated) = cached.and_then(|cached| cached.coordination.as_deref()) else {
-            // Its call changed, and is being read again: what waited does
-            // still.
-            return self.held_results.get(&item.id).cloned().unwrap_or_default();
-        };
-        coordinated
-            .steps()
-            .iter()
-            .filter(|step| match step.reading.kind {
-                Kind::Spawn(_) | Kind::Message(_) => {
-                    self.result_held(item, step)
-                        || (!self.reports.contains_key(&item.id)
-                            && self
-                                .came_back(item, step, step_succeeded(item, step))
-                                .is_none())
-                }
-                Kind::Plan(_) | Kind::Artifact(_) | Kind::Act(_) => false,
-            })
-            .map(|step| step.place)
-            .collect()
-    }
-
-    /// Whether what came back to `step` waits for the reader to move on.
-    fn result_held(&self, item: &chat::Item, step: &Step) -> bool {
-        self.held_results
-            .get(&item.id)
-            .is_some_and(|places| places.contains(&step.place))
-    }
-
-    /// Whether `item`'s row leaves out something that came back, which it
-    /// shows once [`Self::hold_results_in_view`] lets go.
-    pub(super) fn holds_back(&self, item: &chat::Item, coordinated: &Coordinated) -> bool {
-        self.held_results.contains_key(&item.id)
-            && coordinated.steps().iter().any(|step| {
-                self.result_held(item, step)
-                    && self
-                        .came_back(item, step, step_succeeded(item, step))
-                        .is_some()
-            })
-    }
-
-    /// The words [`Self::reply`] previews.
-    fn replied<'s>(
-        &'s self,
-        item: &chat::Item,
-        step: &'s Step,
-        succeeded: bool,
-    ) -> Option<&'s str> {
-        if self.result_held(item, step) {
-            return None;
-        }
-        self.came_back(item, step, succeeded)
-    }
-
-    /// What came back to `step`, shown or held back.
-    fn came_back<'s>(
-        &'s self,
-        item: &chat::Item,
-        step: &'s Step,
-        succeeded: bool,
-    ) -> Option<&'s str> {
-        match self.step_report(item, step) {
-            Some((_, reported)) => reported.message_preview.as_deref(),
-            None if !succeeded => None,
-            None => [&step.plain.result]
-                .into_iter()
-                .chain(step.plain.answers.last())
-                .map(String::as_str)
-                .find(|said| !said.trim().is_empty()),
-        }
-    }
-
-    /// How tall `item`'s card is before it is laid out: a row for each step
-    /// its command took, and the line beneath each closed one that shows
-    /// what came back.
-    pub(super) fn card_estimate(
-        &self,
-        item: &chat::Item,
-        coordinated: Option<&Coordinated>,
-    ) -> f32 {
-        let Some(coordinated) = coordinated else {
-            return view::timeline_row();
-        };
-        coordinated
-            .steps()
-            .iter()
-            .map(|step| {
-                let replied = matches!(step.reading.kind, Kind::Spawn(_) | Kind::Message(_))
-                    && !self.step_open(item, step.place)
-                    && self
-                        .replied(item, step, step_succeeded(item, step))
-                        .is_some();
-                view::timeline_row() + if replied { design::line_caption() } else { 0.0 }
-            })
-            .sum()
-    }
-
     /// What the agent `item` started reported when it ended, which came
     /// back as a message of its own and folds into the launch's detail,
-    /// where `step` gave no result of its own.
+    /// where `step` started it and gave no result of its own. An agent that
+    /// ended with nothing to report says how it ended on its row.
     fn folded_report_block(
         &self,
         item: &chat::Item,
         step: &Step,
         settings: markdown::Settings,
     ) -> Option<Element<'static, Message>> {
-        if let Some((_, reported)) = self.step_report(item, step) {
-            // Its body is parsed once the row first opens on it.
-            let body = if reported.document.is_none() && !reported.placeholder {
-                design::caption("Loading report…").into()
-            } else {
-                prose::view_on(
-                    reported,
-                    settings,
-                    self.target,
-                    self.find.as_deref(),
-                    design::sunken,
-                )
-            };
-            let report_part = step.part(REPORT_PART);
-            return Some(self.captioned_block(
-                "Result".to_owned(),
-                self.folded(item, &report_part, body, "Show more", design::sunken),
-            ));
+        let gave_result = step
+            .reading
+            .outcome
+            .run
+            .as_ref()
+            .is_some_and(|run| !run.result.is_empty());
+        if !matches!(step.reading.kind, Kind::Spawn(_)) || gave_result {
+            return None;
         }
-        None
+        let (report, reported) = self.folded_report(item)?;
+        let ItemContent::Delivery {
+            kind: chat::DeliveryKind::Report,
+            body,
+            ..
+        } = &report.content
+        else {
+            return None;
+        };
+        if body.trim().is_empty() {
+            return None;
+        }
+        // Its body is parsed once the row first opens on it.
+        let body = if reported.document.is_none() && !reported.placeholder {
+            design::caption("Loading report…").into()
+        } else {
+            prose::view_on(
+                reported,
+                settings,
+                self.target,
+                self.find.as_deref(),
+                design::sunken,
+            )
+        };
+        Some(self.captioned_block(
+            "Result".to_owned(),
+            self.folded(
+                item,
+                &step.part(REPORT_PART),
+                body,
+                "Show more",
+                design::sunken,
+            ),
+        ))
     }
 
     /// A message's or a prompt's text, folded to its opening when long.

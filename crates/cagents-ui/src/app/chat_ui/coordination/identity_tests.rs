@@ -102,6 +102,60 @@ fn a_background_agents_row_reads_running_while_it_is_at_it() {
     }
 }
 
+/// A background agent's failure comes with its report, after its launch went
+/// through. Its row says why in its tooltip and its accessible name, where the
+/// provider tells.
+#[test]
+fn a_background_agents_row_says_why_it_failed() {
+    let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    let step = claude_step(
+        "Agent",
+        serde_json::json!({"description": "Survey the suites", "prompt": "Survey them.", "run_in_background": true}),
+        "Async agent launched successfully.",
+    );
+    let Kind::Spawn(spawn) = step.step().reading.kind.clone() else {
+        panic!("an Agent call starts an agent");
+    };
+    let fails_with = |runtime: &mut Runtime, detail: &str| {
+        Arc::make_mut(&mut runtime.snapshot).subagents = vec![chat::Subagent {
+            detail: detail.into(),
+            ..listed_helper(ToolStatus::Failed, false)
+        }];
+        runtime.spawn_row(step.step(), &spawn, ToolStatus::Succeeded, "")
+    };
+    for (detail, why) in [
+        ("The suites can't be read.", "The suites can't be read."),
+        // As the inspector words it.
+        (
+            "Agent terminated early due to an API error: Request rejected (error type rate_limit, HTTP 429)",
+            "Claude usage limit reached",
+        ),
+    ] {
+        let row = fails_with(&mut runtime, detail);
+        // The row draws only that it failed, by its leading glyph.
+        assert_eq!(row.state.trailing(None), disclosure::Trailing::default());
+        let (tip, name) = row.described();
+        let tip = tip.plain();
+        assert!(tip.contains(&format!("Failed: {why}")), "{tip}");
+        assert!(name.contains(&format!("Failed · {why}")), "{name}");
+    }
+    // The inspector counts the days to a reset, which a row drawn once can't.
+    let limit = "You've hit your weekly limit · resets Jan 3, 2999 8am (UTC)";
+    let row = fails_with(&mut runtime, limit);
+    let inspector = runtime.child_detail(&runtime.snapshot.subagents[0]);
+    assert!(inspector.is_some_and(|words| words.contains(" · resets ")));
+    assert_eq!(
+        row.state.detail.as_deref(),
+        Some("Claude weekly limit reached")
+    );
+    // Codex says there how its connection stands, not what went wrong.
+    runtime.session.launch.provider = Provider::Codex;
+    for stands in [chat::TURN_FAILED, "Agent disconnected"] {
+        let row = fails_with(&mut runtime, stands);
+        assert_eq!((&*row.state.text, row.state.detail), ("Failed", None));
+    }
+}
+
 /// A type someone chose follows the agent's name after the row's
 /// separator, so it does not read as part of the name; the default type
 /// is left off, and a type that is the agent's only name is not repeated.
@@ -998,7 +1052,6 @@ fn a_rows_words_are_one_line_whose_start_its_state_gives_way_to() {
         agent_type: None,
         full: String::new(),
         runs_on: String::new(),
-        reply: None,
         state: RowStatus::plain("Queued", disclosure::Mark::Pending),
         elapsed: None,
         open: None,
@@ -2063,7 +2116,6 @@ fn a_rows_tooltip_names_a_cut_agent_whole_and_where_several_agents_open() {
         agent_type: None,
         full: "The repo is now at /srv/repos/t3code.".to_owned(),
         runs_on: String::new(),
-        reply: None,
         state,
         elapsed: None,
         open,
@@ -2189,142 +2241,41 @@ fn a_rows_name_keeps_what_tells_its_agent_apart() {
     assert_eq!(report.shown(), report.name);
 }
 
-/// #7787: a launch that did not go through came back with why, which its
-/// row already says, not with anything its agent said, so nothing shows
-/// beneath its words; a failed Codex launch gives what Codex said of its
-/// agent as the reason, never the record of the agent's state. One that
-/// finished shows the start of what it came back with.
+/// A launch that gave its result has an agent that finished, not one still
+/// starting.
 #[test]
-fn only_a_launch_that_went_through_shows_what_came_back() {
+fn a_launch_that_gave_its_result_reads_as_finished() {
     let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
-    let claude = serde_json::json!({
-        "description": "Review the change",
-        "prompt": "Review the change on this branch.",
-        "subagent_type": "general-purpose"
-    })
-    .to_string();
-    let quota = "Model quota exceeded";
-    let codex = format!(r#"{{"thread-a":{{"status":"errored","message":"{quota}"}}}}"#);
-    let cases = [
-        (
-            Provider::Claude,
-            "Agent",
-            claude.as_str(),
-            "The user doesn't want to proceed with this tool use.",
-            ToolStatus::Denied,
-            None,
-        ),
-        (
-            Provider::Claude,
-            "Agent",
-            &claude,
-            "[Request interrupted by user for tool use]",
-            ToolStatus::Stopped,
-            None,
-        ),
-        (
-            Provider::Claude,
-            "Agent",
-            &claude,
-            "<tool_use_error>Agent type 'reviewer' not found</tool_use_error>",
-            ToolStatus::Failed,
-            None,
-        ),
-        (
-            Provider::Claude,
-            "Agent",
-            &claude,
-            "The change is sound.",
-            ToolStatus::Succeeded,
-            Some("The change is sound."),
-        ),
-        (
-            Provider::Codex,
-            "spawnAgent",
-            "",
-            &codex,
-            ToolStatus::Failed,
-            None,
-        ),
-    ];
-    for (provider, name, input, output, status, reply) in cases {
-        let item = chat::Item {
-            id: "toolu_step".into(),
-            role: chat::Role::Assistant,
-            content: ItemContent::Tool {
-                name: name.into(),
-                input: input.into(),
-                output: output.into(),
-                status,
-            },
-            started_at: None,
-            at: None,
-        };
-        let coordinated = Coordinated::of(chat::coordination::recognize(&item, provider));
-        let row = runtime
-            .step_rows(&item, &coordinated)
-            .next()
-            .and_then(|(_, row)| row)
-            .expect("a launch is a row");
-        assert_eq!(
-            row.reply.as_ref().map(|reply| reply.preview.as_str()),
-            reply,
-            "{status:?}: {output}"
-        );
-        // The result is in, so the agent that gave it is not still starting.
-        if status == ToolStatus::Succeeded {
-            assert_eq!(row.state, {
-                RowStatus::plain("Finished", disclosure::Mark::Finished).quiet()
-            });
-        }
-        // Its card is as tall as the line that shows takes, before layout.
-        assert_eq!(
-            runtime.card_estimate(&item, Some(&coordinated)) - view::timeline_row(),
-            if reply.is_some() {
-                design::LINE_CAPTION
-            } else {
-                0.0
-            },
-            "{status:?}: {output}"
-        );
-        if provider == Provider::Codex {
-            let (tip, accessible) = row.described();
-            let tip = tip.plain();
-            assert!(tip.contains(quota), "{tip}");
-            assert!(
-                !tip.contains("thread-a") && !accessible.contains("thread-a"),
-                "{tip} / {accessible}"
-            );
-        }
-    }
+    let input = r#"{"description":"Review the change","prompt":"Review it."}"#;
+    let item = tool(
+        "Agent",
+        input,
+        "The change is sound.",
+        ToolStatus::Succeeded,
+    );
+    let reading = chat::coordination::recognize(&item, Provider::Claude);
+    assert_eq!(
+        only_row(&runtime, &item, reading).state,
+        RowStatus::plain("Finished", disclosure::Mark::Finished).quiet()
+    );
 }
 
-/// #7787: a message's row that collected an answer shows its start beneath
-/// its words, as a launch's row shows a report.
+/// A failed Codex launch gives what Codex said of its agent as the reason,
+/// never the record of the agent's state.
 #[test]
-fn an_answered_messages_row_shows_the_start_of_its_answer() {
+fn a_failed_codex_launch_gives_its_reason_and_not_its_record() {
     let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
-    let mut item = running_command("asked", "cagents ask peer 'ok?'");
-    let answered = "ab12  from session 95fcd1b9\n  Yes, it is ready.\n";
-    for (printed, reply) in [("", None), (answered, Some("Yes, it is ready."))] {
-        if let ItemContent::Command { status, output, .. } = &mut item.content {
-            *status = ToolStatus::Succeeded;
-            *output = printed.into();
-        }
-        let asked = Coordinated::of(chat::coordination::recognize(&item, Provider::Claude));
-        let row = runtime
-            .step_rows(&item, &asked)
-            .next()
-            .and_then(|(_, row)| row)
-            .expect("a message is a row");
-        assert_eq!(
-            row.reply,
-            reply.map(|preview| Reply {
-                verb: "answered",
-                preview: preview.to_owned(),
-            })
-        );
-    }
+    let quota = "Model quota exceeded";
+    let output = format!(r#"{{"thread-a":{{"status":"errored","message":"{quota}"}}}}"#);
+    let item = tool("spawnAgent", "", &output, ToolStatus::Failed);
+    let reading = chat::coordination::recognize(&item, Provider::Codex);
+    let (tip, accessible) = only_row(&runtime, &item, reading).described();
+    let tip = tip.plain();
+    assert!(tip.contains(quota), "{tip}");
+    assert!(
+        !tip.contains("thread-a") && !accessible.contains("thread-a"),
+        "{tip} / {accessible}"
+    );
 }
 
 /// An agent Codex couldn't start, and gave no reason for, says so where its

@@ -525,7 +525,6 @@ impl Runtime {
         let bytes = self.snapshot.transcript_bytes();
         let cache_entries = self.cache.len();
         self.release_transcript_caches();
-        self.held_results = Default::default();
         self.logical_prose.release();
         self.saved_shown = None;
         Snapshot::evict_shared_transcript(&mut self.snapshot);

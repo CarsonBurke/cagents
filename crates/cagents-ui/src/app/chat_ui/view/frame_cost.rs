@@ -1259,14 +1259,14 @@ impl Pane {
                 }),
             );
         }
-        let mut moved = Vec::new();
         if !events.is_empty() {
+            let mut ignored = Vec::new();
             ui.update(
                 &events,
                 mouse::Cursor::Available(point),
                 &mut self.renderer,
                 &mut cosmic::iced::advanced::clipboard::Null,
-                press_messages.unwrap_or(&mut moved),
+                press_messages.unwrap_or(&mut ignored),
             );
         }
         let pointer = clock.elapsed();
@@ -1283,12 +1283,6 @@ impl Pane {
         let event_phases = [pointer, painted, disposal_clock.elapsed()];
         // The rebuilt view and retired payload owners are part of the event.
         let drawn = clock.elapsed();
-        if moved
-            .iter()
-            .any(|message| matches!(message, Message::ChatUi(Action::ReadingMoved(_))))
-        {
-            self.runtime.hold_results_in_view();
-        }
         ([refreshed, viewed, laid_out, drawn], event_phases)
     }
 
@@ -1472,6 +1466,11 @@ fn retained_coordination_cards_refresh_child_model_and_waiting_metadata() {
             .any(|label| ["Starting", "Working", "Waiting", "Stopped"].contains(&label.as_str())),
         "{stopped:?}"
     );
+    // Why it failed reaches the row's tooltip, also when it comes later.
+    Arc::make_mut(&mut runtime.snapshot).subagents[0].status = chat::ToolStatus::Failed;
+    let failed = runtime.turn_fingerprint(&runtime.turns[0], dark);
+    Arc::make_mut(&mut runtime.snapshot).subagents[0].detail = "The parser is gone.".into();
+    assert_ne!(runtime.turn_fingerprint(&runtime.turns[0], dark), failed);
     assert_eq!(runtime.turn_fingerprint(&runtime.turns[1], dark), unrelated);
 }
 

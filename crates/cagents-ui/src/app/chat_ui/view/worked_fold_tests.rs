@@ -2,8 +2,9 @@
 //! work between a prompt and its answer goes under one "Worked for" line,
 //! and the answer stays in view.
 
-use super::figure_tests::texts;
+use super::figure_tests::{read, texts};
 use super::*;
+use crate::app::chat_ui::test_support::TextsAndProse;
 use crate::app::chat_ui::worked::worked;
 
 fn stamped(id: &str, role: chat::Role, content: ItemContent, at: u64) -> chat::Item {
@@ -1819,108 +1820,88 @@ fn nothing_a_reader_scrolled_back_to_moves_as_the_conversation_goes_on() {
     }
 }
 
-/// The newest exchange's helper finishes and reports what it found, in the
-/// same update as `reader`'s conversation takes it.
-fn helper_reports(reader: &mut Reader) {
-    let id = format!("helper-{}", EXCHANGES - 1);
-    let mut item = report("report", "Two suites share it.", 9_000_000);
+const FOUND: &str = "Two suites share it.";
+
+/// The report of the helper `id`, of what it [`FOUND`].
+fn helpers_report(id: &str) -> chat::Item {
+    let mut item = report("report", FOUND, 9_000_000);
     let ItemContent::Delivery { sender, .. } = &mut item.content else {
         unreachable!("a report is a delivery");
     };
-    sender.clone_from(&id);
-    reader.pane.items.push(item);
-    reader.lists(chat::ToolStatus::Succeeded);
-    assert!(reader.pane.runtime.reports.contains_key(&id));
+    *sender = id.to_owned();
+    item
 }
 
-/// How tall the row of the newest exchange's helper is, while in view.
-fn helper_height(reader: &Reader) -> Option<f32> {
-    let id = format!("helper-{}", EXCHANGES - 1);
-    let places = reader.places();
-    places
-        .iter()
-        .find(|(row, ..)| *row == id)
-        .map(|(.., height)| *height)
-}
-
+/// A row that is open when its helper reports shows what it said, and says
+/// it once where that is also why the helper failed. Where the report is from
+/// before it went on and failed, the row says why as well.
 #[test]
-fn a_helpers_result_waits_until_its_row_is_out_of_the_readers_view() {
+fn an_open_row_takes_what_its_helper_reports() {
+    use chat::ToolStatus::{Failed, Succeeded};
+    let said = |runtime: &Runtime, tree: &mut _| read(runtime, tree, TextsAndProse::default()).0;
+    for (status, detail, went) in [
+        (Succeeded, FOUND, "Finished"),
+        (Failed, FOUND, "Failed"),
+        (
+            Failed,
+            "You've hit your weekly limit · resets 3pm",
+            "Failed: Claude weekly limit reached",
+        ),
+    ] {
+        let mut items = vec![
+            asked("p1", "Fix the flaky test", 0),
+            launch("helper", Succeeded, 1_500),
+        ];
+        let (mut runtime, handle) = prepared_runtime_for_test(&items);
+        publishes(&mut runtime, &handle, &items, true);
+        let ended = chat::Subagent {
+            detail: detail.into(),
+            ..helper("helper", status, false)
+        };
+        lists(&mut runtime, &handle, ended);
+        runtime.expanded.edit().insert("helper".into());
+        let mut tree = None;
+        let before = said(&runtime, &mut tree);
+        assert!(
+            shows(&before, "Find which tests share the timer."),
+            "it is open: {before:?}"
+        );
+        assert!(!shows(&before, "Result"), "{before:?}");
+        // The report is all that comes, so nothing else has the row drawn.
+        items.push(helpers_report("helper"));
+        publishes(&mut runtime, &handle, &items, true);
+        let after = said(&runtime, &mut tree);
+        let times = after.iter().filter(|text| text.contains(FOUND)).count();
+        assert_eq!(times, 1, "{status:?}: {after:?}");
+        assert!(shows(&after, "Result"), "{after:?}");
+        // What it runs on goes on from how it went.
+        let told = |text: &String| text.split(" · ").next() == Some(went);
+        assert!(after.iter().any(told), "{went}: {after:?}");
+    }
+}
+
+/// What a helper reports is its row's to open on, and the closed row stays
+/// the one line it was.
+#[test]
+fn nothing_in_view_moves_when_a_helper_reports() {
     let helper = format!("helper-{}", EXCHANGES - 1);
     let mut reader = Reader::scrolled_to(&helper);
     reader.lists(chat::ToolStatus::Running);
     let before = reader.places();
-    let height = helper_height(&reader).expect("the helper's row is in view");
-    helper_reports(&mut reader);
+    assert!(before.iter().any(|(id, ..)| *id == helper), "{before:?}");
+    reader.pane.items.push(helpers_report(&helper));
+    reader.lists(chat::ToolStatus::Succeeded);
+    assert!(reader.pane.runtime.reports.contains_key(&helper));
     let after = reader.places();
-    for (id, y, _) in &before {
+    for (id, y, height) in &before {
         let now = after.iter().find(|(row, ..)| row == id);
         assert!(
-            now.is_some_and(|(_, now, _)| (now - y).abs() <= 1.0),
-            "{id} was at {y} and is now {now:?}"
+            now.is_some_and(|(_, now, tall)| {
+                (now - y).abs() <= 1.0 && (tall - height).abs() <= 1.0
+            }),
+            "{id} was {height} tall at {y} and is now {now:?}"
         );
     }
-    // Still in view at the next update, it still waits.
-    reader.publishes();
-    assert_eq!(helper_height(&reader), Some(height));
-
-    // Out of view it takes its line, for when the reader comes back, though
-    // nothing new is published meanwhile.
-    for _ in 0..400 {
-        if helper_height(&reader).is_none() && reader.pane.runtime.held_results.is_empty() {
-            break;
-        }
-        reader.pane.wheel(-60.0);
-    }
-    assert!(reader.pane.runtime.held_results.is_empty());
-    for _ in 0..400 {
-        if helper_height(&reader).is_some() {
-            break;
-        }
-        reader.pane.wheel(60.0);
-    }
-    let shown = helper_height(&reader).expect("the reader came back to it");
-    assert!(shown > height + 5.0, "{height} grew to {shown}");
-}
-
-#[test]
-fn opening_a_helpers_row_no_longer_holds_its_result_back() {
-    let helper = format!("helper-{}", EXCHANGES - 1);
-    let mut reader = Reader::scrolled_to(&helper);
-    reader.lists(chat::ToolStatus::Running);
-    let height = helper_height(&reader).expect("the helper's row is in view");
-    helper_reports(&mut reader);
-    for _ in 0..2 {
-        // As pressing the row does.
-        let runtime = &mut reader.pane.runtime;
-        let item = runtime.active_item(&helper).unwrap().clone();
-        let expanded = runtime.expanded.edit();
-        if !expanded.remove(&helper) {
-            expanded.insert(helper.clone());
-        }
-        runtime.note_disclosure_item(&item);
-        reader.pane.settle_geometry();
-        for _ in 0..3 {
-            reader.pane.frame();
-        }
-    }
-    let shown = helper_height(&reader).expect("the row stays in view");
-    assert!(shown > height + 5.0, "{height} grew to {shown}");
-}
-
-/// A result in the call itself has its row read again, in which time the
-/// conversation can be grouped anew.
-#[test]
-fn a_result_still_waits_once_its_changed_call_is_read_again() {
-    let helper = format!("helper-{}", EXCHANGES - 1);
-    let mut reader = Reader::scrolled_to(&helper);
-    reader.lists(chat::ToolStatus::Running);
-    reader.publishes();
-    let runtime = &mut reader.pane.runtime;
-    assert!(runtime.held_results.contains_key(&helper));
-    let held = runtime.held_results[&helper].clone();
-    runtime.cache.edit().get_mut(&helper).unwrap().coordination = None;
-    runtime.regroup();
-    assert_eq!(runtime.held_results.get(&helper), Some(&held));
 }
 
 #[test]
