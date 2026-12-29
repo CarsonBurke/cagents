@@ -114,6 +114,15 @@ pub(in crate::app) fn shown_for_test(app: &Cagents, card: CardId) -> bool {
         if runtime.visible.load(Ordering::Relaxed))
 }
 
+/// What the messages of the chat in `card` address it by.
+#[cfg(all(test, feature = "measurements"))]
+pub(in crate::app) fn target_for_test(app: &Cagents, card: CardId) -> Target {
+    match app.cards.get(&card) {
+        Some(CardRuntime::Chat(runtime)) => runtime.target,
+        _ => panic!("the card is not a chat"),
+    }
+}
+
 /// Whether the window has the latest answer that `handle`, the connection of
 /// the chat `card`, received.
 #[cfg(all(test, feature = "measurements"))]

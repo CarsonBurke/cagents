@@ -19,8 +19,10 @@
 //! to do then.
 use super::measurements::{RetiredInstructions, answer_view_edits, settle_seeds};
 use super::*;
-use crate::agent::ActivityState;
+use crate::agent::{ActivityState, Provider};
 use crate::chat;
+use crate::persistence::SavedConversation;
+use cagents_conversation_history::{catalog::Found, scan::Summary};
 use iced::runtime::user_interface::Cache;
 
 /// Millions of instructions: a scene's whole cost, and its longest single
@@ -58,6 +60,9 @@ const BUDGETS: &[Budget] = &[
     Budget::of("the pointer moves down a sidebar row", 20.9, 10.9),
     Budget::of("the wheel turns a notch in a long chat", 31.8, 21.2),
     Budget::of("a chat starts or stops beside scheduled ones", 108.5, 63.5),
+    Budget::of("open the resume picker on 2,000 chats", 25_090.0, 6_660.0),
+    Budget::of("type a key in the resume picker", 4_309.0, 4_298.0),
+    Budget::of("type a key in a new chat", 16.9, 16.6),
 ];
 
 /// How far over its budget a scene may run: hash seeds and allocation differ
@@ -73,8 +78,12 @@ const TURNS: usize = 24;
 const BUSY: usize = 20;
 const SIDE_BY_SIDE: usize = 3;
 /// Chats outside every channel, each in a worktree of its own, that the last
-/// scene adds.
+/// scenes have.
 const LOOSE: usize = 10;
+/// Chats the resume picker lists: those cagents saved, then those found in
+/// the providers' histories.
+const SAVED: usize = 400;
+const FOUND: usize = 1_600;
 const WINDOW: iced::Size = iced::Size::new(1600.0, 1000.0);
 
 /// One round of a scene.
@@ -456,8 +465,7 @@ fn the_window_stays_within_its_budget() {
         |_, _| {},
         |window, _| drop(window.frame(&[])),
     ));
-    let typed = chats[0].target;
-    let key = |window: &mut Window| {
+    let key_in = |window: &mut Window, typed: chat_ui::Target| {
         let before = chat_ui::draft_for_test(&window.app, typed.card).len();
         window.update(Message::ChatUi(chat_ui::Action::Composer(
             typed,
@@ -467,6 +475,8 @@ fn the_window_stays_within_its_budget() {
         let after = chat_ui::draft_for_test(&window.app, typed.card).len();
         assert_eq!(after, before + 1, "the key was typed");
     };
+    let typed = chats[0].target;
+    let key = |window: &mut Window| key_in(window, typed);
     results.push(window.scene(
         "type a key, nothing else at work",
         |_, _| {},
@@ -608,8 +618,8 @@ fn the_window_stays_within_its_budget() {
     ));
 
     // The provider of every resting chat, and of some no channel holds, will
-    // run it again by itself, which the sidebar's rows say. Last, so that the
-    // other scenes go without them.
+    // run it again by itself, which the sidebar's rows say. After the scenes
+    // above, so that they go without them.
     let project = &window.app.sidebar_model.projects[0];
     let (rows, paths): (Vec<_>, Vec<_>) = project.worktrees[1..=LOOSE]
         .iter()
@@ -680,6 +690,116 @@ fn the_window_stays_within_its_budget() {
                 "each worktree's row says its chat runs again"
             );
         },
+    ));
+
+    // Every chat the person ever had, by turns in the main checkout, one of
+    // its worktrees, another project and no project at all.
+    let projects = &window.app.sidebar_model.projects;
+    let ran_in = |index: usize| -> PathBuf {
+        match index % 4 {
+            0 => projects[0].worktrees[0].path.clone(),
+            1 => projects[0].worktrees[index].path.join("src"),
+            2 => projects[1].worktrees[0].path.clone(),
+            _ => format!("/home/user/notes/{index}").into(),
+        }
+    };
+    let listed = (SAVED + FOUND) / 2;
+    let saved = (0..SAVED)
+        .map(|index| {
+            let CardKind::Chat(session) = super::chat(&ran_in(index), index) else {
+                unreachable!("the card holds a chat");
+            };
+            SavedConversation {
+                card: CardId::new(),
+                title: format!("Check the build {index}"),
+                session,
+                open: false,
+                updated_at_unix_ms: index as i64,
+            }
+        })
+        .collect::<Vec<_>>();
+    let found = (SAVED..SAVED + FOUND)
+        .map(|index| Found {
+            seed: 0,
+            path: format!("/home/user/.claude/projects/{index}.jsonl").into(),
+            summary: Arc::new(Summary {
+                id: uuid::Uuid::new_v4().to_string(),
+                directory: ran_in(index),
+                first_prompt: Some("Check the build and say what fails".into()),
+                last_prompt: Some("Then fix what fails, one commit each".into()),
+                last_reply: Some("Both failures are fixed, and the build passes.".into()),
+                asked: "Then fix what fails, one commit each\n".repeat(12),
+                ..Default::default()
+            }),
+            title: format!("Check the build {index}"),
+            bytes: 1 << 20,
+            titled: true,
+            named: true,
+            updated_at_unix_ms: index as i64,
+        })
+        .collect::<Vec<_>>();
+    let picker = |window: &mut Window, action: resume_ui::Action| {
+        window.update(Message::ResumeConversation(action));
+        window.settle();
+    };
+    // As the picker's own thread tells it of what it reads.
+    let told = |window: &mut Window, progress: resume_ui::Progress| {
+        let progress = window.app.resume_progress_for_test(progress);
+        picker(window, progress);
+    };
+    results.push(window.scene(
+        "open the resume picker on 2,000 chats",
+        |window, _| picker(window, resume_ui::Action::Close),
+        |window, _| {
+            use resume_ui::Progress;
+            picker(window, resume_ui::Action::Open);
+            let seeds = vec![saved[0].session.clone()];
+            told(window, Progress::saved(saved.clone(), seeds));
+            told(window, Progress::Counted(FOUND));
+            let (first, rest) = found.split_at(resume_ui::FIRST_BATCH);
+            let mut read = 0;
+            for batch in std::iter::once(first).chain(rest.chunks(resume_ui::BATCH)) {
+                read += batch.len();
+                told(
+                    window,
+                    Progress::Found {
+                        conversations: batch.to_vec(),
+                        titles: Vec::new(),
+                        matched: Vec::new(),
+                        read,
+                    },
+                );
+            }
+            told(window, Progress::Finished);
+            assert_eq!(
+                window.app.resume_listed_for_test(),
+                listed,
+                "the picker lists the chats of the project it was opened in"
+            );
+        },
+    ));
+    results.push(window.scene(
+        "type a key in the resume picker",
+        |_, _| {},
+        |window, round| {
+            let query = "check the build"[..=round].to_owned();
+            picker(window, resume_ui::Action::Query(query));
+            assert_eq!(window.app.resume_listed_for_test(), listed, "all match");
+        },
+    ));
+    picker(&mut window, resume_ui::Action::Close);
+
+    let main = window.app.sidebar_model.projects[0].worktrees[0]
+        .path
+        .clone();
+    let card = chat_ui::tests::draft_chat_in(&mut window.app, Provider::Claude, &main);
+    window.settle();
+    assert!(chat_ui::shown_for_test(&window.app, card));
+    let new_chat = chat_ui::target_for_test(&window.app, card);
+    results.push(window.scene(
+        "type a key in a new chat",
+        |_, _| {},
+        |window, _| key_in(window, new_chat),
     ));
 
     verdict(&results);
