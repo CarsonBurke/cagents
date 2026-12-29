@@ -203,6 +203,7 @@ pub(super) fn apply_projected_event(
     let heard = match &event {
         Event::Subagent { id, .. }
         | Event::SubagentItem { id, .. }
+        | Event::SubagentHistory { id, .. }
         | Event::SubagentTextDelta { id, .. }
         | Event::SubagentOutputDelta { id, .. } => Some(id),
         Event::SubagentMerged { into, .. } => Some(into),
@@ -222,6 +223,7 @@ pub(super) fn apply_projected_event(
         Event::Subagent { .. }
             | Event::SubagentRetired { .. }
             | Event::SubagentItem { .. }
+            | Event::SubagentHistory { .. }
             | Event::SubagentTextDelta { .. }
             | Event::SubagentOutputDelta { .. }
             | Event::SubagentItemsRemoved { .. }
@@ -244,8 +246,7 @@ pub(super) fn apply_projected_event(
                 if let Some(body) = body.filter(|body| body.len() == offset) {
                     body.push_str(&delta);
                     let at = observed_at();
-                    item.started_at = item.started_at.or(item.at).or(at);
-                    item.at = at;
+                    item.grew(at, at);
                 }
             }
         }
@@ -479,15 +480,10 @@ pub(super) fn apply_projected_event(
         Event::Commands(value) => state.commands = value,
         Event::Skills(value) => state.skills = value,
         Event::Item(mut item) => {
-            // The adapters do not know wall-clock time, so the item is stamped
-            // here, where the daemon actually observes the change.
-            item.at = observed_at();
-            item.started_at = item.at;
-            if let Some(&index) = indices.get(&item.id) {
-                item.started_at = state.items[index]
-                    .started_at
-                    .or(state.items[index].at)
-                    .or(item.at);
+            let index = indices.get(&item.id).copied();
+            // The daemon actually observes a live item's change here.
+            item.observed(index.map(|index| &*state.items[index]), observed_at());
+            if let Some(index) = index {
                 if let (
                     ItemContent::Tool { name, input, .. },
                     ItemContent::Tool {
@@ -562,14 +558,26 @@ pub(super) fn apply_projected_event(
             }
         }
         Event::SubagentItem { id, mut item } => {
-            item.at = observed_at();
-            item.started_at = item.at;
             let agent = subagent(state, &id);
-            if let Some(old) = agent.items.iter_mut().find(|old| old.id == item.id) {
-                item.started_at = old.started_at.or(old.at).or(item.at);
+            let old = agent.items.iter_mut().find(|old| old.id == item.id);
+            item.observed(old.as_deref().map(|old| &**old), observed_at());
+            if let Some(old) = old {
                 *old = Arc::new(item);
             } else {
                 agent.items.push(Arc::new(item));
+            }
+            trim_subagent(agent, &mut child_copy_update);
+        }
+        Event::SubagentHistory { id, items } => {
+            let agent = subagent(state, &id);
+            for mut item in items {
+                let old = agent.items.iter_mut().find(|old| old.id == item.id);
+                item.read_back(old.as_deref().map(|old| &**old));
+                if let Some(old) = old {
+                    *old = Arc::new(item);
+                } else {
+                    agent.items.push(Arc::new(item));
+                }
             }
             trim_subagent(agent, &mut child_copy_update);
         }
@@ -610,8 +618,7 @@ pub(super) fn apply_projected_event(
                 if let ItemContent::Text { text, .. } = &mut item.content {
                     text.push_str(&delta);
                     let at = observed_at();
-                    item.started_at = item.started_at.or(item.at).or(at);
-                    item.at = at;
+                    item.grew(at, at);
                 }
             } else {
                 let at = observed_at();
@@ -648,8 +655,7 @@ pub(super) fn apply_projected_event(
                 {
                     output.push_str(&delta);
                     let at = observed_at();
-                    item.started_at = item.started_at.or(item.at).or(at);
-                    item.at = at;
+                    item.grew(at, at);
                 }
                 trim_subagent(agent, &mut child_copy_update);
             }
@@ -715,8 +721,7 @@ pub(super) fn apply_projected_event(
                 let item = Arc::make_mut(&mut state.items[index]);
                 if let ItemContent::Text { text, .. } = &mut item.content {
                     text.push_str(&delta);
-                    item.started_at = item.started_at.or(item.at).or(at);
-                    item.at = at;
+                    item.grew(at, at);
                 } else {
                     state.error = Some(format!(
                         "Provider reused non-text item ID {id} for a text delta"
@@ -894,8 +899,7 @@ pub(super) fn stop_running_steps(items: &mut [Arc<Item>]) {
             if let Some(status) = item.content.status_mut() {
                 *status = ToolStatus::Stopped;
                 // It ended now, so its duration runs to the provider's exit.
-                item.started_at = item.started_at.or(item.at);
-                item.at = now;
+                item.ended(now);
             }
         }
     }

@@ -100,9 +100,10 @@ impl Waiting {
     fn event(self) -> Event {
         match self.owner {
             None => Event::Item(self.item),
-            Some(id) => Event::SubagentItem {
+            // Its text may be long after the row, which came when it says.
+            Some(id) => Event::SubagentHistory {
                 id,
-                item: self.item,
+                items: vec![self.item],
             },
         }
     }
@@ -221,20 +222,21 @@ impl Reports {
     pub(super) fn observe(&mut self, events: &mut Vec<Event>) {
         let mut answered = Vec::new();
         for event in events.iter() {
-            match event {
-                Event::SubagentItem { id: child, item } => {
-                    if item.role == Role::Assistant
-                        && let ItemContent::Text {
-                            text,
-                            thinking: false,
-                            phase: Phase::Final,
-                        } = &item.content
-                        && let Some((turn, _)) = item.id.split_once('/')
-                    {
-                        self.remember(turn, text);
-                        answered.push(child.clone());
-                    }
+            let (child, items) = event.subagent_items().unwrap_or_default();
+            for item in items {
+                if item.role == Role::Assistant
+                    && let ItemContent::Text {
+                        text,
+                        thinking: false,
+                        phase: Phase::Final,
+                    } = &item.content
+                    && let Some((turn, _)) = item.id.split_once('/')
+                {
+                    self.remember(turn, text);
+                    answered.push(child.to_owned());
                 }
+            }
+            match event {
                 Event::ItemsRemoved { ids } => self.forget(None, ids),
                 Event::SubagentItemsRemoved { id, ids } => self.forget(Some(id), ids),
                 _ => {}
@@ -269,6 +271,11 @@ impl Reports {
                 Event::Item(item) => fill(item, None, true, self),
                 // A subagent's rows come live and from its history alike.
                 Event::SubagentItem { id, item } => fill(item, Some(id), false, self),
+                Event::SubagentHistory { id, items } => {
+                    for item in items {
+                        fill(item, Some(id), false, self);
+                    }
+                }
                 Event::History { items, .. } | Event::LatestHistory { items, .. } => {
                     for item in items {
                         fill(item, None, false, self);
@@ -584,10 +591,10 @@ mod tests {
             {"id":"g1","items":[{"type":"agentMessage","phase":"final_answer","text":"Nested."}]},
         ],"nextCursor":null}});
         let rows = reports.read("grandchild", read.pages, &page);
-        let [Event::SubagentItem { id, item }] = rows.as_slice() else {
+        let Some(("child", [item])) = rows[0].subagent_items() else {
             panic!("{rows:?}")
         };
-        assert_eq!((id.as_str(), body(item)), ("child", "Nested."));
+        assert_eq!(body(item), "Nested.");
     }
 
     #[test]

@@ -600,6 +600,7 @@ impl Child {
                                         || self.adapter.messages.live("message_end", message),
                                     ),
                                     reason: reason.into(),
+                                    at: saved_key.and(message_time(message)),
                                 });
                             self.last_exchange = Some(exchange);
                         }
@@ -651,22 +652,26 @@ impl Child {
         let mut last_error = None;
         let mut history = MessageOccurrences::default();
         let mut keys = Vec::with_capacity(messages.len());
+        let mut items = Vec::new();
         for (index, message) in messages.iter().enumerate() {
             if text(message, "role") == "user"
                 && let Some(error) = last_error.take()
             {
-                step.events.push(Event::SubagentItem {
-                    id: id.into(),
-                    item: AssistantError::into_item(error),
-                });
+                items.push(AssistantError::into_item(error));
             }
             let key = self.adapter.messages.saved(message, &mut history);
             if is_exchange_message(message) {
                 last_exchange = Some(index);
-                last_error = AssistantError::new(message, &key);
+                last_error = AssistantError::saved(message, &key);
             }
-            self.append_message(id, message, &key, step);
+            items.extend(self.adapter.saved_items(message, &key));
             keys.push(key);
+        }
+        if !items.is_empty() {
+            step.events.push(Event::SubagentHistory {
+                id: id.into(),
+                items,
+            });
         }
         if let Some(index) = last_exchange {
             self.pending_error = last_error;
@@ -737,6 +742,15 @@ pub(super) fn child_exchange(frame: &Value) -> Option<&Value> {
 pub(super) struct AssistantError {
     pub(super) key: String,
     reason: String,
+    /// When its reply ended, for one read from history.
+    at: Option<u64>,
+}
+
+/// When a saved `message` ended, or began where its end isn't recorded.
+pub(super) fn message_time(message: &Value) -> Option<u64> {
+    message["completedAt"]
+        .as_u64()
+        .or_else(|| message["timestamp"].as_u64())
 }
 
 impl AssistantError {
@@ -744,11 +758,24 @@ impl AssistantError {
         assistant_error_reason(message).map(|reason| Self {
             key: key.into(),
             reason: reason.into(),
+            at: None,
+        })
+    }
+
+    /// The failure a `message` read from history ended on.
+    pub(super) fn saved(message: &Value, key: &str) -> Option<Self> {
+        Self::new(message, key).map(|error| Self {
+            at: message_time(message),
+            ..error
         })
     }
 
     pub(super) fn with_key(key: String, reason: String) -> Self {
-        Self { key, reason }
+        Self {
+            key,
+            reason,
+            at: None,
+        }
     }
 
     pub(super) fn into_item(self) -> Item {
@@ -762,7 +789,7 @@ impl AssistantError {
                 phase: Phase::Commentary,
             },
             started_at: None,
-            at: None,
+            at: self.at,
         };
         chat::failure::mark_provider_error(crate::agent::Provider::Omp, &mut item);
         item

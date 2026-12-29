@@ -169,6 +169,13 @@ impl Backing {
                 project(item);
                 result
             }
+            Event::SubagentHistory { id, items } => {
+                let result = items.iter().try_for_each(|item| self.put(id, item));
+                for item in items {
+                    project(item);
+                }
+                result
+            }
             Event::SubagentItemsRemoved { id, ids } => {
                 ids.iter().try_for_each(|item| self.remove(id, item))
             }

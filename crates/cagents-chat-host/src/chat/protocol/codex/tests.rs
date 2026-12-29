@@ -6811,7 +6811,9 @@ fn child_hydration_overflow_replays_live_frames_in_order() {
         assert!(
             !late.events.iter().any(|event| matches!(
                 event,
-                Event::SubagentItem { .. } | Event::SubagentTextDelta { .. }
+                Event::SubagentItem { .. }
+                    | Event::SubagentHistory { .. }
+                    | Event::SubagentTextDelta { .. }
             )),
             "{limit}"
         );
@@ -6854,6 +6856,51 @@ fn an_older_child_turn_started_during_its_first_read_is_shown_once() {
         .map(|item| item.id.as_str())
         .collect();
     assert_eq!(rows, ["before/item-1", "turn/msg_1"]);
+}
+
+/// A reopened subagent's messages came when Codex says, or at no known time.
+/// None of them came as they were read.
+#[test]
+fn a_reopened_child_keeps_when_its_turn_began_and_ended() {
+    let turn = json!({"id":"turn","status":"completed",
+        "startedAt":1_797_757_200,"completedAt":1_797_757_500,"items":[
+            {"type":"userMessage","id":"ask","content":[{"type":"text","text":"Tidy"}]},
+            {"type":"commandExecution","id":"sweep","command":"sweep","cwd":"/work","status":"completed",
+                "exitCode":0,"aggregatedOutput":"","commandActions":[]},
+            {"type":"agentMessage","id":"answer","text":"Tidy now"}]});
+    for paged in [true, false] {
+        let mut parent = adapter();
+        let mut state = chat::Snapshot::default();
+        let mut discovered = Step::default();
+        parent
+            .discover_child("child", &json!({"status":"completed"}), &mut discovered)
+            .unwrap();
+        crate::chat::runtime::project_events_for_test(&mut state, discovered.events);
+        let mut result = json!({"thread":{"id":"child","status":{"type":"idle"},"turns":[]}});
+        if paged {
+            result["initialTurnsPage"] = json!({"data":[turn],"nextCursor":null});
+        } else {
+            result["thread"]["turns"] = json!([turn]);
+        }
+        let hydrated = parent
+            .receive(json!({"id":discovered.writes[0]["id"],"result":result}))
+            .unwrap();
+        crate::chat::runtime::project_events_for_test(&mut state, hydrated.events);
+        let times: Vec<_> = state.subagents[0]
+            .items
+            .iter()
+            .map(|item| (item.at, item.started_at))
+            .collect();
+        assert_eq!(
+            times,
+            [
+                (Some(1_797_757_200_000), None),
+                (None, None),
+                (Some(1_797_757_500_000), None),
+            ],
+            "{paged}"
+        );
+    }
 }
 
 #[test]
@@ -9204,14 +9251,13 @@ fn child_embedded_history_settles_only_the_commands_of_ended_turns() {
         {"id":"live","status":"inProgress","items":[command("running")]}
     ]}}})).unwrap();
     let status = |turn: &str, id: &str| {
-        attached.events.iter().rev().find_map(|event| match event {
-            Event::SubagentItem { item, .. } | Event::Item(item)
-                if item.id == item_key(turn, id) =>
-            {
-                item.content.status()
-            }
-            _ => None,
-        })
+        attached
+            .events
+            .iter()
+            .filter_map(Event::subagent_items)
+            .flat_map(|(_, items)| items)
+            .rfind(|item| item.id == item_key(turn, id))
+            .and_then(|item| item.content.status())
     };
     assert_eq!(
         status("ended", "cut"),
@@ -9289,7 +9335,7 @@ fn child_resume_without_embedded_turns_reads_history_and_settles_idle() {
         history
             .events
             .iter()
-            .any(|event| matches!(event, Event::SubagentItem { id, .. } if id == "child-exact"))
+            .any(|event| matches!(event, Event::SubagentHistory { id, .. } if id == "child-exact"))
     );
     assert!(!adapter.child_buffer.contains_key("child-exact"));
 }
@@ -18651,4 +18697,50 @@ fn the_turn_before_ends_no_stop_held_for_what_follows() {
             .unwrap();
         assert_eq!(interrupts_written(&started), vec!["wanted"], "{compacts}");
     }
+}
+
+/// Codex says when a turn began and ended, which is when its first message
+/// and its last came. What came between, and a turn seen here, it leaves.
+#[test]
+fn a_restored_turn_keeps_when_it_began_and_ended() {
+    let mut codex = adapter();
+    codex.live_turns.insert("seen".into());
+    let turn = |id: &str, status: &str| {
+        json!({"id":id,"status":status,"startedAt":1_797_757_200,"completedAt":1_797_757_500,
+            "items":[
+                {"type":"userMessage","id":format!("{id}-ask"),"content":[{"type":"text","text":"Tidy"}]},
+                {"type":"agentMessage","id":format!("{id}-note"),"text":"Looking"},
+                {"type":"agentMessage","id":format!("{id}-answer"),"text":"Tidy now"}]})
+    };
+    let mut undated = turn("undated", "completed");
+    undated["startedAt"] = Value::Null;
+    undated["completedAt"] = Value::Null;
+    let mut step = Step::default();
+    codex
+        .page(
+            &json!({"data":[turn("seen", "completed"), turn("stopped", "interrupted"),
+                turn("done", "completed"), undated],"nextCursor":null}),
+            &mut step,
+            false,
+        )
+        .unwrap();
+    let items = step
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::LatestHistory { items, .. } => Some(items),
+            _ => None,
+        })
+        .unwrap();
+    let (began, ended) = (Some(1_797_757_200_000), Some(1_797_757_500_000));
+    assert_eq!(
+        items.iter().map(|item| item.at).collect::<Vec<_>>(),
+        [
+            None, None, None, // undated
+            began, None, ended, // done
+            began, None, ended, ended, // stopped, and its marker
+            None, None, None, // seen here
+        ]
+    );
+    assert!(items.iter().all(|item| item.started_at.is_none()));
 }

@@ -106,6 +106,14 @@ fn refuses_for_good(error: &Value) -> bool {
     matches!(error["code"].as_i64(), Some(-32602..=-32600))
 }
 
+/// When a provider's written record was made, in Unix milliseconds, from its
+/// `timestamp`.
+fn recorded_at(record: &Value) -> Option<u64> {
+    let written = record["timestamp"].as_str()?;
+    let at = written.parse::<jiff::Timestamp>().ok()?;
+    u64::try_from(at.as_millisecond()).ok()
+}
+
 /// The stops updates made, which their providers record as they would the
 /// person's own.
 fn turns_stopped_by_updates() -> HashSet<String> {

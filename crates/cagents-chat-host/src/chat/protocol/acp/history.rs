@@ -158,6 +158,11 @@ impl Replay {
                 self.plan.publish(steps);
                 None
             }
+            // A subagent's replayed step is as old as the rest of it.
+            Event::SubagentItem { id, item } => Some(Event::SubagentHistory {
+                id,
+                items: vec![item],
+            }),
             other => Some(other),
         }
     }

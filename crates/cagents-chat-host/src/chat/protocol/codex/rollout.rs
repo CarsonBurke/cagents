@@ -1187,11 +1187,7 @@ fn turn_boundary(line: &[u8]) -> Option<(bool, Option<u64>)> {
         RecordKind::TurnEnd | RecordKind::Aborted => false,
         _ => return None,
     };
-    let at_ms = record["timestamp"]
-        .as_str()
-        .and_then(|at| at.parse::<jiff::Timestamp>().ok())
-        .and_then(|at| at.as_millisecond().try_into().ok());
-    Some((begins, at_ms))
+    Some((begins, super::super::recorded_at(&record)))
 }
 
 fn short_read() -> std::io::Error {
@@ -1490,12 +1486,7 @@ fn parse_rows(
         let Ok(record) = serde_json::from_slice::<Value>(&text) else {
             continue;
         };
-        let at = || {
-            record["timestamp"]
-                .as_str()
-                .and_then(|time| time.parse::<jiff::Timestamp>().ok())
-                .and_then(|time| u64::try_from(time.as_millisecond()).ok())
-        };
+        let at = || super::super::recorded_at(&record);
         let payload = &record["payload"];
         let line_id = || line_id(line);
         let item = |id: String, (role, content): (Role, ItemContent)| Item {

@@ -2403,6 +2403,7 @@ impl Runtime {
             shared_source_clock: disclosure::SharedSourceClock::default(),
             status: Default::default(),
             finished_stamp: None,
+            last_active: None,
             stamps_change_at: None,
             connection,
             reopening: None,
@@ -4764,6 +4765,12 @@ impl Runtime {
             let recent = calendar.recent(time);
             stamp.when = recent.in_sentence();
             changes = sooner(changes, recent.changes);
+        }
+        if let Some(active) = self.last_active.as_mut()
+            && let Some((when, _, change)) = FinishedStamp::read(active.at, calendar)
+        {
+            active.when = when;
+            changes = sooner(changes, change);
         }
         self.stamps_change_at = changes;
     }

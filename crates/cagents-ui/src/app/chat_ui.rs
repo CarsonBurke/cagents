@@ -3681,6 +3681,39 @@ impl FinishedStamp {
     }
 }
 
+/// When a conversation read back from its history was last at work. How its
+/// last turn ended was seen by nobody here, so this is never evidence that
+/// one finished: only [`FinishedStamp`] is.
+struct LastActive {
+    at: u64,
+    /// As [`FinishedStamp::when`] and [`FinishedStamp::full`].
+    when: String,
+    full: String,
+}
+
+impl LastActive {
+    /// The newest time in the last exchange of `items`. A provider may not
+    /// say when each message came, but an earlier exchange's time would pass
+    /// for this one's.
+    fn of(items: &[Arc<chat::Item>]) -> Option<u64> {
+        for item in items.iter().rev() {
+            // What cagents says of the conversation is no part of its work, and
+            // a step seen running here stopped as its provider went, which may
+            // be long after its last work. One read from history has no start.
+            if item.role == chat::Role::System
+                || (item.started_at.is_some()
+                    && item.content.status() == Some(chat::ToolStatus::Stopped))
+            {
+                continue;
+            }
+            if item.at.is_some() || item.role == chat::Role::User {
+                return item.at;
+            }
+        }
+        None
+    }
+}
+
 fn is_stale_pagination_edge_error(page: Option<view::Page>, error: &str) -> bool {
     let trimmed = error.trim();
     match page {
@@ -4979,6 +5012,8 @@ pub(super) struct Runtime {
     shared_source_clock: disclosure::SharedSourceClock,
     status: std::cell::RefCell<status::Memo>,
     finished_stamp: Option<FinishedStamp>,
+    /// Kept only while no finish was seen.
+    last_active: Option<LastActive>,
     /// When the soonest relative time this conversation shows ("5 min ago",
     /// "Yesterday at 23:42") next reads differently, so a clock tick relabels
     /// them then and not before.

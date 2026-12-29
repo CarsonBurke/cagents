@@ -1632,18 +1632,26 @@ impl Codex {
                                 child.adopt_turn(id, &mut step);
                             }
                         } else {
+                            let mut history = Vec::new();
                             for turn in result["thread"]["turns"].as_array().into_iter().flatten() {
                                 // A turn still under way leaves its work running.
                                 let done = turn["status"] != "inProgress";
+                                let first = history.len();
                                 for value in turn["items"].as_array().into_iter().flatten() {
                                     if child.repeats_spawn(string(turn, "id")?, value) {
                                         continue;
                                     }
-                                    for item in parse_item(value, done, string(turn, "id")?)? {
-                                        content.events.push(Event::Item(item));
-                                    }
+                                    history.extend(parse_item(value, done, string(turn, "id")?)?);
+                                }
+                                if done {
+                                    date_turn(&mut history[first..], turn);
                                 }
                             }
+                            content.events.push(Event::History {
+                                items: history,
+                                has_earlier: false,
+                                unfetched: None,
+                            });
                             child.child_history_outcome(
                                 result["thread"]["turns"]
                                     .as_array()
