@@ -2801,10 +2801,11 @@ fn a_highlighted_channel_stays_highlighted_when_its_checkout_is_first_read() {
         ("/selection-project", "main"),
         ("/selection-project/work", "work"),
     ]
+    .into_iter()
     .map(|(path, branch)| {
         SidebarWorktree::from_durable(WorktreeId::new(), path.into(), Some(branch.into()))
     })
-    .into();
+    .collect();
     app.refresh_sidebar_channels();
     app.refresh_palette();
 

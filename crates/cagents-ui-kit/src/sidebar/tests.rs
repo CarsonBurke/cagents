@@ -559,7 +559,7 @@ fn a_channels_news_from_elsewhere_does_not_hide_its_projects_own_on_the_header()
     let project = project();
     let mut other = project.clone();
     other.id = project_id(99);
-    other.worktrees = vec![worktree(4, "elsewhere", false)];
+    other.worktrees = vec![worktree(4, "elsewhere", false)].into();
     let root = compact_attention_terminal(CardId::new());
     let shared = compact_attention_terminal(CardId::new());
     let mut alias = shared.clone();
@@ -2064,7 +2064,8 @@ fn ranked_search_prefers_prefixes_then_substrings_then_abbreviations_and_paths()
         worktree(20, "x-fix-y", false),
         worktree(21, "fancy-index", false),
         worktree(22, "fix", false),
-    ];
+    ]
+    .into();
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
     let mut state = SidebarState::default();
     state.nav.query = "fix".into();
@@ -5452,7 +5453,7 @@ fn the_workspace_cycle_follows_the_order_the_sidebar_lists() {
     older.created_at_unix_ms = Some(100);
     let mut newer = worktree(12, "a-new", false);
     newer.created_at_unix_ms = Some(200);
-    entry.worktrees = vec![older, root, newer];
+    entry.worktrees = vec![older, root, newer].into();
     let first = ChannelId::new();
     let second = ChannelId::new();
     entry.channels = vec![
@@ -5499,9 +5500,9 @@ fn worktree_sort_pins_root_and_uses_creation_evidence_before_stable_import_fallb
     let mut newer = worktree(12, "a-new", false);
     newer.created_at_unix_ms = Some(200);
     let imported = worktree(13, "imported", false);
-    entry.worktrees = vec![imported, older, root, newer];
+    entry.worktrees = vec![imported, older, root, newer].into();
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
-    let mut state = SidebarState::default();
+    let mut state = expanded_worktree_state();
     let order = |state: &SidebarState| {
         filtered_projects(&model, state, false)[0]
             .worktrees
@@ -5515,6 +5516,56 @@ fn worktree_sort_pins_root_and_uses_creation_evidence_before_stable_import_fallb
     assert_eq!(order(&state), vec![id(10), id(11), id(12), id(13)]);
     state.set_worktree_sort(crate::settings::WorktreeSort::Alphabetical);
     assert_eq!(order(&state), vec![id(10), id(12), id(13), id(11)]);
+}
+
+/// These run with every read of GitHub and every step of an operation, which
+/// nearly always leave every worktree as it was. A repository can have
+/// thousands, all of them copied to change one.
+#[test]
+fn a_pass_that_finds_nothing_new_leaves_the_worktrees_alone() {
+    use crate::ui_controls::Holds;
+    const NOW: u64 = 1_800_000_000_000;
+    let mut entry = display_project();
+    let mut awaited = entry.worktrees[1].pull_request().unwrap().clone();
+    awaited.needs_review = true;
+    entry.worktrees[1].set_pull_request(awaited);
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
+    let revision = |model: &SidebarModel| SharedRevisioned::revision(&model.projects[0].worktrees);
+    let passes: [(&str, fn(&mut SidebarModel)); 4] = [
+        ("review requests", |model| {
+            model.projects[0].apply_review_requests(None)
+        }),
+        ("one read of every pull request", |model| {
+            model.projects[0].hold_pull_requests(Holds::at(NOW, Some(1)))
+        }),
+        ("a read of each", |model| {
+            model.projects[0].hold_pull_requests_at(NOW, Some(2), None)
+        }),
+        ("creation times", |model| {
+            model.apply_worktree_creation_times([("/repo/fix-sidebar", 7), ("/elsewhere", 8)])
+        }),
+    ];
+    for (pass, run) in passes {
+        let before = revision(&model);
+        run(&mut model);
+        let changed = revision(&model);
+        assert_ne!(changed, before, "{pass}: the first changes a row");
+        run(&mut model);
+        assert_eq!(revision(&model), changed, "{pass}: the next has none to");
+    }
+    let row = &model.projects[0].worktrees[1];
+    assert!(!row.pull_request().unwrap().needs_review);
+    assert_eq!(row.created_at_unix_ms, Some(7));
+    model.apply_worktree_creation_times([("/repo/fix-sidebar", 6)]);
+    assert_eq!(
+        model.projects[0].worktrees[1].created_at_unix_ms,
+        Some(7),
+        "the latest time stands"
+    );
+
+    let before = revision(&model);
+    model.projects[0].channels[0].unread = true;
+    assert_eq!(revision(&model), before, "nor does a channel's news");
 }
 
 #[test]
@@ -11701,7 +11752,7 @@ fn project_drag_does_not_activate_the_pressed_header() {
 fn new_channels_precede_saved_mixed_navigation_without_reordering_existing_destinations() {
     use crate::workspace_model::NavigationItem;
     let mut entry = project();
-    entry.worktrees = vec![worktree(20, "main", false), worktree(21, "feature", false)];
+    entry.worktrees = vec![worktree(20, "main", false), worktree(21, "feature", false)].into();
     let old = ChannelId::new();
     let ids: Vec<_> = (0..6).map(|_| ChannelId::new()).collect();
     for (index, id) in std::iter::once(&old).chain(&ids).enumerate() {
@@ -12348,7 +12399,7 @@ fn upward_reveal_keeps_the_channel_below_its_own_sticky_header_and_preserves_foc
 fn manual_navigation_interleaves_channels_and_worktrees_for_keyboard_navigation() {
     use crate::workspace_model::NavigationItem;
     let mut entry = project();
-    entry.worktrees = vec![worktree(20, "main", false), worktree(21, "feature", false)];
+    entry.worktrees = vec![worktree(20, "main", false), worktree(21, "feature", false)].into();
     let channel = ChannelId::new();
     entry.channels.push(SidebarChannel::new(
         channel,
@@ -16939,36 +16990,25 @@ fn folder_projection_follows_folder_identity_and_its_kind() {
         None
     );
     refresh_attention(&mut state, &mut model, &durable);
-    let folder_inventory = state
-        .attention_projection
-        .as_ref()
-        .unwrap()
-        .inventory
-        .clone();
+    let at_root = |state: &SidebarState| {
+        let projection = state.attention_projection.as_ref().unwrap();
+        projection.roots.at(&folder.repository)
+    };
+    let folder_root = Some(Some((folder.id, key.worktree_id)));
+    assert_eq!(at_root(&state), folder_root);
     let clean_rebuilt = state.attention_projection_rebuilds;
 
-    // Identical ordered root inventory, but now a real Git worktree whose UUID
+    // The same checkout at the same path, but now a real Git worktree whose UUID
     // collides with the Folder synthetic identity: kind must invalidate the cache.
     let mut git = folder.clone().with_kind(ProjectKind::Git);
     let mut root = worktree(999, "main", false);
     root.id = key.worktree_id;
     root.path = folder.repository.clone();
-    git.worktrees = vec![root];
+    git.worktrees = vec![root].into();
     *model.projects = vec![git];
     refresh_attention(&mut state, &mut model, &durable);
     assert_eq!(state.attention_projection_rebuilds, clean_rebuilt + 1);
-    assert_eq!(
-        state.attention_projection.as_ref().unwrap().inventory,
-        folder_inventory
-    );
-    assert!(
-        !state
-            .attention_projection
-            .as_ref()
-            .unwrap()
-            .folders
-            .contains(&folder.id)
-    );
+    assert_eq!(at_root(&state), folder_root);
     // The pane is the same pane, so its kept row stays; it now names the
     // checkout it runs in.
     state.prune_retained_attention(&model);
@@ -18534,7 +18574,7 @@ fn the_sidebar_header_keeps_its_titlebar_gestures_in_every_state() {
 #[test]
 fn compact_search_applies_while_the_popover_is_open() {
     let model = SidebarModel::ready(SidebarMode::Compact, vec![project()]);
-    let mut state = SidebarState::default();
+    let mut state = expanded_worktree_state();
     state.apply(&SidebarAction::ToggleControls);
     state.apply(&SidebarAction::SearchChanged("fix-sidebar".into()));
     let filtered = filtered_projects(&model, &state, true);
@@ -19025,8 +19065,9 @@ fn primary_worktree_matches_repository_root_or_git_directory() {
     // A pane saved at the Git directory is in the checkout found for it.
     submodule.primary = Some(checkout.into());
     submodule.worktrees = ["/repo/app/lib-fix", "/repo/app/lib"]
+        .into_iter()
         .map(|path| SidebarWorktree::from_durable(WorktreeId::new(), path.into(), None))
-        .into();
+        .collect();
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![submodule]);
     let main = model.worktree_at(checkout).unwrap();
     assert_eq!(main.canonical_path, checkout);
@@ -26421,9 +26462,10 @@ fn a_press_stays_with_its_bot_and_paused_is_a_button_of_its_own() {
     );
 }
 
-/// What is read for the drawn checkouts must cover every row the list shows.
+/// Which checkouts have a row, and so are read, in each way a project can be
+/// shown, filtered, searched and folded.
 #[test]
-fn the_drawn_checkouts_are_those_the_list_shows() {
+fn the_list_draws_the_checkouts_asked_for() {
     use crate::settings::SidebarWorktrees;
     let mut entity = project();
     entity.primary = Some(entity.worktrees[0].path.clone());
@@ -26457,6 +26499,25 @@ fn the_drawn_checkouts_are_those_the_list_shows() {
                                 project_id: id,
                                 worktree_id,
                             });
+                        let asked = |row: usize| {
+                            let selected = selected == Some(ids[row]);
+                            match query {
+                                // A search finds rows in a folded project too.
+                                "fix" => row == 1 || selected,
+                                "cagents" => true,
+                                "nothing like it" => selected,
+                                _ if !open => false,
+                                _ if display == SidebarWorktrees::Expanded || group => true,
+                                _ => row == 0 || selected,
+                            }
+                        };
+                        let expected = (0..ids.len())
+                            .filter(|_| {
+                                filter == SidebarFilter::All && display != SidebarWorktrees::Hidden
+                            })
+                            .filter(|row| asked(*row))
+                            .map(|row| ids[row])
+                            .collect::<HashSet<_>>();
                         let drawn = state
                             .drawn_worktrees(entity, false)
                             .into_iter()
@@ -26476,6 +26537,7 @@ fn the_drawn_checkouts_are_those_the_list_shows() {
                             .collect::<Vec<_>>();
                         let case =
                             format!("{display:?} {filter:?} {query:?} {open} {group} {selected:?}");
+                        assert_eq!(drawn, expected, "{case}");
                         assert_eq!(
                             drawn,
                             shown.iter().copied().collect::<HashSet<_>>(),

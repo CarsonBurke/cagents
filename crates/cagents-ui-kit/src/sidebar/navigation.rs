@@ -121,11 +121,7 @@ impl ProjectPrimary {
         let empty = !channels
             && !panes
             && project.operations.is_empty()
-            && (!listed.checkouts
-                || project
-                    .worktrees
-                    .iter()
-                    .all(|worktree| project.is_primary_worktree(&worktree.path)));
+            && (!listed.checkouts || project.linked_worktrees() == 0);
         if !empty && !listed.search {
             return Some(Self::Fold);
         }

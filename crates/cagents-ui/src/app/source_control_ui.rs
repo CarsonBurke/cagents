@@ -496,19 +496,19 @@ impl Cagents {
             &key.canonical_path,
             status,
         );
-        if let Some(worktree) = self
-            .sidebar_model
-            .projects
-            .iter_mut()
-            .find(|project| project.id == key.project_id)
+        // Most reads find what the row already shows, and borrowing it to
+        // change it copies the rows the list was drawn from.
+        let projects = &self.sidebar_model.projects;
+        let outdated = projects
+            .iter()
+            .position(|project| project.id == key.project_id)
             .and_then(|project| {
-                project
-                    .worktrees
-                    .iter_mut()
-                    .find(|worktree| worktree.id == key.worktree_id)
-            })
-        {
-            worktree.apply_status(status);
+                let rows = &projects[project].worktrees;
+                let row = rows.iter().position(|row| row.id == key.worktree_id)?;
+                (!rows[row].shows_status(status)).then_some((project, row))
+            });
+        if let Some((project, row)) = outdated {
+            self.sidebar_model.projects[project].worktrees[row].apply_status(status);
         }
     }
 

@@ -1,4 +1,4 @@
-use std::cell::OnceCell;
+use std::cell::{LazyCell, OnceCell};
 
 use super::*;
 use crate::model::{CardKind, TerminalId};
@@ -11,11 +11,8 @@ pub struct ChatPlaces<'a> {
     durable: &'a crate::model::WorkspaceState,
     projects: &'a [SidebarProject],
     conversations: OnceCell<Conversations>,
-    roots: OnceCell<HashMap<&'a Path, Option<Checkout<'a>>>>,
+    roots: OnceCell<ListedRoots>,
 }
-
-/// A worktree or a Folder's root, with its project and its path.
-type Checkout<'a> = (&'a SidebarProject, WorktreeId, &'a Path);
 
 struct Conversations {
     /// The conversation of each open chat.
@@ -71,31 +68,24 @@ impl<'a> ChatPlaces<'a> {
         })
     }
 
-    /// The checkout whose own path is `path`, or `None` if it is no row's. One
-    /// two rows share is `Some(None)`: it places nothing, as in the attention
-    /// fold.
-    fn checkout_at(&self, path: &Path) -> Option<Option<Checkout<'a>>> {
-        let roots = self.roots.get_or_init(|| {
-            let mut roots = HashMap::new();
-            for project in self.projects {
-                for (worktree, root) in attention_roots(project) {
-                    roots
-                        .entry(root)
-                        .and_modify(|owner| *owner = None)
-                        .or_insert(Some((project, worktree, root)));
-                }
-            }
-            roots
-        });
-        roots.get(path).copied()
+    /// Where the projects' checkouts are, from the attention fold's own
+    /// reading of them if they are still the ones it read.
+    fn roots<'b>(&'b self, attention: Option<&'b AttentionProjection>) -> &'b ListedRoots {
+        attention
+            .map(|projection| &projection.roots)
+            .filter(|roots| roots.describe(self.projects))
+            .unwrap_or_else(|| self.roots.get_or_init(|| ListedRoots::read(self.projects)))
     }
 
-    /// The checkout `worktree` of `project`, if the sidebar still has it.
-    fn checkout(&self, project: ProjectId, worktree: WorktreeId) -> Option<Checkout<'a>> {
-        let project = self.projects.iter().find(|entity| entity.id == project)?;
-        attention_roots(project)
-            .find(|(id, _)| *id == worktree)
-            .map(|(id, root)| (project, id, root))
+    /// Whether `worktree` is one of `project`'s linked worktrees, for which its
+    /// Worktrees row speaks while folded.
+    fn is_linked(&self, project: ProjectId, worktree: WorktreeId) -> bool {
+        self.projects
+            .iter()
+            .find(|entity| entity.id == project)
+            .is_some_and(|entity| {
+                entity.kind == ProjectKind::Git && primary_worktree_id(entity) != Some(worktree)
+            })
     }
 }
 
@@ -1236,6 +1226,7 @@ impl SidebarState {
         chats: impl IntoIterator<Item = (CardId, T)>,
     ) -> BTreeMap<ChatRow, Vec<T>> {
         let mut rows = BTreeMap::<_, Vec<_>>::new();
+        let roots = LazyCell::new(|| places.roots(self.attention_projection.as_ref()));
         for (card, told) in chats {
             let conversations = places.conversations();
             // Only a chat is told of here, so a card since handed to a
@@ -1256,19 +1247,14 @@ impl SidebarState {
                 }
                 continue;
             }
-            let filed = || {
-                let (project, worktree) = self.pane_checkouts.get(&card).copied()?;
-                places.checkout(project, worktree)
-            };
+            let filed = || self.pane_checkouts.get(&card).copied();
             // A path that is no row's own is where the workspace files it, as
             // in the attention fold.
             let placed = match places.durable.card_scopes.get(&card) {
-                Some(scope) => places.checkout_at(scope).unwrap_or_else(filed),
-                None => match self.attention_owner(card) {
-                    Some((project, worktree)) => places.checkout(project, worktree),
-                    None => filed(),
-                },
-            };
+                Some(scope) => roots.at(scope).unwrap_or_else(filed),
+                None => self.attention_owner(card).or_else(filed),
+            }
+            .filter(|checkout| roots.has(*checkout));
             // A pane outside every listed project has its own row, and no
             // other speaks for it.
             if let Some(row) = self.attention_card_row(card) {
@@ -1276,14 +1262,13 @@ impl SidebarState {
             };
             // A Folder's root has no row; its header shows the root's chats
             // as it shows their activity.
-            let Some((entity, worktree, root)) = placed else {
+            let Some((project, worktree)) = placed else {
                 continue;
             };
-            let project = entity.id;
             rows.entry(ChatRow::Worktree(project, worktree))
                 .or_default()
                 .push(told);
-            if entity.kind == ProjectKind::Git && !entity.is_primary_worktree(root) {
+            if places.is_linked(project, worktree) {
                 rows.entry(ChatRow::Worktrees(project))
                     .or_default()
                     .push(told);
@@ -1633,7 +1618,7 @@ impl SidebarState {
     ) {
         if let Some(cache) = &mut self.attention_projection
             && !cache.dirty
-            && cache.lists(projects)
+            && cache.roots.still_describe(projects)
             && cache
                 .retained_cards
                 .iter()
@@ -1674,40 +1659,22 @@ impl SidebarState {
         inputs: attention_inputs::Inputs,
         projects: &[SidebarProject],
     ) {
-        let inventory: Vec<_> = projects
-            .iter()
-            .map(|project| {
-                (
-                    project.id,
-                    attention_roots(project)
-                        .map(|(id, path)| (id, path.to_path_buf()))
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect();
         #[cfg(any(test, feature = "test-support"))]
         {
             self.attention_projection_rebuilds += 1;
         }
-        let loaded: BTreeSet<_> = projects.iter().map(|project| project.id).collect();
-        let loaded_worktrees: BTreeSet<_> = inventory
-            .iter()
-            .flat_map(|(project, paths)| paths.iter().map(move |(id, _)| (*project, *id)))
-            .collect();
-        let mut roots = BTreeMap::new();
-        for (project, paths) in &inventory {
-            for (worktree, path) in paths {
-                let owner = (*project, *worktree);
-                roots
-                    .entry(path.as_path())
-                    .and_modify(|old| {
-                        if *old != Some(owner) {
-                            *old = None;
-                        }
-                    })
-                    .or_insert(Some(owner));
-            }
-        }
+        let roots = self
+            .attention_projection
+            .as_mut()
+            .map(|last| std::mem::take(&mut last.roots))
+            .and_then(|mut roots| roots.still_describe(projects).then_some(roots))
+            .unwrap_or_else(|| ListedRoots::read(projects));
+        #[cfg(all(test, debug_assertions))]
+        assert_eq!(
+            roots,
+            ListedRoots::read(projects),
+            "the fold kept checkouts the projects no longer list"
+        );
         // A pane row kept after its read has no attention left to say where
         // it is, and a pane with no recorded scope has nothing else; it stays
         // where it was listed.
@@ -1724,9 +1691,10 @@ impl SidebarState {
         // A filing that is no row's own path, as the Git directory that stood
         // for a main checkout, is where the workspace resolved it to. One two
         // rows share is in neither.
-        let filed = |card: CardId, scope: &Path| match roots.get(scope) {
-            Some(owner) => *owner,
-            None => self.pane_checkouts.get(&card).copied(),
+        let filed = |card: CardId, scope: &Path| {
+            roots
+                .at(scope)
+                .unwrap_or_else(|| self.pane_checkouts.get(&card).copied())
         };
         let mut channels = BTreeMap::new();
         for &(card, project, channel) in &inputs.members {
@@ -1799,7 +1767,7 @@ impl SidebarState {
                     .map(|owner| owner.0)
                     .or_else(|| kept.get(&card.id).map(|(project, _)| *project))
             };
-            let Some(owner) = owner.filter(|owner| loaded.contains(owner)) else {
+            let Some(owner) = owner.filter(|owner| roots.has_project(*owner)) else {
                 unowned.insert(resource);
                 card_resources.insert(card.id, resource);
                 if !channels.contains_key(&card.id) && card.pane.is_pane() {
@@ -1828,7 +1796,7 @@ impl SidebarState {
                 })
             }
             .filter(|(project, _)| *project == owner)
-            .filter(|owner| loaded_worktrees.contains(owner))
+            .filter(|owner| roots.has(*owner))
             .map(|(_, worktree)| worktree);
             card_resources.insert(card.id, resource);
             if let Some(&Some((project, channel))) = channels.get(&card.id) {
@@ -1882,8 +1850,7 @@ impl SidebarState {
                 Some(scope) => filed(card.id, scope),
                 None => self.pane_checkouts.get(&card.id).copied(),
             };
-            let Some((owner, worktree)) = placed.filter(|owner| loaded_worktrees.contains(owner))
-            else {
+            let Some((owner, worktree)) = placed.filter(|owner| roots.has(*owner)) else {
                 outside.push((
                     position,
                     resource,
@@ -2013,11 +1980,7 @@ impl SidebarState {
             source: Arc::downgrade(durable),
             inputs,
             retained_cards: retained_cards(&self.nav.retained_attention).collect(),
-            inventory,
-            folders: projects
-                .iter()
-                .filter_map(|project| (project.kind == ProjectKind::Folder).then_some(project.id))
-                .collect(),
+            roots,
         });
         let projected = ProjectedAttention {
             projects: summaries,

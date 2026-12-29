@@ -10832,7 +10832,8 @@ fn six_creations_stay_above_saved_mixed_rows_through_rank_leap_echoes_and_reopen
         main,
         "/repo".into(),
         Some("main".into()),
-    )];
+    )]
+    .into();
     let saved: Vec<_> = (0..6)
         .map(|index| {
             let mut channel = local(

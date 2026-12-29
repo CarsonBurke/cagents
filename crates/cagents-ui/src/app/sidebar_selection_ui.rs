@@ -975,7 +975,7 @@ pub(in crate::app) mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        app.sidebar_model.projects[0].worktrees = worktrees("selection-project");
+        app.sidebar_model.projects[0].worktrees = worktrees("selection-project").into();
         let [reviewing, idle] = [ProjectId::new(), ProjectId::new()];
         for (id, name) in [(reviewing, "reviewing-project"), (idle, "idle-project")] {
             app.sidebar_model.projects.push(SidebarProject::new(

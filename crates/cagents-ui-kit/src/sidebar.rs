@@ -73,6 +73,8 @@ pub use members::{
 pub mod navigation;
 
 mod context_menus;
+mod listed_roots;
+use listed_roots::ListedRoots;
 mod project_list;
 mod rail;
 mod source_control;
@@ -504,18 +506,22 @@ impl SidebarModel {
         times: impl IntoIterator<Item = (P, i64)>,
     ) {
         for (path, created) in times {
-            for project in &mut self.projects {
-                if let Some(worktree) = project
-                    .worktrees
-                    .iter_mut()
-                    .find(|row| row.path == path.as_ref())
-                {
-                    worktree.created_at_unix_ms = Some(
-                        worktree
-                            .created_at_unix_ms
-                            .map_or(created, |known| known.max(created)),
-                    );
-                }
+            let is_path = same_path_as(path.as_ref());
+            // The same times are applied again with every change of an
+            // operation, so only a row given a later one is borrowed to
+            // change it.
+            let earlier = self
+                .projects
+                .iter()
+                .enumerate()
+                .filter_map(|(project, entity)| {
+                    let row = entity.worktrees.iter().position(|row| is_path(&row.path))?;
+                    (entity.worktrees[row].created_at_unix_ms < Some(created))
+                        .then_some((project, row))
+                })
+                .collect::<Vec<_>>();
+            for (project, row) in earlier {
+                self.projects[project].worktrees[row].created_at_unix_ms = Some(created);
             }
         }
     }
@@ -1018,7 +1024,10 @@ pub struct SidebarProject {
     pub repository: PathBuf,
     pub kind: ProjectKind,
     pub navigation_order: Vec<crate::workspace_model::NavigationItem>,
-    pub worktrees: Vec<SidebarWorktree>,
+    /// Shared, so changing anything else of a project copies none of them: a
+    /// repository can have thousands, and its channels' rows change whenever
+    /// an agent starts or stops. Borrow them mutably only to change one.
+    pub worktrees: SharedRevisioned<Vec<SidebarWorktree>>,
     /// The main checkout, where the key can't be relied on to name it: a
     /// device's always, and here a submodule's or a `--separate-git-dir`
     /// checkout's. The project key when only linked worktrees could be found.
@@ -1120,11 +1129,12 @@ impl SidebarProject {
             && *panes == other.panes
             && *chrome == other.chrome
             && self.reviews_requested() == other.reviews_requested()
-            && worktrees.len() == other.worktrees.len()
-            && worktrees
-                .iter()
-                .zip(&other.worktrees)
-                .all(|(one, other)| one.draws_as(other, checkout_status))
+            && (SharedRevisioned::same_revision_or_ptr(worktrees, &other.worktrees)
+                || worktrees.len() == other.worktrees.len()
+                    && worktrees
+                        .iter()
+                        .zip(&other.worktrees)
+                        .all(|(one, other)| one.draws_as(other, checkout_status)))
     }
 }
 
@@ -1730,7 +1740,7 @@ impl SidebarProject {
             repository,
             kind: ProjectKind::Git,
             navigation_order: Vec::new(),
-            worktrees,
+            worktrees: worktrees.into(),
             primary: None,
             channels: Vec::new(),
             panes: Vec::new(),
@@ -1784,6 +1794,17 @@ impl SidebarProject {
 
     pub fn is_primary_worktree(&self, path: &Path) -> bool {
         self.primary_worktree() == path
+    }
+
+    /// The main checkout's place among [`Self::worktrees`].
+    fn primary_row(&self) -> Option<usize> {
+        let is_primary = same_path_as(self.primary_worktree());
+        self.worktrees.iter().position(|row| is_primary(&row.path))
+    }
+
+    /// How many of [`Self::worktrees`] are not the main checkout.
+    fn linked_worktrees(&self) -> usize {
+        self.worktrees.len() - usize::from(self.primary_row().is_some())
     }
 
     /// Whether the main checkout was found away from the Git directory that
@@ -1921,19 +1942,35 @@ impl SidebarProject {
                 (row.needs_review, row.review_requested_again) = flags(row);
             }
         }
-        // Discovery reapplies the same requests on nearly every pass, and a
-        // worktree's row can only be replaced whole, so it is cloned only
-        // when its flags actually differ.
-        for worktree in &mut self.worktrees {
-            let Some(row) = worktree.pull_request() else {
-                continue;
-            };
+        self.change_worktree_pull_requests(|row, _| {
             let flags = flags(row);
-            if flags != (row.needs_review, row.review_requested_again) {
+            (flags != (row.needs_review, row.review_requested_again)).then(|| {
                 let mut row = row.clone();
                 (row.needs_review, row.review_requested_again) = flags;
-                worktree.set_worktree_pull_request(row, worktree.archived_pull_request);
-            }
+                row
+            })
+        });
+    }
+
+    /// Gives each worktree the pull request `change` makes of the one it
+    /// has, told whether that is of its branch's past. Most passes find every
+    /// one as it should be, and then the rows are neither borrowed to change
+    /// them nor copied.
+    fn change_worktree_pull_requests(
+        &mut self,
+        change: impl Fn(&SidebarPullRequest, bool) -> Option<SidebarPullRequest>,
+    ) {
+        let changed = self
+            .worktrees
+            .iter()
+            .enumerate()
+            .filter_map(|(row, worktree)| {
+                let archived = worktree.archived_pull_request;
+                Some((row, change(worktree.pull_request()?, archived)?, archived))
+            })
+            .collect::<Vec<_>>();
+        for (row, pull_request, archived) in changed {
+            self.worktrees[row].set_worktree_pull_request(pull_request, archived);
         }
     }
 
@@ -1978,13 +2015,10 @@ impl SidebarProject {
         if changed {
             self.pull_requests_revision = Revision::next();
         }
-        for worktree in &mut self.worktrees {
-            if let Some(mut row) = worktree.pull_request().cloned()
-                && seen.show_sidebar(&mut row)
-            {
-                worktree.set_worktree_pull_request(row, worktree.archived_pull_request);
-            }
-        }
+        self.change_worktree_pull_requests(|row, _| {
+            let mut row = row.clone();
+            seen.show_sidebar(&mut row).then_some(row)
+        });
     }
 
     /// Stamps every pull request the project shows, in its list and on its
@@ -2006,16 +2040,13 @@ impl SidebarProject {
         if changed {
             self.pull_requests_revision = Revision::next();
         }
-        for worktree in &mut self.worktrees {
-            if let Some(row) = worktree
-                .pull_request()
-                .filter(|row| !row.held_as(holds, holds, holds))
-            {
+        self.change_worktree_pull_requests(|row, _| {
+            (!row.held_as(holds, holds, holds)).then(|| {
                 let mut row = row.clone();
                 row.set_holds(holds, holds, holds);
-                worktree.set_worktree_pull_request(row, worktree.archived_pull_request);
-            }
-        }
+                row
+            })
+        });
     }
 
     /// Inspects whether every pull request the project shows already carries
@@ -2084,20 +2115,16 @@ impl SidebarProject {
         if changed {
             self.pull_requests_revision = Revision::next();
         }
-        for worktree in &mut self.worktrees {
-            let fallback = (!worktree.archived_pull_request)
-                .then_some(listed_at)
-                .flatten();
-            if let Some(row) = worktree.pull_request() {
-                let (state_holds, checks_holds, row_review_holds, _) =
-                    row.hold_plan(now, fallback, review_confirmed_at, review_holds);
-                if !row.held_as(state_holds, checks_holds, row_review_holds) {
-                    let mut row = row.clone();
-                    row.set_holds(state_holds, checks_holds, row_review_holds);
-                    worktree.set_worktree_pull_request(row, worktree.archived_pull_request);
-                }
-            }
-        }
+        self.change_worktree_pull_requests(|row, archived| {
+            let fallback = (!archived).then_some(listed_at).flatten();
+            let (state_holds, checks_holds, row_review_holds, _) =
+                row.hold_plan(now, fallback, review_confirmed_at, review_holds);
+            (!row.held_as(state_holds, checks_holds, row_review_holds)).then(|| {
+                let mut row = row.clone();
+                row.set_holds(state_holds, checks_holds, row_review_holds);
+                row
+            })
+        });
     }
 
     /// Whether the project offers its pull requests as a list: a Git project
@@ -3923,8 +3950,9 @@ struct AttentionProjection {
     /// The pane rows kept after their read when the fold ran. A kept pane
     /// with nothing to show is still placed where it was listed.
     retained_cards: Vec<CardId>,
-    inventory: Vec<(ProjectId, Vec<(WorktreeId, PathBuf)>)>,
-    folders: BTreeSet<ProjectId>,
+    /// The checkouts the fold placed cards in. Other attention folds over the
+    /// same ones, so the next fold keeps them.
+    roots: ListedRoots,
 }
 impl PartialEq for AttentionProjection {
     fn eq(&self, other: &Self) -> bool {
@@ -3932,8 +3960,7 @@ impl PartialEq for AttentionProjection {
             && self.owners == other.owners
             && self.cards == other.cards
             && self.card_rows == other.card_rows
-            && self.inventory == other.inventory
-            && self.folders == other.folders
+            && self.roots == other.roots
     }
 }
 impl Eq for AttentionProjection {}
@@ -3948,24 +3975,6 @@ impl AttentionProjection {
         }
         self.source = Arc::downgrade(durable);
         true
-    }
-
-    /// Whether the fold ran over exactly these projects' roots, in order,
-    /// with the same projects being folders.
-    fn lists(&self, projects: &[SidebarProject]) -> bool {
-        self.inventory.len() == projects.len()
-            && self
-                .inventory
-                .iter()
-                .zip(projects)
-                .all(|((id, roots), project)| {
-                    *id == project.id
-                        && self.folders.contains(id) == (project.kind == ProjectKind::Folder)
-                        && roots
-                            .iter()
-                            .map(|(id, path)| (*id, path.as_path()))
-                            .eq(attention_roots(project))
-                })
     }
 }
 
@@ -4211,25 +4220,11 @@ impl NavigationListState {
         self.expanded_worktree_groups.contains(&project.id) || !self.query.trim().is_empty()
     }
 
-    /// Whether `worktree`'s row is drawn. Hidden checkouts stay hidden even
-    /// when selected: the row of the pane in focus, or else the project's,
-    /// says where the user is.
-    fn shows_worktree(&self, project: &SidebarProject, worktree: &SidebarWorktree) -> bool {
-        match self.worktree_display(project.id) {
-            crate::settings::SidebarWorktrees::Hidden => self.shows_checkouts(project.id),
-            crate::settings::SidebarWorktrees::Expanded => true,
-            crate::settings::SidebarWorktrees::Grouped => {
-                project.is_primary_worktree(&worktree.path)
-                    || self.selected_worktree(project) == Some(worktree.id)
-                    || self.worktree_group_expanded(project)
-            }
-        }
-    }
-
     /// The checkouts whose rows the list draws, scrolled into view or not,
     /// found without asking of each one where a folded group draws two of a
     /// thousand. The compact rail counts the rows it leaves out for having no
-    /// news.
+    /// news. Hidden checkouts stay hidden even when selected: the row of the
+    /// pane in focus, or else the project's, says where the user is.
     fn drawn_worktrees<'a>(
         &self,
         project: &'a SidebarProject,
@@ -4264,10 +4259,7 @@ impl NavigationListState {
         {
             return project.worktrees.iter().collect();
         }
-        let primary = project
-            .worktrees
-            .iter()
-            .position(|worktree| project.is_primary_worktree(&worktree.path));
+        let primary = project.primary_row();
         let selected = selected
             .and_then(|id| project.worktrees.iter().position(|row| row.id == id))
             .filter(|selected| primary != Some(*selected));
@@ -4290,9 +4282,10 @@ impl NavigationListState {
     }
 
     fn grouped_attention(&self, project: &SidebarProject) -> AttentionSummary {
+        let primary = primary_worktree_id(project);
         let mut summary = AttentionSummary::default();
         for worktree in &project.worktrees {
-            if !project.is_primary_worktree(&worktree.path) {
+            if Some(worktree.id) != primary {
                 summary.add(self.worktree_attention(project.id, worktree.id));
             }
         }

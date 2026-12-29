@@ -3521,11 +3521,22 @@ impl Cagents {
             }
             kept
         });
-        for worktree in projects
-            .iter_mut()
-            .flat_map(|project| &mut project.worktrees)
-        {
-            worktree.deletion = self.project_ui.row_deletion(worktree.id);
+        // Few rows are ever being deleted, and one is borrowed to change it
+        // only where that changed, so the others aren't copied for it.
+        let changed = projects
+            .iter()
+            .enumerate()
+            .flat_map(|(project, entity)| {
+                let rows = entity.worktrees.iter().enumerate();
+                rows.map(move |(row, worktree)| (project, row, worktree))
+            })
+            .filter_map(|(project, row, worktree)| {
+                let deletion = self.project_ui.row_deletion(worktree.id);
+                (worktree.deletion != deletion).then_some((project, row, deletion))
+            })
+            .collect::<Vec<_>>();
+        for (project, row, deletion) in changed {
+            projects[project].worktrees[row].deletion = deletion;
         }
         let deletions = &self.project_ui.deletions;
         self.candidates_ui.set_deletions(
