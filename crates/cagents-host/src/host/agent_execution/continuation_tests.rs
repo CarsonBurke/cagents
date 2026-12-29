@@ -6297,7 +6297,13 @@ fn a_commands_run_says_which_account_it_went_on_under() {
     });
     let (host, accounts) = (&limited.chat.host, &limited.chat.accounts);
     let request = follow_up(limited.agent, "USAGE_LIMIT");
-    let run = super::super::tests::run_command(host, request, &accounts.default, None);
+    let run = super::super::tests::run_command(
+        host,
+        request,
+        &accounts.default,
+        (crate::commands::RoutingReason::SelectedAccount, None),
+        None,
+    );
     let recorded = || super::super::tests::command_run(host, run.id);
     eventually("the run going on under the other account", || {
         limited.chat.scan();
@@ -6319,6 +6325,48 @@ fn a_commands_run_says_which_account_it_went_on_under() {
             "Claude Code doesn't list high effort for opus, so the agent may run at another. It lists: low, medium."
         )
     );
+}
+
+/// Where accounts aren't chosen automatically, a command's run goes on under
+/// the default one without comparing usage. So its record no longer gives the
+/// usage of the account it left.
+#[test]
+fn a_commands_run_that_goes_on_under_the_default_account_says_so() {
+    use crate::commands::{RoutingReason, ScoredWindow};
+    if isolated("host::agent_execution::continuation::tests::a_commands_run_that_goes_on_under_the_default_account_says_so").is_some() {
+        return;
+    }
+    let limited = LimitedAgent::new(|_, _| {});
+    let (host, accounts) = (&limited.chat.host, &limited.chat.accounts);
+    accounts.edit(|registry| registry.set_default(&accounts.other));
+    let by_capacity = RoutingReason::Capacity {
+        remaining_basis_points: 4_000,
+        committed_basis_points: 0,
+        risk_basis_points: 0,
+        risk_window: ScoredWindow::Weekly,
+        safe: true,
+        reset_ms: None,
+    };
+    let request = follow_up(limited.agent, "USAGE_LIMIT");
+    let run = super::super::tests::run_command(
+        host,
+        request,
+        &accounts.default,
+        (by_capacity, Some(ScoredWindow::Weekly)),
+        None,
+    );
+    let routing = || {
+        super::super::tests::command_run(host, run.id)
+            .routing
+            .unwrap()
+    };
+    eventually("the run going on under the default account", || {
+        limited.chat.scan();
+        routing().account == accounts.other.id()
+    });
+    let went_on = routing();
+    assert_eq!(went_on.reason, RoutingReason::SelectedAccount);
+    assert_eq!(went_on.window, None);
 }
 
 /// An agent someone asked for, whose account runs out during its second run.

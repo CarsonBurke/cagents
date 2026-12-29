@@ -13033,11 +13033,15 @@ pub(super) fn run_command(
     host: &SharedHost,
     request: Submit,
     account: &Account,
+    (reason, window): (
+        crate::commands::RoutingReason,
+        Option<crate::account::routing::ScoredWindow>,
+    ),
     unlisted: Option<&str>,
 ) -> crate::commands::RunSummary {
     use crate::commands::{
         Accepts, Accounts, Definition, RefusalReason, RefusedCandidate, RoutingDecision,
-        RoutingReason, RunOutcome, RunRequest, Session, Variant,
+        RunOutcome, RunRequest, Session, Variant,
     };
     let command = uuid::Uuid::new_v4();
     let (existing, project) = {
@@ -13076,10 +13080,10 @@ pub(super) fn run_command(
         provider: account.provider,
         account: account.id(),
         model: None,
-        reason: RoutingReason::SelectedAccount,
+        reason,
         effort: None,
         variant_index: 0,
-        window: None,
+        window,
         refused: vec![RefusedCandidate {
             provider: account.provider,
             account: None,

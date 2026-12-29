@@ -3079,7 +3079,13 @@ impl<'a> Attempt<'a> {
         if let Some(carried) = carried_queue {
             self.wait.session = started.clone();
             self.wait.on = Some(choice.account.id());
-            self.went_on(&choice.account, choice.left, choice.score, given);
+            self.went_on(
+                &choice.account,
+                choice.left,
+                choice.leaves,
+                choice.score,
+                given,
+            );
             // Save where the conversation moved before submitting the carried
             // queue so the registry never stays pointing at the closed source.
             let sent = match self.save_arrival() {
@@ -3139,7 +3145,13 @@ impl<'a> Attempt<'a> {
         self.wait.session = started.clone();
         self.wait.on = Some(choice.account.id());
         self.wait.unsaid = Some(unsaid);
-        self.went_on(&choice.account, choice.left, choice.score, given);
+        self.went_on(
+            &choice.account,
+            choice.left,
+            choice.leaves,
+            choice.score,
+            given,
+        );
         // Saved before it is asked, so that whoever asks it later says so too.
         let asked = match self.save_arrival() {
             Ok(true) => self.ask(&started, given, prompt, false),
