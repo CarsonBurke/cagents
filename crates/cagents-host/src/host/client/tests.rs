@@ -3999,14 +3999,14 @@ fn daemon_activity_pushes_without_refresh_and_slow_probe_does_not_block_ipc() {
     // The copied shell reads our local `agents` script for the real probe;
     // no installed provider, credentials, network, or model is involved.
     #[cfg(target_os = "linux")]
-    std::fs::copy("/bin/sh", &executable).unwrap();
+    crate::test_fixture::copy_program(std::path::Path::new("/bin/sh"), &executable).unwrap();
     #[cfg(target_os = "macos")]
     {
         std::hint::black_box(run_slow_probe_claude_fixture as extern "C" fn());
         // A copied system signature can hide the probe's source environment,
         // and ad-hoc re-signing an arm64e `/bin/bash` copy is killed by AMFI
         // on Apple Silicon. Copy the arm64 test binary instead.
-        std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        crate::test_fixture::copy_program(&std::env::current_exe().unwrap(), &executable).unwrap();
         std::fs::write(directory.path().join(SLOW_PROBE_CLAUDE_MARKER), b"").unwrap();
     }
     std::fs::write(

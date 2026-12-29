@@ -36,3 +36,6 @@ pub const DEFAULT_MANAGED_WORKTREE_DIRECTORY: &str = ".worktrees/";
 #[cfg(all(test, feature = "host", target_os = "linux"))]
 #[path = "../../../tests/support/retained_fixture.rs"]
 mod retained_fixture;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod test_home;

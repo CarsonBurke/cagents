@@ -325,7 +325,7 @@ fn replacing_the_fish_package_does_not_make_its_idle_shell_active() {
     let Some(fish) = installed_fish() else { return };
     let package = tempdir().unwrap();
     let installed = package.path().join("fish");
-    fs::copy(&fish, &installed).unwrap();
+    crate::test_fixture::copy_program(&fish, &installed).unwrap();
     let shell = CloseSafetyShell::shell(&installed);
     // Model a package manager replacing an executable while the old, now
     // unlinked image is still mapped by an interactive shell.

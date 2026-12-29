@@ -182,6 +182,25 @@ pub fn write_script(path: &Path, script: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Copies a program that a test then executes, its permissions included. As
+/// for [`write_script`], only another process ever has the copy open for
+/// writing.
+pub fn copy_program(from: &Path, to: &Path) -> io::Result<()> {
+    let copied = std::process::Command::new("cp")
+        .arg("--")
+        .args([from, to])
+        .output()?;
+    if !copied.status.success() {
+        return Err(io::Error::other(format!(
+            "could not copy {} to {}: {}",
+            from.display(),
+            to.display(),
+            String::from_utf8_lossy(&copied.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn tempdir_with_prefix(prefix: &str) -> io::Result<tempfile::TempDir> {
     try_tempdir_in(&std::env::temp_dir(), prefix)
 }
