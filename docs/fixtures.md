@@ -409,8 +409,8 @@ WebP dimensions and update the origin if the pane moves.
 | Editor and review | Open the changed `src/api.rs` beside the feat-webhook-retries chat, first in the editor and then as a working-tree diff. |
 | Candidates | Open Candidates beside that chat. To have it fill the window, see below. |
 | CLI | Run `tests/fixtures/website-scene.sh cli`, open a terminal in **Fix the token refresh race** with <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> and press <kbd>Alt</kbd>+<kbd>W</kbd> until it fills the window. The terminal starts your own login shell, whose prompt names you and the build host, so run `exec bash --norc --noprofile`, then `PS1='$ '`, then `clear; cagents ls; cagents account list`. |
-| Devices and sidebar | Open the status bar's device menu for build-server. For the sidebar, enable the attention filter. |
-| Pull request | Run [the fresh review](#a-fresh-review-from-the-offline-forge) with `--live --website` and type an inline comment on PR #57 in `src/cache.rs`. |
+| Devices and sidebar | Open the status bar's device menu for build-server. For the sidebar, open **Dark mode for charts**, whose plan waits for approval, and enable the attention filter. |
+| Pull request | Last in the session, run [the fresh review](#a-fresh-review-from-the-offline-forge) with `--live --website`, open its project, then PR #57 from Candidates, and press <kbd>Alt</kbd>+<kbd>W</kbd> until the review fills the window. Type an inline comment on line 23 of `src/cache.rs`. |
 
 At output scale 2, click by pixel (`drive click 2300,1000`), because coordinates taken from
 accessibility names are doubled. A chat pane keeps an outline until someone has seen it, so click
@@ -439,10 +439,10 @@ beside them. A few things only settle after a step of their own:
   before each accounts shot.
 - Take Candidates after `live`, with its agents at work. Open it from the title
   bar, wait for the pull requests to load and press <kbd>Alt</kbd>+<kbd>W</kbd>
-  until it fills the window, then choose **Open**. Ages there count in minutes, so take the dark and
-  light frames close together. `tests/fixtures/website-scene.sh board` only
-  dates the worktrees, which `live` does too; it starts no agents, so no picture
-  needs it.
+  until it fills the window, then choose **Open**. Ages there count in minutes,
+  so take the dark and light frames close together.
+  `tests/fixtures/website-scene.sh board` only dates the worktrees, which `live`
+  does too; it starts no agents, so no picture needs it.
 
 To verify that a Claude Code pane keeps its conversation when switched to
 the terminal and back, compare the two revisions with the
