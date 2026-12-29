@@ -6,11 +6,13 @@
 //! What the person writes in that chat keeps its own rows, as does every
 //! message the daemon has no record of.
 
+mod plan;
+
 use super::*;
 use crate::app::chat_reviews::{Known, Rest};
 use crate::automations::prompts::{
     Outcome,
-    runs::{self, Prompt, PromptRun, Stand},
+    runs::{self, Prompt, PromptRun, Stand, Waits},
 };
 use crate::chat::request_summary::AskForm;
 
@@ -48,6 +50,8 @@ pub(super) struct Reviews {
     /// The request each open fold shows what was sent beneath, where that
     /// isn't its first.
     beneath: HashMap<String, usize>,
+    /// Whether this is the chat of an automation that answers prompts.
+    expected: bool,
     /// The newest message that no longer waits for its run to be read.
     read_to: Option<String>,
     /// How the newest message a run was sent [`opening`]s.
@@ -151,11 +155,19 @@ impl Reviews {
                 .any(|item| self.sent.contains_key(&item.id) || self.opens_as_sent(item))
     }
 
+    /// Whether nothing was read yet of a chat where runs are to be expected,
+    /// so nothing tells which of its messages they were sent.
+    fn unread(&self) -> bool {
+        self.expected && self.rest == Rest::All && self.read_to.is_none()
+    }
+
     /// Marks those of `turns` that wait for the record: a message that opens
     /// as those of runs do, newer than any the record was read for, with what
-    /// followed it. Nothing else the person might have written ever waits.
+    /// followed it. Nothing else the person might have written waits, but for
+    /// the moment until a chat's record is first read.
     fn mark_awaited(&self, turns: &mut [turn::Turn], items: &[Arc<chat::Item>]) {
-        if self.opening.is_none() {
+        let unread = self.unread();
+        if self.opening.is_none() && !unread {
             return;
         }
         let read = self
@@ -165,7 +177,8 @@ impl Reviews {
         let waits = |&index: &usize| {
             read.is_none_or(|read| index > read)
                 && items.get(index).is_some_and(|item| {
-                    !self.sent.contains_key(&item.id) && self.opens_as_sent(item)
+                    !self.sent.contains_key(&item.id)
+                        && (self.opens_as_sent(item) || unread && runs::may_be_sent(item).is_some())
                 })
         };
         let mut awaited = false;
@@ -211,6 +224,36 @@ impl Runtime {
         newest_sent(&self.snapshot.items)
     }
 
+    /// Takes this for the chat of an automation that answers prompts, whose
+    /// messages show once its record was read, or soon after without it.
+    pub(in crate::app) fn expect_runs(&mut self) {
+        if !std::mem::replace(&mut self.reviews.expected, true)
+            && self.reviews.unread()
+            && !self.turns.is_empty()
+        {
+            self.regroup();
+        }
+    }
+
+    /// Keeps `gone`, runs the daemon no longer has, as they were last known,
+    /// with nothing more due of them.
+    pub(in crate::app) fn forget_runs(&mut self, gone: &[uuid::Uuid]) {
+        let mut changed = false;
+        for run in &mut self.reviews.runs {
+            if gone.contains(&run.firing) {
+                let mut kept = PromptRun::clone(run);
+                kept.forget();
+                if kept != **run {
+                    *run = Arc::new(kept);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.regroup();
+        }
+    }
+
     /// Shows `read`, runs of this chat, in place of the messages they were
     /// sent, beside those read before. `rest` says which are still to be read,
     /// where this was some of them. Once `newest`, a message here, is given,
@@ -221,9 +264,9 @@ impl Runtime {
         rest: Option<Rest>,
         newest: Option<String>,
     ) {
-        let mut changed = false;
+        let mut changed = (newest.is_some() || rest.is_some() && self.reviews.unread())
+            && self.turns.iter().any(|turn| turn.awaited);
         if newest.is_some() {
-            changed = self.turns.iter().any(|turn| turn.awaited);
             self.reviews.read_to = newest;
         }
         if let Some(rest) = rest {
@@ -499,6 +542,7 @@ impl Runtime {
         let start = start_of(&asked.text);
         let whole = self.whole_request(review, at);
         let folds = start.is_some();
+        let more = folds && !whole || asked.cut;
         let mut text = match start {
             Some(start) if !whole => format!("{start}\u{2026}"),
             _ if asked.cut => format!("{}\u{2026}", asked.text),
@@ -511,12 +555,19 @@ impl Runtime {
             AskForm::Command | AskForm::Files => iced::Font::MONOSPACE,
             AskForm::Question | AskForm::Plan | AskForm::Other => design::chat_font(),
         };
-        let mut rows = vec![selectable_prose::plain(
-            text,
-            design::text_body(),
-            font,
-            self.target,
-        )];
+        let drawn = (asked.form == AskForm::Plan)
+            .then(|| {
+                // What follows the start stands apart from the plan's markup.
+                let (shown, more) = match text.strip_suffix('\u{2026}') {
+                    Some(shown) if more => (shown, "\n\n\u{2026}"),
+                    _ => (text.as_str(), ""),
+                };
+                plan::view(&format!("{shown}{more}"), self.target)
+            })
+            .flatten();
+        let mut rows = vec![drawn.unwrap_or_else(|| {
+            selectable_prose::plain(text, design::text_body(), font, self.target)
+        })];
         if !asked.besides.is_empty() {
             rows.push(
                 design::caption(crate::hidden_text::shown_line(&asked.besides).into_owned()).into(),
@@ -730,7 +781,13 @@ pub(super) fn came_of(prompt: &Prompt) -> CameOf {
                 icon: Icon::Error,
                 color: design::destructive_color,
                 said: "Failed.",
-                why: why.clone(),
+                why: if prompt.again {
+                    let why = sentence(why);
+                    let joined = if why.is_empty() { "" } else { " " };
+                    format!("{why}{joined}It will be tried again.")
+                } else {
+                    sentence(why)
+                },
             };
         }
         Stand::PassedOver => {
@@ -752,7 +809,9 @@ pub(super) fn came_of(prompt: &Prompt) -> CameOf {
         Outcome::Denied => muted(Icon::Cancel, "Denied.", why),
         Outcome::Answered => muted(Icon::Check, "Answered.", why),
         // Nothing is asked of the person once it was answered.
-        Outcome::Deferred if !prompt.waits => muted(Icon::Question, "Left for you.", why),
+        Outcome::Deferred if prompt.waits != Waits::Yes => {
+            muted(Icon::Question, "Left for you.", why)
+        }
         Outcome::Deferred => CameOf {
             icon: Icon::Question,
             color: design::warning_color,
@@ -771,7 +830,14 @@ pub(super) fn came_of(prompt: &Prompt) -> CameOf {
             icon: Icon::Error,
             color: design::destructive_color,
             said: "Failed.",
-            why: why.to_owned(),
+            why: sentence(why),
         },
     }
+}
+
+/// `why` ending as a sentence does, which not every error is written as.
+fn sentence(why: &str) -> String {
+    let why = why.trim();
+    let ended = why.is_empty() || why.ends_with(['.', '!', '?', '\u{2026}', ':', ')']);
+    format!("{why}{}", if ended { "" } else { "." })
 }

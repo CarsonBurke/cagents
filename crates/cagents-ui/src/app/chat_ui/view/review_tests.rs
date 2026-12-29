@@ -2,11 +2,12 @@
 //! run was sent reads as its requests and what came of each.
 
 use super::*;
+use crate::app::chat_reviews::Rest;
 use crate::app::chat_ui::review::{self, Press};
 use crate::app::chat_ui::test_support::{TextsAndProse, laid_out, operated};
 use crate::automations::prompts::{
     Decision, Outcome,
-    runs::{Asked, Prompt, PromptRun, Stand, sent_digest},
+    runs::{Asked, Prompt, PromptRun, Stand, Waits, sent_digest},
 };
 use crate::chat::request_summary::AskForm;
 use uuid::Uuid;
@@ -74,7 +75,8 @@ fn run(message: &str, at_ms: u64, prompts: Vec<(Asked, Stand)>) -> PromptRun {
         .map(|(asked, stand)| Prompt {
             asked,
             stand,
-            waits: false,
+            waits: Waits::No,
+            again: false,
         })
         .collect();
     PromptRun {
@@ -254,6 +256,10 @@ fn each_way_a_request_can_stand_says_so() {
             Stand::Failed("The provider is out of usage.".into()),
             "Failed. The provider is out of usage.",
         ),
+        (
+            decided(Outcome::Failed, "Its reply couldn't be read"),
+            "Failed. Its reply couldn't be read.",
+        ),
         (Stand::PassedOver, "Decided again."),
         (Stand::Unknown, "No decision was recorded."),
         (Stand::Forgotten, "What came of it is no longer known."),
@@ -432,6 +438,37 @@ fn a_new_message_waits_for_the_record() {
     assert_eq!(rows(&runtime), ["asked 0", "asked 0", "p3"]);
 }
 
+/// A chat whose record was never read shows none of the words its runs were
+/// sent before their requests can stand in their place, and all of them where
+/// it has none.
+#[test]
+fn a_chat_first_opened_waits_for_the_record() {
+    let items = [
+        sent("p1", SENT, 1_000),
+        replied("a1", 2_000),
+        sent("p2", "And from me", 3_000),
+    ];
+    let (mut runtime, _handle) = prepared_runtime_for_test(&items);
+    assert_eq!(
+        rows(&runtime),
+        ["p1", "a1", "p2"],
+        "no such automation's chat"
+    );
+    runtime.expect_runs();
+    assert_eq!(rows(&runtime), Vec::<String>::new());
+    runtime.show_runs(vec![builds(Stand::Unknown)], Some(Rest::None), None);
+    assert_eq!(rows(&runtime), ["asked 0", "p2"]);
+
+    for (rest, newest) in [(Some(Rest::None), None), (None, Some("p2".to_owned()))] {
+        let (mut runtime, _handle) = prepared_runtime_for_test(&items);
+        runtime.expect_runs();
+        runtime.show_runs(Vec::new(), rest, newest);
+        assert_eq!(rows(&runtime), ["p1", "a1", "p2"]);
+        runtime.expect_runs();
+        assert_eq!(rows(&runtime), ["p1", "a1", "p2"], "once");
+    }
+}
+
 /// What the person typed shows at once, also right after a request that is
 /// itself waiting for its record.
 #[test]
@@ -451,8 +488,86 @@ fn a_request_left_for_the_person_stands_out_while_it_waits() {
     let theme = cosmic::theme::active();
     let color = |run: &PromptRun| (review::came_of(&run.prompts[0]).color)(&theme);
     assert_eq!(color(&run), design::muted_icon_color(&theme));
-    run.prompts[0].waits = true;
+    run.prompts[0].waits = Waits::NotKnownYet;
+    assert_eq!(color(&run), design::muted_icon_color(&theme));
+    run.prompts[0].waits = Waits::Yes;
     assert_eq!(color(&run), design::warning_color(&theme));
+}
+
+/// A run the daemon no longer keeps stays as it was, asking for nothing.
+#[test]
+fn a_run_no_longer_kept_asks_for_nothing() {
+    let mut run = builds(decided(Outcome::Deferred, "It deletes files."));
+    run.prompts[0].waits = Waits::Yes;
+    let firing = run.firing;
+    let (mut runtime, _handle) = shown(&[sent("p1", SENT, 1_000)], vec![run]);
+    let waits = |runtime: &Runtime| runtime.turns[0].review.as_ref().unwrap().run.waits();
+    assert!(waits(&runtime));
+    runtime.forget_runs(&[firing]);
+    assert!(!waits(&runtime));
+    assert!(says(&texts(&runtime), "Left for you. It deletes files."));
+}
+
+/// Only a failure that another run makes good says so.
+#[test]
+fn a_failed_run_says_whether_another_takes_it() {
+    for (again, why, words) in [
+        (false, "Lost", "Failed. Lost."),
+        (true, "Lost", "Failed. Lost. It will be tried again."),
+        (true, "", "Failed. It will be tried again."),
+    ] {
+        let mut run = builds(Stand::Failed(why.into()));
+        run.prompts[0].again = again;
+        let (runtime, _handle) = shown(&[sent("p1", SENT, 1_000)], vec![run]);
+        let drawn = texts(&runtime);
+        assert!(says(&drawn, words), "{words}: {drawn:?}");
+        assert_eq!(says(&drawn, "tried again"), again, "{drawn:?}");
+    }
+}
+
+/// A plan is drawn as Markdown unless something in it would then go unseen.
+#[test]
+fn a_plan_is_drawn_without_hiding_any_of_it() {
+    let drawn = |plan: &str| {
+        let asked = vec![(asked(AskForm::Plan, plan), Stand::Deciding)];
+        let (runtime, _handle) = shown(&[sent("p1", SENT, 1_000)], vec![run(SENT, 1_000, asked)]);
+        texts(&runtime)
+    };
+    let is = |drawn: &[String], words: &str| drawn.iter().any(|text| text == words);
+
+    let plan = drawn(
+        "# Move the uploads\n\nTo **the** bucket\u{202e}, see [notes](https://a.example/b).\n\n\
+         1. Copy them\n   - [x] checked\n\n> Slowly\n\n```sh\nls\n```",
+    );
+    for words in [
+        "Move the uploads",
+        "To the bucket\\u{202e}, see notes (https://a.example/b).",
+        "Copy them",
+        "checked",
+        "Slowly",
+        "ls",
+    ] {
+        assert!(is(&plan, words), "{words}: {plan:?}");
+    }
+    for written in [
+        "# Step\n\n<!-- and push -->",
+        "# Step\n\n![push](https://a.example/p.png)",
+        "# Step\n\n| a |\n| --- |\n| b |",
+    ] {
+        let plan = drawn(written);
+        assert!(is(&plan, written), "{plan:?}");
+    }
+
+    let long = (1..=30)
+        .map(|step| format!("- Step {step}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let folded = drawn(&long);
+    assert!(
+        is(&folded, "Step 8") && is(&folded, "\u{2026}"),
+        "{folded:?}"
+    );
+    assert!(!says(&folded, "Step 9"), "{folded:?}");
 }
 
 #[test]

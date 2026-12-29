@@ -639,6 +639,9 @@ impl Cagents {
                     // chat surface comes back with it, and what waited to
                     // be sent waits again.
                     self.restore_saved_draft(target.card, &mut runtime);
+                    if self.may_answer_prompts(target.card) {
+                        runtime.expect_runs();
+                    }
                     let current = runtime.current_daemon_run();
                     let retains_provider = resumed_source.is_none()
                         && attempt.session.native_continuity.retains_provider()

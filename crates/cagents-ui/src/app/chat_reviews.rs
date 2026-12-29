@@ -40,6 +40,8 @@ pub struct Read {
     card: CardId,
     /// Those that are new or changed.
     runs: Vec<PromptRun>,
+    /// Those read before that the daemon no longer keeps.
+    gone: Vec<uuid::Uuid>,
     /// Which are still to be read, where these were some of them.
     rest: Option<Rest>,
     /// The newest message the chat had, once none up to it is to wait for its
@@ -85,10 +87,13 @@ impl Known {
         Self { runs: known, rest }
     }
 
-    /// Takes in `read`, forgetting runs that nothing more is due of.
-    fn learn(&mut self, read: &[PromptRun]) {
-        self.runs
-            .retain(|known| read.iter().all(|run| run.firing != known.place.firing));
+    /// Takes in `read`, forgetting runs that nothing more is due of, and
+    /// those `gone`.
+    fn learn(&mut self, read: &[PromptRun], gone: &[uuid::Uuid]) {
+        self.runs.retain(|known| {
+            !gone.contains(&known.place.firing)
+                && read.iter().all(|run| run.firing != known.place.firing)
+        });
         self.runs.extend(read.iter().map(KnownRun::of));
         self.runs.sort_by_key(|run| run.place);
         let recent = self.runs.len().saturating_sub(RECENT);
@@ -171,6 +176,7 @@ impl Watched {
         Read {
             card: self.card,
             runs,
+            gone: Vec::new(),
             rest,
             newest: None,
         }
@@ -216,9 +222,26 @@ impl Cagents {
     pub(super) fn chat_reviews_read(&mut self, mut read: Read) -> Task<Message> {
         self.name_chats(&mut read.runs);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&read.card) {
+            runtime.forget_runs(&read.gone);
             runtime.show_runs(read.runs, read.rest, read.newest);
         }
         Task::none()
+    }
+
+    /// Whether `card` shows the chat of an automation that answers prompts, or
+    /// of one not listed yet, which may.
+    pub(super) fn may_answer_prompts(&self, card: CardId) -> bool {
+        self.automation_for_card(card).is_some_and(|automation| {
+            self.automation_ui
+                .summaries()
+                .iter()
+                .find(|row| row.id == automation)
+                .is_none_or(|row| {
+                    row.event
+                        .as_ref()
+                        .is_some_and(crate::automations::When::answers_prompts)
+                })
+        })
     }
 
     /// Gives the chats here that asked in `runs` their titles, where a record
@@ -320,20 +343,27 @@ fn poll(
         // Sent whole, or a reader starting over would take the newest of it
         // for all of it.
         let mut news = Vec::new();
+        let mut gone = Vec::new();
         let mut next = known.news(agent);
         while let Some(request) = next {
             let Some(page) = page(request.clone())? else {
                 return Ok(());
             };
             news.splice(0..0, page.runs);
+            // Each page names all of them.
+            gone = page.gone;
             next = page.older.map(|older| runs::Request {
                 before: Some(older),
                 ..request
             });
         }
-        if !news.is_empty() {
-            known.learn(&news);
-            if sender.send_blocking(watched.read(news, None)).is_err() {
+        if !news.is_empty() || !gone.is_empty() {
+            known.learn(&news, &gone);
+            let read = Read {
+                gone,
+                ..watched.read(news, None)
+            };
+            if sender.send_blocking(read).is_err() {
                 return Ok(());
             }
         }
@@ -341,7 +371,7 @@ fn poll(
             let Some(page) = page(request)? else {
                 return Ok(());
             };
-            known.learn(&page.runs);
+            known.learn(&page.runs, &[]);
             known.rest = page.older.map_or(Rest::None, Rest::Before);
             let read = watched.read(page.runs, Some(known.rest));
             if sender.send_blocking(read).is_err() {
@@ -364,7 +394,7 @@ mod tests {
     use super::*;
     use crate::automations::prompts::{
         Decision,
-        runs::{Asked, Prompt, Stand},
+        runs::{Asked, Prompt, Stand, Waits},
     };
 
     fn run(at_ms: u64, stand: Stand) -> PromptRun {
@@ -388,7 +418,8 @@ mod tests {
             prompts: vec![Prompt {
                 asked: Asked::recorded_in(&decision),
                 stand,
-                waits: false,
+                waits: Waits::No,
+                again: false,
             }],
         }
     }
@@ -404,18 +435,24 @@ mod tests {
     fn only_what_may_change_is_read_again() {
         let mut runs: Vec<_> = (0..200).map(|at| run(at, Stand::Unknown)).collect();
         runs[7].prompts[0].stand = Stand::Deciding;
-        runs[50].prompts[0].waits = true;
+        runs[50].prompts[0].waits = Waits::NotKnownYet;
         let mut known = Known::of(runs.iter(), Rest::None);
         assert_eq!(asks_about(&known), (Some(197), 5));
         assert_eq!(known.wait(100), Some(DECIDING));
 
         runs[7].prompts[0].stand = Stand::Failed("Lost".into());
-        known.learn(&runs[7..8]);
+        known.learn(&runs[7..8], &[]);
         assert_eq!(asks_about(&known), (Some(197), 4));
         assert_eq!(known.wait(0), Some(SETTLING[0]));
+        assert_eq!(known.wait(100), Some(WAITING), "it may wait for the person");
+        runs[50].prompts[0].waits = Waits::Yes;
+        known.learn(&runs[50..51], &[]);
         assert_eq!(known.wait(100), Some(WAITING), "it waits for the person");
-        runs[50].prompts[0].waits = false;
-        known.learn(&runs[50..51]);
+        let mut pruned = known.clone();
+        pruned.learn(&[], &[runs[50].firing]);
+        assert_eq!(pruned.wait(100), None);
+        runs[50].prompts[0].waits = Waits::No;
+        known.learn(&runs[50..51], &[]);
         assert_eq!(known.wait(100), None);
     }
 
@@ -428,7 +465,7 @@ mod tests {
         assert_eq!(known.news(agent), None);
         assert_eq!(known.older(agent), Some(runs::Request::all(agent)));
         let newest = run(100, Stand::Unknown);
-        known.learn(std::slice::from_ref(&newest));
+        known.learn(std::slice::from_ref(&newest), &[]);
         known.rest = Rest::Before(newest.place());
         assert_eq!(known.older(agent).unwrap().before, Some(newest.place()));
         known.rest = Rest::None;

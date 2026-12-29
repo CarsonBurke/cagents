@@ -629,6 +629,9 @@ pub fn reasons(reply: &str) -> Option<String> {
     Some(reasons.join("\n\n"))
 }
 
+/// Said of a reply without decisions, or with something else in their place.
+const UNREADABLE: &str = "Its reply couldn't be read";
+
 /// The verdicts in the reviewer's reply: the last JSON object in it with a
 /// `prompts` list, whether or not it is fenced as code.
 pub fn parse_verdicts(reply: &str) -> Result<Verdicts, String> {
@@ -644,10 +647,10 @@ pub fn parse_verdicts(reply: &str) -> Result<Verdicts, String> {
         };
         return match prompts.take() {
             serde_json::Value::Array(prompts) => Ok(Verdicts(prompts)),
-            _ => Err("The automation's reply is malformed: its decisions are not a list".into()),
+            _ => Err(UNREADABLE.into()),
         };
     }
-    Err("The automation's reply has no decisions".into())
+    Err(UNREADABLE.into())
 }
 
 /// What a verdict does to its prompt.

@@ -100,6 +100,10 @@ fn reads_the_last_decision_object_in_a_reply_with_prose_and_fences() {
     assert!(parse_verdicts("no json here").is_err());
     assert!(parse_verdicts("{\"other\": 1}").is_err());
     assert!(parse_verdicts("{\"prompts\": \"P1\"}").is_err());
+    assert_eq!(
+        parse_verdicts("no json here").unwrap_err(),
+        "Its reply couldn't be read"
+    );
 }
 
 /// A person reads why, not the object the daemon reads.

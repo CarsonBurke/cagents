@@ -672,6 +672,9 @@ impl Cagents {
         runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
         runtime.update_wait = self.chat_ui.update_recovery.wait;
         self.restore_saved_draft(target.card, &mut runtime);
+        if self.may_answer_prompts(target.card) {
+            runtime.expect_runs();
+        }
         self.resolve_notice(NoticeKey::ChatAttach(target.card));
         self.cards
             .insert(target.card, CardRuntime::Chat(Box::new(runtime)));

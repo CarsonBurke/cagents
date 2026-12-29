@@ -275,8 +275,12 @@ impl Cagents {
             let browser_card = self
                 .card_state(transition.id)
                 .is_some_and(|card| matches!(&card.kind, CardKind::Browser(_)));
+            let visible = transition.to == VisibilityClass::Visible;
+            let answers_prompts = visible && self.may_answer_prompts(transition.id);
             if let Some(runtime) = self.cards.get_mut(&transition.id) {
-                let visible = transition.to == VisibilityClass::Visible;
+                if answers_prompts && let CardRuntime::Chat(runtime) = runtime {
+                    runtime.expect_runs();
+                }
                 let _ = runtime.set_visible(visible);
                 // A chat's Files changed panel resumes what it couldn't read
                 // out of view, and a permissions picker left open shows the

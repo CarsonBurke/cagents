@@ -5403,7 +5403,7 @@ mod tests {
         use crate::{
             automations::prompts::{
                 Decision, Outcome,
-                runs::{Asked, Held, Page, Place, Prompt, PromptRun, Request, Stand},
+                runs::{Asked, Held, Page, Place, Prompt, PromptRun, Request, Stand, Waits},
             },
             chat::request_summary::AskForm,
             model::{AgentId, TerminalId},
@@ -5467,12 +5467,16 @@ mod tests {
             ..bare(AskForm::Command)
         };
         let prompts = [
-            (whole, Stand::Decided(Box::new(decision)), true),
-            (bare(AskForm::Files), Stand::Deciding, false),
-            (bare(AskForm::Question), Stand::Failed("Lost".into()), false),
-            (bare(AskForm::Plan), Stand::PassedOver, false),
-            (bare(AskForm::Other), Stand::Unknown, false),
-            (bare(AskForm::Other), Stand::Forgotten, false),
+            (whole, Stand::Decided(Box::new(decision)), Waits::Yes),
+            (bare(AskForm::Files), Stand::Deciding, Waits::No),
+            (
+                bare(AskForm::Question),
+                Stand::Failed("Lost".into()),
+                Waits::No,
+            ),
+            (bare(AskForm::Plan), Stand::PassedOver, Waits::No),
+            (bare(AskForm::Other), Stand::Unknown, Waits::NotKnownYet),
+            (bare(AskForm::Other), Stand::Forgotten, Waits::No),
         ];
         let page = Page {
             runs: vec![PromptRun {
@@ -5484,12 +5488,14 @@ mod tests {
                     .into_iter()
                     .map(|(asked, stand, waits)| Prompt {
                         asked,
+                        again: matches!(stand, Stand::Failed(_)),
                         stand,
                         waits,
                     })
                     .collect(),
             }],
             older: Some(place),
+            gone: vec![id(3)],
         };
         let proof = HostSessionProof {
             host_session_id: "session".into(),

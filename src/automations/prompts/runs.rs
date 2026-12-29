@@ -105,10 +105,29 @@ pub struct Record {
 pub struct Prompt {
     pub asked: Asked,
     pub stand: Stand,
-    /// Whether it still waits in its session for the person, to whom it was
-    /// left. Unknown, and so false, for one on another device.
+    #[serde(default, skip_serializing_if = "Waits::is_no")]
+    pub waits: Waits,
+    /// Whether another run is to decide it after this one failed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub waits: bool,
+    pub again: bool,
+}
+
+/// Whether a prompt left for the person still waits for them in its session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Waits {
+    /// It doesn't, or it is on another device, whose prompts aren't known.
+    #[default]
+    No,
+    /// Its session isn't back yet since the daemon started.
+    NotKnownYet,
+    Yes,
+}
+
+impl Waits {
+    fn is_no(&self) -> bool {
+        *self == Self::No
+    }
 }
 
 /// How a prompt a run was asked about stands, by what the daemon did rather
@@ -119,8 +138,7 @@ pub enum Stand {
     /// The run is deciding it, or its answer is on its way.
     Deciding,
     Decided(Box<Decision>),
-    /// The run ended without an answer, for this reason, and another decides
-    /// it.
+    /// The run ended without an answer, for this reason.
     Failed(String),
     /// The run answered, but its answer wasn't given, since the chat had gone
     /// on; another run decides it.
@@ -153,9 +171,21 @@ impl PromptRun {
             .any(|prompt| prompt.stand == Stand::Deciding)
     }
 
-    /// Whether one of its prompts still waits for the person.
+    /// Whether one of its prompts still waits for the person, or may.
     pub fn waits(&self) -> bool {
-        self.prompts.iter().any(|prompt| prompt.waits)
+        self.prompts.iter().any(|prompt| !prompt.waits.is_no())
+    }
+
+    /// Takes in that the daemon no longer keeps this run, so nothing more
+    /// will be known of it.
+    pub fn forget(&mut self) {
+        for prompt in &mut self.prompts {
+            prompt.waits = Waits::No;
+            prompt.again = false;
+            if prompt.stand == Stand::Deciding {
+                prompt.stand = Stand::Forgotten;
+            }
+        }
     }
 
     pub fn place(&self) -> Place {
@@ -216,6 +246,9 @@ pub struct Page {
     /// Where the next page goes on, while there may be older ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub older: Option<Place>,
+    /// Those [`Request::held`] that are no longer kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<Uuid>,
 }
 
 /// What tells the message a run was sent from any other in its chat. Two runs
@@ -237,5 +270,50 @@ pub fn may_be_sent(item: &chat::Item) -> Option<&str> {
             Some(text)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A run the daemon let go of says nothing that only it could make true.
+    #[test]
+    fn a_run_let_go_of_expects_nothing_more() {
+        let prompt = |stand, waits, again| Prompt {
+            asked: Asked {
+                session: TerminalId::new(),
+                request_id: "request".into(),
+                form: AskForm::Command,
+                text: "ls".into(),
+                besides: String::new(),
+                cut: false,
+                project: None,
+                chat: None,
+                device: None,
+            },
+            stand,
+            waits,
+            again,
+        };
+        let mut run = PromptRun {
+            firing: Uuid::new_v4(),
+            at_ms: 1,
+            sent: None,
+            mark: String::new(),
+            prompts: vec![
+                prompt(Stand::Deciding, Waits::No, false),
+                prompt(Stand::Unknown, Waits::NotKnownYet, false),
+                prompt(Stand::Failed("Lost".into()), Waits::No, true),
+            ],
+        };
+        let read = serde_json::to_string(&run).unwrap();
+        assert_eq!(serde_json::from_str::<PromptRun>(&read).unwrap(), run);
+        assert!(run.deciding() && run.waits());
+        run.forget();
+        assert!(!run.deciding() && !run.waits());
+        assert_eq!(run.prompts[0].stand, Stand::Forgotten);
+        assert_eq!(run.prompts[2].stand, Stand::Failed("Lost".into()));
+        assert!(!run.prompts[2].again);
     }
 }

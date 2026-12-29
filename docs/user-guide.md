@@ -2148,11 +2148,12 @@ cagents automation decisions --automation AUTOMATION_ID --limit 50
 ```
 
 The chat of such an automation shows each request it was sent as the chat that
-asked, which opens it, the command, files, question or plan it was about, and what
-was done and why. A request still being decided says so, and one whose run failed
-says why. One left for you stands out only while it still waits for you. **What it was sent** opens the text of that run, and the agent's own
-answer, beneath the request; Find looks through that text too. What you write there,
-and the replies to it, look as in any other chat.
+asked, which opens it, the command, files, question or plan it was about, and
+what was done and why. A request still being decided says so, and one whose run
+failed says why. One left for you stands out only while it still waits for you.
+**What it was sent** opens the text of that run, and the agent's own answer,
+beneath the request; Find looks through that text too. What you write there, and
+the replies to it, look as in any other chat.
 
 Their chats quote the prompts they answer, so `cagents ls` leaves them out and
 says how many; add `--all` to list them.
