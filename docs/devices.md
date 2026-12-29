@@ -730,9 +730,10 @@ an update.
 
 A person at the device can [stop this computer](#stopping-a-computer-on-the-device)
 answering there. It is then shown here as stopped on the device, and **Every
-device** and `--every` pass over it. Ticking that device chooses it again, or
-naming it: along with the others the bot answers, or after `--every`. Unlinking a device, or linking it again, starts
-fresh and forgets that it was stopped.
+device** and `--every` pass over it. Ticking that device chooses it again, also
+while **Every device** stays on, or naming it: along with the others the bot
+answers, or after `--every`. Unlinking a device, or linking it again, starts fresh
+and forgets that it was stopped.
 
 This computer hears of a stop when it next reaches the device for that bot. If
 you took the device off the bot before that, and the device was told so, it never

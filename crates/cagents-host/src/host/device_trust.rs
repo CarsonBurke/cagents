@@ -656,8 +656,9 @@ struct StoredPeer {
     /// leaves it out when it next writes the store.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     prompt_deciders: Vec<Decider>,
-    /// The choices of those that no longer do, the latest last. Its computer
-    /// may still ask for one, not knowing.
+    /// The choices a person here, a new link or another choice for the same
+    /// automation ended, the latest last. Its computer may still ask for one,
+    /// not knowing. One it let go itself isn't among them: it may ask again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     prompt_choices_ended: Vec<uuid::Uuid>,
 }
@@ -680,14 +681,28 @@ impl StoredPeer {
         ended.map(|decider| decider.automation).collect()
     }
 
-    /// Lets exactly `deciders` answer the prompts here, and keeps which choices
-    /// that ends.
+    /// Lets exactly `deciders` answer the prompts here, as its computer asked,
+    /// and keeps which choices others took the place of.
     fn let_answer(&mut self, deciders: Vec<Decider>) {
         let before = std::mem::replace(&mut self.prompt_deciders, deciders);
-        let stays = |choice| self.prompt_deciders.iter().any(|to| to.choice == choice);
-        let ended = before.iter().map(|decider| decider.choice);
-        self.prompt_choices_ended
-            .extend(ended.filter(|choice| !stays(*choice)));
+        let replaced = |old: &Decider| {
+            let mut now = self.prompt_deciders.iter();
+            now.any(|to| to.automation == old.automation && to.choice != old.choice)
+        };
+        let ended = before.iter().filter(|old| replaced(old));
+        let ended = ended.map(|old| old.choice).collect();
+        self.end(ended);
+    }
+
+    /// Lets none of its automations answer the prompts here, nor again by the
+    /// choices they had.
+    fn stop_answering(&mut self) {
+        let stopped = std::mem::take(&mut self.prompt_deciders);
+        self.end(stopped.into_iter().map(|decider| decider.choice).collect());
+    }
+
+    fn end(&mut self, choices: Vec<uuid::Uuid>) {
+        self.prompt_choices_ended.extend(choices);
         // The oldest are of requests long gone.
         let over = self.prompt_choices_ended.len().saturating_sub(MAX_ENDED);
         self.prompt_choices_ended.drain(..over);
@@ -834,7 +849,7 @@ impl Store {
                 // Linking it again ends what was chosen before, for good.
                 let mut before = self.peers.iter_mut();
                 let ended = before.find(|stored| stored.peer == peer).map(|stored| {
-                    stored.let_answer(Vec::new());
+                    stored.stop_answering();
                     std::mem::take(&mut stored.prompt_choices_ended)
                 });
                 self.peers.retain(|stored| stored.peer != peer);
@@ -1209,7 +1224,7 @@ pub(in crate::host) fn stop_prompt_deciders(peer: uuid::Uuid) -> Result<bool, Pr
     else {
         return Ok(false);
     };
-    stored.let_answer(Vec::new());
+    stored.stop_answering();
     store.save(&path).map_err(store_failed)?;
     Ok(true)
 }

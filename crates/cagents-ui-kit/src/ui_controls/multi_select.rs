@@ -74,6 +74,7 @@ pub struct MultiOption<K> {
     icon: Option<Icon>,
     note: Option<String>,
     fixed: bool,
+    left_out: bool,
 }
 
 impl<K> MultiOption<K> {
@@ -84,6 +85,7 @@ impl<K> MultiOption<K> {
             icon: None,
             note: None,
             fixed: false,
+            left_out: false,
         }
     }
 
@@ -105,6 +107,34 @@ impl<K> MultiOption<K> {
         self.fixed = true;
         self
     }
+
+    /// Not among everything as that is chosen now, which its note says why.
+    /// Picking it then asks for it as well, and everything stays chosen: see
+    /// [`Changed::Included`].
+    pub fn left_out(mut self) -> Self {
+        self.left_out = true;
+        self
+    }
+
+    pub fn is_left_out(&self) -> bool {
+        self.left_out
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// What an action did to what is chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Changed<K> {
+    /// Nothing.
+    No,
+    /// [`Chosen`] is another.
+    Chosen,
+    /// Everything stays chosen, and is to take in this one, which it had
+    /// [left out](MultiOption::left_out). The application does that.
+    Included(K),
 }
 
 /// A row of the list.
@@ -249,6 +279,15 @@ impl<K: Clone + Eq> Offer<K> {
         Chosen::These(keys)
     }
 
+    /// The option picked with `place`, if everything is chosen but for it.
+    fn left_out(&self, place: &Place<K>, chosen: &Chosen<K>) -> Option<&MultiOption<K>> {
+        let Place::One(key) = place else {
+            return None;
+        };
+        let mut options = self.options.iter();
+        options.find(|option| *chosen == Chosen::All && option.left_out && option.key == *key)
+    }
+
     /// Turns `place` on or off, and says what came of it. `chosen` is left as
     /// it is where the place can't be taken out, or is gone.
     fn toggle(&self, place: &Place<K>, chosen: &mut Chosen<K>) -> Option<String> {
@@ -368,13 +407,13 @@ impl<K: Clone + Eq> MultiSelectState<K> {
         self.said = None;
     }
 
-    /// Answers `action`: whether it changed `chosen`, and what moves the
-    /// keyboard and the list with it.
+    /// Answers `action`: what it did to `chosen`, and what moves the keyboard
+    /// and the list with it.
     pub fn update<T: Send + 'static>(
         &mut self,
         MultiSelectAction(act): MultiSelectAction<K>,
         chosen: &mut Chosen<K>,
-    ) -> (bool, iced::Task<T>) {
+    ) -> (Changed<K>, iced::Task<T>) {
         let task = match act {
             Act::Toggle(offer) if self.is_open() => {
                 self.close();
@@ -398,7 +437,7 @@ impl<K: Clone + Eq> MultiSelectState<K> {
             }
             Act::Search(query, offer) => {
                 let Some(open) = &mut self.open else {
-                    return (false, iced::Task::none());
+                    return (Changed::No, iced::Task::none());
                 };
                 let found = offer.find(&query);
                 open.highlighted = offer.highlight(&found, 0);
@@ -412,7 +451,7 @@ impl<K: Clone + Eq> MultiSelectState<K> {
             }
             Act::Step(step, offer) => {
                 let Some(open) = &mut self.open else {
-                    return (false, iced::Task::none());
+                    return (Changed::No, iced::Task::none());
                 };
                 let found = offer.find(&open.query);
                 let next = step.target(
@@ -444,7 +483,7 @@ impl<K: Clone + Eq> MultiSelectState<K> {
                 });
                 return match place {
                     Some(place) => self.pick(&place, &offer, chosen),
-                    None => (false, iced::Task::none()),
+                    None => (Changed::No, iced::Task::none()),
                 };
             }
             Act::Leave { back, from } => {
@@ -467,7 +506,7 @@ impl<K: Clone + Eq> MultiSelectState<K> {
             }
             Act::Kept => iced::Task::none(),
         };
-        (false, task)
+        (Changed::No, task)
     }
 
     fn pick<T: Send + 'static>(
@@ -475,9 +514,9 @@ impl<K: Clone + Eq> MultiSelectState<K> {
         place: &Place<K>,
         offer: &Offer<K>,
         chosen: &mut Chosen<K>,
-    ) -> (bool, iced::Task<T>) {
+    ) -> (Changed<K>, iced::Task<T>) {
         let Some(open) = &mut self.open else {
-            return (false, iced::Task::none());
+            return (Changed::No, iced::Task::none());
         };
         let found = offer.find(&open.query);
         if let Some(row) = found
@@ -486,8 +525,19 @@ impl<K: Clone + Eq> MultiSelectState<K> {
         {
             open.highlighted = offer.highlight(&found, row);
         }
-        let before = chosen.clone();
-        self.said = offer.toggle(place, chosen);
+        let changed = if let Some(option) = offer.left_out(place, chosen) {
+            let every = offer.name(None);
+            self.said = Some(format!("{} added, {every} chosen", option.name));
+            Changed::Included(option.key.clone())
+        } else {
+            let before = chosen.clone();
+            self.said = offer.toggle(place, chosen);
+            if *chosen == before {
+                Changed::No
+            } else {
+                Changed::Chosen
+            }
+        };
         // A click on a row takes the keyboard from the search. What it found
         // stays, selected, so the next words typed take its place.
         let task = if open.searched {
@@ -496,7 +546,7 @@ impl<K: Clone + Eq> MultiSelectState<K> {
         } else {
             interaction::leave_keyboard_on(offer.trigger())
         };
-        (*chosen != before, task)
+        (changed, task)
     }
 }
 

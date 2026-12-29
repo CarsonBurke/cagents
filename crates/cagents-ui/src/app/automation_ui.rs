@@ -1054,7 +1054,7 @@ impl Cagents {
         let Some(read) = self.automation_ui.devices_to_read() else {
             return Task::none();
         };
-        let activity = super::request_failure::Activity::ViewAutomations;
+        let activity = super::request_failure::Activity::ReadBotDevices;
         on_connection(activity, move |client| match read.automation {
             Some(automation) => client
                 .prompt_devices(Request::Read { automation })

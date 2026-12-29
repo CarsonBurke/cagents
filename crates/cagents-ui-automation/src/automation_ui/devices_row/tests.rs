@@ -86,9 +86,14 @@ fn every_device_passes_over_one_that_stopped_the_bot() {
     assert_eq!(every.uncovered(), "");
     assert_eq!(choice(&every), saves(true, "laptop office", "office"));
 
+    // The list says so of one that isn't chosen, and the row nothing.
     let mut some = row(false, stopped());
     assert_eq!(some.chosen, picked(&["laptop"]));
-    assert_eq!(some.uncovered(), "office stopped this bot");
+    assert_eq!(some.uncovered(), "");
+    assert_eq!(
+        some.lack(&some.devices.devices[1]).unwrap().0,
+        "Stopped there"
+    );
     some.choose(Chosen::All);
     assert_eq!(some.uncovered(), "office stopped this bot");
     assert_eq!(choice(&some), saves(true, "laptop", ""));
@@ -97,6 +102,50 @@ fn every_device_passes_over_one_that_stopped_the_bot() {
     some.choose(picked(&[]));
     some.choose(Chosen::All);
     assert_eq!(choice(&some), saves(true, "laptop", ""));
+}
+
+/// Pressing one that Every device passes over takes it in, and drops no other.
+#[test]
+fn one_not_covered_is_added_to_every_device() {
+    for standing in [Standing::Stopped, Standing::Unconfirmed] {
+        let mut row = row(
+            true,
+            vec![
+                device("laptop", Standing::Allowed),
+                device("office", standing),
+            ],
+        );
+        let left_out = |row: &DevicesRow| {
+            let options = row.options(None);
+            options
+                .iter()
+                .map(MultiOption::is_left_out)
+                .collect::<Vec<_>>()
+        };
+        // This computer, laptop, office.
+        assert_eq!(left_out(&row), [false, false, true]);
+        assert!(row.include(Place::Device("office".into())));
+        assert_eq!(row.chosen, Chosen::All);
+        assert_eq!(row.uncovered(), "");
+        assert_eq!(left_out(&row), [false; 3]);
+        assert_eq!(choice(&row), saves(true, "laptop office", "office"));
+    }
+}
+
+/// A window can show another device, whose bots decide there.
+#[test]
+fn it_names_the_device_the_bot_is_on() {
+    let row = row(false, vec![device("laptop", Standing::Allowed)]);
+    assert_eq!(row.options(None)[0].name(), "This computer");
+    assert_eq!(row.options(Some("media-box"))[0].name(), "media-box");
+    assert_eq!(
+        footer(None),
+        "Requests from other devices are sent to this computer and decided here."
+    );
+    assert_eq!(
+        footer(Some("media-box")),
+        "Requests from other devices are sent to media-box and decided there."
+    );
 }
 
 /// Every device takes in one that an agent linked only once a person chose.
@@ -143,7 +192,7 @@ fn what_is_not_covered_is_said_beside_the_name() {
     assert_eq!(row.uncovered(), "2 not covered");
     // One that isn't to be answered lacks nothing.
     row.choose(picked(&["travel"]));
-    assert_eq!(row.uncovered(), "office stopped this bot");
+    assert_eq!(row.uncovered(), "");
 }
 
 /// What the person chose stays as the devices are read again, but a device that
@@ -163,7 +212,7 @@ fn a_read_keeps_what_the_person_chose() {
     assert_eq!(choice(&row), saves(false, "office", "office"));
     row.choose(picked(&["office", "laptop"]));
     row.read(devices(Standing::Stopped, not));
-    assert_eq!(row.uncovered(), "laptop stopped this bot");
+    assert_eq!(row.uncovered(), "");
     assert_eq!(choice(&row), saves(false, "office", "office"));
     row.choose(picked(&["office", "laptop"]));
     row.read(devices(Standing::Stopped, not));
@@ -266,11 +315,11 @@ fn saving_chooses_the_devices_before_the_bot_is_on() {
     assert!(state.save_blocker().is_some(), "the form waits for them");
 
     // Refused, they are still there to be saved again.
-    assert!(chosen_reply(&mut state, Err("No answer".into())).is_none());
-    let error = state.error.clone().unwrap();
-    assert!(
-        error.contains("paused") && error.contains("No answer"),
-        "{error}"
+    let failure = "Couldn't change bots.\nNo answer";
+    assert!(chosen_reply(&mut state, Err(failure.into())).is_none());
+    assert_eq!(
+        state.error.as_deref(),
+        Some("Saved, but its devices weren’t. Save again to turn it on.\nNo answer")
     );
     assert!(state.draft_dirty());
     // The bot is as it was saved now, so its folder is looked at first.
@@ -317,6 +366,30 @@ fn saving_chooses_the_devices_before_the_bot_is_on() {
     assert!(!state.has_draft());
 }
 
+/// What it says to do next is so for the buttons there are.
+#[test]
+fn devices_that_were_not_saved_say_what_turns_the_bot_on() {
+    let fails = |press, was_on: bool, stays_on: bool| {
+        let (mut state, mut saved) = form();
+        choose(&mut state, &["office"]);
+        state.draft.as_mut().unwrap().enabled = was_on;
+        saved.enabled = stays_on;
+        state.selected = Some(saved);
+        state.draft.as_mut().unwrap().enables = press;
+        state.say_devices_unsaved(None);
+        state.error.unwrap()
+    };
+    let says = |next| format!("Saved, but its devices weren’t. {next}");
+    assert_eq!(fails(false, true, false), says("Save again to turn it on."));
+    assert_eq!(
+        fails(true, false, false),
+        says("Save and enable again to turn it on.")
+    );
+    // It is to stay off, or is on already.
+    assert_eq!(fails(false, false, false), says("Save again."));
+    assert_eq!(fails(false, true, true), says("Save again."));
+}
+
 #[test]
 fn devices_left_as_they_were_are_not_saved() {
     let (mut state, mut saved) = form();
@@ -338,12 +411,21 @@ fn devices_left_as_they_were_are_not_saved() {
 #[test]
 fn only_a_bot_for_every_project_has_devices() {
     let (mut state, _) = form();
-    let shows = |state: &State| state.draft.as_ref().unwrap().devices_setting().is_some();
+    let shows = |state: &State| {
+        state
+            .draft
+            .as_ref()
+            .unwrap()
+            .devices_setting(None)
+            .is_some()
+    };
     let drops = |state: &State| state.draft.as_ref().unwrap().drops_devices();
-    assert!(shows(&state) && !drops(&state));
+    assert!(shows(&state) && drops(&state).is_none());
     choose(&mut state, &["laptop", "office"]);
     state.draft.as_mut().unwrap().scope = PromptScope::Project;
-    assert!(!shows(&state) && drops(&state));
+    assert!(!shows(&state));
+    let certain = "Saving stops it answering your other devices.";
+    assert_eq!(drops(&state), Some(certain));
     assert_eq!(state.draft.as_ref().unwrap().devices_choice(), None);
     state.draft.as_mut().unwrap().scope = PromptScope::Everywhere;
     assert!(
@@ -351,14 +433,21 @@ fn only_a_bot_for_every_project_has_devices() {
         "the ticks are still there"
     );
 
-    // A new one has none to read, only what is linked.
+    // Before they are read, or if they can't be, that isn't known.
+    let everywhere = placed(prompts(PromptScope::Everywhere), None);
+    let mut state = editing_placed(&everywhere);
+    state.draft.as_mut().unwrap().scope = PromptScope::Project;
+    let perhaps = "If it answers your other devices, saving stops that.";
+    assert_eq!(drops(&state), Some(perhaps));
+
+    // One that answers a project may have been stopped on a device before.
     let folder = saved_in("/atlas");
     let saved = placed(prompts(PromptScope::Project), Some(folder));
     let mut state = editing_placed(&saved);
     assert_eq!(state.devices_to_read(), None);
     state.draft.as_mut().unwrap().scope = PromptScope::Everywhere;
     let read = state.devices_to_read().unwrap();
-    assert_eq!(read.automation, None);
+    assert_eq!(read.automation, Some(saved.id));
 }
 
 /// The window can go before the form is saved. Its ticks come back with it, but
@@ -384,4 +473,42 @@ fn ticks_are_kept_with_an_unsent_form() {
     let mut row = row(false, vec![device("office", Standing::Stopped)]);
     row.put_back(kept);
     assert_eq!(choice(&row), None);
+}
+
+/// Saved before the devices are read, or after that failed, the ticks that came
+/// back with the form aren't lost without a word.
+#[test]
+fn ticks_that_came_back_are_not_dropped_by_an_early_save() {
+    for failed in [false, true] {
+        let (mut state, mut saved) = form();
+        choose(&mut state, &["laptop", "office"]);
+        let unsent = state.unsent();
+        let mut again = State {
+            selected: Some(saved.clone()),
+            ..State::default()
+        };
+        again.restore_unsent(unsent);
+        again.update(super::super::Action::Edit);
+        let read = again.devices_to_read().unwrap();
+        if failed {
+            again.update(super::super::Action::DevicesRead {
+                form: read.form,
+                result: Arc::new(Err("Couldn't read your devices.\nNo answer".into())),
+            });
+        }
+        again.pending = Some((again.sequence, Pending::Save));
+        saved.revision += 1;
+        assert!(received(&mut again, &saved).is_none());
+        let why = if failed { "\nNo answer" } else { "" };
+        assert_eq!(
+            again.error,
+            Some(format!("Saved, but its devices weren’t. Save again.{why}"))
+        );
+        assert!(again.notice.is_none() && again.draft_dirty());
+        // They are read again, and there to be saved.
+        let read = again.devices_to_read().unwrap();
+        answer(&mut again, read);
+        let kept = again.draft.as_ref().unwrap().devices_choice().unwrap();
+        assert_eq!(kept.devices, ["laptop", "office"]);
+    }
 }

@@ -244,18 +244,7 @@ impl Store {
         let Some(prompts) = self.prompts_of(device, link) else {
             return;
         };
-        let before = std::mem::replace(&mut prompts.told, deciders);
-        // One this ended there, chosen again meanwhile, has to be another.
-        for Decider {
-            automation, choice, ..
-        } in before
-        {
-            if prompts.chosen.get(&automation) == Some(&choice)
-                && !prompts.told.iter().any(|told| told.choice == choice)
-            {
-                prompts.chosen.insert(automation, Uuid::new_v4());
-            }
-        }
+        prompts.told = deciders;
     }
 
     /// The device ended the choices of `ended`. Any the person made since are
@@ -545,8 +534,8 @@ mod tests {
         store.note_stopped("laptop", laptop, &first);
         assert_eq!(standing(&store, "laptop"), Standing::Stopped);
 
-        // One that hears of the first change after the second was asked to end
-        // that choice, and nobody stopped anything.
+        // One that hears of the first change after the second only let that
+        // choice go, and nobody stopped anything: it is told the same again.
         store.choose(bot.automation, true, &[], &all).unwrap();
         let second = store.follows(deciders)[0].deciders.clone();
         assert_ne!(second, first);
@@ -554,7 +543,7 @@ mod tests {
         choose(&mut store, &[]);
         choose(&mut store, &all);
         store.note_told("laptop", laptop, Vec::new());
-        assert_ne!(store.follows(deciders)[0].deciders, second);
+        assert_eq!(store.follows(deciders)[0].deciders, second);
         assert_eq!(standing(&store, "laptop"), Standing::Telling);
     }
 

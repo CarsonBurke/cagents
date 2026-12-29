@@ -4880,6 +4880,9 @@ impl State {
                         if let Some(choose) = self.choose_devices() {
                             return Some(choose);
                         }
+                        if self.keeps_unread_devices() {
+                            return None;
+                        }
                         let draft = self.draft.take();
                         if let Some(turns_on) = self.saved(draft) {
                             return Some(turns_on);

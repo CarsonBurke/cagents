@@ -98,7 +98,7 @@ pub use labelled::{labelled, spoken};
 pub use leading::{empty_icon_slot, icon_slot, leading, on_label_column};
 pub use list_row::{ListRow, list_row, row_label};
 pub use multi_select::{
-    Chosen, MultiOption, MultiSelect, MultiSelectAction, MultiSelectState, multi_select,
+    Changed, Chosen, MultiOption, MultiSelect, MultiSelectAction, MultiSelectState, multi_select,
 };
 pub use named_group::{Answers, named_group};
 pub use option_row::{OptionRow, inline_tag, option_check, option_row, option_row_style};

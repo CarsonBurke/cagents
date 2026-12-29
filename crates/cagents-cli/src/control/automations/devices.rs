@@ -3,7 +3,12 @@
 
 use super::*;
 use cagents::{
-    automations::prompts::devices::{Device, Devices, Linked, Reply, Request as Ask, Standing},
+    automations::{
+        When,
+        prompts::devices::{
+            Device, Devices, Linked, ONLY_EVERY_PROJECT, Reply, Request as Ask, Standing,
+        },
+    },
     chat::permission_mode,
     device_trust::RelayState,
 };
@@ -44,6 +49,7 @@ pub(super) fn execute(
         devices,
         again,
     };
+    let reads = matches!(choice, Choice::Read);
     let devices = match choice {
         Choice::Read => ask(Ask::Read { automation: id })?,
         Choice::None => ask(choosing(false, Vec::new(), Vec::new()))?,
@@ -65,6 +71,16 @@ pub(super) fn execute(
         Ok(Response::Automation(bot)) => Some(bot),
         _ => None,
     };
+    // Choosing any was refused by the daemon, which lets them be read.
+    if reads
+        && let Some(bot) = &bot
+        && !bot
+            .definition
+            .all_triggers()
+            .any(When::answers_every_project)
+    {
+        return Err(AppError::new("invalid_request", ONLY_EVERY_PROJECT));
+    }
     let paused = bot
         .as_ref()
         .map(|bot| !bot.enabled || bot.blocked.is_some());

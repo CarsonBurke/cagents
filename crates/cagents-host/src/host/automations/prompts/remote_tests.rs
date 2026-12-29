@@ -961,7 +961,15 @@ fn a_choice_that_ended_here_is_never_taken_up_again() {
     assert_eq!(say(vec![reviewer()]), Reply::Set);
     assert_eq!(device.offered(), [waiting]);
     let approval = device.decide(waiting, yes());
+    // Its computer let it go and took it up again: nobody stopped it, and what
+    // waited is the person's.
     device.set(Vec::new());
+    device.gives_nothing(&approval);
+    assert_eq!(say(vec![reviewer()]), Reply::Set);
+    assert!(device.offered().is_empty());
+    let waiting = device.ask("ASK_PERMISSION while allowed");
+    let approval = device.decide(waiting, yes());
+    device.stop(laptop);
     assert_eq!(say(vec![reviewer()]), Reply::Stopped(vec![id]));
     device.gives_nothing(&approval);
 

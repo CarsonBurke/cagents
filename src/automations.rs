@@ -947,6 +947,15 @@ impl When {
         matches!(self, Self::PermissionPrompt { .. })
     }
 
+    /// Whether it answers those of every project, as only a bot that answers
+    /// other devices' does.
+    pub fn answers_every_project(&self) -> bool {
+        *self
+            == Self::PermissionPrompt {
+                scope: PromptScope::Everywhere,
+            }
+    }
+
     /// Whether it goes on after a run of it lost its provider, whose agent is
     /// then closed, rather than waiting for the person to look into that.
     pub fn outlives_interruption(&self) -> bool {

@@ -31,6 +31,8 @@ struct Window {
     scrolls: bool,
     size: Size,
     changes: usize,
+    /// Those that everything is to take in as well.
+    included: Vec<usize>,
     cache: Option<Cache>,
     renderer: cosmic::Renderer,
 }
@@ -68,6 +70,7 @@ impl Window {
             scrolls: false,
             size: WINDOW,
             changes: 0,
+            included: Vec::new(),
             cache: Some(Cache::new()),
             renderer: headless_renderer(),
         }
@@ -134,7 +137,11 @@ impl Window {
         });
         for action in actions {
             let (changed, task) = self.state.update::<()>(action, &mut self.chosen);
-            self.changes += usize::from(changed);
+            match changed {
+                Changed::No => {}
+                Changed::Chosen => self.changes += 1,
+                Changed::Included(device) => self.included.push(device),
+            }
             self.run(task);
         }
         // What a task did, such as a scroll, is drawn before the next event.
@@ -409,6 +416,28 @@ fn an_item_chosen_while_all_is_on_starts_a_choice_of_just_that() {
     window.key(key::Named::Enter);
     assert_eq!(window.chosen, Chosen::All);
     assert_eq!(window.said(), "Every device chosen");
+}
+
+#[test]
+fn one_left_out_of_all_is_added_to_it() {
+    let mut options = devices(3);
+    options[2] = options[2].clone().note("Stopped there").left_out();
+    let mut window = Window::new(options, Chosen::All);
+    window.open();
+    window.key(key::Named::End);
+    window.key(key::Named::Enter);
+    assert_eq!(window.chosen, Chosen::All);
+    assert_eq!(window.included, [2]);
+    assert_eq!(window.said(), "device 2 added, Every device chosen");
+    assert_eq!(window.ticked(), ["Every device"]);
+
+    // Among others chosen one by one it is as any other.
+    window.key(key::Named::Home);
+    window.key(key::Named::Enter);
+    window.key(key::Named::End);
+    window.key(key::Named::Enter);
+    assert_eq!(window.chosen, these([2]));
+    assert_eq!(window.included, [2]);
 }
 
 #[test]
