@@ -1329,15 +1329,16 @@ transcript reads: what an idle daemon costs follows how often it runs code.
 
 Before, someone who came back to the board also had every worktree whose files
 are not watched read again once its status was 2 minutes old, all in one scan,
-and nothing that happened meanwhile showed until it ended. On a workstation
-whose board had 1,675 worktrees, a burst that fits this took 57 s of CPU and
-6.4 GB of disk reads in 32 s. By the ages of those worktrees, coming back now
-reads 18 of them after 3 minutes, 49 after an hour, 252 after four and all of
-them after twelve; this is worked out from the rule, not measured. In the
-fixture below every worktree is new, so all 246 unwatched ones are stale after
-2 minutes with either rule, and it shows what reading them 32 at a time does:
-with 400 worktrees of 200 directories, a commit made as the reads began reached
-the board after 2.1 and 2.6 s, where it took 5.2 and 24.6 s before.
+and nothing that happened meanwhile showed until it ended. On a workstation,
+reading the 1,113 worktrees of one project like that, for another reason, took
+57 s of CPU and 6.4 GB of disk reads in 32 s. By the ages of the 1,675
+worktrees on that board, coming back now reads 18 of them after 3 minutes, 49
+after an hour, 252 after four and all of them after twelve; this is worked out
+from the rule, not measured. In the fixture below every worktree is new, so all
+246 unwatched ones are stale after 2 minutes with either rule, and it shows what
+reading them 32 at a time does: with 400 worktrees of 200 directories, a commit
+made as the reads began reached the board after 2.1 and 2.6 s, where it took 5.2
+and 24.6 s before.
 
 `scripts/measure-work-polling BIN_DIR [WORKTREES] [SECONDS] [ACTIVE]
 [DIRECTORIES]` builds a private fixture from a matched `cagents` and
