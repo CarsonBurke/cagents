@@ -38,12 +38,30 @@ enum Fate {
     Stays(String),
 }
 
+/// The parts of the question's list once every review is in, in order.
+const PARTS: [&str; 3] = [
+    "These take something with them",
+    "These can go",
+    "These stay",
+];
+
 /// A line of the question's list.
 enum Line {
-    Heading(&'static str),
+    /// The name of a part, by position among [`PARTS`].
+    Heading(usize),
     /// A worktree that goes, or may, by position among the members.
     Goes(usize),
     Stays(usize, String),
+}
+
+impl Line {
+    /// The same wherever the line is sorted to, so the list can hold it still.
+    fn key(&self) -> u64 {
+        match self {
+            Self::Heading(part) => u64::MAX - *part as u64,
+            Self::Goes(member) | Self::Stays(member, _) => *member as u64,
+        }
+    }
 }
 
 /// The question's list. The order the worktrees were listed in holds until
@@ -66,17 +84,13 @@ fn lines(fates: Vec<Fate>, checking: bool, loses: impl Fn(usize) -> bool) -> Vec
             _ => going.push(Line::Goes(at)),
         }
     }
-    let parts = [
-        ("These take something with them", losing),
-        ("These can go", going),
-        ("These stay", staying),
-    ];
-    let alone = parts.iter().filter(|(_, part)| !part.is_empty()).count() == 1;
-    for (heading, part) in parts {
-        if !part.is_empty() && !alone {
-            lines.push(Line::Heading(heading));
+    let parts = [losing, going, staying];
+    let alone = parts.iter().filter(|part| !part.is_empty()).count() == 1;
+    for (part, members) in parts.into_iter().enumerate() {
+        if !members.is_empty() && !alone {
+            lines.push(Line::Heading(part));
         }
-        lines.extend(part);
+        lines.extend(members);
     }
     lines
 }
@@ -278,17 +292,10 @@ impl Cagents {
             })
         });
         // There can be hundreds, so only those in view are built.
-        let keys = lines
-            .iter()
-            .enumerate()
-            .map(|(at, line)| match line {
-                Line::Goes(member) | Line::Stays(member, _) => *member as u64,
-                Line::Heading(_) => u64::MAX - at as u64,
-            })
-            .collect();
+        let keys = lines.iter().map(Line::key).collect();
         let list = culled_column(keys, move |line| match &lines[line] {
-            Line::Heading(heading) => {
-                widget::container(design::body(*heading).font(cosmic::font::semibold()))
+            Line::Heading(part) => {
+                widget::container(design::body(PARTS[*part]).font(cosmic::font::semibold()))
                     .padding(iced::Padding::ZERO.top(if line == 0 { 0.0 } else { space::S }))
                     .into()
             }
@@ -381,7 +388,7 @@ mod tests {
             lines(fates, checking, |member| member == 2)
                 .into_iter()
                 .map(|line| match line {
-                    Line::Heading(heading) => heading.to_owned(),
+                    Line::Heading(part) => PARTS[part].to_owned(),
                     Line::Goes(member) | Line::Stays(member, _) => member.to_string(),
                 })
                 .collect::<Vec<_>>()
@@ -399,5 +406,19 @@ mod tests {
             ]
         );
         assert_eq!(order(vec![Fate::Goes], false), ["0"]);
+    }
+
+    /// Or a heading at the top of the view would jump as a worktree passes it.
+    #[test]
+    fn a_heading_keeps_its_key_when_a_worktree_leaves_its_part() {
+        let keys = |second| {
+            let fates = vec![Fate::Goes, second, Fate::Stays("It has work.".to_owned())];
+            let lines = lines(fates, false, |_| false);
+            lines.iter().map(Line::key).collect::<Vec<_>>()
+        };
+        let [go, stay] = [1, 2].map(|part| Line::Heading(part).key());
+        let waits = Fate::Stays("It has unsaved edits.".to_owned());
+        assert_eq!(keys(waits), [go, 0, stay, 1, 2]);
+        assert_eq!(keys(Fate::Goes), [go, 0, 1, stay, 2]);
     }
 }
