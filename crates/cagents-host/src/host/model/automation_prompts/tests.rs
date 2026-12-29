@@ -1034,3 +1034,74 @@ fn recent_prompt_decisions_and_settled_prompt_report_retention_and_corruption() 
     let corrupt = registry.settled_prompt(session, "r1", 2_000, 1_000);
     assert!(corrupt.is_err());
 }
+
+#[test]
+fn a_busy_linked_computer_pushes_out_only_its_own_decisions() {
+    let (registry, _directory, _) = fixture();
+    let session = TerminalId::new();
+    let mine = decision(session, None, 1);
+    let other = Decision {
+        device: Some("desktop".into()),
+        ..decision(session, None, 2)
+    };
+    registry.record_prompt_decision(&mine).unwrap();
+    registry.record_prompt_decision(&other).unwrap();
+    // One that can't be read is dropped only for its age.
+    registry
+        .db
+        .execute(
+            "UPDATE automation_prompt_decisions SET record = '{' WHERE id = ?1",
+            [mine.id.to_string()],
+        )
+        .unwrap();
+    // Up to one that drops the older ones.
+    let added = RETAINED_LINKED_DECISIONS as i64 + DECISIONS_BETWEEN_PRUNES;
+    for at in 0..added as u64 - 2 {
+        let busy = Decision {
+            device: Some("laptop".into()),
+            ..decision(session, None, 10 + at)
+        };
+        registry.record_prompt_decision(&busy).unwrap();
+    }
+    let count = |whose: &str| -> i64 {
+        let of = format!("SELECT count(*) FROM automation_prompt_decisions WHERE {whose}");
+        registry.db.query_row(&of, [], |row| row.get(0)).unwrap()
+    };
+    assert_eq!(
+        count("record LIKE '%laptop%'"),
+        RETAINED_LINKED_DECISIONS as i64
+    );
+    assert_eq!(count("at_ms <= 2"), 2);
+}
+
+#[test]
+fn a_busy_linked_computer_hides_none_of_the_decisions_here() {
+    let (registry, _directory, _) = fixture();
+    let session = TerminalId::new();
+    let record = |device: Option<&str>, firing: u128, at: u64| {
+        let decided = Decision {
+            device: device.map(str::to_owned),
+            firing: Some(Uuid::from_u128(firing)),
+            ..decision(session, None, at)
+        };
+        registry.record_prompt_decision(&decided).unwrap();
+    };
+    (1..=3).for_each(|at| record(None, 1, at));
+    (4..=13).for_each(|at| record(Some("laptop"), u128::from(at / 2), at));
+    let latest = |limit| -> Vec<u64> {
+        let latest = registry.prompt_decisions(None, None, limit).unwrap();
+        latest.iter().map(|decision| decision.at_ms).collect()
+    };
+    assert_eq!(latest(4), [13, 12, 3, 2]);
+    // It fills what the others leave.
+    assert_eq!(latest(10), [13, 12, 11, 10, 9, 8, 7, 3, 2, 1]);
+    assert_eq!(latest(100).len(), 13);
+
+    // Each of its runs counts once, from when it first decided something.
+    assert_eq!(
+        registry.runs_for_device("laptop", 0).unwrap(),
+        [4, 6, 8, 10, 12]
+    );
+    assert_eq!(registry.runs_for_device("laptop", 7).unwrap(), [8, 10, 12]);
+    assert_eq!(registry.runs_for_device("desktop", 0).unwrap(), [0_u64; 0]);
+}

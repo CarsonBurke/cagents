@@ -242,6 +242,21 @@ struct BaselineDecision {
     firing: Option<Uuid>,
 }
 
+/// Leaves out the decisions on linked devices' prompts where the layout can't
+/// say so: a client from before them would take their sessions for ones here.
+pub(super) fn serialize_decisions<S: serde::Serializer>(
+    decisions: &[Decision],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if serializer.is_human_readable() {
+        return decisions.serialize(serializer);
+    }
+    let here = decisions
+        .iter()
+        .filter(|decision| decision.device.is_none());
+    here.collect::<Vec<_>>().serialize(serializer)
+}
+
 impl Serialize for Decision {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if serializer.is_human_readable() {

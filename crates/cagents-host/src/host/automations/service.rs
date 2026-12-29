@@ -326,7 +326,7 @@ fn process_user(
             automation.trigger_notes = handle.trigger_notes(automation.id, automation.enabled);
         }
     }
-    super::wake(host);
+    super::changed(host);
     Ok(response)
 }
 
@@ -949,10 +949,10 @@ pub(super) fn project_target(repository: std::path::PathBuf) -> crate::agent_exe
 
 /// An automation that moved to another project: its edit version before,
 /// and after.
-pub(super) struct Moved {
-    pub(super) id: Uuid,
-    pub(super) from: u64,
-    pub(super) to: u64,
+pub(in crate::host) struct Moved {
+    pub(in crate::host) id: Uuid,
+    pub(in crate::host) from: u64,
+    pub(in crate::host) to: u64,
 }
 
 /// What [`move_stranded`] did.

@@ -692,7 +692,7 @@ fn announce_applied_edit(
         edit,
         ModelEdit::CloseProject { .. } | ModelEdit::CloseConfirmedProject { .. }
     ) {
-        super::automations::wake(host);
+        super::automations::changed(host);
     }
     // The first project opened is where the built-in automations are added.
     if matches!(

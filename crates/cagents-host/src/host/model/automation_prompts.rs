@@ -16,8 +16,18 @@ use crate::{
     model::TerminalId,
 };
 
-/// Decisions kept, newest first; older ones are dropped.
+/// Decisions on this computer's own prompts kept, newest first; older ones are
+/// dropped.
 const RETAINED_DECISIONS: usize = 2_000;
+/// Decisions kept for each linked computer, on its prompts or by it, so that a
+/// busy one pushes out only its own.
+const RETAINED_LINKED_DECISIONS: usize = 500;
+/// How many decisions are added before the older ones are dropped, which reads
+/// every record kept.
+const DECISIONS_BETWEEN_PRUNES: i64 = 100;
+/// Whose a decision's record is: a linked computer's, or null for this one's.
+const DECIDED_WITH: &str = "CASE WHEN json_valid(record)
+    THEN coalesce(json_extract(record, '$.device'), json_extract(record, '$.linked.peer')) END";
 
 /// Schema 51: adds the `internal` mark to channels and sets it on those the
 /// Permission reviewer's sessions ran in, before it was an automation, read
@@ -605,40 +615,77 @@ impl Registry {
         Ok((decisions, complete))
     }
 
-    /// Newest first, at most [`crate::automations::prompts::MAX_HISTORY`].
-    /// `session` is one here, never one a linked device named.
+    /// The latest, newest first, at most
+    /// [`crate::automations::prompts::MAX_HISTORY`]. Those on linked devices'
+    /// prompts take more than half only where there are too few others, so
+    /// that a busy device hides none of what was decided here. `session` is one
+    /// here, never one a linked device named.
     pub(crate) fn prompt_decisions(
         &self,
         automation: Option<Uuid>,
         session: Option<TerminalId>,
         limit: usize,
     ) -> Result<Vec<Decision>, String> {
-        let limit = limit.min(crate::automations::prompts::MAX_HISTORY) as i64;
-        let records: Vec<String> = self
-            .db
-            .prepare_cached(
+        let limit = limit.min(crate::automations::prompts::MAX_HISTORY);
+        let read = || -> rusqlite::Result<Vec<Decision>> {
+            let mut statement = self.db.prepare_cached(
                 "SELECT record FROM automation_prompt_decisions
                  WHERE (?1 IS NULL OR automation = ?1) AND (?2 IS NULL OR session = ?2
                      AND NOT (json_valid(record) AND json_type(record, '$.device') IS NOT NULL))
-                 ORDER BY at_ms DESC, id DESC LIMIT ?3",
+                 ORDER BY at_ms DESC, id DESC",
+            )?;
+            let mut rows = statement.query(params![
+                automation.map(|id| id.to_string()),
+                session.map(|id| id.to_string()),
+            ])?;
+            // Each with its place among all of them.
+            let (mut latest, mut spare) = (Vec::new(), Vec::new());
+            let (mut place, mut linked) = (0_usize, 0);
+            while latest.len() < limit
+                && let Some(row) = rows.next()?
+            {
+                let Ok(decision) = serde_json::from_str::<Decision>(&row.get::<_, String>(0)?)
+                else {
+                    continue;
+                };
+                place += 1;
+                if decision.device.is_none() {
+                    latest.push((place, decision));
+                } else if linked < limit / 2 {
+                    linked += 1;
+                    latest.push((place, decision));
+                } else if spare.len() < limit {
+                    spare.push((place, decision));
+                }
+            }
+            spare.truncate(limit - latest.len());
+            latest.append(&mut spare);
+            latest.sort_unstable_by_key(|(place, _)| *place);
+            Ok(latest.into_iter().map(|(_, decision)| decision).collect())
+        };
+        read().map_err(|error| error.to_string())
+    }
+
+    /// When each run that decided something `device` asked did so, after
+    /// `since`, oldest first.
+    pub(crate) fn runs_for_device(&self, device: &str, since: u64) -> Result<Vec<u64>, String> {
+        self.db
+            .prepare_cached(
+                "SELECT min(at_ms) AS at FROM (
+                     SELECT at_ms, CASE WHEN json_valid(record)
+                         AND json_extract(record, '$.device') = ?1
+                         THEN json_extract(record, '$.firing') END AS firing
+                     FROM automation_prompt_decisions WHERE at_ms > ?2)
+                 WHERE firing IS NOT NULL GROUP BY firing ORDER BY at",
             )
             .and_then(|mut statement| {
                 statement
-                    .query_map(
-                        params![
-                            automation.map(|id| id.to_string()),
-                            session.map(|id| id.to_string()),
-                            limit
-                        ],
-                        |row| row.get(0),
-                    )?
-                    .collect::<rusqlite::Result<_>>()
+                    .query_map(params![device, since as i64], |row| {
+                        row.get::<_, i64>(0).map(|at| at as u64)
+                    })?
+                    .collect()
             })
-            .map_err(|error| error.to_string())?;
-        Ok(records
-            .iter()
-            .filter_map(|record| serde_json::from_str(record).ok())
-            .collect())
+            .map_err(|error| error.to_string())
     }
 
     /// Keeps that `request` is done with, so it is not taken up again after
@@ -1079,10 +1126,20 @@ fn insert_decision(
         ],
     )
     .map_err(|error| error.to_string())?;
+    if db.last_insert_rowid() % DECISIONS_BETWEEN_PRUNES != 0 {
+        return Ok(());
+    }
     db.execute(
-        "DELETE FROM automation_prompt_decisions WHERE id NOT IN
-             (SELECT id FROM automation_prompt_decisions ORDER BY at_ms DESC, id DESC LIMIT ?1)",
-        [RETAINED_DECISIONS as i64],
+        &format!(
+            "DELETE FROM automation_prompt_decisions WHERE id IN (
+                 SELECT id FROM (
+                     SELECT id, whose, ROW_NUMBER() OVER
+                         (PARTITION BY whose ORDER BY at_ms DESC, id DESC) AS nth
+                     FROM (SELECT id, at_ms, {DECIDED_WITH} AS whose
+                           FROM automation_prompt_decisions))
+                 WHERE nth > CASE WHEN whose IS NULL THEN ?1 ELSE ?2 END)"
+        ),
+        params![RETAINED_DECISIONS as i64, RETAINED_LINKED_DECISIONS as i64],
     )
     .map(drop)
     .map_err(|error| error.to_string())

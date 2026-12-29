@@ -15,7 +15,7 @@ use crate::automations::prompts::{
     devices::{Device, Devices, Standing},
     remote::MAX_DECIDERS,
 };
-use crate::host::model::automation_prompts::Bot;
+use crate::host::{automations::service::Moved, model::automation_prompts::Bot};
 
 #[derive(Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Prompts {
@@ -99,6 +99,20 @@ pub(in crate::host) struct Progress {
 }
 
 impl Store {
+    /// See [`note_moves`]; whether anything changed.
+    fn note_moves(&mut self, moved: &[Moved]) -> bool {
+        let mut any = false;
+        for link in &mut self.links {
+            for Moved { id, from, to } in moved {
+                if let Some(armed) = link.prompts.armed.get_mut(id).filter(|at| **at == *from) {
+                    *armed = *to;
+                    any = true;
+                }
+            }
+        }
+        any
+    }
+
     pub(super) fn prompt_devices(&self, automation: Uuid) -> Devices {
         let every = self.every_device.contains(&automation);
         let devices = self.links.iter().map(|link| Device {
@@ -328,6 +342,18 @@ pub(in crate::host) fn armed_on_device(
     })
 }
 
+/// Has each automation that `moved` to an open project go on with the devices
+/// as the edit it now is, which left nothing new for the person.
+pub(in crate::host) fn note_moves(moved: &[Moved]) -> Result<(), ProtocolError> {
+    if !stored()?.note_moves(moved) {
+        return Ok(());
+    }
+    change(|store| {
+        store.note_moves(moved);
+        Ok(())
+    })
+}
+
 pub(in crate::host) fn stopped_on_device(
     device: &str,
     link: LinkId,
@@ -502,5 +528,30 @@ mod tests {
         let text = serde_json::to_string(&store).unwrap();
         let read: Store = serde_json::from_str(&text).unwrap();
         assert_eq!(standing(&read, "laptop"), Standing::Telling);
+    }
+
+    #[test]
+    fn one_that_moved_to_an_open_project_leaves_nothing_new_for_the_person() {
+        let (bot, mut store) = (bot(1), Store::default());
+        let laptop = link(&mut store, "laptop");
+        let armed = |store: &mut Store, at| {
+            let prompts = store.prompts_of("laptop", laptop).unwrap();
+            prompts.armed.insert(bot.automation, at);
+        };
+        let moved = [Moved {
+            id: bot.automation,
+            from: 3,
+            to: 4,
+        }];
+        let at =
+            |store: &mut Store| store.prompts_of("laptop", laptop).unwrap().armed[&bot.automation];
+        armed(&mut store, 3);
+        assert!(store.note_moves(&moved));
+        assert_eq!(at(&mut store), 4);
+        assert!(!store.note_moves(&moved));
+        // One edited since it was last on there still has to.
+        armed(&mut store, 2);
+        assert!(!store.note_moves(&moved));
+        assert_eq!(at(&mut store), 2);
     }
 }

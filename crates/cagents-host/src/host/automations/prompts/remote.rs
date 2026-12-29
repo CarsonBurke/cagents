@@ -282,10 +282,11 @@ pub(in crate::host) fn set_allowed(
         offers.looks().retain(|(looked, _), _| *looked != peer);
     }
     let ended = trust::set_prompt_deciders(peer, deciders)?;
+    // Even if it was refused, as what waited may be the person's by now.
+    offers.changed();
     if !ended.is_empty() {
         return Ok(Reply::Stopped(ended));
     }
-    offers.changed();
     Ok(Reply::Set)
 }
 

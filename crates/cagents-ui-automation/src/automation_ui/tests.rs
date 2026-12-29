@@ -9995,6 +9995,30 @@ fn decision(outcome: Outcome, summary: &str, reason: &str) -> Decision {
     }
 }
 
+/// A session on a linked device is never taken for one here, whatever its ID.
+#[test]
+fn a_decision_on_a_linked_device_names_it_and_opens_no_chat_here() {
+    let here = decision(Outcome::Approved, "cargo test", "");
+    let there = Decision {
+        device: Some("laptop".into()),
+        ..here.clone()
+    };
+    let session = here.session;
+    let row = |decision: Decision| {
+        let mut state = reviewing(vec![decision]);
+        state.set_session_titles([(session, "Fix the parser".to_owned())].into());
+        let mut buttons = buttons(&state, 900.0).into_iter();
+        let opens = buttons.any(|(name, _)| name.contains("cargo test"));
+        let drawn = Outline::of(&state, 900.0, 700.0);
+        assert!(drawn.says("cargo test"));
+        (opens, drawn)
+    };
+    let (opens, drawn) = row(here);
+    assert!(opens && drawn.says("Fix the parser"));
+    let (opens, drawn) = row(there);
+    assert!(!opens && drawn.says("On laptop") && !drawn.says("Fix the parser"));
+}
+
 /// Answering what waits is one press: turning it on agreed to what it does.
 #[test]
 fn an_automation_that_answers_prompts_runs_now_without_a_question() {

@@ -112,6 +112,23 @@ pub(in crate::host) fn wake(host: &SharedHost) {
     }
 }
 
+/// Tells it a run of an automation may have started or ended, or a session's
+/// prompts may be the person's now.
+pub(in crate::host) fn runs_changed(host: &SharedHost) {
+    host.services().prompt_offers().changed();
+    if let Some(handle) = handle(host) {
+        handle.wake();
+    }
+}
+
+/// Tells it a session here reached `device`, so that one waiting to try it
+/// again does now.
+pub(in crate::host) fn device_reached(host: &SharedHost, device: &str) {
+    if let Some(handle) = handle(host) {
+        handle.0.devices.reached(device);
+    }
+}
+
 /// Tells it the automations may have changed: one turned on, off or edited.
 pub(in crate::host) fn automations_changed(host: &SharedHost) {
     host.services().prompt_offers().changed();
@@ -513,6 +530,11 @@ impl Handle {
             Default::default()
         });
         self.work().note_moves(&moves);
+        if !moves.moved.is_empty()
+            && let Err(error) = crate::host::device_trust::chosen::note_moves(&moves.moved)
+        {
+            tracing::warn!(error = %error.message, "an automation that moved to an open project leaves what waits on linked devices to the person");
+        }
         let (needs_restore, seen_settled) = {
             let work = self.work();
             (!work.restored, work.settled_generation)
@@ -1151,6 +1173,8 @@ impl Handle {
             agent,
         } = stalled;
         tracing::warn!(automation = %owner, %agent, "a run answering prompts stopped responding; ending it");
+        // If it was a device's, whoever follows that takes its end as this.
+        self.0.devices.stalled(owner, firing);
         let end = || {
             // One the person took over is theirs, whatever it is doing.
             let taken_over = {
@@ -1178,6 +1202,9 @@ impl Handle {
                 end()
             }
         });
+        if closed.is_err() {
+            self.0.devices.not_stalled(owner);
+        }
         let reason = match &closed {
             Err(error) if error == TAKEN_OVER => TAKEN_OVER,
             _ => STALLED,
@@ -1284,7 +1311,7 @@ pub(in crate::host) fn process(host: &SharedHost, request: Request) -> Result<Re
                     .map_or(session, |lineage| lineage.0);
                 registry.set_prompt_opt_out(lineage, true)?;
             }
-            automations_changed(host);
+            runs_changed(host);
         }
         Request::PromptDecisions {
             automation,

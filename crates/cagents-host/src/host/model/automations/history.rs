@@ -37,6 +37,15 @@ const ELIGIBLE: &str = "(a.active_firing IS NULL OR a.active_firing<>f.id)
                   AND json_extract(f.record,'$.agent') IS NULL AND json_extract(f.record,'$.run') IS NULL)
               OR EXISTS(SELECT 1 FROM automation_precheck_history_cleanup c WHERE c.firing=f.id AND c.revision=f.revision))";
 
+/// The linked computer whose prompts a run decided, as
+/// [`Firing::asked_by`](crate::automations::Firing::asked_by) has it; null for
+/// any other run.
+const ASKED_BY: &str = "CASE WHEN json_type(f.record,'$.trigger.permission_prompts') IS NOT NULL
+            THEN json_extract(f.record,'$.trigger_source') END";
+/// A linked computer's runs are kept apart from the others, and only one for
+/// this many of those, so that a busy one pushes out no history but its own.
+const LINKED_SHARE: usize = 5;
+
 /// Root coordinates the published schema step; never change a historical migration.
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(
@@ -318,7 +327,7 @@ pub(super) fn prune_candidates_sql(scoped: bool) -> String {
           SELECT automation,max(rowid) AS tail FROM automation_firings
           WHERE {scope} GROUP BY automation
         ) INSERT INTO automation_history_prune SELECT id FROM (
-          SELECT f.id,a.deleted_ms,row_number() OVER(PARTITION BY f.automation ORDER BY
+          SELECT f.id,a.deleted_ms,{ASKED_BY} AS device,row_number() OVER(PARTITION BY f.automation,{ASKED_BY} ORDER BY
             (f.rowid=latest.tail) DESC,
             coalesce(json_extract(f.record,'$.finished_ms'),f.created_ms) DESC,f.rowid DESC) AS rank
           FROM automation_firings f JOIN automations a ON a.id=f.automation
@@ -326,7 +335,7 @@ pub(super) fn prune_candidates_sql(scoped: bool) -> String {
           JOIN automation_revisions r ON r.automation=f.automation AND r.revision=f.revision
           WHERE {firing_scope}
             AND {ELIGIBLE}
-        ) WHERE rank>?3 AND id NOT IN (SELECT firing FROM automation_sign_in_waits)
+        ) WHERE rank>CASE WHEN device IS NULL THEN ?3 ELSE max(?3/{LINKED_SHARE},1) END AND id NOT IN (SELECT firing FROM automation_sign_in_waits)
           OR deleted_ms<?2"
     )
 }

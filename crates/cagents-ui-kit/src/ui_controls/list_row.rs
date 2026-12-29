@@ -227,6 +227,20 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
         self
     }
 
+    /// The row as text alone, for one among rows that can be pressed that
+    /// leads nowhere: on their grid, but neither a button nor dimmed like one
+    /// that is disabled.
+    pub fn as_text(self) -> Element<'a, Message> {
+        let height = self.height;
+        let (content, ..) = self.content();
+        widget::container(content)
+            .class(design::transparent())
+            .padding(Padding::from([0.0, list::INSET]))
+            .height(Length::Fixed(height))
+            .width(Length::Fill)
+            .into()
+    }
+
     fn content(
         self,
     ) -> (
@@ -447,6 +461,18 @@ mod tests {
         let block = (label.y + caption.y + caption.height) / 2.0;
         assert!((block - list::two_line_height() / 2.0).abs() <= 0.5);
         assert!(caption.y >= label.y + label.height);
+    }
+
+    #[test]
+    fn a_row_of_text_alone_keeps_the_grid_of_one_to_press() {
+        let row = || list_row::<()>(None, "Approved").caption("On laptop");
+        let parts = |element: Element<'_, ()>| {
+            let mut parts = Vec::new();
+            let node = layout_row(element, 240.0);
+            leaves(&node, cosmic::iced::Point::ORIGIN, &mut parts);
+            (node.size(), parts)
+        };
+        assert_eq!(parts(row().as_text()), parts(row().on_press(()).into()));
     }
 
     #[test]

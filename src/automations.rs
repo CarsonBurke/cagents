@@ -316,7 +316,9 @@ pub enum Response {
     Proposals(Vec<ProposalSummary>),
     Audit(LifecyclePage),
     PromptAnswering(prompts::Status),
-    PromptDecisions(Vec<prompts::Decision>),
+    PromptDecisions(
+        #[serde(serialize_with = "prompts::serialize_decisions")] Vec<prompts::Decision>,
+    ),
 }
 
 /// Actor classes describe the admitted operation, never a guessed person.
