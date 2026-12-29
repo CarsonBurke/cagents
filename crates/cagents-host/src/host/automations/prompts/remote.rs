@@ -190,7 +190,7 @@ fn denied(message: &str) -> ProtocolError {
 ///
 /// What waits as one is allowed that wasn't stays the person's, as when one
 /// here is turned on, also if another computer was deciding it. So stopping one
-/// and allowing it again starts over.
+/// and allowing it again starts over, as another choice of it does.
 pub(in crate::host) fn set_allowed(
     host: &SharedHost,
     client: ClientId,
@@ -225,9 +225,15 @@ pub(in crate::host) fn set_allowed(
             Err(trust::not_linked())
         };
     };
+    let ended = trust::ended_deciders(peer, &deciders)?;
+    if !ended.is_empty() {
+        return Ok(Reply::Stopped(ended));
+    }
     let was = |decider: &Decider| {
         let mut allowed = allowed.iter();
-        allowed.any(|allowed| allowed.automation == decider.automation)
+        allowed.any(|allowed| {
+            (allowed.automation, allowed.choice) == (decider.automation, decider.choice)
+        })
     };
     let gains = !deciders.iter().all(was);
     // Before it is allowed, so that nothing waiting now is offered to it.

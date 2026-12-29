@@ -8264,6 +8264,7 @@ fn an_agent_cannot_let_a_linked_computer_answer_prompts() {
             deciders: vec![Decider {
                 automation: uuid::Uuid::from_u128(3),
                 name: "Permission reviewer".into(),
+                choice: uuid::Uuid::from_u128(4),
             }],
         };
         let deadline = std::time::Instant::now() + HANDSHAKE_TIMEOUT;

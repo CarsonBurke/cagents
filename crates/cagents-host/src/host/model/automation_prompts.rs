@@ -11,10 +11,7 @@ use uuid::Uuid;
 use super::Registry;
 use crate::{
     agent_execution::{Agent, Origin},
-    automations::{
-        Automation, PromptScope, When, builtin,
-        prompts::{Decision, remote::Decider},
-    },
+    automations::{Automation, PromptScope, When, builtin, prompts::Decision},
     chat::{self, asked::Asked},
     model::TerminalId,
 };
@@ -110,6 +107,14 @@ struct LinkedDecision<'a> {
     #[serde(flatten)]
     decision: &'a Decision,
     linked: &'a LinkedDecider,
+}
+
+/// An automation that can answer linked devices' prompts, once a person chose
+/// them for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Bot {
+    pub(crate) automation: Uuid,
+    pub(crate) name: String,
 }
 
 /// An automation that answers prompts now: enabled, started by
@@ -381,7 +386,7 @@ impl Registry {
 
     /// The automations that can answer linked devices' prompts, on or not:
     /// those answering every project's.
-    pub(crate) fn prompt_deciders(&self) -> Result<Vec<Decider>, String> {
+    pub(crate) fn prompt_deciders(&self) -> Result<Vec<Bot>, String> {
         let records: Vec<String> = self
             .db
             .prepare_cached(
@@ -406,7 +411,7 @@ impl Registry {
                 scope: PromptScope::Everywhere,
             } = automation.definition.when
             {
-                deciders.push(Decider {
+                deciders.push(Bot {
                     automation: automation.id,
                     name: automation.definition.name,
                 });
