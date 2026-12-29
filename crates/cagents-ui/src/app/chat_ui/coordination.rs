@@ -2404,10 +2404,10 @@ impl Runtime {
             .map(|agent| self.child_label(agent, usize::MAX).into_owned())
     }
 
-    /// How a row names a listed agent: as its tab does, but with as much of
-    /// its name as the row has room for, which comes before the agent's type
-    /// or the start of what was said, and apart from the number that tells
-    /// it from another of its name, which the row keeps whole.
+    /// How a row names a listed agent: with as much of its name as the row
+    /// has room for, which comes before the agent's type or the start of what
+    /// was said, and apart from the number that tells it from another of its
+    /// name, which the row keeps whole.
     fn row_agent_name(&self, agent: &chat::Subagent) -> (String, String) {
         let name = row_name(&self.child_name(agent));
         match self.child_ordinal(agent) {

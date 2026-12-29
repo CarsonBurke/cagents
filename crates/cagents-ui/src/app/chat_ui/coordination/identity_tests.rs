@@ -2123,7 +2123,7 @@ fn a_rows_tooltip_names_a_cut_agent_whole_and_where_several_agents_open() {
         copy: "Copy message",
     };
     let long = "Relocate the t3code checkout and every worktree";
-    let shown = Runtime::short_description(long, super::super::agents::NAMESAKE_CHARS);
+    let shown = Runtime::short_description(long, 24);
     let opens = row(
         long,
         &shown,
@@ -2186,9 +2186,9 @@ fn a_rows_tooltip_names_a_cut_agent_whole_and_where_several_agents_open() {
     assert!(several.described().0.plain().contains(OPENS_SEVERAL));
 }
 
-/// A row names an agent as its tab does, so two whose tasks a tab cuts
-/// to one text keep the number that tells them apart; a session it
-/// messaged keeps the ID that tells it apart, however long its title.
+/// Two agents given one task keep the number that tells them apart; a
+/// session a row messaged keeps the ID that tells it apart, however long its
+/// title.
 #[test]
 fn a_rows_name_keeps_what_tells_its_agent_apart() {
     let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
@@ -2207,10 +2207,7 @@ fn a_rows_name_keeps_what_tells_its_agent_apart() {
     std::sync::Arc::make_mut(&mut runtime.snapshot).subagents =
         vec![agent("toolu_first"), agent("toolu_second")];
     let second = &runtime.snapshot.subagents[1];
-    let tab = runtime.child_label(second, super::super::agents::NAMESAKE_CHARS);
-    assert!(tab.ends_with(" 2"), "{tab}");
-    // The row has room for more of the name than the tab, and keeps the
-    // number apart from it, whole where the name fades.
+    // The number stays apart from the name, whole where the name fades.
     assert_eq!(
         runtime.row_agent_name(second),
         (task.to_owned(), " 2".to_owned())

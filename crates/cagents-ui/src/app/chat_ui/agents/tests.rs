@@ -55,7 +55,7 @@ fn ids<'a>(rows: impl IntoIterator<Item = &'a Entry<'a>>) -> Vec<&'a str> {
 fn labels(children: &[chat::Subagent], ordinals: &Ordinals) -> Vec<String> {
     children
         .iter()
-        .map(|child| child_label(children, ordinals, child, 24).into_owned())
+        .map(|child| child_label(children, ordinals, child, CHILD_LABEL_CHARS).into_owned())
         .collect()
 }
 
@@ -163,31 +163,27 @@ fn duplicate_names_keep_their_number_when_states_reorder_the_rows() {
 }
 
 #[test]
-fn tasks_cut_to_one_text_are_numbered_apart() {
+fn only_tasks_that_read_the_same_are_numbered_apart() {
+    let opening =
+        "Review how the plan's persistence stages write, read back and migrate what they save";
     let children = vec![
-        named(
-            "a",
-            "Review persistence stage 4 of the plan",
-            Running,
-            false,
-        ),
-        named(
-            "b",
-            "Review persistence stage 5 of the plan",
-            Running,
-            false,
-        ),
-        named("c", "Review persistence", Running, false),
+        named("a", "Map the plugin hooks, part 4", Running, false),
+        named("b", "Map the plugin hooks, part 5", Running, false),
+        named("c", &format!("{opening}, stage 4"), Running, false),
+        named("d", &format!("{opening}, stage 5"), Running, false),
     ];
+    let shown: String = opening.chars().take(CHILD_LABEL_CHARS).collect();
+    let shown = shown.trim_end();
     let mut ordinals = Ordinals::default();
     ordinals.observe(&children);
     for ordinals in [&ordinals, &Ordinals::default()] {
         assert_eq!(
             labels(&children, ordinals),
             [
-                "Review persistence stage…",
-                "Review persistence stage… 2",
-                "Review persistence",
+                "Map the plugin hooks, part 4".to_owned(),
+                "Map the plugin hooks, part 5".to_owned(),
+                format!("{shown}…"),
+                format!("{shown}… 2"),
             ]
         );
     }
@@ -221,7 +217,7 @@ fn trimming_or_renaming_children_never_renumbers_the_rest() {
             .map(|child| {
                 (
                     child.id.clone(),
-                    runtime.child_label(child, 24).into_owned(),
+                    runtime.child_label(child, CHILD_LABEL_CHARS).into_owned(),
                 )
             })
             .collect::<HashMap<_, _>>()
@@ -269,8 +265,8 @@ fn literal_numbered_names_and_long_names_stay_distinct() {
             "Explore",
             "Explore 2",
             "Explore 3",
-            "A very long agent name t…",
-            "A very long agent name t… 2",
+            "A very long agent name that cannot fit",
+            "A very long agent name that cannot fit 2",
         ]
     );
 }
