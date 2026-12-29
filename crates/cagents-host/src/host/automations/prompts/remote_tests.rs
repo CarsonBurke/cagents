@@ -1092,6 +1092,22 @@ fn a_stop_waits_for_an_answer_being_handed_over() {
     assert_eq!(offers.handing.lock().unwrap().len(), 1);
 }
 
+/// It doesn't know what the one before was still handing over.
+#[test]
+fn a_stop_in_a_new_daemon_waits_for_the_answers_of_the_one_before() {
+    let within = Duration::from_secs(1);
+    let waited = |started: Instant| {
+        let offers = Offers::default();
+        offers.started.set(started).unwrap();
+        offers.until_handed_over(Uuid::new_v4(), within);
+        started.elapsed()
+    };
+    assert!(waited(Instant::now()) >= within);
+    // One that has run for longer waits for nothing.
+    let long_ago = Instant::now() - within * 10;
+    assert!(waited(long_ago) < within * 11);
+}
+
 /// The person can stop it at any moment, and each part looks again before it
 /// tells the computer anything or answers for it.
 #[test]

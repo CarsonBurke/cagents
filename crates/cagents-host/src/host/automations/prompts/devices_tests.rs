@@ -697,6 +697,64 @@ fn a_devices_run_holds_up_another_device_only_for_its_share() {
     assert!(here.begin_at(&mut desk, &mut busy, SHARE_MS).is_some());
 }
 
+#[test]
+fn a_prompt_whose_run_always_takes_too_long_is_left_for_the_person() {
+    let name = format!("{MODULE}::a_prompt_whose_run_always_takes_too_long_is_left_for_the_person");
+    if isolated(&name).is_some() {
+        return;
+    }
+    let (host, submit, _) = fixture();
+    let _broker = crate::host::automations::start(&host).unwrap();
+    let here = Here::new(host, submit);
+    let mut device = Device::asking(&[HELD]);
+    let mut desk = Desk::new(DEVICE.into(), here.by.clone());
+    let devices = &here.owner.0.devices;
+    let mut now = 0;
+    for round in 0..4 {
+        assert!(desk.untold.is_empty(), "round {round}");
+        let firing = here.begin_at(&mut desk, &mut device, now).unwrap();
+        devices.is_next(here.by.id, "workstation", now);
+        now += SHARE_MS;
+        let gave_way = || {
+            here.follow_run_at(&mut desk, now);
+            desk.ledger.turn(here.by.id).is_none()
+        };
+        eventually(gave_way, "it never gave way");
+        here.ended(firing);
+        devices.waits_no_more(here.by.id, "workstation");
+        // Longer than any wait between two tries.
+        now += BUDGET_WINDOW_MS;
+    }
+    assert!(matches!(desk.untold.front(), Some(Untold::Leave(_, Some(why))) if why == SLOW));
+}
+
+#[test]
+fn a_device_that_cannot_start_holds_no_place_before_another() {
+    let name = format!("{MODULE}::a_device_that_cannot_start_holds_no_place_before_another");
+    if isolated(&name).is_some() {
+        return;
+    }
+    let (host, submit, _) = fixture();
+    let _broker = crate::host::automations::start(&host).unwrap();
+    let here = Here::new(host, submit);
+    let mut device = Device::asking(&["r1"]);
+    let mut desk = Desk::new(DEVICE.into(), here.by.clone());
+    let mut unread = |request: Request, within: Duration| match request {
+        Request::Look { .. } => Ok(Reply::Unread),
+        request => device.ask(request, within),
+    };
+    assert!(desk.watch(&mut unread, None, 0).is_ok());
+    let begun = desk.begin(&here.owner, &here.host, &here.registry, &mut unread, 0);
+    assert!(begun.is_ok() && desk.ledger.turn(here.by.id).is_none());
+    assert!(
+        !here
+            .owner
+            .0
+            .devices
+            .another_waits(here.by.id, "workstation")
+    );
+}
+
 /// Neither a restart nor another edit of the automation gives a device more.
 #[test]
 fn the_runs_a_device_took_are_counted_from_the_history() {
