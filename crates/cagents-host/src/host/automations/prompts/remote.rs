@@ -225,6 +225,7 @@ pub(in crate::host) fn set_allowed(
             Err(trust::not_linked())
         };
     };
+    // Before anything that waits is left to the person for it.
     let ended = trust::ended_deciders(peer, &deciders)?;
     if !ended.is_empty() {
         return Ok(Reply::Stopped(ended));
@@ -244,7 +245,10 @@ pub(in crate::host) fn set_allowed(
         keep_settled(&registry, &waiting, now).map_err(internal)?;
         offers.looks().retain(|(looked, _), _| *looked != peer);
     }
-    trust::set_prompt_deciders(peer, deciders)?;
+    let ended = trust::set_prompt_deciders(peer, deciders)?;
+    if !ended.is_empty() {
+        return Ok(Reply::Stopped(ended));
+    }
     offers.changed();
     Ok(Reply::Set)
 }
