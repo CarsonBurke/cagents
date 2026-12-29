@@ -16,7 +16,10 @@ use crate::{
         Request, Response, RoutingDecision, RunError, RunSummary, Session, Summary, Variant,
     },
     design::space,
-    launch_form::{ModelChoice, ModelSelection, Models, PROVIDERS, permission_choices},
+    launch_form::{
+        ModelChoice, ModelSelection, ModelSource, Models, PROVIDERS, permission_choices,
+        provider_of,
+    },
     model::AgentId,
     ui_controls::Calendar,
 };
@@ -242,6 +245,8 @@ pub struct Draft {
     automatic: bool,
     pinned: Vec<AccountId>,
     background: bool,
+    /// Whose models were asked for; see [`State::models_to_read`].
+    models_asked: Vec<ModelSource>,
     baseline: Values,
 }
 
@@ -266,6 +271,7 @@ impl Draft {
             automatic: true,
             pinned: Vec::new(),
             background: false,
+            models_asked: Vec::new(),
             baseline: Values {
                 name: String::new(),
                 description: String::new(),
@@ -501,6 +507,29 @@ impl State {
         self.accounts = accounts;
         self.models = models;
         self.turned_off = turned_off;
+    }
+
+    /// What can be chosen in the open form, as it is known now.
+    pub fn set_models(&mut self, models: Models) {
+        self.models = models;
+    }
+
+    /// Whose models the open form offers and hasn't asked for since it
+    /// opened. No account means the one its provider's work would start on.
+    pub fn models_to_read(&mut self) -> Vec<ModelSource> {
+        let Some(draft) = &mut self.draft else {
+            return Vec::new();
+        };
+        let mut unread = Vec::new();
+        for variant in &draft.variants {
+            let provider = variant.provider();
+            let source = (provider, draft.account(provider).cloned());
+            if !draft.models_asked.contains(&source) {
+                draft.models_asked.push(source.clone());
+                unread.push(source);
+            }
+        }
+        unread
     }
 
     /// The window's copy of the command list changed. An open command the
@@ -1121,13 +1150,6 @@ pub fn routing_line(decision: &RoutingDecision, account: &str) -> String {
 }
 
 /// The provider `id` signs in to, which its first part names.
-fn provider_of(id: &AccountId) -> Option<Provider> {
-    let (provider, _) = id.as_str().split_once('/')?;
-    Provider::ALL
-        .into_iter()
-        .find(|candidate| candidate.executable() == provider)
-}
-
 /// An account as the reader named it. One this window does not list is named
 /// by its provider alone: its ID is the installation's, not the reader's.
 pub fn account_label<'a>(
@@ -1884,6 +1906,7 @@ impl State {
                     .into(),
                 variant.launch.model_picker(
                     models,
+                    move |id| self.models.label(provider, id),
                     move |choice| Action::VariantModel(index, choice),
                     move |value| Action::VariantModelId(index, value),
                 ),

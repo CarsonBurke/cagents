@@ -33,6 +33,89 @@ impl Models {
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
+
+    /// What a chat calls `provider`'s `model`: as any list has it, or by its
+    /// ID.
+    pub fn label<'a>(&'a self, provider: Provider, model: &'a str) -> Cow<'a, str> {
+        let accounts = self
+            .accounts
+            .iter()
+            .filter(|(account, _)| provider_of(account) == Some(provider))
+            .map(|(_, models)| models);
+        let lists = self.latest.get(&provider).into_iter().chain(accounts);
+        resolve_model_label(provider, model, lists.map(Vec::as_slice))
+    }
+}
+
+/// Whose models a form offers: a provider's, on an account where one is
+/// known.
+pub type ModelSource = (Provider, Option<AccountId>);
+
+pub(crate) fn provider_of(id: &AccountId) -> Option<Provider> {
+    let (provider, _) = id.as_str().split_once('/')?;
+    Provider::ALL
+        .into_iter()
+        .find(|candidate| candidate.executable() == provider)
+}
+
+/// Reasoning effort suffixes an ACP combined model identifier may carry when a
+/// cached catalog entry does not list its levels yet.
+const KNOWN_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", "minimal", "none"];
+
+/// The human model name and, where `model` was a combined ACP model+effort
+/// identifier such as `gemini-4-neon-xhigh`, the split effort token.
+pub fn resolve_model_label_parts<'a>(
+    provider: Provider,
+    model: &'a str,
+    catalogs: impl IntoIterator<Item = &'a [Model]>,
+) -> (Cow<'a, str>, Option<&'a str>) {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return (Cow::Borrowed(trimmed), None);
+    }
+    let lists: Vec<&'a [Model]> = catalogs.into_iter().collect();
+    for models in &lists {
+        if let Some(listed) = crate::chat::draft_model::listed(models, trimmed) {
+            return (Cow::Borrowed(&listed.label), None);
+        }
+        if trimmed.eq_ignore_ascii_case("default")
+            && let Some(listed) = models.iter().find(|entry| entry.id == "default")
+        {
+            return (Cow::Borrowed(&listed.label), None);
+        }
+    }
+    if provider.speaks_acp() {
+        for models in &lists {
+            for listed in *models {
+                if listed.id == "default" {
+                    continue;
+                }
+                let matches_base = |base: &str| base.eq_ignore_ascii_case(&listed.id);
+                let split = if !listed.reasoning.is_empty() {
+                    crate::chat::acp_levels::split(trimmed, &listed.reasoning, matches_base)
+                } else {
+                    crate::chat::acp_levels::split(trimmed, KNOWN_EFFORTS, matches_base)
+                };
+                if let Some((_, level)) = split {
+                    return (Cow::Borrowed(&listed.label), Some(level));
+                }
+            }
+        }
+    }
+    (Cow::Borrowed(trimmed), None)
+}
+
+/// The human name `catalogs` give `model` on `provider`, or `model` itself
+/// when no catalog names it.
+pub fn resolve_model_label<'a>(
+    provider: Provider,
+    model: &'a str,
+    catalogs: impl IntoIterator<Item = &'a [Model]>,
+) -> Cow<'a, str> {
+    match resolve_model_label_parts(provider, model, catalogs) {
+        (label, Some(level)) => Cow::Owned(format!("{label} · {}", effort_label(level))),
+        (label, None) => label,
+    }
 }
 
 /// Provider identifiers stay in the protocol; people see these names everywhere.
@@ -128,9 +211,6 @@ pub fn row<'a, Message: 'a>(
 /// The narrowest a [`row`]'s name may become beside its control.
 const ROW_LABEL_MIN: f32 = 96.0;
 
-/// The width of a field typed into at the end of a [`row`].
-const ROW_FIELD_WIDTH: f32 = crate::settings_widgets::TEXT_INPUT_WIDTH;
-
 /// What is chosen while the agent's own default is.
 pub const DEFAULT: &str = "Default";
 
@@ -166,12 +246,6 @@ impl ModelSelection {
         models.iter().find(|model| model.id == id)
     }
 
-    /// Whether the model is a typed ID: chosen as one, or saved as one `models`
-    /// doesn't list.
-    pub fn is_custom(&self, models: &[Model]) -> bool {
-        self.custom || (!self.model.trim().is_empty() && self.listed(models).is_none())
-    }
-
     /// The efforts the picker offers: the listed model's own, as the chat
     /// composer offers them, and a saved effort it does not list, which stays
     /// visible so that it can be reviewed and cleared.
@@ -201,13 +275,14 @@ impl ModelSelection {
             ModelChoice::Custom => self.custom = true,
         }
         // An effort carries over to a model that offers it, as it does in the
-        // composer. A typed model's efforts are unknown, so it keeps its own.
+        // composer. The efforts of one that isn't listed are unknown, so it
+        // keeps its own.
         let offered = match self.listed(models) {
             Some(model) => self
                 .effort
                 .as_ref()
                 .is_some_and(|effort| model.reasoning.contains(effort)),
-            None => self.is_custom(models),
+            None => self.custom || !self.model.trim().is_empty(),
         };
         if !offered {
             self.effort = None;
@@ -226,44 +301,53 @@ impl ModelSelection {
         }
     }
 
-    /// Chooses among the listed models, as the composer offers them, or a typed
-    /// ID for one it does not list. Nothing is offered before a provider has
-    /// listed any: the model is typed.
-    pub fn model_select<'a, Message: Clone + 'static>(
-        &self,
+    /// What the model is chosen among, by name, and which of those it has: the
+    /// default, the `models` listed, as the composer offers them, the one it
+    /// has where that isn't listed, by what `named` calls it, and a typed ID.
+    pub(crate) fn model_options<'a>(
+        &'a self,
         models: &[Model],
-        choose: impl Fn(ModelChoice) -> Message + Send + Sync + 'static,
-    ) -> Option<Select<'a, String, Message>> {
-        if models.is_empty() {
-            return None;
+        named: impl Fn(&'a str) -> Cow<'a, str>,
+    ) -> (Vec<String>, Vec<ModelChoice>, usize) {
+        let chosen = self.model.trim();
+        let mut labels = vec![DEFAULT.to_owned()];
+        let mut choices = vec![ModelChoice::Default];
+        for model in models {
+            labels.push(model.label.clone());
+            choices.push(ModelChoice::Listed(model.id.clone()));
         }
-        let labels = std::iter::once(DEFAULT.to_owned())
-            .chain(models.iter().map(|model| model.label.clone()))
-            .chain(std::iter::once("Another model…".to_owned()))
-            .collect::<Vec<_>>();
-        let selected = if self.is_custom(models) {
-            labels.len() - 1
+        if !self.custom && !chosen.is_empty() && self.listed(models).is_none() {
+            let label = named(chosen).into_owned();
+            // An alias goes by its ID beside the model it stands for.
+            let taken = labels.contains(&label);
+            labels.push(if taken { chosen.to_owned() } else { label });
+            choices.push(ModelChoice::Listed(chosen.to_owned()));
+        }
+        labels.push("Another model…".to_owned());
+        choices.push(ModelChoice::Custom);
+        let selected = if self.custom {
+            choices.len() - 1
         } else {
-            self.listed(models)
-                .and_then(|model| models.iter().position(|entry| entry.id == model.id))
-                .map_or(0, |index| index + 1)
+            choices
+                .iter()
+                .position(|choice| matches!(choice, ModelChoice::Listed(id) if id == chosen))
+                .unwrap_or_default()
         };
-        let ids = models
-            .iter()
-            .map(|model| model.id.clone())
-            .collect::<Vec<_>>();
-        Some(
-            crate::ui_controls::field::select(labels, Some(selected), move |index| {
-                choose(match index {
-                    0 => ModelChoice::Default,
-                    index => ids
-                        .get(index - 1)
-                        .cloned()
-                        .map_or(ModelChoice::Custom, ModelChoice::Listed),
-                })
-            })
-            .name("Model"),
-        )
+        (labels, choices, selected)
+    }
+
+    /// Chooses among [`Self::model_options`].
+    pub fn model_select<'a, 'n, Message: Clone + 'static>(
+        &'n self,
+        models: &[Model],
+        named: impl Fn(&'n str) -> Cow<'n, str>,
+        choose: impl Fn(ModelChoice) -> Message + Send + Sync + 'static,
+    ) -> Select<'a, String, Message> {
+        let (labels, choices, selected) = self.model_options(models, named);
+        crate::ui_controls::field::select(labels, Some(selected), move |index| {
+            choose(choices[index].clone())
+        })
+        .name("Model")
     }
 
     /// Chooses among the efforts the chosen model advertises. The provider
@@ -307,28 +391,19 @@ impl ModelSelection {
     pub fn model_picker<'a, Message: Clone + 'static>(
         &'a self,
         models: &'a [Model],
+        named: impl Fn(&'a str) -> Cow<'a, str>,
         choose: impl Fn(ModelChoice) -> Message + Send + Sync + 'static,
         typed: impl Fn(String) -> Message + 'static,
     ) -> Element<'a, Message> {
-        let Some(select) = self.model_select(models, choose) else {
-            return row(
-                "Model",
-                widget::container(
-                    crate::ui_controls::field::text(DEFAULT, &self.model)
-                        .name("Model")
-                        .on_input(typed),
-                )
-                .width(ROW_FIELD_WIDTH),
-            );
-        };
-        let mut column =
-            widget::column::with_children(vec![row("Model", select)]).spacing(space::XS);
-        if self.is_custom(models) {
-            column = column.push(
-                crate::ui_controls::field::text("The model's ID", &self.model).on_input(typed),
-            );
-        }
-        column.into()
+        let select = self.model_select(models, named, choose);
+        widget::column::with_children(vec![row("Model", select)])
+            .spacing(space::XS)
+            .push_maybe(self.custom.then(|| {
+                crate::ui_controls::field::text("The model's ID", &self.model)
+                    .name("Model ID")
+                    .on_input(typed)
+            }))
+            .into()
     }
 
     /// [`Self::effort_select`] as a form's row.

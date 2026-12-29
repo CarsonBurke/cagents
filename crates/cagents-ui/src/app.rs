@@ -617,6 +617,8 @@ pub struct Cagents {
     /// The [`account_ui::Accounts`] revision the Automations pane last took
     /// its account names from.
     automation_accounts: u64,
+    /// The model lists the bot and command forms were last given.
+    form_models: u64,
     automation_reads_ahead: automation_ui::ReadsAhead,
     commands: command_ui::Commands,
     prompt_answering: crate::prompt_answering_ui::State,
@@ -1837,6 +1839,7 @@ impl Application for Cagents {
             bot_inspector: bot_inspector::State::default(),
             bot_chat_sought: None,
             automation_accounts: 0,
+            form_models: 0,
             automation_reads_ahead: automation_ui::ReadsAhead::default(),
             commands: command_ui::Commands::default(),
             prompt_answering: crate::prompt_answering_ui::State::default(),

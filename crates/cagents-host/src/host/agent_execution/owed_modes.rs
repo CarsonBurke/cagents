@@ -218,8 +218,9 @@ struct Process {
     told_in_turn: bool,
     /// The turn it was last looked at in, and whether that was running.
     seen: Option<(u64, bool)>,
-    /// The mode it had when it was first looked at.
-    opened: Option<String>,
+    /// The last mode it showed that nobody chose: the one it opened in, or a
+    /// wider one it went to by itself. Another than that can be a choice.
+    unchosen: Option<String>,
 }
 
 impl Owed {
@@ -298,7 +299,7 @@ impl Process {
             stale: false,
             told_in_turn: false,
             seen: None,
-            opened: None,
+            unchosen: None,
         }
     }
 
@@ -311,7 +312,7 @@ impl Process {
     /// Another it changes to from then on is a choice, also before the next look.
     fn lets_go(&mut self, shown: &str) {
         self.let_go = true;
-        self.opened.get_or_insert_with(|| shown.to_owned());
+        self.unchosen.get_or_insert_with(|| shown.to_owned());
     }
 
     /// Forgets how often it was told, as something can have changed since.
@@ -1435,8 +1436,9 @@ impl OwedModes {
     }
 
     /// The process `instance` of `conversation` is ready in `mode`, and about to
-    /// be told the one it is owed. Another than either is a choice from here on.
-    /// Returns the mode it opened in, where that is known.
+    /// be told the one it is owed. A narrower one than either is a choice from
+    /// here on.
+    /// Returns the last one it showed that nobody chose, where that is known.
     pub(super) fn opened_in(
         &self,
         conversation: &str,
@@ -1445,8 +1447,8 @@ impl OwedModes {
     ) -> Option<String> {
         let mut state = self.state();
         let process = state.owed.get_mut(conversation)?.running(instance);
-        let opened = process.opened.get_or_insert_with(|| mode.to_owned());
-        Some(opened.clone())
+        let unchosen = process.unchosen.get_or_insert_with(|| mode.to_owned());
+        Some(unchosen.clone())
     }
 
     /// The mode kept for `conversation` is no more than `mode` from here on.
@@ -1495,15 +1497,16 @@ impl OwedModes {
 
     /// Whether `process` changed to `mode` because someone chose it elsewhere,
     /// as in a terminal of the same conversation. That is newer than what is
-    /// `owed`, so it counts instead.
+    /// `owed`, so it counts instead. A process can go to a wider one by itself,
+    /// so that counts only once it had its time to take the one owed.
     fn chosen_elsewhere(process: &Process, owed: &str, mode: &str, shown: &Shown<'_>) -> bool {
-        let opened = process.opened.as_deref();
-        opened.is_some_and(|opened| !(shown.same)(opened, mode))
+        let unchosen = process.unchosen.as_deref();
+        unchosen.is_some_and(|unchosen| !(shown.same)(unchosen, mode))
             && ((shown.within)(mode, owed)
                 || (!process.reports_late(mode, shown.same)
                     && process
                         .told
-                        .is_none_or(|told| told.elapsed() >= TOLD_LATELY)))
+                        .map_or(process.let_go, |told| told.elapsed() >= TOLD_LATELY)))
     }
 
     /// Whether the process went on to `mode` from the one `owed` before that was
@@ -1665,7 +1668,8 @@ impl OwedModes {
             let still = (!had && !goes_on).then(|| owed.mode.clone());
             if settles && let Some(mode) = shown.mode {
                 let process = owed.running(shown.instance);
-                process.opened.get_or_insert_with(|| mode.to_owned());
+                // However long it goes on to show that, it is no choice.
+                process.unchosen = Some(mode.to_owned());
             }
             let asks_again = settles && let_go && !lets_go;
             if asks_again {
@@ -1946,6 +1950,13 @@ mod tests {
         let process = state.owed.get_mut(CHAT).unwrap().process.as_mut().unwrap();
         process.tried = Instant::now().checked_sub(ago);
         process.asked = process.asked.and(process.tried);
+    }
+
+    /// What the process changes to no longer comes from what it was told.
+    fn told_long_ago(modes: &OwedModes) {
+        let mut state = modes.state();
+        let process = state.owed.get_mut(CHAT).unwrap().process.as_mut().unwrap();
+        process.told = Instant::now().checked_sub(TOLD_LATELY * 2);
     }
 
     /// Its launch names no mode, so nobody can say that it allows less than
@@ -2991,6 +3002,55 @@ mod tests {
         assert!(begins(&modes, process, "manual").is_some());
     }
 
+    /// Claude can leave the one it opened in by itself.
+    #[test]
+    fn a_wider_mode_shown_while_a_narrower_one_is_not_taken_does_not_count() {
+        for told_first in [true, false] {
+            let modes = Arc::new(OwedModes::default());
+            let process = Uuid::new_v4();
+            modes.note(CHAT, Some("plan"));
+            // Given it as it opened, which failed.
+            modes.opened_in(CHAT, process, "bypass");
+            if told_first {
+                asks(&modes, process);
+            }
+            assert!(begins(&modes, process, "manual").is_some());
+            // Asked again, it doesn't take it either.
+            told_ago(&modes, TOLD_AGAIN);
+            asks(&modes, process);
+            told_long_ago(&modes);
+            assert!(begins(&modes, process, "manual").is_some(), "{told_first}");
+            assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"));
+            // What it changes to from there on is a choice.
+            assert_eq!(begins(&modes, process, "acceptEdits"), None);
+        }
+    }
+
+    #[test]
+    fn a_narrower_mode_counts_at_once_where_the_one_owed_was_not_taken() {
+        let modes = Arc::new(OwedModes::default());
+        let process = Uuid::new_v4();
+        modes.note(CHAT, Some("manual"));
+        modes.opened_in(CHAT, process, "bypass");
+        assert!(begins(&modes, process, "acceptEdits").is_some());
+        assert_eq!(begins(&modes, process, "plan"), None);
+        assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"));
+    }
+
+    /// Nothing asks for the one it was let go of again, so nothing but a choice
+    /// has the process change to another.
+    #[test]
+    fn a_wider_mode_counts_where_the_chat_goes_on_without_the_one_owed() {
+        let modes = Arc::new(OwedModes::default());
+        let process = Uuid::new_v4();
+        modes.note(CHAT, Some("acceptEdits"));
+        modes.opened_in(CHAT, process, "manual");
+        assert!(modes.lets_go(CHAT, process, "manual", |asked| within("manual", asked)));
+        assert_eq!(begins(&modes, process, "manual"), None);
+        assert_eq!(begins(&modes, process, "bypass"), None);
+        assert_eq!(modes.kept(CHAT), None, "the next process starts in less");
+    }
+
     /// As Codex on the way to it, or where it took only a part.
     #[test]
     fn a_process_that_tells_no_mode_never_settles_what_is_owed() {
@@ -2998,11 +3058,7 @@ mod tests {
         let process = Uuid::new_v4();
         hold(&modes).choose("plan", process, None, None);
         assert!(begins(&modes, process, "bypass").is_some());
-        {
-            let mut state = modes.state();
-            let told = state.owed.get_mut(CHAT).unwrap().process.as_mut().unwrap();
-            told.told = Instant::now().checked_sub(TOLD_LATELY * 2);
-        }
+        told_long_ago(&modes);
         let still = sends(&modes, process, None, None, false);
         assert_eq!(still.as_deref(), Some("plan"));
         assert_eq!(modes.get(CHAT).as_deref(), Some("plan"));
