@@ -212,8 +212,8 @@ pulled here, and keeps its worktree. That commit is nowhere, so #47 can't be
 reviewed then. Commit IDs differ between sessions, since the fixture project's
 first commit does, so the pushed range in the retry-budget output differs
 between Before and After.
-Add `--merged N` (up to 60) for a long list: the turn also opens and merges N more
-pull requests, #100 onwards, so the Work section folds them.
+Add `--merged N` (up to 110) for a long list: the turn also opens and merges N
+more pull requests, #100 onwards, so the Work section folds them.
 Add `--prompt TEXT` to have only a turn whose prompt has TEXT in it replay the
 work, for a chat whose agent does it.
 [`tests/fixtures/inspector-started-scene.sh`](../tests/fixtures/inspector-started-scene.sh)

@@ -625,13 +625,14 @@ fn merged_pull_request(number: u64) -> ConversationPullRequest {
 }
 
 /// The numbers `entries` lists, with `merged` for the row the merged
-/// pull requests fold into.
+/// pull requests fold into and `more` for the one that lists more.
 fn labels(entries: &[Entry<'_>]) -> Vec<String> {
     entries
         .iter()
         .map(|entry| match entry {
             Entry::Work(work) => named(work),
             Entry::Merged { count, open } => format!("merged {count} {open}"),
+            Entry::More { next, hidden } => format!("{hidden} more from {}", named(next)),
         })
         .collect()
 }
@@ -653,7 +654,7 @@ fn a_long_list_folds_its_many_merged_pull_requests_and_a_short_one_stays_flat() 
     // Five merged of seven stays flat: the list is short.
     let short: Vec<_> = open[..2].iter().chain(&merged).cloned().collect();
     let short = work(&short);
-    assert_eq!(entries(&short, None, false, &|_| false).len(), 7);
+    assert_eq!(entries(&short, None, false, PAGE, &|_| false).len(), 7);
     // Four merged of eight stays flat: too few have merged.
     let few: Vec<_> = open
         .iter()
@@ -662,17 +663,17 @@ fn a_long_list_folds_its_many_merged_pull_requests_and_a_short_one_stays_flat() 
         .chain([row(4, Relation::Created)])
         .collect();
     let few = work(&few);
-    assert_eq!(entries(&few, None, false, &|_| false).len(), 8);
+    assert_eq!(entries(&few, None, false, PAGE, &|_| false).len(), 8);
     // Five merged of eight fold into one row after the rest...
     let long: Vec<_> = open.iter().chain(&merged).cloned().collect();
     let long = work(&long);
     assert_eq!(
-        labels(&entries(&long, None, false, &|_| false)),
+        labels(&entries(&long, None, false, PAGE, &|_| false)),
         ["#1", "#2", "#3", "merged 5 false"]
     );
     // ...which lists them beneath it while open.
     assert_eq!(
-        labels(&entries(&long, None, true, &|_| false)),
+        labels(&entries(&long, None, true, PAGE, &|_| false)),
         [
             "#1",
             "#2",
@@ -689,12 +690,12 @@ fn a_long_list_folds_its_many_merged_pull_requests_and_a_short_one_stays_flat() 
     // in the fold it was pressed in.
     let shown = |work: &Work<'_>| work.pull_request().is_some_and(|row| row.number == 12);
     assert_eq!(
-        labels(&entries(&long, None, false, &shown)),
+        labels(&entries(&long, None, false, PAGE, &shown)),
         ["#1", "#2", "#3", "#12", "merged 4 false"]
     );
     assert_eq!(
-        labels(&entries(&long, None, true, &shown)),
-        labels(&entries(&long, None, true, &|_| false))
+        labels(&entries(&long, None, true, PAGE, &shown)),
+        labels(&entries(&long, None, true, PAGE, &|_| false))
     );
 }
 
@@ -718,37 +719,77 @@ fn a_search_finds_folded_work_by_title_number_or_branch() {
     work.push(Work::Worktree(&checkout));
     // The query arrives lowercased, and matches the folded #12.
     assert_eq!(
-        labels(&entries(&work, Some("retry"), false, &|_| false)),
+        labels(&entries(&work, Some("retry"), false, PAGE, &|_| false)),
         ["#12"]
     );
     // Digits, with or without #, find a number by its start.
     assert_eq!(
-        labels(&entries(&work, Some("#1"), false, &|_| false)),
+        labels(&entries(&work, Some("#1"), false, PAGE, &|_| false)),
         ["#1", "#10", "#11", "#12", "#13", "#14"]
     );
     assert_eq!(
-        labels(&entries(&work, Some("13"), false, &|_| false)),
+        labels(&entries(&work, Some("13"), false, PAGE, &|_| false)),
         ["#13"]
     );
     // The # typed on the way to one finds every pull request, and nothing
     // else.
     assert_eq!(
-        labels(&entries(&work, Some("#"), false, &|_| false)),
+        labels(&entries(&work, Some("#"), false, PAGE, &|_| false)),
         ["#1", "#2", "#3", "#10", "#11", "#12", "#13", "#14"]
     );
     // Bare digits find a title holding them too; with # only a number.
     assert_eq!(
-        labels(&entries(&work, Some("2024"), false, &|_| false)),
+        labels(&entries(&work, Some("2024"), false, PAGE, &|_| false)),
         ["#10"]
     );
-    assert!(entries(&work, Some("#2024"), false, &|_| false).is_empty());
+    assert!(entries(&work, Some("#2024"), false, PAGE, &|_| false).is_empty());
     // A worktree by its branch or folder.
     assert_eq!(
-        entries(&work, Some("docs-loc"), false, &|_| false).len(),
+        entries(&work, Some("docs-loc"), false, PAGE, &|_| false).len(),
         1,
         "the worktree, by its folder"
     );
-    assert!(entries(&work, Some("nothing like it"), false, &|_| false).is_empty());
+    assert!(entries(&work, Some("nothing like it"), false, PAGE, &|_| false).is_empty());
+}
+
+/// The merged pull requests a search finds and an open fold lists stop at the
+/// limit, before a row for the rest. One of those a pane shows stays listed,
+/// and so does all that hasn't merged, wherever it stands among them.
+#[test]
+fn a_search_and_an_open_fold_stop_at_the_limit() {
+    let open = (1..=3).map(|number| row(number, Relation::Created));
+    let rows: Vec<_> = open
+        .chain((10..=14).map(merged_pull_request))
+        .chain([row(15, Relation::Created)])
+        .collect();
+    let work: Vec<Work<'_>> = rows
+        .iter()
+        .map(|row| Work::PullRequest {
+            row,
+            worktree: None,
+        })
+        .collect();
+    let listed = |query, limit, in_pane: u64| {
+        let shown = |work: &Work<'_>| work.pull_request().is_some_and(|row| row.number == in_pane);
+        labels(&entries(&work, query, true, limit, &shown))
+    };
+    let above = ["#1", "#2", "#3", "#15", "merged 5 true"];
+    assert_eq!(
+        listed(None, 2, 0),
+        [&above[..], &["#10", "#11", "3 more from #12"]].concat()
+    );
+    assert_eq!(
+        listed(None, 2, 13),
+        [&above[..], &["#10", "#11", "#13", "2 more from #12"]].concat()
+    );
+    assert_eq!(
+        listed(None, 5, 0),
+        [&above[..], &["#10", "#11", "#12", "#13", "#14"]].concat()
+    );
+    assert_eq!(
+        listed(Some("#1"), 2, 0),
+        ["#1", "#15", "#10", "#11", "3 more from #12"]
+    );
 }
 
 #[test]
@@ -1164,10 +1205,11 @@ fn changes_show_the_worktree_asked_for_then_where_the_chat_runs_then_the_first()
     );
 }
 
-/// Each conversation keeps the worktree asked for in it, and returning to
-/// it, in this pane or another, shows that one again.
+/// Each conversation keeps the worktree asked for in it and how many merged
+/// pull requests, and returning to it, in this pane or another, shows those
+/// again.
 #[test]
-fn each_conversation_keeps_the_worktree_chosen_in_it() {
+fn each_conversation_keeps_what_was_chosen_in_it() {
     let mut state = State::default();
     let mut choices = Choices::default();
     let (first, second) = (TerminalId::new(), TerminalId::new());
@@ -1186,12 +1228,23 @@ fn each_conversation_keeps_the_worktree_chosen_in_it() {
     };
     assert_eq!(shown(&mut state, &choices, first), Some("/a".into()));
     state.choose_changes(&mut choices, "/b".into());
+    state.list_more_merged(&mut choices);
     assert_eq!(
         shown(&mut state, &choices, second),
         Some("/a".into()),
         "a chat nothing was chosen in starts at its first"
     );
+    assert_eq!(state.more_merged(&choices), 0);
+    state.list_more_merged(&mut choices);
+    state.list_more_merged(&mut choices);
     assert_eq!(shown(&mut state, &choices, first), Some("/b".into()));
+    assert_eq!(state.more_merged(&choices), PAGE);
+    // The merged pull requests fold in every chat at once.
+    choices.start_merged_over();
+    for conversation in [first, second] {
+        state.retarget(Some(conversation));
+        assert_eq!(state.more_merged(&choices), 0);
+    }
 }
 
 /// One pull request's checks are listed at a time, beneath its row, until

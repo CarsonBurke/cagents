@@ -26538,12 +26538,11 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
     app.terminal_close_state.hidden.insert(card);
     app.terminal_close_state.closed_cards.insert(card);
     app.terminal_close_state.proven_gone_cards.insert(card);
-    app.pull_request_inspector
-        .searches
-        .insert(card, "filter".into());
-    app.pull_request_inspector
-        .searches
-        .insert(other, "keep".into());
+    for card in [card, other] {
+        app.pull_request_inspector
+            .searches
+            .insert(card, Default::default());
+    }
     app.input_focus.keyboard_owed = Some(card);
     app.latency_focus = Some(card);
     app.set_terminal_review_owner(Some(card));

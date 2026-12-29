@@ -39,8 +39,8 @@ pull requests then head the device project's commits, not this computer's.
 Running it again rewrites the forge seeds and frames and keeps the worktrees.
 
 With --merged N the conversation also opened and merged N more pull requests,
-#100 onwards, so its Work list is long and mostly merged, as a long-running
-conversation's becomes.
+up to 110, #100 onwards, so its Work list is long and mostly merged, as a
+long-running conversation's becomes.
 
 With --prompt TEXT only a turn whose prompt has TEXT in it replays all this,
 so that a chat can start an agent that does this work and do none itself.
@@ -359,15 +359,14 @@ def merged_pull_requests(oids, count):
     for index in range(count):
         number = 100 + index
         title = MERGED_TITLES[index % len(MERGED_TITLES)]
+        merged = f"2026-11-1{index % 7}T{12 + index // 60}:{index % 60:02d}:00Z"
         pulls.append({
             "id": f"PR_fixture{number}", "number": number, "title": title, "body": "", "state": "MERGED",
             "isDraft": False, "headRefName": f"chore/tidy-{number}", "headRefOid": f"{number:040d}",
             "baseRefName": "main", "baseRefOid": oids["base"],
             "headRepositoryOwner": {"login": "octo-org"}, "headRepository": {"name": "fixture-app"},
             "author": {"login": "fixture"}, "createdAt": f"2026-11-1{index % 7}T12:00:00Z",
-            "updatedAt": f"2026-11-1{index % 7}T12:{index:02d}:00Z",
-            "mergedAt": f"2026-11-1{index % 7}T12:{index:02d}:00Z",
-            "closedAt": f"2026-11-1{index % 7}T12:{index:02d}:00Z",
+            "updatedAt": merged, "mergedAt": merged, "closedAt": merged,
             "url": f"{REMOTE}/pull/{number}", "labels": [], "mergeable": "UNKNOWN",
             "mergeStateStatus": "UNKNOWN", "reviewDecision": "APPROVED", "statusCheckRollup": [],
             "additions": 3 + index * 7 % 40, "deletions": 1 + index * 3 % 17, "changedFiles": 1 + index % 5,
@@ -501,8 +500,8 @@ def main():
     merged = 0
     if "--merged" in arguments:
         at = arguments.index("--merged")
-        if at + 1 >= len(arguments) or not arguments[at + 1].isdigit() or not 0 < int(arguments[at + 1]) <= 60:
-            fail("--merged takes a count from 1 to 60")
+        if at + 1 >= len(arguments) or not arguments[at + 1].isdigit() or not 0 < int(arguments[at + 1]) <= 110:
+            fail("--merged takes a count from 1 to 110")
         merged = int(arguments[at + 1])
         del arguments[at:at + 2]
     prompt = None

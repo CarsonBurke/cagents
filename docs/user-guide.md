@@ -1106,10 +1106,10 @@ that row's worktree instead, and so does opening a worktree's changes from its
 row. Each chat keeps its choice while cagents runs, and the sidebar keeps
 its selection.
 
-A long list folds its merged pull requests into one **Merged** row; press it to
-list them. The search button on the Work header, shown on hover or focus, finds
-work by title, branch, folder or number, folded rows included. **Escape**
-clears it.
+A long list folds its merged pull requests into one **Merged** row. Press it to
+list the latest 50, and **Show 50 more** beneath them for the next. The search
+button on the Work header, shown on hover or focus, finds work by title, branch,
+folder or number, whether or not its row is listed. **Escape** clears it.
 
 Pull requests the chat only mentioned are left out unless **Settings →
 Inspector → Mentioned pull requests** is on.
