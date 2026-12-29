@@ -120,9 +120,8 @@ internal object KeepsScrolling : NestedScrollConnection {
 
 /**
  * [above], a [list] while there is one, and the [box] under both, which stays
- * whole over the keyboard. Where they don't all fit, the list has the room
- * that [above] doesn't need, and at least half of what the box leaves; both
- * scroll in what they get. [aboveHeight] is how high all of [above] is.
+ * whole over the keyboard. Where they don't all fit, both scroll in what
+ * [listRoom] gives them. [aboveHeight] is how high all of [above] is.
  */
 @Composable
 internal fun OverMessageBox(
@@ -136,8 +135,11 @@ internal fun OverMessageBox(
         val loose = constraints.copy(minHeight = 0)
         val under = boxPart.map { it.measure(loose) }
         val room = (constraints.maxHeight - under.sumOf { it.height }).coerceAtLeast(0)
-        val middle = listPart.map { it.measure(loose.copy(maxHeight = listRoom(room, aboveHeight()))) }
-        val top = abovePart.map { it.measure(loose.copy(maxHeight = room - middle.sumOf { list -> list.height })) }
+        val wanted = aboveHeight()
+        val middle = listPart.map { it.measure(loose.copy(maxHeight = listRoom(room, wanted, FEW_ROWS.roundToPx()))) }
+        // Less than a line of it would only look broken.
+        val left = (room - middle.sumOf { it.height }).takeIf { middle.isEmpty() || it >= minOf(wanted, 48.dp.roundToPx()) } ?: 0
+        val top = abovePart.map { it.measure(loose.copy(maxHeight = left)) }
         val all = top + middle + under
         layout(constraints.maxWidth, all.sumOf { it.height }.coerceIn(constraints.minHeight, constraints.maxHeight)) {
             var y = 0
@@ -149,5 +151,12 @@ internal fun OverMessageBox(
     }
 }
 
-/** How much of [room] a list may have under what is [above] high in full. */
-internal fun listRoom(room: Int, above: Int): Int = maxOf(room - above, room / 2)
+/** Two rows of a [SuggestionList] and a glimpse of the next, which says that there is more. */
+private val FEW_ROWS = 132.dp
+
+/**
+ * How much of [room] a list may have under what is [above] high in full: what
+ * that doesn't need, and at least half. Where neither shows [few] rows, as on
+ * a small phone with its keyboard up, it may have all of it while it is open.
+ */
+internal fun listRoom(room: Int, above: Int, few: Int): Int = maxOf(room - above, room / 2).takeIf { it >= few } ?: room

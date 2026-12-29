@@ -20,10 +20,12 @@ class SuggestionsTest {
 
     @Test
     fun theListHasTheRoomTheTitleLeaves() {
-        assertEquals(240, listRoom(room = 300, above = 60))
+        assertEquals(240, listRoom(room = 300, above = 60, few = 132))
         // Hints that need much of it leave the list half.
-        assertEquals(150, listRoom(room = 300, above = 200))
-        assertEquals(0, listRoom(room = 0, above = 60))
+        assertEquals(150, listRoom(room = 300, above = 200, few = 132))
+        // A small phone has no room for the title and enough of the list.
+        assertEquals(132, listRoom(room = 132, above = 48, few = 132))
+        assertEquals(0, listRoom(room = 0, above = 60, few = 132))
     }
 
     @Test
