@@ -8296,7 +8296,10 @@ fn an_agent_cannot_let_a_linked_computer_answer_prompts() {
             panic!("{error:?}")
         };
         assert_eq!(code, ProtocolErrorCode::PermissionDenied);
-        assert!(message.contains("Only the person lets a bot"), "{message}");
+        assert!(
+            message.contains("Only the person chooses which computers' bots"),
+            "{message}"
+        );
     });
     serve(peer, 2, Arc::clone(&host));
     agent.join().unwrap();
