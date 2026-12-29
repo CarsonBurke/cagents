@@ -518,6 +518,7 @@ mod tests {
             link: None,
             error: None,
             status_read_at: None,
+            status_asked_at: std::time::Duration::ZERO,
         }
     }
 

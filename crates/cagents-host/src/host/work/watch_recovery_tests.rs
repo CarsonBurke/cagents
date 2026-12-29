@@ -265,8 +265,10 @@ fn the_first_registration_rereads_only_worktrees_that_may_have_moved_since_the_s
         .collect();
     assert_eq!(read_again, [true, false, true, true]);
 
-    // The board reads what it can't have seen once someone looks at it.
-    assert!(handle.shared().read_stale(Instant::now() + SHOWN_STALE));
+    // The board reads what it can't have seen once someone looks at it, and
+    // not what it has only just read.
+    assert!(!handle.shared().read_stale(since_boot()));
+    assert!(handle.shared().read_stale(since_boot() + STALE_SOONEST));
     rescan(&mut scanner);
     assert_eq!(dirty(&read(&idle)), 1);
 }
@@ -880,7 +882,7 @@ fn a_worktree_made_while_another_cannot_be_planned_is_polled() {
         .unwrap()
         .id;
     assert!(!tracked.unwatched.as_ref().unwrap().contains(&made));
-    let later = Instant::now() + SHOWN_STALE.max(ACTIVE_POLL);
+    let later = Instant::now() + STALE_SOONEST.max(ACTIVE_POLL);
     assert!(shared.next_poll(tracked).is_some_and(|due| due <= later));
     assert!(
         shared
@@ -889,7 +891,7 @@ fn a_worktree_made_while_another_cannot_be_planned_is_polled() {
             .worktrees
             .contains(&made)
     );
-    assert!(shared.read_stale(later));
+    assert!(shared.read_stale(since_boot() + STALE_SOONEST));
     assert_eq!(
         shared.projects[&repository]
             .pending

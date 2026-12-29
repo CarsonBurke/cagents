@@ -50,6 +50,7 @@ fn worktree(path: &str, branch: &str) -> super::super::scan::Worktree {
         link: None,
         error: None,
         status_read_at: None,
+        status_asked_at: Duration::ZERO,
     }
 }
 
