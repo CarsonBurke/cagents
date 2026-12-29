@@ -91,7 +91,10 @@ STUBS = {
                 # Like `start`, everything after `--` is the program and its arguments.
                 --) program=("${args[@]:i + 1}"); break ;;
                 shot) shot=${args[i + 1]} ;;
-                env) printf 'export NESTED_MARKER=nested NIRI_SOCKET=stub-nested-niri\\n'; exit 0 ;;
+                env)
+                    # A start that failed leaves no session to ask about.
+                    [ -z "${STUB_APP_FAILS:-}" ] || exit 1
+                    printf 'export NESTED_MARKER=nested NIRI_SOCKET=stub-nested-niri\\n'; exit 0 ;;
                 observe)
                     [ ! -e "$STUB_LOG/observe-error" ] || exit 1
                     if [ -e "$STUB_LOG/observe-malformed" ]; then printf 'invalid'; exit 0; fi
@@ -132,6 +135,8 @@ STUBS = {
                 done
                 [ -e "$STUB_LOG/ui-ran" ] || exit 1
                 [ -z "${STUB_DIRTY_AFTER_WINDOW:-}" ] || : > "$STUB_DIRTY_AFTER_WINDOW"
+                # It looked between the notice's window and the app's.
+                if [ -e "$STUB_LOG/notice-gone" ]; then printf 'nested session has no windows\\n' >&2; exit 1; fi
             fi
         fi
         if [ -n "${shot:-}" ]; then
@@ -152,6 +157,8 @@ STUBS = {
         if [ -e "$STUB_LOG/niri-missing-app" ]; then printf '[{}]'; exit 0; fi
         if [ -e "$STUB_LOG/niri-scalar-record" ]; then printf '[true]'; exit 0; fi
         if [ -e "$STUB_LOG/niri-invalid-app" ]; then printf '[{"app_id":17}]'; exit 0; fi
+        # What is shown before the app's own window, a line a look.
+        if [ -s "$STUB_LOG/niri-first" ]; then head -n 1 "$STUB_LOG/niri-first"; sed -i 1d "$STUB_LOG/niri-first"; exit 0; fi
         if [ -e "$STUB_LOG/ui-absent" ]; then
             if [ -e "$STUB_LOG/other-window" ]; then
                 printf '[{"id":2,"app_id":"example.Other"}]'
@@ -1602,6 +1609,33 @@ class Evidence(EvidenceFixture):
         start = next(line for line in (self.logs / "harness").read_text().splitlines() if line.startswith("start "))
         self.assertNotIn("--no-window-wait", start)
         self.run_tool("stop")
+
+    def test_a_session_is_ready_once_the_app_itself_shows_after_its_notice(self) -> None:
+        self.built()
+        # The notice's window has no app ID.
+        notice = '[{"id":9,"app_id":""}]\n'
+        first = self.logs / "niri-first"
+        looked = lambda: (self.logs / "harness").read_text().count("observe --no-text")
+        # The harness took the notice for the app, so what it checks last is
+        # checked again once the app shows.
+        first.write_text(notice * 2 + "[]\n")
+        self.run_tool("start", "after")
+        self.assertEqual(first.read_text(), "")
+        self.assertEqual(looked(), 1)
+        self.run_tool("stop")
+        # Or it looked when the notice had closed.
+        (self.logs / "notice-gone").touch()
+        first.write_text("[]\n")
+        self.run_tool("start", "after")
+        self.assertEqual(first.read_text(), "")
+        self.assertEqual(looked(), 2)
+        self.run_tool("stop")
+        # The app never showed.
+        first.write_text(notice + "[]\n" * 1000)
+        result = self.run_tool("start", "after", "--startup-timeout", "1", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the app window did not appear", result.stderr)
+        self.wait_for(lambda: self.lock_is_free(self.native_lock), "the native lock")
 
     def test_startup_timeout_is_recorded_and_reaches_both_wait_bounds(self) -> None:
         self.built()
