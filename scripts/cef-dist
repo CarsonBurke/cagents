@@ -43,6 +43,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -64,6 +66,9 @@ DEFAULT_URL = "https://cef-builds.spotifycdn.com"
 # libcef contains.
 KEPT = ("include", "CREDITS.html")
 PROGRAM = "cef-dist"
+# Seconds before each new try, and the answers worth one: as `curl --retry 7`.
+WAITS = (1, 2, 4, 8, 16, 32, 64)
+BUSY = {408, 429, 500, 502, 503, 504}
 
 
 def fail(message):
@@ -83,17 +88,38 @@ def directory(root):
     return root / VERSION / f"cef_linux_{arch}"
 
 
-def download(name, into):
-    base = os.environ.get("CEF_DOWNLOAD_URL", DEFAULT_URL).rstrip("/")
-    url = f"{base}/{urllib.parse.quote(name)}"
-    path = into / name
+def momentary(error):
+    """Whether a download that failed like this may work a moment later."""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in BUSY
+    reason = getattr(error, "reason", error)
+    return isinstance(reason, (TimeoutError, ConnectionResetError))
+
+
+def fetch(url, path):
+    """Writes what `url` holds to `path`, and returns its SHA-256."""
     digest = hashlib.sha256()
-    print(f"{PROGRAM}: downloading {url}", file=sys.stderr)
     with urllib.request.urlopen(url, timeout=60) as response, open(path, "wb") as file:
         while chunk := response.read(1 << 20):
             digest.update(chunk)
             file.write(chunk)
-    return path, digest.hexdigest()
+    return digest.hexdigest()
+
+
+def download(name, into):
+    base = os.environ.get("CEF_DOWNLOAD_URL", DEFAULT_URL).rstrip("/")
+    url = f"{base}/{urllib.parse.quote(name)}"
+    path = into / name
+    print(f"{PROGRAM}: downloading {url}", file=sys.stderr)
+    for wait in WAITS:
+        try:
+            return path, fetch(url, path)
+        except OSError as error:
+            if not momentary(error):
+                raise
+            print(f"{PROGRAM}: {error}; trying again in {wait} s", file=sys.stderr)
+        time.sleep(wait)
+    return path, fetch(url, path)
 
 
 def inventory(root):
