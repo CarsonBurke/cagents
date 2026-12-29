@@ -1157,7 +1157,6 @@ pub fn routing_line(decision: &RoutingDecision, account: &str) -> String {
     format!("{line} — {}", decision.reason.describe())
 }
 
-/// The provider `id` signs in to, which its first part names.
 /// An account as the reader named it. One this window does not list is named
 /// by its provider alone: its ID is the installation's, not the reader's.
 pub fn account_label<'a>(

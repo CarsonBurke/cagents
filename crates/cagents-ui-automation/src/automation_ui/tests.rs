@@ -4209,6 +4209,14 @@ fn efforts_follow_the_models_the_composer_lists() {
     assert!(draft.launch.model.is_empty() && draft.launch.effort.is_none());
 }
 
+    // Anything else about it can still be saved, and what it had chosen again.
+    assert_eq!(saved_effort(&state), Ok(Some("low".into())));
+    let mut state = state;
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    state.update(Action::Model(ModelChoice::Listed("sol".into())));
+    assert_eq!(saved_effort(&state), Ok(Some("low".into())));
+    // Another effort the model lacks is refused.
+    state.update(Action::Effort(Some("max".into())));
 #[test]
 fn an_effort_the_listed_model_does_not_offer_is_refused_by_name() {
     // A definition written through the CLI is shown as saved, not dropped.
@@ -4216,7 +4224,30 @@ fn an_effort_the_listed_model_does_not_offer_is_refused_by_name() {
     let draft = state.draft.as_ref().unwrap();
     assert_eq!(draft.efforts(&state.models), ["medium", "xhigh", "low"]);
     let error = saved_effort(&state).unwrap_err();
-    assert!(error.contains("SOL does not offer the low"), "{error}");
+#[test]
+fn choosing_default_again_keeps_its_effort() {
+    let (mut state, _) = editing(None, Some("high"));
+    state.update(Action::Model(ModelChoice::Default));
+    assert_eq!(saved_effort(&state), Ok(Some("high".into())));
+    // The effort belongs to one provider all the same.
+    state.update(Action::Agent(
+        provider_index(Provider::Claude).unwrap(),
+        DraftAccount::Auto,
+    ));
+    assert_eq!(saved_effort(&state), Ok(None));
+}
+
+#[test]
+fn another_model_asks_for_its_id() {
+    let (mut state, _) = editing(None, None);
+    state.update(Action::Model(ModelChoice::Custom));
+    let error = saved_effort(&state).unwrap_err();
+    assert!(error.contains("Enter the model’s ID"), "{error}");
+    state.update(Action::Field(Field::Model, "gpt-future".into()));
+    assert_eq!(saved_effort(&state), Ok(None));
+}
+
+    assert!(error.contains("SOL does not offer the max"), "{error}");
     // A model the provider has not listed cannot be checked here.
     let (state, _) = editing(Some("unlisted"), Some("low"));
     assert_eq!(saved_effort(&state), Ok(Some("low".into())));

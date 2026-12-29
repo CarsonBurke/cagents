@@ -1130,9 +1130,9 @@ impl Draft {
 
     /// Starts a new draft on the provider at `index` rather than the first,
     /// as though it had opened there: nothing is yet changed.
-    fn start_on(&mut self, index: usize, models: &Models) {
+    fn start_on(&mut self, index: usize) {
         self.provider = index;
-        self.choose_model(ModelChoice::Default, models);
+        self.launch = ModelSelection::default();
         self.baseline = Some(self.values());
     }
 
@@ -2559,7 +2559,7 @@ impl State {
             .position(|provider| !self.turned_off.contains(provider))
             && index != draft.provider
         {
-            draft.start_on(index, &self.models);
+            draft.start_on(index);
         } else {
             draft.baseline = Some(draft.values());
         }
@@ -5058,7 +5058,7 @@ impl State {
                     .position(|provider| !self.turned_off.contains(provider))
                     && index != draft.provider
                 {
-                    draft.start_on(index, &self.models);
+                    draft.start_on(index);
                 }
                 self.open_draft(draft);
                 self.run = None;
@@ -5115,7 +5115,7 @@ impl State {
                     {
                         draft.provider = index;
                         draft.choose_account(DraftAccount::Auto);
-                        draft.choose_model(ModelChoice::Default, &self.models);
+                        draft.launch = ModelSelection::default();
                         draft.permission.clear();
                     }
                 }
@@ -5224,7 +5224,7 @@ impl State {
                         // Model IDs, effort names and permissions belong to
                         // one provider.
                         draft.choose_account(DraftAccount::Auto);
-                        draft.choose_model(ModelChoice::Default, &self.models);
+                        draft.launch = ModelSelection::default();
                         draft.permission.clear();
                     }
                     // An account belongs to one provider.

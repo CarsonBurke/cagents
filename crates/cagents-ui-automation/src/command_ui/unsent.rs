@@ -56,13 +56,15 @@ impl Draft {
             .agents
             .into_iter()
             .filter_map(|agent| {
+                let provider = PROVIDERS.iter().position(|p| *p == agent.provider)?;
+                // The one saved for this agent, which it changes.
+                let saved = self.variants.iter().find(|of| of.provider == provider);
                 Some(VariantDraft {
-                    provider: PROVIDERS.iter().position(|p| *p == agent.provider)?,
-                    launch: ModelSelection {
-                        model: agent.model,
-                        custom: agent.custom_model,
-                        effort: agent.effort,
-                    },
+                    provider,
+                    launch: saved
+                        .map(|of| of.launch.clone())
+                        .unwrap_or_default()
+                        .resumed(agent.model, agent.custom_model, agent.effort),
                     permission: agent.permission,
                 })
             })
